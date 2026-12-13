@@ -1,0 +1,389 @@
+//! Committing, placing, retrying and discarding audio takes.
+
+use super::*;
+
+impl DawApp {
+    /// Writes `samples` to a WAV file and places them as an audio clip at
+    /// `start_tick`. With `forced_path` the picker already confirmed the
+    /// destination; `forced_overwrite` carries that consent into the atomic
+    /// write (project-media destinations are refused by the caller).
+    /// Otherwise a fresh take filename is picked and existing takes are
+    /// never clobbered. When `journal_path` is given (and its offset is
+    /// already applied, i.e. `offset_ms == 0`), the finished journal WAV is
+    /// adopted by moving it instead of re-encoding the take.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn commit_audio_take(
+        &mut self,
+        track_id: u64,
+        start_tick: u64,
+        samples: &[f32],
+        sample_rate: u32,
+        dropped: u64,
+        forced_path: Option<&std::path::Path>,
+        forced_overwrite: bool,
+        take_offsets: &[f64],
+        loop_span: Option<(u64, u64)>,
+        journal_path: Option<&std::path::Path>,
+        ui_time: f64,
+    ) -> Result<(), TakeCommitError> {
+        // Validate placement before writing any WAV: the target track may
+        // have been deleted/frozen while recording (the delete/freeze
+        // guards only cover the primary session track). Callers park the
+        // samples in memory on failure, so nothing is lost — but a WAV
+        // written here first would be orphaned by every failed retry.
+        if !self
+            .project
+            .track(track_id)
+            .is_some_and(|track| track.accepts_clips())
+        {
+            self.set_status(
+                "Recording couldn't be saved — its track no longer accepts clips",
+                true,
+                ui_time,
+            );
+            return Err(TakeCommitError::Nothing);
+        }
+        let destination = self
+            .recording_destination(track_id)
+            .expect("validated track");
+        let (media, warning) = publish_take(
+            &destination,
+            forced_path,
+            forced_overwrite,
+            journal_path,
+            sample_rate,
+            samples,
+        )
+        .map_err(|message| {
+            self.set_status(message, true, ui_time);
+            TakeCommitError::Nothing
+        })?;
+        self.place_audio_take(
+            track_id,
+            start_tick,
+            sample_rate,
+            dropped,
+            take_offsets,
+            loop_span,
+            media,
+            ui_time,
+        )?;
+        self.sync_audio_clips_to_engine();
+        if let Some(message) = warning {
+            self.set_status(message, true, ui_time);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn place_audio_take(
+        &mut self,
+        track_id: u64,
+        start_tick: u64,
+        sample_rate: u32,
+        dropped: u64,
+        take_offsets: &[f64],
+        loop_span: Option<(u64, u64)>,
+        media: PublishedTake,
+        ui_time: f64,
+    ) -> Result<(), TakeCommitError> {
+        let PublishedTake {
+            path,
+            decoded,
+            frames,
+        } = media;
+        let Some(track) = self
+            .project
+            .track(track_id)
+            .filter(|track| track.accepts_clips())
+        else {
+            return Err(TakeCommitError::Orphan(path));
+        };
+        let track_name = track.name.clone();
+        let tempo = self.project.tempo_map();
+        let (clip_start_tick, length_ticks, window_secs) = match loop_span {
+            Some((span_start, span_len)) => (
+                span_start,
+                span_len.max(1),
+                tempo.tick_to_seconds(span_start.saturating_add(span_len))
+                    - tempo.tick_to_seconds(span_start),
+            ),
+            None => {
+                let end_sample = tempo
+                    .tick_to_sample(start_tick, sample_rate)
+                    .saturating_add(frames as u64);
+                (
+                    start_tick,
+                    tempo
+                        .sample_to_tick(end_sample, sample_rate)
+                        .saturating_sub(start_tick)
+                        .max(1),
+                    frames as f64 / f64::from(sample_rate),
+                )
+            }
+        };
+        let Some(clip_id) = self.project.add_audio_clip(
+            track_id,
+            format!("{track_name} Take"),
+            path.to_string_lossy(),
+            clip_start_tick,
+            length_ticks,
+        ) else {
+            // The take file exists but the clip could not be placed: hand it
+            // back so the caller can park the file instead of leaking it.
+            self.set_status(
+                "Recording couldn't be placed — the take is parked in the banner above",
+                true,
+                ui_time,
+            );
+            return Err(TakeCommitError::Orphan(path));
+        };
+        if let Some(clip) = self.project.audio_clip_mut(track_id, clip_id) {
+            clip.source_window_secs = Some(window_secs);
+            if !take_offsets.is_empty() {
+                clip.takes = take_offsets
+                    .iter()
+                    .enumerate()
+                    .map(|(index, offset_secs)| daw_core::AudioTake {
+                        name: format!("Take {}", index + 1),
+                        file_path: path.to_string_lossy().into_owned(),
+                        offset_secs: *offset_secs,
+                    })
+                    .collect();
+                clip.active_take = clip.takes.len() - 1;
+                clip.offset_secs = *take_offsets.last().unwrap_or(&0.0);
+            }
+        }
+        self.audio_cache.insert(path, decoded);
+        self.selected_track_id = Some(track_id);
+        self.selected_clip = Some(SelectedClip::Audio(clip_id));
+        let secs = frames as f64 / f64::from(sample_rate);
+        if dropped > 0 {
+            self.set_status(
+                format!("Recorded {secs:.1} s of audio; {dropped} frames were lost while the app was busy and replaced with silence"),
+                true,
+                ui_time,
+            );
+        } else {
+            self.set_status(
+                format!("Recorded {secs:.1} s of audio onto “{track_name}”"),
+                false,
+                ui_time,
+            );
+        }
+        Ok(())
+    }
+
+    /// Discards every parked take, deleting its WAV. Only for an explicit
+    /// user Discard (the file is otherwise left for recovery).
+    pub(crate) fn discard_unsaved_takes(&mut self) {
+        for take in self.recording.unsaved_takes.drain(..) {
+            take.discard();
+        }
+    }
+
+    /// Retries committing the parked failed take to a fresh take filename.
+    pub(crate) fn retry_unsaved_take(&mut self, ui_time: f64) -> bool {
+        self.commit_unsaved_take(None, false, ui_time)
+    }
+
+    /// Commits the parked failed take to a picker-chosen path. The
+    /// destination is refused when it is project media (active or inactive
+    /// takes, the project file, or a mounted plug-in bundle); the take
+    /// stays parked so it can be retried elsewhere.
+    pub(crate) fn commit_unsaved_take_to(
+        &mut self,
+        path: &std::path::Path,
+        overwrite: bool,
+        ui_time: f64,
+    ) -> bool {
+        if let Err(err) = crate::project_files::check_destination(
+            &self.project,
+            path,
+            self.current_project_path.as_deref(),
+        ) {
+            self.set_status(
+                format!("Can't save the recording there: {err}"),
+                true,
+                ui_time,
+            );
+            return false;
+        }
+        self.commit_unsaved_take(Some(path), overwrite, ui_time)
+    }
+
+    fn commit_unsaved_take(
+        &mut self,
+        forced_path: Option<&std::path::Path>,
+        forced_overwrite: bool,
+        ui_time: f64,
+    ) -> bool {
+        if forced_path.is_some() {
+            // Save Take As lands the first parked take at the chosen path;
+            // any others stay parked for Retry/Discard.
+            if self.recording.unsaved_takes.is_empty() {
+                return false;
+            }
+            let take = self.recording.unsaved_takes.remove(0);
+            return match self.try_commit_parked_take(take, forced_path, forced_overwrite, ui_time) {
+                Ok(()) => true,
+                Err(take) => {
+                    self.recording.unsaved_takes.insert(0, *take);
+                    self.set_status(
+                        "Still couldn't save the recording — Retry, Save Take As…, or Discard",
+                        true,
+                        ui_time,
+                    );
+                    false
+                }
+            };
+        }
+        // Retry lands every parked take; failures stay parked (in order)
+        // for another Retry / Save Take As / Discard.
+        let parked = std::mem::take(&mut self.recording.unsaved_takes);
+        let mut remaining = Vec::new();
+        let mut all_ok = true;
+        for take in parked {
+            match self.try_commit_parked_take(take, None, false, ui_time) {
+                Ok(()) => {}
+                Err(take) => {
+                    remaining.push(*take);
+                    all_ok = false;
+                }
+            }
+        }
+        self.recording.unsaved_takes = remaining;
+        if !all_ok {
+            self.set_status(
+                "Still couldn't save the recording — Retry, Save Take As…, or Discard",
+                true,
+                ui_time,
+            );
+        }
+        all_ok && self.recording.unsaved_takes.is_empty()
+    }
+
+    /// Commits one parked take (one undo step on success), returning it
+    /// for re-parking on failure. A take parked as a finished WAV is read
+    /// back here (never kept in RAM while it waits) and its record offset
+    /// is applied before placing it.
+    pub(super) fn try_commit_parked_take(
+        &mut self,
+        mut take: UnsavedTake,
+        forced_path: Option<&std::path::Path>,
+        forced_overwrite: bool,
+        ui_time: f64,
+    ) -> Result<(), Box<UnsavedTake>> {
+        let before = self.project.clone();
+        let (samples, journal_path) = match &take.source {
+            ParkedSamples::Memory(samples) => {
+                (std::borrow::Cow::Borrowed(samples.as_slice()), None)
+            }
+            ParkedSamples::File { path, offset_ms } => match read_parked_take(path) {
+                Ok(mut samples) => {
+                    if *offset_ms != 0.0 {
+                        apply_record_offset(&mut samples, *offset_ms, take.sample_rate);
+                    }
+                    // Only an unadjusted journal can be adopted by move.
+                    let journal = (*offset_ms == 0.0).then_some(path.as_path());
+                    (std::borrow::Cow::Owned(samples), journal)
+                }
+                Err(err) => {
+                    self.set_status(
+                        format!(
+                            "Couldn't read the parked recording at {}: {err}",
+                            path.display()
+                        ),
+                        true,
+                        ui_time,
+                    );
+                    return Err(Box::new(take));
+                }
+            },
+        };
+        let result = self.commit_audio_take(
+            take.track_id,
+            take.start_tick,
+            &samples,
+            take.sample_rate,
+            take.dropped,
+            forced_path,
+            forced_overwrite,
+            &take.take_offsets,
+            take.loop_span,
+            journal_path,
+            ui_time,
+        );
+        match result {
+            Ok(()) => {
+                self.commit_recorded_edit(&before, crate::edit::Sync::NONE);
+                // Release the journal/manifest only once the placement is
+                // confirmed in a recovery snapshot. On failure the take is
+                // dropped without discarding: its manifest stays for
+                // startup reconciliation and the next snapshot retries.
+                if self.write_recovery_now(ui_time) {
+                    take.discard();
+                }
+                Ok(())
+            }
+            Err(TakeCommitError::Orphan(path)) => {
+                // The take is now a file; park that file (not a duplicate
+                // in-memory copy) so a second placement failure loses
+                // nothing and pins no audio in RAM.
+                take.remove_recovery();
+                take.source = ParkedSamples::File {
+                    path,
+                    offset_ms: 0.0,
+                };
+                Err(Box::new(take))
+            }
+            Err(TakeCommitError::Nothing) => Err(Box::new(take)),
+        }
+    }
+
+    /// Banner for parked failed takes: retry the saves, pick a destination
+    /// for the first take, or discard them all. Shown at the top of the
+    /// central panel.
+    pub(crate) fn draw_unsaved_take_banner(&mut self, ui: &mut egui::Ui, ui_time: f64) {
+        if self.recording.unsaved_takes.is_empty() {
+            return;
+        }
+        let parked_count = self.recording.unsaved_takes.len();
+        egui::Frame::new()
+            .fill(crate::theme::role::DANGER_CONTAINER)
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    use crate::theme::Button;
+                    ui.label(
+                        egui::RichText::new(if parked_count == 1 {
+                            "A recording couldn't be saved.".to_owned()
+                        } else {
+                            format!("{parked_count} recordings couldn't be saved.")
+                        })
+                        .color(crate::theme::role::ON_DANGER_CONTAINER),
+                    );
+                    if ui.add(Button::primary("Retry").small()).clicked() {
+                        self.retry_unsaved_take(ui_time);
+                    }
+                    if ui.add(Button::new("Save Take As…").small()).clicked() {
+                        self.files.picker = Some(crate::project_files::FilePicker::SaveTakeAs);
+                    }
+                    if ui.add(Button::danger("Discard").small()).clicked() {
+                        self.discard_unsaved_takes();
+                        self.set_status(
+                            if parked_count == 1 {
+                                "Discarded the unsaved recording".to_owned()
+                            } else {
+                                format!("Discarded {parked_count} unsaved recordings")
+                            },
+                            false,
+                            ui_time,
+                        );
+                    }
+                });
+            });
+        ui.add_space(4.0);
+    }
+}

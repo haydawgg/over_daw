@@ -1,0 +1,426 @@
+//! Take files on disk: finalizing, splicing journal parts, publishing and reading.
+
+use super::*;
+
+pub(super) fn finalize_take(
+    stopped: StoppedTake,
+    settings: &FinalizeSettings,
+    publish: bool,
+) -> Option<FinalizedTake> {
+    let StoppedTake {
+        track_id,
+        audio,
+        pass_frames,
+        destination,
+    } = stopped;
+    let (dropped, stream_errors) = settings.input_counters.map_or((0, 0), |(dropped, errors)| {
+        (
+            dropped.saturating_sub(audio.dropped_at_start),
+            errors.saturating_sub(audio.errors_at_start),
+        )
+    });
+    let total_frames_before = audio.captured_frames() as usize;
+    let AudioTake {
+        mut samples,
+        sample_rate,
+        journal,
+        journal_error,
+        ..
+    } = audio;
+    if total_frames_before == 0 {
+        return None;
+    }
+    // `samples` is now only the not-yet-journaled tail; the journal file
+    // holds the captured prefix. Finishing flushes the tail, then
+    // publication splices from disk (bounded memory) instead of
+    // re-encoding a whole-take RAM buffer.
+    let recovery = journal.map(|journal| {
+        if publish {
+            // Bounded: a stalled storage device parks the take instead of
+            // wedging finalization (and every guard waiting on it) forever.
+            journal.finish_keep_timeout(&mut samples, std::time::Duration::from_secs(30))
+        } else {
+            journal.keep_queued()
+        }
+    });
+    let complete = recovery.as_ref().filter(|journal| journal.complete);
+    let mut warning = recovery
+        .as_ref()
+        .and_then(|journal| journal.error.clone())
+        .or(journal_error)
+        .or_else(|| {
+            (recovery.is_some() && complete.is_none())
+                .then(|| "Recording journal is incomplete".to_owned())
+        });
+    let mut offset_ms = settings.offset_ms;
+    let mut offset_frames = (f64::from(offset_ms) * f64::from(sample_rate) / 1000.0).round() as i64;
+    if offset_frames >= total_frames_before as i64 {
+        offset_ms = 0.0;
+        offset_frames = 0;
+        warning.get_or_insert_with(|| {
+            "The record offset exceeded the take length. The original audio was kept.".to_owned()
+        });
+    }
+    let frames =
+        (total_frames_before as i64 - offset_frames.max(0) + (-offset_frames).max(0)) as usize;
+    let mut take_offsets = Vec::new();
+    if settings.loop_span.is_some() {
+        let rate = f64::from(sample_rate.max(1));
+        take_offsets.push(0.0);
+        for frame in pass_frames {
+            let frame = (frame as i64 - offset_frames).max(0) as usize;
+            let seconds = frame as f64 / rate;
+            if frame < frames
+                && take_offsets
+                    .last()
+                    .is_some_and(|previous| seconds > *previous)
+            {
+                take_offsets.push(seconds);
+            }
+        }
+    }
+    let mut media = None;
+    if let Some(destination) = destination.filter(|_| publish) {
+        let published = match &recovery {
+            // Journaled takes publish from disk (move or splice), never
+            // from a whole-take RAM buffer. An incomplete journal parks
+            // as its durable prefix file below instead of publishing.
+            Some(journal) if complete.is_some() => {
+                publish_journal_take(&destination, journal, sample_rate, offset_frames)
+            }
+            Some(_) => Err("Recording journal is incomplete; the take was parked \
+                 (see Recovered Takes after restarting)"
+                .to_owned()),
+            // No journal (tests / no data dir): the pending tail is the
+            // whole take, published the original in-memory way.
+            None => {
+                apply_record_offset(&mut samples, offset_ms, sample_rate);
+                publish_take(&destination, None, false, None, sample_rate, &samples)
+            }
+        };
+        match published {
+            Ok((published, cleanup_warning)) => {
+                media = Some(published);
+                warning = warning.or(cleanup_warning);
+            }
+            Err(err) => {
+                warning = Some(match warning {
+                    Some(warning) => format!("{err}. {warning}"),
+                    None => err,
+                })
+            }
+        }
+    }
+    // Transaction manifest: durable placement metadata for the published
+    // WAV, written before completion reaches the UI and removed only
+    // after the referencing project/snapshot is persisted (see
+    // `land_finalized_recordings`). Skipped without a journal (tests).
+    if let (Some(published), Some(journal)) = (&media, &recovery) {
+        let manifest = RecordingManifest {
+            published_path: published.path.clone(),
+            track_id,
+            start_tick: settings.start_tick,
+            sample_rate,
+            loop_span: settings.loop_span,
+            take_offsets: take_offsets.clone(),
+            project_path: settings.project_path.clone(),
+            parts: journal.parts.clone(),
+        };
+        if let Err(err) = write_manifest(&journal.path, &manifest) {
+            warning.get_or_insert_with(|| {
+                format!("Recording saved, but its recovery manifest could not be written: {err}")
+            });
+        }
+    }
+    if stream_errors > 0 {
+        warning.get_or_insert_with(|| format!("The audio input reported {stream_errors} error(s) during the take. The recording may be incomplete."));
+    }
+    let source = if media.is_some() {
+        ParkedSamples::Memory(Vec::new())
+    } else if let Some(journal) = &recovery {
+        // Parked as the journal file (durable prefix; on a stalled-disk
+        // timeout the unsent tail beyond the writer queue is the part
+        // that cannot be recovered — the warning above says so).
+        ParkedSamples::File {
+            path: journal
+                .parts
+                .first()
+                .cloned()
+                .unwrap_or_else(|| journal.path.clone()),
+            offset_ms,
+        }
+    } else {
+        ParkedSamples::Memory(samples)
+    };
+    Some(FinalizedTake {
+        take: UnsavedTake {
+            track_id,
+            start_tick: settings.start_tick,
+            source,
+            recovery,
+            sample_rate,
+            dropped,
+            take_offsets,
+            loop_span: settings.loop_span,
+        },
+        media,
+        warning,
+    })
+}
+
+/// Publishes a completed journal into the project media folder: adopts
+/// the single-part journal by moving it when no offset applies, else
+/// stream-splices the parts (skipping/prepending record-offset frames)
+/// into a fresh WAV with bounded memory. The decoded buffer comes from
+/// decoding the published file through the normal file decoder, so a
+/// long take is memory-mapped from its temp decode instead of being
+/// loaded back into heap RAM at stop time.
+fn publish_journal_take(
+    destination: &RecordingDestination,
+    journal: &FinishedJournal,
+    sample_rate: u32,
+    offset_frames: i64,
+) -> Result<(PublishedTake, Option<String>), String> {
+    let make_media = |path: PathBuf| -> Result<PublishedTake, String> {
+        let decoded = daw_engine::decode_audio_file(&path).map_err(|err| err.to_string())?;
+        Ok(PublishedTake {
+            frames: decoded.frame_count(),
+            decoded,
+            path,
+        })
+    };
+    if offset_frames == 0
+        && journal.parts.len() == 1
+        && let Ok(published) = daw_core::file_io::move_file_unique(
+            &journal.parts[0],
+            &destination.dir,
+            &destination.name,
+        )
+    {
+        let warning = published.source_cleanup_error.map(|err| {
+            format!(
+                "Recording saved. Its recovery copy at {} could not be removed: {err}",
+                journal.parts[0].display()
+            )
+        });
+        return Ok((make_media(published.path)?, warning));
+    }
+    // Move failed (e.g. cross-device): fall through to the splice.
+    let skip = offset_frames.max(0) as usize;
+    let prepend = (-offset_frames).max(0) as usize;
+    let (path, _) = splice_journal_parts(&journal.parts, destination, sample_rate, skip, prepend)?;
+    Ok((make_media(path)?, None))
+}
+
+/// Stream-copies journal parts into one staged WAV (bounded buffers),
+/// dropping `skip_frames` from the front and/or prepending silence.
+fn splice_journal_parts(
+    parts: &[PathBuf],
+    destination: &RecordingDestination,
+    sample_rate: u32,
+    skip_frames: usize,
+    prepend_frames: usize,
+) -> Result<(PathBuf, usize), String> {
+    std::fs::create_dir_all(&destination.dir)
+        .map_err(|err| format!("Could not create {}: {err}", destination.dir.display()))?;
+    for _attempt in 0..16 {
+        let path = daw_core::file_io::unique_destination(&destination.dir, &destination.name);
+        let mut staged = daw_core::file_io::AtomicFile::create(&path)
+            .map_err(|err| format!("Could not save the recording to {}: {err}", path.display()))?;
+        let written = {
+            let out_file = staged
+                .file_mut()
+                .try_clone()
+                .map_err(|err| err.to_string())?;
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: sample_rate.max(1),
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            };
+            let mut writer = hound::WavWriter::new(std::io::BufWriter::new(out_file), spec)
+                .map_err(|err| err.to_string())?;
+            let mut frames = 0_usize;
+            let mut silence_left = prepend_frames;
+            while silence_left > 0 {
+                let n = silence_left.min(8192);
+                for _ in 0..n * 2 {
+                    writer
+                        .write_sample(0.0_f32)
+                        .map_err(|err| err.to_string())?;
+                }
+                frames += n;
+                silence_left -= n;
+            }
+            let mut to_skip = skip_frames;
+            for part in parts {
+                let mut reader = hound::WavReader::open(part).map_err(|err| err.to_string())?;
+                let part_spec = reader.spec();
+                if part_spec.channels != 2
+                    || part_spec.sample_format != hound::SampleFormat::Float
+                    || part_spec.bits_per_sample != 32
+                {
+                    return Err(format!(
+                        "journal part {} has an unexpected WAV layout",
+                        part.display()
+                    ));
+                }
+                let mut samples = reader.samples::<f32>();
+                loop {
+                    let want = if to_skip > 0 {
+                        (to_skip * 2).min(16384)
+                    } else {
+                        16384
+                    };
+                    let chunk: Vec<f32> = samples
+                        .by_ref()
+                        .take(want)
+                        .collect::<Result<Vec<f32>, _>>()
+                        .map_err(|err| err.to_string())?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    if to_skip > 0 {
+                        to_skip = to_skip.saturating_sub(chunk.len() / 2);
+                    } else {
+                        for sample in &chunk {
+                            writer
+                                .write_sample(*sample)
+                                .map_err(|err| err.to_string())?;
+                        }
+                        frames += chunk.len() / 2;
+                    }
+                    if chunk.len() < want {
+                        break;
+                    }
+                }
+            }
+            writer.finalize().map_err(|err| err.to_string())?;
+            frames
+        };
+        match staged.commit(false) {
+            Ok(()) => return Ok((path, written)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "Could not save the recording to {}: {err}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "Could not reserve a recording filename in {}",
+        destination.dir.display()
+    ))
+}
+
+pub(super) fn publish_take(
+    destination: &RecordingDestination,
+    forced_path: Option<&Path>,
+    forced_overwrite: bool,
+    journal: Option<&Path>,
+    sample_rate: u32,
+    samples: &[f32],
+) -> Result<(PublishedTake, Option<String>), String> {
+    let make_media = |path| PublishedTake {
+        path,
+        decoded: daw_engine::recording_to_decoded(sample_rate, samples),
+        frames: samples.len() / 2,
+    };
+    if let Some(journal) = journal
+        && forced_path.is_none()
+        && let Ok(published) =
+            daw_core::file_io::move_file_unique(journal, &destination.dir, &destination.name)
+    {
+        let warning = published.source_cleanup_error.map(|err| {
+            format!(
+                "Recording saved. Its recovery copy at {} could not be removed: {err}",
+                journal.display()
+            )
+        });
+        // Adopted by move: decode the published file (memory-mapped for
+        // long takes) instead of copying the in-RAM samples again. The
+        // samples were already read from this WAV by the caller, so on
+        // the unexpected decode failure they remain a sound fallback.
+        let decoded = daw_engine::decode_audio_file(&published.path)
+            .unwrap_or_else(|_| daw_engine::recording_to_decoded(sample_rate, samples));
+        let frames = decoded.frame_count();
+        return Ok((
+            PublishedTake {
+                path: published.path,
+                decoded,
+                frames,
+            },
+            warning,
+        ));
+    }
+    for _ in 0..16 {
+        let path = forced_path.map_or_else(
+            || daw_core::file_io::unique_destination(&destination.dir, &destination.name),
+            Path::to_owned,
+        );
+        match daw_engine::write_recording_wav_with_overwrite(
+            &path,
+            sample_rate,
+            samples,
+            forced_overwrite,
+        ) {
+            Ok(()) => return Ok((make_media(path), None)),
+            Err(hound::Error::IoError(ref err))
+                if forced_path.is_none() && err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(format!(
+                    "Could not save the recording to {}: {err}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "Could not reserve a recording filename in {}",
+        destination.dir.display()
+    ))
+}
+
+/// Reads a take parked as a 32-bit float stereo WAV back into interleaved
+/// samples. Parked journals are written by [`TakeJournal`] with exactly that
+/// layout; anything else is reported instead of guessed at. Multi-part
+/// journals are concatenated in part order.
+pub(super) fn read_parked_take(path: &std::path::Path) -> Result<Vec<f32>, String> {
+    let mut all = Vec::new();
+    for part in journal_parts_for(path) {
+        let mut reader = hound::WavReader::open(&part).map_err(|err| err.to_string())?;
+        let spec = reader.spec();
+        if spec.channels != 2
+            || spec.sample_format != hound::SampleFormat::Float
+            || spec.bits_per_sample != 32
+        {
+            return Err(format!(
+                "expected stereo 32-bit float WAV, found {} channel(s), {} bits {:?}",
+                spec.channels, spec.bits_per_sample, spec.sample_format
+            ));
+        }
+        all.extend(
+            reader
+                .samples::<f32>()
+                .collect::<Result<Vec<f32>, _>>()
+                .map_err(|err| err.to_string())?,
+        );
+    }
+    Ok(all)
+}
+
+/// Cancels interface latency in an interleaved stereo take: a positive offset drops the
+/// late start, a negative one pads silence in front.
+pub(super) fn apply_record_offset(samples: &mut Vec<f32>, offset_ms: f32, sample_rate: u32) {
+    let offset = (f64::from(offset_ms) * f64::from(sample_rate) / 1000.0).round() as i64;
+    if offset > 0 {
+        samples.drain(..(offset as usize * 2).min(samples.len()));
+    } else if offset < 0 {
+        samples.splice(
+            0..0,
+            std::iter::repeat_n(0.0, offset.unsigned_abs() as usize * 2),
+        );
+    }
+}
