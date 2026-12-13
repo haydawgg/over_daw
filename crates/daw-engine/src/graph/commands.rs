@@ -1,0 +1,499 @@
+//! Draining UI commands and CLAP swaps, and retiring garbage off the audio thread.
+
+use super::*;
+
+impl AudioEngine {
+    pub(super) fn drain_commands(&mut self) {
+        while let Ok(cmd) = self.cmd_rx.pop() {
+            match cmd {
+                Command::NoteOn {
+                    track_id,
+                    pitch,
+                    velocity,
+                } => {
+                    self.mixer
+                        .note_on(track_id, pitch, velocity, NoteSource::Live, None);
+                }
+                Command::NoteOff { track_id, pitch } => {
+                    self.mixer.note_off(track_id, pitch, NoteSource::Live, None);
+                }
+                Command::AllNotesOff => {
+                    self.midi_held.fill([0; MIDI_SOURCES]);
+                    self.live_damper.fill(0);
+                    self.mixer.all_notes_off();
+                }
+                Command::SetPlaying(playing) => {
+                    self.mixer.metronome.cancel_count_in();
+                    self.sequencer.set_playing(playing, &mut self.mixer);
+                    // Start automation/modulation on the play/seek frame, not
+                    // at whatever remainder an idle host buffer left.
+                    self.mixer.control_frames_left = 0;
+                }
+                Command::SetPlayingAcknowledged {
+                    playing,
+                    generation,
+                } => {
+                    self.mixer.metronome.cancel_count_in();
+                    self.sequencer.set_playing(playing, &mut self.mixer);
+                    self.sequencer.acknowledge_transport(generation);
+                    self.mixer.control_frames_left = 0;
+                }
+                Command::SetMetronome { enabled, gain } => {
+                    self.mixer.metronome.set_params(enabled, gain);
+                }
+                Command::StartCountIn { beats } => {
+                    if beats == 0 {
+                        self.sequencer.set_playing(true, &mut self.mixer);
+                    } else {
+                        self.sequencer.set_playing(false, &mut self.mixer);
+                        self.mixer.metronome.start_count_in(
+                            beats,
+                            self.sequencer.bpm(),
+                            self.mixer.signature.at(self.sequencer.playhead_tick()),
+                        );
+                    }
+                }
+                Command::CancelCountIn => {
+                    self.mixer.metronome.cancel_count_in();
+                }
+                Command::StopAndRewind { generation } => {
+                    self.mixer.metronome.cancel_count_in();
+                    self.sequencer.stop_and_rewind(generation, &mut self.mixer);
+                    self.mixer.reset_compensation();
+                    self.mixer.control_frames_left = 0;
+                }
+                Command::SeekTick { tick, generation } => {
+                    self.sequencer.seek_tick(tick, generation, &mut self.mixer);
+                    self.mixer.reset_compensation();
+                    self.mixer.control_frames_left = 0;
+                }
+                Command::SetBpm(bpm) => {
+                    self.sequencer.set_bpm(bpm);
+                    self.mixer
+                        .sync_note_fx_tempo(self.sample_rate, self.sequencer.bpm());
+                }
+                Command::SwapTempoMap(tempo_map) => {
+                    let old = self.sequencer.swap_tempo_map(tempo_map);
+                    self.retire_garbage(Garbage::TempoMap(old));
+                    self.mixer
+                        .sync_note_fx_tempo(self.sample_rate, self.sequencer.bpm());
+                }
+                Command::SwapSignatureMap(signature) => {
+                    let old = std::mem::replace(&mut self.mixer.signature, signature);
+                    self.retire_garbage(Garbage::SignatureMap(old));
+                }
+                Command::SetLoopEnabled(enabled) => {
+                    self.sequencer.set_loop_enabled(enabled);
+                }
+                Command::SetLoopRange {
+                    start_tick,
+                    end_tick,
+                } => {
+                    self.sequencer.set_loop_range(start_tick, end_tick);
+                }
+                Command::SetMasterVolume(vol) => {
+                    if vol.is_finite() {
+                        self.target_master_gain = vol.clamp(0.0, 1.5);
+                    }
+                }
+                Command::UpsertTrack {
+                    track_id,
+                    frozen,
+                    patch,
+                    volume,
+                    pan,
+                    muted,
+                    solo,
+                    filter,
+                } => {
+                    self.mixer.upsert_track(TrackParams {
+                        track_id,
+                        frozen,
+                        patch,
+                        volume,
+                        pan,
+                        muted,
+                        solo,
+                        filter,
+                    });
+                }
+                Command::SetTrackRouting {
+                    track_id,
+                    kind,
+                    output_bus,
+                    sends,
+                } => {
+                    self.mixer.set_routing(track_id, kind, output_bus, *sends);
+                    self.retire_garbage(Garbage::Sends(sends));
+                }
+                Command::RemoveTrack { track_id } => {
+                    if let Some(slot_idx) = self
+                        .mixer
+                        .channels
+                        .iter()
+                        .position(|slot| slot.in_use && slot.track_id == track_id)
+                    {
+                        self.release_live_slot(slot_idx);
+                    }
+                    self.mixer.remove_track(track_id);
+                    let (old_inst, old_fx) = self.mixer.clap_rack.take_track(track_id);
+                    for node in old_inst.into_iter().chain(old_fx.into_iter().flatten()) {
+                        self.retire_clap_garbage(ClapPluginGarbage::Node(node));
+                    }
+                }
+                Command::SetTrackVolume { track_id, volume } => {
+                    if let Some(slot) = self.mixer.find_slot_mut(track_id) {
+                        slot.volume = sanitize_volume(volume);
+                    }
+                }
+                Command::SetTrackPan { track_id, pan } => {
+                    if let Some(slot) = self.mixer.find_slot_mut(track_id) {
+                        slot.pan = sanitize_pan(pan);
+                    }
+                }
+                Command::SetTrackMute { track_id, muted } => {
+                    if let Some(slot) = self.mixer.find_slot_mut(track_id) {
+                        slot.muted = muted;
+                    }
+                }
+                Command::SetTrackSolo { track_id, solo } => {
+                    if let Some(slot) = self.mixer.find_slot_mut(track_id) {
+                        slot.solo = solo;
+                    }
+                }
+                Command::SetTrackMidiInput {
+                    track_id,
+                    port_mask,
+                    channel,
+                } => {
+                    if let Some(slot) = self.mixer.find_slot_mut(track_id) {
+                        slot.midi_in_port_mask = port_mask;
+                        slot.midi_in_channel = channel.map(|channel| channel.min(15));
+                    }
+                }
+                Command::SetTrackMidiOutput {
+                    track_id,
+                    port_index,
+                    channel,
+                } => {
+                    if let Some(slot) = self.mixer.find_slot_mut(track_id) {
+                        slot.midi_out_port = port_index.filter(|port| *port < 8);
+                        slot.midi_out_channel = channel.min(15);
+                    }
+                    // The track's MIDI channel also addresses its CLAP
+                    // instrument (multi-timbral plug-ins listen per channel).
+                    self.mixer
+                        .clap_rack
+                        .set_instrument_midi_channel(track_id, channel.min(15));
+                }
+                Command::SetTrackMidiArmed { track_id, armed } => {
+                    self.explicit_midi_arming = true;
+                    if let Some(index) = self
+                        .mixer
+                        .channels
+                        .iter()
+                        .position(|slot| slot.in_use && slot.track_id == track_id)
+                    {
+                        if self.mixer.channels[index].midi_armed && !armed {
+                            self.release_live_slot(index);
+                        }
+                        self.mixer.channels[index].midi_armed = armed;
+                    }
+                }
+                Command::SetConsumedMidiCcs { mask_by_channel } => {
+                    self.consumed_midi_ccs = *mask_by_channel;
+                    self.retire_garbage(Garbage::MidiCcMask(mask_by_channel));
+                }
+                Command::SetTrackWaveform { track_id, waveform } => {
+                    if let Some(slot) = self.mixer.find_slot_mut(track_id) {
+                        slot.synth.set_waveform(waveform);
+                    }
+                }
+                Command::SetTrackAdsr { track_id, adsr } => {
+                    if let Some(slot) = self.mixer.find_slot_mut(track_id) {
+                        slot.synth.set_adsr(adsr);
+                    }
+                }
+                Command::SetTrackGain { track_id, gain } => {
+                    if let Some(slot) = self.mixer.find_slot_mut(track_id) {
+                        slot.synth.set_voice_gain(gain);
+                    }
+                }
+                Command::SetTrackFilter { track_id, filter } => {
+                    if let Some(slot) = self.mixer.find_slot_mut(track_id) {
+                        slot.filter.set_params(filter);
+                    }
+                }
+                Command::SetTrackUtility {
+                    track_id,
+                    trim_db,
+                    phase_invert,
+                    stereo_width,
+                } => {
+                    self.mixer
+                        .set_utility(track_id, trim_db, phase_invert, stereo_width);
+                }
+                Command::SetMasterMono(mono) => {
+                    self.master_mono = mono;
+                }
+                Command::SetTrackModulators {
+                    track_id,
+                    modulators,
+                } => {
+                    self.mixer.set_modulators(track_id, &modulators);
+                    self.retire_garbage(Garbage::Modulators(modulators));
+                }
+                Command::SetTrackNoteFx { track_id, note_fx } => {
+                    self.mixer.set_note_fx(track_id, &note_fx);
+                    self.mixer
+                        .sync_note_fx_tempo(self.sample_rate, self.sequencer.bpm());
+                }
+                Command::GrowDelayLine {
+                    slot,
+                    line,
+                    mut buffer,
+                } => {
+                    if let Some(delay) = self
+                        .mixer
+                        .channels
+                        .get_mut(usize::from(slot))
+                        .and_then(|channel| channel.delay_line_mut(line))
+                    {
+                        delay.install_buffer(&mut buffer);
+                    }
+                    // `buffer` now holds the replaced allocation.
+                    self.retire_garbage(Garbage::DelayBuffer(buffer));
+                }
+                Command::SwapSequence(new_seq) => {
+                    let old = self.sequencer.swap_sequence(new_seq, &mut self.mixer);
+                    self.retire_garbage(Garbage::Sequence(old));
+                    // Lanes may have been re-enabled or edited: send every value again.
+                    self.mixer.forget_all_sent_params();
+                }
+                Command::SwapPreparedSequence(mut new_seq) => {
+                    // Swap in place: the box comes back holding the old
+                    // sequence and is retired without freeing here.
+                    self.sequencer
+                        .swap_prepared_sequence(&mut new_seq, &mut self.mixer);
+                    self.retire_garbage(Garbage::PreparedSequence(new_seq));
+                    self.mixer.forget_all_sent_params();
+                    self.mixer.control_frames_left = 0;
+                }
+                Command::SwapAudioClips(new_schedule) => {
+                    let old = std::mem::replace(
+                        &mut self.mixer.audio_clips,
+                        AudioClips::Legacy(new_schedule),
+                    );
+                    self.retire_garbage(old.into_garbage());
+                }
+                Command::SwapPreparedAudioClips(new_schedule) => {
+                    let old = std::mem::replace(
+                        &mut self.mixer.audio_clips,
+                        AudioClips::Prepared(new_schedule),
+                    );
+                    self.retire_garbage(old.into_garbage());
+                }
+                Command::SetReference {
+                    audio,
+                    listen,
+                    gain,
+                } => {
+                    let monitor = &mut self.mixer.reference;
+                    let old = std::mem::replace(&mut monitor.audio, audio);
+                    let same =
+                        matches!((&old, &monitor.audio), (Some(a), Some(b)) if Arc::ptr_eq(a,b));
+                    if !same {
+                        monitor.delay.reset();
+                        monitor.blend = 0.0;
+                    }
+                    monitor.listen = listen && monitor.audio.is_some();
+                    monitor.gain = if gain.is_finite() {
+                        gain.clamp(0.0, 4.0)
+                    } else {
+                        1.0
+                    };
+                    if let Some(old) = old {
+                        self.retire_garbage(Garbage::ReferenceAudio(old));
+                    }
+                }
+                Command::SetPreviewGain(gain) => {
+                    if gain.is_finite() {
+                        self.preview_gain = gain.clamp(0.0, 1.5);
+                    }
+                }
+                Command::PreviewAudio(audio) => {
+                    if let Some(old) = self.preview.take() {
+                        self.retire_garbage(Garbage::PreviewAudio(old));
+                    }
+                    self.preview_active = audio.is_some();
+                    self.preview = audio;
+                    self.preview_pos = 0.0;
+                }
+            }
+        }
+    }
+
+    pub(super) fn drain_clap_commands(&mut self) {
+        // Mounting/retiring a node runs plug-in lifecycle code
+        // (`stop_processing`, first `start_processing`), so a project switch
+        // that queues dozens of swaps must not run them all in one callback.
+        // Past the budget, the swap and everything behind it stay queued in
+        // order for the next callback.
+        let mut swaps = 0_usize;
+        loop {
+            match self.clap_cmd_rx.peek() {
+                Ok(ClapTrackCommand::SetNode { .. }) if swaps >= self.clap_swaps_per_callback => {
+                    break;
+                }
+                Ok(ClapTrackCommand::SetNode { .. }) => swaps += 1,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+            let Ok(cmd) = self.clap_cmd_rx.pop() else {
+                break;
+            };
+            match cmd {
+                ClapTrackCommand::SetNode {
+                    track_id,
+                    role,
+                    node,
+                } => {
+                    let was_instrument = self.mixer.clap_rack.has_active_instrument(track_id);
+                    let replacing = node.is_some();
+                    // Track removal runs on the main command queue and can overtake a queued mount.
+                    // The master bus has no channel slot, but its rack slot always exists.
+                    let result = if node.is_some()
+                        && track_id != daw_core::MASTER_BUS_ID
+                        && self.mixer.find_slot_mut(track_id).is_none()
+                    {
+                        node.map_or(Ok(None), Err)
+                    } else {
+                        self.mixer.clap_rack.swap_node(track_id, role, node)
+                    };
+                    if result.is_ok() && role == ClapPluginRole::Instrument {
+                        let channel = self
+                            .mixer
+                            .find_slot_mut(track_id)
+                            .map_or(0, |slot| slot.midi_out_channel);
+                        self.mixer
+                            .clap_rack
+                            .set_instrument_midi_channel(track_id, channel);
+                        let now_instrument = self.mixer.clap_rack.has_active_instrument(track_id);
+                        if was_instrument != now_instrument || (replacing && now_instrument) {
+                            self.refresh_instrument_notes(track_id, now_instrument);
+                        }
+                    }
+                    if let Ok(Some(retired)) | Err(retired) = result {
+                        self.retire_clap_garbage(ClapPluginGarbage::Node(retired));
+                    }
+                    // A freshly mounted plug-in starts from its saved state: resend automation.
+                    self.mixer.forget_sent_params(track_id);
+                }
+                ClapTrackCommand::SetBypassed {
+                    track_id,
+                    role,
+                    bypassed,
+                } => {
+                    let before = self.mixer.clap_rack.has_active_instrument(track_id);
+                    self.mixer.clap_rack.set_bypassed(track_id, role, bypassed);
+                    let after = self.mixer.clap_rack.has_active_instrument(track_id);
+                    if before != after {
+                        self.refresh_instrument_notes(track_id, after);
+                    }
+                }
+                ClapTrackCommand::SetParam {
+                    track_id,
+                    role,
+                    param_id,
+                    value,
+                } => {
+                    self.mixer
+                        .clap_rack
+                        .queue_param_value(track_id, role, param_id, value);
+                    // A hand edit moved the plug-in away from its lane; the lane wins again.
+                    self.mixer.forget_sent_params(track_id);
+                }
+                ClapTrackCommand::SetSidechain {
+                    track_id,
+                    role,
+                    source_track_id,
+                } => {
+                    if let ClapPluginRole::Effect(index) = role {
+                        self.mixer.clap_rack.set_sidechain_source(
+                            track_id,
+                            usize::from(index),
+                            source_track_id.unwrap_or(0),
+                        );
+                    }
+                }
+                ClapTrackCommand::SetMonitor { feed } => {
+                    if let Some(old) = std::mem::replace(&mut self.mixer.monitor, feed)
+                        && let Err(rtrb::PushError::Full(old)) = self.monitor_garbage_tx.push(old)
+                    {
+                        // Only happens if the UI stops draining; never free on this thread.
+                        self.telemetry.record_leaked_garbage();
+                        std::mem::forget(old);
+                    }
+                }
+                ClapTrackCommand::SetMonitorTrack { track_id } => {
+                    self.mixer.monitor_track = track_id
+                }
+            }
+        }
+    }
+
+    fn refresh_instrument_notes(&mut self, track_id: u64, clap_active: bool) {
+        if clap_active && let Some(track) = self.mixer.find_slot_mut(track_id) {
+            track.synth.release_source(NoteSource::Sequencer);
+        }
+        self.sequencer
+            .restore_track_notes(track_id, &mut self.mixer);
+    }
+
+    pub(super) fn retire_garbage(&mut self, item: Garbage) {
+        if let Err(rtrb::PushError::Full(rejected)) = self.garbage_tx.push(item) {
+            for slot in &mut self.garbage_overflow {
+                if slot.is_none() {
+                    *slot = Some(rejected);
+                    return;
+                }
+            }
+            self.telemetry.record_leaked_garbage();
+            std::mem::forget(rejected);
+        }
+    }
+
+    fn retire_clap_garbage(&mut self, mut item: ClapPluginGarbage) {
+        let ClapPluginGarbage::Node(node) = &mut item;
+        node.stop_processing();
+        if let Err(rtrb::PushError::Full(rejected)) = self.clap_garbage_tx.push(item) {
+            for slot in &mut self.clap_garbage_overflow {
+                if slot.is_none() {
+                    *slot = Some(rejected);
+                    return;
+                }
+            }
+            self.telemetry.record_leaked_garbage();
+            std::mem::forget(rejected);
+        }
+    }
+
+    pub(super) fn flush_garbage_overflow(&mut self) {
+        for slot in &mut self.garbage_overflow {
+            if let Some(garbage) = slot.take()
+                && let Err(rtrb::PushError::Full(rejected)) = self.garbage_tx.push(garbage)
+            {
+                *slot = Some(rejected);
+                break;
+            }
+        }
+        for slot in &mut self.clap_garbage_overflow {
+            if let Some(garbage) = slot.take()
+                && let Err(rtrb::PushError::Full(rejected)) = self.clap_garbage_tx.push(garbage)
+            {
+                *slot = Some(rejected);
+                break;
+            }
+        }
+    }
+}

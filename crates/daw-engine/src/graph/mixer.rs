@@ -1,0 +1,490 @@
+//! Track mixer setup and bookkeeping: slot lifecycle, solo, routing, stem taps,
+//! MIDI-out queues, peaks and voice counts.
+
+use super::*;
+
+impl TrackMixer {
+    pub(super) fn new(
+        sample_rate: u32,
+        midi_out_tx: Producer<MidiOutPacket>,
+        growable: bool,
+        telemetry: Arc<SharedTelemetry>,
+    ) -> Self {
+        let channels = (0..MAX_TRACKS)
+            .map(|_| TrackChannel::new(sample_rate, growable))
+            .collect();
+        Self {
+            channels,
+            returns: (0..MAX_RETURNS)
+                .map(|_| ReturnInput {
+                    track_id: 0,
+                    left: vec![0.0; MAX_BLOCK_FRAMES],
+                    right: vec![0.0; MAX_BLOCK_FRAMES],
+                })
+                .collect(),
+            groups: (0..daw_core::MAX_GROUPS)
+                .map(|_| ReturnInput {
+                    track_id: 0,
+                    left: vec![0.0; MAX_BLOCK_FRAMES],
+                    right: vec![0.0; MAX_BLOCK_FRAMES],
+                })
+                .collect(),
+            sc_scratch_l: vec![0.0; MAX_BLOCK_FRAMES],
+            send_scratch_l: vec![0.0; MAX_BLOCK_FRAMES],
+            send_scratch_r: vec![0.0; MAX_BLOCK_FRAMES],
+            sc_scratch_r: vec![0.0; MAX_BLOCK_FRAMES],
+            master_sc_frames: 0,
+            last_render_frames: 0,
+            // Sized for the longest path plus the whole master insert rack;
+            // allocated with the engine, never on the audio callback.
+            master_sc_delays: std::array::from_fn(|_| {
+                CompensationDelay::new(MAX_PATH_LATENCY + MAX_CHAIN_LATENCY)
+            }),
+            master_sc_sources: [0; daw_core::MAX_TRACK_EFFECTS],
+            clap_rack: ClapPluginRack::new(MAX_BLOCK_FRAMES),
+            audio_clips: AudioClips::Prepared(Box::default()),
+            scratch_l: vec![0.0; MAX_BLOCK_FRAMES],
+            scratch_r: vec![0.0; MAX_BLOCK_FRAMES],
+            stem_taps: [0; MAX_TRACKS],
+            stem_tap_count: 0,
+            tap_l: vec![0.0; MAX_BLOCK_FRAMES],
+            tap_r: vec![0.0; MAX_BLOCK_FRAMES],
+            gain_smooth_coeff: compute_gain_smooth_coeff(sample_rate),
+            signature: SignatureMap::new(Default::default(), &[]),
+            // Four latency stages (instrument + group + return + master)
+            // can each contribute up to MAX_CHAIN_LATENCY.
+            reference: ReferenceMonitor::new(),
+            metronome: Metronome::new(sample_rate, MAX_BLOCK_FRAMES, MAX_CHAIN_LATENCY * 4),
+            param_sent: vec![
+                (u64::MAX, 0, 0, f64::NAN);
+                (MAX_TRACKS + 1) * daw_core::MAX_PARAM_LANES
+            ],
+            monitor: None,
+            monitor_track: 0,
+            pending_fx: Box::new([(0, FxOut::new()); MAX_TRACKS]),
+            pending_fx_count: 0,
+            pending_mods: [(
+                0,
+                0.0,
+                [ModTarget {
+                    plugin_uid: 0,
+                    slot: 0,
+                    param_id: 0,
+                    depth: 0.0,
+                }; MAX_MOD_TARGETS],
+                0,
+            ); MAX_TRACKS * MAX_MODULATORS],
+            pending_mods_count: 0,
+            midi_out_tx,
+            control_frames_left: 0,
+            telemetry,
+            scope_scratch: [0.0; SCOPE_SAMPLES],
+            scope_offset: 0,
+        }
+    }
+
+    /// Starts a new outer chunk's scope accumulation (zeroes the buffer).
+    pub(super) fn begin_scope_chunk(&mut self) {
+        self.scope_scratch.fill(0.0);
+        self.scope_offset = 0;
+    }
+
+    /// Publishes the accumulated scope once per outer chunk (silence when
+    /// no selected track rendered during the chunk).
+    pub(super) fn publish_scope_chunk(&mut self) {
+        self.telemetry.publish_scope(&self.scope_scratch[..]);
+        self.scope_offset = 0;
+    }
+
+    /// Records a triggered pitch for the UI's selected-track flash (lock-free).
+    pub(super) fn record_triggered_pitch(&self, track_id: u64, pitch: u8) {
+        if track_id != 0 && track_id == self.telemetry.get_selected_track_id() {
+            self.telemetry.record_triggered_pitch(pitch);
+        }
+    }
+
+    /// Starts a new outer chunk's master-sidechain accumulation: zeroes the
+    /// per-channel `master_sc_*` buffers for this chunk's span and resets
+    /// the sub-slice offset. `render_chunk` appends each sub-slice's
+    /// `sc_tap_*` at the running offset; the master effect loop reads the
+    /// accumulated buffers once the whole chunk has rendered.
+    pub(super) fn begin_master_sidechain_chunk(&mut self, frames: usize) {
+        let frames = frames.min(MAX_BLOCK_FRAMES);
+        for slot in &mut self.channels {
+            slot.master_sc_l[..frames].fill(0.0);
+            slot.master_sc_r[..frames].fill(0.0);
+        }
+        self.master_sc_frames = 0;
+    }
+
+    /// Makes the next automation pass resend every parameter lane.
+    pub(super) fn forget_all_sent_params(&mut self) {
+        for sent in &mut self.param_sent {
+            sent.0 = u64::MAX;
+        }
+    }
+
+    /// Makes the next automation pass resend every parameter lane on `track_id`.
+    pub(super) fn forget_sent_params(&mut self, track_id: u64) {
+        for sent in &mut self.param_sent {
+            if sent.0 == track_id {
+                sent.0 = u64::MAX;
+            }
+        }
+    }
+
+    fn any_solo(&self) -> bool {
+        self.channels
+            .iter()
+            .any(|c| c.in_use && c.solo && !c.is_return)
+    }
+
+    /// Compute the audible slots once per mix slice. Two passes so soloing one
+    /// member of a group never un-mutes its siblings:
+    /// 1. downward from explicitly soloed buses to all their descendants;
+    /// 2. upward from that set through `output_bus` and active sends to the
+    ///    ancestor buses/returns that must render it.
+    ///
+    /// Allocation-free (the set is a `u64` bitmask over channel slots and
+    /// `MAX_TRACKS` is 64), so this can run on the audio control path.
+    pub(super) fn solo_mask(&self) -> u64 {
+        const { assert!(MAX_TRACKS <= u64::BITS as usize) };
+        let slot_of = |track_id: u64| {
+            self.channels
+                .iter()
+                .position(|c| c.in_use && c.track_id == track_id)
+        };
+        let mut audible: u64 = 0;
+        for (index, channel) in self.channels.iter().enumerate().take(64) {
+            if channel.in_use && channel.solo && !channel.is_return {
+                audible |= 1_u64 << index;
+            }
+        }
+        if audible == 0 {
+            return 0;
+        }
+        // Pass 1: a soloed bus brings all of its descendants with it.
+        loop {
+            let before = audible;
+            for (index, channel) in self.channels.iter().enumerate().take(64) {
+                if !channel.in_use || (audible >> index) & 1 == 1 || channel.output_bus == 0 {
+                    continue;
+                }
+                if slot_of(channel.output_bus).is_some_and(|parent| (audible >> parent) & 1 == 1) {
+                    audible |= 1_u64 << index;
+                }
+            }
+            if audible == before {
+                break;
+            }
+        }
+        // Pass 2: every bus/return that carries an audible signal must open,
+        // but opening it must not pull its other children in (pass 1 is over).
+        loop {
+            let before = audible;
+            for (index, channel) in self.channels.iter().enumerate().take(64) {
+                if !channel.in_use || (audible >> index) & 1 == 1 {
+                    continue;
+                }
+                let ancestor_of_audible =
+                    self.channels.iter().enumerate().take(64).any(|(i, other)| {
+                        other.in_use
+                            && (audible >> i) & 1 == 1
+                            && other.output_bus == channel.track_id
+                    });
+                let fed_by_audible = self.channels.iter().enumerate().take(64).any(|(i, other)| {
+                    other.in_use
+                        && (audible >> i) & 1 == 1
+                        && other.sends.iter().enumerate().any(
+                            |(send_index, &(return_id, level, _))| {
+                                return_id == channel.track_id
+                                    && (level > 0.0 || other.auto_sends[send_index].is_some())
+                            },
+                        )
+                });
+                if ancestor_of_audible || fed_by_audible {
+                    audible |= 1_u64 << index;
+                }
+            }
+            if audible == before {
+                break;
+            }
+        }
+        audible
+    }
+
+    pub(super) fn set_routing(
+        &mut self,
+        track_id: u64,
+        kind: daw_core::TrackKind,
+        output_bus: Option<u64>,
+        sends: [(u64, f32, bool); MAX_RETURNS],
+    ) {
+        if let Some(slot) = self.find_slot_mut(track_id) {
+            let is_return = kind == daw_core::TrackKind::Return;
+            let is_group = kind == daw_core::TrackKind::Group;
+            if slot.is_return != is_return || slot.is_group != is_group {
+                slot.synth.hard_reset();
+            }
+            slot.is_return = is_return;
+            slot.is_group = is_group;
+            slot.output_bus = output_bus.unwrap_or(0);
+            for (index, (current, (id, level, pre_fader))) in
+                slot.sends.iter_mut().zip(sends).enumerate()
+            {
+                let level = if level.is_finite() {
+                    level.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if current.0 != id {
+                    // A different bus in this slot starts from silence rather than gliding.
+                    slot.send_current[index] = 0.0;
+                    // Its delay line still holds the previous return's
+                    // re-timing history; replaying it into the new return
+                    // would smear stale samples across the switch.
+                    slot.send_delays[index].reset();
+                }
+                *current = (id, level, pre_fader);
+            }
+        }
+    }
+
+    /// Offline stem renders: replace the master mix with the sum of the
+    /// selected nodes' outputs (empty = normal master render).
+    pub(super) fn set_stem_taps(&mut self, ids: &[u64]) {
+        self.stem_tap_count = 0;
+        for &id in ids {
+            if id == 0
+                || self.stem_tap_count >= MAX_TRACKS
+                || self.stem_taps[..self.stem_tap_count].contains(&id)
+            {
+                continue;
+            }
+            self.stem_taps[self.stem_tap_count] = id;
+            self.stem_tap_count += 1;
+        }
+        // Master inserts (and therefore their sidechain taps) are skipped
+        // during stem renders; do not replay stale taps when they resume.
+        for line in &mut self.master_sc_delays {
+            line.reset();
+        }
+        self.master_sc_sources = [0; daw_core::MAX_TRACK_EFFECTS];
+    }
+
+    pub(super) fn stem_taps_active(&self) -> bool {
+        self.stem_tap_count > 0
+    }
+
+    /// Replaces `left`/`right` with the captured taps for this block.
+    pub(super) fn write_stem_taps(&mut self, left: &mut [f32], right: &mut [f32], frames: usize) {
+        left[..frames].copy_from_slice(&self.tap_l[..frames]);
+        right[..frames].copy_from_slice(&self.tap_r[..frames]);
+    }
+
+    pub(super) fn reset_compensation(&mut self) {
+        for channel in &mut self.channels {
+            channel.reset_delays();
+        }
+        for line in &mut self.master_sc_delays {
+            line.reset();
+        }
+        self.master_sc_sources = [0; daw_core::MAX_TRACK_EFFECTS];
+        self.metronome.clear_delay();
+        self.reference.delay.reset();
+    }
+
+    /// Queues one hardware MIDI message for a track's configured output.
+    /// Frozen tracks emit nothing (their internal playback is suppressed,
+    /// and external gear must not hear notes the DAW is not playing).
+    pub(super) fn queue_midi_out(&mut self, track_id: u64, kind: u8, data1: u8, data2: u8) {
+        let Some(slot) = self
+            .channels
+            .iter()
+            .find(|slot| slot.in_use && slot.track_id == track_id && !slot.frozen)
+        else {
+            return;
+        };
+        let Some(port_index) = slot.midi_out_port else {
+            return;
+        };
+        let channel = slot.midi_out_channel.min(15);
+        let _ = self.midi_out_tx.push(MidiOutPacket {
+            port_index,
+            bytes: [kind | channel, data1.min(127), data2.min(127)],
+            len: 3,
+        });
+    }
+
+    /// Emits the hardware equivalent of one post-NoteFX note.
+    pub(super) fn queue_fx_note_midi_out(&mut self, track_id: u64, note: &FxNote) {
+        if note.on {
+            self.queue_midi_out(track_id, 0x90, note.pitch, note.velocity.max(1));
+        } else {
+            self.queue_midi_out(track_id, 0x80, note.pitch, 0);
+        }
+    }
+
+    pub(super) fn find_slot_mut(&mut self, track_id: u64) -> Option<&mut TrackChannel> {
+        self.channels
+            .iter_mut()
+            .find(|c| c.in_use && c.track_id == track_id)
+    }
+
+    pub(super) fn upsert_track(&mut self, params: TrackParams) {
+        self.upsert_track_with_mode(params, false);
+    }
+
+    pub(super) fn upsert_track_immediate(&mut self, params: TrackParams) {
+        self.upsert_track_with_mode(params, true);
+    }
+
+    fn upsert_track_with_mode(&mut self, params: TrackParams, immediate: bool) {
+        if params.track_id == 0 {
+            return;
+        }
+        if let Some(slot) = self.find_slot_mut(params.track_id) {
+            if slot.frozen != params.frozen {
+                slot.synth.hard_reset();
+                slot.filter.reset();
+                slot.reset_delays();
+                slot.frozen = params.frozen;
+            }
+            if immediate {
+                slot.synth.apply_patch_immediate(params.patch);
+                slot.filter.set_params_immediate(params.filter);
+            } else {
+                slot.synth.apply_patch(params.patch);
+                slot.filter.set_params(params.filter);
+            }
+            slot.volume = sanitize_volume(params.volume);
+            slot.pan = sanitize_pan(params.pan);
+            slot.muted = params.muted;
+            slot.solo = params.solo;
+            return;
+        }
+
+        let any_solo = self.any_solo() || params.solo;
+        if let Some(empty) = self.channels.iter_mut().find(|c| !c.in_use) {
+            empty.activate(params, any_solo, immediate);
+        }
+    }
+
+    pub(super) fn snap_all_gains(&mut self) {
+        let solo_mask = self.solo_mask();
+        let any_solo = solo_mask != 0;
+        for index in 0..self.channels.len() {
+            if self.channels[index].in_use {
+                let audible = solo_mask & (1_u64 << index) != 0;
+                let (gl, gr) = self.channels[index].target_gains(any_solo, audible);
+                let gate = self.channels[index].target_gate(any_solo, audible);
+                let slot = &mut self.channels[index];
+                slot.current_gain_l = gl;
+                slot.current_gain_r = gr;
+                slot.current_gate = gate;
+                // Offline renders start from snapped send levels, not a
+                // slow ramp from whatever the live engine last smoothed to.
+                for i in 0..MAX_RETURNS {
+                    slot.send_current[i] = slot.auto_sends[i].unwrap_or(slot.sends[i].1);
+                }
+            }
+        }
+    }
+
+    pub(super) fn remove_track(&mut self, track_id: u64) {
+        // Release note-FX-held pitches first: the synth reset below covers
+        // synth voices, but CLAP-held notes need explicit offs queued.
+        let mut fx_out = FxOut::new();
+        if let Some(slot) = self.find_slot_mut(track_id) {
+            slot.synth.hard_reset();
+            slot.filter.reset();
+            if slot.note_fx.has_enabled() {
+                slot.note_fx.release_all(&mut fx_out);
+            }
+            // Clear slot-reuse state so the next track upserted here starts
+            // clean (activate also resets, belt and braces).
+            slot.modulators = [None; MAX_MODULATORS];
+            slot.mod_runtime = [ModRuntime::default(); MAX_MODULATORS];
+            slot.note_fx = TrackNoteFxChain::new(slot.sample_rate);
+            slot.last_chunk_peak = 0.0;
+            slot.util_trim_target = 1.0;
+            slot.util_trim_current = 1.0;
+            slot.util_phase_target = 1.0;
+            slot.util_phase_current = 1.0;
+            slot.util_width_target = 1.0;
+            slot.util_width_current = 1.0;
+            slot.in_use = false;
+            slot.track_id = 0;
+            slot.block_peak_l = 0.0;
+            slot.block_peak_r = 0.0;
+        }
+        if fx_out.len > 0 && self.clap_rack.has_active_instrument(track_id) {
+            for note in fx_out.iter().filter(|note| !note.on) {
+                self.clap_rack
+                    .queue_note_off(track_id, 0, note.pitch, note.note_id);
+            }
+        }
+    }
+
+    pub(super) fn all_notes_off(&mut self) {
+        for index in 0..self.channels.len() {
+            if self.channels[index].in_use && self.channels[index].midi_out_port.is_some() {
+                let track_id = self.channels[index].track_id;
+                self.queue_midi_out(track_id, 0xB0, 123, 0);
+            }
+        }
+        for index in 0..self.channels.len() {
+            if !self.channels[index].in_use {
+                continue;
+            }
+            let track_id = self.channels[index].track_id;
+            self.channels[index].synth.all_notes_off();
+            // Held/arpeggiated pitches must not re-sound after the panic.
+            let mut out = FxOut::new();
+            self.channels[index].note_fx.release_all(&mut out);
+            for note in out.iter() {
+                self.channels[index]
+                    .synth
+                    .note_off(note.pitch, note.source, note.note_id);
+            }
+            if self.clap_rack.has_active_instrument(track_id) {
+                for note in out.iter().filter(|note| !note.on) {
+                    self.clap_rack
+                        .queue_note_off(track_id, 0, note.pitch, note.note_id);
+                }
+            }
+        }
+        self.clap_rack.queue_all_notes_off();
+    }
+
+    pub(super) fn reset_block_peaks(&mut self) {
+        for slot in &mut self.channels {
+            slot.block_peak_l = 0.0;
+            slot.block_peak_r = 0.0;
+        }
+    }
+
+    pub(super) fn collect_track_peaks(&self, out: &mut [TrackPeakSnapshot; MAX_TRACKS]) {
+        // Keep a 1-to-1 mapping with `self.channels` indices so removing an earlier
+        // track never shifts later tracks into different `SharedTelemetry` atomic slots.
+        for (idx, slot) in self.channels.iter().enumerate().take(MAX_TRACKS) {
+            out[idx] = if slot.in_use {
+                TrackPeakSnapshot {
+                    track_id: slot.track_id,
+                    peak_left: slot.block_peak_l,
+                    peak_right: slot.block_peak_r,
+                }
+            } else {
+                TrackPeakSnapshot::default()
+            };
+        }
+    }
+
+    pub(super) fn active_voice_count(&self) -> u16 {
+        self.channels
+            .iter()
+            .filter(|c| c.in_use)
+            .map(|c| u16::from(c.synth.active_voice_count()))
+            .sum()
+    }
+}
