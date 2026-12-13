@@ -11990,6 +11990,62 @@ mod tests {
         assert_eq!(ids.len(), clean.tracks.len());
         assert!(ids.iter().all(|&id| id > 0));
     }
+
+    #[test]
+    fn crafted_out_of_bounds_automation_slot_resolves_within_effect_bounds() {
+        let mut base = Project::demo_4bar();
+        let tid = base.tracks[0].id;
+        base.track_mut(tid)
+            .unwrap()
+            .clap_effects
+            .push(ClapPluginConfig {
+                bundle_path: crate::BUILTIN_CLAP_BUNDLE.to_owned(),
+                plugin_id: crate::BUILTIN_DELAY_ID.to_owned(),
+                plugin_name: "OverDAW Delay".to_owned(),
+                uid: 42,
+                ..Default::default()
+            });
+        base.track_mut(tid)
+            .unwrap()
+            .param_automation
+            .push(ParamLane {
+                slot: 255,
+                plugin_uid: 42,
+                param_id: 0,
+                lane: AutomationLane {
+                    enabled: true,
+                    points: vec![AutomationPoint {
+                        tick: 0,
+                        value: 0.5,
+                        curve: 0.0,
+                    }],
+                },
+                ..Default::default()
+            });
+        base.track_mut(tid)
+            .unwrap()
+            .param_automation
+            .push(ParamLane {
+                slot: 255,
+                plugin_uid: 0,
+                param_id: 1,
+                lane: AutomationLane {
+                    enabled: true,
+                    points: vec![AutomationPoint {
+                        tick: 0,
+                        value: 0.25,
+                        curve: 0.0,
+                    }],
+                },
+                ..Default::default()
+            });
+        let json = base.to_json_pretty().unwrap();
+        let (loaded, _notes) = Project::from_json_with_report(&json).unwrap();
+        let lanes = &loaded.track(tid).unwrap().param_automation;
+        assert_eq!(lanes.len(), 1);
+        assert_eq!(lanes[0].slot, 1);
+        assert_eq!(lanes[0].plugin_uid, 42);
+    }
     #[test]
     fn state_blob_serializes_as_base64_string() {
         for len in [0_usize, 1, 2, 3, 1024] {

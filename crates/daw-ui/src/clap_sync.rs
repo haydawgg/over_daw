@@ -78,7 +78,26 @@ impl DawApp {
     }
 
     pub(crate) fn service_clap_instances(&mut self) {
-        let (Some(host), Some(ch)) = (&self.audio_host, &mut self.channels) else {
+        let Some(sample_rate) = self.audio_host.as_ref().map(|host| host.sample_rate) else {
+            return;
+        };
+        self.service_clap_instances_at_rate_with(
+            sample_rate,
+            &mut daw_engine::clap_host::ClapAudioNode::isolate,
+        );
+    }
+
+    pub(crate) fn service_clap_instances_at_rate_with(
+        &mut self,
+        sample_rate: u32,
+        isolate_fn: &mut impl FnMut(
+            &mut daw_engine::clap_host::ClapAudioNode,
+            &Path,
+            u32,
+            Option<Vec<u8>>,
+        ) -> Result<(), String>,
+    ) {
+        let Some(ch) = &mut self.channels else {
             return;
         };
         let mut state_dirty = false;
@@ -119,6 +138,7 @@ impl DawApp {
         }
 
         let mut remaining = Vec::new();
+        let mut restart_error: Option<String> = None;
         for (slot, mut loaded) in std::mem::take(&mut self.clap.inactive) {
             let Some(record) = self.clap.mounted.get_mut(&slot) else {
                 continue;
@@ -136,9 +156,37 @@ impl DawApp {
                 remaining.push((slot, loaded));
                 continue;
             }
-            match loaded.reactivate(host.sample_rate, MAX_BLOCK_FRAMES) {
+            let bypassed = record.config.bypassed;
+            let isolated = record.config.isolated;
+            let bundle_path = record.config.bundle_path.clone();
+            let plugin_id = record.config.plugin_id.clone();
+            let plugin_name = record.config.plugin_name.clone();
+            let sidechain_track_id = record.config.sidechain_track_id;
+            match loaded.reactivate(sample_rate, MAX_BLOCK_FRAMES) {
                 Ok(mut node) => {
-                    node.set_bypassed(record.config.bypassed);
+                    node.set_bypassed(bypassed);
+                    if isolated {
+                        let child_state = loaded.save_state().ok();
+                        if let Err(msg) = isolate_node_with(
+                            &mut node,
+                            &bundle_path,
+                            &plugin_name,
+                            sample_rate,
+                            child_state,
+                            isolate_fn,
+                        ) {
+                            // Fail closed just like initial mount: never drop an
+                            // isolated plug-in back onto the audio thread.
+                            loaded.deactivate_node(node);
+                            self.clap
+                                .failed_mounts
+                                .insert(slot, (bundle_path, plugin_id));
+                            self.clap.error = Some(msg.clone());
+                            restart_error.get_or_insert(msg);
+                            self.clap.mounted.remove(&slot);
+                            continue;
+                        }
+                    }
                     let id = loaded.instance_id();
                     ch.clap_cmd_tx
                         .push(ClapTrackCommand::SetNode {
@@ -152,7 +200,7 @@ impl DawApp {
                             .push(ClapTrackCommand::SetSidechain {
                                 track_id: slot.0,
                                 role: slot.1,
-                                source_track_id: record.config.sidechain_track_id,
+                                source_track_id: sidechain_track_id,
                             })
                             .expect("reserved a command slot for the sidechain route");
                     }
@@ -160,13 +208,17 @@ impl DawApp {
                     self.clap.instances.insert(id, loaded);
                 }
                 Err(err) => {
-                    self.clap.error =
-                        Some(format!("Could not restart {}: {err}", loaded.plugin_name));
+                    let msg = format!("Could not restart {}: {err}", loaded.plugin_name);
+                    self.clap.error = Some(msg.clone());
+                    restart_error.get_or_insert(msg);
                     self.clap.mounted.remove(&slot);
                 }
             }
         }
         self.clap.inactive = remaining;
+        if let Some(err) = restart_error {
+            self.set_status(err, true, self.last_ui_time);
+        }
         if state_dirty {
             let failures = self.snapshot_clap_states_into_project();
             if !self.poll_snapshot_failed(&failures) {
@@ -448,11 +500,23 @@ impl DawApp {
     }
 
     fn sync_clap_plugins(&mut self, ui_time: Option<f64>, continuation: bool) {
+        let Some(sample_rate) = self.audio_host.as_ref().map(|host| host.sample_rate) else {
+            return;
+        };
+        self.sync_clap_plugins_at_rate(sample_rate, ui_time, continuation);
+    }
+
+    pub(crate) fn sync_clap_plugins_at_rate(
+        &mut self,
+        sample_rate: u32,
+        ui_time: Option<f64>,
+        continuation: bool,
+    ) {
         let mut budget = MountBudget::start(std::time::Instant::now());
         self.drain_clap_garbage();
         self.clap.sync_pending = false;
         self.clap.mount_backlog = false;
-        let (Some(host), Some(ch)) = (&self.audio_host, &mut self.channels) else {
+        let Some(ch) = &mut self.channels else {
             return;
         };
 
@@ -619,7 +683,7 @@ impl DawApp {
                                 plugin_id: cfg.plugin_id.clone(),
                                 plugin_name: cfg.plugin_name.clone(),
                                 instrument: role == ClapPluginRole::Instrument,
-                                sample_rate: host.sample_rate,
+                                sample_rate,
                             },
                         );
                         self.clap.probe_held.insert(key, (probe_key, None));
@@ -674,44 +738,43 @@ impl DawApp {
                 &cfg.plugin_id,
                 &cfg.plugin_name,
                 role,
-                host.sample_rate,
+                sample_rate,
                 MAX_BLOCK_FRAMES,
                 state_opt,
             ) {
                 Ok((mut loaded, mut node)) => {
                     node.set_bypassed(cfg.bypassed);
-                    if cfg.isolated {
-                        // Pass the very same expanded bytes used to instantiate
-                        // the shadow, even when the plug-in rejects state.save.
-                        let child_state = state_opt.map(<[u8]>::to_vec);
-                        if let Err(err) =
-                            node.isolate(Path::new(&cfg.bundle_path), host.sample_rate, child_state)
-                        {
-                            // Isolation was explicitly requested for this
-                            // plug-in: fail closed. Silently running it
-                            // in-process would put untrusted native code
-                            // back on the audio thread — the exact crash
-                            // isolation exists to prevent — so record the
-                            // failure like a load failure and mount nothing.
-                            self.clap
-                                .failed_mounts
-                                .insert(key, (cfg.bundle_path.clone(), cfg.plugin_id.clone()));
-                            first_err.get_or_insert_with(|| {
-                                format!(
-                                    "{}: isolation unavailable ({err}); \
-                                     plug-in not mounted",
-                                    cfg.plugin_name
-                                )
+                    if cfg.isolated
+                        && let Err(msg) = isolate_node_with(
+                            &mut node,
+                            &cfg.bundle_path,
+                            &cfg.plugin_name,
+                            sample_rate,
+                            // Pass the very same expanded bytes used to instantiate
+                            // the shadow, even when the plug-in rejects state.save.
+                            state_opt.map(<[u8]>::to_vec),
+                            &mut daw_engine::clap_host::ClapAudioNode::isolate,
+                        )
+                    {
+                        // Isolation was explicitly requested for this
+                        // plug-in: fail closed. Silently running it
+                        // in-process would put untrusted native code
+                        // back on the audio thread — the exact crash
+                        // isolation exists to prevent — so record the
+                        // failure like a load failure and mount nothing.
+                        loaded.deactivate_node(node);
+                        self.clap
+                            .failed_mounts
+                            .insert(key, (cfg.bundle_path.clone(), cfg.plugin_id.clone()));
+                        first_err.get_or_insert(msg);
+                        if self.clap.mounted.remove(&key).is_some() {
+                            send(ClapTrackCommand::SetNode {
+                                track_id,
+                                role,
+                                node: None,
                             });
-                            if self.clap.mounted.remove(&key).is_some() {
-                                send(ClapTrackCommand::SetNode {
-                                    track_id,
-                                    role,
-                                    node: None,
-                                });
-                            }
-                            continue;
                         }
+                        continue;
                     }
                     let instance_id = loaded.instance_id();
                     let initial_state = loaded
@@ -797,6 +860,25 @@ impl DawApp {
             });
         }
     }
+}
+
+/// Isolates `node` with `initial_state`, formatting a uniform fail-closed
+/// message on error.
+fn isolate_node_with(
+    node: &mut daw_engine::clap_host::ClapAudioNode,
+    bundle_path: &str,
+    plugin_name: &str,
+    sample_rate: u32,
+    initial_state: Option<Vec<u8>>,
+    isolate_fn: &mut impl FnMut(
+        &mut daw_engine::clap_host::ClapAudioNode,
+        &Path,
+        u32,
+        Option<Vec<u8>>,
+    ) -> Result<(), String>,
+) -> Result<(), String> {
+    isolate_fn(node, Path::new(bundle_path), sample_rate, initial_state)
+        .map_err(|err| format!("{plugin_name}: isolation unavailable ({err}); plug-in not mounted"))
 }
 
 /// Per-frame time budget for instantiating/activating plug-ins. The first
@@ -1014,5 +1096,88 @@ mod tests {
             assert!(quick.allow(t0 + std::time::Duration::from_millis(1)));
         }
         assert!(!quick.allow(t0 + MountBudget::LIMIT));
+    }
+
+    fn pump_engine(engine: &mut daw_engine::AudioEngine) {
+        let mut buf = vec![0.0_f32; 128];
+        engine.render_interleaved_f32(&mut buf, 2);
+    }
+
+    fn setup_isolated_restart_app() -> (DawApp, daw_engine::AudioEngine, ClapSlot) {
+        let mut app = DawApp::new();
+        app.project = daw_core::Project::demo_4bar();
+        let track_id = app.project.tracks[0].id;
+        app.project
+            .track_mut(track_id)
+            .unwrap()
+            .clap_effects
+            .push(daw_core::ClapPluginConfig {
+                bundle_path: daw_core::BUILTIN_CLAP_BUNDLE.to_owned(),
+                plugin_id: daw_core::BUILTIN_DELAY_ID.to_owned(),
+                plugin_name: "OverDAW Delay".to_owned(),
+                isolated: true,
+                ..Default::default()
+            });
+        app.project.normalize_plugin_refs();
+        let mut engine = crate::edit::tests::attach_engine(&mut app);
+        app.sync_clap_plugins_at_rate(48_000, None, false);
+        pump_engine(&mut engine);
+        let slot = (track_id, ClapPluginRole::Effect(0));
+        assert!(engine.is_clap_node_isolated(slot.0, slot.1));
+
+        // Simulate the plug-in requesting a live restart (e.g. latency/ports change).
+        let id = app.clap.mounted[&slot].instance_id;
+        app.channels
+            .as_mut()
+            .unwrap()
+            .clap_cmd_tx
+            .push(ClapTrackCommand::SetNode {
+                track_id: slot.0,
+                role: slot.1,
+                node: None,
+            })
+            .unwrap();
+        app.clap.restarting.insert(id, slot);
+        pump_engine(&mut engine);
+        app.drain_clap_garbage();
+        assert_eq!(app.clap.inactive.len(), 1);
+        (app, engine, slot)
+    }
+
+    #[test]
+    fn live_restart_preserves_isolation() {
+        let (mut app, mut engine, slot) = setup_isolated_restart_app();
+        app.service_clap_instances_at_rate_with(
+            48_000,
+            &mut daw_engine::clap_host::ClapAudioNode::isolate,
+        );
+        pump_engine(&mut engine);
+        assert!(
+            engine.is_clap_node_isolated(slot.0, slot.1),
+            "reactivated isolated plug-in must stay out-of-process"
+        );
+        assert!(app.clap.mounted.contains_key(&slot));
+        assert!(!app.clap.failed_mounts.contains_key(&slot));
+    }
+
+    #[test]
+    fn live_restart_fails_closed_when_reisolation_fails() {
+        let (mut app, mut engine, slot) = setup_isolated_restart_app();
+        app.service_clap_instances_at_rate_with(48_000, &mut |_, _, _, _| {
+            Err("host unavailable".to_owned())
+        });
+        pump_engine(&mut engine);
+        assert!(
+            !engine.is_clap_node_isolated(slot.0, slot.1),
+            "nothing may be mounted in-process when isolation fails"
+        );
+        assert!(!app.clap.mounted.contains_key(&slot));
+        assert!(app.clap.failed_mounts.contains_key(&slot));
+        assert!(
+            app.clap
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("isolation unavailable"))
+        );
     }
 }

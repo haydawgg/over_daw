@@ -39,6 +39,9 @@ const MSG_STATE: u8 = 103;
 const MSG_ERROR: u8 = 255;
 const MAX_STRING_BYTES: usize = 1 << 20;
 const MAX_STATE_BYTES: usize = 1 << 26;
+const INIT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const BLOCK_FLAG_PARAM_OUTPUT: u8 = 0x01;
+const BLOCK_FLAG_PROCESS_FAILED: u8 = 0x02;
 
 fn write_u32(out: &mut impl Write, value: u32) -> std::io::Result<()> {
     out.write_all(&value.to_le_bytes())
@@ -226,7 +229,9 @@ pub struct IsolatedBackend {
     client: IsolatedClient,
     pub(crate) state: ChildState,
     child: Arc<Mutex<Option<std::process::Child>>>,
+    process_failed: Arc<AtomicBool>,
     param_output: Arc<AtomicBool>,
+    ring_latency: u32,
     total_latency: u32,
 }
 
@@ -252,9 +257,27 @@ impl IsolatedBackend {
         self.total_latency
     }
 
+    /// Latency added by the in-process ring transport alone (two quanta).
+    #[must_use]
+    pub fn ring_latency(&self) -> u32 {
+        self.ring_latency
+    }
+
     #[must_use]
     pub fn crashed(&self) -> bool {
         self.state.crashed()
+    }
+
+    /// Whether the child plug-in reported a `start_processing` or `process` error.
+    #[must_use]
+    pub fn process_failed(&self) -> bool {
+        self.process_failed.load(Ordering::Acquire)
+    }
+
+    /// Whether the child missed `STALL_AFTER_MISSES` consecutive deadlines (hung).
+    #[must_use]
+    pub fn stalled(&self) -> bool {
+        self.client.stalled()
     }
 
     /// Quanta the child host has completed so far. Tests pace feeding
@@ -335,16 +358,17 @@ impl Drop for IsolatedBackend {
 /// Bridge between the ring transport's host thread and the child pipe.
 /// Runs on the host thread; between block request/response pairs it
 /// services queued control requests (state save/load).
-struct PipeHostProcessor {
-    writer: std::io::BufWriter<std::process::ChildStdin>,
-    reader: std::io::BufReader<std::process::ChildStdout>,
+struct PipeHostProcessor<W: Write + Send + 'static, R: Read + Send + 'static> {
+    writer: std::io::BufWriter<W>,
+    reader: std::io::BufReader<R>,
     control_rx: mpsc::Receiver<ControlRequest>,
     applied_edit: Arc<AtomicU32>,
     crashed: Arc<AtomicBool>,
+    process_failed: Arc<AtomicBool>,
     param_output: Arc<AtomicBool>,
 }
 
-impl PipeHostProcessor {
+impl<W: Write + Send + 'static, R: Read + Send + 'static> PipeHostProcessor<W, R> {
     fn service_control(&mut self) {
         while let Ok(request) = self.control_rx.try_recv() {
             match request {
@@ -397,13 +421,14 @@ impl PipeHostProcessor {
     }
 }
 
-impl HostProcessor for PipeHostProcessor {
+impl<W: Write + Send + 'static, R: Read + Send + 'static> HostProcessor
+    for PipeHostProcessor<W, R>
+{
     fn idle(&mut self) {
         if !self.crashed.load(Ordering::Acquire) {
             self.service_control();
         }
     }
-
     fn process(
         &mut self,
         input_l: &[f32],
@@ -453,8 +478,8 @@ impl HostProcessor for PipeHostProcessor {
             self.crashed.store(true, Ordering::Release);
             return;
         }
-        // Read BLOCK_OUT: tag, seq, out_l, out_r, param_output byte.
-        let read_back = (|| -> std::io::Result<(Vec<f32>, Vec<f32>, bool)> {
+        // Read BLOCK_OUT: tag, seq, out_l, out_r, status flag byte.
+        let read_back = (|| -> std::io::Result<(Vec<f32>, Vec<f32>, u8)> {
             let mut tag = [0_u8; 1];
             self.reader.read_exact(&mut tag)?;
             if tag[0] != MSG_BLOCK_OUT {
@@ -469,10 +494,10 @@ impl HostProcessor for PipeHostProcessor {
             let out_r = bytes_to_f32s(&read_exact_vec(&mut self.reader, bytes)?);
             let mut flag = [0_u8; 1];
             self.reader.read_exact(&mut flag)?;
-            Ok((out_l, out_r, flag[0] != 0))
+            Ok((out_l, out_r, flag[0]))
         })();
         match read_back {
-            Ok((child_l, child_r, param_output)) => {
+            Ok((child_l, child_r, flags)) => {
                 if let Some(edit) = events.iter().rev().find(|event| {
                     event.kind == crate::plugin_isolation::EVENT_PARAM && event.b != 0
                 }) {
@@ -480,8 +505,11 @@ impl HostProcessor for PipeHostProcessor {
                 }
                 output_l.copy_from_slice(&child_l);
                 output_r.copy_from_slice(&child_r);
-                if param_output {
+                if flags & BLOCK_FLAG_PARAM_OUTPUT != 0 {
                     self.param_output.store(true, Ordering::Release);
+                }
+                if flags & BLOCK_FLAG_PROCESS_FAILED != 0 {
+                    self.process_failed.store(true, Ordering::Release);
                 }
             }
             Err(_) => {
@@ -492,9 +520,34 @@ impl HostProcessor for PipeHostProcessor {
     }
 }
 
+fn host_executable_name() -> &'static str {
+    if cfg!(windows) {
+        "overdaw-plugin-host.exe"
+    } else {
+        "overdaw-plugin-host"
+    }
+}
+
+fn resolve_host_executable_from(exe: &Path) -> Option<PathBuf> {
+    let name = host_executable_name();
+    // Side-by-side in packaged builds (`<dir>/overdaw-plugin-host`), or
+    // walking up out of Cargo's test binary layouts (`target/<profile>/deps/`
+    // or `target/<profile>/build/<pkg>/<hash>/out/`) to `target/<profile>/`.
+    for dir in exe.ancestors().skip(1).take(6) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        if dir.file_name().is_some_and(|segment| segment == "target") {
+            break;
+        }
+    }
+    None
+}
+
 /// Locates the `overdaw-plugin-host` executable: `OVERDAW_PLUGIN_HOST_PATH`
-/// override, else next to the current executable (or its parent, for
-/// test binaries under `target/<profile>/deps/`).
+/// override, else next to the current executable or in an enclosing Cargo
+/// profile directory (`target/<profile>/`).
 fn resolve_host_executable() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("OVERDAW_PLUGIN_HOST_PATH")
         && !path.is_empty()
@@ -502,108 +555,153 @@ fn resolve_host_executable() -> Option<PathBuf> {
         return Some(PathBuf::from(path));
     }
     let exe = std::env::current_exe().ok()?;
-    let name = if cfg!(windows) {
-        "overdaw-plugin-host.exe"
-    } else {
-        "overdaw-plugin-host"
-    };
-    let dir = exe.parent()?;
-    // Cargo also runs unit tests from <profile>/build/daw-engine/<hash>/out.
-    // Only test binaries should look this far up for a sibling host.
-    #[cfg(test)]
-    if dir.ends_with("out")
-        && let Some(build) = dir.ancestors().nth(3)
-        && build.ends_with("build")
-    {
-        return Some(build.parent()?.join(name)).filter(|path| path.is_file());
-    }
-    [dir.join(name), dir.parent()?.join(name)]
-        .into_iter()
-        .find(|candidate| candidate.exists())
+    resolve_host_executable_from(&exe)
 }
 
-/// Spawns the child host for one instance, performs the INIT handshake,
-/// and returns the parent-side backend. Blocking (load+activate);
+fn encode_init_message(init: &ChildInit) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(
+        64 + init.bundle_path.len()
+            + init.plugin_id.len()
+            + init.plugin_name.len()
+            + init.state.as_ref().map_or(0, Vec::len),
+    );
+    let _ = bytes.write_all(&[MSG_INIT]);
+    let _ = write_len_prefixed(&mut bytes, init.bundle_path.as_bytes());
+    let _ = write_len_prefixed(&mut bytes, init.plugin_id.as_bytes());
+    let _ = write_len_prefixed(&mut bytes, init.plugin_name.as_bytes());
+    let _ = bytes.write_all(&[role_to_u8(init.role)]);
+    let _ = write_u32(&mut bytes, init.sample_rate);
+    let _ = write_u32(&mut bytes, init.max_frames);
+    let _ = bytes.write_all(&[init.midi_channel]);
+    match &init.state {
+        Some(blob) => {
+            let _ = write_len_prefixed(&mut bytes, blob);
+        }
+        None => {
+            let _ = write_u32(&mut bytes, u32::MAX);
+        }
+    }
+    bytes
+}
+
+fn run_init_handshake<W, R>(
+    mut writer: W,
+    mut reader: R,
+    init_bytes: Vec<u8>,
+    plugin_id: &str,
+    timeout: Duration,
+    on_abort: impl FnOnce(),
+) -> Result<((u32, u32), W, R), String>
+where
+    W: Write + Send + 'static,
+    R: Read + Send + 'static,
+{
+    let plugin_label = plugin_id.to_owned();
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::Builder::new()
+        .name("plugin-host-init".to_owned())
+        .spawn(move || {
+            let result = (|| -> Result<(u32, u32), String> {
+                writer.write_all(&init_bytes).map_err(|e| e.to_string())?;
+                writer.flush().map_err(|e| e.to_string())?;
+                let mut tag = [0_u8; 1];
+                reader.read_exact(&mut tag).map_err(|e| e.to_string())?;
+                if tag[0] == MSG_ERROR {
+                    let msg = read_len_prefixed(&mut reader, MAX_STRING_BYTES).unwrap_or_default();
+                    return Err(format!(
+                        "plug-in host rejected {plugin_label}: {}",
+                        String::from_utf8_lossy(&msg)
+                    ));
+                }
+                if tag[0] != MSG_INIT_OK {
+                    return Err("unexpected plug-in host handshake reply".into());
+                }
+                Ok((
+                    read_u32(&mut reader).map_err(|e| e.to_string())?,
+                    read_u32(&mut reader).map_err(|e| e.to_string())?,
+                ))
+            })();
+            let _ = tx.send(result.map(|values| (values, writer, reader)));
+        })
+        .map_err(|err| format!("could not spawn init handshake thread: {err}"))?;
+
+    match rx.recv_timeout(timeout) {
+        Ok(Ok((values, writer, reader))) => {
+            let _ = handle.join();
+            Ok((values, writer, reader))
+        }
+        Ok(Err(err)) => {
+            on_abort();
+            let _ = handle.join();
+            Err(err)
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            on_abort();
+            // Return without joining: if a hung plug-in spawned a grandchild
+            // inheriting stdout, joining here would re-introduce the UI hang.
+            Err(format!("plug-in host timed out initializing {plugin_id}"))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            on_abort();
+            let _ = handle.join();
+            Err("plug-in host init handshake aborted".to_owned())
+        }
+    }
+}
+
+/// Spawns the child host for one instance, performs a bounded INIT handshake,
+/// and returns the parent-side backend. Blocking (up to `INIT_HANDSHAKE_TIMEOUT`);
 /// call from mount/setup code, never audio.
 pub fn spawn_isolated_node(init: &ChildInit, quantum: usize) -> Result<IsolatedBackend, String> {
     let exe = resolve_host_executable()
         .ok_or_else(|| "overdaw-plugin-host executable not found".to_owned())?;
-    let mut child = std::process::Command::new(&exe)
+    spawn_isolated_node_from(&exe, init, quantum, INIT_HANDSHAKE_TIMEOUT)
+}
+
+fn spawn_isolated_node_from(
+    exe: &Path,
+    init: &ChildInit,
+    quantum: usize,
+    timeout: Duration,
+) -> Result<IsolatedBackend, String> {
+    let mut child = std::process::Command::new(exe)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
         .map_err(|err| format!("could not spawn plug-in host {}: {err}", exe.display()))?;
-    let mut writer = std::io::BufWriter::new(
+    let writer = std::io::BufWriter::new(
         child
             .stdin
             .take()
             .ok_or_else(|| "plug-in host stdin unavailable".to_owned())?,
     );
-    let mut reader = std::io::BufReader::new(
+    let reader = std::io::BufReader::new(
         child
             .stdout
             .take()
             .ok_or_else(|| "plug-in host stdout unavailable".to_owned())?,
     );
     let child_slot = Arc::new(Mutex::new(Some(child)));
-    let kill_on_error = Arc::clone(&child_slot);
-    let handshake = (|| -> Result<(u32, u32), String> {
-        writer.write_all(&[MSG_INIT]).map_err(|e| e.to_string())?;
-        write_len_prefixed(&mut writer, init.bundle_path.as_bytes()).map_err(|e| e.to_string())?;
-        write_len_prefixed(&mut writer, init.plugin_id.as_bytes()).map_err(|e| e.to_string())?;
-        write_len_prefixed(&mut writer, init.plugin_name.as_bytes()).map_err(|e| e.to_string())?;
-        writer
-            .write_all(&[role_to_u8(init.role)])
-            .map_err(|e| e.to_string())?;
-        write_u32(&mut writer, init.sample_rate).map_err(|e| e.to_string())?;
-        write_u32(&mut writer, init.max_frames).map_err(|e| e.to_string())?;
-        writer
-            .write_all(&[init.midi_channel])
-            .map_err(|e| e.to_string())?;
-        match &init.state {
-            Some(blob) => write_len_prefixed(&mut writer, blob).map_err(|e| e.to_string())?,
-            None => write_u32(&mut writer, u32::MAX).map_err(|e| e.to_string())?,
-        }
-        writer.flush().map_err(|e| e.to_string())?;
-        let (latency, tail) = {
-            let mut tag = [0_u8; 1];
-            reader.read_exact(&mut tag).map_err(|e| e.to_string())?;
-            if tag[0] == MSG_ERROR {
-                let msg = read_len_prefixed(&mut reader, MAX_STRING_BYTES).unwrap_or_default();
-                return Err(format!(
-                    "plug-in host rejected {}: {}",
-                    init.plugin_id,
-                    String::from_utf8_lossy(&msg)
-                ));
-            }
-            if tag[0] != MSG_INIT_OK {
-                return Err("unexpected plug-in host handshake reply".into());
-            }
-            (
-                read_u32(&mut reader).map_err(|e| e.to_string())?,
-                read_u32(&mut reader).map_err(|e| e.to_string())?,
-            )
-        };
-        Ok((latency, tail))
-    })();
-    // NOTE: the handshake read is blocking; a child that hangs during
-    // INIT hangs the caller. Mount already gates on the pre-mount
-    // probe, and INIT is a load+activate (no audio), matching the
-    // probe's own risk profile. Accepted for v1.
-    let (plugin_latency, _tail) = match handshake {
-        Ok(values) => values,
-        Err(err) => {
-            if let Ok(mut slot) = kill_on_error.lock()
-                && let Some(mut child) = slot.take()
-            {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            return Err(err);
+    let init_bytes = encode_init_message(init);
+    let kill_child = || {
+        if let Ok(mut slot) = child_slot.lock()
+            && let Some(mut child) = slot.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     };
+    let ((plugin_latency, _tail), writer, reader) = run_init_handshake(
+        writer,
+        reader,
+        init_bytes,
+        &init.plugin_id,
+        timeout,
+        kill_child,
+    )?;
     let (control_tx, control_rx) = mpsc::channel();
     let crashed = Arc::new(AtomicBool::new(false));
+    let process_failed = Arc::new(AtomicBool::new(false));
     let param_output = Arc::new(AtomicBool::new(false));
     let applied_edit = Arc::new(AtomicU32::new(0));
     let processor = PipeHostProcessor {
@@ -612,12 +710,14 @@ pub fn spawn_isolated_node(init: &ChildInit, quantum: usize) -> Result<IsolatedB
         reader,
         control_rx,
         crashed: Arc::clone(&crashed),
+        process_failed: Arc::clone(&process_failed),
         param_output: Arc::clone(&param_output),
     };
     let client =
         crate::plugin_isolation::spawn_in_process_host(processor, init.sample_rate, quantum)
             .map_err(|err| format!("could not start isolation transport: {err}"))?;
-    let total_latency = plugin_latency.saturating_add(client.latency_frames());
+    let ring_latency = client.latency_frames();
+    let total_latency = plugin_latency.saturating_add(ring_latency);
     Ok(IsolatedBackend {
         state: ChildState {
             worker: client.worker(),
@@ -628,7 +728,9 @@ pub fn spawn_isolated_node(init: &ChildInit, quantum: usize) -> Result<IsolatedB
         },
         client,
         child: child_slot,
+        process_failed,
         param_output,
+        ring_latency,
         total_latency,
     })
 }
@@ -812,12 +914,15 @@ pub fn run_child_host() -> i32 {
                     None,
                 );
                 let param_output = node.take_plugin_param_output();
+                let process_failed = node.processing_failed();
+                let flags =
+                    u8::from(param_output) | (u8::from(process_failed) * BLOCK_FLAG_PROCESS_FAILED);
                 let send = (|| -> std::io::Result<()> {
                     output.write_all(&[MSG_BLOCK_OUT])?;
                     write_u64(&mut output, seq)?;
                     output.write_all(&f32s_to_bytes(&out_l))?;
                     output.write_all(&f32s_to_bytes(&out_r))?;
-                    output.write_all(&[u8::from(param_output)])?;
+                    output.write_all(&[flags])?;
                     output.flush()
                 })();
                 if send.is_err() {
@@ -951,5 +1056,138 @@ mod tests {
             },
         );
         assert!(!node.is_bypassed());
+    }
+
+    #[test]
+    fn resolve_host_executable_finds_side_by_side_and_cargo_test_layouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = host_executable_name();
+        let target_dir = dir.path().join("target");
+        let debug_dir = target_dir.join("debug");
+        std::fs::create_dir_all(&debug_dir).unwrap();
+        let host_bin = debug_dir.join(name);
+        std::fs::write(&host_bin, b"").unwrap();
+
+        let side_by_side = debug_dir.join("overdaw.exe");
+        let deps_bin = debug_dir.join("deps").join("daw_engine-abc.exe");
+        let build_out_bin = debug_dir
+            .join("build")
+            .join("daw-engine")
+            .join("hash")
+            .join("out")
+            .join("daw_engine-abc.exe");
+        let triple_out_bin = target_dir
+            .join("x86_64-unknown-linux-gnu")
+            .join("debug")
+            .join("build")
+            .join("daw-engine")
+            .join("hash")
+            .join("out")
+            .join("daw_engine-abc");
+        let triple_host = target_dir
+            .join("x86_64-unknown-linux-gnu")
+            .join("debug")
+            .join(name);
+        std::fs::create_dir_all(triple_host.parent().unwrap()).unwrap();
+        std::fs::write(&triple_host, b"").unwrap();
+
+        assert_eq!(
+            resolve_host_executable_from(&side_by_side),
+            Some(host_bin.clone())
+        );
+        assert_eq!(
+            resolve_host_executable_from(&deps_bin),
+            Some(host_bin.clone())
+        );
+        assert_eq!(resolve_host_executable_from(&build_out_bin), Some(host_bin));
+        assert_eq!(
+            resolve_host_executable_from(&triple_out_bin),
+            Some(triple_host)
+        );
+
+        // Do not climb above `target/` into unrelated parent folders.
+        let decoy = dir.path().join(name);
+        std::fs::write(&decoy, b"").unwrap();
+        let isolated_root = target_dir.join("release").join("deps").join("daw_engine");
+        assert_eq!(resolve_host_executable_from(&isolated_root), None);
+    }
+
+    #[test]
+    fn init_handshake_times_out_and_invokes_abort() {
+        let (req_r, req_w) = std::io::pipe().unwrap();
+        let (resp_r, resp_w) = std::io::pipe().unwrap();
+        let held_req = Arc::new(Mutex::new(Some(req_r)));
+        let held_resp = Arc::new(Mutex::new(Some(resp_w)));
+        let aborted = Arc::new(AtomicBool::new(false));
+        let init = ChildInit {
+            bundle_path: "test.clap".to_owned(),
+            plugin_id: "org.example.hung".to_owned(),
+            plugin_name: "Hung".to_owned(),
+            role: ClapPluginRole::Effect(0),
+            sample_rate: 48_000,
+            max_frames: 256,
+            midi_channel: 0,
+            state: None,
+        };
+        let started = std::time::Instant::now();
+        let err = run_init_handshake(
+            std::io::BufWriter::new(req_w),
+            std::io::BufReader::new(resp_r),
+            encode_init_message(&init),
+            &init.plugin_id,
+            Duration::from_millis(40),
+            || {
+                aborted.store(true, Ordering::Release);
+                *held_resp.lock().unwrap() = None;
+                *held_req.lock().unwrap() = None;
+            },
+        )
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(aborted.load(Ordering::Acquire));
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn block_out_flags_propagate_process_failure_and_param_output() {
+        let (_req_r, req_w) = std::io::pipe().unwrap();
+        let (resp_r, mut resp_w) = std::io::pipe().unwrap();
+        let (_control_tx, control_rx) = mpsc::channel();
+        let crashed = Arc::new(AtomicBool::new(false));
+        let process_failed = Arc::new(AtomicBool::new(false));
+        let param_output = Arc::new(AtomicBool::new(false));
+        let mut processor = PipeHostProcessor {
+            writer: std::io::BufWriter::new(req_w),
+            reader: std::io::BufReader::new(resp_r),
+            control_rx,
+            applied_edit: Arc::new(AtomicU32::new(0)),
+            crashed: Arc::clone(&crashed),
+            process_failed: Arc::clone(&process_failed),
+            param_output: Arc::clone(&param_output),
+        };
+        resp_w.write_all(&[MSG_BLOCK_OUT]).unwrap();
+        write_u64(&mut resp_w, 0).unwrap();
+        resp_w.write_all(&f32s_to_bytes(&[0.25; 4])).unwrap();
+        resp_w.write_all(&f32s_to_bytes(&[-0.25; 4])).unwrap();
+        resp_w
+            .write_all(&[BLOCK_FLAG_PARAM_OUTPUT | BLOCK_FLAG_PROCESS_FAILED])
+            .unwrap();
+        resp_w.flush().unwrap();
+
+        let (mut out_l, mut out_r) = ([0.0_f32; 4], [0.0_f32; 4]);
+        processor.process_sc(
+            &[0.0; 4],
+            &[0.0; 4],
+            &[0.0; 4],
+            &[0.0; 4],
+            &mut out_l,
+            &mut out_r,
+            &[],
+        );
+        assert!(!crashed.load(Ordering::Acquire));
+        assert!(process_failed.load(Ordering::Acquire));
+        assert!(param_output.load(Ordering::Acquire));
+        assert_eq!(out_l, [0.25; 4]);
+        assert_eq!(out_r, [-0.25; 4]);
     }
 }

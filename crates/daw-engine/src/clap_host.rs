@@ -604,7 +604,7 @@ pub struct OverDawSharedHandler {
     callback_requested: AtomicBool,
     flush_requested: AtomicBool,
     params_applied: AtomicBool,
-    child_state: OnceLock<crate::child_host::ChildState>,
+    child_state: std::sync::Mutex<Option<crate::child_host::ChildState>>,
     log_warning_or_error_count: AtomicU64,
     audio_ports: OnceLock<Option<PluginAudioPorts>>,
     note_ports: OnceLock<Option<PluginNotePorts>>,
@@ -621,6 +621,27 @@ pub struct OverDawSharedHandler {
 }
 
 impl OverDawSharedHandler {
+    fn child_state(&self) -> Option<crate::child_host::ChildState> {
+        self.child_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_child_state(&self, state: crate::child_host::ChildState) {
+        *self
+            .child_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(state);
+    }
+
+    fn clear_child_state(&self) {
+        *self
+            .child_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
     /// Forgets editor show/hide/close requests left over from a previous editor window.
     fn clear_gui_requests(&self) {
         self.gui_closed.store(false, Ordering::Release);
@@ -1096,8 +1117,8 @@ impl LoadedClapPlugin {
     /// stand in for the child when writing a project or user preset.
     pub fn child_exited(&self) -> bool {
         self.instance.access_shared_handler(|h| {
-            h.child_state
-                .get()
+            h.child_state()
+                .as_ref()
                 .is_some_and(crate::child_host::ChildState::crashed)
         })
     }
@@ -1108,7 +1129,7 @@ impl LoadedClapPlugin {
     pub fn save_state(&mut self) -> Result<Vec<u8>, ClapHostError> {
         if let Some(child) = self
             .instance
-            .access_shared_handler(|h| h.child_state.get().cloned())
+            .access_shared_handler(OverDawSharedHandler::child_state)
         {
             let state = child.save(std::time::Duration::from_millis(250)).ok_or_else(|| {
                 ClapHostError::State(if child.crashed() {
@@ -1147,7 +1168,7 @@ impl LoadedClapPlugin {
         // just the shadow would leave the audible child on the old preset.
         if self
             .instance
-            .access_shared_handler(|h| h.child_state.get().is_some())
+            .access_shared_handler(|h| h.child_state().is_some())
         {
             return Err(ClapHostError::State(
                 "reload the isolated instance".to_owned(),
@@ -1247,8 +1268,7 @@ impl LoadedClapPlugin {
         // A partial quantum is normal during playback. Delay background
         // capture until the child confirms it, but reject forced saves.
         if self.instance.access_shared_handler(|h| {
-            h.child_state
-                .get()
+            h.child_state()
                 .is_some_and(|child| !child.crashed() && child.edit_pending())
         }) {
             return None;
@@ -1293,7 +1313,7 @@ impl LoadedClapPlugin {
         // The native window would edit only the inactive shadow. Keep
         // isolated edits on the generic controls that reach child audio.
         let gui = self.instance.access_shared_handler(|h| {
-            if h.child_state.get().is_some() {
+            if h.child_state().is_some() {
                 return None;
             }
             h.gui.get().copied().flatten()
@@ -1506,6 +1526,10 @@ impl LoadedClapPlugin {
 
     /// Safely stops and deactivates a returned [`ClapAudioNode`] associated with this instance.
     pub fn deactivate_node(&mut self, node: Box<ClapAudioNode>) {
+        if node.is_isolated() {
+            self.instance
+                .access_shared_handler(OverDawSharedHandler::clear_child_state);
+        }
         let stopped = node.into_stopped();
         self.instance.deactivate(stopped);
     }
@@ -1915,7 +1939,13 @@ impl ClapAudioNode {
         if self.bypassed || self.start_failed {
             0
         } else if let Some(backend) = &self.isolated {
-            backend.total_latency() as usize
+            if backend.crashed() {
+                0
+            } else if backend.process_failed() {
+                backend.ring_latency() as usize
+            } else {
+                backend.total_latency() as usize
+            }
         } else {
             self.latency_samples
         }
@@ -1952,8 +1982,7 @@ impl ClapAudioNode {
         };
         let backend = crate::child_host::spawn_isolated_node(&init, 256)?;
         self.processor
-            .access_shared_handler(|h| h.child_state.set(backend.state.clone()))
-            .map_err(|_| "isolated instance requires a fresh mount".to_owned())?;
+            .access_shared_handler(|h| h.set_child_state(backend.state.clone()));
         self.isolated = Some(backend);
         // The child starts unbypassed; sync an already-bypassed node so
         // its first forwarded block starts from the same state.
@@ -1993,12 +2022,15 @@ impl ClapAudioNode {
         }
     }
 
-    /// The child exited or the plug-in failed to start or process.
+    /// The child exited, hung, or the plug-in failed to start or process.
     /// The node is passing audio through (effects) or silent
     /// (instruments) instead of processing.
     #[must_use]
-    pub const fn processing_failed(&self) -> bool {
+    pub fn processing_failed(&self) -> bool {
         self.start_failed
+            || self.isolated.as_ref().is_some_and(|backend| {
+                backend.crashed() || backend.process_failed() || backend.stalled()
+            })
     }
 
     /// Room for an ordinary event (note-on, parameter, modulation, CC),
@@ -3211,6 +3243,14 @@ impl ClapPluginRack {
                 slot.effect_latency(),
             )
         })
+    }
+
+    /// Whether the node currently mounted at `(track_id, role)` runs out-of-process.
+    pub(crate) fn is_node_isolated(&self, track_id: u64, role: ClapPluginRole) -> bool {
+        self.find_slot(track_id)
+            .and_then(|slot| slot.node(role))
+            .and_then(Option::as_ref)
+            .is_some_and(|node| node.is_isolated())
     }
 
     /// Failed-start bitmask for `track_id` (see `ClapTrackSlot::failed_mask`).
@@ -5099,6 +5139,7 @@ pub(crate) mod tests {
         );
 
         // Kill the actual child without setting the parent's crash flag.
+        assert!(!iso.processing_failed());
         iso.isolated.as_ref().expect("backend").simulate_exit();
         let mut out_l = [0.5_f32; 64];
         let mut out_r = [0.5_f32; 64];
@@ -5111,6 +5152,8 @@ pub(crate) mod tests {
             iso.process_block(&[0.25; 64], &[-0.25; 64], &mut out_l, &mut out_r, 64, None);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        // One more block after failure detection exercises the dry-passthrough fallback.
+        iso.process_block(&[0.25; 64], &[-0.25; 64], &mut out_l, &mut out_r, 64, None);
         assert_eq!(out_l, [0.25; 64]);
         assert_eq!(out_r, [-0.25; 64]);
         assert_eq!(iso.latency(), 0);

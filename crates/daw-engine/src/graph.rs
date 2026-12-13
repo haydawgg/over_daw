@@ -1659,6 +1659,9 @@ impl TrackMixer {
                     0 => 0,
                     n => {
                         let fx = usize::from(n - 1);
+                        if fx >= daw_core::MAX_TRACK_EFFECTS {
+                            continue;
+                        }
                         // The insert's main audio is also delayed by the
                         // cumulative sidechain main-path delay in effect
                         // before it, so its automation must read the lane
@@ -1715,6 +1718,9 @@ impl TrackMixer {
                 continue;
             }
             let effect_index = usize::from(param.slot - 1);
+            if effect_index >= daw_core::MAX_TRACK_EFFECTS {
+                continue;
+            }
             let delay = total_latency
                 + self
                     .clap_rack
@@ -3185,6 +3191,12 @@ impl AudioEngine {
     /// passthrough/silence audio from a dead plug-in.
     pub(crate) fn failed_plugin(&self) -> Option<(u64, String)> {
         self.mixer.clap_rack.first_failed_plugin()
+    }
+
+    /// Whether the CLAP node mounted at `(track_id, role)` runs isolated.
+    #[must_use]
+    pub fn is_clap_node_isolated(&self, track_id: u64, role: ClapPluginRole) -> bool {
+        self.mixer.clap_rack.is_node_isolated(track_id, role)
     }
 
     /// Total plug-in latency along the longest path, measured with a
@@ -10466,6 +10478,40 @@ mod tests {
         assert_eq!(*delays.borrow(), vec![148, 74, 111]);
         drop(engine);
         drop(loaded);
+    }
+
+    #[test]
+    fn apply_automation_ignores_out_of_bounds_slot_without_allocating_or_panicking() {
+        use daw_core::{AutomationPoint, ParamAutomation, TrackAutomation};
+
+        let project = Project::demo_4bar();
+        let track_id = project.tracks[0].id;
+        let (mut engine, _ch) = AudioEngine::from_project(48_000, &project);
+        let point = vec![AutomationPoint {
+            tick: 0,
+            value: 0.5,
+            curve: 0.0,
+        }];
+        let bad_param = ParamAutomation {
+            slot: 255,
+            param_id: 1,
+            points: point,
+            ..Default::default()
+        };
+        let lanes = [TrackAutomation {
+            track_id,
+            volume: Vec::new(),
+            pan: Vec::new(),
+            sends: Vec::new(),
+            params: vec![bad_param.clone()],
+        }];
+        let master_params = [bad_param];
+        assert_no_alloc(|| {
+            engine.mixer.apply_automation(&lanes, |delay| delay);
+            engine
+                .mixer
+                .apply_master_automation(&master_params, |delay| delay);
+        });
     }
 
     #[test]
