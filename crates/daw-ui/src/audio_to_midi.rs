@@ -93,12 +93,14 @@ impl Default for AudioToMidiPanel {
             api_endpoint: String::new(),
             stem_drums: true,
             stem_bass: true,
-            stem_guitar: false,
+            stem_guitar: true,
             stem_piano: true,
             stem_other: true,
             stem_vocals: true,
-            onset_threshold: 0.38,
-            frame_threshold: 0.25,
+            onset_threshold: TranscriptionConfig::import_defaults(MidiStemKind::Other)
+                .onset_threshold,
+            frame_threshold: TranscriptionConfig::import_defaults(MidiStemKind::Other)
+                .frame_threshold,
             min_note_secs: 0.05,
             quantize_strength: 0.0,
             quantize_per_instrument: false,
@@ -115,7 +117,7 @@ impl Default for AudioToMidiPanel {
             error: None,
             stage: String::new(),
             progress_fraction: 0.0,
-            mode: TranscriptionMode::default(),
+            mode: TranscriptionMode::SingleInstrument(MidiStemKind::Other),
             prune_out_of_key_bleed: false,
             follow_tempo_drift: false,
             include_muted_audio_stems: false,
@@ -129,7 +131,120 @@ impl Default for AudioToMidiPanel {
 }
 
 impl AudioToMidiPanel {
+    fn draw_source_options(&mut self, ui: &mut egui::Ui) {
+        let previous = self.mode;
+        egui::ComboBox::from_label("Source type")
+                            .selected_text(match self.mode {
+                                TranscriptionMode::SingleInstrument(_) => "Single instrument",
+                                TranscriptionMode::Melody => "Vocals / solo melody",
+                                TranscriptionMode::Drums => "Drums",
+                                TranscriptionMode::SixStemHybrid => {
+                                    "Full song · separate instruments"
+                                }
+                                TranscriptionMode::MuScriptorMultiInstrument => {
+                                    "MuScriptor · experimental"
+                                }
+                            })
+                            .show_ui(ui, |ui| {
+                                let single = match previous {
+                                    TranscriptionMode::SingleInstrument(kind) => kind,
+                                    _ => MidiStemKind::Other,
+                                };
+                                ui.selectable_value(&mut self.mode, TranscriptionMode::SingleInstrument(single), "Single instrument");
+                                ui.selectable_value(&mut self.mode, TranscriptionMode::Melody, "Vocals / solo melody");
+                                ui.selectable_value(&mut self.mode, TranscriptionMode::Drums, "Drums");
+                                ui.selectable_value(
+                                    &mut self.mode,
+                                    TranscriptionMode::SixStemHybrid,
+                                    "Full song · separate instruments",
+                                )
+                                .on_hover_text(
+                                    "Separate a mixed recording into instrument tracks. Use a direct mode for isolated recordings.",
+                                );
+                                if cfg!(any(
+                                    feature = "onnx",
+                                    feature = "cuda",
+                                    feature = "directml",
+                                    feature = "coreml",
+                                    feature = "rocm",
+                                    feature = "migraphx"
+                                )) {
+                                    ui.selectable_value(
+                                        &mut self.mode,
+                                        TranscriptionMode::MuScriptorMultiInstrument,
+                                        "MuScriptor Multi-Instrument — experimental (up to 35 instruments · CC BY-NC 4.0)",
+                                    )
+                                    .on_hover_text(
+                                        "Kyutai × Mirelo × IRCAM 103M transformer (~412 MB download). Transcribes piano, guitars, bass, strings, brass, reeds, choir, synths & drums directly. Non-commercial weights (CC BY-NC 4.0).",
+                                    );
+                                } else {
+                                    ui.label(
+                                        "MuScriptor (requires an ONNX build: --features onnx)",
+                                    );
+                                }
+                            });
+        ui.add_space(6.0);
+        if let TranscriptionMode::SingleInstrument(kind) = &mut self.mode {
+            egui::ComboBox::from_label("Instrument")
+                .selected_text(kind.label())
+                .show_ui(ui, |ui| {
+                    for choice in [
+                        MidiStemKind::Other,
+                        MidiStemKind::Piano,
+                        MidiStemKind::Guitar,
+                        MidiStemKind::Bass,
+                    ] {
+                        ui.selectable_value(kind, choice, choice.label());
+                    }
+                });
+        }
+        let mode = self.mode;
+        if previous != mode {
+            let defaults = TranscriptionConfig::import_defaults(
+                mode.direct_kind().unwrap_or(MidiStemKind::Other),
+            );
+            self.onset_threshold = defaults.onset_threshold;
+            self.frame_threshold = defaults.frame_threshold;
+        }
+        if mode == TranscriptionMode::Melody {
+            ui.label("One voice at a time. Use Single instrument for chords.");
+        }
+        if mode == TranscriptionMode::SixStemHybrid {
+            ui.label(egui::RichText::new("Stems to extract (6-stem)").strong());
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.stem_drums, "Drums");
+                ui.checkbox(&mut self.stem_bass, "Bass");
+                ui.checkbox(&mut self.stem_guitar, "Guitar");
+                ui.checkbox(&mut self.stem_piano, "Piano");
+                ui.checkbox(&mut self.stem_other, "Other / Synth");
+                ui.checkbox(&mut self.stem_vocals, "Vocals");
+            });
+        }
+        if mode == TranscriptionMode::MuScriptorMultiInstrument {
+            ui.label("MuScriptor analyzes the full mix. Non-commercial use only.");
+            return;
+        }
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Transcription").strong());
+
+        ui.add(egui::Slider::new(&mut self.onset_threshold, 0.05..=0.95).text("Onset threshold"));
+        if mode != TranscriptionMode::Drums {
+            ui.add(
+                egui::Slider::new(&mut self.frame_threshold, 0.05..=0.9).text("Frame threshold"),
+            );
+            let min_ms = self.min_note_secs * 1000.0;
+            ui.add(
+                egui::Slider::new(&mut self.min_note_secs, 0.02..=0.5)
+                    .text(format!("Min note length ({min_ms:.0} ms)")),
+            );
+        }
+        ui.small("Raise thresholds to reduce extra notes. Lower them to recover quieter notes.");
+    }
+
     fn enabled_stems(&self) -> Vec<MidiStemKind> {
+        if let Some(kind) = self.mode.direct_kind() {
+            return vec![kind];
+        }
         let mut stems = Vec::new();
         if self.stem_drums {
             stems.push(MidiStemKind::Drums);
@@ -328,7 +443,7 @@ impl DawApp {
         } else {
             self.project.tracks.len()
         };
-        if panel.mode == TranscriptionMode::SixStemHybrid
+        if panel.mode != TranscriptionMode::MuScriptorMultiInstrument
             && existing_count + enabled_stems.len() > daw_core::MAX_TRACKS
         {
             let free = daw_core::MAX_TRACKS.saturating_sub(existing_count);
@@ -342,7 +457,10 @@ impl DawApp {
             self.set_status(message, true, ui_time);
             return;
         }
-        if panel.backend_api && panel.api_endpoint.trim().is_empty() {
+        if panel.mode == TranscriptionMode::SixStemHybrid
+            && panel.backend_api
+            && panel.api_endpoint.trim().is_empty()
+        {
             let message = "Enter the remote stem-separation API endpoint".to_owned();
             self.audio_to_midi.error = Some(message.clone());
             self.set_status(message, true, ui_time);
@@ -359,7 +477,7 @@ impl DawApp {
         } else {
             AudioSource::YouTube(panel.url.clone())
         };
-        let backend = if panel.backend_api {
+        let backend = if panel.mode == TranscriptionMode::SixStemHybrid && panel.backend_api {
             SeparatorBackend::Api {
                 endpoint: panel.api_endpoint.clone(),
             }
@@ -721,7 +839,7 @@ impl DawApp {
             }
             return;
         }
-        let Some(result) = ready else {
+        let Some(mut result) = ready else {
             let message = "the audio-to-MIDI worker stopped unexpectedly".to_owned();
             self.audio_to_midi.error = Some(message.clone());
             self.set_status(message, true, ui_time);
@@ -760,11 +878,26 @@ impl DawApp {
             })
             .collect();
         let any_notes = result.stems.iter().any(|s| !s.notes.is_empty());
-        let enabled: Vec<bool> = result
+        // Keep quiet stems recoverable in review, including the original audio.
+        let loudest = result
             .stems
             .iter()
-            .map(|s| !any_notes || !s.notes.is_empty())
-            .collect();
+            .filter(|s| !s.notes.is_empty())
+            .map(|s| s.profile.rms_db)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let mut enabled = Vec::new();
+        for s in &result.stems {
+            let weak = self.audio_to_midi.mode == TranscriptionMode::SixStemHybrid
+                && !s.notes.is_empty()
+                && s.profile.rms_db < loudest - 30.;
+            if weak {
+                result.warnings.push(format!(
+                    "{} is over 30 dB quieter than the strongest track. Left unchecked for review.",
+                    s.name
+                ));
+            }
+            enabled.push(!any_notes || (!s.notes.is_empty() && !weak));
+        }
         if let Some(target) = clip_target {
             self.audio_to_midi.correction = correction::Editor::new(&result, 0);
             if self.audio_to_midi.correction.is_none() {
@@ -1225,8 +1358,8 @@ impl DawApp {
                     .show(ui, |ui| {
                         ui.label(
                             egui::RichText::new(
-                                "ONNX neural models are disabled in this build — using basic DSP \
-                                 fallback. For studio-quality 6-stem HTDemucs + Basic Pitch, run \
+                                "This build uses local DSP. Enable neural transcription \
+                                 for Basic Pitch, HTDemucs and OaF drums \
                                  with: cargo run -p daw-ui --features onnx (or cuda/rocm on supported GPUs)",
                             )
                             .size(11.5)
@@ -1276,90 +1409,7 @@ impl DawApp {
                             }
                         });
                         ui.add_space(6.0);
-                        egui::ComboBox::from_label("Transcription engine")
-                            .selected_text(match self.audio_to_midi.mode {
-                                TranscriptionMode::SixStemHybrid => {
-                                    "6-Stem HTDemucs + Basic Pitch + OaF Drums (MIT/Apache)"
-                                }
-                                TranscriptionMode::MuScriptorMultiInstrument => {
-                                    "MuScriptor Multi-Instrument — experimental (up to 35 instruments · CC BY-NC 4.0)"
-                                }
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut self.audio_to_midi.mode,
-                                    TranscriptionMode::SixStemHybrid,
-                                    "6-Stem HTDemucs + Basic Pitch + OaF Drums (MIT/Apache)",
-                                )
-                                .on_hover_text(
-                                    "Separates 6 clean audio stems (lets you keep real vocal audio & sample the song's drum kit) + pitch bend.",
-                                );
-                                if cfg!(any(
-                                    feature = "onnx",
-                                    feature = "cuda",
-                                    feature = "directml",
-                                    feature = "coreml",
-                                    feature = "rocm",
-                                    feature = "migraphx"
-                                )) {
-                                    ui.selectable_value(
-                                        &mut self.audio_to_midi.mode,
-                                        TranscriptionMode::MuScriptorMultiInstrument,
-                                        "MuScriptor Multi-Instrument — experimental (up to 35 instruments · CC BY-NC 4.0)",
-                                    )
-                                    .on_hover_text(
-                                        "Kyutai × Mirelo × IRCAM 103M transformer (~412 MB download). Transcribes piano, guitars, bass, strings, brass, reeds, choir, synths & drums directly. Non-commercial weights (CC BY-NC 4.0).",
-                                    );
-                                } else {
-                                    ui.label(
-                                        "MuScriptor (requires an ONNX build: --features onnx)",
-                                    );
-                                }
-                            });
-                        ui.add_space(6.0);
-                        ui.add_enabled_ui(
-                            self.audio_to_midi.mode == TranscriptionMode::SixStemHybrid,
-                            |ui| {
-                        ui.label(egui::RichText::new("Stems to extract (6-stem)").strong());
-                        ui.horizontal_wrapped(|ui| {
-                            ui.checkbox(&mut self.audio_to_midi.stem_drums, "Drums");
-                            ui.checkbox(&mut self.audio_to_midi.stem_bass, "Bass");
-                            ui.checkbox(&mut self.audio_to_midi.stem_guitar, "Guitar");
-                            ui.checkbox(&mut self.audio_to_midi.stem_piano, "Piano");
-                            ui.checkbox(&mut self.audio_to_midi.stem_other, "Other / Synth");
-                            ui.checkbox(&mut self.audio_to_midi.stem_vocals, "Vocals");
-                        });
-                            },
-                        );
-                        if self.audio_to_midi.mode == TranscriptionMode::MuScriptorMultiInstrument {
-                            ui.label(
-                                egui::RichText::new(
-                                    "Stem selection is ignored in MuScriptor mode (it transcribes the full mix).",
-                                )
-                                .small()
-                                .color(crate::theme::palette::TEXT_MUTED),
-                            );
-                        }
-                        ui.add_space(4.0);
-                        ui.label(egui::RichText::new("Transcription & Mix").strong());
-                        ui.add_enabled_ui(
-                            self.audio_to_midi.mode == TranscriptionMode::SixStemHybrid,
-                            |ui| {
-                        ui.add(
-                            egui::Slider::new(&mut self.audio_to_midi.onset_threshold, 0.05..=0.95)
-                                .text("Onset threshold"),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut self.audio_to_midi.frame_threshold, 0.05..=0.9)
-                                .text("Frame threshold"),
-                        );
-                        let min_ms = self.audio_to_midi.min_note_secs * 1000.0;
-                        ui.add(
-                            egui::Slider::new(&mut self.audio_to_midi.min_note_secs, 0.02..=0.5)
-                                .text(format!("Min note length ({min_ms:.0} ms)")),
-                        );
-                            },
-                        );
+                        self.audio_to_midi.draw_source_options(ui);
                         ui.horizontal_wrapped(|ui| {
                             ui.checkbox(
                                 &mut self.audio_to_midi.replace_existing,
@@ -1520,9 +1570,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn direct_source_options_ignore_full_song_checkboxes() {
+        let mut panel = AudioToMidiPanel::default();
+        assert_eq!(panel.enabled_stems(), vec![MidiStemKind::Other]);
+        panel.mode = TranscriptionMode::Melody;
+        assert_eq!(panel.enabled_stems(), vec![MidiStemKind::Vocals]);
+        panel.mode = TranscriptionMode::Drums;
+        assert_eq!(panel.enabled_stems(), vec![MidiStemKind::Drums]);
+        panel.mode = TranscriptionMode::SixStemHybrid;
+        assert_eq!(panel.enabled_stems(), MidiStemKind::ALL);
+    }
+
     #[cfg(not(feature = "onnx"))]
     fn start_panel_import(app: &mut DawApp, path: PathBuf) {
         app.audio_to_midi.set_file_path(path);
+        app.audio_to_midi.mode = TranscriptionMode::SixStemHybrid;
         app.audio_to_midi.stem_bass = false;
         app.audio_to_midi.stem_guitar = false;
         app.audio_to_midi.stem_piano = false;

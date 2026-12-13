@@ -125,6 +125,56 @@ pub fn detect_key(stems: &[StemTranscription]) -> Option<KeyEstimate> {
     })
 }
 
+/// Remove quiet copies only when pitch, attack and release agree. Similar-level
+/// unisons, independently articulated lines and intentional same-stem layers stay.
+pub(super) fn remove_stem_bleed(stems: &mut [StemTranscription]) -> usize {
+    let mut removed = 0;
+    for index in 0..stems.len() {
+        let (before, rest) = stems.split_at_mut(index);
+        let (stem, after) = rest.split_first_mut().unwrap();
+        if stem.is_drum {
+            continue;
+        }
+        let count = stem.notes.len();
+        stem.notes.retain(|n| {
+            !before.iter().chain(after.iter()).any(|other| {
+                if other.is_drum
+                    || other.kind == stem.kind
+                    || other.profile.rms_db < stem.profile.rms_db + 9.0
+                {
+                    return false;
+                }
+                let start = other
+                    .notes
+                    .partition_point(|m| m.start_secs < n.start_secs - 0.035);
+                other.notes[start..]
+                    .iter()
+                    .take_while(|m| m.start_secs <= n.start_secs + 0.035)
+                    .any(|m| {
+                        n.pitch == m.pitch
+                            && (n.end_secs - m.end_secs).abs() <= 0.08
+                            && (other.profile.rms_db >= stem.profile.rms_db + 18.0
+                                || n.velocity <= m.velocity)
+                    })
+            })
+        });
+        if count != stem.notes.len() {
+            // Keep reset events at retained note ends, never a removed note's bend.
+            stem.control_events.retain(|&(time, kind, value)| {
+                if kind != daw_core::MidiControlKind::PitchBend {
+                    return true;
+                }
+                let stop = stem.notes.partition_point(|n| n.start_secs <= time);
+                stop > 0
+                    && (time < stem.notes[stop - 1].end_secs
+                        || (value == 0 && time == stem.notes[stop - 1].end_secs))
+            });
+            removed += count - stem.notes.len();
+        }
+    }
+    removed
+}
+
 /// Softly prunes isolated, short, low-velocity out-of-key bleed glitches while keeping real
 /// chromatic passing notes and intentional blue notes intact.
 pub fn cleanup_melodic_notes(
@@ -434,6 +484,21 @@ mod tests {
             audio_stem_path: None,
             extracted_drum_kit: None,
         }
+    }
+
+    #[test]
+    fn bleed_filter_preserves_unisons_and_distinct_attacks() {
+        let line = vec![note(60, 90, 0., 0.5)];
+        let mut tracks = vec![
+            stem(StemKind::Piano, line.clone()),
+            stem(StemKind::Guitar, line.clone()),
+            stem(StemKind::Vocals, line),
+        ];
+        tracks[2].profile.rms_db -= 12.;
+        tracks[2].notes.push(note(60, 50, 0.1, 0.5));
+        assert_eq!(remove_stem_bleed(&mut tracks), 1);
+        assert!(tracks.iter().all(|s| s.notes.len() == 1));
+        assert_eq!(tracks[2].notes[0].start_secs, 0.1);
     }
 
     #[test]

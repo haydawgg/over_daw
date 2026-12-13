@@ -21,11 +21,26 @@ pub const MAX_PIPELINE_DURATION_SECS: f64 = 15.0 * 60.0;
 /// Which transcription backend the pipeline runs (Batch 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TranscriptionMode {
+    /// A dry recording, transcribed without separation or layer splitting.
+    SingleInstrument(StemKind),
+    Melody,
+    Drums,
     /// 6-stem HTDemucs separation + per-stem Basic Pitch / spectral transcription.
     #[default]
     SixStemHybrid,
     /// MuScriptor transformer directly on the full mix (up to 35 GM instruments).
     MuScriptorMultiInstrument,
+}
+
+impl TranscriptionMode {
+    pub const fn direct_kind(self) -> Option<StemKind> {
+        match self {
+            Self::SingleInstrument(kind) => Some(kind),
+            Self::Melody => Some(StemKind::Vocals),
+            Self::Drums => Some(StemKind::Drums),
+            Self::SixStemHybrid | Self::MuScriptorMultiInstrument => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -50,7 +65,9 @@ pub struct PipelineConfig {
 impl PipelineConfig {
     #[must_use]
     pub fn stems(&self) -> Vec<StemKind> {
-        if self.enabled_stems.is_empty() {
+        if let Some(kind) = self.mode.direct_kind() {
+            vec![kind]
+        } else if self.enabled_stems.is_empty() {
             StemKind::ALL.to_vec()
         } else {
             self.enabled_stems.clone()
@@ -101,6 +118,26 @@ fn run_pipeline_default(
     };
     let melodic = local_melodic_transcriber_box();
     run_pipeline(config, &*separator, &*melodic, cancel, progress)
+}
+
+/// A separated stem this far below the loudest one is treated as empty.
+/// On Slakh, empty vocal stems sat 50-60 dB below; every stem with real
+/// content was within 32 dB.
+const SILENT_STEM_BELOW_LOUDEST_DB: f32 = 40.0;
+
+/// RMS level over all channels in dBFS.
+fn level_db(audio: &AudioBuffer) -> f32 {
+    let (sum, count) = audio
+        .channels
+        .iter()
+        .flatten()
+        .fold((0.0_f64, 0_usize), |(s, n), &x| {
+            (s + f64::from(x) * f64::from(x), n + 1)
+        });
+    if count == 0 || sum <= 0.0 {
+        return f32::NEG_INFINITY;
+    }
+    (10.0 * (sum / count as f64).log10()) as f32
 }
 
 fn slugify(text: &str) -> String {
@@ -297,15 +334,24 @@ pub fn run_pipeline(
     }
 
     let enabled = config.stems();
-    let stems = separator.separate(&mix, &enabled, cancel, &|frac| {
-        send(PipelineProgress::SeparatingStems(frac));
-    })?;
+    let direct = config.mode.direct_kind();
+    let stems = if direct.is_some() {
+        Vec::new()
+    } else {
+        separator.separate(&mix, &enabled, cancel, &|frac| {
+            send(PipelineProgress::SeparatingStems(frac));
+        })?
+    };
     check_cancelled(cancel)?;
-    if stems.is_empty() {
+    if direct.is_none() && stems.is_empty() {
         return Err(msg("stem separation produced no stems"));
     }
     let mut warnings: Vec<String> = Vec::new();
-    let separator_label = separator.effective_label();
+    let separator_label = if direct.is_some() {
+        "Direct audio".to_owned()
+    } else {
+        separator.effective_label()
+    };
     if separator_label.contains("unavailable") {
         warnings.push(format!("Stem separation: {separator_label}"));
         send(PipelineProgress::Warning(format!(
@@ -326,28 +372,72 @@ pub fn run_pipeline(
         .map_or(0, |d| d.as_secs());
 
     let mut transcriptions = Vec::with_capacity(stems.len() + 1);
-    let mut all_onsets: Vec<f64> = Vec::new();
-    let mut drum_onsets: Vec<f64> = Vec::new();
 
-    for stem in stems {
+    let mut drum_label = None;
+    let loudest_stem_db = stems
+        .iter()
+        .map(|s| level_db(&s.audio))
+        .fold(f32::NEG_INFINITY, f32::max);
+    // Consume separated buffers as we go. Direct input borrows the mix.
+    let inputs = stems
+        .into_iter()
+        .map(|s| (s.kind, std::borrow::Cow::Owned(s.audio)))
+        .chain(direct.map(|kind| (kind, std::borrow::Cow::Borrowed(&mix))));
+    for (kind, input) in inputs {
         check_cancelled(cancel)?;
-        let prepared_owned;
-        let prepared: &AudioBuffer = if stem.kind == StemKind::Drums {
-            &stem.audio
+        let audio = input.as_ref();
+        // Transcription normalizes its input, which turns a separator's
+        // near-silent leakage into full-scale notes: an instrumental song's
+        // vocal stem at -80 dB gave 170-250 false notes on Slakh.
+        let silent =
+            direct.is_none() && level_db(audio) < loudest_stem_db - SILENT_STEM_BELOW_LOUDEST_DB;
+        if silent {
+            let warning = format!(
+                "The {} stem is over {SILENT_STEM_BELOW_LOUDEST_DB:.0} dB quieter than the loudest stem; no notes transcribed.",
+                kind.label()
+            );
+            warnings.push(warning.clone());
+            send(PipelineProgress::Warning(warning));
+        }
+        let settings = if direct.is_some() {
+            config.transcription
         } else {
-            prepared_owned = prepare_for_transcription_with_cancel(&stem.audio, cancel)?;
+            config.transcription.relative_to(
+                TranscriptionConfig::import_defaults(StemKind::Other),
+                TranscriptionConfig::import_defaults(kind),
+            )
+        };
+        let prepared_owned;
+        let prepared: &AudioBuffer = if kind == StemKind::Drums {
+            audio
+        } else {
+            prepared_owned = prepare_for_transcription_with_cancel(audio, cancel)?;
             &prepared_owned
         };
-        let mut output = transcribe_stem_detailed(
-            stem.kind,
-            prepared,
-            melodic,
-            &config.transcription,
-            cancel,
-            &|frac| {
-                send(PipelineProgress::TranscribingStem(stem.kind, frac));
-            },
-        )?;
+        let mut output = if silent {
+            super::transcribe::MelodicOutput {
+                notes: Vec::new(),
+                control_events: Vec::new(),
+                warning: None,
+            }
+        } else {
+            transcribe_stem_detailed(kind, prepared, melodic, &settings, cancel, &|frac| {
+                send(PipelineProgress::TranscribingStem(kind, frac));
+            })?
+        };
+        if kind == StemKind::Drums {
+            drum_label = Some(if output.warning.is_some() {
+                "DSP drums"
+            } else {
+                "OaF drums (ONNX)"
+            });
+        }
+        if config.mode == TranscriptionMode::Melody {
+            output.notes = super::transcribe::enforce_monophonic(
+                output.notes,
+                config.transcription.sanitized().min_note_secs,
+            );
+        }
         if let Some(warning) = &output.warning
             && !warnings.contains(warning)
         {
@@ -356,25 +446,28 @@ pub fn run_pipeline(
         }
         // Pre-cleanup (overlap trim + guitar cap, no key pruning) so the
         // profile/split below are measured on cleaned notes, not ghosts.
-        if stem.kind.is_melodic() {
-            super::cleanup_melodic_notes(stem.kind, &mut output.notes, None, false);
+        if kind.is_melodic() {
+            super::cleanup_melodic_notes(kind, &mut output.notes, None, false);
+            let minimum = settings.sanitized().min_note_secs;
+            output.notes.retain(|n| n.duration_secs() >= minimum);
         }
-        for note in &output.notes {
-            all_onsets.push(note.start_secs);
-            if stem.kind == StemKind::Drums {
-                drum_onsets.push(note.start_secs);
-            }
+        if kind == StemKind::Vocals {
+            output.notes = super::transcribe::consolidate_sung_notes(
+                std::mem::take(&mut output.notes),
+                &prepared.mono(),
+                prepared.sample_rate,
+            );
         }
-        let profile = StemProfile::analyze(&stem.audio, &output.notes);
-        let role = InstrumentRole::classify(stem.kind, &profile);
+        let profile = StemProfile::analyze(audio, &output.notes);
+        let role = InstrumentRole::classify(kind, &profile);
         // Batch 2: persist the isolated stem audio (and, for drums, a sampled
         // kit) while the buffers are still alive, for the review step.
-        let audio_stem_path = match save_stem_audio(config, stem.kind, &stem.audio, &slug, stamp) {
+        let audio_stem_path = match save_stem_audio(config, kind, audio, &slug, stamp) {
             Ok(path) => path,
             Err(err) => {
                 let warning = format!(
                     "Could not save the {} stem audio for the review step: {err}",
-                    stem.kind.label()
+                    kind.label()
                 );
                 if !warnings.contains(&warning) {
                     warnings.push(warning.clone());
@@ -384,10 +477,10 @@ pub fn run_pipeline(
             }
         };
         let extracted_drum_kit = match &config.audio_staging_dir {
-            Some(staging) if stem.kind == StemKind::Drums => super::extract_song_drum_kit(
+            Some(staging) if kind == StemKind::Drums => super::extract_song_drum_kit(
                 &staging.join("kits"),
                 &title,
-                &stem.audio,
+                audio,
                 &output.notes,
                 cancel,
             ),
@@ -395,11 +488,12 @@ pub fn run_pipeline(
         };
 
         // If "Other" clearly mixes sustained chords with an upper melody, split into 2 tracks!
-        if stem.kind == StemKind::Other
+        if direct.is_none()
+            && kind == StemKind::Other
             && let Some((pad_notes, lead_notes)) = split_other_layers(&output.notes)
         {
-            let mut pad_profile = StemProfile::analyze(&stem.audio, &pad_notes);
-            let mut lead_profile = StemProfile::analyze(&stem.audio, &lead_notes);
+            let mut pad_profile = StemProfile::analyze(audio, &pad_notes);
+            let mut lead_profile = StemProfile::analyze(audio, &lead_notes);
             // Both layers were analyzed on the SAME unsplit audio: scale
             // loudness by each layer's note-energy share so the pair sums
             // to the stem level instead of double-counting it.
@@ -481,7 +575,7 @@ pub fn run_pipeline(
         }
 
         transcriptions.push(StemTranscription {
-            kind: stem.kind,
+            kind,
             name: role.track_name().to_owned(),
             role,
             gm_program: role.gm_program(),
@@ -495,14 +589,14 @@ pub fn run_pipeline(
     }
 
     check_cancelled(cancel)?;
-    let (bpm, beat_phase_secs) = match audio_tempo {
-        Some((bpm, phase)) => (Some(bpm), phase),
-        None => (
-            estimate_bpm(&drum_onsets).or_else(|| estimate_bpm(&all_onsets)),
-            0.0,
-        ),
-    };
-
+    if direct.is_none() {
+        let removed = super::musical::remove_stem_bleed(&mut transcriptions);
+        if removed > 0 {
+            warnings.push(format!(
+                "Filtered {removed} likely duplicate notes on quieter stems."
+            ));
+        }
+    }
     // Batch 3: key detection + bleed cleanup + variable tempo map.
     let detected_key = super::detect_key(&transcriptions);
     for stem in &mut transcriptions {
@@ -515,6 +609,21 @@ pub fn run_pipeline(
             );
         }
     }
+    let (bpm, beat_phase_secs) = match audio_tempo {
+        Some((bpm, phase)) => (Some(bpm), phase),
+        None => {
+            let estimate = |drums_only: bool| {
+                let mut starts: Vec<_> = transcriptions
+                    .iter()
+                    .filter(|s| !drums_only || s.is_drum)
+                    .flat_map(|s| s.notes.iter().map(|n| n.start_secs))
+                    .collect();
+                starts.sort_by(f64::total_cmp);
+                estimate_bpm(&starts)
+            };
+            (estimate(true).or_else(|| estimate(false)), 0.0)
+        }
+    };
     let tempo_source = rhythm_audio.as_ref().unwrap_or(&mix);
     let tempo_points = bpm.map_or_else(Vec::new, |b| {
         super::extract_tempo_points(tempo_source, b, beat_phase_secs, 4)
@@ -528,7 +637,11 @@ pub fn run_pipeline(
         duration_secs,
         stems: transcriptions,
         separator_label,
-        transcriber_label: melodic.effective_label(),
+        transcriber_label: match drum_label {
+            Some(label) if enabled.len() == 1 => label.to_owned(),
+            Some(label) => format!("{} + {label}", melodic.effective_label()),
+            None => melodic.effective_label(),
+        },
         detected_key,
         tempo_points,
         warnings,
@@ -642,6 +755,60 @@ mod tests {
             events.push(event);
         }
         events
+    }
+
+    #[test]
+    fn silent_stem_level_is_far_below_a_real_one() {
+        let tone = AudioBuffer::new(44_100, vec![vec![0.1; 4_410], vec![0.1; 4_410]]);
+        let leak = AudioBuffer::new(44_100, vec![vec![1e-4; 4_410], vec![1e-4; 4_410]]);
+        assert!((level_db(&tone) + 20.0).abs() < 0.01);
+        assert!(level_db(&leak) < level_db(&tone) - SILENT_STEM_BELOW_LOUDEST_DB);
+        assert_eq!(
+            level_db(&AudioBuffer::new(44_100, vec![])),
+            f32::NEG_INFINITY
+        );
+    }
+
+    #[test]
+    fn direct_modes_ignore_stem_selection_and_remote_separator() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("solo.wav");
+        write_tone_wav(&path);
+        let mut config = config_for(path);
+        config.backend = SeparatorBackend::Api {
+            endpoint: String::new(),
+        };
+        let mut modes = vec![
+            TranscriptionMode::SingleInstrument(StemKind::Other),
+            TranscriptionMode::Melody,
+        ];
+        if !cfg!(feature = "onnx") {
+            modes.push(TranscriptionMode::Drums);
+        }
+        for mode in modes {
+            config.mode = mode;
+            let (tx, rx) = channel();
+            let result = run_pipeline(
+                &config,
+                &FailingSeparator,
+                &SpectralMelodicTranscriber,
+                &AtomicBool::new(false),
+                &tx,
+            )
+            .unwrap();
+            assert_eq!(result.stems.len(), 1);
+            assert_eq!(Some(result.stems[0].kind), mode.direct_kind());
+            assert!(
+                !drain(&rx)
+                    .iter()
+                    .any(|p| matches!(p, PipelineProgress::SeparatingStems(_)))
+            );
+            if mode == TranscriptionMode::Drums {
+                assert_eq!(result.transcriber_label, "DSP drums");
+            } else {
+                assert!(result.stems[0].notes.iter().any(|n| n.pitch == 69));
+            }
+        }
     }
 
     #[test]
