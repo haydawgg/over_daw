@@ -123,7 +123,11 @@ impl DawApp {
             }
             PaletteAction::JumpMarker(tick) => {
                 if self.recording.session.is_none() {
-                    let cmd_tx = self.channels.as_mut().map(|channels| &mut channels.cmd_tx);
+                    let cmd_tx = self
+                        .audio
+                        .engine
+                        .as_mut()
+                        .map(|channels| &mut channels.cmd_tx);
                     self.transport
                         .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
                 }
@@ -289,7 +293,7 @@ impl DawApp {
                 action: PaletteAction::Command(id),
             })
             .collect();
-        for path in &self.recent_projects {
+        for path in &self.doc.recent {
             entries.push(PaletteEntry {
                 label: format!("Open recent: {}", path.display()),
                 badge: "FILE",
@@ -298,7 +302,7 @@ impl DawApp {
                 action: PaletteAction::Recent(path.clone()),
             });
         }
-        let undo = self.history.undo_labels(&self.project);
+        let undo = self.undo.history.undo_labels(&self.project);
         for (age, label) in undo.iter().rev().take(40).enumerate().skip(1) {
             entries.push(PaletteEntry::history(label, -(age as isize)));
         }
@@ -309,6 +313,7 @@ impl DawApp {
             ));
         }
         for (index, label) in self
+            .undo
             .history
             .redo_labels(&self.project)
             .iter()

@@ -121,7 +121,7 @@ impl DawApp {
             return;
         }
         self.recording.finalization = Some(RecordingFinalization {
-            generation: self.project_generation,
+            generation: self.doc.generation,
             finished,
         });
         self.set_status("Finalizing recording...", false, ui_time);
@@ -148,7 +148,7 @@ impl DawApp {
         self.recording.finalization = None;
         let save = self.recording.save_after_finalization.take();
         match result {
-            Some(results) if generation == self.project_generation => {
+            Some(results) if generation == self.doc.generation => {
                 self.land_finalized_recordings(results, ui_time);
                 if let Some(before_action) = save {
                     if self.recording.unsaved_takes.is_empty() {
@@ -304,7 +304,7 @@ impl DawApp {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |duration| duration.as_secs());
         Some(RecordingDestination {
-            dir: recordings_dir(self.current_project_path.as_deref()),
+            dir: recordings_dir(self.doc.path.as_deref()),
             name: format!("{} {stamp}.wav", name.trim()),
         })
     }

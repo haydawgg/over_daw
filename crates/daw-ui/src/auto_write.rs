@@ -75,19 +75,21 @@ impl DawApp {
         }
         let tick = self.transport.playhead_tick;
         let restart = !self
-            .auto_session
+            .auto_write
+            .session
             .as_ref()
             .is_some_and(|session| session.track_id == track_id && session.kind == kind);
         if restart {
             self.finish_auto_write(ui_time);
             let origin = self
-                .pending_auto_origin
+                .auto_write
+                .pending_origin
                 .take()
                 .filter(|(origin_track, origin_kind, _)| {
                     *origin_track == track_id && *origin_kind == kind
                 })
                 .map(|(_, _, value)| value);
-            self.auto_session = Some(AutoWriteSession {
+            self.auto_write.session = Some(AutoWriteSession {
                 track_id,
                 kind: kind.clone(),
                 start_tick: tick,
@@ -104,7 +106,7 @@ impl DawApp {
         // segment stretching across the discontinuity.
         let mut split_span: Option<(u64, u64)> = None;
         let (from, to) = {
-            let session = self.auto_session.as_mut().expect("session just set");
+            let session = self.auto_write.session.as_mut().expect("session just set");
             if tick < session.last_write_tick {
                 split_span = Some((session.start_tick, session.last_write_tick));
                 session.start_tick = tick;
@@ -119,7 +121,7 @@ impl DawApp {
         // to be cleared. Without it the first written value would play
         // from the last earlier point (or the song start) instead.
         let pre_anchor = if (restart || split_span.is_some()) && tick > 0 {
-            let session = self.auto_session.as_ref().expect("session just set");
+            let session = self.auto_write.session.as_ref().expect("session just set");
             Some((
                 tick - 1,
                 Self::auto_underlying_value(
@@ -152,15 +154,15 @@ impl DawApp {
             lane.points.retain(|p| p.tick <= from || p.tick > to);
             lane.insert_point(tick, value);
         }
-        if let Some(session) = &mut self.auto_session {
+        if let Some(session) = &mut self.auto_write.session {
             session.last_write_tick = tick;
             session.last_value = value;
             session.last_call = ui_time;
         }
         // An origin is only meaningful for the write it was queued with.
-        self.pending_auto_origin = None;
-        if ui_time - self.auto_last_sync >= 0.05 {
-            self.auto_last_sync = ui_time;
+        self.auto_write.pending_origin = None;
+        if ui_time - self.auto_write.last_sync >= 0.05 {
+            self.auto_write.last_sync = ui_time;
             self.sync_sequence_to_engine();
         }
     }
@@ -176,7 +178,7 @@ impl DawApp {
     pub(crate) fn poll_auto_write(&mut self, ui_time: f64, control_held: bool) {
         use crate::timeline::AutoWriteMode;
 
-        let Some(session) = self.auto_session.as_ref() else {
+        let Some(session) = self.auto_write.session.as_ref() else {
             return;
         };
         if !self.project.transport.playing || self.timeline.auto_write_mode == AutoWriteMode::Read {
@@ -186,7 +188,7 @@ impl DawApp {
         if self.timeline.auto_write_mode == AutoWriteMode::Touch {
             if control_held {
                 if self.transport.playhead_tick == session.last_write_tick {
-                    if let Some(active) = &mut self.auto_session {
+                    if let Some(active) = &mut self.auto_write.session {
                         active.last_call = ui_time;
                     }
                 } else {
@@ -220,7 +222,7 @@ impl DawApp {
     /// second half every CC would end the Touch session immediately and the
     /// next one would restart it from the already-moved value — Latch.
     pub(crate) fn auto_write_control_held(&self, pointer_down: bool) -> bool {
-        pointer_down || self.midi_learn_gesture_last.is_some()
+        pointer_down || self.midi_learn.gesture_last.is_some()
     }
 
     /// Finalizes the session plainly (mode switch, track switch, stop).
@@ -234,7 +236,7 @@ impl DawApp {
     }
 
     fn finish_auto_write_inner(&mut self, touch_release: bool) {
-        let Some(session) = self.auto_session.take() else {
+        let Some(session) = self.auto_write.session.take() else {
             return;
         };
         // Where the Touch return lands: `touch_return_ms` after the last
@@ -308,8 +310,8 @@ impl DawApp {
             // The slider drag that drove this write may also have a
             // coalesced gesture entry pending; cancel it so the frame
             // commit does not record a second, slightly different step.
-            self.history.cancel_gesture();
-            self.gesture_in_progress = false;
+            self.undo.history.cancel_gesture();
+            self.undo.gesture_in_progress = false;
             self.commit_session_edit(&session.before, crate::edit::Sync::SEQUENCE);
         } else {
             self.sync_sequence_to_engine();
@@ -521,7 +523,7 @@ mod tests {
         app.note_auto_write(track, AutoLaneKind::Volume, 0.8, 0.02);
         // Released: poll finishes with a return ramp to the underlying value.
         app.poll_auto_write(0.2, false);
-        assert!(app.auto_session.is_none());
+        assert!(app.auto_write.session.is_none());
         let lane = &app.project.track(track).unwrap().volume_automation;
         assert!(lane.enabled);
         let ticks: Vec<u64> = lane.points.iter().map(|p| p.tick).collect();
@@ -557,14 +559,14 @@ mod tests {
         // The fader drag that drives the write also has a coalesced
         // gesture pending; finishing the write must cancel it so the
         // frame commit records exactly one undo step.
-        app.history.begin_gesture(&app.project);
+        app.undo.history.begin_gesture(&app.project);
         app.transport.playhead_tick = 0;
         app.note_auto_write(track, AutoLaneKind::Volume, 0.5, 0.0);
         app.project.track_mut(track).unwrap().volume = 0.5;
         app.poll_auto_write(0.2, false);
-        assert_eq!(app.history.undo_len(), 1);
-        assert!(!app.history.end_gesture(&app.project));
-        assert_eq!(app.history.undo_len(), 1);
+        assert_eq!(app.undo.history.undo_len(), 1);
+        assert!(!app.undo.history.end_gesture(&app.project));
+        assert_eq!(app.undo.history.undo_len(), 1);
     }
 
     #[test]
@@ -584,17 +586,21 @@ mod tests {
         // A later frame's widget snapshot already contains the written
         // points; flushing it before the session's pre-gesture snapshot would
         // put the undo stack out of order.
-        app.frame_before = Some(app.project.clone());
+        app.undo.frame_before = Some(app.project.clone());
         app.finish_auto_write(0.02);
-        assert_eq!(app.history.undo_len(), 1, "one step for the whole write");
-        let restored = app.history.undo(&app.project).unwrap();
+        assert_eq!(
+            app.undo.history.undo_len(),
+            1,
+            "one step for the whole write"
+        );
+        let restored = app.undo.history.undo(&app.project).unwrap();
         let lane = &restored.track(track).unwrap().volume_automation;
         assert!(
             !lane.enabled && lane.points.is_empty(),
             "undo must land on the pre-gesture lane"
         );
         assert!(
-            app.history.undo(&restored).is_none(),
+            app.undo.history.undo(&restored).is_none(),
             "no intermediate frame snapshot may remain on the undo stack"
         );
     }
@@ -609,7 +615,7 @@ mod tests {
         // Slider released, playback continues: poll keeps writing the held value.
         app.transport.playhead_tick = 960;
         app.poll_auto_write(0.1, false);
-        assert!(app.auto_session.is_some(), "latch session persists");
+        assert!(app.auto_write.session.is_some(), "latch session persists");
         let lane = &app.project.track(track).unwrap().pan_automation;
         assert!(
             lane.points
@@ -619,7 +625,7 @@ mod tests {
         // Stopping finalizes (thins) and clears the session.
         app.project.transport.playing = false;
         app.poll_auto_write(0.2, false);
-        assert!(app.auto_session.is_none());
+        assert!(app.auto_write.session.is_none());
     }
     #[test]
     fn touch_held_still_does_not_finish_until_release() {
@@ -633,7 +639,7 @@ mod tests {
             app.transport.playhead_tick = step * 480;
             app.poll_auto_write(0.05 * step as f64, true);
             assert!(
-                app.auto_session.is_some(),
+                app.auto_write.session.is_some(),
                 "held Touch session finished early at step {step}"
             );
         }
@@ -650,7 +656,10 @@ mod tests {
         );
         // Release finalizes immediately (next poll, no 50 ms wait).
         app.poll_auto_write(0.26, false);
-        assert!(app.auto_session.is_none(), "release finalizes the session");
+        assert!(
+            app.auto_write.session.is_none(),
+            "release finalizes the session"
+        );
         let lane = &app.project.track(track).unwrap().volume_automation;
         assert!(
             lane.points.iter().any(|p| p.tick == 2_401),
@@ -679,10 +688,10 @@ mod tests {
             ..Default::default()
         }];
         // The knob sat at 0.3 (no automation) and is dragged to 0.9.
-        app.pending_auto_origin = Some((track, param_kind(), 0.3));
+        app.auto_write.pending_origin = Some((track, param_kind(), 0.3));
         app.transport.playhead_tick = 960;
         app.note_auto_write(track, param_kind(), 0.6, 0.0);
-        assert!(app.pending_auto_origin.is_none(), "origin consumed");
+        assert!(app.auto_write.pending_origin.is_none(), "origin consumed");
         app.transport.playhead_tick = 1_440;
         app.note_auto_write(track, param_kind(), 0.9, 0.01);
         app.poll_auto_write(0.2, false);
@@ -725,11 +734,11 @@ mod tests {
     #[test]
     fn stale_origin_is_not_applied_to_a_different_write() {
         let (mut app, track) = playing_app(AutoWriteMode::Touch);
-        app.pending_auto_origin = Some((track, param_kind(), 0.3));
+        app.auto_write.pending_origin = Some((track, param_kind(), 0.3));
         app.transport.playhead_tick = 0;
         app.note_auto_write(track, AutoLaneKind::Pan, 0.5, 0.0);
-        assert!(app.pending_auto_origin.is_none());
-        assert_eq!(app.auto_session.as_ref().unwrap().origin, None);
+        assert!(app.auto_write.pending_origin.is_none());
+        assert_eq!(app.auto_write.session.as_ref().unwrap().origin, None);
     }
 
     #[test]
@@ -760,7 +769,7 @@ mod tests {
             Some(static_volume)
         );
         // Undo restores the disabled lane exactly.
-        let undone = app.history.undo(&app.project).unwrap();
+        let undone = app.undo.history.undo(&app.project).unwrap();
         let lane = &undone.track(track).unwrap().volume_automation;
         assert!(!lane.enabled && lane.points.len() == 2);
     }
@@ -810,7 +819,7 @@ mod tests {
         app.note_auto_write(track, AutoLaneKind::Volume, 0.6, 0.01);
         app.project.transport.playing = false;
         app.poll_auto_write(0.2, false);
-        assert!(app.auto_session.is_none());
+        assert!(app.auto_write.session.is_none());
         let lane = &app.project.track(track).unwrap().volume_automation;
         assert_eq!(
             daw_core::automation_value(&lane.points, 0),
@@ -859,7 +868,7 @@ mod tests {
                     lane.points
                 );
             }
-            assert_eq!(app.history.undo_len(), 1);
+            assert_eq!(app.undo.history.undo_len(), 1);
         }
     }
 
@@ -879,7 +888,7 @@ mod tests {
         app.transport.playhead_tick = 240;
         app.note_auto_write(track, AutoLaneKind::Volume, 0.7, 0.02);
         assert_eq!(
-            app.auto_session.as_ref().unwrap().start_tick,
+            app.auto_write.session.as_ref().unwrap().start_tick,
             240,
             "a new span starts at the jump target"
         );

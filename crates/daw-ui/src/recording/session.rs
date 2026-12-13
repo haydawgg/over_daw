@@ -24,7 +24,7 @@ impl DawApp {
 
     #[allow(clippy::type_complexity)]
     pub(crate) fn sync_armed_track(&mut self) {
-        if let Some(ch) = &self.channels {
+        if let Some(ch) = &self.audio.engine {
             let monitored = self
                 .project
                 .tracks
@@ -34,9 +34,10 @@ impl DawApp {
             ch.armed_track_id.store(monitored, Ordering::Relaxed);
         }
         let connected_inputs = self.connected_midi_inputs();
-        let connected_outputs: Vec<(u8, String)> = self.midi_output.as_ref().map_or_else(
+        let connected_outputs: Vec<(u8, String)> = self.midi_out.host.as_ref().map_or_else(
             || {
-                self.enabled_midi_output_ports
+                self.midi_out
+                    .enabled_ports
                     .iter()
                     .enumerate()
                     .map(|(index, name)| (index as u8, name.clone()))
@@ -399,10 +400,10 @@ impl DawApp {
 
     pub(crate) fn release_all_live_inputs(&mut self) {
         let mut cmds = Vec::new();
-        for (_, (track_id, pitch)) in self.qwerty_held.drain() {
+        for (_, (track_id, pitch)) in self.keys.qwerty_held.drain() {
             cmds.push(Command::NoteOff { track_id, pitch });
         }
-        if let Some((track_id, pitch)) = self.mouse_held_note.take() {
+        if let Some((track_id, pitch)) = self.keys.mouse_held_note.take() {
             cmds.push(Command::NoteOff { track_id, pitch });
         }
         if let Some((track_id, pitch)) = self.piano_roll.cancel_active_drag() {
@@ -414,8 +415,8 @@ impl DawApp {
     }
 
     pub(crate) fn panic_all_notes(&mut self) {
-        self.qwerty_held.clear();
-        self.mouse_held_note = None;
+        self.keys.qwerty_held.clear();
+        self.keys.mouse_held_note = None;
         let _ = self.piano_roll.cancel_active_drag();
         self.send_command(Command::AllNotesOff);
     }

@@ -106,19 +106,19 @@ impl Choices {
 
     fn current(app: &DawApp) -> Self {
         Self {
-            output: app.requested_output.clone(),
+            output: app.audio.requested_output.clone(),
             input: app.recording.input_device.clone(),
             map: app.recording.input_channel_map,
             offset_ms: app.recording.offset_ms,
             measured: app.recording.calibrated_path.clone(),
             midi_in: app.midi.enabled_ports.clone(),
-            midi_out: app.enabled_midi_output_ports.clone(),
+            midi_out: app.midi_out.enabled_ports.clone(),
         }
     }
 }
 
 fn output_errors(app: &DawApp) -> u64 {
-    app.audio_host.as_ref().map_or(0, |host| {
+    app.audio.host.as_ref().map_or(0, |host| {
         host.error_count
             .load(Ordering::Relaxed)
             .saturating_add(host.xruns.load(Ordering::Relaxed))
@@ -148,8 +148,8 @@ impl Draft {
             let ready = !locked
                 && !app.project.transport.playing
                 && !app.recording.monitor_audio
-                && app.audio_host.is_some()
-                && app.channels.is_some();
+                && app.audio.host.is_some()
+                && app.audio.engine.is_some();
             if ui
                 .add_enabled(ready, theme::Button::primary("Measure loopback"))
                 .clicked()
@@ -201,7 +201,7 @@ impl Draft {
         self.message = None;
         self.calibration_setup = false;
         match AudioInput::start(
-            app.selected_host_id,
+            app.audio.selected_host_id,
             self.choices.input.as_deref(),
             self.choices.map,
         ) {
@@ -230,8 +230,8 @@ impl Draft {
             || app.project.transport.playing
             || app.recording.monitor_audio
             || app.recording.session.is_some()
-            || app.audio_host.is_none()
-            || app.channels.is_none()
+            || app.audio.host.is_none()
+            || app.audio.engine.is_none()
         {
             self.stop_tests(app);
             self.message = Some("Calibration cancelled. Offset unchanged.".into());
@@ -241,7 +241,8 @@ impl Draft {
             run.measurement.drain(&mut run.input);
             if sent.elapsed() >= std::time::Duration::from_millis(2200) {
                 let stamp = app
-                    .channels
+                    .audio
+                    .engine
                     .as_ref()
                     .unwrap()
                     .telemetry
@@ -260,7 +261,7 @@ impl Draft {
                 match result {
                     Ok(ms) => {
                         self.choices.offset_ms = ms;
-                        let host = app.audio_host.as_ref().unwrap();
+                        let host = app.audio.host.as_ref().unwrap();
                         self.choices.measured = Some(CalibratedPath {
                             backend: host.host_id.name().to_string(),
                             output: host.device_name.clone(),
@@ -276,7 +277,7 @@ impl Draft {
             }
         } else if now >= run.ready {
             let signal =
-                daw_engine::calibration::signal(app.audio_host.as_ref().unwrap().sample_rate);
+                daw_engine::calibration::signal(app.audio.host.as_ref().unwrap().sample_rate);
             app.stop_sample_preview();
             run.input.discard();
             run.sent = Some((now, daw_core::monotonic_ns()));
@@ -310,9 +311,9 @@ impl Draft {
             calibration: None,
             calibration_setup: false,
             choices: Choices::current(app),
-            outputs: app.available_devices.clone(),
+            outputs: app.audio.available_devices.clone(),
             inputs: app.recording.available_inputs.clone(),
-            midi_tab: app.midi_learn_mode,
+            midi_tab: app.midi_learn.mode,
             message: None,
             test: None,
             input_peak: 0.,
@@ -326,8 +327,8 @@ impl Draft {
         self.message = None;
         self.outputs.clear();
         self.inputs.clear();
-        app.caps_cache = None;
-        match self.choices.output.host(&app.available_hosts) {
+        app.audio.caps_cache = None;
+        match self.choices.output.host(&app.audio.available_hosts) {
             Ok(id) => {
                 match list_output_devices(id) {
                     Ok(devices) => self.outputs = devices,
@@ -340,7 +341,7 @@ impl Draft {
     }
 
     fn refresh(&mut self, app: &mut DawApp) {
-        app.available_hosts = list_available_hosts();
+        app.audio.available_hosts = list_available_hosts();
         self.rescan(app);
         match list_midi_input_ports() {
             Ok(ports) => {
@@ -350,7 +351,7 @@ impl Draft {
             Err(e) => app.midi.error = Some(e.to_string()),
         }
         if let Ok(ports) = daw_engine::list_midi_output_ports() {
-            app.available_midi_output_ports = ports;
+            app.midi_out.available_ports = ports;
         }
     }
 
@@ -372,7 +373,7 @@ impl Draft {
     fn output_test(&mut self, app: &mut DawApp, now: f64) {
         if self.tone_until.is_some() {
             self.stop_tone(app);
-        } else if let Some(rate) = app.audio_host.as_ref().map(|h| h.sample_rate) {
+        } else if let Some(rate) = app.audio.host.as_ref().map(|h| h.sample_rate) {
             app.stop_sample_preview();
             app.send_command(daw_core::Command::SetPreviewGain(0.5));
             app.send_command(daw_core::Command::PreviewAudio(Some(Arc::new(test_tone(
@@ -389,7 +390,7 @@ impl Draft {
         }
         self.message = None;
         let choice = &self.choices;
-        if choice.output.backend == app.requested_output.backend
+        if choice.output.backend == app.audio.requested_output.backend
             && choice.input == app.recording.input_device
             && choice.map == app.recording.input_channel_map
             && app.recording.live_input.is_some()
@@ -397,9 +398,13 @@ impl Draft {
             app.recording.input_testing = true;
             return;
         }
-        let opened = choice.output.host(&app.available_hosts).and_then(|id| {
-            AudioInput::start(id, choice.input.as_deref(), choice.map).map_err(|e| e.to_string())
-        });
+        let opened = choice
+            .output
+            .host(&app.audio.available_hosts)
+            .and_then(|id| {
+                AudioInput::start(id, choice.input.as_deref(), choice.map)
+                    .map_err(|e| e.to_string())
+            });
         match opened {
             Ok(input) => {
                 self.test = Some(input);
@@ -425,7 +430,7 @@ fn test_tone(rate: u32) -> daw_core::DecodedAudio {
 
 impl DawApp {
     fn apply_ports(&mut self, inputs: &[String], outputs: &[String]) -> Result<(), String> {
-        if self.midi.enabled_ports == inputs && self.enabled_midi_output_ports == outputs {
+        if self.midi.enabled_ports == inputs && self.midi_out.enabled_ports == outputs {
             return Ok(());
         }
         self.panic_all_notes();
@@ -444,20 +449,20 @@ impl DawApp {
                 }
             }
         }
-        for port in self.enabled_midi_output_ports.clone() {
+        for port in self.midi_out.enabled_ports.clone() {
             if !outputs.contains(&port) {
-                if let Some(host) = &mut self.midi_output {
+                if let Some(host) = &mut self.midi_out.host {
                     host.disconnect_port(&port);
                 }
-                self.enabled_midi_output_ports.retain(|n| *n != port);
+                self.midi_out.enabled_ports.retain(|n| *n != port);
             }
         }
         for port in outputs {
-            if !self.enabled_midi_output_ports.contains(port) {
-                if let Some(host) = &mut self.midi_output {
+            if !self.midi_out.enabled_ports.contains(port) {
+                if let Some(host) = &mut self.midi_out.host {
                     host.connect_port(port).map_err(|e| e.to_string())?;
                 }
-                self.enabled_midi_output_ports.push(port.clone());
+                self.midi_out.enabled_ports.push(port.clone());
             }
         }
         self.sync_armed_track();
@@ -465,7 +470,7 @@ impl DawApp {
     }
 
     pub(crate) fn check_calibrated_path(&mut self, input: Option<&AudioInput>) {
-        if let (Some(path), Some(host)) = (&self.recording.calibrated_path, &self.audio_host)
+        if let (Some(path), Some(host)) = (&self.recording.calibrated_path, &self.audio.host)
             && !path.matches(host, input)
         {
             self.recording.offset_ms = 0.;
@@ -484,8 +489,8 @@ impl DawApp {
         }
         let new = &draft.choices;
         let old = Choices::current(self);
-        let restart = reconnect || self.audio_host.is_none() || old.output != new.output;
-        new.output.host(&self.available_hosts)?;
+        let restart = reconnect || self.audio.host.is_none() || old.output != new.output;
+        new.output.host(&self.audio.available_hosts)?;
         if new.input != old.input
             && let Some(name) = &new.input
             && !draft.inputs.iter().any(|device| device.name == *name)
@@ -518,7 +523,7 @@ impl DawApp {
         if let Err(reason) = result {
             let restored = self.apply_ports(&old.midi_in, &old.midi_out);
             self.midi.enabled_ports = old.midi_in;
-            self.enabled_midi_output_ports = old.midi_out;
+            self.midi_out.enabled_ports = old.midi_out;
             self.sync_armed_track();
             return Err(match restored {
                 Ok(()) => reason,
@@ -536,24 +541,24 @@ impl DawApp {
         }
         (self.recording.offset_ms, self.recording.calibrated_path) = new.offset_for_apply(&old);
         self.check_calibrated_path(None);
-        self.audio_setup_complete = true;
+        self.audio.setup_complete = true;
         draft.choices = Choices::current(self);
         Ok(())
     }
 
     pub(crate) fn draw_audio_settings(&mut self, ctx: &egui::Context, now: f64) {
-        let mut open = self.show_audio_settings;
-        if !open && self.audio_draft.is_none() {
+        let mut open = self.layout.show_audio_settings;
+        if !open && self.audio.draft.is_none() {
             return;
         }
-        let mut d = self.audio_draft.take().unwrap_or_else(|| {
+        let mut d = self.audio.draft.take().unwrap_or_else(|| {
             let mut draft = Draft::new(self);
-            if !self.recording.inputs_listed || self.audio_host.is_none() {
+            if !self.recording.inputs_listed || self.audio.host.is_none() {
                 draft.rescan(self);
             }
             draft
         });
-        let first = !self.audio_setup_complete;
+        let first = !self.audio.setup_complete;
         let size = ctx.content_rect().size();
         let mut close = false;
         if d.tone_until.is_some_and(|end| now >= end) {
@@ -608,7 +613,7 @@ impl DawApp {
                 ui.separator();
                 // Keep feedback outside the device scroll area, even after a failed test.
                 let reserve = if d.message.is_some()
-                    || self.audio_error.is_some()
+                    || self.audio.error.is_some()
                     || d.choices.measured.is_some()
                 {
                     84.
@@ -641,16 +646,16 @@ impl DawApp {
                                 self.input_choices(ui, &mut d, locked);
                             }
                         }
-                        if let Some(note) = &self.audio_backend_note {
+                        if let Some(note) = &self.audio.backend_note {
                             ui.weak(note);
                         }
                     });
                 ui.separator();
                 let applied = Choices::current(self);
-                d.show_feedback(ui, &applied, self.audio_error.as_deref());
+                d.show_feedback(ui, &applied, self.audio.error.as_deref());
                 let changed = d.choices != applied;
                 ui.horizontal_wrapped(|ui| {
-                    let can_apply = !locked && (first || changed || self.audio_host.is_none());
+                    let can_apply = !locked && (first || changed || self.audio.host.is_none());
                     if ui
                         .add_enabled(can_apply, theme::Button::primary("Apply"))
                         .clicked()
@@ -673,7 +678,7 @@ impl DawApp {
                         ui.weak("Finish recording to apply changes");
                     } else if changed {
                         ui.colored_label(role::SOLO, "Pending changes");
-                    } else if self.audio_host.is_some() {
+                    } else if self.audio.host.is_some() {
                         ui.weak("Using applied settings");
                     }
                 });
@@ -687,9 +692,9 @@ impl DawApp {
                 }
             }
         }
-        self.show_audio_settings = open && !close;
-        if self.show_audio_settings {
-            self.audio_draft = Some(d);
+        self.layout.show_audio_settings = open && !close;
+        if self.layout.show_audio_settings {
+            self.audio.draft = Some(d);
         } else {
             d.stop_tests(self);
         }
@@ -699,7 +704,7 @@ impl DawApp {
         card(ui, |ui| {
             let mut test = false;
             ui.horizontal_wrapped(|ui| {
-                if let Some(host) = &self.audio_host {
+                if let Some(host) = &self.audio.host {
                     theme::badge(ui, "Active output", role::ONLINE);
                     ui.label(theme::heading(&host.device_name));
                     ui.weak(format!(
@@ -725,7 +730,7 @@ impl DawApp {
             ui.horizontal(|ui| {
                 test = ui
                     .add_enabled(
-                        !locked && self.audio_host.is_some(),
+                        !locked && self.audio.host.is_some(),
                         egui::Button::new(if d.tone_until.is_some() {
                             "Stop tone"
                         } else {
@@ -735,7 +740,8 @@ impl DawApp {
                     .on_hover_text("Play one second of 440 Hz through the active output")
                     .clicked();
                 let live = self
-                    .channels
+                    .audio
+                    .engine
                     .as_ref()
                     .map_or(0., |ch| ch.telemetry.monitor_peak());
                 d.output_peak = live.max(d.output_peak * 0.85);
@@ -752,6 +758,7 @@ impl DawApp {
             ui.label(theme::heading("Requested output"));
             let old = d.choices.output.backend.clone();
             let backends = self
+                .audio
                 .available_hosts
                 .iter()
                 .map(|h| (Some(h.name.to_owned()), h.name.to_owned()));
@@ -768,16 +775,17 @@ impl DawApp {
             }
             let output = &mut d.choices.output;
             device_picker(ui, "Output", &mut output.device, &d.outputs);
-            let id = output.host(&self.available_hosts).ok().flatten();
+            let id = output.host(&self.audio.available_hosts).ok().flatten();
             if !self
+                .audio
                 .caps_cache
                 .as_ref()
                 .is_some_and(|(h, dev, _)| *h == id && *dev == output.device)
             {
                 let caps = daw_engine::query_output_capabilities(id, output.device.as_deref());
-                self.caps_cache = Some((id, output.device.clone(), caps));
+                self.audio.caps_cache = Some((id, output.device.clone(), caps));
             }
-            let caps = &self.caps_cache.as_ref().unwrap().2;
+            let caps = &self.audio.caps_cache.as_ref().unwrap().2;
             let rates = caps
                 .supported_rates
                 .iter()
@@ -913,7 +921,7 @@ impl DawApp {
     }
 
     fn midi_choices(&mut self, ui: &mut egui::Ui, d: &mut Draft, ui_time: f64) {
-        if self.audio_host.is_none() {
+        if self.audio.host.is_none() {
             ui.weak("MIDI ports need an active audio output.");
         }
         ui.columns(2, |cols| {
@@ -926,7 +934,7 @@ impl DawApp {
             ports(
                 &mut cols[1],
                 "MIDI outputs",
-                &self.available_midi_output_ports,
+                &self.midi_out.available_ports,
                 &mut d.choices.midi_out,
             );
         });
@@ -940,13 +948,13 @@ impl DawApp {
         {
             ui.label("MIDI activity");
         }
-        if self.midi_learn_mode || !self.project.midi_mappings.is_empty() {
+        if self.midi_learn.mode || !self.project.midi_mappings.is_empty() {
             ui.weak("Project mapping edits apply immediately and support Undo.");
         }
-        if self.midi_learn_mode {
+        if self.midi_learn.mode {
             ui.separator();
             crate::theme::caption_fixed(ui, "MIDI Learn");
-            match &self.midi_learn_target {
+            match &self.midi_learn.target {
                 Some(target) => {
                     ui.label(format!(
                         "Waiting for hardware input → {}",
@@ -1211,7 +1219,7 @@ mod tests {
             Ok("overdaw_test.monitor")
         );
         let mut app = DawApp::desktop();
-        assert!(app.audio_host.is_some(), "{:?}", app.audio_error);
+        assert!(app.audio.host.is_some(), "{:?}", app.audio.error);
         let mut draft = Draft::new(&app);
         let initial = app.recording.offset_ms;
         draft.calibrate(&mut app);
@@ -1255,13 +1263,13 @@ mod tests {
         let ctx = egui::Context::default();
         theme::install(&ctx);
         let mut app = DawApp::new();
-        app.audio_setup_complete = true;
-        app.show_audio_settings = true;
+        app.audio.setup_complete = true;
+        app.layout.show_audio_settings = true;
         let mut draft = Draft::new(&app);
         let ms = 731000.0 / 48000.0;
         draft.choices.offset_ms = ms;
         draft.choices.measured = Some(measured_path());
-        app.audio_draft = Some(draft);
+        app.audio.draft = Some(draft);
         for (w, h) in [(960., 540.), (1340., 880.)] {
             for pass in 0..3 {
                 let mut output = ctx.run_ui(
@@ -1282,7 +1290,7 @@ mod tests {
                 }
             }
         }
-        let measured = app.audio_draft.take().unwrap().choices;
+        let measured = app.audio.draft.take().unwrap().choices;
         assert_eq!(measured.offset_ms, ms);
         assert_eq!(measured.measured, Some(measured_path()));
         assert_eq!(app.recording.offset_ms, 0.);
@@ -1346,7 +1354,7 @@ mod tests {
     fn unavailable_devices_do_not_change_preferences_or_restart_audio() {
         let mut app = DawApp::desktop();
         let old = app.current_settings();
-        let telemetry = app.channels.as_ref().map(|ch| ch.telemetry.clone());
+        let telemetry = app.audio.engine.as_ref().map(|ch| ch.telemetry.clone());
         for kind in ["backend", "output", "input"] {
             let mut d = Draft::new(&app);
             let missing = Some("missing device 57df68d8".to_owned());
@@ -1361,7 +1369,10 @@ mod tests {
             assert!(app.apply_audio_choices(&mut d, false).is_err());
             assert_eq!(app.current_settings(), old);
             if let Some(tel) = &telemetry {
-                assert!(Arc::ptr_eq(tel, &app.channels.as_ref().unwrap().telemetry));
+                assert!(Arc::ptr_eq(
+                    tel,
+                    &app.audio.engine.as_ref().unwrap().telemetry
+                ));
             }
         }
     }
@@ -1374,7 +1385,7 @@ mod tests {
         d.choices.offset_ms = 31.5;
         d.choices.map = InputChannelMap::Mono(0);
         d.inputs.clear();
-        if app.audio_host.is_none() {
+        if app.audio.host.is_none() {
             assert!(app.apply_audio_choices(&mut d, false).is_err());
             return;
         }
@@ -1387,7 +1398,7 @@ mod tests {
         assert_eq!(settings.record_offset_ms, 31.5);
         assert_eq!(settings.input_channels, InputChannelMap::Mono(0));
         assert!(settings.audio_setup_complete);
-        assert_eq!(Output::from_settings(&settings), app.requested_output);
+        assert_eq!(Output::from_settings(&settings), app.audio.requested_output);
         assert!(app.recording.live_input.is_none());
     }
 
@@ -1396,10 +1407,10 @@ mod tests {
         let ctx = egui::Context::default();
         theme::install(&ctx);
         let mut app = DawApp::new();
-        app.audio_setup_complete = false;
-        app.show_audio_settings = true;
+        app.audio.setup_complete = false;
+        app.layout.show_audio_settings = true;
         let before = app.current_settings();
-        let history = app.history.undo_len();
+        let history = app.undo.history.undo_len();
         let draw = |app: &mut DawApp, events| {
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -1442,18 +1453,18 @@ mod tests {
         };
         click(&mut app, "Safe mode");
         assert_ne!(
-            app.audio_draft.as_ref().unwrap().choices.output.safe_mode,
+            app.audio.draft.as_ref().unwrap().choices.output.safe_mode,
             before.audio_safe_mode
         );
         assert_eq!(before, app.current_settings());
         app.recording.input_testing = true;
-        app.audio_draft.as_mut().unwrap().tone_until = Some(2.);
+        app.audio.draft.as_mut().unwrap().tone_until = Some(2.);
         click(&mut app, "MIDI");
         assert!(!app.recording.input_testing);
-        assert!(app.audio_draft.as_ref().unwrap().tone_until.is_none());
+        assert!(app.audio.draft.as_ref().unwrap().tone_until.is_none());
         click(&mut app, "Cancel");
-        assert!(app.audio_draft.is_none() && !app.show_audio_settings);
+        assert!(app.audio.draft.is_none() && !app.layout.show_audio_settings);
         assert_eq!(before, app.current_settings());
-        assert_eq!(history, app.history.undo_len());
+        assert_eq!(history, app.undo.history.undo_len());
     }
 }

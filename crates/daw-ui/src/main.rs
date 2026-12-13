@@ -7,6 +7,7 @@
 //!   import, and offline WAV export.
 
 mod app_settings;
+mod app_state;
 mod audio_clip_editor;
 mod audio_settings;
 mod audio_to_midi;
@@ -57,7 +58,6 @@ mod transport;
 mod tuner;
 mod workspace_layout;
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,7 +68,7 @@ use daw_core::{
     UndoHistory, monotonic_ns,
 };
 use daw_engine::{
-    AudioBufferCache, AudioHost, AudioHostInfo, EngineChannels, HostId, OutputDeviceInfo,
+    AudioBufferCache, AudioHost, EngineChannels, HostId,
     clap_host::{ClapPluginGarbage, ClapPluginRole},
     list_available_hosts, list_input_devices, list_midi_input_ports, list_output_devices,
 };
@@ -179,7 +179,8 @@ fn main() -> eframe::Result {
                 app.files.recovery = Recovery::discover();
                 app.recover_journaled_takes();
                 app.restore_layout(&cc.egui_ctx);
-                app.show_audio_settings = !app.audio_setup_complete || app.audio_host.is_none();
+                app.layout.show_audio_settings =
+                    !app.audio.setup_complete || app.audio.host.is_none();
                 app.refresh_track_templates();
             }
             Ok(Box::new(app))
@@ -191,51 +192,9 @@ struct DawApp {
     project: Project,
     audio_cache: AudioBufferCache,
     reference: reference::ReferenceState,
-    history: UndoHistory,
-    gesture_in_progress: bool,
-    /// The last committed edit was rolled back by the budget guard.
-    last_edit_rejected: bool,
-    /// This frame's pre-edit project for widget edits made while drawing
-    /// (`None` on frames that cannot edit). See `edit.rs`.
-    frame_before: Option<Project>,
-    /// The surface owning the current plug-in parameter gesture, if any.
-    param_gesture: Option<edit::ParamGestureKey>,
-    /// UI time of the last MIDI Learn CC folded into the open gesture.
-    midi_learn_gesture_last: Option<f64>,
-    /// Engine resyncs requested by this frame's widget edits (`edit.rs`).
-    frame_sync: edit::Sync,
-    current_project_path: Option<PathBuf>,
-    /// Bumped on every project replacement; exports stamp the generation
-    /// they started under so a mid-render switch can't inherit stale state.
-    project_generation: u64,
-    /// Cached output-device capabilities for the settings window, keyed by
-    /// (host, device); querying CPAL every frame is needlessly expensive.
-    caps_cache: Option<(
-        Option<daw_engine::HostId>,
-        Option<String>,
-        daw_engine::DeviceCapabilities,
-    )>,
-    saved_project: Option<Project>,
-    is_dirty: bool,
-    project_title_draft: Option<String>,
-    /// Keyboard Shortcuts window (F1).
     step_editor: step_editor::StepEditor,
-    show_shortcuts: bool,
     shortcuts: shortcuts::Editor,
     palette: command_palette::Palette,
-    /// Settings as last written to disk; layout changes are saved when they differ.
-    persisted_settings: app_settings::AppSettings,
-    /// Layout autosave is on (off in screenshot mode so captures never touch settings).
-    layout_restored: bool,
-    ui_zoom: f32,
-    inspector_width: f32,
-    recent_projects: Vec<PathBuf>,
-    /// The tip strip was closed (persisted in app settings).
-    tips_dismissed: bool,
-    tip_index: usize,
-    /// Arrangement height the user dragged to; `None` fits the tracks.
-    arrange_height: Option<f32>,
-    last_window_title: String,
     status_bar: StatusBar,
     reliability: reliability::Dashboard,
     engine_track_ids: Vec<u64>,
@@ -249,42 +208,13 @@ struct DawApp {
     focus: FocusManager,
     bottom_tab: BottomTab,
 
-    audio_host: Option<AudioHost>,
-    channels: Option<ActiveEngine>,
-    available_hosts: Vec<AudioHostInfo>,
-    selected_host_id: Option<HostId>,
-    available_devices: Vec<OutputDeviceInfo>,
-    audio_setup_complete: bool,
-    audio_draft: Option<audio_settings::Draft>,
-    requested_output: audio_settings::Output,
-    audio_error: Option<String>,
-    /// Stream-error counter value last surfaced to the user (live
-    /// disconnect polling in `logic` warns when it increments).
-    audio_stream_errors_seen: u64,
-    /// Why the opened backend differs from the requested one, when it fell back.
-    audio_backend_note: Option<String>,
-
     midi: MidiInput,
-    midi_output: Option<daw_engine::MidiOutputHost>,
-    available_midi_output_ports: Vec<String>,
-    enabled_midi_output_ports: Vec<String>,
-    midi_learn_mode: bool,
-    midi_learn_target: Option<daw_core::MidiLearnTarget>,
 
     transport: TransportBar,
     timeline: TimelineView,
     tuner: tuner::Tuner,
     piano_roll: PianoRollView,
     audio_editor: audio_clip_editor::AudioClipEditor,
-    /// In-progress Touch/Latch live automation write, if any.
-    auto_session: Option<auto_write::AutoWriteSession>,
-    /// UI time of the last throttled sequence sync from live writing.
-    auto_last_sync: f64,
-    /// Live-write request queued by a slider drag (applied by the app shell).
-    auto_write_request: Option<(u64, auto_write::AutoLaneKind, f32)>,
-    /// Pre-gesture normalized value of a control whose live write is about
-    /// to start (plug-in parameters), consumed by the session it matches.
-    pending_auto_origin: Option<(u64, auto_write::AutoLaneKind, f32)>,
     mixer: MixerView,
     files: FileWorkflow,
     media_loader: MediaLoader,
@@ -293,22 +223,7 @@ struct DawApp {
     clip_process: Option<clip_process::ClipProcessJob>,
     audio_to_midi: audio_to_midi::AudioToMidiPanel,
 
-    show_audio_settings: bool,
-    show_synth_panel: bool,
-    show_compact_inspector: bool,
-    show_keyboard_panel: bool,
-    computer_keyboard_enabled: bool,
-
     latest_telemetry: Option<TelemetrySnapshot>,
-    /// Per-pitch flash intensity (selected-track triggers), decayed per frame.
-    pitch_flash: [f32; 128],
-    meter_peak_left: f32,
-    /// Master output went over 0 dBFS; shown on the transport meter until clicked.
-    master_clipped: bool,
-    meter_peak_right: f32,
-    /// Decaying peak-hold ticks for the transport master meter.
-    meter_hold_left: f32,
-    meter_hold_right: f32,
     retired_garbage_count: u64,
 
     clap: clap_ui::ClapHosting,
@@ -318,33 +233,43 @@ struct DawApp {
     /// retrospective capture.
     retro: recording::RetrospectiveMidiBuffer,
     device_chain: device_chain::DeviceChainState,
-    metronome_enabled: bool,
-    metronome_gain: f32,
     /// `ui_time` of the latest frame, for status messages raised outside `ui`.
     last_ui_time: f64,
     /// Developer screenshot mode (`OVERDAW_CAPTURE`).
     capture: Option<capture::Capture>,
 
-    base_octave: i8,
-    qwerty_held: HashMap<egui::Key, (u64, u8)>,
-    mouse_held_note: Option<(u64, u8)>,
+    /// Undo history and the per-frame edit transaction.
+    undo: app_state::UndoState,
+    /// The open project file, its dirty state and recent files.
+    doc: app_state::Document,
+    /// Window layout, panel visibility and persisted preferences.
+    layout: app_state::Layout,
+    /// Audio backend, running engine and device setup.
+    audio: app_state::AudioDevice,
+    midi_out: app_state::MidiOutputs,
+    midi_learn: app_state::MidiLearnState,
+    /// Touch/Latch live automation writing.
+    auto_write: app_state::AutoWriteState,
+    meters: app_state::Meters,
+    keys: app_state::LiveKeys,
+    metronome: app_state::MetronomeSettings,
 }
 
 impl Drop for DawApp {
     fn drop(&mut self) {
         // Always stop the audio stream and release StartedPluginAudioProcessor handles
         // before dropping UI-owned PluginInstance handles.
-        if !self.is_dirty {
+        if !self.doc.dirty {
             self.clear_recovery();
         }
         // Stop the import worker (and any yt-dlp/ffmpeg child) before the
         // process exits; its temp dir is cleaned by the worker's own guards.
         self.audio_to_midi.abandon();
         self.retire_all_clap_nodes(CLAP_TEARDOWN_TIMEOUT);
-        self.audio_host = None;
+        self.audio.host = None;
         self.drain_clap_garbage();
         self.close_live_input();
-        self.channels = None;
+        self.audio.engine = None;
         self.clap.mounted.clear();
         self.clap.instances.clear();
     }
@@ -364,12 +289,12 @@ impl DawApp {
         let available_midi_ports = list_midi_input_ports().unwrap_or_default();
 
         let mut app = Self::from_settings(app_settings::AppSettings::load(), available_midi_ports);
-        app.available_hosts = available_hosts;
-        app.selected_host_id = default_host_id;
-        app.available_devices = available_devices;
-        app.available_midi_output_ports = daw_engine::list_midi_output_ports().unwrap_or_default();
-        if let Err(err) = app.start_audio_device(app.requested_output.clone()) {
-            app.audio_error = Some(err.clone());
+        app.audio.available_hosts = available_hosts;
+        app.audio.selected_host_id = default_host_id;
+        app.audio.available_devices = available_devices;
+        app.midi_out.available_ports = daw_engine::list_midi_output_ports().unwrap_or_default();
+        if let Err(err) = app.start_audio_device(app.audio.requested_output.clone()) {
+            app.audio.error = Some(err.clone());
             app.set_status(err, true, 0.);
         }
         app
@@ -388,37 +313,15 @@ impl DawApp {
         // taken when a clip is created/opened.
         let has_selected_clip = selected_clip.is_some();
         let engine_track_ids = project.tracks.iter().map(|t| t.id).collect();
+        let saved_project = project.clone();
 
         Self {
-            saved_project: Some(project.clone()),
             project,
             audio_cache: AudioBufferCache::default(),
             reference: Default::default(),
-            history: UndoHistory::default(),
-            gesture_in_progress: false,
-            last_edit_rejected: false,
-            frame_before: None,
-            param_gesture: None,
-            midi_learn_gesture_last: None,
-            frame_sync: edit::Sync::NONE,
-            current_project_path: None,
-            project_generation: 0,
-            caps_cache: None,
-            is_dirty: false,
-            project_title_draft: None,
             step_editor: Default::default(),
-            show_shortcuts: false,
             shortcuts: shortcuts::Editor::new(settings.shortcuts.clone()),
             palette: Default::default(),
-            tips_dismissed: settings.tips_dismissed,
-            tip_index: 0,
-            arrange_height: None,
-            layout_restored: false,
-            ui_zoom: 1.0,
-            inspector_width: settings.inspector_width,
-            recent_projects: settings.recent_projects.clone(),
-            persisted_settings: settings.clone(),
-            last_window_title: "OverDAW — Untitled".to_owned(),
             status_bar: StatusBar::default(),
             reliability: Default::default(),
             engine_track_ids,
@@ -431,37 +334,17 @@ impl DawApp {
                 EditorFocus::Timeline
             }),
             bottom_tab: BottomTab::PianoRoll,
-            audio_host: None,
-            channels: None,
-            available_hosts: Vec::new(),
-            selected_host_id: None,
-            available_devices: Vec::new(),
-            audio_setup_complete: settings.audio_setup_complete,
-            audio_draft: None,
-            requested_output: audio_settings::Output::from_settings(&settings),
-            audio_error: None,
-            audio_stream_errors_seen: 0,
-            audio_backend_note: None,
 
             midi: {
                 let mut midi = MidiInput::new(available_midi_ports);
                 midi.enabled_ports = settings.midi_input_ports.clone();
                 midi
             },
-            midi_output: None,
-            available_midi_output_ports: Vec::new(),
-            enabled_midi_output_ports: settings.midi_output_ports.clone(),
-            midi_learn_mode: false,
-            midi_learn_target: None,
             transport: TransportBar::default(),
             timeline: TimelineView::default(),
             tuner: tuner::Tuner::default(),
             piano_roll: PianoRollView::default(),
             audio_editor: audio_clip_editor::AudioClipEditor::default(),
-            auto_session: None,
-            auto_last_sync: 0.0,
-            auto_write_request: None,
-            pending_auto_origin: None,
             mixer: MixerView::default(),
             files: FileWorkflow::default(),
             media_loader: MediaLoader::new(),
@@ -473,30 +356,53 @@ impl DawApp {
             track_render: None,
             clip_process: None,
             audio_to_midi: audio_to_midi::AudioToMidiPanel::default(),
-            show_audio_settings: false,
-            show_synth_panel: true,
-            show_compact_inspector: false,
-            show_keyboard_panel: false,
-            computer_keyboard_enabled: false,
             latest_telemetry: None,
-            pitch_flash: [0.0; 128],
-            meter_peak_left: 0.0,
-            master_clipped: false,
-            meter_peak_right: 0.0,
-            meter_hold_left: 0.0,
-            meter_hold_right: 0.0,
             retired_garbage_count: 0,
             clap: clap_ui::ClapHosting::default(),
             recording: recording::RecordingState::new(&settings),
             retro: recording::RetrospectiveMidiBuffer::default(),
             device_chain: device_chain::DeviceChainState::default(),
-            metronome_enabled: settings.metronome_enabled,
-            metronome_gain: settings.metronome_gain,
             last_ui_time: 0.0,
             capture: None,
-            base_octave: 4,
-            qwerty_held: HashMap::new(),
-            mouse_held_note: None,
+
+            undo: app_state::UndoState::default(),
+            doc: app_state::Document {
+                path: None,
+                generation: 0,
+                saved: Some(saved_project),
+                dirty: false,
+                title_draft: None,
+                recent: settings.recent_projects.clone(),
+            },
+            layout: app_state::Layout {
+                restored: false,
+                ui_zoom: 1.0,
+                inspector_width: settings.inspector_width,
+                arrange_height: None,
+                tips_dismissed: settings.tips_dismissed,
+                tip_index: 0,
+                window_title: "OverDAW — Untitled".to_owned(),
+                show_shortcuts: false,
+                show_audio_settings: false,
+                show_synth_panel: true,
+                show_compact_inspector: false,
+                show_keyboard_panel: false,
+                persisted_settings: settings.clone(),
+            },
+            audio: app_state::AudioDevice::from_settings(&settings),
+            midi_out: app_state::MidiOutputs {
+                host: None,
+                available_ports: Vec::new(),
+                enabled_ports: settings.midi_output_ports.clone(),
+            },
+            midi_learn: app_state::MidiLearnState::default(),
+            auto_write: app_state::AutoWriteState::default(),
+            meters: app_state::Meters::default(),
+            keys: app_state::LiveKeys::default(),
+            metronome: app_state::MetronomeSettings {
+                enabled: settings.metronome_enabled,
+                gain: settings.metronome_gain,
+            },
         }
     }
 
@@ -504,7 +410,7 @@ impl DawApp {
     fn apply_capture_scenario(&mut self, scenario: capture::Scenario) {
         use capture::Scenario;
         // Screenshots never show the tip strip, whatever the saved preference says.
-        self.tips_dismissed = true;
+        self.layout.tips_dismissed = true;
         if scenario == Scenario::Empty {
             return;
         }
@@ -528,8 +434,8 @@ impl DawApp {
             }
             Scenario::Reference => self.capture_reference(),
             Scenario::Setup => {
-                self.audio_setup_complete = false;
-                self.show_audio_settings = true;
+                self.audio.setup_complete = false;
+                self.layout.show_audio_settings = true;
             }
             Scenario::Reliability => self.reliability.open = true,
             Scenario::Correction => self.capture_correction(),
@@ -561,19 +467,19 @@ impl DawApp {
                     }
                 }
                 self.project.update_pattern(t, c, pattern);
-                self.show_synth_panel = false;
-                self.arrange_height = Some(210.);
+                self.layout.show_synth_panel = false;
+                self.layout.arrange_height = Some(210.);
             }
             Scenario::Palette => self.palette.open(),
             Scenario::Bindings => {
-                self.show_shortcuts = true;
+                self.layout.show_shortcuts = true;
                 self.shortcuts.customize = true;
             }
-            Scenario::Shortcuts => self.show_shortcuts = true,
+            Scenario::Shortcuts => self.layout.show_shortcuts = true,
             Scenario::Panels => {
-                self.show_keyboard_panel = true;
+                self.layout.show_keyboard_panel = true;
                 self.files.export.open = true;
-                self.show_audio_settings = true;
+                self.layout.show_audio_settings = true;
             }
             Scenario::Tracks => {
                 let bar = self.project.transport.time_signature.ticks_per_bar();
@@ -650,8 +556,7 @@ impl DawApp {
                     && let Some(dir) = std::env::var_os("OVERDAW_CAPTURE_PROJECT_DIR")
                 {
                     // Takes land beside the (unsaved) project path, not in the data directory.
-                    self.current_project_path =
-                        Some(std::path::PathBuf::from(dir).join("Capture.json"));
+                    self.doc.path = Some(std::path::PathBuf::from(dir).join("Capture.json"));
                 }
                 self.recording.record_audio = true;
                 // The live take also exercises monitoring (this scenario's input is usually silent).
@@ -730,7 +635,7 @@ impl DawApp {
             Scenario::Stretch => {
                 let dir = std::env::var_os("OVERDAW_CAPTURE_PROJECT_DIR")
                     .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
-                self.current_project_path = Some(dir.join("Capture.json"));
+                self.doc.path = Some(dir.join("Capture.json"));
                 // Two seconds of a decaying tone, loudest at the start, so reversal shows.
                 let rate = 48_000_u32;
                 let take: Vec<f32> = (0..2 * rate as usize)
@@ -810,7 +715,7 @@ impl DawApp {
         // Widget edits (device chain, mixer inserts) may have changed a
         // chain or created references this frame.
         self.project.normalize_derived_state();
-        self.last_edit_rejected = false;
+        self.undo.last_edit_rejected = false;
         if projects_differ_ignoring_runtime(before, &self.project) {
             self.reject_over_budget_edit(before);
         }
@@ -845,29 +750,29 @@ impl DawApp {
     fn current_settings(&self) -> app_settings::AppSettings {
         app_settings::AppSettings {
             shortcuts: self.shortcuts.preferences.clone(),
-            metronome_enabled: self.metronome_enabled,
-            metronome_gain: self.metronome_gain,
+            metronome_enabled: self.metronome.enabled,
+            metronome_gain: self.metronome.gain,
             count_in_bars: self.recording.count_in_bars,
             pre_roll_bars: self.recording.pre_roll_bars,
-            tips_dismissed: self.tips_dismissed,
-            ui_zoom: self.ui_zoom,
-            recent_projects: self.recent_projects.clone(),
-            inspector_open: self.show_synth_panel,
-            inspector_width: self.inspector_width,
-            keyboard_open: self.show_keyboard_panel,
+            tips_dismissed: self.layout.tips_dismissed,
+            ui_zoom: self.layout.ui_zoom,
+            recent_projects: self.doc.recent.clone(),
+            inspector_open: self.layout.show_synth_panel,
+            inspector_width: self.layout.inspector_width,
+            keyboard_open: self.layout.show_keyboard_panel,
             mixer_tab: self.bottom_tab == BottomTab::Mixer,
             record_audio: self.recording.record_audio,
             midi_overdub: self.recording.midi_overdub,
             midi_input_ports: self.midi.enabled_ports.clone(),
-            midi_output_ports: self.enabled_midi_output_ports.clone(),
+            midi_output_ports: self.midi_out.enabled_ports.clone(),
             input_device: self.recording.input_device.clone(),
             input_channels: self.recording.input_channel_map,
-            audio_setup_complete: self.audio_setup_complete,
-            output_backend: self.requested_output.backend.clone(),
-            output_device: self.requested_output.device.clone(),
-            audio_safe_mode: self.requested_output.safe_mode,
-            output_sample_rate: self.requested_output.rate,
-            output_buffer_size: self.requested_output.buffer,
+            audio_setup_complete: self.audio.setup_complete,
+            output_backend: self.audio.requested_output.backend.clone(),
+            output_device: self.audio.requested_output.device.clone(),
+            audio_safe_mode: self.audio.requested_output.safe_mode,
+            output_sample_rate: self.audio.requested_output.rate,
+            output_buffer_size: self.audio.requested_output.buffer,
             record_offset_ms: self.recording.offset_ms,
             calibrated_path: self.recording.calibrated_path.clone(),
             sample_folders: self.samples.folders.clone(),
@@ -880,7 +785,7 @@ impl DawApp {
         let settings = self.current_settings();
         let result = settings.save();
         // Remember what was attempted so a failing disk doesn't retry every frame.
-        self.persisted_settings = settings;
+        self.layout.persisted_settings = settings;
         if let Err(err) = result {
             self.set_status(
                 format!("Could not save settings: {err}"),
@@ -892,32 +797,31 @@ impl DawApp {
 
     /// Re-applies the saved zoom, panels, and tab, and turns on layout autosave.
     fn restore_layout(&mut self, ctx: &egui::Context) {
-        let saved = self.persisted_settings.clone();
+        let saved = self.layout.persisted_settings.clone();
         ctx.set_zoom_factor(saved.ui_zoom);
-        self.ui_zoom = saved.ui_zoom;
-        self.show_synth_panel = saved.inspector_open;
-        self.show_keyboard_panel = saved.keyboard_open;
-        self.inspector_width = saved.inspector_width;
+        self.layout.ui_zoom = saved.ui_zoom;
+        self.layout.show_synth_panel = saved.inspector_open;
+        self.layout.show_keyboard_panel = saved.keyboard_open;
+        self.layout.inspector_width = saved.inspector_width;
         if saved.mixer_tab {
             self.bottom_tab = BottomTab::Mixer;
             self.focus.editor = EditorFocus::Mixer;
         }
-        self.layout_restored = true;
+        self.layout.restored = true;
     }
 
     /// Puts `path` at the top of File > Open Recent.
     pub(crate) fn remember_recent_project(&mut self, path: &std::path::Path) {
         let path = path.to_path_buf();
-        self.recent_projects.retain(|p| *p != path);
-        self.recent_projects.insert(0, path);
-        self.recent_projects
-            .truncate(app_settings::MAX_RECENT_PROJECTS);
+        self.doc.recent.retain(|p| *p != path);
+        self.doc.recent.insert(0, path);
+        self.doc.recent.truncate(app_settings::MAX_RECENT_PROJECTS);
     }
 
     /// Publish the request only after the stream opens. A failed attempt
     /// restores the previous effective stream and leaves its preferences intact.
     fn start_audio_device(&mut self, request: audio_settings::Output) -> Result<(), String> {
-        let host_id = request.host(&self.available_hosts)?;
+        let host_id = request.host(&self.audio.available_hosts)?;
         let device_name = request.device.as_deref();
         // Snapshot plug-in state before any teardown: if a plug-in
         // refuses to save, abort the switch with the working device
@@ -932,7 +836,7 @@ impl DawApp {
         }
         // Remember the currently working device so a failed switch can
         // fall back to it instead of leaving the session engineless.
-        let previous = self.audio_host.as_ref().map(|host| {
+        let previous = self.audio.host.as_ref().map(|host| {
             (
                 host.host_id,
                 host.device_name.clone(),
@@ -948,12 +852,12 @@ impl DawApp {
         self.project.transport.playing = false;
 
         self.retire_all_clap_nodes(CLAP_TEARDOWN_TIMEOUT);
-        self.audio_host = None;
+        self.audio.host = None;
         self.drain_clap_garbage();
         // The monitor feed belongs to the old engine; the input reopens (and hands its new
         // feed to the new engine) next frame if still needed.
         self.close_live_input();
-        self.channels = None;
+        self.audio.engine = None;
         self.clap.mounted.clear();
         self.clap.instances.clear();
         self.clap.restarting.clear();
@@ -962,7 +866,7 @@ impl DawApp {
         self.clap.mount_backlog = false;
         self.clap.failed_mounts.clear();
         self.clap.error = None;
-        self.audio_error = None;
+        self.audio.error = None;
         self.latest_telemetry = None;
         self.status_bar.reset_engine_load();
         let requested_options = daw_engine::AudioOutputOptions {
@@ -972,7 +876,7 @@ impl DawApp {
         match AudioHost::start_with_options(host_id, device_name, requested_options, &self.project)
         {
             Ok(connected) => {
-                self.requested_output = request;
+                self.audio.requested_output = request;
                 self.finish_audio_device_start(connected, host_id, was_playing, position);
                 Ok(())
             }
@@ -1007,14 +911,14 @@ impl DawApp {
                                 let reason = format!(
                                     "Audio failed to start. {err}. Could not restore {prev_name}. {fallback_err}"
                                 );
-                                self.audio_error = Some(reason.clone());
+                                self.audio.error = Some(reason.clone());
                                 Err(reason)
                             }
                         }
                     }
                     None => {
                         let reason = format!("Audio failed to start. {err}");
-                        self.audio_error = Some(reason.clone());
+                        self.audio.error = Some(reason.clone());
                         Err(reason)
                     }
                 }
@@ -1046,11 +950,11 @@ impl DawApp {
             delay_grow_rx,
         } = ch;
 
-        self.selected_host_id = Some(host.host_id);
-        self.available_devices = list_output_devices(Some(host.host_id)).unwrap_or_default();
+        self.audio.selected_host_id = Some(host.host_id);
+        self.audio.available_devices = list_output_devices(Some(host.host_id)).unwrap_or_default();
         // The opened backend is the effective one; say so when it fell back
         // from what was requested.
-        self.audio_backend_note = match requested_host {
+        self.audio.backend_note = match requested_host {
             Some(requested) if requested != host.host_id => Some(format!(
                 "Requested {} is unavailable; using {} instead.",
                 requested.name(),
@@ -1059,12 +963,12 @@ impl DawApp {
             _ => None,
         };
         if let Some(note) = &host.fallback_note {
-            match &mut self.audio_backend_note {
+            match &mut self.audio.backend_note {
                 Some(existing) => {
                     existing.push(' ');
                     existing.push_str(note);
                 }
-                None => self.audio_backend_note = Some(note.clone()),
+                None => self.audio.backend_note = Some(note.clone()),
             }
         }
         // Keep a missing named input selected. Opening it must fail explicitly,
@@ -1081,9 +985,9 @@ impl DawApp {
 
         self.midi.attach(midi_in_txs);
         // A prior output host belongs to the old engine queue; replace it.
-        self.midi_output = Some(daw_engine::MidiOutputHost::new(midi_out_rx));
-        for port in self.enabled_midi_output_ports.clone() {
-            if let Some(output) = &mut self.midi_output
+        self.midi_out.host = Some(daw_engine::MidiOutputHost::new(midi_out_rx));
+        for port in self.midi_out.enabled_ports.clone() {
+            if let Some(output) = &mut self.midi_out.host
                 && let Err(err) = output.connect_port(&port)
             {
                 self.set_status(
@@ -1094,13 +998,14 @@ impl DawApp {
             }
         }
         self.reliability.engine_started();
-        self.audio_host = Some(host);
+        self.audio.host = Some(host);
         self.check_calibrated_path(None);
-        self.audio_stream_errors_seen = self
-            .audio_host
+        self.audio.stream_errors_seen = self
+            .audio
+            .host
             .as_ref()
             .map_or(0, |host| host.error_count.load(Ordering::Relaxed));
-        self.channels = Some(ActiveEngine {
+        self.audio.engine = Some(ActiveEngine {
             cmd_tx: EngineCommands::new(cmd_tx),
             armed_track_id,
             telemetry,
@@ -1119,11 +1024,11 @@ impl DawApp {
         self.sync_audio_clips_to_engine();
         self.sync_clap_plugins_to_engine(None);
         self.send_metronome_params();
-        let cmd_tx = self.channels.as_mut().map(|ch| &mut ch.cmd_tx);
+        let cmd_tx = self.audio.engine.as_mut().map(|ch| &mut ch.cmd_tx);
         self.transport
             .issue_seek_tick(position, &mut self.project.transport, cmd_tx);
         if was_playing && !self.playback_blocked_over_budget() {
-            let cmd_tx = self.channels.as_mut().map(|ch| &mut ch.cmd_tx);
+            let cmd_tx = self.audio.engine.as_mut().map(|ch| &mut ch.cmd_tx);
             self.transport
                 .toggle_play(&mut self.project.transport, cmd_tx);
         }
@@ -1131,8 +1036,8 @@ impl DawApp {
 
     fn send_metronome_params(&mut self) {
         self.send_command(Command::SetMetronome {
-            enabled: self.metronome_enabled,
-            gain: self.metronome_gain,
+            enabled: self.metronome.enabled,
+            gain: self.metronome.gain,
         });
     }
 
@@ -1155,7 +1060,7 @@ impl DawApp {
             _ => cmd,
         };
         let mut overflowed = false;
-        if let Some(ch) = &mut self.channels {
+        if let Some(ch) = &mut self.audio.engine {
             ch.cmd_tx.send(cmd);
             overflowed = ch.cmd_tx.take_overflowed();
         }
@@ -1418,7 +1323,7 @@ impl DawApp {
         if self.playback_blocked_over_budget() {
             // Safe mode: empty the engine so nothing stale plays under a
             // project that must not be prepared, and stop the transport.
-            let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+            let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
             self.transport
                 .stop_and_rewind(&mut self.project.transport, cmd_tx);
             for old_id in std::mem::take(&mut self.engine_track_ids) {
@@ -1522,7 +1427,7 @@ impl DawApp {
         self.sync_clap_plugins_to_engine(ui_time);
 
         if stop_and_rewind {
-            let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+            let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
             self.transport
                 .stop_and_rewind(&mut self.project.transport, cmd_tx);
         }
@@ -1533,12 +1438,13 @@ impl DawApp {
     }
 
     fn update_dirty_state(&mut self) {
-        let was_dirty = self.is_dirty;
-        self.is_dirty = self
-            .saved_project
+        let was_dirty = self.doc.dirty;
+        self.doc.dirty = self
+            .doc
+            .saved
             .as_ref()
             .is_none_or(|saved| projects_differ_ignoring_runtime(saved, &self.project));
-        if was_dirty && !self.is_dirty {
+        if was_dirty && !self.doc.dirty {
             self.clear_recovery();
         }
     }
@@ -1557,19 +1463,19 @@ impl DawApp {
         self.flush_midi_learn_gesture();
         // A live-write session's `before` snapshot belongs to the pre-undo
         // project; abandon it instead of finishing against the undone one.
-        self.auto_session = None;
-        self.auto_write_request = None;
+        self.auto_write.session = None;
+        self.auto_write.request = None;
         // A param drag in flight belongs to the pre-undo state too: abandon
         // it so the next dragged frame records a fresh snapshot instead of
         // folding into the undone gesture (which would lose its undo step).
-        self.param_gesture = None;
+        self.undo.param_gesture = None;
         // Capture plugin state changed since the last snapshot, so redo can restore it.
         self.snapshot_clap_states_into_project();
-        if let Some(prev) = self.history.undo(&self.project) {
+        if let Some(prev) = self.undo.history.undo(&self.project) {
             let label = daw_core::describe_change(&prev, &self.project);
             self.clip_process = None;
             self.track_render = None;
-            self.gesture_in_progress = false;
+            self.undo.gesture_in_progress = false;
             self.release_all_live_inputs();
             self.project = prev;
             self.update_dirty_state();
@@ -1584,14 +1490,14 @@ impl DawApp {
             return;
         }
         self.flush_midi_learn_gesture();
-        self.auto_session = None;
-        self.auto_write_request = None;
-        self.param_gesture = None;
-        if let Some(next) = self.history.redo(&self.project) {
+        self.auto_write.session = None;
+        self.auto_write.request = None;
+        self.undo.param_gesture = None;
+        if let Some(next) = self.undo.history.redo(&self.project) {
             let label = daw_core::describe_change(&self.project, &next);
             self.clip_process = None;
             self.track_render = None;
-            self.gesture_in_progress = false;
+            self.undo.gesture_in_progress = false;
             self.release_all_live_inputs();
             self.project = next;
             self.update_dirty_state();
@@ -1611,24 +1517,24 @@ impl DawApp {
             return;
         }
         self.flush_midi_learn_gesture();
-        self.auto_session = None;
-        self.auto_write_request = None;
-        self.param_gesture = None;
+        self.auto_write.session = None;
+        self.auto_write.request = None;
+        self.undo.param_gesture = None;
         if steps < 0 {
             self.snapshot_clap_states_into_project();
         }
         let mut moved = 0;
         for _ in 0..steps.unsigned_abs() {
             let next = if steps < 0 {
-                self.history.undo(&self.project)
+                self.undo.history.undo(&self.project)
             } else {
-                self.history.redo(&self.project)
+                self.undo.history.redo(&self.project)
             };
             let Some(next) = next else {
                 break;
             };
             if moved == 0 {
-                self.gesture_in_progress = false;
+                self.undo.gesture_in_progress = false;
                 self.release_all_live_inputs();
             }
             self.project = next;
@@ -1649,7 +1555,7 @@ impl DawApp {
     fn recent_projects_menu(&self, ui: &mut egui::Ui) -> Option<RecentChoice> {
         ui.set_min_width(260.0);
         let mut choice = None;
-        for path in &self.recent_projects {
+        for path in &self.doc.recent {
             let name = path.file_stem().map_or_else(
                 || path.display().to_string(),
                 |stem| stem.to_string_lossy().into_owned(),
@@ -1675,8 +1581,8 @@ impl DawApp {
     fn history_menu(&self, ui: &mut egui::Ui) -> Option<isize> {
         const SHOWN: usize = 40;
         ui.set_min_width(260.0);
-        let undo = self.history.undo_labels(&self.project);
-        let redo = self.history.redo_labels(&self.project);
+        let undo = self.undo.history.undo_labels(&self.project);
+        let redo = self.undo.history.redo_labels(&self.project);
         if undo.is_empty() && redo.is_empty() {
             ui.label(egui::RichText::new("No edits yet").color(theme::palette::TEXT_FAINT));
             return None;
@@ -1736,10 +1642,10 @@ impl DawApp {
 
     /// A slim, dismissible strip of tips for new users.
     fn draw_tip_strip(&mut self, ui: &mut egui::Ui) {
-        if self.tips_dismissed {
+        if self.layout.tips_dismissed {
             return;
         }
-        let (text, binding) = TIPS[self.tip_index % TIPS.len()];
+        let (text, binding) = TIPS[self.layout.tip_index % TIPS.len()];
         let tip = match binding {
             Some(id) if id.shortcut(ui.ctx()).is_empty() => TIPS[0].0.to_owned(),
             Some(id) => text.replace("{}", &id.shortcut(ui.ctx())),
@@ -1776,7 +1682,7 @@ impl DawApp {
                             )
                             .clicked()
                         {
-                            self.tips_dismissed = true;
+                            self.layout.tips_dismissed = true;
                             self.save_settings();
                         }
                         if ui
@@ -1789,13 +1695,13 @@ impl DawApp {
                             )
                             .clicked()
                         {
-                            self.show_shortcuts = true;
+                            self.layout.show_shortcuts = true;
                         }
                         if ui
                             .add(
                                 theme::Button::new(format!(
                                     "Next tip ({}/{})",
-                                    self.tip_index % TIPS.len() + 1,
+                                    self.layout.tip_index % TIPS.len() + 1,
                                     TIPS.len()
                                 ))
                                 .small()
@@ -1803,7 +1709,7 @@ impl DawApp {
                             )
                             .clicked()
                         {
-                            self.tip_index = (self.tip_index + 1) % TIPS.len();
+                            self.layout.tip_index = (self.layout.tip_index + 1) % TIPS.len();
                         }
                     });
                 });
@@ -1815,7 +1721,7 @@ impl DawApp {
     /// engine init and every frame the queues drain, covering all selection
     /// changes without patching each assignment site).
     fn sync_selected_track_telemetry(&self) {
-        if let Some(ch) = &self.channels {
+        if let Some(ch) = &self.audio.engine {
             ch.telemetry
                 .set_selected_track_id(self.selected_track_id.unwrap_or(0));
         }
@@ -1823,7 +1729,7 @@ impl DawApp {
 
     fn drain_engine_queues(&mut self, dt_secs: f32) {
         self.sync_selected_track_telemetry();
-        for flash in &mut self.pitch_flash {
+        for flash in &mut self.meters.pitch_flash {
             *flash = (*flash - dt_secs / 0.14).max(0.0);
         }
         self.drain_clap_garbage();
@@ -1834,7 +1740,7 @@ impl DawApp {
         // stalls the UI. Leftover requests stay in the ring for next frame.
         let mut grow_requests = [None; 32];
         let (snap, retired_now) = {
-            let Some(ch) = &mut self.channels else {
+            let Some(ch) = &mut self.audio.engine else {
                 return;
             };
             ch.cmd_tx.flush();
@@ -1873,18 +1779,18 @@ impl DawApp {
         self.retired_garbage_count += retired_now;
 
         let decay = (-dt_secs / 0.12).exp();
-        self.meter_peak_left = (self.meter_peak_left * decay).max(snap.peak_left);
-        self.meter_peak_right = (self.meter_peak_right * decay).max(snap.peak_right);
-        self.meter_hold_left =
-            transport::peak_hold_decay(self.meter_hold_left, snap.peak_left, dt_secs);
-        self.meter_hold_right =
-            transport::peak_hold_decay(self.meter_hold_right, snap.peak_right, dt_secs);
-        self.master_clipped |= snap.peak_left.max(snap.peak_right) >= 1.0;
+        self.meters.peak_left = (self.meters.peak_left * decay).max(snap.peak_left);
+        self.meters.peak_right = (self.meters.peak_right * decay).max(snap.peak_right);
+        self.meters.hold_left =
+            transport::peak_hold_decay(self.meters.hold_left, snap.peak_left, dt_secs);
+        self.meters.hold_right =
+            transport::peak_hold_decay(self.meters.hold_right, snap.peak_right, dt_secs);
+        self.meters.master_clipped |= snap.peak_left.max(snap.peak_right) >= 1.0;
 
         for pitch in 0..128 {
             let word = snap.triggered_pitches[pitch / 64];
             if word >> (pitch % 64) & 1 == 1 {
-                self.pitch_flash[pitch] = 1.0;
+                self.meters.pitch_flash[pitch] = 1.0;
             }
         }
         self.mixer.update_track_meters(&snap, dt_secs);
@@ -1929,7 +1835,7 @@ impl DawApp {
                 // engine before playing.
                 self.sync_project_to_engine(false, Some(ui_time));
             }
-            let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+            let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
             self.transport
                 .toggle_play(&mut self.project.transport, cmd_tx);
         }
@@ -1941,15 +1847,15 @@ impl DawApp {
     /// moment the host's error counter increments, instead of leaving
     /// the user listening to silence with no explanation.
     fn poll_audio_stream_errors(&mut self, ui_time: f64) {
-        let (errors, detail) = match &self.audio_host {
+        let (errors, detail) = match &self.audio.host {
             Some(host) => (
                 host.error_count.load(Ordering::Relaxed),
                 host.last_stream_error(),
             ),
             None => (0, None),
         };
-        if errors > self.audio_stream_errors_seen {
-            self.audio_stream_errors_seen = errors;
+        if errors > self.audio.stream_errors_seen {
+            self.audio.stream_errors_seen = errors;
             let detail = detail.unwrap_or_else(|| "unknown stream error".to_owned());
             self.set_status(
                 format!(
@@ -2013,25 +1919,26 @@ impl eframe::App for DawApp {
             self.set_status("MIDI input overflowed; some notes were lost", true, ui_time);
         }
         self.status_bar.expire_info(ui_time);
-        self.ui_zoom = ctx.zoom_factor();
-        if self.layout_restored
+        self.layout.ui_zoom = ctx.zoom_factor();
+        if self.layout.restored
             && !ctx.input(|i| i.pointer.any_down())
-            && self.current_settings() != self.persisted_settings
+            && self.current_settings() != self.layout.persisted_settings
         {
             self.save_settings();
         }
 
         let file_label = self
-            .current_project_path
+            .doc
+            .path
             .as_ref()
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
             .unwrap_or("Untitled");
-        let dirty_suffix = if self.is_dirty { " *" } else { "" };
+        let dirty_suffix = if self.doc.dirty { " *" } else { "" };
         let desired_title = format!("OverDAW — {file_label}{dirty_suffix}");
-        if desired_title != self.last_window_title {
+        if desired_title != self.layout.window_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(desired_title.clone()));
-            self.last_window_title = desired_title;
+            self.layout.window_title = desired_title;
         }
 
         let active_voices = self.latest_telemetry.map_or(0, |t| t.active_voices);
@@ -2053,8 +1960,8 @@ impl eframe::App for DawApp {
             .is_some_and(|t| (ui_time - t) < 0.25);
         if self.project.transport.playing
             || active_voices > 0
-            || self.meter_peak_left > 1e-4
-            || self.meter_peak_right > 1e-4
+            || self.meters.peak_left > 1e-4
+            || self.meters.peak_right > 1e-4
             || export_running
             || midi_recent
             || self
@@ -2086,17 +1993,17 @@ impl eframe::App for DawApp {
         // sessions. Edits only come from input, so skip the copy on hover-only frames
         // (idle, playback) and while an already-started drag is just moving.
         let may_edit = self.palette.edit.is_some()
-            || frame_may_edit(&ctx, self.gesture_in_progress)
+            || frame_may_edit(&ctx, self.undo.gesture_in_progress)
             || self.timeline.is_renaming()
             || self.mixer.is_renaming()
-            || self.project_title_draft.is_some();
+            || self.doc.title_draft.is_some();
         if may_edit {
             // Fold any drained plug-in parameter state into the project
             // BEFORE capturing the pre-edit snapshot, so an unrelated
             // edit's Undo can never revert a parameter edit (P1-9).
             self.snapshot_clap_states_into_project();
         }
-        self.frame_before = may_edit.then(|| self.project.clone());
+        self.undo.frame_before = may_edit.then(|| self.project.clone());
 
         let mut edits = FrameEdits::default();
         let total_display_bars = project_total_bars(&self.project);
@@ -2109,13 +2016,13 @@ impl eframe::App for DawApp {
             &mut edits.gesture,
             &mut edits.discrete,
         );
-        if let Some((tid, kind, value)) = self.auto_write_request.take() {
+        if let Some((tid, kind, value)) = self.auto_write.request.take() {
             self.note_auto_write_with_snapshot(
                 tid,
                 kind,
                 value,
                 ui_time,
-                self.frame_before.clone(),
+                self.undo.frame_before.clone(),
             );
         }
         self.capture_new_dialogs(&ctx);
@@ -2132,13 +2039,13 @@ impl eframe::App for DawApp {
         );
         self.sync_selection_bounds();
 
-        let frame_before = self.frame_before.take();
+        let frame_before = self.undo.frame_before.take();
         if let Some(before) = &frame_before {
             self.guard_frame_edits(before);
         }
         let ended_gesture = commit_frame_undo(
-            &mut self.history,
-            &mut self.gesture_in_progress,
+            &mut self.undo.history,
+            &mut self.undo.gesture_in_progress,
             &self.project,
             frame_before.as_ref(),
             edits.gesture,
@@ -2152,7 +2059,7 @@ impl eframe::App for DawApp {
         self.draw_audio_to_midi_panel(&ctx, ui_time);
         self.draw_reliability(&ctx);
         self.draw_audio_settings(&ctx, ui_time);
-        if !self.show_audio_settings {
+        if !self.layout.show_audio_settings {
             // Every close path (window X, Escape, top-bar toggle) lands here;
             // monitoring/recording reopen the input on their own if needed.
             self.recording.input_testing = false;
@@ -2160,7 +2067,7 @@ impl eframe::App for DawApp {
         self.draw_clap_editor_window(&ctx, ui_time);
         // The floating plug-in window runs after the inspector drain above;
         // drain again so Touch/Latch writes from its sliders land same-frame.
-        if let Some((tid, kind, value)) = self.auto_write_request.take() {
+        if let Some((tid, kind, value)) = self.auto_write.request.take() {
             self.note_auto_write_with_snapshot(tid, kind, value, ui_time, frame_before.clone());
         }
         self.draw_shortcuts_window(&ctx);

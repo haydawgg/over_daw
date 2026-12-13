@@ -64,7 +64,7 @@ impl DawApp {
             if map.consume(Id::Play, input) {
                 toggle_play = true;
             }
-            if self.computer_keyboard_enabled {
+            if self.keys.computer_keyboard_enabled {
                 if map.consume(Id::OctaveDown, input) {
                     octave_delta -= 1;
                 }
@@ -75,15 +75,15 @@ impl DawApp {
 
             for &(key, semitone_offset) in QWERTY_PIANO_KEYS {
                 if let Some((active_tid, monitor_input)) = target
-                    && self.computer_keyboard_enabled
+                    && self.keys.computer_keyboard_enabled
                     && no_cmd_mod
                     && input.key_pressed(key)
-                    && !self.qwerty_held.contains_key(&key)
+                    && !self.keys.qwerty_held.contains_key(&key)
                 {
-                    let pitch = ((i16::from(self.base_octave) + 1) * 12
+                    let pitch = ((i16::from(self.keys.base_octave) + 1) * 12
                         + i16::from(semitone_offset))
                     .clamp(0, 127) as u8;
-                    self.qwerty_held.insert(key, (active_tid, pitch));
+                    self.keys.qwerty_held.insert(key, (active_tid, pitch));
                     recorded_on.push((pitch, 105));
                     if monitor_input {
                         pending_cmds.push(Command::NoteOn {
@@ -94,7 +94,7 @@ impl DawApp {
                     }
                 }
                 if input.key_released(key)
-                    && let Some((tid, pitch)) = self.qwerty_held.remove(&key)
+                    && let Some((tid, pitch)) = self.keys.qwerty_held.remove(&key)
                 {
                     recorded_off.push(pitch);
                     pending_cmds.push(Command::NoteOff {
@@ -113,7 +113,7 @@ impl DawApp {
             self.record_note_off(pitch, now_ns);
         }
         if octave_delta != 0 {
-            self.base_octave = (self.base_octave + octave_delta).clamp(1, 7);
+            self.keys.base_octave = (self.keys.base_octave + octave_delta).clamp(1, 7);
         }
         if toggle_play {
             self.run_command(Id::Play, ctx, ui_time);
@@ -132,8 +132,8 @@ impl DawApp {
             self.run_command(id, ctx, ui_time);
         }
         if escape == Some(Escape::ExitLearn) {
-            self.midi_learn_mode = false;
-            self.midi_learn_target = None;
+            self.midi_learn.mode = false;
+            self.midi_learn.target = None;
             self.set_status("MIDI Learn off", false, ui_time);
         }
     }
@@ -143,7 +143,7 @@ impl DawApp {
             return;
         };
         // Same octave the QWERTY keys play; 25 keys from C8 still end below MIDI 127.
-        let start_midi = ((i16::from(self.base_octave) + 1) * 12).clamp(0, 127 - 24) as u8;
+        let start_midi = ((i16::from(self.keys.base_octave) + 1) * 12).clamp(0, 127 - 24) as u8;
         let num_semitones = 25_u8;
         let end_midi = start_midi + num_semitones - 1;
 
@@ -159,20 +159,20 @@ impl DawApp {
             ui.label(crate::theme::micro_heading("Keyboard"));
             if ui
                 .add_enabled(
-                    self.base_octave > 1,
+                    self.keys.base_octave > 1,
                     crate::theme::Button::new("Oct −")
                         .small()
                         .tooltip(Id::OctaveDown.hint(ui.ctx(), "Shift down one octave")),
                 )
                 .clicked()
             {
-                self.base_octave = (self.base_octave - 1).clamp(1, 7);
+                self.keys.base_octave = (self.keys.base_octave - 1).clamp(1, 7);
             }
             ui.label(
                 egui::RichText::new(format!(
                     "C{}–C{}",
-                    self.base_octave,
-                    (self.base_octave + 2).min(9)
+                    self.keys.base_octave,
+                    (self.keys.base_octave + 2).min(9)
                 ))
                 .small()
                 .monospace()
@@ -180,14 +180,14 @@ impl DawApp {
             );
             if ui
                 .add_enabled(
-                    self.base_octave < 7,
+                    self.keys.base_octave < 7,
                     crate::theme::Button::new("Oct +")
                         .small()
                         .tooltip(Id::OctaveUp.hint(ui.ctx(), "Shift up one octave")),
                 )
                 .clicked()
             {
-                self.base_octave = (self.base_octave + 1).clamp(1, 7);
+                self.keys.base_octave = (self.keys.base_octave + 1).clamp(1, 7);
             }
             ui.separator();
             if ui
@@ -195,7 +195,7 @@ impl DawApp {
             crate::theme::Button::new("QWERTY Input")
                 .small()
                 .toggled(
-                    self.computer_keyboard_enabled,
+                    self.keys.computer_keyboard_enabled,
                     crate::theme::role::ACCENT,
                     crate::theme::OnStyle::Tint,
                 )
@@ -203,8 +203,8 @@ impl DawApp {
         )
         .clicked()
     {
-        self.computer_keyboard_enabled = !self.computer_keyboard_enabled;
-        if !self.computer_keyboard_enabled {
+        self.keys.computer_keyboard_enabled = !self.keys.computer_keyboard_enabled;
+        if !self.keys.computer_keyboard_enabled {
             self.release_all_live_inputs();
         }
     }
@@ -257,8 +257,8 @@ impl DawApp {
         };
 
         let next_note = hovered_pitch.map(|p| (active_tid, p));
-        if next_note != self.mouse_held_note {
-            if let Some((old_tid, old_pitch)) = self.mouse_held_note {
+        if next_note != self.keys.mouse_held_note {
+            if let Some((old_tid, old_pitch)) = self.keys.mouse_held_note {
                 self.record_note_off(old_pitch, monotonic_ns());
                 self.send_command(Command::NoteOff {
                     track_id: old_tid,
@@ -275,16 +275,17 @@ impl DawApp {
                     });
                 }
             }
-            self.mouse_held_note = next_note;
+            self.keys.mouse_held_note = next_note;
         }
 
         let is_pitch_active = |midi: u8| -> bool {
-            self.mouse_held_note.is_some_and(|(_, p)| p == midi)
-                || self.qwerty_held.values().any(|&(_, p)| p == midi)
+            self.keys.mouse_held_note.is_some_and(|(_, p)| p == midi)
+                || self.keys.qwerty_held.values().any(|&(_, p)| p == midi)
         };
         // Sequenced selected-track notes light keys via pitch_flash too.
         let flash_of = |midi: u8| {
-            self.pitch_flash
+            self.meters
+                .pitch_flash
                 .get(usize::from(midi))
                 .copied()
                 .unwrap_or(0.0)
@@ -411,7 +412,7 @@ const fn qwerty_hint_for_offset(offset: u8) -> Option<&'static str> {
 
 impl DawApp {
     pub(super) fn draw_keyboard_panel(&mut self, ui: &mut egui::Ui, compact: bool) {
-        let mut show_keyboard_panel = self.show_keyboard_panel;
+        let mut show_keyboard_panel = self.layout.show_keyboard_panel;
         egui::Panel::bottom("keyboard_panel")
             .resizable(true)
             .default_size(if compact { 74.0 } else { 102.0 })
@@ -431,7 +432,7 @@ impl DawApp {
                             Button::new("Computer Keys")
                                 .small()
                                 .toggled(
-                                    self.computer_keyboard_enabled,
+                                    self.keys.computer_keyboard_enabled,
                                     role::ACCENT,
                                     OnStyle::Solid,
                                 )
@@ -441,8 +442,8 @@ impl DawApp {
                         )
                         .clicked()
                     {
-                        self.computer_keyboard_enabled = !self.computer_keyboard_enabled;
-                        if !self.computer_keyboard_enabled {
+                        self.keys.computer_keyboard_enabled = !self.keys.computer_keyboard_enabled;
+                        if !self.keys.computer_keyboard_enabled {
                             self.release_all_live_inputs();
                         }
                     }
@@ -450,41 +451,41 @@ impl DawApp {
                     theme::caption(ui, "Octave");
                     if ui
                         .add_enabled(
-                            self.base_octave > 1,
+                            self.keys.base_octave > 1,
                             Button::icon(Icon::ChevronDown)
                                 .small()
                                 .tooltip(Id::OctaveDown.hint(ui.ctx(), "Octave down")),
                         )
                         .clicked()
                     {
-                        self.base_octave = (self.base_octave - 1).clamp(1, 7);
+                        self.keys.base_octave = (self.keys.base_octave - 1).clamp(1, 7);
                     }
-                    theme::readout(ui, &format!("C{}", self.base_octave), 40.0);
+                    theme::readout(ui, &format!("C{}", self.keys.base_octave), 40.0);
                     if ui
                         .add_enabled(
-                            self.base_octave < 7,
+                            self.keys.base_octave < 7,
                             Button::icon(Icon::ChevronUp)
                                 .small()
                                 .tooltip(Id::OctaveUp.hint(ui.ctx(), "Octave up")),
                         )
                         .clicked()
                     {
-                        self.base_octave = (self.base_octave + 1).clamp(1, 7);
+                        self.keys.base_octave = (self.keys.base_octave + 1).clamp(1, 7);
                     }
                 });
                 ui.add_space(4.0);
                 self.draw_piano_keyboard(ui);
             });
-        self.show_keyboard_panel = show_keyboard_panel;
-        if !show_keyboard_panel && self.computer_keyboard_enabled {
-            self.computer_keyboard_enabled = false;
+        self.layout.show_keyboard_panel = show_keyboard_panel;
+        if !show_keyboard_panel && self.keys.computer_keyboard_enabled {
+            self.keys.computer_keyboard_enabled = false;
             self.release_all_live_inputs();
         }
     }
 
     /// Every shortcut, grouped by where it applies (Help ▸ Keyboard Shortcuts, F1).
     pub(super) fn draw_shortcuts_window(&mut self, ctx: &egui::Context) {
-        if !self.show_shortcuts {
+        if !self.layout.show_shortcuts {
             self.shortcuts.cancel();
             return;
         }
@@ -621,7 +622,7 @@ impl DawApp {
                     });
             });
         if !open {
-            self.show_shortcuts = false;
+            self.layout.show_shortcuts = false;
         }
     }
 }

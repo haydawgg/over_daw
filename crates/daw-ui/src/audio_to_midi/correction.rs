@@ -710,7 +710,7 @@ impl DawApp {
             track,
             clip: clip.clone(),
             tempo: tempo.clone(),
-            generation: self.project_generation,
+            generation: self.doc.generation,
         };
         let (tx, progress) = std::sync::mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -735,7 +735,7 @@ impl DawApp {
             progress,
             cancel,
             cancel_requested: false,
-            project_generation: self.project_generation,
+            project_generation: self.doc.generation,
             staging: None,
         });
         panel.clip = Some(target);
@@ -748,7 +748,7 @@ impl DawApp {
         let panel = &self.audio_to_midi;
         let target = panel.clip.as_ref().ok_or("No source clip")?;
         let clip = &target.clip;
-        if target.generation != self.project_generation
+        if target.generation != self.doc.generation
             || self.project.audio_clip(target.track, clip.id) != Some(clip)
             || self.project.tempo_map() != target.tempo
         {
@@ -756,7 +756,7 @@ impl DawApp {
                 "The source clip or tempo changed. Discard this take and analyze again.".into(),
             );
         }
-        if self.recording.session.is_some() || self.gesture_in_progress {
+        if self.recording.session.is_some() || self.undo.gesture_in_progress {
             return Err("Finish recording or editing first.".into());
         }
         if self.project.tracks.len() >= daw_core::MAX_TRACKS {
@@ -785,7 +785,7 @@ impl DawApp {
             app.selected_track_id = Some(tid);
             app.selected_clip = Some(crate::SelectedClip::Midi(cid));
         });
-        if self.last_edit_rejected {
+        if self.undo.last_edit_rejected {
             return Err("The MIDI exceeds the project event budget.".into());
         }
         self.bottom_tab = crate::BottomTab::PianoRoll;
@@ -826,7 +826,7 @@ impl DawApp {
             self.send_command(daw_core::Command::PreviewAudio(None));
         }
         match action {
-            Action::Play(_) if self.channels.is_none() => {
+            Action::Play(_) if self.audio.engine.is_none() => {
                 editor.message = Some("Choose an audio output in Audio & MIDI to audition.".into());
             }
             Action::Play(tones) => {
@@ -1023,7 +1023,7 @@ mod tests {
         theme::install(&ctx);
         let mut app = DawApp::new();
         app.capture_correction();
-        let history = app.history.undo_len();
+        let history = app.undo.history.undo_len();
         for (button, count) in [("Back without changes", 16), ("Apply corrections", 15)] {
             if app.audio_to_midi.correction.is_none() {
                 click(&mut app, &ctx, "Edit notes");
@@ -1041,7 +1041,7 @@ mod tests {
                     .len(),
                 count
             );
-            assert_eq!(app.history.undo_len(), history);
+            assert_eq!(app.undo.history.undo_len(), history);
         }
     }
 
@@ -1069,7 +1069,7 @@ mod tests {
         app.selected_clip = Some(crate::SelectedClip::Audio(cid));
         let original = app.project.audio_clip(track, cid).unwrap().clone();
         let tracks = app.project.tracks.len();
-        let history = app.history.undo_len();
+        let history = app.undo.history.undo_len();
         app.transcribe_clip(MidiStemKind::Piano, 0.);
         for _ in 0..600 {
             app.poll_audio_to_midi(0.1);
@@ -1087,7 +1087,7 @@ mod tests {
         assert!(app.commit_clip_notes(&notes, 0.).is_err());
         app.project.audio_clip_mut(track, cid).unwrap().offset_secs = original.offset_secs;
         assert_eq!(app.project.tracks.len(), tracks);
-        assert_eq!(app.history.undo_len(), history);
+        assert_eq!(app.undo.history.undo_len(), history);
         let ctx = egui::Context::default();
         theme::install(&ctx);
         click(&mut app, &ctx, "Add MIDI track");
@@ -1103,7 +1103,7 @@ mod tests {
         assert_eq!((clip.start_tick, clip.length_ticks), (3840, 1920));
         assert_eq!(clip.notes.len(), notes.len());
         assert_eq!(app.project.audio_clip(track, cid), Some(&original));
-        assert_eq!(app.history.undo_len(), history + 1);
+        assert_eq!(app.undo.history.undo_len(), history + 1);
         app.perform_undo(0.);
         assert_eq!(app.project.tracks.len(), tracks);
         assert_eq!(app.project.audio_clip(track, cid), Some(&original));

@@ -48,7 +48,7 @@ impl DawApp {
             // Keep the input drained and its meter moving.
             ctx.request_repaint_after(Duration::from_millis(33));
         }
-        if let Some(output) = &mut self.midi_output {
+        if let Some(output) = &mut self.midi_out.host {
             output.poll();
         }
         let mut hw_events = Vec::new();

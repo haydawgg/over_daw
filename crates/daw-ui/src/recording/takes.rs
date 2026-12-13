@@ -197,11 +197,9 @@ impl DawApp {
         overwrite: bool,
         ui_time: f64,
     ) -> bool {
-        if let Err(err) = crate::project_files::check_destination(
-            &self.project,
-            path,
-            self.current_project_path.as_deref(),
-        ) {
+        if let Err(err) =
+            crate::project_files::check_destination(&self.project, path, self.doc.path.as_deref())
+        {
             self.set_status(
                 format!("Can't save the recording there: {err}"),
                 true,

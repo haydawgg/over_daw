@@ -285,17 +285,18 @@ impl DawApp {
             cache.insert(path, Arc::clone(source));
         }
         let rate = self
-            .audio_host
+            .audio
+            .host
             .as_ref()
             .map_or(48_000, |host| host.sample_rate);
-        let origin = self.current_project_path.clone();
+        let origin = self.doc.path.clone();
         let (send, result) = mpsc::channel();
         std::thread::spawn(move || {
             let output = consolidate_audio(project, cache, rate, origin.as_deref());
             let _ = send.send(ClipResult::Consolidated(output));
         });
         self.clip_process = Some(ClipProcessJob {
-            project_generation: self.project_generation,
+            project_generation: self.doc.generation,
             result,
         });
         self.set_status("Consolidating audio…", false, now);
@@ -363,7 +364,7 @@ impl DawApp {
         self.timeline.selection = vec![(track_id, SelectedClip::Audio(id))];
         if self.commit_edit(&before, crate::edit::Sync::AUDIO) {
             self.set_status("Consolidated audio", false, now);
-        } else if self.last_edit_rejected {
+        } else if self.undo.last_edit_rejected {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -419,7 +420,7 @@ impl DawApp {
             self.set_status("Select audio clips to process", true, ui_time);
             return;
         }
-        let origin = self.current_project_path.clone();
+        let origin = self.doc.path.clone();
         let (send, result) = mpsc::channel();
         std::thread::spawn(move || {
             let outputs = inputs
@@ -429,7 +430,7 @@ impl DawApp {
             let _ = send.send(ClipResult::Processed(process, outputs));
         });
         self.clip_process = Some(ClipProcessJob {
-            project_generation: self.project_generation,
+            project_generation: self.doc.generation,
             result,
         });
         self.set_status("Processing audio…", false, ui_time);
@@ -450,7 +451,7 @@ impl DawApp {
             }
         };
         let job = self.clip_process.take().expect("checked job");
-        if job.project_generation != self.project_generation {
+        if job.project_generation != self.doc.generation {
             self.set_status(
                 "A clip changed during processing. Apply the edit again.",
                 true,
@@ -458,9 +459,9 @@ impl DawApp {
             );
             return;
         }
-        if self.gesture_in_progress {
-            self.history.end_gesture(&self.project);
-            self.gesture_in_progress = false;
+        if self.undo.gesture_in_progress {
+            self.undo.history.end_gesture(&self.project);
+            self.undo.gesture_in_progress = false;
         }
         let (process, outputs) = match outputs {
             ClipResult::Processed(process, outputs) => (process, outputs),
@@ -560,7 +561,7 @@ impl DawApp {
         }
         if applied > 0
             && !self.commit_edit(&before, crate::edit::Sync::AUDIO)
-            && self.last_edit_rejected
+            && self.undo.last_edit_rejected
         {
             // Rejected (too large to save): the processed files are orphans.
             for path in &kept {
@@ -599,7 +600,7 @@ mod tests {
     fn consolidation_bakes_selected_cycles_fades_and_tempo_gap_and_undo_restores_sources() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = DawApp::new();
-        app.current_project_path = Some(dir.path().join("test.overdaw"));
+        app.doc.path = Some(dir.path().join("test.overdaw"));
         app.project = crate::empty_project();
         app.project.transport.bpm = 120.0;
         app.project.tempo_points = vec![daw_core::TempoPoint {
@@ -663,7 +664,7 @@ mod tests {
     fn consolidation_discards_stale_tempo_even_if_clip_is_unchanged() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = DawApp::new();
-        app.current_project_path = Some(dir.path().join("test.overdaw"));
+        app.doc.path = Some(dir.path().join("test.overdaw"));
         let track = app.project.tracks[0].id;
         let id = app
             .project

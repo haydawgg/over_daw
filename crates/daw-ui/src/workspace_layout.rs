@@ -40,16 +40,16 @@ impl WorkspacePreset {
 
 impl DawApp {
     pub(crate) fn current_workspace_preset(&self) -> WorkspacePreset {
-        if !self.show_synth_panel
+        if !self.layout.show_synth_panel
             && !self.samples.open
             && self.bottom_tab == BottomTab::PianoRoll
-            && self.arrange_height.is_none()
+            && self.layout.arrange_height.is_none()
         {
             return WorkspacePreset::Focus;
         }
         match self.bottom_tab {
             BottomTab::Mixer => WorkspacePreset::Mix,
-            BottomTab::PianoRoll if !self.show_synth_panel => WorkspacePreset::Edit,
+            BottomTab::PianoRoll if !self.layout.show_synth_panel => WorkspacePreset::Edit,
             _ => WorkspacePreset::Arrange,
         }
     }
@@ -63,29 +63,29 @@ impl DawApp {
         let usable = (content_height - 120.0).max(320.0);
         match preset {
             WorkspacePreset::Arrange => {
-                self.show_synth_panel = true;
+                self.layout.show_synth_panel = true;
                 self.bottom_tab = BottomTab::PianoRoll;
-                self.arrange_height = Some((usable * 0.62).max(220.0));
+                self.layout.arrange_height = Some((usable * 0.62).max(220.0));
                 self.focus.editor = EditorFocus::Timeline;
             }
             WorkspacePreset::Edit => {
-                self.show_synth_panel = false;
+                self.layout.show_synth_panel = false;
                 self.bottom_tab = BottomTab::PianoRoll;
-                self.arrange_height = Some((usable * 0.28).max(150.0));
+                self.layout.arrange_height = Some((usable * 0.28).max(150.0));
                 self.focus.editor = EditorFocus::PianoRoll;
             }
             WorkspacePreset::Mix => {
-                self.show_synth_panel = false;
+                self.layout.show_synth_panel = false;
                 self.bottom_tab = BottomTab::Mixer;
-                self.arrange_height = Some((usable * 0.22).max(140.0));
+                self.layout.arrange_height = Some((usable * 0.22).max(140.0));
                 self.focus.editor = EditorFocus::Mixer;
             }
             WorkspacePreset::Focus => {
-                self.show_synth_panel = false;
+                self.layout.show_synth_panel = false;
                 self.set_sample_browser_open(false);
-                self.show_keyboard_panel = false;
+                self.layout.show_keyboard_panel = false;
                 self.bottom_tab = BottomTab::PianoRoll;
-                self.arrange_height = None;
+                self.layout.arrange_height = None;
             }
         }
         self.save_settings();

@@ -101,7 +101,7 @@ fn failed_take_is_parked_and_retry_commits_it() {
     // take write fails and the finished take must be parked, not dropped.
     let blocker = dir.join("blocker");
     std::fs::write(&blocker, b"x").unwrap();
-    app.current_project_path = Some(blocker.join("Song.overdaw.json"));
+    app.doc.path = Some(blocker.join("Song.overdaw.json"));
     app.recording.session = Some(RecordSession {
         track_id,
         phase: RecordPhase::Recording {
@@ -146,12 +146,12 @@ fn failed_take_is_parked_and_retry_commits_it() {
 
     // Point the project at a writable folder and retry: the same parked
     // samples land as a clip, with one undo step.
-    app.current_project_path = Some(dir.join("Song.overdaw.json"));
-    let undo_before = app.history.undo_len();
+    app.doc.path = Some(dir.join("Song.overdaw.json"));
+    let undo_before = app.undo.history.undo_len();
     assert!(app.retry_unsaved_take(0.0));
     assert!(app.recording.unsaved_takes.is_empty());
     assert_eq!(app.project.track(track_id).unwrap().audio_clips.len(), 1);
-    assert_eq!(app.history.undo_len(), undo_before + 1);
+    assert_eq!(app.undo.history.undo_len(), undo_before + 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -160,7 +160,7 @@ fn project_switch_during_finalization_parks_the_finished_take() {
     let mut app = DawApp::new();
     let track_id = app.project.tracks[0].id;
     let dir = tempfile::tempdir().unwrap();
-    app.current_project_path = Some(dir.path().join("Old.overdaw.json"));
+    app.doc.path = Some(dir.path().join("Old.overdaw.json"));
     app.recording.session = Some(RecordSession {
         track_id,
         phase: RecordPhase::Recording {
@@ -190,7 +190,7 @@ fn project_switch_during_finalization_parks_the_finished_take() {
 
     assert!(!app.finish_recording(0.0, true));
     // Simulate loading another project while the worker is publishing.
-    app.project_generation = app.project_generation.wrapping_add(1);
+    app.doc.generation = app.doc.generation.wrapping_add(1);
     wait_for_recording(&mut app);
 
     assert!(app.project.track(track_id).unwrap().audio_clips.is_empty());
@@ -211,7 +211,7 @@ fn tempo_stays_locked_until_async_finalization_completes() {
     let mut app = DawApp::new();
     let track_id = app.project.tracks[0].id;
     let dir = tempfile::tempdir().unwrap();
-    app.current_project_path = Some(dir.path().join("Song.overdaw.json"));
+    app.doc.path = Some(dir.path().join("Song.overdaw.json"));
     app.recording.timing_lock = Some(TimingLock::of(&app.project));
     let locked_bpm = app.project.transport.bpm;
     app.recording.session = Some(RecordSession {
@@ -265,7 +265,7 @@ fn tempo_stays_locked_until_async_finalization_completes() {
 fn secondary_take_is_an_edit_even_when_primary_cannot_land() {
     let mut app = DawApp::new();
     let dir = tempfile::tempdir().unwrap();
-    app.current_project_path = Some(dir.path().join("Song.overdaw.json"));
+    app.doc.path = Some(dir.path().join("Song.overdaw.json"));
     let primary = app.project.tracks[0].id;
     let secondary = app.project.add_track("Extra").unwrap();
     let take = || AudioTake {
@@ -281,15 +281,15 @@ fn secondary_take_is_an_edit_even_when_primary_cannot_land() {
     app.finish_recording_as_edit(0.0);
     // Simulate the primary destination disappearing before placement.
     assert!(app.project.delete_track(primary));
-    app.saved_project = Some(app.project.clone());
-    app.is_dirty = false;
-    let before = app.history.undo_len();
+    app.doc.saved = Some(app.project.clone());
+    app.doc.dirty = false;
+    let before = app.undo.history.undo_len();
     wait_for_recording(&mut app);
     assert_eq!(app.recording.unsaved_takes.len(), 1);
     assert_eq!(app.recording.unsaved_takes[0].track_id, primary);
     assert_eq!(app.project.track(secondary).unwrap().audio_clips.len(), 1);
-    assert!(app.is_dirty);
-    assert_eq!(app.history.undo_len(), before + 1);
+    assert!(app.doc.dirty);
+    assert_eq!(app.undo.history.undo_len(), before + 1);
 }
 
 #[test]
@@ -305,7 +305,7 @@ fn multi_track_failed_takes_are_all_parked_and_recoverable() {
     // write fails, as in failed_take_is_parked_and_retry_commits_it.
     let blocker = dir.join("blocker");
     std::fs::write(&blocker, b"x").unwrap();
-    app.current_project_path = Some(blocker.join("Song.overdaw.json"));
+    app.doc.path = Some(blocker.join("Song.overdaw.json"));
     let take = |v: f32| AudioTake {
         journal: None,
         journal_error: None,
@@ -346,7 +346,7 @@ fn multi_track_failed_takes_are_all_parked_and_recoverable() {
     assert_eq!(app.recording.unsaved_takes[1].track_id, extra_id);
 
     // Retry into a writable folder: both parked takes land as clips.
-    app.current_project_path = Some(dir.join("Song.overdaw.json"));
+    app.doc.path = Some(dir.join("Song.overdaw.json"));
     assert!(app.retry_unsaved_take(0.0), "both parked takes recover");
     assert!(app.recording.unsaved_takes.is_empty());
     assert_eq!(app.project.track(track_id).unwrap().audio_clips.len(), 1);
@@ -358,7 +358,7 @@ fn multi_track_failed_takes_are_all_parked_and_recoverable() {
 fn commit_adopts_the_finished_journal_by_moving_it() {
     let mut app = DawApp::new();
     let dir = tempfile::tempdir().unwrap();
-    app.current_project_path = Some(dir.path().join("Song.overdaw.json"));
+    app.doc.path = Some(dir.path().join("Song.overdaw.json"));
     let track_id = app.project.tracks[0].id;
     let samples: Vec<f32> = (0..48_000 * 2)
         .map(|i| (i as f32 * 0.001).sin() * 0.25)
@@ -396,7 +396,7 @@ fn commit_adopts_the_finished_journal_by_moving_it() {
 fn commit_falls_back_to_encoding_when_the_journal_is_missing() {
     let mut app = DawApp::new();
     let dir = tempfile::tempdir().unwrap();
-    app.current_project_path = Some(dir.path().join("Song.overdaw.json"));
+    app.doc.path = Some(dir.path().join("Song.overdaw.json"));
     let track_id = app.project.tracks[0].id;
     let samples = vec![0.25_f32; 4_800 * 2];
     let missing = dir.path().join("vanished-journal.wav");
@@ -426,7 +426,7 @@ fn commit_falls_back_to_encoding_when_the_journal_is_missing() {
 fn parked_take_on_disk_pins_no_ram_and_lands_on_retry() {
     let mut app = DawApp::new();
     let dir = tempfile::tempdir().unwrap();
-    app.current_project_path = Some(dir.path().join("Song.overdaw.json"));
+    app.doc.path = Some(dir.path().join("Song.overdaw.json"));
     let track_id = app.project.tracks[0].id;
     let samples = vec![0.2_f32; 9_600 * 2];
     let path = dir.path().join("parked.wav");
@@ -461,7 +461,7 @@ fn parked_take_on_disk_pins_no_ram_and_lands_on_retry() {
 fn parked_file_applies_the_record_offset_when_read_back() {
     let mut app = DawApp::new();
     let dir = tempfile::tempdir().unwrap();
-    app.current_project_path = Some(dir.path().join("Song.overdaw.json"));
+    app.doc.path = Some(dir.path().join("Song.overdaw.json"));
     let track_id = app.project.tracks[0].id;
     // 0.5 s at 48 kHz; a 10 ms record offset drops 480 frames.
     let samples: Vec<f32> = (0..24_000 * 2).map(|i| i as f32).collect();
@@ -558,7 +558,7 @@ fn journaled_clicks_keep_frame_positions_across_first_drain_and_reload() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("clicks.overdaw.json");
         let (mut app, id) = midi_test_app();
-        app.current_project_path = Some(path.clone());
+        app.doc.path = Some(path.clone());
         app.recording.offset_ms = offset_ms;
         let mut take = AudioTake {
             sample_rate: 48_000,
@@ -619,7 +619,7 @@ fn journaled_take_with_offset_publishes_via_splice() {
     // the landed clip starts after the dropped frames.
     let mut app = DawApp::new();
     let dir = tempfile::tempdir().unwrap();
-    app.current_project_path = Some(dir.path().join("Song.overdaw.json"));
+    app.doc.path = Some(dir.path().join("Song.overdaw.json"));
     let track_id = app.project.tracks[0].id;
     // Realistic levels: publication decodes the published WAV through
     // the standard decoder (which sanitizes to ±16, exactly as a
@@ -652,7 +652,7 @@ fn journaled_take_with_offset_publishes_via_splice() {
             offset_ms: 10.0,
             loop_span: None,
             input_counters: None,
-            project_path: app.current_project_path.clone(),
+            project_path: app.doc.path.clone(),
         },
         0.0,
     );
@@ -718,12 +718,12 @@ fn punch_out_stop_lands_take_as_one_undoable_edit() {
     let dir = std::env::temp_dir().join(format!("overdaw-punch-out-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    app.current_project_path = Some(dir.join("Song.overdaw.json"));
+    app.doc.path = Some(dir.join("Song.overdaw.json"));
     // No live input device in tests: pre-seed the open-failure cache so
     // poll_recording's update_live_input does not try to open one.
     app.recording.input_failure = Some((
         app.recording.input_device.clone(),
-        app.selected_host_id,
+        app.audio.selected_host_id,
         None,
     ));
     app.recording.session = Some(RecordSession {
@@ -754,7 +754,7 @@ fn punch_out_stop_lands_take_as_one_undoable_edit() {
     });
     app.recording.punch_out_tick = Some(960);
     app.transport.playhead_tick = 960;
-    let undo_before = app.history.undo_len();
+    let undo_before = app.undo.history.undo_len();
 
     let ctx = egui::Context::default();
     app.poll_recording(&ctx, 0.0);
@@ -770,7 +770,7 @@ fn punch_out_stop_lands_take_as_one_undoable_edit() {
         "take landed"
     );
     assert_eq!(
-        app.history.undo_len(),
+        app.undo.history.undo_len(),
         undo_before + 1,
         "auto-stopped take is its own undo step"
     );
@@ -815,11 +815,15 @@ fn midi_overdub_merges_into_existing_clip_as_one_undo_step() {
     app.transport.playhead_tick = 4_800;
 
     let before = app.project.clone();
-    let undo_before = app.history.undo_len();
+    let undo_before = app.undo.history.undo_len();
     assert!(app.finish_recording(0.0, true));
-    app.history.record_snapshot(&before);
+    app.undo.history.record_snapshot(&before);
 
-    assert_eq!(app.history.undo_len(), undo_before + 1, "one undo step");
+    assert_eq!(
+        app.undo.history.undo_len(),
+        undo_before + 1,
+        "one undo step"
+    );
     let clips = &app.project.track(track_id).unwrap().clips;
     assert_eq!(clips.len(), 1, "no duplicate overlapping clip");
     let clip = &clips[0];
@@ -870,10 +874,14 @@ fn loop_recording_captures_one_take_per_pass() {
     app.transport.playhead_tick = 960;
 
     let before = app.project.clone();
-    let undo_before = app.history.undo_len();
+    let undo_before = app.undo.history.undo_len();
     assert!(app.finish_recording(0.0, true));
-    app.history.record_snapshot(&before);
-    assert_eq!(app.history.undo_len(), undo_before + 1, "one undo step");
+    app.undo.history.record_snapshot(&before);
+    assert_eq!(
+        app.undo.history.undo_len(),
+        undo_before + 1,
+        "one undo step"
+    );
 
     let recorded = app
         .project
@@ -954,9 +962,9 @@ fn escape_cancels_count_in_unless_a_dialog_owns_escape() {
     // With the shortcuts window open, Escape belongs to the dialog: the
     // count-in is left alone (the window closes on the same keypress).
     app.recording.session = Some(count_in());
-    app.show_shortcuts = true;
+    app.layout.show_shortcuts = true;
     escape(&mut app, &egui::Context::default());
-    assert!(!app.show_shortcuts);
+    assert!(!app.layout.show_shortcuts);
     assert!(
         app.recording.session.is_some(),
         "dialog-owned Escape leaves the count-in alone"
@@ -996,7 +1004,7 @@ fn clean_project_action_is_guarded_by_a_parked_take() {
     // (non-dirty) project, a parked take must route New/Close through
     // the pending-action guard instead of being silently discarded.
     let mut app = DawApp::new();
-    assert!(!app.is_dirty);
+    assert!(!app.doc.dirty);
     app.project.name = "Keep Me".to_owned();
     let track_id = app.project.tracks[0].id;
     app.recording.unsaved_takes = vec![UnsavedTake {
@@ -1087,14 +1095,14 @@ fn set_midi_clock(app: &mut DawApp, tick: u64) {
 fn learned_record_stop_commits_the_preceding_midi_and_guards_new() {
     let (mut app, id) = midi_test_app();
     let stop = tagged(0, 0, LiveMidiEvent::ControlChange { cc: 24, value: 127 });
-    app.midi_learn_mode = true;
+    app.midi_learn.mode = true;
     app.arm_midi_learn(daw_core::MidiLearnTarget::TransportRecord, 0.0);
     assert!(app.handle_midi_learn(&stop, 0.0));
-    app.midi_learn_mode = false;
-    app.history.clear();
-    app.saved_project = Some(app.project.clone());
+    app.midi_learn.mode = false;
+    app.undo.history.clear();
+    app.doc.saved = Some(app.project.clone());
     app.update_dirty_state();
-    assert!(!app.is_dirty);
+    assert!(!app.doc.dirty);
     let note = tagged(
         0,
         0,
@@ -1105,8 +1113,8 @@ fn learned_record_stop_commits_the_preceding_midi_and_guards_new() {
     );
     app.process_recording_batch(&mut [(note, 100), (stop, 150)], 1.0);
     assert!(app.recording.session.is_none());
-    assert_eq!(app.history.undo_len(), 1);
-    assert!(app.is_dirty);
+    assert_eq!(app.undo.history.undo_len(), 1);
+    assert!(app.doc.dirty);
     assert_eq!(app.project.track(id).unwrap().clips[0].notes[0].pitch, 55);
     app.request_project_action(crate::project_files::ProjectAction::New, 2.0);
     assert!(matches!(
@@ -1114,7 +1122,8 @@ fn learned_record_stop_commits_the_preceding_midi_and_guards_new() {
         Some(crate::project_files::ProjectAction::New)
     ));
     assert!(
-        app.history
+        app.undo
+            .history
             .undo(&app.project)
             .unwrap()
             .track(id)
@@ -1178,7 +1187,7 @@ fn overdub_keeps_early_events_and_the_original_clip_through_reload() {
                 (600, MidiControlKind::PitchBend, -512)
             ]
         );
-        let undone = app.history.undo(&app.project).unwrap();
+        let undone = app.undo.history.undo(&app.project).unwrap();
         assert_eq!(undone.track(id).unwrap().clips, vec![old]);
     }
 }
@@ -1387,7 +1396,7 @@ fn punch_out_keeps_only_events_before_the_boundary_including_a_wrap() {
             0.1,
         );
         assert!(app.recording.session.is_none());
-        assert_eq!(app.history.undo_len(), 1);
+        assert_eq!(app.undo.history.undo_len(), 1);
         let clip = &app.project.track(id).unwrap().clips[0];
         assert_eq!(clip.notes.len(), 2);
         assert_eq!(clip.notes[0].duration_ticks, 96);
@@ -1413,7 +1422,7 @@ fn guard_save_commits_the_active_take_before_replacing_the_project() {
             .as_nanos()
     ));
     let mut app = DawApp::new();
-    app.current_project_path = Some(path.clone());
+    app.doc.path = Some(path.clone());
     let track_id = app.project.tracks[0].id;
     app.recording.session = Some(midi_recording_session(track_id));
     app.files.pending_action = Some(crate::project_files::ProjectAction::New);
@@ -1519,7 +1528,7 @@ fn undo_redo_and_history_jump_are_guarded_during_recording() {
     let mut app = DawApp::new();
     let before = app.project.clone();
     app.project.name = "Edited".to_owned();
-    app.history.record_snapshot(&before);
+    app.undo.history.record_snapshot(&before);
     let track_id = app.project.tracks[0].id;
     app.recording.session = Some(midi_recording_session(track_id));
 
@@ -1539,7 +1548,7 @@ fn undo_redo_and_history_jump_are_guarded_during_recording() {
     app.recording.session = None;
     let (_tx, finished) = std::sync::mpsc::channel();
     app.recording.finalization = Some(RecordingFinalization {
-        generation: app.project_generation,
+        generation: app.doc.generation,
         finished,
     });
     app.perform_undo(0.0);
@@ -1564,7 +1573,7 @@ fn undo_redo_and_history_jump_are_guarded_during_recording() {
 fn guard_save_with_parked_take_routes_to_save_take_as() {
     let mut app = DawApp::new();
     app.project.name = "Keep Me".to_owned();
-    app.current_project_path = Some(std::path::PathBuf::from("song.json"));
+    app.doc.path = Some(std::path::PathBuf::from("song.json"));
     let track_id = app.project.tracks[0].id;
     app.recording.unsaved_takes = vec![UnsavedTake {
         track_id,
@@ -1692,8 +1701,12 @@ fn guard_save_without_path_keeps_take_dirty_and_undoable() {
     app.apply_project_guard_choice("Save", 0.0);
 
     assert!(app.recording.session.is_none(), "session resolved");
-    assert!(app.is_dirty, "committed take must mark the project dirty");
-    assert_eq!(app.history.undo_len(), 1, "take commit is one undo step");
+    assert!(app.doc.dirty, "committed take must mark the project dirty");
+    assert_eq!(
+        app.undo.history.undo_len(),
+        1,
+        "take commit is one undo step"
+    );
     assert_eq!(app.project.name, name_before, "project not replaced yet");
     assert!(
         matches!(
@@ -1763,7 +1776,7 @@ fn loop_take_boundaries_ignore_ui_poll_delay_after_reload() {
     let (mut app, id) = midi_test_app();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("loop.overdaw.json");
-    app.current_project_path = Some(path.clone());
+    app.doc.path = Some(path.clone());
     app.project.transport.loop_region =
         daw_core::LoopRegion::bars(0, 1, daw_core::TimeSignature::FOUR_FOUR, true);
     let session = app.recording.session.as_mut().unwrap();
@@ -1919,7 +1932,7 @@ fn audio_loop_take_offsets_follow_record_latency() {
     for (offset_ms, expected) in [(500.0, 0.5), (-500.0, 1.5)] {
         let dir = tempfile::tempdir().unwrap();
         let mut app = DawApp::new();
-        app.current_project_path = Some(dir.path().join("Song.overdaw.json"));
+        app.doc.path = Some(dir.path().join("Song.overdaw.json"));
         app.recording.offset_ms = offset_ms;
         let track_id = app.project.tracks[0].id;
         let sig = app.project.transport.time_signature;

@@ -115,8 +115,8 @@ fn timings(times: &[u32]) -> (Option<u32>, Option<u32>) {
 
 impl DawApp {
     fn reliability_report(&self) -> Report {
-        let host = self.audio_host.as_ref();
-        let engine = self.channels.as_ref();
+        let host = self.audio.host.as_ref();
+        let engine = self.audio.engine.as_ref();
         let snap = self.latest_telemetry.as_ref();
         let (callbacks, growing, callback_us) = engine
             .map(|ch| ch.telemetry.callback_history())
@@ -222,7 +222,7 @@ impl DawApp {
             cache_budget_bytes: self.audio_cache.max_bytes(),
             failed_media: self.audio_cache.project_failure_count(),
             recovery: self.recovery_activity(),
-            unsaved: self.is_dirty,
+            unsaved: self.doc.dirty,
         }
     }
 
@@ -260,7 +260,7 @@ impl DawApp {
                         }
                     }
                     if ui.button("Audio settings").clicked() {
-                        self.show_audio_settings = true;
+                        self.layout.show_audio_settings = true;
                         self.reliability.open = false;
                     }
                     let reset = egui::Button::new("Reset overruns");
@@ -626,8 +626,8 @@ mod tests {
     #[test]
     fn diagnostic_snapshot_omits_names_paths_and_raw_errors() {
         let mut app = DawApp::new();
-        app.current_project_path = Some("/home/SECRET/track.json".into());
-        app.requested_output.device = Some("SECRET workstation".into());
+        app.doc.path = Some("/home/SECRET/track.json".into());
+        app.audio.requested_output.device = Some("SECRET workstation".into());
         let id = app.project.tracks[0].id;
         app.project.track_mut(id).unwrap().name = "SECRET artist".into();
         app.project
@@ -658,12 +658,12 @@ mod tests {
     #[test]
     fn reporting_does_not_consume_peaks_or_reset_totals() {
         let mut app = DawApp::new();
-        app.audio_host = None;
+        app.audio.host = None;
         let mut engine = crate::edit::tests::attach_engine(&mut app);
         app.reliability.engine_started();
         let generation = app.reliability.generation;
         engine.render_interleaved_f32(&mut [0.; 512], 2);
-        let ch = app.channels.as_ref().unwrap();
+        let ch = app.audio.engine.as_ref().unwrap();
         ch.telemetry.record_dsp_load(1.2);
         assert_eq!(app.reliability_report().callbacks, 1);
         let snap = ch.telemetry.read_and_reset_peaks();
@@ -686,7 +686,7 @@ mod tests {
         let ctx = egui::Context::default();
         theme::install(&ctx);
         let mut app = DawApp::new();
-        let history = app.history.undo_len();
+        let history = app.undo.history.undo_len();
         app.run_command(CommandId::Reliability, &ctx, 0.);
         assert!(app.reliability.open);
         let draw = |app: &mut DawApp, events| {
@@ -736,7 +736,7 @@ mod tests {
         assert!(value["callback_us"].is_array());
         assert!(app.reliability.open);
         click(&mut app, "Audio settings");
-        assert!(!app.reliability.open && app.show_audio_settings);
-        assert_eq!(app.history.undo_len(), history);
+        assert!(!app.reliability.open && app.layout.show_audio_settings);
+        assert_eq!(app.undo.history.undo_len(), history);
     }
 }

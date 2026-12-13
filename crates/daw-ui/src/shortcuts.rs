@@ -892,9 +892,9 @@ mod tests {
                 .clear();
         };
         press(&mut app, Key::M, Modifiers::COMMAND);
-        assert!(!app.midi_learn_mode);
+        assert!(!app.midi_learn.mode);
         press(&mut app, Key::F8, Modifiers::ALT);
-        assert!(app.midi_learn_mode);
+        assert!(app.midi_learn.mode);
         press(&mut app, Key::F8, Modifiers::ALT);
         let before = app.project.tracks[0].clips[0].notes.clone();
         assert!(!before.is_empty());
@@ -902,10 +902,10 @@ mod tests {
         press(&mut app, Key::F7, Modifiers::NONE);
         assert_eq!(app.project.tracks[0].clips[0].notes, before);
         app.focus.editor = EditorFocus::PianoRoll;
-        app.show_shortcuts = true;
+        app.layout.show_shortcuts = true;
         press(&mut app, Key::F7, Modifiers::NONE);
         assert_eq!(app.project.tracks[0].clips[0].notes, before);
-        app.show_shortcuts = false;
+        app.layout.show_shortcuts = false;
         press(&mut app, Key::F7, Modifiers::NONE);
         assert!(app.project.tracks[0].clips[0].notes.is_empty());
         press(&mut app, Key::Z, Modifiers::COMMAND);

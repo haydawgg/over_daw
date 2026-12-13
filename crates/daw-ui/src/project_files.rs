@@ -335,12 +335,12 @@ impl DawApp {
     pub(crate) fn request_project_action(&mut self, action: ProjectAction, ui_time: f64) {
         // An active or parked recording take blocks project replacement
         // even on a clean project — recording sets neither dirty nor gesture.
-        if self.is_dirty
-            || self.gesture_in_progress
+        if self.doc.dirty
+            || self.undo.gesture_in_progress
             || self.recording.session.is_some()
             || self.recording.is_finalizing()
             || !self.recording.unsaved_takes.is_empty()
-            || self.auto_session.is_some()
+            || self.auto_write.session.is_some()
         {
             self.files.pending_action = Some(action);
             self.files.action_error = None;
@@ -372,8 +372,8 @@ impl DawApp {
                         // The file needed automatic repairs: keep the
                         // original untouched until the user saves, and say
                         // why the project is dirty.
-                        self.saved_project = None;
-                        self.is_dirty = true;
+                        self.doc.saved = None;
+                        self.doc.dirty = true;
                         self.set_status(repair_warning_message(&repair_notes), true, ui_time);
                     }
                 }
@@ -394,20 +394,20 @@ impl DawApp {
         ui_time: f64,
     ) {
         self.flush_midi_learn_gesture();
-        self.project_generation = self.project_generation.wrapping_add(1);
+        self.doc.generation = self.doc.generation.wrapping_add(1);
         self.clear_recovery();
         self.release_all_live_inputs();
-        self.history.clear();
-        self.gesture_in_progress = false;
-        self.project_title_draft = None;
+        self.undo.history.clear();
+        self.undo.gesture_in_progress = false;
+        self.doc.title_draft = None;
         self.project = project;
         crate::recording::normalize_armed_tracks(&mut self.project);
         let _ = self.piano_roll.close_clip();
         self.timeline.reset_project_state();
         self.mixer = Default::default();
-        self.current_project_path = path;
-        self.saved_project = (!dirty).then(|| self.project.clone());
-        self.is_dirty = dirty;
+        self.doc.path = path;
+        self.doc.saved = (!dirty).then(|| self.project.clone());
+        self.doc.dirty = dirty;
         self.clear_reference();
         self.audio_cache = AudioBufferCache::default();
         self.stop_sample_preview();
@@ -428,8 +428,8 @@ impl DawApp {
         self.track_render = None;
         // Transient gesture state belonging to the old project must not
         // leak into the new one (stale `before` snapshots / write targets).
-        self.auto_session = None;
-        self.auto_write_request = None;
+        self.auto_write.session = None;
+        self.auto_write.request = None;
         self.clip_process = None;
         // The old import belongs to the replaced project: cancel it and clear
         // its panel so it cannot block or attach to the new project.
@@ -560,7 +560,7 @@ impl DawApp {
             return;
         }
         self.flush_midi_learn_gesture();
-        if let Some(path) = self.current_project_path.clone() {
+        if let Some(path) = self.doc.path.clone() {
             self.finish_save(path, true, before_action, ui_time);
         } else {
             self.files.picker = Some(FilePicker::SaveProject { before_action });
@@ -591,10 +591,10 @@ impl DawApp {
         {
             Ok(()) => {
                 self.remember_recent_project(&path);
-                self.current_project_path = Some(path.clone());
-                self.saved_project = Some(self.project.clone());
-                self.is_dirty = false;
-                self.gesture_in_progress = false;
+                self.doc.path = Some(path.clone());
+                self.doc.saved = Some(self.project.clone());
+                self.doc.dirty = false;
+                self.undo.gesture_in_progress = false;
                 self.clear_recovery();
                 self.set_status(format!("Saved {}", path.display()), false, ui_time);
                 if before_action && let Some(action) = self.files.pending_action.take() {
@@ -620,7 +620,7 @@ impl DawApp {
     /// copies as one undo step, and saves. For an unsaved project the save
     /// picker runs first and the collection follows the save.
     pub(crate) fn collect_all_media(&mut self, ui_time: f64) {
-        let Some(project_path) = self.current_project_path.clone() else {
+        let Some(project_path) = self.doc.path.clone() else {
             self.files.collect_after_save = true;
             self.save_project_or_pick(false, ui_time);
             return;
@@ -697,7 +697,7 @@ impl DawApp {
         self.commit_edit(&before, crate::edit::Sync::CLAP);
         self.sync_audio_clips_to_engine();
         self.finish_save(project_path, true, false, ui_time);
-        if !self.is_dirty {
+        if !self.doc.dirty {
             if missing.is_empty() {
                 self.set_status(
                     format!("Collected {} media file(s) into Media/", mapping.len()),
@@ -723,12 +723,12 @@ impl DawApp {
     pub(crate) fn poll_file_jobs(&mut self, ctx: &egui::Context, ui_time: f64) {
         if ctx.input(|input| input.viewport().close_requested())
             && !self.files.closing
-            && (self.is_dirty
-                || self.gesture_in_progress
+            && (self.doc.dirty
+                || self.undo.gesture_in_progress
                 || self.files.export.is_running()
                 || self.audio_to_midi.is_running()
                 || self.files.pending_action.is_some()
-                || self.auto_session.is_some()
+                || self.auto_write.session.is_some()
                 || self.recording.session.is_some()
                 || self.recording.is_finalizing()
                 || !self.recording.unsaved_takes.is_empty())
@@ -766,8 +766,7 @@ impl DawApp {
                     };
                     let missing_media = matches!(result, Err(ExportError::MissingMedia(_)));
                     let latency_capped = matches!(&result, Ok(summary) if summary.latency_capped);
-                    let stale_origin =
-                        self.files.export.bound_generation != self.project_generation;
+                    let stale_origin = self.files.export.bound_generation != self.doc.generation;
                     self.files.export.state = ExportState::Finished(result);
                     if let ExportState::Finished(Ok(_)) = self.files.export.state
                         && let Some(path_text) = self
@@ -822,7 +821,7 @@ impl DawApp {
             Some(r) if r.previous.is_some() => "Review pending",
             Some(r) if r.writer.is_some() => "Writing",
             Some(r) if r.last_written.is_some() => "Snapshot written",
-            Some(_) if self.is_dirty => "Pending",
+            Some(_) if self.doc.dirty => "Pending",
             Some(_) => "Idle",
         }
     }
@@ -872,7 +871,7 @@ impl DawApp {
         if recovery.previous.is_some() || (!wait && ui_time < recovery.next_save) {
             return self.recovery_snapshot_matches_current();
         }
-        if !self.is_dirty {
+        if !self.doc.dirty {
             return self.recovery_snapshot_matches_current();
         }
         recovery.next_save = ui_time + 10.0;
@@ -894,7 +893,7 @@ impl DawApp {
         let mut backup_project = self.project.clone();
         backup_project.sanitize_floats_for_save();
         let backup = RecoverySnapshot {
-            origin: self.current_project_path.clone(),
+            origin: self.doc.path.clone(),
             project: backup_project,
         };
         let spawned = std::thread::Builder::new()
@@ -1159,8 +1158,8 @@ impl DawApp {
                 if self.recording.session.is_some() {
                     self.finish_recording(ui_time, false);
                 }
-                self.auto_session = None;
-                self.auto_write_request = None;
+                self.auto_write.session = None;
+                self.auto_write.request = None;
                 if let Some(action) = self.files.pending_action.take() {
                     self.apply_project_action(action, ui_time);
                 }
@@ -1171,10 +1170,10 @@ impl DawApp {
                 // Keep the pending action: with unsaved project edits the modal
                 // redraws next frame with the normal Save prompt; without any
                 // (and no active recording), the action can proceed right away.
-                if !self.is_dirty
-                    && !self.gesture_in_progress
+                if !self.doc.dirty
+                    && !self.undo.gesture_in_progress
                     && self.recording.session.is_none()
-                    && self.auto_session.is_none()
+                    && self.auto_write.session.is_none()
                     && let Some(action) = self.files.pending_action.take()
                 {
                     self.apply_project_action(action, ui_time);
@@ -1535,9 +1534,8 @@ impl DawApp {
             }
             ImportMidi => self.import_midi(&path, ui_time),
             Diagnostics(bytes) => {
-                let result =
-                    check_destination(&self.project, &path, self.current_project_path.as_deref())
-                        .and_then(|()| write_atomically(&path, &bytes, overwrite));
+                let result = check_destination(&self.project, &path, self.doc.path.as_deref())
+                    .and_then(|()| write_atomically(&path, &bytes, overwrite));
                 match result {
                     Ok(()) => self.set_status("Saved session diagnostics", false, ui_time),
                     Err(err) => {
@@ -1546,13 +1544,11 @@ impl DawApp {
                 }
             }
             ExportMidi => {
-                let result =
-                    check_destination(&self.project, &path, self.current_project_path.as_deref())
-                        .and_then(|()| {
-                            export_project_to_midi_bytes(&self.project)
-                                .map_err(std::io::Error::other)
-                        })
-                        .and_then(|bytes| write_atomically(&path, &bytes, overwrite));
+                let result = check_destination(&self.project, &path, self.doc.path.as_deref())
+                    .and_then(|()| {
+                        export_project_to_midi_bytes(&self.project).map_err(std::io::Error::other)
+                    })
+                    .and_then(|bytes| write_atomically(&path, &bytes, overwrite));
                 match result {
                     Ok(()) => self.set_status(
                         format!("Exported MIDI to {}", path.display()),
@@ -1579,8 +1575,7 @@ impl DawApp {
                 self.files.export.state = ExportState::Idle;
             }
             SaveTakeAs => {
-                match check_destination(&self.project, &path, self.current_project_path.as_deref())
-                {
+                match check_destination(&self.project, &path, self.doc.path.as_deref()) {
                     Ok(()) => self.commit_unsaved_take_to(&path, overwrite, ui_time),
                     Err(err) => {
                         self.set_status(format!("Can't save the take there: {err}"), true, ui_time);
@@ -2373,11 +2368,11 @@ impl DawApp {
             return;
         }
         let project = self.project.clone();
-        let origin = self.current_project_path.clone();
+        let origin = self.doc.path.clone();
         let config = self.files.export.config;
         let overwrite = self.files.export.overwrite;
         let metadata = self.files.export.metadata.clone();
-        self.files.export.bound_generation = self.project_generation;
+        self.files.export.bound_generation = self.doc.generation;
         let (tx, rx) = mpsc::channel();
         self.files.export.state = ExportState::Rendering(rx);
         self.files
@@ -3120,7 +3115,7 @@ mod tests {
         assert_eq!(Project::load_from_file(&path).unwrap().name, "Unsaved song");
         assert_eq!(app.project.name, "Untitled");
         assert!(app.files.pending_action.is_none());
-        assert!(!app.is_dirty);
+        assert!(!app.doc.dirty);
         std::fs::remove_file(path).unwrap();
     }
 
@@ -3131,7 +3126,7 @@ mod tests {
         // Piano Roll focus swallowing arrangement shortcuts.
         let mut app = DawApp::new();
         app.focus.editor = crate::EditorFocus::PianoRoll;
-        assert!(!app.is_dirty);
+        assert!(!app.doc.dirty);
 
         app.request_project_action(ProjectAction::New, 0.0);
 
@@ -3147,7 +3142,7 @@ mod tests {
     fn replace_project_clears_auto_write_transients() {
         let mut app = DawApp::new();
         let track_id = app.project.tracks[0].id;
-        app.auto_session = Some(crate::auto_write::AutoWriteSession {
+        app.auto_write.session = Some(crate::auto_write::AutoWriteSession {
             track_id,
             kind: crate::auto_write::AutoLaneKind::Volume,
             start_tick: 0,
@@ -3157,9 +3152,9 @@ mod tests {
             before: app.project.clone(),
             origin: None,
         });
-        app.auto_write_request = Some((track_id, crate::auto_write::AutoLaneKind::Volume, 0.5));
+        app.auto_write.request = Some((track_id, crate::auto_write::AutoLaneKind::Volume, 0.5));
         app.project.name = "Guarded song".to_owned();
-        assert!(!app.is_dirty);
+        assert!(!app.doc.dirty);
 
         // A clean project with a live write session is guarded: New queues
         // instead of silently replacing (which would drop the gesture).
@@ -3169,15 +3164,18 @@ mod tests {
             "New must queue behind the guard dialog"
         );
         assert!(
-            app.auto_session.is_some(),
+            app.auto_write.session.is_some(),
             "session survives until a choice"
         );
         assert_eq!(app.project.name, "Guarded song");
 
         app.apply_project_guard_choice("Discard Changes", 0.1);
 
-        assert!(app.auto_session.is_none(), "stale write session cleared");
-        assert!(app.auto_write_request.is_none(), "queued write cleared");
+        assert!(
+            app.auto_write.session.is_none(),
+            "stale write session cleared"
+        );
+        assert!(app.auto_write.request.is_none(), "queued write cleared");
     }
     #[test]
     fn guard_save_finalizes_latch_session_into_project() {
@@ -3189,12 +3187,15 @@ mod tests {
         app.note_auto_write(track_id, crate::auto_write::AutoLaneKind::Volume, 0.5, 0.0);
         app.transport.playhead_tick = 480;
         app.note_auto_write(track_id, crate::auto_write::AutoLaneKind::Volume, 0.6, 0.01);
-        assert!(app.auto_session.is_some());
+        assert!(app.auto_write.session.is_some());
         app.request_project_action(ProjectAction::New, 0.02);
         assert!(matches!(app.files.pending_action, Some(ProjectAction::New)));
         // Save finalizes the live write (thins into the lane) before saving.
         app.apply_project_guard_choice("Save", 0.03);
-        assert!(app.auto_session.is_none(), "session finalized by Save");
+        assert!(
+            app.auto_write.session.is_none(),
+            "session finalized by Save"
+        );
         let lane = &app.project.track(track_id).unwrap().volume_automation;
         assert!(lane.enabled);
         assert!(
@@ -3220,7 +3221,7 @@ mod tests {
         std::fs::write(&path, &original).unwrap();
 
         let mut app = DawApp::new();
-        assert!(!app.is_dirty);
+        assert!(!app.doc.dirty);
         app.apply_project_action(ProjectAction::Open(path.clone()), 0.0);
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
@@ -3229,7 +3230,7 @@ mod tests {
                 .iter()
                 .any(|msg| msg.contains("64-track limit"))
         );
-        assert!(app.is_dirty, "repaired load must mark the project dirty");
+        assert!(app.doc.dirty, "repaired load must mark the project dirty");
         assert!(
             app.status_messages_for_test()
                 .iter()

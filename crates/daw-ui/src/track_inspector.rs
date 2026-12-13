@@ -18,7 +18,7 @@ impl DawApp {
         gesture_active: &mut bool,
         discrete_edited: &mut bool,
     ) {
-        if self.show_compact_inspector && compact {
+        if self.layout.show_compact_inspector && compact {
             let ctx = ui.ctx();
             let mut open = true;
             egui::Window::new("Track Inspector")
@@ -30,11 +30,11 @@ impl DawApp {
                 .show(ctx, |ui| {
                     self.draw_track_inspector(ui, ui_time, gesture_active, discrete_edited);
                 });
-            self.show_compact_inspector = open;
+            self.layout.show_compact_inspector = open;
         } else if !compact {
-            let mut open = self.show_synth_panel;
+            let mut open = self.layout.show_synth_panel;
             let shown = egui::Panel::left("synth_panel")
-                .default_size(self.inspector_width)
+                .default_size(self.layout.inspector_width)
                 .min_size(240.0)
                 .max_size(420.0)
                 .frame(
@@ -46,15 +46,15 @@ impl DawApp {
                 });
             // Remember the width the user drags to (not the open/close animation).
             if open
-                && self.show_synth_panel
+                && self.layout.show_synth_panel
                 && let Some(shown) = shown
             {
                 let width = shown.response.rect.width().round();
                 if (240.0..=420.0).contains(&width) {
-                    self.inspector_width = width;
+                    self.layout.inspector_width = width;
                 }
             }
-            self.show_synth_panel = open;
+            self.layout.show_synth_panel = open;
         }
     }
 
@@ -91,7 +91,7 @@ impl DawApp {
                 let mut midi_routing_changed = false;
 
                 let midi_input_ports = self.midi.available_ports.clone();
-                let midi_output_ports = self.enabled_midi_output_ports.clone();
+                let midi_output_ports = self.midi_out.enabled_ports.clone();
                 let device_channels = self
                     .recording
                     .live_input
@@ -158,9 +158,9 @@ impl DawApp {
                 let instrument_mounted = instrument_instance.is_some();
                 // Tuner: detect on the selected track's signal (the same
                 // engine ring as the EQ spectrum) before borrowing the track.
-                if let Some(channels) = &self.channels {
+                if let Some(channels) = &self.audio.engine {
                     let sample_rate = self
-                        .audio_host
+                        .audio.host
                         .as_ref()
                         .map_or(48_000, |host| host.sample_rate);
                     self.tuner
@@ -179,8 +179,8 @@ impl DawApp {
                 let playhead_tick = self.transport.playhead_tick;
                 // Learn overlay state is hoisted like the tuner state: the
                 // track borrow below holds `self` mutably for the whole card.
-                let learn_mode = self.midi_learn_mode;
-                let learn_target = self.midi_learn_target.clone();
+                let learn_mode = self.midi_learn.mode;
+                let learn_target = self.midi_learn.target.clone();
                 let learn_badge_vol = self.active_track_id().and_then(|id| {
                     crate::midi_learn::mapping_badge_for(
                         &self.project,
@@ -1177,7 +1177,7 @@ impl DawApp {
                     self.send_command(cmd);
                 }
                 if auto_write_local.is_some() {
-                    self.auto_write_request = auto_write_local;
+                    self.auto_write.request = auto_write_local;
                 }
 
                 if toggle_tuner {

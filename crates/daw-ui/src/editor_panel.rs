@@ -71,7 +71,7 @@ impl DawApp {
                 + if self.timeline.tempo_lane.visible { tempo_lane::HEIGHT } else { 0.0 }
                 + if self.project.tempo_points.is_empty() { 0.0 } else { 12.0 };
             let timeline_h = self
-                .arrange_height
+                .layout.arrange_height
                 .unwrap_or(if compact { fit_h.min(180.0) } else { fit_h })
                 .clamp(92.0, max_timeline_h);
 
@@ -172,7 +172,7 @@ impl DawApp {
                     edits.discrete |= t_out.discrete_edited;
                 });
                 if let Some(height) = arrange_divider(ui, timeline_h, 92.0, max_timeline_h) {
-                    self.arrange_height = height;
+                    self.layout.arrange_height = height;
                 }
             }
             else {
@@ -255,7 +255,7 @@ impl DawApp {
                 && self.project.delete_track(del_tid)
             {
                 let mut released = Vec::new();
-                self.qwerty_held.retain(|_, &mut (tid, pitch)| {
+                self.keys.qwerty_held.retain(|_, &mut (tid, pitch)| {
                     if tid == del_tid {
                         released.push(Command::NoteOff {
                             track_id: tid,
@@ -266,10 +266,10 @@ impl DawApp {
                         true
                     }
                 });
-                if let Some((tid, pitch)) = self.mouse_held_note
+                if let Some((tid, pitch)) = self.keys.mouse_held_note
                     && tid == del_tid
                 {
-                    self.mouse_held_note = None;
+                    self.keys.mouse_held_note = None;
                     released.push(Command::NoteOff {
                         track_id: tid,
                         pitch,
@@ -290,7 +290,7 @@ impl DawApp {
 
             // Seeking mid-take would misplace the recording against the timeline.
             if let Some(tick) = timeline_seek.filter(|_| self.recording.session.is_none()) {
-                let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+                let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
                 self.transport
                     .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
             }
@@ -343,7 +343,7 @@ impl DawApp {
                         if let Some(tick) = editor_out.seek_tick
                             && self.recording.session.is_none()
                         {
-                            let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+                            let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
                             self.transport
                                 .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
                         }
@@ -418,7 +418,7 @@ impl DawApp {
                         if timeline_dirty { self.queue_sync(edit::Sync::SEQUENCE); }
                         if audio_clips_dirty { self.queue_sync(edit::Sync::AUDIO); }
                     } else {
-                        self.piano_roll.pitch_flash = self.pitch_flash;
+                        self.piano_roll.pitch_flash = self.meters.pitch_flash;
                         let p_out = self.piano_roll.ui(
                             ui,
                             &mut self.project,
@@ -459,10 +459,10 @@ impl DawApp {
                             }
                         }
                         if p_out.open_shortcuts {
-                            self.show_shortcuts = true;
+                            self.layout.show_shortcuts = true;
                         }
                         if let Some(tick) = p_out.seek_tick.filter(|_| self.recording.session.is_none()) {
-                            let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+                            let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
                             self.transport
                                 .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
                         }
@@ -545,8 +545,8 @@ impl DawApp {
                         })
                         .collect();
                     self.mixer.playhead_tick = self.transport.playhead_tick;
-                    self.mixer.midi_learn_mode = self.midi_learn_mode;
-                    self.mixer.midi_learn_target = self.midi_learn_target.clone();
+                    self.mixer.midi_learn_mode = self.midi_learn.mode;
+                    self.mixer.midi_learn_target = self.midi_learn.target.clone();
                     let m_out = self.mixer.ui(
                         ui,
                         &mut self.project,
@@ -566,7 +566,7 @@ impl DawApp {
                                         auto_write::AutoLaneKind::Volume,
                                         *volume,
                                         ui_time,
-                                        self.frame_before.clone(),
+                                        self.undo.frame_before.clone(),
                                     );
                                 }
                                 Command::SetTrackPan { track_id, pan } => {
@@ -575,7 +575,7 @@ impl DawApp {
                                         auto_write::AutoLaneKind::Pan,
                                         *pan,
                                         ui_time,
-                                        self.frame_before.clone(),
+                                        self.undo.frame_before.clone(),
                                     );
                                 }
                                 Command::SetMasterVolume(volume) => {
@@ -584,7 +584,7 @@ impl DawApp {
                                         auto_write::AutoLaneKind::Volume,
                                         *volume,
                                         ui_time,
-                                        self.frame_before.clone(),
+                                        self.undo.frame_before.clone(),
                                     );
                                 }
                                 _ => {}
@@ -598,7 +598,7 @@ impl DawApp {
                             kind,
                             value,
                             ui_time,
-                            self.frame_before.clone(),
+                            self.undo.frame_before.clone(),
                         );
                     }
                     // Right-click Automate / MIDI Learn / Master devices
@@ -618,7 +618,7 @@ impl DawApp {
                         }
                     }
                     if let Some(target) = m_out.learn_target {
-                        self.midi_learn_mode = true;
+                        self.midi_learn.mode = true;
                         self.arm_midi_learn(target, ui_time);
                     }
                     if m_out.select_master_devices {
@@ -697,9 +697,9 @@ impl DawApp {
                     }
                     if m_out.show_inspector {
                         if compact {
-                            self.show_compact_inspector = true;
+                            self.layout.show_compact_inspector = true;
                         } else {
-                            self.show_synth_panel = true;
+                            self.layout.show_synth_panel = true;
                         }
                     }
                     edits.gesture |= m_out.gesture_active;

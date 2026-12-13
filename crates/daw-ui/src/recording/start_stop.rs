@@ -18,7 +18,7 @@ impl DawApp {
             self.set_status("Finish the current recording first", true, ui_time);
             return;
         }
-        if self.channels.is_none() {
+        if self.audio.engine.is_none() {
             return;
         }
         let target_track = match recording_target(&self.project, self.active_track_id()) {
@@ -171,12 +171,12 @@ impl DawApp {
         });
         let total_beats = u32::from(self.recording.count_in_bars) * u32::from(sig.numerator.max(1));
         if total_beats > 0 {
-            let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+            let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
             if needs_pre_roll {
                 self.transport
                     .issue_seek_tick(pre_roll_start, &mut self.project.transport, cmd_tx);
             }
-            let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+            let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
             self.transport
                 .set_playing(&mut self.project.transport, false, cmd_tx);
             self.send_command(Command::StartCountIn { beats: total_beats });
@@ -201,10 +201,10 @@ impl DawApp {
                 ui_time,
             );
         } else if needs_pre_roll {
-            let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+            let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
             self.transport
                 .issue_seek_tick(pre_roll_start, &mut self.project.transport, cmd_tx);
-            let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+            let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
             self.transport
                 .set_playing(&mut self.project.transport, true, cmd_tx);
             self.recording.session = Some(RecordSession {
@@ -218,7 +218,7 @@ impl DawApp {
             self.set_status("Pre-roll…", false, ui_time);
         } else {
             let start_tick = self.transport.playhead_tick;
-            let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+            let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
             self.transport
                 .set_playing(&mut self.project.transport, true, cmd_tx);
             self.recording.timing_lock = Some(TimingLock::of(&self.project));
@@ -249,7 +249,7 @@ impl DawApp {
         };
         let punch_out = self.recording.punch_out_tick.take();
         self.recording.pending_punch = None;
-        let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+        let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
         self.transport
             .set_playing(&mut self.project.transport, false, cmd_tx);
         self.send_command(Command::SetLoopEnabled(
@@ -311,7 +311,7 @@ impl DawApp {
                     && region.length_ticks() == loop_len_ticks)
                     .then_some((region.start_tick, loop_len_ticks)),
                 input_counters,
-                project_path: self.current_project_path.clone(),
+                project_path: self.doc.path.clone(),
             };
             self.start_recording_finalization(stopped, settings, ui_time);
             if !self.recording.is_finalizing() {

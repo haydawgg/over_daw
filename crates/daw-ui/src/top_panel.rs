@@ -42,7 +42,7 @@ impl DawApp {
                         ui.set_min_width(220.0);
                         self.command_item(ui, Id::NewProject, ui_time);
                         self.command_item(ui, Id::OpenProject, ui_time);
-                        let recent = ui.add_enabled_ui(!self.recent_projects.is_empty(), |ui| {
+                        let recent = ui.add_enabled_ui(!self.doc.recent.is_empty(), |ui| {
                             ui.menu_button("Open Recent", |ui| self.recent_projects_menu(ui))
                                 .inner
                                 .flatten()
@@ -104,18 +104,18 @@ impl DawApp {
                             self.command_item(ui, id, ui_time);
                         }
                         ui.separator();
-                        self.command_toggle(ui, Id::Inspector, if compact {self.show_compact_inspector} else {self.show_synth_panel}, ui_time);
+                        self.command_toggle(ui, Id::Inspector, if compact {self.layout.show_compact_inspector} else {self.layout.show_synth_panel}, ui_time);
                         self.command_toggle(ui, Id::Overview, self.transport.show_overview, ui_time);
                         self.command_toggle(ui, Id::SampleBrowser, self.samples.open, ui_time);
-                        self.command_toggle(ui, Id::KeyboardPanel, self.show_keyboard_panel, ui_time);
-                        self.command_toggle(ui, Id::Tips, !self.tips_dismissed, ui_time);
+                        self.command_toggle(ui, Id::KeyboardPanel, self.layout.show_keyboard_panel, ui_time);
+                        self.command_toggle(ui, Id::Tips, !self.layout.tips_dismissed, ui_time);
                     });
                     ui.menu_button("Help", |ui| {
                         ui.set_min_width(220.0);
                         self.command_item(ui, Id::Reliability, ui_time);
                         self.command_item(ui, Id::Shortcuts, ui_time);
                         self.command_item(ui, Id::FindCommand, ui_time);
-                        if self.tips_dismissed {
+                        if self.layout.tips_dismissed {
                             self.command_item(ui, Id::Tips, ui_time);
                         }
                     });
@@ -128,7 +128,7 @@ impl DawApp {
                     if !tiny {
                     // Quick undo/redo with live step names, matching the editor shortcuts.
                     let undo_tip = self
-                        .history
+                        .undo.history
                         .undo_labels(&self.project)
                         .last()
                         .map(|label| Id::Undo.hint(&ctx,&format!("Undo: {label}")))
@@ -147,7 +147,7 @@ impl DawApp {
                         self.run_command(Id::Undo, &ctx, ui_time);
                     }
                     let redo_tip = self
-                        .history
+                        .undo.history
                         .redo_labels(&self.project)
                         .first()
                         .map(|label| {
@@ -171,7 +171,7 @@ impl DawApp {
                     ui.add_space(6.0);
                     }
 
-                    if let Some(draft) = &mut self.project_title_draft {
+                    if let Some(draft) = &mut self.doc.title_draft {
                         let edit = ui.add(
                             egui::TextEdit::singleline(draft)
                                 .desired_width(140.0)
@@ -181,7 +181,7 @@ impl DawApp {
                             edit.request_focus();
                         }
                         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                            self.project_title_draft = None;
+                            self.doc.title_draft = None;
                         } else if edit.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter))
                         {
                             let name = draft.trim();
@@ -189,7 +189,7 @@ impl DawApp {
                                 self.project.name = name.to_owned();
                                 edits.discrete = true;
                             }
-                            self.project_title_draft = None;
+                            self.doc.title_draft = None;
                         }
                     } else {
                         let max_chars = if tiny { 8 } else if compact { 12 } else { 22 };
@@ -200,9 +200,9 @@ impl DawApp {
                         } else {
                             self.project.name.clone()
                         };
-                        let save_state = if self.is_dirty {
+                        let save_state = if self.doc.dirty {
                             "Unsaved changes"
-                        } else if self.current_project_path.is_some() {
+                        } else if self.doc.path.is_some() {
                             "All changes saved"
                         } else {
                             "Not saved yet"
@@ -219,10 +219,10 @@ impl DawApp {
                             )
                             .clicked()
                         {
-                            self.project_title_draft = Some(self.project.name.clone());
+                            self.doc.title_draft = Some(self.project.name.clone());
                         }
                     }
-                    if self.is_dirty {
+                    if self.doc.dirty {
                         let save_tip = Id::Save.hint(&ctx, "Unsaved changes — click to save");
                         let (dot_rect, dot) =
                             ui.allocate_exact_size(egui::vec2(10.0, 20.0), egui::Sense::click());
@@ -271,9 +271,9 @@ impl DawApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         use theme::{Button, Icon, Kind, OnStyle, role};
-                        let online = self.audio_host.is_some();
+                        let online = self.audio.host.is_some();
                         let audio_label = match (online, narrow) {
-                            (true, _) if self.requested_output.safe_mode => "Safe mode",
+                            (true, _) if self.audio.requested_output.safe_mode => "Safe mode",
                             (true, false) => "Audio & MIDI",
                             (true, true) => "Audio",
                             (false, false) => "Audio Offline",
@@ -284,18 +284,18 @@ impl DawApp {
                                 Button::new(audio_label)
                                     .pill()
                                     .leading_dot(if online { role::ONLINE } else { role::DANGER })
-                                    .toggled(self.show_audio_settings, role::ACCENT, OnStyle::Tint)
+                                    .toggled(self.layout.show_audio_settings, role::ACCENT, OnStyle::Tint)
                                     .tooltip("Audio output and MIDI input settings"),
                             )
                             .clicked()
                         {
-                            self.show_audio_settings = !self.show_audio_settings;
+                            self.layout.show_audio_settings = !self.layout.show_audio_settings;
                         }
                         if ui
                             .add(
                                 Button::new("MIDI")
                                     .pill()
-                                    .toggled(self.midi_learn_mode, role::AUTO_PARAM, OnStyle::Tint)
+                                    .toggled(self.midi_learn.mode, role::AUTO_PARAM, OnStyle::Tint)
                                     .tooltip("MIDI Learn: arm a control in Audio & MIDI, then move a hardware knob"),
                             )
                             .clicked()
@@ -320,7 +320,7 @@ impl DawApp {
                             .add(
                                 Button::icon(Icon::Piano)
                                     .kind(Kind::Ghost)
-                                    .toggled(self.show_keyboard_panel, role::ACCENT, OnStyle::Tint)
+                                    .toggled(self.layout.show_keyboard_panel, role::ACCENT, OnStyle::Tint)
                                     .accessible_label("Keyboard Panel")
                                     .tooltip("Show or hide the on-screen keyboard"),
                             )
@@ -341,9 +341,9 @@ impl DawApp {
                             self.run_command(Id::SampleBrowser, &ctx, ui_time);
                         }
                         let inspector = if compact {
-                            &mut self.show_compact_inspector
+                            &mut self.layout.show_compact_inspector
                         } else {
-                            &mut self.show_synth_panel
+                            &mut self.layout.show_synth_panel
                         };
                         if ui
                             .add(
@@ -409,7 +409,7 @@ impl DawApp {
                         None => format!("{} tracks", self.project.tracks.len()),
                     }
                 };
-                let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+                let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
                 // The song overview never renders in the Mixer view.
                 self.transport.suppress_overview = self.bottom_tab == BottomTab::Mixer;
                 self.transport.marker_ticks.clear();
@@ -443,8 +443,8 @@ impl DawApp {
                         record_audio: &mut self.recording.record_audio,
                         midi_overdub: &mut self.recording.midi_overdub,
                         monitor_audio: &mut self.recording.monitor_audio,
-                        metronome_enabled: &mut self.metronome_enabled,
-                        metronome_gain: &mut self.metronome_gain,
+                        metronome_enabled: &mut self.metronome.enabled,
+                        metronome_gain: &mut self.metronome.gain,
                         count_in_flash,
                         armed_track_name: self
                             .project
@@ -462,23 +462,23 @@ impl DawApp {
                         ),
                         audio_channel_label: Some(self.recording.input_channel_map.label()),
                         capture_ready: self.retro.has_notes(),
-                        midi_learn_mode: self.midi_learn_mode,
-                        midi_learn_target: self.midi_learn_target.clone(),
+                        midi_learn_mode: self.midi_learn.mode,
+                        midi_learn_target: self.midi_learn.target.clone(),
                         learn_badges,
                     },
                     transport::TransportMasterUi {
                         volume: &mut self.project.master_volume,
-                        peak_left: self.meter_peak_left,
-                        peak_right: self.meter_peak_right,
-                        hold_left: self.meter_hold_left,
-                        hold_right: self.meter_hold_right,
-                        clipped: &mut self.master_clipped,
+                        peak_left: self.meters.peak_left,
+                        peak_right: self.meters.peak_right,
+                        hold_left: self.meters.hold_left,
+                        hold_right: self.meters.hold_right,
+                        clipped: &mut self.meters.master_clipped,
                     },
                     transport::TransportToastUi {
                         message: toast_message,
                         idle_context: toast_idle_context,
                         allow_undo: toast_allow_undo,
-                        can_undo: self.history.can_undo(),
+                        can_undo: self.undo.history.can_undo(),
                     },
                     cmd_tx,
                 );
@@ -495,7 +495,7 @@ impl DawApp {
                     self.queue_sync(edit::Sync::TEMPO | edit::Sync::AUDIO);
                 }
                 if transport_out.open_audio_settings {
-                    self.show_audio_settings = true;
+                    self.layout.show_audio_settings = true;
                 }
                 if transport_out.monitor_toggled {
                     // An explicit monitor toggle retries a cached input failure.
@@ -539,14 +539,14 @@ impl DawApp {
                     }
                     self.transport.stop_and_rewind(
                         &mut self.project.transport,
-                        self.channels.as_mut().map(|channels| &mut channels.cmd_tx),
+                        self.audio.engine.as_mut().map(|channels| &mut channels.cmd_tx),
                     );
                 }
                 if let Some(tick) = transport_out.overview_tick {
                     self.timeline.scroll_to(tick);
                 }
                 if let Some(volume) = transport_out.master_volume_written {
-                    self.auto_write_request = Some((
+                    self.auto_write.request = Some((
                         daw_core::MASTER_BUS_ID,
                         auto_write::AutoLaneKind::Volume,
                         volume,

@@ -11,10 +11,11 @@ impl DawApp {
             return true;
         }
         let host_id = self
-            .audio_host
+            .audio
+            .host
             .as_ref()
             .map(|host| host.host_id)
-            .or(self.selected_host_id);
+            .or(self.audio.selected_host_id);
         match daw_engine::AudioInput::start(
             host_id,
             self.recording.input_device.as_deref(),
@@ -22,13 +23,13 @@ impl DawApp {
         ) {
             Ok(mut input) => {
                 self.check_calibrated_path(Some(&input));
-                let output_rate = self.audio_host.as_ref().map(|host| host.sample_rate);
+                let output_rate = self.audio.host.as_ref().map(|host| host.sample_rate);
                 if let Some(mut feed) = input.take_monitor_feed()
                     && let Some(output_rate) = output_rate
                 {
                     // The feed resamples, so the input may run at a different rate.
                     feed.set_output_rate(output_rate);
-                    if let Some(ch) = &mut self.channels {
+                    if let Some(ch) = &mut self.audio.engine {
                         ch.clap_cmd_tx.send(ClapTrackCommand::SetMonitor {
                             feed: Some(Box::new(feed)),
                         });
@@ -45,8 +46,8 @@ impl DawApp {
                 // clears itself when device, backend, or rate changes.
                 self.recording.input_failure = Some((
                     self.recording.input_device.clone(),
-                    self.selected_host_id,
-                    self.audio_host.as_ref().map(|host| host.sample_rate),
+                    self.audio.selected_host_id,
+                    self.audio.host.as_ref().map(|host| host.sample_rate),
                 ));
                 self.set_status(format!("Can't open the audio input: {err}"), true, ui_time);
                 false
@@ -57,7 +58,7 @@ impl DawApp {
     /// Stops the shared input and detaches its monitor feed from the engine.
     pub(crate) fn close_live_input(&mut self) {
         if self.recording.live_input.take().is_some()
-            && let Some(ch) = &mut self.channels
+            && let Some(ch) = &mut self.audio.engine
         {
             ch.clap_cmd_tx
                 .send(ClapTrackCommand::SetMonitor { feed: None });
@@ -73,7 +74,7 @@ impl DawApp {
         let recording_audio = self.is_recording_audio();
         let monitor_track = if self.recording.record_audio
             && self.recording.monitor_audio
-            && self.audio_host.is_some()
+            && self.audio.host.is_some()
         {
             self.project
                 .tracks
@@ -92,8 +93,8 @@ impl DawApp {
         // the input device, or switching backend clears the cached failure.
         let failure_key = (
             self.recording.input_device.clone(),
-            self.selected_host_id,
-            self.audio_host.as_ref().map(|host| host.sample_rate),
+            self.audio.selected_host_id,
+            self.audio.host.as_ref().map(|host| host.sample_rate),
         );
         if self.recording.input_failure.as_ref() == Some(&failure_key) {
             return;
@@ -105,7 +106,7 @@ impl DawApp {
             return;
         }
         if monitor_track != self.recording.monitor_sent_track
-            && let Some(ch) = &mut self.channels
+            && let Some(ch) = &mut self.audio.engine
         {
             ch.clap_cmd_tx.send(ClapTrackCommand::SetMonitorTrack {
                 track_id: monitor_track,
