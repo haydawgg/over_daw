@@ -178,7 +178,7 @@ impl DawApp {
         {
             view.verified = self.project.clip(tid, cid).cloned();
             edits.discrete = true;
-            self.queue_sync(edit::Sync::SEQUENCE);
+            self.undo.queue_sync(edit::Sync::SEQUENCE);
         }
         if loop_clicked || follow_length {
             let end_tick =

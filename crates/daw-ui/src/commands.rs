@@ -710,7 +710,7 @@ impl DawApp {
             }
         }
         if matches!(id, Undo | Redo | NewProject | OpenDemo) {
-            self.rebase_frame_undo();
+            self.undo.rebase_frame(&self.project);
         }
     }
 }

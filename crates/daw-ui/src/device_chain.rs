@@ -268,7 +268,9 @@ impl DawApp {
     fn chain_params(&mut self, instance_id: u64, ui_time: f64) -> Vec<ClapParamInfo> {
         // Pause refresh mid-drag: a stale engine listing would snap the
         // dragged slider back to its pre-drag value.
-        let stale = !self.param_gesture_active(crate::edit::ParamGestureKey::DeviceChain)
+        let stale = !self
+            .undo
+            .param_gesture_active(crate::edit::ParamGestureKey::DeviceChain)
             && self
                 .device_chain
                 .param_cache
@@ -303,42 +305,6 @@ impl DawApp {
             .get(&instance_id)
             .copied()
             .unwrap_or(0.0)
-    }
-
-    /// Queues a Touch/Latch live-write for a plug-in parameter drag, mirroring
-    /// the floating editor window (`clap_ui.rs`). `note_auto_write` ignores
-    /// the request unless a write mode is active and the transport plays.
-    fn queue_param_auto_write(
-        &mut self,
-        track_id: u64,
-        role_slot: ClapPluginRole,
-        info: &ClapParamInfo,
-        value: f64,
-    ) {
-        let slot = match role_slot {
-            ClapPluginRole::Instrument => 0,
-            ClapPluginRole::Effect(i) => i + 1,
-        };
-        let normalize = |value: f64| {
-            if info.max_value > info.min_value {
-                ((value - info.min_value) / (info.max_value - info.min_value)).clamp(0.0, 1.0)
-                    as f32
-            } else {
-                0.0
-            }
-        };
-        let kind = crate::auto_write::AutoLaneKind::Param {
-            slot,
-            param_id: info.id,
-            min: info.min_value,
-            max: info.max_value,
-            stepped: info.is_stepped,
-            name: info.name.clone(),
-        };
-        // `info` is this frame's pre-edit snapshot: the value Touch
-        // returns to when the parameter had no automation.
-        self.auto_write.pending_origin = Some((track_id, kind.clone(), normalize(info.value)));
-        self.auto_write.request = Some((track_id, kind, normalize(value)));
     }
 
     /// Undo bookkeeping for device-chain parameter edits, mirroring the
@@ -378,7 +344,7 @@ impl DawApp {
                 // The lane switch mutated the project after the gesture's
                 // snapshot and rebased frame transaction; re-anchor it so
                 // frame end does not record a second undo step.
-                self.rebase_frame_undo();
+                self.undo.rebase_frame(&self.project);
                 self.sync_sequence_to_engine();
             }
         }
@@ -1945,7 +1911,8 @@ impl DawApp {
                 resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
             *param_held |= resp.dragged() || primary_held;
             if resp.dragged() || primary_held {
-                self.queue_param_auto_write(track_id, role_slot, param, f64::from(value));
+                self.auto_write
+                    .queue_param(track_id, role_slot, param, f64::from(value));
             }
             if resp.changed() {
                 edited.push((role_slot, param.id, f64::from(value)));
@@ -2080,7 +2047,8 @@ impl DawApp {
                     let new_q = (q * (1.0 + f64::from(scroll) * 0.02)).clamp(0.3, 8.0);
                     edited.push((role_slot, q_id, new_q));
                     if let Some(info) = params.iter().find(|p| p.id == q_id) {
-                        self.queue_param_auto_write(track_id, role_slot, info, new_q);
+                        self.auto_write
+                            .queue_param(track_id, role_slot, info, new_q);
                     }
                     *held = true;
                 }
@@ -2132,7 +2100,8 @@ impl DawApp {
                 // lane; the freq edit still lands via SetParam and its lane
                 // switch-off is handled with the other edited params.
                 if let Some(info) = params.iter().find(|p| p.id == gain_id) {
-                    self.queue_param_auto_write(track_id, role_slot, info, f64::from(gain));
+                    self.auto_write
+                        .queue_param(track_id, role_slot, info, f64::from(gain));
                 }
             }
         }
@@ -2736,7 +2705,8 @@ impl DawApp {
                     resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
                 *param_held |= resp.dragged() || primary_held;
                 if resp.dragged() || primary_held {
-                    self.queue_param_auto_write(track_id, role_slot, param, value);
+                    self.auto_write
+                        .queue_param(track_id, role_slot, param, value);
                 }
                 if resp.changed() {
                     edited.push((role_slot, id, value));

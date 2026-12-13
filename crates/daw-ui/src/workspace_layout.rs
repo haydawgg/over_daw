@@ -220,14 +220,6 @@ impl DawApp {
         self.layout.restored = true;
     }
 
-    /// Puts `path` at the top of File > Open Recent.
-    pub(crate) fn remember_recent_project(&mut self, path: &std::path::Path) {
-        let path = path.to_path_buf();
-        self.doc.recent.retain(|p| *p != path);
-        self.doc.recent.insert(0, path);
-        self.doc.recent.truncate(app_settings::MAX_RECENT_PROJECTS);
-    }
-
     /// File > Open Recent: newest first; missing files are shown but can't be opened.
     pub(crate) fn recent_projects_menu(&self, ui: &mut egui::Ui) -> Option<RecentChoice> {
         ui.set_min_width(260.0);

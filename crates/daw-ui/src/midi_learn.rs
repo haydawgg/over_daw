@@ -360,7 +360,11 @@ impl DawApp {
                     | MidiLearnTarget::TransportRecord
             )
         });
-        if mutates_project && !self.param_gesture_active(crate::edit::ParamGestureKey::MidiLearn) {
+        if mutates_project
+            && !self
+                .undo
+                .param_gesture_active(crate::edit::ParamGestureKey::MidiLearn)
+        {
             self.begin_param_gesture(crate::edit::ParamGestureKey::MidiLearn);
         }
         let mut changed = false;
@@ -380,7 +384,10 @@ impl DawApp {
     /// Called before Undo/Redo, Save, Export, and project replacement so a
     /// sweep in flight can never be recorded against the wrong project.
     pub(crate) fn flush_midi_learn_gesture(&mut self) {
-        if self.param_gesture_active(crate::edit::ParamGestureKey::MidiLearn) {
+        if self
+            .undo
+            .param_gesture_active(crate::edit::ParamGestureKey::MidiLearn)
+        {
             self.end_param_gesture(crate::edit::ParamGestureKey::MidiLearn);
         }
         self.midi_learn.gesture_last = None;

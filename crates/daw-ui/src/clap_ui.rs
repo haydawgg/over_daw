@@ -805,7 +805,9 @@ impl DawApp {
                 // Mid-drag, a fresh read could return the value before the audio thread
                 // applied the edit and make the slider jump back.
                 *id != instance_id
-                    || (!self.param_gesture_active(crate::edit::ParamGestureKey::ClapWindow)
+                    || (!self
+                        .undo
+                        .param_gesture_active(crate::edit::ParamGestureKey::ClapWindow)
                         && ui_time - fetched >= PARAM_REFRESH_SECS)
             });
         if stale {
@@ -1422,7 +1424,7 @@ impl DawApp {
                 // snapshot and after `begin_param_gesture` rebased the frame
                 // transaction; re-anchor it so the frame end does not record
                 // this as a second undo step.
-                self.rebase_frame_undo();
+                self.undo.rebase_frame(&self.project);
                 // The engine still compiles the lane as Read until the next
                 // sequence sync, and would override this hand edit within a
                 // chunk. Push the recompiled sequence now (the SetParam

@@ -352,10 +352,10 @@ impl DawApp {
                         audio_clips_dirty |= editor_out.audio_clips_dirty;
 
                         if timeline_dirty {
-                            self.queue_sync(edit::Sync::SEQUENCE);
+                            self.undo.queue_sync(edit::Sync::SEQUENCE);
                         }
                         if audio_clips_dirty {
-                            self.queue_sync(edit::Sync::AUDIO);
+                            self.undo.queue_sync(edit::Sync::AUDIO);
                         }
                     } else if self.selected_clip.is_none() {
                         ui.vertical_centered(|ui| {
@@ -403,20 +403,20 @@ impl DawApp {
                                 }
                                 if !populated && ui.add(theme::Button::new("Open 4-Bar Demo").large()).clicked() {
                                     self.request_project_action(ProjectAction::Demo, ui_time);
-                                    self.rebase_frame_undo();
+                                    self.undo.rebase_frame(&self.project);
                                 }
                             });
                         });
                         if timeline_dirty {
-                            self.queue_sync(edit::Sync::SEQUENCE);
+                            self.undo.queue_sync(edit::Sync::SEQUENCE);
                         }
                         if audio_clips_dirty {
-                            self.queue_sync(edit::Sync::AUDIO);
+                            self.undo.queue_sync(edit::Sync::AUDIO);
                         }
                     } else if let Some((tid, cid)) = self.pattern_target() {
                         self.draw_steps(ui, tid, cid, edits);
-                        if timeline_dirty { self.queue_sync(edit::Sync::SEQUENCE); }
-                        if audio_clips_dirty { self.queue_sync(edit::Sync::AUDIO); }
+                        if timeline_dirty { self.undo.queue_sync(edit::Sync::SEQUENCE); }
+                        if audio_clips_dirty { self.undo.queue_sync(edit::Sync::AUDIO); }
                     } else {
                         self.piano_roll.pitch_flash = self.meters.pitch_flash;
                         let p_out = self.piano_roll.ui(
@@ -477,10 +477,10 @@ impl DawApp {
                         }
 
                         if timeline_dirty || p_out.sequence_dirty {
-                            self.queue_sync(edit::Sync::SEQUENCE);
+                            self.undo.queue_sync(edit::Sync::SEQUENCE);
                         }
                         if audio_clips_dirty {
-                            self.queue_sync(edit::Sync::AUDIO);
+                            self.undo.queue_sync(edit::Sync::AUDIO);
                         }
                     }
                 }
@@ -489,18 +489,18 @@ impl DawApp {
                     edits.gesture |= dc_gesture;
                     edits.discrete |= dc_discrete;
                     if timeline_dirty {
-                        self.queue_sync(edit::Sync::SEQUENCE);
+                        self.undo.queue_sync(edit::Sync::SEQUENCE);
                     }
                     if audio_clips_dirty {
-                        self.queue_sync(edit::Sync::AUDIO);
+                        self.undo.queue_sync(edit::Sync::AUDIO);
                     }
                 }
                 BottomTab::Mixer => {
                     if timeline_dirty {
-                        self.queue_sync(edit::Sync::SEQUENCE);
+                        self.undo.queue_sync(edit::Sync::SEQUENCE);
                     }
                     if audio_clips_dirty {
-                        self.queue_sync(edit::Sync::AUDIO);
+                        self.undo.queue_sync(edit::Sync::AUDIO);
                     }
                     // Built-in dynamics meters for the strips' GR bars.
                     let mut gr_levels: Vec<(u64, f32)> = Vec::new();
@@ -680,10 +680,10 @@ impl DawApp {
                         });
                     }
                     if m_out.master_effects_changed {
-                        self.queue_sync(edit::Sync::PLUGINS);
+                        self.undo.queue_sync(edit::Sync::PLUGINS);
                     }
                     if m_out.effects_changed {
-                        self.queue_sync(edit::Sync::PLUGINS);
+                        self.undo.queue_sync(edit::Sync::PLUGINS);
                     }
                     if let Some(track_id) = m_out.open_device_chain {
                         self.selected_track_id = Some(track_id);

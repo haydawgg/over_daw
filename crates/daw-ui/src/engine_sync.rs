@@ -227,9 +227,7 @@ impl DawApp {
 
     pub(crate) fn drain_engine_queues(&mut self, dt_secs: f32) {
         self.sync_selected_track_telemetry();
-        for flash in &mut self.meters.pitch_flash {
-            *flash = (*flash - dt_secs / 0.14).max(0.0);
-        }
+        self.meters.decay_pitch_flash(dt_secs);
         self.drain_clap_garbage();
         self.service_clap_instances();
 
@@ -276,21 +274,7 @@ impl DawApp {
 
         self.retired_garbage_count += retired_now;
 
-        let decay = (-dt_secs / 0.12).exp();
-        self.meters.peak_left = (self.meters.peak_left * decay).max(snap.peak_left);
-        self.meters.peak_right = (self.meters.peak_right * decay).max(snap.peak_right);
-        self.meters.hold_left =
-            transport::peak_hold_decay(self.meters.hold_left, snap.peak_left, dt_secs);
-        self.meters.hold_right =
-            transport::peak_hold_decay(self.meters.hold_right, snap.peak_right, dt_secs);
-        self.meters.master_clipped |= snap.peak_left.max(snap.peak_right) >= 1.0;
-
-        for pitch in 0..128 {
-            let word = snap.triggered_pitches[pitch / 64];
-            if word >> (pitch % 64) & 1 == 1 {
-                self.meters.pitch_flash[pitch] = 1.0;
-            }
-        }
+        self.meters.absorb(&snap, dt_secs);
         self.mixer.update_track_meters(&snap, dt_secs);
         self.status_bar.update_engine_load(&snap, dt_secs);
         self.transport

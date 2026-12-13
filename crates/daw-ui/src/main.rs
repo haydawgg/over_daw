@@ -599,8 +599,7 @@ impl eframe::App for DawApp {
             .is_some_and(|t| (ui_time - t) < 0.25);
         if self.project.transport.playing
             || active_voices > 0
-            || self.meters.peak_left > 1e-4
-            || self.meters.peak_right > 1e-4
+            || self.meters.still_falling()
             || export_running
             || midi_recent
             || self

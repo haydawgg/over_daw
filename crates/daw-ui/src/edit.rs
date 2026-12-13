@@ -12,7 +12,7 @@
 //! piano roll, mixer faders) still use the frame transaction: `frame_before`
 //! is captured at the start of a frame that may edit and committed at its
 //! end. An explicit edit mid-frame *rebases* that snapshot onto its own
-//! result ([`DawApp::rebase_frame_undo`]) instead of suppressing the frame
+//! result ([`UndoState::rebase_frame`](crate::app_state::UndoState::rebase_frame)) instead of suppressing the frame
 //! commit, which used to swallow any second edit made in the same frame.
 
 use daw_core::Project;
@@ -189,27 +189,13 @@ impl DawApp {
             }
             self.undo.history.record_snapshot(before);
         }
-        self.rebase_frame_undo();
+        self.undo.rebase_frame(&self.project);
         self.update_dirty_state();
         self.apply_sync(sync);
         true
     }
 
-    /// Re-anchors this frame's widget-undo snapshot at the current project,
-    /// after an explicit edit (already recorded) or a project replacement.
-    pub(crate) fn rebase_frame_undo(&mut self) {
-        if self.undo.frame_before.is_some() {
-            self.undo.frame_before = Some(self.project.clone());
-        }
-    }
-
-    /// Defers a resync to the end of the frame, after every editor has
-    /// drawn: several widget edits in one frame resync each subsystem once.
-    pub(crate) fn queue_sync(&mut self, sync: Sync) {
-        self.undo.frame_sync |= sync;
-    }
-
-    /// Applies resyncs queued with [`Self::queue_sync`].
+    /// Applies resyncs queued with [`UndoState::queue_sync`](crate::app_state::UndoState::queue_sync).
     pub(crate) fn flush_queued_sync(&mut self) {
         let sync = std::mem::take(&mut self.undo.frame_sync);
         self.apply_sync(sync);
@@ -262,7 +248,7 @@ impl DawApp {
         self.snapshot_clap_states_into_project();
         self.undo.history.record_snapshot(&self.project);
         self.undo.param_gesture = Some(key);
-        self.rebase_frame_undo();
+        self.undo.rebase_frame(&self.project);
         true
     }
 
@@ -275,13 +261,8 @@ impl DawApp {
         }
         self.undo.param_gesture = None;
         self.snapshot_clap_states_into_project();
-        self.rebase_frame_undo();
+        self.undo.rebase_frame(&self.project);
         self.update_dirty_state();
-    }
-
-    /// Whether `key` currently owns the parameter gesture.
-    pub(crate) fn param_gesture_active(&self, key: ParamGestureKey) -> bool {
-        self.undo.param_gesture == Some(key)
     }
 }
 
@@ -392,7 +373,7 @@ pub(crate) mod tests {
         assert!(app.begin_param_gesture(ParamGestureKey::DeviceChain));
         app.perform_undo(0.0);
         assert!(
-            !app.param_gesture_active(ParamGestureKey::DeviceChain),
+            !app.undo.param_gesture_active(ParamGestureKey::DeviceChain),
             "undo abandons the in-flight drag gesture"
         );
         assert!(
@@ -406,14 +387,14 @@ pub(crate) mod tests {
         app.undo.param_gesture = Some(ParamGestureKey::ClapWindow);
         app.perform_redo(0.0);
         assert!(
-            !app.param_gesture_active(ParamGestureKey::ClapWindow),
+            !app.undo.param_gesture_active(ParamGestureKey::ClapWindow),
             "redo abandons the in-flight drag gesture"
         );
         // History-jump path.
         app.undo.param_gesture = Some(ParamGestureKey::DeviceChain);
         app.jump_history(-1, 0.0);
         assert!(
-            !app.param_gesture_active(ParamGestureKey::DeviceChain),
+            !app.undo.param_gesture_active(ParamGestureKey::DeviceChain),
             "jumping through history abandons the in-flight drag gesture"
         );
     }
@@ -516,8 +497,8 @@ pub(crate) mod tests {
     #[test]
     fn queued_syncs_coalesce_until_flushed() {
         let mut app = app();
-        app.queue_sync(Sync::SEQUENCE);
-        app.queue_sync(Sync::SEQUENCE | Sync::AUDIO);
+        app.undo.queue_sync(Sync::SEQUENCE);
+        app.undo.queue_sync(Sync::SEQUENCE | Sync::AUDIO);
         assert_eq!(app.undo.frame_sync, Sync::SEQUENCE | Sync::AUDIO);
         app.flush_queued_sync();
         assert!(app.undo.frame_sync.is_empty());

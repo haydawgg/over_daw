@@ -51,7 +51,7 @@ impl DawApp {
                             Some(RecentChoice::Open(path)) => {
                                 ui.close();
                                 self.request_project_action(ProjectAction::Open(path), ui_time);
-                                self.rebase_frame_undo();
+                                self.undo.rebase_frame(&self.project);
                             }
                             Some(RecentChoice::Clear) => {
                                 ui.close();
@@ -83,7 +83,7 @@ impl DawApp {
                         if let Some(steps) = history_jump {
                             ui.close();
                             self.jump_history(steps, ui_time);
-                            self.rebase_frame_undo();
+                            self.undo.rebase_frame(&self.project);
                         }
                         ui.separator();
                         self.command_item(ui, Id::NewPattern, ui_time);
@@ -492,7 +492,7 @@ impl DawApp {
                 }
                 if previous_tempo.base_bpm() != self.project.transport.bpm {
                     self.project.retime_audio_for_tempo(&previous_tempo);
-                    self.queue_sync(edit::Sync::TEMPO | edit::Sync::AUDIO);
+                    self.undo.queue_sync(edit::Sync::TEMPO | edit::Sync::AUDIO);
                 }
                 if transport_out.open_audio_settings {
                     self.layout.show_audio_settings = true;

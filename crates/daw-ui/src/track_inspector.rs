@@ -1210,9 +1210,9 @@ impl DawApp {
                 if instrument_swapped {
                     // Resync after the end-of-frame normalization, so the
                     // engine drops the old instrument's lanes/modulators.
-                    self.queue_sync(crate::edit::Sync::TRACKS);
+                    self.undo.queue_sync(crate::edit::Sync::TRACKS);
                 } else if clap_sync_needed {
-                    self.queue_sync(crate::edit::Sync::PLUGINS);
+                    self.undo.queue_sync(crate::edit::Sync::PLUGINS);
                 }
 
                 theme::card(ui, |ui| {

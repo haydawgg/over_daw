@@ -7,11 +7,12 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use daw_core::{Project, UndoHistory};
-use daw_engine::{AudioHost, AudioHostInfo, HostId, OutputDeviceInfo};
+use daw_core::{Project, TelemetrySnapshot, UndoHistory};
+use daw_engine::clap_host::ClapPluginRole;
+use daw_engine::{AudioHost, AudioHostInfo, ClapParamInfo, HostId, OutputDeviceInfo};
 use eframe::egui;
 
-use crate::{ActiveEngine, app_settings, audio_settings, auto_write, edit};
+use crate::{ActiveEngine, app_settings, audio_settings, auto_write, edit, transport};
 
 /// The audio backend, the running engine and the device setup flow.
 pub(crate) struct AudioDevice {
@@ -104,6 +105,27 @@ impl Default for UndoState {
     }
 }
 
+impl UndoState {
+    /// Re-anchors this frame's widget-undo snapshot at `project`, after an
+    /// explicit edit (already recorded) or a project replacement.
+    pub(crate) fn rebase_frame(&mut self, project: &Project) {
+        if self.frame_before.is_some() {
+            self.frame_before = Some(project.clone());
+        }
+    }
+
+    /// Defers a resync to the end of the frame, after every editor has
+    /// drawn: several widget edits in one frame resync each subsystem once.
+    pub(crate) fn queue_sync(&mut self, sync: edit::Sync) {
+        self.frame_sync |= sync;
+    }
+
+    /// Whether `key` currently owns the parameter gesture.
+    pub(crate) fn param_gesture_active(&self, key: edit::ParamGestureKey) -> bool {
+        self.param_gesture == Some(key)
+    }
+}
+
 /// The open project file: where it lives, whether it changed, recent files.
 pub(crate) struct Document {
     pub(crate) path: Option<PathBuf>,
@@ -116,6 +138,16 @@ pub(crate) struct Document {
     /// The project name being edited in the title field, if any.
     pub(crate) title_draft: Option<String>,
     pub(crate) recent: Vec<PathBuf>,
+}
+
+impl Document {
+    /// Puts `path` at the top of File > Open Recent.
+    pub(crate) fn remember_recent(&mut self, path: &std::path::Path) {
+        let path = path.to_path_buf();
+        self.recent.retain(|p| *p != path);
+        self.recent.insert(0, path);
+        self.recent.truncate(app_settings::MAX_RECENT_PROJECTS);
+    }
 }
 
 /// Window layout, panel visibility and persisted preferences.
@@ -166,6 +198,38 @@ impl Default for Meters {
     }
 }
 
+impl Meters {
+    /// Fades the per-pitch keyboard flash (fully lit to dark in 0.14 s).
+    pub(crate) fn decay_pitch_flash(&mut self, dt_secs: f32) {
+        for flash in &mut self.pitch_flash {
+            *flash = (*flash - dt_secs / 0.14).max(0.0);
+        }
+    }
+
+    /// Folds one telemetry snapshot into the master meter: decaying peaks,
+    /// peak-hold ticks, the clip latch and newly triggered pitches.
+    pub(crate) fn absorb(&mut self, snap: &TelemetrySnapshot, dt_secs: f32) {
+        let decay = (-dt_secs / 0.12).exp();
+        self.peak_left = (self.peak_left * decay).max(snap.peak_left);
+        self.peak_right = (self.peak_right * decay).max(snap.peak_right);
+        self.hold_left = transport::peak_hold_decay(self.hold_left, snap.peak_left, dt_secs);
+        self.hold_right = transport::peak_hold_decay(self.hold_right, snap.peak_right, dt_secs);
+        self.master_clipped |= snap.peak_left.max(snap.peak_right) >= 1.0;
+
+        for pitch in 0..128 {
+            let word = snap.triggered_pitches[pitch / 64];
+            if word >> (pitch % 64) & 1 == 1 {
+                self.pitch_flash[pitch] = 1.0;
+            }
+        }
+    }
+
+    /// The master meter is still falling, so the UI must keep repainting.
+    pub(crate) fn still_falling(&self) -> bool {
+        self.peak_left > 1e-4 || self.peak_right > 1e-4
+    }
+}
+
 /// Notes played from the computer keyboard and the on-screen keyboard.
 pub(crate) struct LiveKeys {
     pub(crate) computer_keyboard_enabled: bool,
@@ -200,8 +264,113 @@ pub(crate) struct AutoWriteState {
     pub(crate) pending_origin: Option<(u64, auto_write::AutoLaneKind, f32)>,
 }
 
+impl AutoWriteState {
+    /// Queues a Touch/Latch live-write for a plug-in parameter drag, mirroring
+    /// the floating editor window (`clap_ui.rs`). `note_auto_write` ignores
+    /// the request unless a write mode is active and the transport plays.
+    pub(crate) fn queue_param(
+        &mut self,
+        track_id: u64,
+        role_slot: ClapPluginRole,
+        info: &ClapParamInfo,
+        value: f64,
+    ) {
+        let slot = match role_slot {
+            ClapPluginRole::Instrument => 0,
+            ClapPluginRole::Effect(i) => i + 1,
+        };
+        let normalize = |value: f64| {
+            if info.max_value > info.min_value {
+                ((value - info.min_value) / (info.max_value - info.min_value)).clamp(0.0, 1.0)
+                    as f32
+            } else {
+                0.0
+            }
+        };
+        let kind = auto_write::AutoLaneKind::Param {
+            slot,
+            param_id: info.id,
+            min: info.min_value,
+            max: info.max_value,
+            stepped: info.is_stepped,
+            name: info.name.clone(),
+        };
+        // `info` is this frame's pre-edit snapshot: the value Touch
+        // returns to when the parameter had no automation.
+        self.pending_origin = Some((track_id, kind.clone(), normalize(info.value)));
+        self.request = Some((track_id, kind, normalize(value)));
+    }
+}
+
 /// Metronome switch and level.
 pub(crate) struct MetronomeSettings {
     pub(crate) enabled: bool,
     pub(crate) gain: f32,
+}
+
+#[cfg(test)]
+mod tests {
+    use daw_core::SharedTelemetry;
+
+    use super::*;
+
+    fn snapshot(peak_left: f32, peak_right: f32, pitches: &[usize]) -> TelemetrySnapshot {
+        let mut snap = SharedTelemetry::default().read_and_reset_peaks();
+        snap.peak_left = peak_left;
+        snap.peak_right = peak_right;
+        snap.triggered_pitches = [0; 2];
+        for &pitch in pitches {
+            snap.triggered_pitches[pitch / 64] |= 1 << (pitch % 64);
+        }
+        snap
+    }
+
+    #[test]
+    fn meters_take_new_peaks_latch_clipping_and_light_triggered_pitches() {
+        let mut meters = Meters::default();
+        meters.absorb(&snapshot(0.5, 1.2, &[60, 100]), 1.0 / 60.0);
+        assert_eq!((meters.peak_left, meters.peak_right), (0.5, 1.2));
+        assert!(meters.master_clipped, "a peak at or above 0 dBFS latches");
+        assert_eq!(meters.pitch_flash[60], 1.0);
+        assert_eq!(meters.pitch_flash[100], 1.0, "second 64-bit word");
+        assert_eq!(meters.pitch_flash[61], 0.0);
+        assert!(meters.still_falling());
+
+        // Silence afterwards: peaks fall, the clip latch stays until clicked.
+        meters.absorb(&snapshot(0.0, 0.0, &[]), 0.12);
+        assert!((meters.peak_left - 0.5 * (-1.0_f32).exp()).abs() < 1e-6);
+        assert!(meters.master_clipped);
+        for _ in 0..200 {
+            meters.absorb(&snapshot(0.0, 0.0, &[]), 0.12);
+        }
+        assert!(!meters.still_falling());
+    }
+
+    #[test]
+    fn pitch_flash_fades_out_in_140_ms() {
+        let mut meters = Meters::default();
+        meters.pitch_flash[64] = 1.0;
+        meters.decay_pitch_flash(0.07);
+        assert!((meters.pitch_flash[64] - 0.5).abs() < 1e-6);
+        meters.decay_pitch_flash(0.1);
+        assert_eq!(meters.pitch_flash[64], 0.0, "clamped at dark");
+    }
+
+    #[test]
+    fn remembering_a_recent_project_moves_it_to_the_top_without_duplicates() {
+        let mut doc = Document {
+            path: None,
+            generation: 0,
+            saved: None,
+            dirty: false,
+            title_draft: None,
+            recent: vec!["a".into(), "b".into()],
+        };
+        doc.remember_recent(std::path::Path::new("b"));
+        assert_eq!(doc.recent, [PathBuf::from("b"), PathBuf::from("a")]);
+        for i in 0..app_settings::MAX_RECENT_PROJECTS + 3 {
+            doc.remember_recent(std::path::Path::new(&format!("p{i}")));
+        }
+        assert_eq!(doc.recent.len(), app_settings::MAX_RECENT_PROJECTS);
+    }
 }

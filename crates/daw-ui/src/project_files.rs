@@ -364,7 +364,7 @@ impl DawApp {
             ProjectAction::Open(path) => match Project::load_from_file_with_report(&path) {
                 Ok((mut project, repair_notes)) => {
                     resolve_project_paths(&mut project, &path);
-                    self.remember_recent_project(&path);
+                    self.doc.remember_recent(&path);
                     self.replace_project(project, Some(path.clone()), false, ui_time);
                     if repair_notes.is_empty() {
                         self.set_status(format!("Opened {}", path.display()), false, ui_time);
@@ -590,7 +590,7 @@ impl DawApp {
             .and_then(|()| saved.save_to_file_with_overwrite(&path, overwrite))
         {
             Ok(()) => {
-                self.remember_recent_project(&path);
+                self.doc.remember_recent(&path);
                 self.doc.path = Some(path.clone());
                 self.doc.saved = Some(self.project.clone());
                 self.doc.dirty = false;
