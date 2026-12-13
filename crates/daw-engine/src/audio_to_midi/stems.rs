@@ -60,6 +60,70 @@ pub struct Stem {
     pub audio: AudioBuffer,
 }
 
+/// HTDemucs leaves a faint copy of the backing during gaps in a part.
+/// A single loud phrase can pass a whole-file silence check, after which
+/// the pitch detector normalizes those gaps independently. Compare local
+/// stereo energy with the source mix before audition or transcription.
+#[cfg(any(feature = "onnx", test))]
+fn suppress_gap_bleed(mix: &AudioBuffer, stem: &mut Stem, cancel: &AtomicBool) -> Result<()> {
+    if !matches!(stem.kind, StemKind::Vocals | StemKind::Guitar) {
+        return Ok(());
+    }
+    let block = (mix.sample_rate as usize / 25).max(1); // 40 ms
+    let frames = mix.frames();
+    let energy = |audio: &AudioBuffer, start: usize, end: usize| -> f64 {
+        audio
+            .channels
+            .iter()
+            .map(|c| {
+                c[start..end]
+                    .iter()
+                    .map(|&x| f64::from(x).powi(2))
+                    .sum::<f64>()
+            })
+            .sum()
+    };
+    let mut gains = Vec::with_capacity(frames.div_ceil(block));
+    for start in (0..frames).step_by(block) {
+        check_cancelled(cancel)?;
+        let end = (start + block).min(frames);
+        let source = energy(mix, start, end);
+        let part = energy(&stem.audio, start, end);
+        // Fully open above -36 dB, closed below -48 dB. Use a relative
+        // floor so turning the whole recording down doesn't change the gate.
+        let gain = if source == 0.0 {
+            0.0
+        } else {
+            ((10.0 * (part / source).log10() + 48.0) / 12.0).clamp(0., 1.) as f32
+        };
+        gains.push(gain);
+    }
+    // Open ahead of an attack and hold through brief dips and release
+    // tails. Ramp both channels together so stereo placement is unchanged.
+    let mut previous = 0.;
+    for (i, start) in (0..frames).step_by(block).enumerate() {
+        check_cancelled(cancel)?;
+        let target = gains[i.saturating_sub(3)..(i + 2).min(gains.len())]
+            .iter()
+            .copied()
+            .fold(0., f32::max);
+        if i == 0 {
+            previous = target;
+        }
+        if previous != 1. || target != 1. {
+            let end = (start + block).min(frames);
+            for channel in &mut stem.audio.channels {
+                for (j, x) in channel[start..end].iter_mut().enumerate() {
+                    let t = (j + 1) as f32 / (end - start) as f32;
+                    *x *= previous + t * (target - previous);
+                }
+            }
+        }
+        previous = target;
+    }
+    Ok(())
+}
+
 /// Separates a 44.1 kHz stereo mix into labeled stems.
 ///
 /// Implementations must honor cooperative cancellation and report progress
@@ -828,10 +892,12 @@ mod onnx_impl {
                         *sample = if weight > 1e-6 { *sample / weight } else { 0.0 };
                     }
                 }
-                result.push(Stem {
+                let mut stem = Stem {
                     kind,
                     audio: AudioBuffer::new(audio.sample_rate, vec![left, right]),
-                });
+                };
+                suppress_gap_bleed(audio, &mut stem, cancel)?;
+                result.push(stem);
             }
             Ok(result)
         }
@@ -967,6 +1033,63 @@ mod tests {
 
     fn energy(samples: &[f32]) -> f32 {
         samples.iter().map(|s| s * s).sum()
+    }
+
+    #[test]
+    fn gap_filter_suppresses_leakage_but_preserves_attacks_and_tails() {
+        // At 1 kHz each level block is 40 frames. Include a partial final block.
+        let frames = 1007;
+        for kind in [StemKind::Guitar, StemKind::Vocals] {
+            for scale in [1.0, 0.001] {
+                let mix = AudioBuffer::new(1000, vec![vec![scale; frames]; 2]);
+                let leak = scale * 0.001;
+                let mut left = vec![leak; frames];
+                left[400..520].fill(scale * 0.04);
+                let right = left.iter().map(|&v| -v * 0.5).collect();
+                let mut stem = Stem {
+                    kind,
+                    audio: AudioBuffer::new(1000, vec![left.clone(), right]),
+                };
+                suppress_gap_bleed(&mix, &mut stem, &AtomicBool::new(false)).unwrap();
+                let l = &stem.audio.channels[0];
+                assert_eq!(l.len(), frames);
+                assert!(l[..320].iter().chain(&l[720..]).all(|&v| v == 0.));
+                assert_eq!(&l[400..640], &left[400..640]);
+                // Smooth entry and exit, with a single gain for both channels.
+                assert!(l[360..400].windows(2).all(|w| w[1] > w[0]));
+                assert!(l[640..680].windows(2).all(|w| w[1] < w[0]));
+                assert!(
+                    l.iter()
+                        .zip(&stem.audio.channels[1])
+                        .all(|(&l, &r)| r == -0.5 * l)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gap_filter_tracks_the_local_mix_and_leaves_other_stems_alone() {
+        let mut source = vec![1.; 1000];
+        source[500..].fill(0.01);
+        let mix = AudioBuffer::new(1000, vec![source; 2]);
+        let quiet = AudioBuffer::new(1000, vec![vec![0.001; 1000]; 2]);
+        for kind in StemKind::ALL {
+            let mut stem = Stem {
+                kind,
+                audio: quiet.clone(),
+            };
+            suppress_gap_bleed(&mix, &mut stem, &AtomicBool::new(false)).unwrap();
+            if matches!(kind, StemKind::Vocals | StemKind::Guitar) {
+                assert_eq!(stem.audio.channels[0][0], 0.);
+                assert_eq!(stem.audio.channels[0][750], 0.001);
+                assert!(matches!(
+                    suppress_gap_bleed(&mix, &mut stem, &AtomicBool::new(true)),
+                    Err(super::super::AudioToMidiError::Cancelled)
+                ));
+            } else {
+                assert_eq!(stem.audio.channels, quiet.channels);
+            }
+        }
     }
 
     #[test]

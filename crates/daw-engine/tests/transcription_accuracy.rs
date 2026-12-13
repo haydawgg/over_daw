@@ -646,26 +646,68 @@ fn read_reference_midi(path: &std::path::Path, limit: f64) -> Vec<RefNote> {
         .collect()
 }
 
+#[derive(Default)]
+struct Reference {
+    melodic: Vec<RefNote>,
+    drums: Vec<RefNote>,
+    guitar: Vec<RefNote>,
+}
+
+fn deduplicate_reference(notes: &mut Vec<RefNote>, drums: bool) {
+    notes.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let class = |p| if drums { drum_class(p).unwrap_or(p) } else { p };
+    let mut kept: Vec<RefNote> = Vec::new();
+    for n in notes.drain(..) {
+        if !kept
+            .iter()
+            .rev()
+            .take_while(|k| n.start - k.start <= ONSET_TOL)
+            .any(|k| class(k.pitch) == class(n.pitch))
+        {
+            kept.push(n);
+        }
+    }
+    *notes = kept;
+}
+
+#[test]
+fn pitched_reference_chords_do_not_collapse_into_drum_classes() {
+    // F2 and G2 both map to toms for drums, but form two distinct pitches.
+    let mut notes = [41, 43, 41]
+        .map(|pitch| RefNote {
+            pitch,
+            velocity: 90,
+            start: 0.,
+            end: 0.5,
+        })
+        .to_vec();
+    deduplicate_reference(&mut notes, false);
+    assert_eq!(notes.len(), 2);
+    deduplicate_reference(&mut notes, true);
+    assert_eq!(notes.len(), 1);
+}
+
 /// Reference notes and drum hits for one labelled recording:
 /// - `.csv` with `start,end,pitch` columns (Children's Song Dataset);
 /// - `.txt` lines of `seconds CLASS` with KD/SD/HH/TT/CY (MDB Drums);
 /// - `.mid`, all notes melodic;
 /// - a Slakh track folder, split into drums and pitched stems by `metadata.yaml`.
-fn read_reference(path: &std::path::Path, limit: f64) -> (Vec<RefNote>, Vec<RefNote>) {
+fn read_reference(path: &std::path::Path, limit: f64) -> Reference {
     let text = || std::fs::read_to_string(path).unwrap();
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let mut guitar = Vec::new();
     let (mut melodic, mut drums) = (Vec::new(), Vec::new());
     if path.is_dir() {
         let meta = std::fs::read_to_string(path.join("metadata.yaml")).unwrap();
         let mut stem = None;
-        let mut bass = false;
+        let mut instrument = "";
         for line in meta.lines() {
             let t = line.trim();
             if line.starts_with("  S") && t.ends_with(':') {
                 stem = Some(t.trim_end_matches(':').to_owned());
-                bass = false;
+                instrument = "";
             } else if let Some(class) = t.strip_prefix("inst_class:") {
-                bass = class.trim() == "Bass";
+                instrument = class.trim();
             } else if let (Some(s), Some(v)) = (&stem, t.strip_prefix("is_drum:")) {
                 let midi = path.join("MIDI").join(format!("{s}.mid"));
                 if midi.exists() {
@@ -675,10 +717,13 @@ fn read_reference(path: &std::path::Path, limit: f64) -> (Vec<RefNote>, Vec<RefN
                     } else {
                         // Slakh's bass renders sound an octave below their
                         // MIDI (checked against the stem audio's fundamental).
-                        if bass {
+                        if instrument == "Bass" {
                             for n in &mut notes {
                                 n.pitch = n.pitch.saturating_sub(12);
                             }
+                        }
+                        if instrument == "Guitar" {
+                            guitar.extend_from_slice(&notes);
                         }
                         melodic.extend(notes);
                     }
@@ -725,24 +770,14 @@ fn read_reference(path: &std::path::Path, limit: f64) -> (Vec<RefNote>, Vec<RefN
     } else {
         melodic = read_reference_midi(path, limit);
     }
-    for v in [&mut melodic, &mut drums] {
-        v.sort_by(|a, b| a.start.total_cmp(&b.start));
-        // Doubled parts (octave or unison layers in a mix) count once.
-        let mut kept: Vec<RefNote> = Vec::new();
-        for n in v.drain(..) {
-            let class = |p| drum_class(p).unwrap_or(p);
-            if !kept
-                .iter()
-                .rev()
-                .take_while(|k| n.start - k.start <= ONSET_TOL)
-                .any(|k| class(k.pitch) == class(n.pitch))
-            {
-                kept.push(n);
-            }
-        }
-        *v = kept;
+    deduplicate_reference(&mut melodic, false);
+    deduplicate_reference(&mut guitar, false);
+    deduplicate_reference(&mut drums, true);
+    Reference {
+        melodic,
+        drums,
+        guitar,
     }
-    (melodic, drums)
 }
 
 /// Score a labelled recording through the real file import.
@@ -758,16 +793,20 @@ fn labelled_recording() {
     let audio = ingest::load_audio(&source, &AtomicBool::new(false), &|_| {}).unwrap();
     let secs = audio.duration_secs();
     let reference: std::path::PathBuf = std::env::var_os("OVERDAW_REF").unwrap().into();
-    let (mut melodic, drums) = read_reference(&reference, secs);
+    let Reference {
+        mut melodic,
+        drums,
+        guitar,
+    } = read_reference(&reference, secs);
     // OVERDAW_REF2: a second part mixed into the same recording (for
     // example a sung line over an instrumental). Its pitched notes are added.
-    if let Some(second) = std::env::var_os("OVERDAW_REF2") {
-        melodic.extend(read_reference(std::path::Path::new(&second), secs).0);
+    let vocal_reference = std::env::var_os("OVERDAW_REF2")
+        .map(|second| read_reference(std::path::Path::new(&second), secs).melodic)
+        .unwrap_or_default();
+    if !vocal_reference.is_empty() {
+        melodic.extend_from_slice(&vocal_reference);
         melodic.sort_by(|a, b| a.start.total_cmp(&b.start));
     }
-    let vocal_reference: Vec<RefNote> = std::env::var_os("OVERDAW_REF2")
-        .map(|second| read_reference(std::path::Path::new(&second), secs).0)
-        .unwrap_or_default();
     let mode = match std::env::var("OVERDAW_MODE").unwrap().as_str() {
         "piano" => TranscriptionMode::SingleInstrument(StemKind::Piano),
         "bass" => TranscriptionMode::SingleInstrument(StemKind::Bass),
@@ -841,6 +880,16 @@ fn labelled_recording() {
                         score(&melodic, &moved, false).precision
                     );
                 }
+            }
+            if s.kind == StemKind::Guitar && reference.is_dir() {
+                let g = score(&guitar, &s.notes, false);
+                text += &format!(
+                    " guitar-only {}/{} matched, {} false positives, F1 {:.2}",
+                    g.matches,
+                    guitar.len(),
+                    s.notes.len() - g.matches,
+                    g.f1
+                );
             }
             if s.kind == StemKind::Vocals && !vocal_reference.is_empty() {
                 let v = score(&vocal_reference, &s.notes, false);
