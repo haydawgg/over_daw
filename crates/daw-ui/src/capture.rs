@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui;
 
+use crate::{BottomTab, DawApp, ProjectAction, SelectedClip, clip_process, timeline};
+
 /// Starting state for a capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Scenario {
@@ -144,4 +146,284 @@ fn write_ppm(path: &std::path::Path, image: &egui::ColorImage) -> std::io::Resul
         bytes.extend_from_slice(&[pixel.r(), pixel.g(), pixel.b()]);
     }
     std::fs::write(path, bytes)
+}
+
+impl DawApp {
+    /// Sets up the starting state for a developer screenshot.
+    pub(crate) fn apply_capture_scenario(&mut self, scenario: Scenario) {
+        // Screenshots never show the tip strip, whatever the saved preference says.
+        self.layout.tips_dismissed = true;
+        if scenario == Scenario::Empty {
+            return;
+        }
+        self.request_project_action(ProjectAction::Demo, 0.0);
+        match scenario {
+            Scenario::Mixer => {
+                self.bottom_tab = BottomTab::Mixer;
+                self.add_return(false, 0.0);
+                let first = self.project.tracks.first().map(|t| t.id);
+                let reverb = self
+                    .project
+                    .tracks
+                    .iter()
+                    .find(|t| t.is_return())
+                    .map(|t| t.id);
+                if let (Some(first), Some(reverb)) = (first, reverb) {
+                    self.project.set_send_level(first, reverb, 0.35);
+                    self.selected_track_id = Some(first);
+                    self.sync_project_to_engine(false, None);
+                }
+            }
+            Scenario::Reference => self.capture_reference(),
+            Scenario::Setup => {
+                self.audio.setup_complete = false;
+                self.layout.show_audio_settings = true;
+            }
+            Scenario::Reliability => self.reliability.open = true,
+            Scenario::Correction => self.capture_correction(),
+            Scenario::Steps => {
+                self.new_pattern();
+                let (t, c) = self.pattern_target().unwrap();
+                let mut pattern = daw_core::steps::Pattern::default();
+                for (lane, steps) in [
+                    (0, &[0, 4, 8, 10, 12][..]),
+                    (1, &[4, 12]),
+                    (2, &[0, 2, 4, 6, 8, 10, 12, 14]),
+                    (3, &[7, 15]),
+                    (4, &[4, 12]),
+                    (5, &[3, 11, 13]),
+                    (6, &[14]),
+                ] {
+                    for &step in steps {
+                        pattern.set(
+                            0,
+                            lane,
+                            step,
+                            Some(daw_core::steps::Hit {
+                                accent: lane == 0 && step == 0,
+                                repeats: if lane == 2 && step == 14 { 3 } else { 1 },
+                                velocity: if step % 4 == 0 { 112 } else { 80 },
+                                ..Default::default()
+                            }),
+                        );
+                    }
+                }
+                self.project.update_pattern(t, c, pattern);
+                self.layout.show_synth_panel = false;
+                self.layout.arrange_height = Some(210.);
+            }
+            Scenario::Palette => self.palette.open(),
+            Scenario::Bindings => {
+                self.layout.show_shortcuts = true;
+                self.shortcuts.customize = true;
+            }
+            Scenario::Shortcuts => self.layout.show_shortcuts = true,
+            Scenario::Panels => {
+                self.layout.show_keyboard_panel = true;
+                self.files.export.open = true;
+                self.layout.show_audio_settings = true;
+            }
+            Scenario::Tracks => {
+                let bar = self.project.transport.time_signature.ticks_per_bar();
+                let mut picked = Vec::new();
+                for (index, (name, start, pitch)) in
+                    [("Bass", 0, 36_u8), ("Keys", 2, 60), ("Drums", 1, 38)]
+                        .into_iter()
+                        .enumerate()
+                {
+                    let Some(track) = self.project.add_track(name) else {
+                        break;
+                    };
+                    if let Some(clip) =
+                        self.project
+                            .add_clip(track, format!("{name} A"), start * bar, 2 * bar)
+                    {
+                        for step in 0..8_u64 {
+                            let _ = self.project.add_note(
+                                track,
+                                clip,
+                                pitch + (step % 3) as u8 * 2,
+                                100,
+                                step * bar / 4,
+                                bar / 8,
+                            );
+                        }
+                        if index < 2 {
+                            picked.push((track, SelectedClip::Midi(clip)));
+                        }
+                    }
+                }
+                // The first track sweeps a built-in compressor's makeup gain.
+                if let Some(track) = self.project.tracks.first_mut() {
+                    track.clap_effects = vec![daw_core::ClapPluginConfig {
+                        bundle_path: daw_engine::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+                        plugin_id: "org.overdaw.compressor".to_owned(),
+                        plugin_name: "OverDAW Compressor".to_owned(),
+                        ..Default::default()
+                    }];
+                    let mut lane = daw_core::AutomationLane {
+                        enabled: true,
+                        points: Vec::new(),
+                    };
+                    lane.insert_point(0, 0.1);
+                    lane.insert_point(2 * bar, 0.8);
+                    lane.insert_point(4 * bar, 0.3);
+                    track.param_automation.push(daw_core::ParamLane {
+                        plugin_uid: 0,
+                        slot: 1,
+                        param_id: 5,
+                        name: "Makeup".to_owned(),
+                        min: 0.0,
+                        max: 24.0,
+                        stepped: false,
+                        lane,
+                    });
+                    self.timeline.automation_lanes.insert(
+                        track.id,
+                        vec![timeline::AutoParam::Plugin {
+                            slot: 1,
+                            param_id: 5,
+                        }],
+                    );
+                }
+                self.sync_project_to_engine(false, None);
+                if let Some(&(track, clip)) = picked.first() {
+                    self.selected_track_id = Some(track);
+                    self.selected_clip = Some(clip);
+                }
+                self.timeline.selection = picked;
+            }
+            Scenario::Recording | Scenario::Recorded => {
+                if scenario == Scenario::Recorded
+                    && let Some(dir) = std::env::var_os("OVERDAW_CAPTURE_PROJECT_DIR")
+                {
+                    // Takes land beside the (unsaved) project path, not in the data directory.
+                    self.doc.path = Some(std::path::PathBuf::from(dir).join("Capture.json"));
+                }
+                self.recording.record_audio = true;
+                // The live take also exercises monitoring (this scenario's input is usually silent).
+                self.recording.monitor_audio = scenario == Scenario::Recording;
+                self.recording.count_in_bars = 0;
+                self.start_recording(0.0);
+            }
+            Scenario::Spectrum | Scenario::ExpandedEq => {
+                // A return carries only its inserts, so the EQ card (and
+                // its spectrum) sits at the start of the Devices row.
+                self.add_return(false, 0.0);
+                let first = self.project.tracks.first().map(|t| t.id);
+                let ret = self
+                    .project
+                    .tracks
+                    .iter()
+                    .find(|t| t.is_return())
+                    .map(|t| t.id);
+                if let (Some(first), Some(ret)) = (first, ret) {
+                    self.project.set_send_level(first, ret, 0.9);
+                    let uid = self.project.allocate_id();
+                    if scenario == Scenario::ExpandedEq {
+                        self.device_chain.expanded_eq = Some((ret, uid));
+                    }
+                    if let Some(track) = self.project.track_mut(ret) {
+                        track.clap_effects = vec![daw_core::ClapPluginConfig {
+                            bundle_path: daw_engine::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+                            uid,
+                            plugin_id: "org.overdaw.eq".to_owned(),
+                            plugin_name: "OverDAW EQ".to_owned(),
+                            ..Default::default()
+                        }];
+                    }
+                    self.selected_track_id = Some(ret);
+                }
+                self.bottom_tab = BottomTab::Devices;
+                self.sync_project_to_engine(false, None);
+                self.toggle_play_or_finish_recording(0.0);
+            }
+            Scenario::Tuner => {
+                self.selected_track_id = self.project.tracks.first().map(|t| t.id);
+                self.tuner.enabled = true;
+                self.toggle_play_or_finish_recording(0.0);
+            }
+            Scenario::Tempo => {
+                let bar = self.project.transport.time_signature.ticks_per_bar();
+                self.project.signature_points = vec![
+                    daw_core::SignaturePoint {
+                        tick: 2 * bar,
+                        signature: daw_core::TimeSignature {
+                            numerator: 3,
+                            denominator: 4,
+                        },
+                    },
+                    daw_core::SignaturePoint {
+                        tick: 2 * bar + 2 * 2880,
+                        signature: daw_core::TimeSignature {
+                            numerator: 6,
+                            denominator: 8,
+                        },
+                    },
+                ];
+                self.project.tempo_points = vec![
+                    daw_core::TempoPoint {
+                        tick: 2 * bar,
+                        bpm: 90.0,
+                    },
+                    daw_core::TempoPoint {
+                        tick: 4 * bar,
+                        bpm: 140.0,
+                    },
+                ];
+                self.timeline.tempo_lane.visible = true;
+                self.sync_project_to_engine(false, None);
+            }
+            Scenario::Stretch => {
+                let dir = std::env::var_os("OVERDAW_CAPTURE_PROJECT_DIR")
+                    .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+                self.doc.path = Some(dir.join("Capture.json"));
+                // Two seconds of a decaying tone, loudest at the start, so reversal shows.
+                let rate = 48_000_u32;
+                let take: Vec<f32> = (0..2 * rate as usize)
+                    .flat_map(|i| {
+                        let t = i as f32 / rate as f32;
+                        let s = (t * 220.0 * std::f32::consts::TAU).sin() * (-1.5 * t).exp() * 0.5;
+                        [s, s]
+                    })
+                    .collect();
+                let path = dir.join("Capture Tone.wav");
+                if daw_engine::write_recording_wav(&path, rate, &take).is_err() {
+                    return;
+                }
+                let bar = self.project.transport.time_signature.ticks_per_bar();
+                let Some(track) = self.project.add_track("Tone") else {
+                    return;
+                };
+                let reference = path.to_string_lossy().into_owned();
+                let Some(clip) = self
+                    .project
+                    .add_audio_clip(track, "Tone", reference, 0, bar)
+                else {
+                    return;
+                };
+                let tempo = self.project.tempo_map();
+                if let Some(audio) = self.project.audio_clip_mut(track, clip) {
+                    audio.set_follow_tempo(true, &tempo);
+                }
+                self.project.tempo_points = vec![daw_core::TempoPoint {
+                    tick: bar / 2,
+                    bpm: 60.0,
+                }];
+                self.timeline.tempo_lane.visible = true;
+                if let Ok(decoded) = daw_engine::decode_audio_file(&path) {
+                    self.audio_cache.insert(path, decoded);
+                }
+                self.sync_project_to_engine(false, None);
+                self.selected_track_id = Some(track);
+                self.selected_clip = Some(SelectedClip::Audio(clip));
+                self.request_clip_process(
+                    clip_process::ClipProcess::Reverse,
+                    &[(track, clip)],
+                    0.0,
+                );
+            }
+            Scenario::Empty | Scenario::Demo => {}
+        }
+    }
 }
