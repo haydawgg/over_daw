@@ -27,6 +27,7 @@ use crate::synth::{NoteSource, Synth};
 
 mod automation;
 mod channel;
+mod chunk;
 mod clip_render;
 mod commands;
 mod engine;
