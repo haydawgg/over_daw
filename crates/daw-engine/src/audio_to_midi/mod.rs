@@ -6,6 +6,8 @@ pub mod profile;
 pub mod review;
 pub mod soundfont;
 pub mod stems;
+#[cfg(feature = "onnx")]
+pub mod stems_guitar;
 pub mod transcribe;
 pub mod worker;
 

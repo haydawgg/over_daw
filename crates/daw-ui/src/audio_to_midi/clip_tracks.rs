@@ -69,12 +69,12 @@ impl Target {
     fn render(
         &self,
         source: &Arc<DecodedAudio>,
-        split: bool,
+        action: CommandId,
         cancel: &AtomicBool,
     ) -> Result<Output, String> {
         let audio =
             clip_audio(&self.clip, &self.tempo, source, cancel).map_err(|e| e.to_string())?;
-        if !split {
+        if action == CommandId::SliceToDrumRack {
             return self.rack(
                 into_decoded_stereo(audio).map_err(|e| e.to_string())?,
                 cancel,
@@ -84,10 +84,35 @@ impl Target {
             ingest::resample_with_cancel(&audio, ingest::SEPARATION_SAMPLE_RATE, 2, Some(cancel))
                 .map_err(|e| e.to_string())?;
         drop(audio);
+        if action == CommandId::ExtractGuitar {
+            #[cfg(not(feature = "onnx"))]
+            return Err("Guitar extraction requires an ONNX build".into());
+            #[cfg(feature = "onnx")]
+            {
+                let guitar = daw_engine::audio_to_midi::stems_guitar::extract_guitar(&mix, cancel)
+                    .map_err(|e| e.to_string())?;
+                drop(mix);
+                check_cancelled(cancel).map_err(|e| e.to_string())?;
+                let file = self.stage(
+                    into_decoded_stereo(guitar).map_err(|e| e.to_string())?,
+                    "Guitar",
+                )?;
+                return Ok(Output {
+                    files: vec![file],
+                    kind: Tracks::Stems(vec![MidiStemKind::Guitar]),
+                    status: "Extracted guitar · becruily Mel-Band RoFormer (noncommercial)".into(),
+                });
+            }
+        }
         let separator = LocalOnnxSeparator::new();
-        let stems = separator
+        let mut stems = separator
             .separate(&mix, &MidiStemKind::ALL, cancel, &|_| {})
             .map_err(|e| e.to_string())?;
+        for stem in &mut stems {
+            separator
+                .prepare_playback(&mix, stem.kind, &mut stem.audio, cancel)
+                .map_err(|e| e.to_string())?;
+        }
         drop(mix);
         if stems.is_empty() {
             return Err("The separator produced no stems".into());
@@ -238,7 +263,7 @@ impl DawApp {
         if let Err(e) = std::thread::Builder::new()
             .name("overdaw-clip-tracks".into())
             .spawn(move || {
-                let _ = tx.send(input.render(&source, split, &flag));
+                let _ = tx.send(input.render(&source, id, &flag));
             })
         {
             self.set_status(e.to_string(), true, now);
@@ -252,7 +277,9 @@ impl DawApp {
         });
         panel.open = true;
         panel.error = None;
-        panel.stage = if split {
+        panel.stage = if id == CommandId::ExtractGuitar {
+            "Extracting guitar…"
+        } else if split {
             "Splitting into stems…"
         } else {
             "Slicing to Drum Rack…"
@@ -481,6 +508,29 @@ mod tests {
                 .iter()
                 .any(|m| m.contains("recordings folder"))
         );
+    }
+
+    #[cfg(feature = "onnx")]
+    #[test]
+    #[ignore = "requires the separately installed noncommercial guitar model"]
+    fn extract_guitar_creates_one_aligned_track_and_undo_restores_mix() {
+        let (mut app, _dir, tid, cid) = fixture();
+        let count = app.project.tracks.len();
+        app.run_command(CommandId::ExtractGuitar, &egui::Context::default(), 0.);
+        finish(&mut app);
+        assert_eq!(
+            app.project.tracks.len(),
+            count + 1,
+            "{:?}",
+            app.audio_to_midi.error
+        );
+        let clip = &app.project.tracks[count].audio_clips[0];
+        assert_eq!((clip.start_tick, clip.length_ticks), (3840, 1920));
+        assert!(std::path::Path::new(&clip.file_path).exists());
+        assert!(app.project.audio_clip(tid, cid).unwrap().muted);
+        app.perform_undo(2.);
+        assert_eq!(app.project.tracks.len(), count);
+        assert!(!app.project.audio_clip(tid, cid).unwrap().muted);
     }
 
     #[cfg(not(feature = "onnx"))]

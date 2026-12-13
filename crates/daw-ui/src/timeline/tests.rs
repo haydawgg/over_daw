@@ -1675,6 +1675,8 @@ fn clip_tracks_context_menu_targets_right_clicked_audio() {
     let labels: Vec<_> = update.nodes.iter().filter_map(|(_, n)| n.label()).collect();
     for id in [
         Id::SplitIntoStems,
+        #[cfg(feature = "onnx")]
+        Id::ExtractGuitar,
         Id::TranscribeClip,
         Id::TranscribeDrums,
         Id::SliceToDrumRack,

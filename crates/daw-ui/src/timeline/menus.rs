@@ -257,12 +257,17 @@ pub(super) fn clip_menu(
         ui.separator();
         for id in [
             Id::SplitIntoStems,
+            #[cfg(feature = "onnx")]
+            Id::ExtractGuitar,
             Id::TranscribeClip,
             Id::TranscribeDrums,
             Id::SliceToDrumRack,
             Id::ConsolidateClip,
         ] {
             let hint = match id {
+                Id::ExtractGuitar => {
+                    "Isolate guitar on one new track and mute the original clip. Uses becruily’s guitar model for personal, noncommercial use."
+                }
                 Id::SplitIntoStems => "Create six audio tracks and mute the original clip",
                 Id::SliceToDrumRack => {
                     "Map up to 16 transients to pads, add a MIDI pattern and mute the original clip"

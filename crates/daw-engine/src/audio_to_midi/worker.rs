@@ -371,6 +371,8 @@ pub fn run_pipeline(
 
     let mut transcriptions = Vec::with_capacity(stems.len() + 1);
 
+    let mut guitar_energy = Vec::new();
+    let mut piano_energy = Vec::new();
     let mut drum_label = None;
     let loudest_stem_db = stems
         .iter()
@@ -381,7 +383,7 @@ pub fn run_pipeline(
         .into_iter()
         .map(|s| (s.kind, std::borrow::Cow::Owned(s.audio)))
         .chain(direct.map(|kind| (kind, std::borrow::Cow::Borrowed(&mix))));
-    for (kind, input) in inputs {
+    for (kind, mut input) in inputs {
         check_cancelled(cancel)?;
         let audio = input.as_ref();
         // Transcription normalizes its input, which turns a separator's
@@ -396,6 +398,13 @@ pub fn run_pipeline(
             );
             warnings.push(warning.clone());
             send(PipelineProgress::Warning(warning));
+        }
+        if direct.is_none() && !silent {
+            match kind {
+                StemKind::Guitar => guitar_energy = super::musical::chord_energy(audio),
+                StemKind::Piano => piano_energy = super::musical::chord_energy(audio),
+                _ => {}
+            }
         }
         let settings = if direct.is_some() {
             config.transcription
@@ -460,6 +469,12 @@ pub fn run_pipeline(
         let role = InstrumentRole::classify(kind, &profile);
         // Batch 2: persist the isolated stem audio (and, for drums, a sampled
         // kit) while the buffers are still alive, for the review step.
+        if config.audio_staging_dir.is_some()
+            && let std::borrow::Cow::Owned(stem) = &mut input
+        {
+            separator.prepare_playback(&mix, kind, stem, cancel)?;
+        }
+        let audio = input.as_ref();
         let audio_stem_path = match save_stem_audio(config, kind, audio, &slug, stamp) {
             Ok(path) => path,
             Err(err) => {
@@ -599,6 +614,17 @@ pub fn run_pipeline(
         if filtered > 0 {
             warnings.push(format!(
                 "Filtered {filtered} likely repeated or leaked accompaniment notes."
+            ));
+        }
+        let moved = super::musical::assign_chord_notes(
+            &mut transcriptions,
+            &guitar_energy,
+            &piano_energy,
+            cancel,
+        )?;
+        if moved > 0 {
+            warnings.push(format!(
+                "Reassigned {moved} chord notes between guitar and piano."
             ));
         }
     }

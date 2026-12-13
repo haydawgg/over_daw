@@ -15,7 +15,7 @@ realtime-dbus = ["cpal/realtime-dbus"]
 # spectral transcription, drum detection) always work; `onnx` additionally
 # enables ONNX Runtime inference (HTDemucs stems + Spotify Basic Pitch) with
 # on-first-use model downloads into the user cache directory.
-onnx = ["dep:ort"]
+onnx = ["dep:ort", "dep:rustfft"]
 cuda = ["onnx", "ort/cuda"]
 directml = ["onnx", "ort/directml"]
 coreml = ["onnx", "ort/coreml"]
@@ -41,6 +41,7 @@ directories.workspace = true
 sha2.workspace = true
 ureq.workspace = true
 ort = { version = "2.0.0-rc.15", optional = true }
+rustfft = { version = "6.4", optional = true }
 
 [dev-dependencies]
 assert_no_alloc.workspace = true

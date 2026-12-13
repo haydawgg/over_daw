@@ -1140,6 +1140,7 @@ dependencies = [
  "midir",
  "ort",
  "rtrb",
+ "rustfft",
  "serde",
  "sha2",
  "symphonia",

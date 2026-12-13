@@ -124,6 +124,78 @@ fn suppress_gap_bleed(mix: &AudioBuffer, stem: &mut Stem, cancel: &AtomicBool) -
     Ok(())
 }
 
+/// Re-estimate the guitar's share of each frequency from the original mix.
+/// Blend a soft ratio mask with the model output so partially separated
+/// harmonics can recover without wholly replacing the model's phase.
+#[cfg(feature = "onnx")]
+fn refine_guitar(mix: &AudioBuffer, guitar: &mut AudioBuffer, cancel: &AtomicBool) -> Result<()> {
+    use rustfft::{FftPlanner, num_complex::Complex32};
+    const N: usize = 4096;
+    const HOP: usize = N / 2;
+    let frames = mix.frames();
+    let mut planner = FftPlanner::new();
+    let forward = planner.plan_fft_forward(N);
+    let inverse = planner.plan_fft_inverse(N);
+    let mut scratch = vec![
+        Complex32::default();
+        forward
+            .get_inplace_scratch_len()
+            .max(inverse.get_inplace_scratch_len())
+    ];
+    let mut source = vec![Complex32::default(); N];
+    let mut part = source.clone();
+    let mut tail = vec![Complex32::default(); HOP];
+    // Sine windows square to complementary Hann weights at 50% overlap.
+    let window: Vec<_> = (0..N)
+        .map(|j| (std::f32::consts::PI * j as f32 / N as f32).sin())
+        .collect();
+    for mid in (0..=frames.next_multiple_of(HOP)).step_by(HOP) {
+        check_cancelled(cancel)?;
+        // Pack left and right into one complex FFT. Read both halves before
+        // overwriting the completed hop, including zero padding at both ends.
+        for (audio, buf) in [(&*guitar, &mut part), (mix, &mut source)] {
+            buf.fill(Complex32::default());
+            for i in mid.saturating_sub(HOP)..(mid + HOP).min(frames) {
+                let j = i + HOP - mid;
+                buf[j] = Complex32::new(audio.channels[0][i], audio.channels[1][i]) * window[j];
+            }
+            forward.process_with_scratch(buf, &mut scratch);
+        }
+        for k in 0..=HOP {
+            // Conjugate-bin pairs sum to twice the stereo power. Sharing a
+            // real mask across the pair keeps the channels independent.
+            let mirror = (N - k) % N;
+            let power = |x: Complex32, y: Complex32| x.norm_sqr() + y.norm_sqr();
+            let g = power(part[k], part[mirror]);
+            let rest = power(source[k] - part[k], source[mirror] - part[mirror]);
+            let total = power(source[k], source[mirror]);
+            let weight = if g > 0. && total > 0. {
+                let a = g.cbrt();
+                // Compress the power ratio, but limit the mix contribution
+                // to twice the estimated amplitude (1.5x after blending).
+                (a / (a + rest.cbrt())).min(2. * (g / total).sqrt())
+            } else {
+                0.
+            };
+            part[k] = (part[k] + source[k] * weight) * 0.5;
+            if mirror != k {
+                part[mirror] = (part[mirror] + source[mirror] * weight) * 0.5;
+            }
+        }
+        inverse.process_with_scratch(&mut part, &mut scratch);
+        for j in 0..HOP {
+            if mid >= HOP && mid - HOP + j < frames {
+                let i = mid - HOP + j;
+                let sample = (tail[j] + part[j] * window[j]) / N as f32;
+                guitar.channels[0][i] = sample.re;
+                guitar.channels[1][i] = sample.im;
+            }
+            tail[j] = part[HOP + j] * window[HOP + j];
+        }
+    }
+    Ok(())
+}
+
 /// Separates a 44.1 kHz stereo mix into labeled stems.
 ///
 /// Implementations must honor cooperative cancellation and report progress
@@ -136,6 +208,18 @@ pub trait StemSeparator: Send + Sync {
     /// Label to report after a run (may reflect a fallback that occurred).
     fn effective_label(&self) -> String {
         self.label().to_owned()
+    }
+
+    /// Apply playback-only processing after pitch detection. The softer
+    /// guitar mask improves waveform fidelity but adds spurious MIDI attacks.
+    fn prepare_playback(
+        &self,
+        _mix: &AudioBuffer,
+        _kind: StemKind,
+        _audio: &mut AudioBuffer,
+        _cancel: &AtomicBool,
+    ) -> Result<()> {
+        Ok(())
     }
 
     /// Separates `audio` (44.1 kHz stereo) into the `enabled` stems.
@@ -187,6 +271,25 @@ impl StemSeparator for LocalOnnxSeparator {
             Some(note) => format!("{} — {}", self.label(), note),
             None => self.label().to_owned(),
         }
+    }
+
+    #[cfg(feature = "onnx")]
+    fn prepare_playback(
+        &self,
+        mix: &AudioBuffer,
+        kind: StemKind,
+        audio: &mut AudioBuffer,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        if self
+            .last_note
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+        {
+            return Ok(());
+        }
+        OnnxDemucsSeparator::new().prepare_playback(mix, kind, audio, cancel)
     }
 
     fn separate(
@@ -628,7 +731,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(feature = "onnx")]
-mod onnx_impl {
+pub(super) mod onnx_impl {
     use super::*;
     use std::sync::OnceLock;
 
@@ -667,7 +770,8 @@ mod onnx_impl {
     /// The process-wide ONNX Runtime environment. ONNX Runtime permits only
     /// one environment per process, so sessions for HTDemucs and Basic Pitch
     /// must share it; creating a second one makes every later session fail.
-    fn ort_environment() -> Result<&'static ort::environment::Environment> {
+    pub(in crate::audio_to_midi) fn ort_environment()
+    -> Result<&'static ort::environment::Environment> {
         static ENV: OnceLock<std::result::Result<ort::environment::Environment, String>> =
             OnceLock::new();
         ENV.get_or_init(|| {
@@ -790,6 +894,26 @@ mod onnx_impl {
     impl StemSeparator for OnnxDemucsSeparator {
         fn label(&self) -> &'static str {
             "HTDemucs 6-Stem ONNX (local)"
+        }
+
+        fn prepare_playback(
+            &self,
+            mix: &AudioBuffer,
+            kind: StemKind,
+            audio: &mut AudioBuffer,
+            cancel: &AtomicBool,
+        ) -> Result<()> {
+            if kind == StemKind::Guitar {
+                if mix.frames() != audio.frames()
+                    || mix.channel_count() != 2
+                    || audio.channel_count() != 2
+                    || mix.sample_rate != audio.sample_rate
+                {
+                    return Err(msg("Guitar playback requires aligned stereo audio"));
+                }
+                refine_guitar(mix, audio, cancel)?;
+            }
+            Ok(())
         }
 
         fn separate(
@@ -1008,6 +1132,70 @@ pub use onnx_impl::load_onnx_session;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "onnx")]
+    #[test]
+    fn guitar_mask_preserves_stereo_edges_and_silence() {
+        let cancel = AtomicBool::new(false);
+        for frames in [1, 2048, 4096, 5231] {
+            let left = (0..frames).map(|i| (i as f32 * 0.07).sin()).collect();
+            let right = (0..frames).map(|i| (i as f32 * 0.13).cos()).collect();
+            let mix = AudioBuffer::new(44100, vec![left, right]);
+            let mut part = mix.clone();
+            refine_guitar(&mix, &mut part, &cancel).unwrap();
+            for (x, y) in mix
+                .channels
+                .iter()
+                .flatten()
+                .zip(part.channels.iter().flatten())
+            {
+                assert!((x - y).abs() < 1e-5);
+            }
+            let mut silent = AudioBuffer::new(44100, vec![vec![0.; frames]; 2]);
+            refine_guitar(&mix, &mut silent, &cancel).unwrap();
+            assert!(silent.channels.iter().flatten().all(|&x| x == 0.));
+        }
+    }
+
+    #[cfg(feature = "onnx")]
+    #[test]
+    fn guitar_mask_recovers_partial_tone_without_copying_backing() {
+        let tone = |bin: f32, i: usize| (std::f32::consts::TAU * bin * i as f32 / 4096.).sin();
+        let guitar: Vec<_> = (0..12288).map(|i| tone(20., i)).collect();
+        let mix: Vec<_> = guitar
+            .iter()
+            .enumerate()
+            .map(|(i, x)| 0.5 * x + 0.4 * tone(90., i))
+            .collect();
+        let mix = AudioBuffer::new(44100, vec![mix; 2]);
+        let mut part = AudioBuffer::new(44100, vec![guitar.iter().map(|x| 0.1 * x).collect(); 2]);
+        let cancel = AtomicBool::new(false);
+        let separator = LocalOnnxSeparator::new();
+        let original = part.clone();
+        separator
+            .prepare_playback(&mix, StemKind::Piano, &mut part, &cancel)
+            .unwrap();
+        assert_eq!(part.channels, original.channels);
+        *separator.last_note.lock().unwrap() = Some("DSP fallback".into());
+        separator
+            .prepare_playback(&mix, StemKind::Guitar, &mut part, &cancel)
+            .unwrap();
+        assert_eq!(part.channels, original.channels);
+        *separator.last_note.lock().unwrap() = None;
+        separator
+            .prepare_playback(&mix, StemKind::Guitar, &mut part, &cancel)
+            .unwrap();
+        let amplitude = |bin| {
+            (4096..8192)
+                .map(|i| part.channels[0][i] * tone(bin, i))
+                .sum::<f32>()
+                / 2048.
+        };
+        assert!((0.12..0.151).contains(&amplitude(20.)));
+        assert!(amplitude(90.).abs() < 0.001);
+        assert!(refine_guitar(&mix, &mut part, &AtomicBool::new(true)).is_err());
+    }
+
     use std::f32::consts::TAU;
 
     fn mix_with_kick_bass_and_tone() -> AudioBuffer {

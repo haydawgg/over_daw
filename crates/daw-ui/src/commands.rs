@@ -107,6 +107,7 @@ commands! {
     MidiLearn, General, "Toggle MIDI learn mode", cmd(Key::M);
     KeyboardPanel, General, "Toggle piano keyboard";
     SplitIntoStems, General, "Split into Stems";
+    ExtractGuitar, General, "Extract Guitar (noncommercial)";
     SliceToDrumRack, General, "Slice to Drum Rack";
     ConsolidateClip, General, "Consolidate";
     TranscribeClip, General, "Transcribe clip to MIDI";
@@ -304,9 +305,10 @@ impl DawApp {
                         (id != Bounce || room) && (!t.clips.is_empty() || !t.audio_clips.is_empty())
                     }
             }),
-            SplitIntoStems | SliceToDrumRack | ConsolidateClip | TranscribeClip
+            SplitIntoStems | ExtractGuitar | SliceToDrumRack | ConsolidateClip | TranscribeClip
             | TranscribeDrums => {
-                !self.audio_to_midi.is_running()
+                (id != ExtractGuitar || cfg!(feature = "onnx"))
+                    && !self.audio_to_midi.is_running()
                     && self.recording.session.is_none()
                     && !self.gesture_in_progress
                     && !self.recording.is_finalizing()
@@ -682,7 +684,7 @@ impl DawApp {
                 let content_height = ctx.input(|i| i.content_rect().height());
                 self.apply_workspace_preset(preset, content_height, time);
             }
-            SplitIntoStems | SliceToDrumRack => self.start_clip_tracks(id, time),
+            SplitIntoStems | ExtractGuitar | SliceToDrumRack => self.start_clip_tracks(id, time),
             ConsolidateClip => self.consolidate_clip(time),
             TranscribeClip | TranscribeDrums => {
                 use daw_engine::audio_to_midi::StemKind;

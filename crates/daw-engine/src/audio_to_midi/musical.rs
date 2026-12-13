@@ -142,6 +142,129 @@ fn matching_attacks(
         .filter(move |m| m.pitch == n.pitch)
 }
 
+/// Keep a small stereo power envelope while the original stem buffers are
+/// available. The pitch detector normalizes each input independently.
+pub(super) fn chord_energy(audio: &AudioBuffer) -> Vec<f32> {
+    let block = (audio.sample_rate as usize / 50).max(1);
+    let mut energy = vec![0.; audio.frames().div_ceil(block)];
+    for channel in &audio.channels {
+        for (out, samples) in energy.iter_mut().zip(channel.chunks(block)) {
+            *out += samples.iter().map(|x| x * x).sum::<f32>() / audio.channel_count() as f32;
+        }
+    }
+    energy
+}
+
+/// A quiet piano prediction can be one missing voice of a guitar strum
+/// (and vice versa). Require both a clear overall level difference and
+/// 12 dB dominance over the first 100 ms of this particular attack.
+pub(super) fn assign_chord_notes(
+    stems: &mut [StemTranscription],
+    guitar_energy: &[f32],
+    piano_energy: &[f32],
+    cancel: &AtomicBool,
+) -> super::Result<usize> {
+    let mut pair = stems
+        .iter_mut()
+        .filter(|s| matches!(s.kind, StemKind::Guitar | StemKind::Piano));
+    let (Some(a), Some(b)) = (pair.next(), pair.next()) else {
+        return Ok(0);
+    };
+    let (src, dst) = if a.profile.rms_db < b.profile.rms_db {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    if src.kind == dst.kind || dst.profile.rms_db - src.profile.rms_db < 6. {
+        return Ok(0);
+    }
+    let (weak, strong) = if src.kind == StemKind::Guitar {
+        (guitar_energy, piano_energy)
+    } else {
+        (piano_energy, guitar_energy)
+    };
+    let mut moved = Vec::<TranscribedNote>::new();
+    let mut keep = vec![true; src.notes.len()];
+    for (i, n) in src.notes.iter().enumerate() {
+        super::check_cancelled(cancel)?;
+        let t = n.start_secs;
+        // Leave chords and fast runs on their own instrument.
+        if !(38..=88).contains(&n.pitch)
+            || (i > 0 && t - src.notes[i - 1].start_secs < 0.08)
+            || src
+                .notes
+                .get(i + 1)
+                .is_some_and(|m| m.start_secs - t < 0.08)
+        {
+            continue;
+        }
+        let start = (t * 50.).round() as usize;
+        let power = |x: &[f32]| x.get(start..start + 5).map(|b| b.iter().sum::<f32>());
+        let (Some(low), Some(high)) = (power(weak), power(strong)) else {
+            continue;
+        };
+        if high <= low * 16. {
+            continue;
+        }
+        // Require two distinct chord tones, not just octave harmonics.
+        let first = dst.notes.partition_point(|m| m.start_secs < t - 0.05);
+        let mut classes = 0u16;
+        for m in dst.notes[first..]
+            .iter()
+            .take_while(|m| m.start_secs <= t + 0.05)
+        {
+            if m.end_secs > t && m.start_secs < n.end_secs {
+                classes |= 1 << (m.pitch % 12);
+            }
+        }
+        if classes.count_ones() < 2 {
+            continue;
+        }
+        // Never retrigger an existing voice, displace a string, or put
+        // another note under a channel-wide guitar bend.
+        let mut voices = 0;
+        let conflict = dst
+            .notes
+            .iter()
+            .take_while(|m| m.start_secs < n.end_secs)
+            .chain(&moved)
+            .filter(|m| m.end_secs > t)
+            .any(|m| {
+                voices += 1;
+                m.pitch == n.pitch || (dst.kind == StemKind::Guitar && voices >= 6)
+            });
+        if conflict
+            || [&*src, &*dst].iter().any(|s| {
+                let events = &s.control_events;
+                let first = events.partition_point(|e| e.0 < t);
+                let bend = daw_core::MidiControlKind::PitchBend;
+                events[..first]
+                    .iter()
+                    .rev()
+                    .find(|e| e.1 == bend)
+                    .is_some_and(|e| e.2 != 0)
+                    || events[first..]
+                        .iter()
+                        .take_while(|e| e.0 < n.end_secs)
+                        .any(|e| e.1 == bend)
+            })
+        {
+            continue;
+        }
+        keep[i] = false;
+        moved.push(*n);
+    }
+    let count = moved.len();
+    if count > 0 {
+        let mut flags = keep.into_iter();
+        src.notes.retain(|_| flags.next().unwrap());
+        dst.notes.extend(moved);
+        dst.notes
+            .sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+    }
+    Ok(count)
+}
+
 /// Remove quiet copies only when pitch, attack and release agree. Similar-level
 /// unisons, independently articulated lines and intentional same-stem layers stay.
 pub(super) fn remove_stem_bleed(stems: &mut [StemTranscription]) -> usize {
@@ -623,6 +746,82 @@ mod tests {
             control_events: Vec::new(),
             audio_stem_path: None,
             extracted_drum_kit: None,
+        }
+    }
+
+    #[test]
+    fn chord_assignment_follows_stronger_instrument_in_either_order() {
+        let cancel = AtomicBool::new(false);
+        let loud = chord_energy(&AudioBuffer::new(1000, vec![vec![0.5; 1000]; 2]));
+        let quiet = chord_energy(&AudioBuffer::new(1000, vec![vec![0.1; 1000]]));
+        for (target, source) in [
+            (StemKind::Guitar, StemKind::Piano),
+            (StemKind::Piano, StemKind::Guitar),
+        ] {
+            let mut tracks = [
+                stem(
+                    target,
+                    vec![note(48, 80, 0.2, 0.6), note(55, 70, 0.22, 0.6)],
+                ),
+                stem(
+                    source,
+                    vec![note(64, 45, 0.21, 0.5), note(69, 70, 0.7, 0.9)],
+                ),
+            ];
+            tracks[1].profile.rms_db -= 10.;
+            let (g, p) = if target == StemKind::Guitar {
+                (&loud, &quiet)
+            } else {
+                (&quiet, &loud)
+            };
+            assert_eq!(assign_chord_notes(&mut tracks, g, p, &cancel).unwrap(), 1);
+            assert_eq!(tracks[0].notes[1], note(64, 45, 0.21, 0.5));
+            assert_eq!(tracks[1].notes, vec![note(69, 70, 0.7, 0.9)]);
+        }
+    }
+
+    #[test]
+    fn chord_assignment_preserves_ambiguous_parts_and_bends() {
+        let cancel = AtomicBool::new(false);
+        for case in [
+            "similar levels",
+            "local solo",
+            "octaves",
+            "full",
+            "unison",
+            "run",
+            "bend",
+            "held bend",
+        ] {
+            let mut tracks = [
+                stem(StemKind::Piano, vec![note(64, 45, 0.21, 0.5)]),
+                stem(
+                    StemKind::Guitar,
+                    vec![note(48, 80, 0.2, 0.6), note(55, 70, 0.22, 0.6)],
+                ),
+            ];
+            tracks[0].profile.rms_db -= 10.;
+            let mut loud = [32.; 50];
+            match case {
+                "similar levels" => tracks[0].profile.rms_db += 9.,
+                "local solo" => loud[10..16].fill(0.1),
+                "octaves" => tracks[1].notes[1].pitch = 60,
+                "full" => tracks[1]
+                    .notes
+                    .extend([52, 59, 67, 72].map(|p| note(p, 65, 0.23, 0.6))),
+                "unison" => tracks[1].notes.push(note(64, 80, 0.3, 0.6)),
+                "run" => tracks[0].notes.push(note(65, 64, 0.26, 0.5)),
+                _ => tracks[1].control_events.push((
+                    if case == "bend" { 0.25 } else { 0.2 },
+                    daw_core::MidiControlKind::PitchBend,
+                    400,
+                )),
+            }
+            assert_eq!(
+                assign_chord_notes(&mut tracks, &loud, &[1.; 50], &cancel).unwrap(),
+                0,
+                "{case}"
+            );
         }
     }
 
