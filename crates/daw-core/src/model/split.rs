@@ -1,0 +1,475 @@
+//! Splitting and slicing MIDI and audio clips.
+
+use super::*;
+
+impl Project {
+    /// Notes clipped to clip-local `[from, to)`, rebased to start at 0.
+    pub(super) fn notes_in_range(notes: &[MidiNote], from: u64, to: u64) -> Vec<MidiNote> {
+        notes
+            .iter()
+            .filter_map(|note| {
+                let start = note.start_tick.max(from);
+                let end = note.end_tick().min(to);
+                (start < end).then(|| MidiNote {
+                    start_tick: start - from,
+                    duration_ticks: end - start,
+                    ..*note
+                })
+            })
+            .collect()
+    }
+
+    /// Control points in clip-local `[from, to)`, rebased to start at 0.
+    pub(super) fn controls_in_range(
+        points: &[MidiControlPoint],
+        from: u64,
+        to: u64,
+    ) -> Vec<MidiControlPoint> {
+        points
+            .iter()
+            .filter(|point| point.tick >= from && point.tick < to)
+            .map(|point| MidiControlPoint {
+                tick: point.tick - from,
+                ..*point
+            })
+            .collect()
+    }
+
+    /// Source position at the end of `[from, to)`: a `to` landing exactly
+    /// on a loop-cycle boundary evaluates at the cycle end instead of
+    /// wrapping back to the cycle start.
+    fn source_secs_at_interval_end(clip: &AudioClip, tempo: &TempoMap, from: u64, to: u64) -> f64 {
+        if clip.looped && to > from && to > clip.start_tick {
+            let cycle = clip.loop_cycle_ticks().max(1);
+            let rel = to.saturating_sub(clip.start_tick);
+            if rel.is_multiple_of(cycle) {
+                return clip.source_secs_at_cycle_offset(cycle, tempo);
+            }
+        }
+        clip.source_secs_at_tick(to, tempo)
+    }
+
+    /// One unlooped slice of `clip` covering `[from, to)`: source offset is
+    /// the warp-aware position at `from`, takes ride the same slip.
+    fn audio_unlooped_slice(
+        clip: &AudioClip,
+        from: u64,
+        to: u64,
+        tempo: &TempoMap,
+        id: u64,
+    ) -> AudioClip {
+        let mut piece = clip.clone();
+        piece.id = id;
+        piece.start_tick = from;
+        piece.looped = false;
+        piece.loop_length_ticks = None;
+        piece.set_length_ticks(to.saturating_sub(from).max(1));
+        piece.offset_secs = clip.source_secs_at_tick(from, tempo);
+        let delta = piece.offset_secs - clip.offset_secs;
+        if clip.follow_tempo || !clip.warp_markers.is_empty() {
+            piece.source_window_secs = Some(
+                (Self::source_secs_at_interval_end(clip, tempo, from, to) - piece.offset_secs)
+                    .max(0.0),
+            );
+        }
+        piece.takes = clip
+            .takes
+            .iter()
+            .map(|take| AudioTake {
+                name: take.name.clone(),
+                file_path: take.file_path.clone(),
+                offset_secs: (take.offset_secs + delta).max(0.0),
+            })
+            .collect();
+        piece.active_take = if piece.takes.is_empty() {
+            0
+        } else {
+            clip.active_take.min(piece.takes.len() - 1)
+        };
+        piece.warp_markers = rebase_warp_markers(clip, from, to);
+        piece
+    }
+
+    /// A cycle-aligned looped piece of `clip` covering `[from, to)`: the
+    /// window restarts at `from`, first-cycle warp pins shift with it.
+    fn audio_looped_piece(clip: &AudioClip, from: u64, to: u64, id: u64) -> AudioClip {
+        let cycle = clip.loop_cycle_ticks();
+        let mut piece = clip.clone();
+        piece.id = id;
+        piece.start_tick = from;
+        piece.looped = true;
+        piece.loop_length_ticks = Some(cycle);
+        piece.set_length_ticks(to.saturating_sub(from).max(1));
+        piece.offset_secs = clip.offset_secs;
+        piece.active_take = if piece.takes.is_empty() {
+            0
+        } else {
+            clip.active_take.min(piece.takes.len() - 1)
+        };
+        // First-cycle pins keep their in-cycle offset at the new start.
+        piece
+            .warp_markers
+            .retain(|marker| marker.offset_ticks > 0 && marker.offset_ticks < cycle);
+        piece
+    }
+
+    /// Slices `[from, to)` of `clip` into pieces that preserve repetitions:
+    /// a leading partial phase becomes an unlooped slice, and the remainder
+    /// (starting on a cycle boundary) stays looped. Inner piece boundaries
+    /// get no fades; outer fades stay with the first/last piece.
+    pub(super) fn audio_slice_pieces(
+        allocate: &mut impl FnMut() -> u64,
+        clip: &AudioClip,
+        from: u64,
+        to: u64,
+        tempo: &TempoMap,
+        first_id: u64,
+    ) -> Vec<AudioClip> {
+        if from >= to {
+            return Vec::new();
+        }
+        let mut pieces = if !clip.looped {
+            vec![Self::audio_unlooped_slice(clip, from, to, tempo, first_id)]
+        } else {
+            let cycle = clip.loop_cycle_ticks();
+            let phase = from.saturating_sub(clip.start_tick) % cycle;
+            if phase == 0 {
+                vec![Self::audio_looped_piece(clip, from, to, first_id)]
+            } else {
+                let boundary = from.saturating_add(cycle - phase);
+                let mut out = vec![Self::audio_unlooped_slice(
+                    clip,
+                    from,
+                    to.min(boundary),
+                    tempo,
+                    first_id,
+                )];
+                if to > boundary {
+                    out.push(Self::audio_looped_piece(clip, boundary, to, allocate()));
+                }
+                out
+            }
+        };
+        let piece_count = pieces.len();
+        for (index, piece) in pieces.iter_mut().enumerate() {
+            if index > 0 {
+                piece.fade_in_ticks = 0;
+            }
+            if index + 1 < piece_count {
+                piece.fade_out_ticks = 0;
+            }
+        }
+        pieces
+    }
+
+    /// Splits a MIDI clip at clip-local `cut`: left keeps IDs, right gets
+    /// fresh ones. Looped clips are materialised first so every repetition
+    /// survives; takes are sliced with their halves.
+    pub(super) fn split_midi_at(
+        allocate: &mut impl FnMut() -> u64,
+        clip: &Clip,
+        cut: u64,
+    ) -> (Clip, Clip) {
+        let mut full = clip.clone();
+        full.materialize_loop(allocate);
+        let original_length = full.length_ticks;
+
+        let mut left = full.clone();
+        left.length_ticks = cut;
+        left.notes = Self::notes_in_range(&full.notes, 0, cut);
+        left.control_events = Self::controls_in_range(&full.control_events, 0, cut);
+        left.takes = full
+            .takes
+            .iter()
+            .map(|take| MidiTake {
+                name: take.name.clone(),
+                notes: Self::notes_in_range(&take.notes, 0, cut),
+                control_events: Self::controls_in_range(&take.control_events, 0, cut),
+            })
+            .collect();
+        left.active_take = if left.takes.is_empty() {
+            0
+        } else {
+            full.active_take.min(left.takes.len() - 1)
+        };
+        left.looped = false;
+        left.loop_length_ticks = None;
+
+        let mut right = full;
+        right.id = allocate();
+        right.start_tick = clip.start_tick.saturating_add(cut);
+        right.length_ticks = original_length - cut;
+        right.notes = Self::notes_in_range(&right.notes.clone(), cut, original_length);
+        for note in &mut right.notes {
+            note.id = allocate();
+        }
+        right.control_events =
+            Self::controls_in_range(&right.control_events.clone(), cut, original_length);
+        for point in &mut right.control_events {
+            point.id = allocate();
+        }
+        right.takes = right
+            .takes
+            .iter()
+            .map(|take| MidiTake {
+                name: take.name.clone(),
+                notes: Self::notes_in_range(&take.notes, cut, original_length),
+                control_events: Self::controls_in_range(&take.control_events, cut, original_length),
+            })
+            .collect();
+        for take in &mut right.takes {
+            for note in &mut take.notes {
+                note.id = allocate();
+            }
+            for point in &mut take.control_events {
+                point.id = allocate();
+            }
+        }
+        right.trimmed_notes.clear();
+        right.active_take = if right.takes.is_empty() {
+            0
+        } else {
+            clip.active_take.min(right.takes.len() - 1)
+        };
+        right.offset_ticks = 0;
+        right.looped = false;
+        right.loop_length_ticks = None;
+        (left, right)
+    }
+
+    /// Splits an audio clip at absolute `cut_tick` into pieces that preserve
+    /// loop repetitions. The leftmost piece keeps the clip ID.
+    pub(super) fn split_audio_at(
+        allocate: &mut impl FnMut() -> u64,
+        clip: &AudioClip,
+        cut: u64,
+        tempo: &TempoMap,
+    ) -> Vec<AudioClip> {
+        let mut pieces =
+            Self::audio_slice_pieces(allocate, clip, clip.start_tick, cut, tempo, clip.id);
+        let rest_first_id = allocate();
+        let mut rest =
+            Self::audio_slice_pieces(allocate, clip, cut, clip.end_tick(), tempo, rest_first_id);
+        pieces.append(&mut rest);
+        let piece_count = pieces.len();
+        for (index, piece) in pieces.iter_mut().enumerate() {
+            if index > 0 {
+                piece.fade_in_ticks = 0;
+            }
+            if index + 1 < piece_count {
+                piece.fade_out_ticks = 0;
+            }
+        }
+        pieces
+    }
+
+    /// Splits the MIDI clip at absolute `cut_tick`, returning the right
+    /// half's ID (the left half keeps `clip_id`). Looped clips are
+    /// materialised so both halves keep exactly what was audible, and takes
+    /// are sliced with their halves so each can comp independently.
+    pub fn split_midi_clip(&mut self, track_id: u64, clip_id: u64, cut_tick: u64) -> Option<u64> {
+        let clip = self.clip(track_id, clip_id)?.clone();
+        let cut = cut_tick.checked_sub(clip.start_tick)?;
+        if cut == 0 || cut >= clip.length_ticks {
+            return None;
+        }
+        let mut next_id = self.next_id.max(1);
+        let mut allocate = || {
+            let id = next_id;
+            next_id = next_id.saturating_add(1);
+            id
+        };
+        let (left, right) = Self::split_midi_at(&mut allocate, &clip, cut);
+        let right_id = right.id;
+        let track = self.track_mut(track_id).filter(|t| !t.is_frozen())?;
+        let pos = track.clips.iter().position(|c| c.id == clip_id)?;
+        track.clips[pos] = left;
+        track.clips.push(right);
+        self.next_id = next_id;
+        Some(right_id)
+    }
+
+    /// Splits the audio clip at absolute `cut_tick`, returning the piece IDs
+    /// (leftmost first). Used by the UI clip split so looped clips keep
+    /// their repetitions instead of unlooping into silence.
+    pub fn split_audio_clip(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        cut_tick: u64,
+    ) -> Option<Vec<u64>> {
+        let tempo = self.tempo_map();
+        let clip = self.audio_clip(track_id, clip_id)?.clone();
+        if cut_tick <= clip.start_tick || cut_tick >= clip.end_tick() {
+            return None;
+        }
+        let mut next_id = self.next_id.max(1);
+        let mut allocate = || {
+            let id = next_id;
+            next_id = next_id.saturating_add(1);
+            id
+        };
+        let pieces = Self::split_audio_at(&mut allocate, &clip, cut_tick, &tempo);
+        let ids: Vec<u64> = pieces.iter().map(|piece| piece.id).collect();
+        let track = self.track_mut(track_id).filter(|t| !t.is_frozen())?;
+        let pos = track.audio_clips.iter().position(|c| c.id == clip_id)?;
+        track.audio_clips.splice(pos..pos + 1, pieces);
+        self.next_id = next_id;
+        Some(ids)
+    }
+
+    /// Left-trims (or extends) an audio clip so it starts at `next_start`.
+    ///
+    /// Looped clips trimmed inward are replaced by slice pieces
+    /// ([`Self::audio_slice_pieces`]): a partial lead-in stays unlooped at
+    /// its in-cycle phase and the cycle-aligned remainder keeps looping
+    /// from the original offset — shifting `offset_secs` on a still-looped
+    /// clip would replay the wrong window every cycle. Outward extension
+    /// of a looped clip is only clean by whole cycles (phase preserved),
+    /// or by backing into source before the loop window when available
+    /// (prepended as an unlooped piece). Non-looped clips slip `offset_secs`
+    /// along the warp curve, prune markers at/before `next_start`, and
+    /// keep the remaining warped `duration_secs`.
+    ///
+    /// Returns the ID of the piece that keeps the original clip ID (the
+    /// first piece when trimming inward, the looped remainder when
+    /// extending outward), or `None` when the trim is invalid (frozen
+    /// track, missing clip, `next_start` outside the clip, or an outward
+    /// extension beyond the available source).
+    pub fn trim_audio_clip_start(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        next_start: u64,
+    ) -> Option<u64> {
+        let tempo = self.tempo_map();
+        let clip = self.audio_clip(track_id, clip_id)?.clone();
+        if self.track(track_id).is_some_and(|t| t.is_frozen()) {
+            return None;
+        }
+        let start = clip.start_tick;
+        let end = clip.end_tick();
+        if next_start >= end || next_start == start {
+            return None;
+        }
+        let mut next_id = self.next_id.max(1);
+        let mut allocate = || {
+            let id = next_id;
+            next_id = next_id.saturating_add(1);
+            id
+        };
+
+        if clip.looped && next_start > start {
+            let mut pieces =
+                Self::audio_slice_pieces(&mut allocate, &clip, next_start, end, &tempo, clip.id);
+            // The original fade-in is trimmed away with the removed audio;
+            // inner boundaries already have their fades zeroed by slicing.
+            if let Some(first) = pieces.first_mut() {
+                let elapsed = next_start.saturating_sub(start);
+                first.fade_in_ticks = first.fade_in_ticks.saturating_sub(elapsed);
+            }
+            let first_id = pieces.first().map(|piece| piece.id)?;
+            let track = self.track_mut(track_id)?;
+            let pos = track.audio_clips.iter().position(|c| c.id == clip_id)?;
+            track.audio_clips.splice(pos..pos + 1, pieces);
+            self.next_id = next_id;
+            return Some(first_id);
+        }
+
+        if clip.looped && next_start < start {
+            let cycle = clip.loop_cycle_ticks().max(1);
+            let back = start - next_start;
+            if back.is_multiple_of(cycle) {
+                // Whole-cycle extension: phase and offset are unchanged.
+                // Clamp to whole cycles within the loop budget *before*
+                // moving the start, so the clip's end stays put (letting
+                // `set_length_ticks` clamp afterwards would pull the end
+                // left instead).
+                let allowed = loop_max_length(cycle)
+                    .min(self.audio_loop_length_cap(track_id, clip_id, cycle))
+                    .saturating_sub(clip.length_ticks);
+                let back = back.min(allowed - allowed % cycle);
+                if back == 0 {
+                    return None;
+                }
+                let track = self.track_mut(track_id)?;
+                let pos = track.audio_clips.iter().position(|c| c.id == clip_id)?;
+                let extended = track.audio_clips[pos].length_ticks.saturating_add(back);
+                track.audio_clips[pos].start_tick = end.saturating_sub(extended);
+                track.audio_clips[pos].set_length_ticks(extended);
+                debug_assert_eq!(track.audio_clips[pos].end_tick(), end);
+                return Some(clip_id);
+            }
+            // Partial extension: back into the source before the loop
+            // window, if there is enough of it. Evaluate the de-looped
+            // clip's warp curve extrapolated before its start.
+            let mut probe = clip.clone();
+            probe.looped = false;
+            probe.loop_length_ticks = None;
+            probe.length_ticks = cycle;
+            let candidate = probe.source_secs_at_tick(next_start, &tempo);
+            if candidate < -1e-9 {
+                return None;
+            }
+            let candidate = candidate.max(0.0);
+            let back_secs = (clip.offset_secs - candidate).max(0.0);
+            let prepend_id = allocate();
+            let mut prepend = clip.clone();
+            prepend.id = prepend_id;
+            prepend.start_tick = next_start;
+            prepend.looped = false;
+            prepend.loop_length_ticks = None;
+            prepend.set_length_ticks(back);
+            // The prepended piece plays straight into the loop: the clip's
+            // fade-out belongs to the clip's end, not to this seam.
+            prepend.fade_out_ticks = 0;
+            prepend.clamp_fades();
+            prepend.offset_secs = candidate;
+            if clip.follow_tempo || !clip.warp_markers.is_empty() {
+                prepend.source_window_secs = Some(back_secs);
+            }
+            let delta = candidate - clip.offset_secs;
+            for take in &mut prepend.takes {
+                take.offset_secs = (take.offset_secs + delta).max(0.0);
+            }
+            prepend.warp_markers = rebase_warp_markers(&clip, next_start, start);
+            let mut remainder = clip.clone();
+            remainder.fade_in_ticks = 0;
+            let track = self.track_mut(track_id)?;
+            let pos = track.audio_clips.iter().position(|c| c.id == clip_id)?;
+            track.audio_clips.splice(pos..pos + 1, [prepend, remainder]);
+            self.next_id = next_id;
+            return Some(clip_id);
+        }
+
+        // Non-looped: slip along the warp curve, prune stale markers, and
+        // preserve the remaining warped duration (set_length_ticks would
+        // otherwise clear it for non-follow-tempo clips).
+        let new_offset = clip.source_secs_at_tick(next_start, &tempo);
+        if new_offset < -1e-9 {
+            return None;
+        }
+        let new_offset = new_offset.max(0.0);
+        let end_secs = clip.offset_secs + clip.source_duration_secs(&tempo);
+        let remaining_secs = (end_secs - new_offset).max(0.0);
+        let retained: Vec<WarpMarker> = rebase_warp_markers(&clip, next_start, end);
+        let warp_duration = (!clip.warp_markers.is_empty()
+            || clip.follow_tempo
+            || clip.source_window_secs.is_some())
+        .then_some(remaining_secs);
+        let delta = new_offset - clip.offset_secs;
+        let track = self.track_mut(track_id)?;
+        let target = track.audio_clips.iter_mut().find(|c| c.id == clip_id)?;
+        target.start_tick = next_start;
+        target.set_length_ticks(end.saturating_sub(next_start).max(1));
+        target.offset_secs = new_offset;
+        for take in &mut target.takes {
+            take.offset_secs = (take.offset_secs + delta).max(0.0);
+        }
+        target.warp_markers = retained;
+        if let Some(duration) = warp_duration {
+            target.source_window_secs = Some(duration);
+        }
+        Some(clip_id)
+    }
+}
