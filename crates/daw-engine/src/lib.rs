@@ -2,6 +2,11 @@
 //! DSP effects, pure-Rust audio file decoding, CLAP plugin hosting, offline WAV
 //! exporter, live MIDI input, and CPAL audio output host.
 
+// On targets without the out-of-process plug-in bridge, the instance enums
+// collapse to their local variant. The platform-gated matches are still the
+// clearest shared form for both configurations.
+#![cfg_attr(not(plugin_bridge), allow(clippy::infallible_destructuring_match))]
+
 pub mod audio_edit;
 pub mod audio_file;
 pub mod audio_input;
