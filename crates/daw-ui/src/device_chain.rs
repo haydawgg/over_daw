@@ -35,6 +35,10 @@ pub(crate) struct DeviceChainState {
     drum_pad_draft: Option<(u64, usize, daw_engine::clap_host::DrumPadMeta)>,
     /// Follow the EQ when its insert is reordered.
     pub(crate) expanded_eq: Option<(u64, u64)>,
+    /// EQs the user collapsed, so a wide pane stops auto-expanding them.
+    collapsed_eq: std::collections::HashSet<(u64, u64)>,
+    /// An EQ already auto-expanded in this chain pass (only the first one is).
+    auto_eq_claimed: bool,
     /// EQ handle being dragged: `(track_id, effect role, handle_index)`,
     /// locked at grab time so the band cannot switch mid-drag and two EQs
     /// on one track cannot cross-drag.
@@ -369,21 +373,8 @@ impl DawApp {
             .track(track_id)
             .map(|t| t.name.clone())
             .unwrap_or_default();
-        ui.horizontal(|ui| {
-            ui.label(theme::heading(format!("Devices — {track_name}")));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(
-                        Button::new("Clip Editor")
-                            .small()
-                            .tooltip(crate::CommandId::ToggleDevices.shortcut(ui.ctx())),
-                    )
-                    .clicked()
-                {
-                    self.bottom_tab = crate::BottomTab::PianoRoll;
-                }
-            });
-        });
+        // The header view switcher returns to Arrange; no local back button.
+        ui.label(theme::heading(format!("Devices — {track_name}")));
         ui.add_space(4.0);
 
         let mut request: Option<ChainRequest> = None;
@@ -392,6 +383,7 @@ impl DawApp {
 
         let mut gesture_active = false;
         let mut discrete_edited = false;
+        self.device_chain.auto_eq_claimed = false;
         egui::ScrollArea::horizontal()
             .id_salt("device_chain_scroll")
             .auto_shrink([false, false])
@@ -460,7 +452,7 @@ impl DawApp {
                         let track = self.project.track(track_id).unwrap();
                         let mut filter = track.filter;
                         let mut changed = false;
-                        theme::card(ui, |ui| {
+                        rack_card(ui, |ui| {
                             ui.set_width(190.0);
                             ui.label(theme::micro_heading("Track Filter"));
                             if ui
@@ -528,7 +520,7 @@ impl DawApp {
 
                     // Add FX slot.
                     if !frozen && effect_count < MAX_TRACK_EFFECTS {
-                        theme::card(ui, |ui| {
+                        rack_card(ui, |ui| {
                             ui.set_width(150.0);
                             ui.label(theme::micro_heading("Insert"));
                             let mut chosen: Option<usize> = None;
@@ -609,27 +601,15 @@ impl DawApp {
     /// to `project.master_effects` (see [`Self::apply_master_chain_request`]).
     fn draw_master_device_chain(&mut self, ui: &mut egui::Ui, ui_time: f64) -> (bool, bool) {
         let track_id = daw_core::MASTER_BUS_ID;
-        ui.horizontal(|ui| {
-            ui.label(theme::heading("Devices — Master"));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(
-                        Button::new("Clip Editor")
-                            .small()
-                            .tooltip(crate::CommandId::ToggleDevices.shortcut(ui.ctx())),
-                    )
-                    .clicked()
-                {
-                    self.bottom_tab = crate::BottomTab::PianoRoll;
-                }
-            });
-        });
+        // The header view switcher returns to Arrange; no local back button.
+        ui.label(theme::heading("Devices — Master"));
         ui.add_space(4.0);
 
         let mut request: Option<ChainRequest> = None;
         let mut edited_params: Vec<(ClapPluginRole, u32, f64)> = Vec::new();
         let mut param_held = false;
 
+        self.device_chain.auto_eq_claimed = false;
         egui::ScrollArea::horizontal()
             .id_salt("master_device_chain_scroll")
             .auto_shrink([false, false])
@@ -657,7 +637,7 @@ impl DawApp {
                         );
                     }
                     if effect_count < MAX_TRACK_EFFECTS {
-                        theme::card(ui, |ui| {
+                        rack_card(ui, |ui| {
                             ui.set_width(150.0);
                             ui.label(theme::micro_heading("Insert"));
                             let mut chosen: Option<usize> = None;
@@ -922,7 +902,7 @@ impl DawApp {
         let mut changed = false;
         let mut gesture = false;
         let mut discrete = false;
-        theme::card(ui, |ui| {
+        rack_card(ui, |ui| {
             ui.set_width(220.0);
             ui.label(theme::micro_heading("Modulators"));
             let mut remove_idx: Option<usize> = None;
@@ -1230,7 +1210,7 @@ impl DawApp {
         let mut changed = false;
         let mut gesture = false;
         let mut discrete = false;
-        theme::card(ui, |ui| {
+        rack_card(ui, |ui| {
             ui.set_width(190.0);
             ui.label(theme::micro_heading("Note FX"));
             // Chips flow on their own wrapped rows: inside the horizontal
@@ -1414,7 +1394,7 @@ impl DawApp {
         let adsr = patch.adsr;
         let filter = track.filter;
         let mut changed = false;
-        theme::card(ui, |ui| {
+        rack_card(ui, |ui| {
             ui.set_width(214.0);
             ui.label(theme::micro_heading("Built-in Synth"));
             ui.horizontal(|ui| {
@@ -1585,9 +1565,19 @@ impl DawApp {
             .map(|rec| rec.instance_id);
         let is_eq = crate::clap_ui::builtin_kind(&cfg.plugin_id) == crate::clap_ui::BuiltinKind::Eq;
         let key = (track_id, cfg.uid);
-        let expanded = is_eq && self.device_chain.expanded_eq == Some(key);
-        let width = (ui.clip_rect().width() - 270.).clamp(360., 760.);
-        let card = theme::card(ui, |ui| {
+        // A wide pane (a maximized window) opens the chain's first EQ in its
+        // detailed view unless the user collapsed it or expanded another one.
+        let auto_expand = is_eq
+            && ui.clip_rect().width() >= 1300.0
+            && self.device_chain.expanded_eq.is_none()
+            && !self.device_chain.collapsed_eq.contains(&key)
+            && !self.device_chain.auto_eq_claimed;
+        if auto_expand {
+            self.device_chain.auto_eq_claimed = true;
+        }
+        let expanded = is_eq && (self.device_chain.expanded_eq == Some(key) || auto_expand);
+        let width = (ui.clip_rect().width() - 270.).clamp(360., 1040.);
+        let card = rack_card(ui, |ui| {
             // The drum rack needs the pad grid plus the pad inspector.
             ui.set_width(match crate::clap_ui::builtin_kind(&cfg.plugin_id) {
                 crate::clap_ui::BuiltinKind::DrumRack => 520.0,
@@ -1684,7 +1674,13 @@ impl DawApp {
                         )
                         .clicked()
                 {
-                    self.device_chain.expanded_eq = (!expanded).then_some(key);
+                    if expanded {
+                        self.device_chain.expanded_eq = None;
+                        self.device_chain.collapsed_eq.insert(key);
+                    } else {
+                        self.device_chain.expanded_eq = Some(key);
+                        self.device_chain.collapsed_eq.remove(&key);
+                    }
                     self.device_chain.eq_drag = None;
                 }
                 if ui.add(Button::new("Params").small()).clicked() {
@@ -1944,7 +1940,7 @@ impl DawApp {
         let size = if expanded {
             egui::vec2(
                 ui.available_width(),
-                (ui.clip_rect().bottom() - ui.cursor().top() - 54.).clamp(105., 360.),
+                (ui.clip_rect().bottom() - ui.cursor().top() - 54.).clamp(105., 520.),
             )
         } else {
             egui::vec2(210., 92.)
@@ -3180,9 +3176,82 @@ fn decode_sampler_peaks(blob: &[u8], buckets: usize) -> Vec<(f32, f32)> {
     daw_plugins::host_api::sampler::peaks(blob, buckets)
 }
 
+/// A device-chain card. Every card in a chain pass is stretched to the tallest
+/// card's natural height from the previous pass, so the chain reads as one rack
+/// instead of a ragged row of boxes.
+fn rack_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
+    #[derive(Clone, Copy, Default)]
+    struct Rack {
+        pass: u64,
+        tallest: f32,
+        previous: f32,
+    }
+    let id = egui::Id::unique("device_chain_rack");
+    let pass = ui.ctx().cumulative_pass_nr();
+    let target = ui.ctx().data_mut(|data| {
+        let rack = data.get_temp_mut_or_default::<Rack>(id);
+        if rack.pass != pass {
+            *rack = Rack {
+                pass,
+                tallest: 0.0,
+                previous: rack.tallest,
+            };
+        }
+        rack.previous
+    });
+    theme::card(ui, |ui| {
+        let inner = add(ui);
+        let natural = ui.min_rect().height();
+        let grew = ui.ctx().data_mut(|data| {
+            let rack = data.get_temp_mut_or_default::<Rack>(id);
+            rack.tallest = rack.tallest.max(natural);
+            rack.tallest > rack.previous + 0.5
+        });
+        if grew {
+            ui.ctx().request_repaint();
+        }
+        // Pad by the difference: `set_min_height` here measures from the cursor,
+        // which would double the tallest card.
+        if target > natural + 0.5 {
+            ui.add_space(target - natural - ui.spacing().item_spacing.y);
+        }
+        inner
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rack_cards_share_the_tallest_cards_height() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut heights = Vec::new();
+        for _ in 0..3 {
+            heights.clear();
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.horizontal_top(|ui| {
+                    for lines in [1, 6, 2] {
+                        let card = rack_card(ui, |ui| {
+                            for line in 0..lines {
+                                ui.label(format!("row {line}"));
+                            }
+                        });
+                        heights.push(card.response.rect.height());
+                    }
+                });
+            })
+            .textures_delta
+            .clear();
+        }
+        // Settled: every card matches the six-row card, which keeps its own height.
+        assert!(
+            heights.iter().all(|h| (h - heights[1]).abs() < 0.5),
+            "{heights:?}"
+        );
+        assert!(heights[1] > 100.0, "{heights:?}");
+    }
 
     fn compare_config(uid: u64, value: u8) -> ClapPluginConfig {
         ClapPluginConfig {

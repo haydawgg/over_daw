@@ -696,11 +696,7 @@ impl DawApp {
                         self.toggle_clap_window(id, &title, ui_time);
                     }
                     if m_out.show_inspector {
-                        if compact {
-                            self.layout.show_compact_inspector = true;
-                        } else {
-                            self.layout.show_synth_panel = true;
-                        }
+                        *self.inspector_open_mut(compact) = true;
                     }
                     edits.gesture |= m_out.gesture_active;
                     edits.discrete |= m_out.discrete_edited;

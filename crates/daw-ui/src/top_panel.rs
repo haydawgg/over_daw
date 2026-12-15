@@ -104,11 +104,17 @@ impl DawApp {
                             self.command_item(ui, id, ui_time);
                         }
                         ui.separator();
-                        self.command_toggle(ui, Id::Inspector, if compact {self.layout.show_compact_inspector} else {self.layout.show_synth_panel}, ui_time);
+                        let inspector_open = *self.inspector_open_mut(compact);
+                        self.command_toggle(ui, Id::Inspector, inspector_open, ui_time);
                         self.command_toggle(ui, Id::Overview, self.transport.show_overview, ui_time);
                         self.command_toggle(ui, Id::SampleBrowser, self.samples.open, ui_time);
                         self.command_toggle(ui, Id::KeyboardPanel, self.layout.show_keyboard_panel, ui_time);
                         self.command_toggle(ui, Id::Tips, !self.layout.tips_dismissed, ui_time);
+                        ui.separator();
+                        ui.label(theme::micro_heading("Layouts"));
+                        for id in [Id::WorkspaceArrange, Id::WorkspaceEdit, Id::WorkspaceMix, Id::WorkspaceFocus] {
+                            self.command_item(ui, id, ui_time);
+                        }
                     });
                     ui.menu_button("Help", |ui| {
                         ui.set_min_width(220.0);
@@ -241,32 +247,47 @@ impl DawApp {
                         }
                     }
 
-                    // Center: command/search bar. Collapses to a compact icon at narrow widths.
+                    // The one primary navigation control: which view fills the main
+                    // area. Centered on the window when it fits between the left and
+                    // right groups, else midway between them.
                     let narrow = ui.max_rect().width() < 1180.0;
-                    // Reserve the full tab and workspace groups before centering search.
-                    let workspace = !compact && ui.available_width() >= 812.;
-                    let show_panel_icons = ui.available_width() > 574.;
-                    let right_reserve = if workspace { 778. } else if show_panel_icons { 536. } else { 412. };
-                    let search_avail =
-                        (ui.max_rect().right() - ui.cursor().left() - right_reserve - 16.0)
-                            .max(0.0);
-                    let search_w = if search_avail >= 180.0 {
-                        search_avail.min(220.0)
+                    let row = ui.max_rect();
+                    let left_end = ui.cursor().left();
+                    let view_labels = ["Arrange", "Devices", "Mixer"];
+                    let view_w = theme::segmented_width(ui, &view_labels, theme::Size::Medium);
+                    let show_panel_icons = row.width() > 1000.;
+                    // Right group: status/actions, panel toggles, then search.
+                    let actions_w = if narrow { 236. } else { 300. };
+                    let icons_w = if show_panel_icons { 116. } else { 0. };
+                    let room = row.right() - left_end - actions_w - icons_w - view_w - 40.0;
+                    let search_w = if room >= 360.0 { 220.0 } else if room >= 60.0 { 24.0 } else { 0.0 };
+                    let right_start = row.right() - actions_w - icons_w - search_w - 12.0;
+                    let ideal = row.center().x - view_w / 2.0;
+                    let view_left = if ideal >= left_end + 12.0 && ideal + view_w <= right_start - 12.0 {
+                        ideal
                     } else {
-                        24.0
+                        ((left_end + right_start - view_w) / 2.0).max(left_end + 8.0)
                     };
-                    let center_gap = ((search_avail - search_w) * 0.5).max(6.0);
-                    ui.add_space(center_gap);
-                    if theme::search_trigger(
+                    ui.add_space((view_left - left_end).max(8.0));
+                    let options = [
+                        (BottomTab::PianoRoll, view_labels[0]),
+                        (BottomTab::Devices, view_labels[1]),
+                        (BottomTab::Mixer, view_labels[2]),
+                    ];
+                    let mut tab = self.bottom_tab;
+                    if theme::segmented_with_tips(
                         ui,
-                        "Search commands…",
-                        &Id::FindCommand.shortcut(&ctx),
-                        search_w,
-                    )
-                    .on_hover_text(Id::FindCommand.hint(&ctx,"Search commands, tracks, and plug-ins"))
-                    .clicked()
-                    {
-                        self.run_command(Id::FindCommand, &ctx, ui_time);
+                        "workspace_view",
+                        &mut tab,
+                        &options,
+                        &[
+                            &Id::Arrangement.hint(&ctx, "Arrangement and clip editors"),
+                            &Id::ToggleDevices.hint(&ctx, "Device chain of the selected track"),
+                            &Id::Mixer.hint(&ctx, "Mixing console"),
+                        ],
+                        theme::Size::Medium,
+                    ) {
+                        self.bottom_tab = tab;
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -293,10 +314,10 @@ impl DawApp {
                         }
                         if ui
                             .add(
-                                Button::new("MIDI")
+                                Button::new(if narrow { "Learn" } else { "MIDI Learn" })
                                     .pill()
                                     .toggled(self.midi_learn.mode, role::AUTO_PARAM, OnStyle::Tint)
-                                    .tooltip("MIDI Learn: arm a control in Audio & MIDI, then move a hardware knob"),
+                                    .tooltip(Id::MidiLearn.hint(&ctx, "MIDI Learn: click a highlighted control, then move a hardware knob or key")),
                             )
                             .clicked()
                         {
@@ -306,6 +327,7 @@ impl DawApp {
                             .add(
                                 Button::new("Export")
                                     .pill()
+                                    .toggled(self.files.export.open, role::ACCENT, OnStyle::Tint)
                                     .tooltip("Render the song to an audio file"),
                             )
                             .clicked()
@@ -313,80 +335,60 @@ impl DawApp {
                             self.files.export.open = !self.files.export.open;
                         }
                         if show_panel_icons {
-                        ui.add_space(2.0);
-                        theme::divider_v(ui, 16.0);
-                        ui.add_space(2.0);
-                        if ui
-                            .add(
-                                Button::icon(Icon::Piano)
-                                    .kind(Kind::Ghost)
-                                    .toggled(self.layout.show_keyboard_panel, role::ACCENT, OnStyle::Tint)
-                                    .accessible_label("Keyboard Panel")
-                                    .tooltip("Show or hide the on-screen keyboard"),
-                            )
-                            .clicked()
-                        {
-                            self.run_command(Id::KeyboardPanel, &ctx, ui_time);
-                        }
-                        if ui
-                            .add(
-                                Button::icon(Icon::Music)
-                                    .kind(Kind::Ghost)
-                                    .toggled(self.samples.open, role::ACCENT, OnStyle::Tint)
-                                    .accessible_label("Sample Browser")
-                                    .tooltip("Show or hide the sample browser (audition, insert, drag to timeline)"),
-                            )
-                            .clicked()
-                        {
-                            self.run_command(Id::SampleBrowser, &ctx, ui_time);
-                        }
-                        let inspector = if compact {
-                            &mut self.layout.show_compact_inspector
-                        } else {
-                            &mut self.layout.show_synth_panel
-                        };
-                        if ui
-                            .add(
-                                Button::icon(Icon::Sliders)
-                                    .kind(Kind::Ghost)
-                                    .toggled(*inspector, role::ACCENT, OnStyle::Tint)
-                                    .accessible_label("Track Inspector")
-                                    .tooltip("Show or hide the Track Inspector"),
-                            )
-                            .clicked()
-                        {
-                            self.run_command(Id::Inspector, &ctx, ui_time);
-                        }
-                        ui.add_space(2.0);
-                        theme::divider_v(ui, 16.0);
-                        ui.add_space(2.0);
-                        }
-                        let options = [
-                            (BottomTab::PianoRoll, "Clip"),
-                            (BottomTab::Devices, "Devices"),
-                            (BottomTab::Mixer, "Mixer"),
-                        ];
-                        let mut tab = self.bottom_tab;
-                        if theme::segmented_with_tips(
-                            ui,
-                            "workspace_view",
-                            &mut tab,
-                            &options,
-                            &[
-                                "Arrangement and clip editors",
-                                &Id::ToggleDevices.hint(&ctx,"Device chain"),
-                                "Mixing console",
-                            ],
-                            theme::Size::Medium,
-                        ) {
-                            self.bottom_tab = tab;
-                        }
-                        if workspace {
-                            ui.add_space(6.0);
+                            ui.add_space(4.0);
                             theme::divider_v(ui, 16.0);
-                            ui.add_space(6.0);
-                            let content_h = ui.ctx().input(|i| i.content_rect().height());
-                            self.draw_workspace_switcher(ui, content_h, ui_time);
+                            ui.add_space(4.0);
+                            if ui
+                                .add(
+                                    Button::icon(Icon::Piano)
+                                        .kind(Kind::Ghost)
+                                        .toggled(self.layout.show_keyboard_panel, role::ACCENT, OnStyle::Tint)
+                                        .accessible_label("Keyboard Panel")
+                                        .tooltip(Id::KeyboardPanel.hint(&ctx, "Show or hide the on-screen keyboard")),
+                                )
+                                .clicked()
+                            {
+                                self.run_command(Id::KeyboardPanel, &ctx, ui_time);
+                            }
+                            if ui
+                                .add(
+                                    Button::icon(Icon::Music)
+                                        .kind(Kind::Ghost)
+                                        .toggled(self.samples.open, role::ACCENT, OnStyle::Tint)
+                                        .accessible_label("Sample Browser")
+                                        .tooltip(Id::SampleBrowser.hint(&ctx, "Show or hide the sample browser")),
+                                )
+                                .clicked()
+                            {
+                                self.run_command(Id::SampleBrowser, &ctx, ui_time);
+                            }
+                            let inspector = *self.inspector_open_mut(compact);
+                            if ui
+                                .add(
+                                    Button::icon(Icon::Sliders)
+                                        .kind(Kind::Ghost)
+                                        .toggled(inspector, role::ACCENT, OnStyle::Tint)
+                                        .accessible_label("Track Inspector")
+                                        .tooltip(Id::Inspector.hint(&ctx, "Show or hide the Track Inspector")),
+                                )
+                                .clicked()
+                            {
+                                self.run_command(Id::Inspector, &ctx, ui_time);
+                            }
+                        }
+                        if search_w > 0.0 {
+                            ui.add_space(4.0);
+                            if theme::search_trigger(
+                                ui,
+                                "Search commands…",
+                                &Id::FindCommand.shortcut(&ctx),
+                                search_w,
+                            )
+                            .on_hover_text(Id::FindCommand.hint(&ctx, "Search commands, tracks, and plug-ins"))
+                            .clicked()
+                            {
+                                self.run_command(Id::FindCommand, &ctx, ui_time);
+                            }
                         }
                     });
                 });
@@ -440,6 +442,8 @@ impl DawApp {
                         count_in_beats_left,
                         playhead_tick,
                         auto_write_mode: &mut self.timeline.auto_write_mode,
+                        auto_follow: &mut self.timeline.auto_follow,
+                        touch_return_ms: &mut self.timeline.touch_return_ms,
                         auto_write_writing,
                         count_in_bars: &mut self.recording.count_in_bars,
                         pre_roll_bars: &mut self.recording.pre_roll_bars,
@@ -478,6 +482,8 @@ impl DawApp {
                         hold_left: self.meters.hold_left,
                         hold_right: self.meters.hold_right,
                         clipped: &mut self.meters.master_clipped,
+                        loudness_short_term: self.mixer.loudness_short_term(),
+                        loudness_integrated: self.mixer.loudness_integrated(),
                     },
                     transport::TransportToastUi {
                         message: toast_message,
@@ -560,5 +566,176 @@ impl DawApp {
                 edits.gesture |= transport_out.gesture_active;
                 edits.discrete |= transport_out.discrete_edited;
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::accesskit::Role;
+
+    /// Runs only the header (menus, view switcher and transport) for a window size.
+    struct Header {
+        ctx: egui::Context,
+        app: DawApp,
+        screen: egui::Rect,
+        nodes: Vec<(String, Role, egui::Rect)>,
+    }
+
+    impl Header {
+        fn new(width: f32) -> Self {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            ctx.enable_accesskit();
+            let mut header = Self {
+                ctx,
+                app: DawApp::new(),
+                screen: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 900.0)),
+                nodes: Vec::new(),
+            };
+            // The second pass sees settled sizes.
+            header.frame(vec![]);
+            header.frame(vec![]);
+            header
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let app = &mut self.app;
+            let mut output = self.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(self.screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut edits = FrameEdits::default();
+                    app.draw_top_panel(ui, 0.0, false, 8, &mut edits);
+                },
+            );
+            output.textures_delta.clear();
+            self.nodes = output
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .into_iter()
+                .filter_map(|(_, node)| {
+                    let bounds = node.bounds()?;
+                    Some((
+                        node.label()?.to_owned(),
+                        node.role(),
+                        egui::Rect::from_min_max(
+                            egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+                            egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+                        ),
+                    ))
+                })
+                .collect();
+        }
+
+        /// Hover, press and release on separate frames, like a real click.
+        fn click(&mut self, label: &str) {
+            let at = self
+                .nodes
+                .iter()
+                // Menu rows read "Latch Write from the first move…": match the name.
+                .find(|(text, ..)| text == label || text.starts_with(&format!("{label} ")))
+                .unwrap_or_else(|| panic!("no {label:?} in {:?}", self.labels()))
+                .2
+                .center();
+            let press = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(vec![egui::Event::PointerMoved(at)]);
+            self.frame(vec![press(true)]);
+            self.frame(vec![press(false)]);
+            self.frame(vec![]);
+        }
+
+        fn labels(&self) -> Vec<&str> {
+            self.nodes
+                .iter()
+                .map(|(label, ..)| label.as_str())
+                .collect()
+        }
+    }
+
+    #[test]
+    fn header_has_one_centered_view_switcher_that_never_overlaps() {
+        for width in [1280.0, 1340.0, 1600.0, 1920.0] {
+            let header = Header::new(width);
+            let mut views: Vec<_> = header
+                .nodes
+                .iter()
+                .filter(|(_, role, _)| *role == Role::RadioButton)
+                .collect();
+            views.sort_by(|a, b| a.2.left().total_cmp(&b.2.left()));
+            let labels: Vec<&str> = views.iter().map(|(label, ..)| label.as_str()).collect();
+            // Layout presets live in View › Layouts, not in a second switcher.
+            assert_eq!(labels, ["Arrange", "Devices", "Mixer"], "{width}");
+            let switcher = views
+                .iter()
+                .map(|(_, _, rect)| *rect)
+                .reduce(|a, b| a.union(b))
+                .unwrap();
+            if width >= 1600.0 {
+                assert!(
+                    (switcher.center().x - width / 2.0).abs() < 2.0,
+                    "{width}: {switcher:?}"
+                );
+            }
+            // Only the header row (menus, buttons) can collide with it.
+            for (label, role, rect) in &header.nodes {
+                if *role != Role::RadioButton && rect.center().y < switcher.bottom() {
+                    assert!(
+                        !rect.intersects(switcher.shrink(1.0)),
+                        "{width}: {label:?} {rect:?} overlaps the view switcher {switcher:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn view_switcher_selects_the_main_view() {
+        let mut header = Header::new(1920.0);
+        header.click("Mixer");
+        assert_eq!(header.app.bottom_tab, BottomTab::Mixer);
+        header.click("Devices");
+        assert_eq!(header.app.bottom_tab, BottomTab::Devices);
+        header.click("Arrange");
+        assert_eq!(header.app.bottom_tab, BottomTab::PianoRoll);
+    }
+
+    #[test]
+    fn mixer_view_keeps_its_own_inspector_state() {
+        let mut header = Header::new(1920.0);
+        let ctx = header.ctx.clone();
+        assert!(*header.app.inspector_open_mut(false));
+        header.click("Mixer");
+        // The strips get the width by default; Arrange keeps its inspector.
+        assert!(!*header.app.inspector_open_mut(false));
+        header.app.run_command(Id::Inspector, &ctx, 0.0);
+        assert!(header.app.layout.show_mixer_inspector);
+        header.app.run_command(Id::Inspector, &ctx, 0.0);
+        assert!(!header.app.layout.show_mixer_inspector);
+        header.click("Arrange");
+        assert!(*header.app.inspector_open_mut(false));
+    }
+
+    #[test]
+    fn automation_settings_live_in_the_transport_auto_menu() {
+        use crate::timeline::AutoWriteMode;
+        let mut header = Header::new(1920.0);
+        assert!(header.app.timeline.auto_follow);
+        header.click("Auto Read");
+        header.click("Latch");
+        assert_eq!(header.app.timeline.auto_write_mode, AutoWriteMode::Latch);
+        // The menu stays open for the follow option.
+        header.click("Points follow clips");
+        assert!(!header.app.timeline.auto_follow);
     }
 }

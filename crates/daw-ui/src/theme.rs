@@ -1136,6 +1136,23 @@ pub fn segmented<T: PartialEq + Copy>(
     segmented_with_tips(ui, id_salt, value, options, &[], size)
 }
 
+/// Width [`segmented`] will take for these labels, for centering it before drawing.
+pub fn segmented_width(ui: &Ui, labels: &[&str], size: Size) -> f32 {
+    let font = FontId::new(size.font(), semibold());
+    let pad = (size.pad() - 2.0).max(6.0);
+    labels
+        .iter()
+        .map(|label| {
+            ui.painter()
+                .layout_no_wrap((*label).to_owned(), font.clone(), Color32::PLACEHOLDER)
+                .size()
+                .x
+                + 2.0 * pad
+        })
+        .sum::<f32>()
+        + 4.0
+}
+
 /// [`segmented`] with a hover tooltip per option (`tips[i]` for `options[i]`).
 pub fn segmented_with_tips<T: PartialEq + Copy>(
     ui: &mut Ui,
@@ -2575,7 +2592,8 @@ pub fn paint_icon(painter: &egui::Painter, icon: Icon, center: Pos2, size: f32, 
             painter.line_segment([p(0.12, 0.12), p(0.42, 0.42)], thin);
         }
         Icon::Undo | Icon::Redo => {
-            let dir = if icon == Icon::Undo { -1.0 } else { 1.0 };
+            // The arrowhead sits at `-0.36 * dir`, so Undo (pointing left) needs dir = +1.
+            let dir = if icon == Icon::Undo { 1.0 } else { -1.0 };
             let pts = [
                 p(-0.34 * dir, 0.32),
                 p(0.12 * dir, 0.32),

@@ -393,6 +393,7 @@ impl DawApp {
                 show_shortcuts: false,
                 show_audio_settings: false,
                 show_synth_panel: true,
+                show_mixer_inspector: false,
                 show_compact_inspector: false,
                 show_keyboard_panel: false,
                 persisted_settings: settings.clone(),

@@ -182,6 +182,16 @@ impl MixerView {
         self.loudness_momentary = Some(telemetry.momentary_lufs);
     }
 
+    /// Master short-term (3 s) loudness from the last telemetry snapshot.
+    pub(crate) fn loudness_short_term(&self) -> Option<f32> {
+        self.loudness_short_term
+    }
+
+    /// Master integrated loudness from the last telemetry snapshot.
+    pub(crate) fn loudness_integrated(&self) -> Option<f32> {
+        self.loudness_integrated
+    }
+
     /// Renders scrollable track strips on the left and a pinned Master strip on the right.
     ///
     /// Returns engine commands and undo signals emitted by fader, pan, mute/solo, filter, and master delay edits.
@@ -582,9 +592,7 @@ impl MixerView {
                                                             let label_resp = ui.add(
                                                                 egui::Label::new(
                                                                     egui::RichText::new(
-                                                                        pname.chars()
-                                                                            .take(14)
-                                                                            .collect::<String>(),
+                                                                        strip_plugin_name(&pname),
                                                                     )
                                                                     .small(),
                                                                 )
@@ -2175,9 +2183,13 @@ pub(crate) fn volume_slider_live(
     live_position: Option<f32>,
 ) -> egui::Response {
     let mut slider = theme::Slider::new(position, 0.0..=1.0)
-        .tick(gain_to_fader(1.0))
         .reset(gain_to_fader(1.0))
         .label("Volume");
+    // Vertical strip faders carry their own dB scale (see `paint_fader`); the
+    // slider's two-sided unity tick would collide with its "0" label.
+    if !vertical {
+        slider = slider.tick(gain_to_fader(1.0));
+    }
     if let Some(live) = live_position {
         slider = slider
             .automation(Some(theme::role::AUTO_VOLUME))
@@ -2197,11 +2209,12 @@ pub(crate) fn volume_slider(
     vertical: bool,
 ) -> egui::Response {
     let mut slider = theme::Slider::new(position, 0.0..=1.0)
-        .tick(gain_to_fader(1.0))
         .reset(gain_to_fader(1.0))
         .label("Volume");
     if vertical {
         slider = slider.vertical();
+    } else {
+        slider = slider.tick(gain_to_fader(1.0));
     }
     ui.add(slider)
         .on_hover_text("Double-click to reset to 0 dB")
@@ -2296,7 +2309,7 @@ fn compact_send_row(
 ) -> (egui::Response, bool) {
     let mut pre_toggled = false;
     let bar_w = if pre_fader.is_some() {
-        (width - 28.0).max(52.0)
+        (width - 42.0).max(52.0)
     } else {
         width
     };
@@ -2360,12 +2373,12 @@ fn compact_send_row(
                 },
             );
             if let Some(pre) = pre_fader {
-                let lbl = if *pre { "P" } else { "F" };
+                let lbl = if *pre { "Pre" } else { "Post" };
                 if ui
                     .add(
                         Button::new(lbl)
                             .small()
-                            .min_width(22.0)
+                            .min_width(36.0)
                             .toggled(*pre, role::MONITOR, OnStyle::Tint)
                             .tooltip(if *pre {
                                 "Pre-fader send (click for post-fader)"
@@ -2407,9 +2420,10 @@ fn paint_fader(
             egui::Rect::from_min_max(egui::pos2(x - 2.0, y), egui::pos2(x + 2.0, travel.max));
         painter.rect_filled(fill, 2.0, role::ACCENT.gamma_multiply(0.75));
     }
-    // Scale ticks between fader and meter (not over the trough).
-    let tick_x0 = x + 7.0;
-    let tick_x1 = x + 10.0;
+    // Scale: ticks on the left of the trough, labels on the right. A tick
+    // stub right before a label read as a second minus sign ("- -6").
+    let tick_x0 = x - 10.0;
+    let tick_x1 = x - 6.0;
     let mut last_label_y = f32::NEG_INFINITY;
     for db in [0.0_f32, -6.0, -12.0, -24.0, -48.0] {
         let ty = egui::lerp(travel, gain_to_fader(db_to_gain(db)));
@@ -2420,7 +2434,7 @@ fn paint_fader(
         if ty - last_label_y >= 13.0 {
             last_label_y = ty;
             painter.text(
-                egui::pos2(tick_x1 + 6.0, ty),
+                egui::pos2(x + 9.0, ty),
                 egui::Align2::LEFT_CENTER,
                 format!("{}", db as i32),
                 egui::FontId::monospace(10.0),
@@ -2620,7 +2634,7 @@ pub(crate) fn db_drag_value(db: &mut f32) -> egui::DragValue<'_> {
         .custom_parser(parse_db)
 }
 
-fn parse_db(text: &str) -> Option<f64> {
+pub(crate) fn parse_db(text: &str) -> Option<f64> {
     let text = text
         .trim()
         .trim_end_matches("dB")
@@ -2749,21 +2763,24 @@ fn plugin_slot(
         egui::FontId::proportional(9.0),
         palette::TEXT_FAINT,
     );
-    // Leave clean clearance for the status dot at the right edge.
-    let name_clip = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 30.0, rect.top()),
-        egui::pos2(rect.right() - 12.0, rect.bottom()),
-    );
-    painter.with_clip_rect(name_clip).text(
-        egui::pos2(rect.left() + 34.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        name,
+    // Ellipsize before the status dot at the right edge instead of cutting a
+    // letter in half.
+    let color = if empty {
+        palette::TEXT_FAINT
+    } else {
+        palette::TEXT_MUTED
+    };
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        strip_plugin_name(name).to_owned(),
         egui::FontId::proportional(11.0),
-        if empty {
-            palette::TEXT_FAINT
-        } else {
-            palette::TEXT_MUTED
-        },
+        color,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 48.0).max(12.0));
+    let galley = ui.painter().layout_job(job);
+    painter.galley(
+        egui::pos2(rect.left() + 34.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        color,
     );
     painter.circle_filled(
         egui::pos2(rect.right() - 8.0, rect.center().y),
@@ -2771,6 +2788,14 @@ fn plugin_slot(
         if empty { palette::BG4 } else { role::ONLINE },
     );
     resp
+}
+
+/// Plug-in name for a narrow mixer strip: built-ins drop the "OverDAW " vendor
+/// prefix every one of them shares ("OverDAW Reverb" -> "Reverb").
+fn strip_plugin_name(name: &str) -> &str {
+    name.strip_prefix("OverDAW ")
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(name)
 }
 
 pub(crate) fn paint_zoned_level(
@@ -2812,6 +2837,15 @@ pub(crate) fn paint_zoned_level(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_names_drop_only_the_shared_builtin_prefix() {
+        assert_eq!(strip_plugin_name("OverDAW Reverb"), "Reverb");
+        assert_eq!(strip_plugin_name("OverDAW EQ +2"), "EQ +2");
+        assert_eq!(strip_plugin_name("Surge XT"), "Surge XT");
+        // Never strip a name down to nothing.
+        assert_eq!(strip_plugin_name("OverDAW "), "OverDAW ");
+    }
 
     #[test]
     fn fader_taper_round_trips_and_puts_unity_high_on_the_throw() {

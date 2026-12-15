@@ -72,6 +72,8 @@ impl PianoRollView {
                 egui::Color32::from_rgb(32, 38, 48)
             } else if is_black {
                 egui::Color32::from_rgb(26, 31, 40)
+            } else if self.pitch_view_mode == PitchViewMode::Piano {
+                egui::Color32::from_rgb(214, 220, 230)
             } else {
                 egui::Color32::from_rgb(203, 210, 222)
             };
@@ -86,7 +88,61 @@ impl PianoRollView {
                     fill = theme::mix(fill, theme::role::ACCENT, flash * 0.75);
                 }
             }
-            gp.rect_filled(key_rect, 1.0, fill);
+            if self.pitch_view_mode == PitchViewMode::Piano {
+                // A real keyboard: a white key bed with short black keys laid over
+                // it, dividers between adjacent white keys, and the white key
+                // continuing to the right of each black key.
+                let white = egui::Color32::from_rgb(214, 220, 230);
+                let divider = egui::Stroke::new(1.0, egui::Color32::from_rgb(120, 128, 142));
+                if is_black {
+                    gp.rect_filled(key_rect, 0.0, white);
+                    let black_right = key_rect.left() + key_rect.width() * 0.62;
+                    let black = egui::Rect::from_min_max(
+                        egui::pos2(key_rect.left(), key_rect.top() + 0.5),
+                        egui::pos2(black_right, key_rect.bottom() - 0.5),
+                    );
+                    gp.rect_filled(
+                        black,
+                        egui::CornerRadius {
+                            ne: 2,
+                            se: 2,
+                            ..Default::default()
+                        },
+                        fill,
+                    );
+                    if !is_active && black.height() >= 6.0 {
+                        // Top bevel so the key reads as raised.
+                        gp.line_segment(
+                            [
+                                egui::pos2(black.left(), black.top() + 1.0),
+                                egui::pos2(black.right() - 2.0, black.top() + 1.0),
+                            ],
+                            egui::Stroke::new(1.0, egui::Color32::from_rgb(58, 66, 80)),
+                        );
+                    }
+                    gp.line_segment(
+                        [
+                            egui::pos2(black_right, key_rect.center().y),
+                            egui::pos2(key_rect.right(), key_rect.center().y),
+                        ],
+                        divider,
+                    );
+                } else {
+                    gp.rect_filled(key_rect, 0.0, fill);
+                    if matches!(pitch % 12, 0 | 5) {
+                        // C sits on B and F on E: two white keys touch.
+                        gp.line_segment(
+                            [
+                                egui::pos2(key_rect.left(), key_rect.bottom()),
+                                egui::pos2(key_rect.right(), key_rect.bottom()),
+                            ],
+                            divider,
+                        );
+                    }
+                }
+            } else {
+                gp.rect_filled(key_rect, 1.0, fill);
+            }
             if self.pitch_view_mode == PitchViewMode::DrumKit {
                 let rack_pad = pitch
                     .checked_sub(daw_plugins::RACK_BASE_KEY)
@@ -114,13 +170,15 @@ impl PianoRollView {
                     },
                 );
             }
-            gp.line_segment(
-                [
-                    egui::pos2(key_rect.left(), key_rect.bottom()),
-                    egui::pos2(key_rect.right(), key_rect.bottom()),
-                ],
-                egui::Stroke::new(0.6, egui::Color32::from_rgb(66, 74, 88)),
-            );
+            if self.pitch_view_mode != PitchViewMode::Piano {
+                gp.line_segment(
+                    [
+                        egui::pos2(key_rect.left(), key_rect.bottom()),
+                        egui::pos2(key_rect.right(), key_rect.bottom()),
+                    ],
+                    egui::Stroke::new(0.6, egui::Color32::from_rgb(66, 74, 88)),
+                );
+            }
             if let Some((root, kind)) = self.scale
                 && let Some(is_root) = scale_degree(pitch, root, kind)
             {

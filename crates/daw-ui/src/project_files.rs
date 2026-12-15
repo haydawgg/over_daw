@@ -127,6 +127,9 @@ pub(crate) struct ExportDialog {
     /// Cached `ffmpeg_available()` probe; cleared when the dialog closes
     /// so re-opening refreshes it (probing PATH every frame is wasteful).
     ffmpeg_available: Option<bool>,
+    /// Export was pressed before a destination existed: start as soon as the
+    /// save/folder picker returns one. Cleared if the picker is cancelled.
+    start_after_pick: bool,
 }
 
 #[derive(Default)]
@@ -1548,6 +1551,12 @@ impl DawApp {
         };
         let request = self.files.active_picker.take().unwrap().request;
         let Some(mut path) = picked.map(|handle| handle.path().to_owned()) else {
+            if matches!(
+                request,
+                FilePicker::ExportWav(_) | FilePicker::ExportStemsFolder
+            ) {
+                self.files.export.start_after_pick = false;
+            }
             return;
         };
         let save_name = matches!(
@@ -1737,18 +1746,18 @@ impl DawApp {
                 ui.add_enabled_ui(!running, |ui| {
                     ui.horizontal(|ui| {
                         let stems_mode = export.mode == ExportMode::Stems;
-                        let choose = if stems_mode {
-                            if export.destination.is_some() {
-                                crate::theme::Button::new("Change folder…")
-                            } else {
-                                crate::theme::Button::primary("Choose folder…")
-                            }
-                        } else if export.destination.is_some() {
-                            crate::theme::Button::new("Change destination…")
-                        } else {
-                            crate::theme::Button::primary("Choose destination…")
-                        };
+                        // Secondary: the footer's Export button is the one primary
+                        // action and asks for a destination itself when needed.
+                        let choose = crate::theme::Button::new(
+                            match (stems_mode, export.destination.is_some()) {
+                                (true, true) => "Change folder…",
+                                (true, false) => "Choose folder…",
+                                (false, true) => "Change destination…",
+                                (false, false) => "Choose destination…",
+                            },
+                        );
                         if ui.add(choose).clicked() {
+                            export.start_after_pick = false;
                             self.files.picker = Some(if stems_mode {
                                 FilePicker::ExportStemsFolder
                             } else {
@@ -2195,29 +2204,49 @@ impl DawApp {
                     ));
                     ui.add_space(8.0);
                     crate::theme::footer(ui, |ui| {
-                        let can_export = export.destination.is_some()
-                            && (export.mode == ExportMode::MasterMix
-                                || !export.stem_selection.is_empty());
+                        let has_tracks = export.mode == ExportMode::MasterMix
+                            || !export.stem_selection.is_empty();
+                        let needs_destination = export.destination.is_none();
+                        let waiting = export.start_after_pick && needs_destination;
+                        let label = if needs_destination { "Export…" } else { "Export" };
                         if ui
                             .add_enabled(
-                                can_export,
-                                crate::theme::Button::primary("Export")
+                                has_tracks && !waiting,
+                                crate::theme::Button::primary(label)
                                     .large()
-                                    .min_width(110.0),
+                                    .min_width(110.0)
+                                    .tooltip(if needs_destination {
+                                        "Choose where to save, then export"
+                                    } else {
+                                        "Render with these settings"
+                                    }),
                             )
-                            .on_disabled_hover_text(if export.mode == ExportMode::Stems {
-                                "Choose a folder and at least one track first"
+                            .on_disabled_hover_text(if waiting {
+                                "Waiting for a destination…"
                             } else {
-                                "Choose a destination file first"
+                                "Select at least one track to export"
                             })
                             .clicked()
                         {
-                            start = Some(false);
+                            if needs_destination {
+                                export.start_after_pick = true;
+                                self.files.picker = Some(if export.mode == ExportMode::Stems {
+                                    FilePicker::ExportStemsFolder
+                                } else {
+                                    FilePicker::ExportWav(export.config.effective_format())
+                                });
+                            } else {
+                                start = Some(false);
+                            }
                         }
                     });
                 });
                 if settings_changed {
                     export.state = ExportState::Idle;
+                }
+                if export.start_after_pick && export.destination.is_some() && !running {
+                    export.start_after_pick = false;
+                    start = Some(false);
                 }
                 match &export.state {
                     ExportState::Idle => {}
@@ -2304,6 +2333,7 @@ impl DawApp {
         export.open = open;
         if !open {
             export.ffmpeg_available = None;
+            export.start_after_pick = false;
         }
         if show_folder {
             // Stems mode: destination IS the folder; Master Mix: its parent.
@@ -3098,7 +3128,7 @@ mod tests {
                     })
                     .collect();
                 assert!(visible.contains(&"Choose folder…"), "{visible:?}");
-                assert!(visible.contains(&"Export"), "{visible:?}");
+                assert!(visible.contains(&"Export…"), "{visible:?}");
                 let estimate = visible
                     .iter()
                     .find(|s| s.contains("including tail"))
@@ -3109,7 +3139,7 @@ mod tests {
     }
 
     #[test]
-    fn export_dialog_enables_export_after_a_destination_is_chosen() {
+    fn export_dialog_asks_for_a_destination_from_the_export_button() {
         let mut app = DawApp::new();
         app.files.export.open = true;
         let ctx = egui::Context::default();
@@ -3128,11 +3158,21 @@ mod tests {
                 .iter()
                 .any(|(_, n)| n.label() == Some("Choose destination…"))
         );
+        // Export is the one primary action: with no destination yet it asks for one.
         assert!(
             nodes
                 .iter()
-                .any(|(_, n)| n.label() == Some("Export") && n.is_disabled())
+                .any(|(_, n)| n.label() == Some("Export…") && !n.is_disabled())
         );
+        // While the picker is open the button waits instead of opening a second one.
+        app.files.export.start_after_pick = true;
+        let nodes = draw(&mut app);
+        assert!(
+            nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("Export…") && n.is_disabled())
+        );
+        app.files.export.start_after_pick = false;
         let destination = std::env::temp_dir().join("Mixes").join("Demo.wav");
         app.files.export.destination = Some(destination.clone());
         let nodes = draw(&mut app);

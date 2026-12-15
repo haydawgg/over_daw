@@ -176,10 +176,19 @@ impl PianoRollView {
         // On narrow editors (small windows, large display scaling) drop the captions so the
         // toolbar stays on one row and the grid keeps its height.
         let narrow = ui.available_width() < 1150.0;
-        ui.horizontal_wrapped(|ui| {
+        // Groups: tools · grid · zoom · harmony, then the Notes menu and view options
+        // at the far end (the same shape as the Arrangement toolbar).
+        let group_gap = |ui: &mut egui::Ui| {
             if narrow {
-                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.add_space(6.0);
+            } else {
+                ui.add_space(8.0);
+                theme::divider_v(ui, 16.0);
+                ui.add_space(8.0);
             }
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             if theme::editor_heading(ui, &clip_name, *editor_focus == EditorFocus::PianoRoll)
                 .on_hover_text(format!("{track_name} / {clip_name}"))
                 .clicked()
@@ -212,10 +221,15 @@ impl PianoRollView {
             ) {
                 *editor_focus = EditorFocus::PianoRoll;
             }
-            ui.add_space(10.0);
-            theme::Dropdown::new("piano_roll_snap", self.snap.label())
+            group_gap(ui);
+            let snap_text = if narrow {
+                self.snap.label().to_owned()
+            } else {
+                format!("Snap: {}", self.snap.label())
+            };
+            theme::Dropdown::new("piano_roll_snap", snap_text)
                 .small()
-                .width(72.0)
+                .width(if narrow { 72.0 } else { 104.0 })
                 .tooltip("Snap notes to the grid")
                 .show(ui, |ui| {
                     for div in [
@@ -236,7 +250,6 @@ impl PianoRollView {
                         }
                     }
                 });
-            ui.add_space(6.0);
             theme::Dropdown::new("piano_roll_pitch_view", self.pitch_view_mode.label())
                 .small()
                 .width(92.0)
@@ -253,7 +266,7 @@ impl PianoRollView {
                         }
                     }
                 });
-            ui.add_space(10.0);
+            group_gap(ui);
             if ui
                 .add(Button::icon(Icon::Minus).small().kind(Kind::Ghost).tooltip("Zoom out (Ctrl+scroll; add Shift for pitch)"))
                 .clicked()
@@ -273,7 +286,7 @@ impl PianoRollView {
                 self.pixels_per_beat = 88.0;
                 self.row_height = 15.0;
             }
-            ui.add_space(10.0);
+            group_gap(ui);
             let scale_text = self.scale.map_or_else(
                 || "Scale: Off".to_owned(),
                 |(root, kind)| format!("{} {}", KEY_NAMES[usize::from(root % 12)], kind.label()),
@@ -316,7 +329,18 @@ impl PianoRollView {
                         }
                     }
                 });
-            theme::Dropdown::new("piano_roll_chord", "Insert Chord")
+            if ui
+                .add(
+                    Button::new("Lock")
+                        .small()
+                        .toggled(self.scale_lock && self.scale.is_some(), role::ACCENT, OnStyle::Tint)
+                        .tooltip("Scale Lock: snap new, moved, and nudged notes into the highlighted scale"),
+                )
+                .clicked()
+            {
+                self.scale_lock = !self.scale_lock;
+            }
+            theme::Dropdown::new("piano_roll_chord", if narrow { "Chord" } else { "Insert Chord" })
                 .small()
                 .tooltip("Insert a chord at the playhead")
                 .show(ui, |ui| {
@@ -388,17 +412,6 @@ impl PianoRollView {
                         }
                     }
                 });
-            if ui
-                .add(
-                    Button::new("Lock")
-                        .small()
-                        .toggled(self.scale_lock && self.scale.is_some(), role::ACCENT, OnStyle::Tint)
-                        .tooltip("Scale Lock: snap new, moved, and nudged notes into the highlighted scale"),
-                )
-                .clicked()
-            {
-                self.scale_lock = !self.scale_lock;
-            }
             if self.pitch_view_mode == PitchViewMode::DrumKit
                 && ui
                     .add(
@@ -411,42 +424,32 @@ impl PianoRollView {
             {
                 self.drum_step_mode = !self.drum_step_mode;
             }
-            if !narrow {
-                if ui
-                    .add(
-                        Button::new("Ghosts")
-                            .small()
-                            .toggled(self.show_ghosts, role::ACCENT, OnStyle::Tint)
-                            .tooltip("Show notes from other clips that play at the same time as faint outlines"),
-                    )
-                    .clicked()
-                {
-                    self.show_ghosts = !self.show_ghosts;
-                }
-                ui.add_space(10.0);
-                if ui
-                    .add(
-                        Button::new("Note Editor")
-                            .small()
-                            .toggled(self.show_note_editor, role::ACCENT, OnStyle::Tint)
-                            .tooltip("Edit the selected note's pitch, position, length, and velocity as numbers"),
-                    )
-                    .clicked()
-                {
-                    self.show_note_editor = !self.show_note_editor;
-                }
-            }
-            ui.add_space(6.0);
-            theme::menu_button(ui, Button::new("Notes").small(), |ui| {
-                if narrow {
-                    ui.checkbox(&mut self.show_ghosts, "Ghosts").on_hover_text("Show notes from overlapping clips");
-                    ui.checkbox(&mut self.show_note_editor, "Note Editor").on_hover_text("Edit pitch, position, length and velocity");
-                    ui.separator();
-                }
-                self.draw_notes_menu(
-                    ui, project, track_id, clip_id, editor_focus, playhead_tick, snap_step,
-                    &mut out,
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let options = ui.add(
+                    Button::icon(Icon::MoreVert)
+                        .small()
+                        .kind(Kind::Ghost)
+                        .toggled(self.show_ghosts || self.show_note_editor, role::ACCENT, OnStyle::Tint)
+                        .accessible_label("Piano roll view options")
+                        .tooltip("View options: ghost notes and the numeric note editor"),
                 );
+                egui::Popup::menu(&options)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_min_width(220.0);
+                        ui.checkbox(&mut self.show_ghosts, "Ghost notes").on_hover_text(
+                            "Show notes from other clips that play at the same time as faint outlines",
+                        );
+                        ui.checkbox(&mut self.show_note_editor, "Note editor").on_hover_text(
+                            "Edit the selected note's pitch, position, length, and velocity as numbers",
+                        );
+                    });
+                theme::menu_button(ui, Button::new("Notes").small(), |ui| {
+                    self.draw_notes_menu(
+                        ui, project, track_id, clip_id, editor_focus, playhead_tick, snap_step,
+                        &mut out,
+                    );
+                });
             });
         });
 

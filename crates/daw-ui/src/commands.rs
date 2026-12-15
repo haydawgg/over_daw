@@ -651,11 +651,7 @@ impl DawApp {
                 };
             }
             Inspector => {
-                let panel = if modal_focus::compact(ctx) {
-                    &mut self.layout.show_compact_inspector
-                } else {
-                    &mut self.layout.show_synth_panel
-                };
+                let panel = self.inspector_open_mut(modal_focus::compact(ctx));
                 *panel = !*panel;
             }
             TempoLane => {

@@ -560,11 +560,8 @@ impl TimelineView {
                 lp.with_clip_rect(header_rect).text(
                     egui::pos2(cr.left() + 6.0, cr.top() + 2.0),
                     egui::Align2::LEFT_TOP,
-                    format!(
-                        "{}MIDI · {}",
-                        if clip.muted { "[Muted] " } else { "" },
-                        clip.name
-                    ),
+                    // The note preview already says "MIDI"; the header is for the name.
+                    format!("{}{}", if clip.muted { "[Muted] " } else { "" }, clip.name),
                     egui::FontId::proportional(11.0),
                     egui::Color32::WHITE,
                 );
@@ -1171,9 +1168,9 @@ impl TimelineView {
 
         self.handle_lane_drag(ui, frame, grid, tempo, audio_cache, &lane_rects);
         let project = &*frame.project;
-        // Full-height loop-region wash across all lanes
-        // (translucent amber, dashed boundaries), under
-        // the playhead line but over the clips.
+        // Loop boundaries across all lanes: dashed amber edges only. The
+        // ruler carries the filled band; a wash over the lanes tinted every
+        // clip inside the loop.
         if let Some(top_y) = lanes_top {
             let loop_region = project.transport.loop_region;
             if loop_region.enabled && loop_region.is_valid() {
@@ -1184,19 +1181,14 @@ impl TimelineView {
                     egui::pos2(lx1.min(lanes_right), lanes_bottom),
                 );
                 if wash_rect.is_positive() {
-                    let overlay = ui.painter_at(wash_rect);
-                    overlay.rect_filled(
-                        wash_rect,
-                        0.0,
-                        egui::Color32::from_rgba_unmultiplied(250, 194, 72, 34),
-                    );
+                    let overlay = ui.painter_at(wash_rect.expand2(egui::vec2(1.0, 0.0)));
                     for x in [lx0, lx1] {
                         paint_dashed_vline(
                             &overlay,
                             x,
                             top_y,
                             lanes_bottom,
-                            egui::Color32::from_rgb(250, 194, 72),
+                            egui::Color32::from_rgb(250, 194, 72).gamma_multiply(0.7),
                         );
                     }
                 }

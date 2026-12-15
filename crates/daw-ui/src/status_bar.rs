@@ -244,11 +244,27 @@ impl DawApp {
                                 )
                             },
                         );
-                        // Fixed budget: in a right-to-left layout an unsized
+                        // Bounded budget: in a right-to-left layout an unsized
                         // truncating label claims the whole row width and pushes
-                        // the DSP meter left over the message pill.
+                        // the DSP meter left over the message pill. Fit the text
+                        // when the row has room (a maximized window) and fall
+                        // back to 240 pt on narrow ones.
+                        let text_width = ui
+                            .painter()
+                            .layout_no_wrap(
+                                detail.clone(),
+                                egui::FontId::proportional(11.0),
+                                palette::TEXT_FAINT,
+                            )
+                            .size()
+                            .x
+                            + 2.0;
+                        let budget = (ui.available_width() - 280.0).max(240.0);
                         ui.add_sized(
-                            [240.0, ui.spacing().interact_size.y],
+                            [
+                                text_width.clamp(120.0, budget),
+                                ui.spacing().interact_size.y,
+                            ],
                             egui::Label::new(
                                 egui::RichText::new(&detail)
                                     .size(11.0)

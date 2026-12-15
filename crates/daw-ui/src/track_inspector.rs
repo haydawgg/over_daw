@@ -10,6 +10,17 @@ use crate::{
 };
 
 impl DawApp {
+    /// The inspector visibility flag for the current window size and view.
+    pub(crate) fn inspector_open_mut(&mut self, compact: bool) -> &mut bool {
+        if compact {
+            &mut self.layout.show_compact_inspector
+        } else if self.bottom_tab == crate::BottomTab::Mixer {
+            &mut self.layout.show_mixer_inspector
+        } else {
+            &mut self.layout.show_synth_panel
+        }
+    }
+
     pub(super) fn show_track_inspector(
         &mut self,
         ui: &mut egui::Ui,
@@ -32,7 +43,7 @@ impl DawApp {
                 });
             self.layout.show_compact_inspector = open;
         } else if !compact {
-            let mut open = self.layout.show_synth_panel;
+            let mut open = *self.inspector_open_mut(false);
             let shown = egui::Panel::left("synth_panel")
                 .default_size(self.layout.inspector_width)
                 .min_size(240.0)
@@ -46,7 +57,7 @@ impl DawApp {
                 });
             // Remember the width the user drags to (not the open/close animation).
             if open
-                && self.layout.show_synth_panel
+                && *self.inspector_open_mut(false)
                 && let Some(shown) = shown
             {
                 let width = shown.response.rect.width().round();
@@ -54,7 +65,7 @@ impl DawApp {
                     self.layout.inspector_width = width;
                 }
             }
-            self.layout.show_synth_panel = open;
+            *self.inspector_open_mut(false) = open;
         }
     }
 
@@ -654,10 +665,12 @@ impl DawApp {
                     });
                     // Pre-fader utility: input trim, phase invert, stereo width.
                     let mut utility_changed = false;
+                    // Same shape as Volume and Pan: caption, slider, editable value box.
                     ui.horizontal(|ui| {
                         theme::caption_fixed(ui, "Trim");
+                        let value_w = theme::VALUE_WIDTH;
                         ui.spacing_mut().slider_width =
-                            (ui.available_width() - 90.0).max(48.0);
+                            (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x).max(48.0);
                         let mut trim = track.input_trim_db;
                         // `theme::Slider` (not plain egui) so a focused
                         // slider consumes Arrow keys instead of also moving
@@ -669,30 +682,70 @@ impl DawApp {
                                     .reset(0.0)
                                     .label("Trim"),
                             )
-                            .on_hover_text("Input trim in dB (pre-fader)");
+                            .on_hover_text("Input trim in dB (pre-fader) · double-click for 0 dB");
                         track_slider_undo(&slider, &mut synth_gesture, &mut synth_discrete);
-                        if slider.changed() {
+                        let value = theme::value_box_sized(
+                            ui,
+                            egui::vec2(value_w, ui.spacing().interact_size.y),
+                            egui::DragValue::new(&mut trim)
+                                .range(-24.0..=24.0)
+                                .speed(0.1)
+                                // Formatted like Volume's box ("+0.0 dB").
+                                .custom_formatter(|value, _| format!("{value:+.1} dB"))
+                                .custom_parser(mixer::parse_db),
+                        )
+                        .on_hover_text("Drag or type a trim in dB (−24 to +24)");
+                        track_slider_undo(&value, &mut synth_gesture, &mut synth_discrete);
+                        if slider.changed() || value.changed() {
                             track.input_trim_db = trim;
                             utility_changed = true;
                         }
-                        ui.label(format!("{:.1} dB", track.input_trim_db));
                     });
                     ui.horizontal(|ui| {
                         theme::caption_fixed(ui, "Width");
+                        let value_w = theme::VALUE_WIDTH;
                         ui.spacing_mut().slider_width =
-                            (ui.available_width() - 150.0).max(48.0);
+                            (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x).max(48.0);
                         let mut width = track.stereo_width;
                         let slider = ui
-                            .add(theme::Slider::new(&mut width, 0.0..=2.0).reset(1.0))
-                            .on_hover_text("Stereo width: 0 = mono · 1 = natural · 2 = wide");
+                            .add(
+                                theme::Slider::new(&mut width, 0.0..=2.0)
+                                    .tick(1.0)
+                                    .reset(1.0)
+                                    .label("Width"),
+                            )
+                            .on_hover_text(
+                                "Stereo width: 0% = mono · 100% = natural · 200% = wide · \
+                                 double-click for 100%",
+                            );
                         track_slider_undo(&slider, &mut synth_gesture, &mut synth_discrete);
-                        if slider.changed() {
+                        let mut percent = width * 100.0;
+                        let value = theme::value_box_sized(
+                            ui,
+                            egui::vec2(value_w, ui.spacing().interact_size.y),
+                            egui::DragValue::new(&mut percent)
+                                .range(0.0..=200.0)
+                                .speed(1.0)
+                                .custom_formatter(|value, _| format!("{value:.0} %"))
+                                .custom_parser(|text| {
+                                    text.trim().trim_end_matches('%').trim().parse().ok()
+                                }),
+                        )
+                        .on_hover_text("Drag or type a width from 0% (mono) to 200%");
+                        track_slider_undo(&value, &mut synth_gesture, &mut synth_discrete);
+                        if value.changed() {
+                            width = percent / 100.0;
+                        }
+                        if slider.changed() || value.changed() {
                             track.stereo_width = width;
                             utility_changed = true;
                         }
+                    });
+                    ui.horizontal(|ui| {
+                        theme::caption_fixed(ui, "Polarity");
                         if ui
                             .add(
-                                theme::Button::new("Ø Phase")
+                                theme::Button::new("Ø Invert")
                                     .small()
                                     .toggled(
                                         track.phase_invert,

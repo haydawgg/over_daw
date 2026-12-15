@@ -9,12 +9,17 @@ use daw_core::{
 };
 use eframe::egui;
 
-fn master_controls(
+/// Master output: fader, level, meter and (when `wide`) a scaled meter with a
+/// loudness readout. `lead` fills the room left of the controls (the song overview
+/// in a wide header) and gets the engine channel after the fader is done with it.
+fn master_controls<R>(
     ui: &mut egui::Ui,
     master: TransportMasterUi<'_>,
-    cmd_tx: Option<&mut EngineCommands>,
+    mut cmd_tx: Option<&mut EngineCommands>,
     out: &mut TransportOutput,
-) {
+    wide: bool,
+    lead: impl FnOnce(&mut egui::Ui, Option<&mut EngineCommands>) -> R,
+) -> R {
     egui::Frame::new()
         .fill(palette::BG0)
         .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(20)))
@@ -23,6 +28,9 @@ fn master_controls(
         .show(ui, |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
+                if wide {
+                    loudness_readout(ui, master.loudness_short_term, master.loudness_integrated);
+                }
                 draw_master_meter(
                     ui,
                     master.peak_left,
@@ -30,6 +38,7 @@ fn master_controls(
                     master.hold_left,
                     master.hold_right,
                     master.clipped,
+                    wide,
                 );
                 ui.label(
                     egui::RichText::new(crate::mixer::format_db(*master.volume))
@@ -46,7 +55,7 @@ fn master_controls(
                     } else {
                         crate::mixer::fader_to_gain(position)
                     };
-                    if let Some(tx) = cmd_tx {
+                    if let Some(tx) = cmd_tx.as_deref_mut() {
                         tx.send(Command::SetMasterVolume(*master.volume));
                     }
                 }
@@ -60,8 +69,49 @@ fn master_controls(
                     out.discrete_edited = true;
                 }
                 theme::caption(ui, "Master");
-            });
-        });
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    lead(ui, cmd_tx)
+                })
+                .inner
+            })
+            .inner
+        })
+        .inner
+}
+
+/// Short-term loudness with the integrated value in the tooltip.
+fn loudness_readout(ui: &mut egui::Ui, short_term: Option<f32>, integrated: Option<f32>) {
+    let format = |value: Option<f32>| match value {
+        Some(v) if v.is_finite() && v > -70.0 => format!("{v:.1}"),
+        _ => "-∞".to_owned(),
+    };
+    // A sized cell: an unsized vertical child in a right-to-left row claims the
+    // whole remaining width.
+    ui.allocate_ui_with_layout(
+        egui::vec2(50.0, 30.0),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.label(
+                egui::RichText::new(format(short_term))
+                    .monospace()
+                    .size(13.0)
+                    .color(role::DISPLAY),
+            );
+            ui.label(
+                egui::RichText::new("LUFS S")
+                    .size(9.0)
+                    .color(palette::TEXT_FAINT),
+            );
+        },
+    )
+    .response
+    .on_hover_text(format!(
+        "Short-term loudness (3 s window): {} LUFS\nIntegrated since playback started: {} LUFS",
+        format(short_term),
+        format(integrated)
+    ));
 }
 
 /// Recording display & control options passed into [`TransportBar::ui`].
@@ -72,6 +122,10 @@ pub struct TransportRecordUi<'a> {
     pub playhead_tick: u64,
     /// Global automation write mode, visible in every view.
     pub auto_write_mode: &'a mut crate::timeline::AutoWriteMode,
+    /// Automation points move, duplicate and delete along with their clips.
+    pub auto_follow: &'a mut bool,
+    /// Touch-mode glide back time after a control is released.
+    pub touch_return_ms: &'a mut f32,
     pub auto_write_writing: bool,
     pub count_in_bars: &'a mut u8,
     pub pre_roll_bars: &'a mut u8,
@@ -114,6 +168,9 @@ pub struct TransportMasterUi<'a> {
     pub hold_right: f32,
     /// Latched when the output went over 0 dBFS; cleared by clicking the meter.
     pub clipped: &'a mut bool,
+    /// BS.1770 loudness of the master output (shown when the header has room).
+    pub loudness_short_term: Option<f32>,
+    pub loudness_integrated: Option<f32>,
 }
 
 /// Center status-well toast between the readout capsule and Master.
@@ -537,28 +594,74 @@ impl TransportBar {
                 use crate::timeline::AutoWriteMode;
                 let mode = *record.auto_write_mode;
                 let label = match mode {
-                    AutoWriteMode::Read => "AUTO Read",
-                    AutoWriteMode::Touch => "AUTO Touch",
-                    AutoWriteMode::Latch => "AUTO Latch",
+                    AutoWriteMode::Read => "Auto Read",
+                    AutoWriteMode::Touch => "Auto Touch",
+                    AutoWriteMode::Latch => "Auto Latch",
                 };
-                let resp = ui
-                    .add(
-                        Button::new(label)
-                            .small()
-                            .toggled(mode != AutoWriteMode::Read, role::AUTO_PARAM, OnStyle::Tint)
-                            .tooltip(
-                                "Global automation write mode. Touch/Latch write \
-                                 fader and device moves during playback; click to cycle.",
+                let resp = ui.add(
+                    Button::new(label)
+                        .small()
+                        .menu()
+                        .toggled(mode != AutoWriteMode::Read, role::AUTO_PARAM, OnStyle::Tint)
+                        .tooltip("Automation: write mode and how points follow clips"),
+                );
+                // The one home for automation settings, visible in every view.
+                egui::Popup::menu(&resp)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_min_width(260.0);
+                        ui.label(theme::heading("Automation"));
+                        ui.add_space(2.0);
+                        for (value, name, detail) in [
+                            (AutoWriteMode::Read, "Read", "Lanes play back as written"),
+                            (
+                                AutoWriteMode::Touch,
+                                "Touch",
+                                "Write while you hold a control, then glide back",
                             ),
-                    )
-                    .on_hover_text("Automation write mode (visible in every view)");
-                if resp.clicked() {
-                    *record.auto_write_mode = match mode {
-                        AutoWriteMode::Read => AutoWriteMode::Touch,
-                        AutoWriteMode::Touch => AutoWriteMode::Latch,
-                        AutoWriteMode::Latch => AutoWriteMode::Read,
-                    };
-                }
+                            (
+                                AutoWriteMode::Latch,
+                                "Latch",
+                                "Write from the first move and hold the value until stop",
+                            ),
+                        ] {
+                            let selected = *record.auto_write_mode == value;
+                            let response = ui.add(
+                                egui::Button::selectable(
+                                    selected,
+                                    egui::RichText::new(name).strong(),
+                                )
+                                .right_text(
+                                    egui::RichText::new(detail)
+                                        .size(11.0)
+                                        .color(palette::TEXT_FAINT),
+                                )
+                                .min_size(egui::vec2(ui.available_width(), 24.0)),
+                            );
+                            if response.clicked() {
+                                *record.auto_write_mode = value;
+                            }
+                        }
+                        if *record.auto_write_mode == AutoWriteMode::Touch {
+                            ui.horizontal(|ui| {
+                                theme::caption(ui, "Return");
+                                ui.add(
+                                    egui::DragValue::new(record.touch_return_ms)
+                                        .range(0.0..=2_000.0)
+                                        .speed(5.0)
+                                        .suffix(" ms"),
+                                )
+                                .on_hover_text(
+                                    "How long a released control glides back to the \
+                                     automation underneath",
+                                );
+                            });
+                        }
+                        ui.separator();
+                        ui.checkbox(record.auto_follow, "Points follow clips").on_hover_text(
+                            "Automation points move, duplicate, and delete along with their clips",
+                        );
+                    });
                 if record.auto_write_writing {
                     ui.colored_label(role::RECORD, "●")
                         .on_hover_text("Automation is being written at the playhead");
@@ -1079,7 +1182,8 @@ impl TransportBar {
 
             // Keep the fader accessible without wrapping the transport.
             const MASTER_WIDTH: f32 = 285.0;
-            if ui.max_rect().right() - ui.cursor().left() < MASTER_WIDTH {
+            let room = ui.max_rect().right() - ui.cursor().left();
+            if room < MASTER_WIDTH {
                 let response = ui.add(
                     Button::new("Master").small().menu()
                         .toggled(*master.clipped, role::RECORD, OnStyle::Solid)
@@ -1089,10 +1193,39 @@ impl TransportBar {
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
                         ui.set_width(MASTER_WIDTH);
-                        master_controls(ui, master, cmd_tx.as_deref_mut(), &mut out);
+                        master_controls(ui, master, cmd_tx.as_deref_mut(), &mut out, false, |_, _| ());
                     });
             } else {
-                master_controls(ui, master, cmd_tx.as_deref_mut(), &mut out);
+                // A wide header fills the card with a scaled meter, loudness, and
+                // (unless the full-width overview row is on) the song overview.
+                let wide = room >= 600.0;
+                let card_overview = room >= 820.0 && !(self.show_overview && !self.suppress_overview);
+                let can_seek = !(recording || out.stopped);
+                let mut card_out = TransportOutput::default();
+                let overview_tick = master_controls(
+                    ui,
+                    master,
+                    cmd_tx.as_deref_mut(),
+                    &mut card_out,
+                    wide,
+                    |ui, cmd_tx| {
+                        card_overview.then(|| {
+                            self.draw_bar_progress(
+                                ui,
+                                transport,
+                                tracks,
+                                &meter,
+                                max_bars,
+                                viewport,
+                                cmd_tx.filter(|_| can_seek),
+                            )
+                        })
+                    },
+                );
+                out.overview_tick = overview_tick.flatten();
+                out.gesture_active |= card_out.gesture_active;
+                out.discrete_edited |= card_out.discrete_edited;
+                out.master_volume_written = card_out.master_volume_written;
             }
         });
 
@@ -1334,8 +1467,11 @@ fn draw_master_meter(
     hold_left: f32,
     hold_right: f32,
     clipped: &mut bool,
+    scaled: bool,
 ) {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(96.0, 20.0), egui::Sense::click());
+    // The wide header meter is longer and carries a dB scale under the bars.
+    let (width, height) = if scaled { (220.0, 30.0) } else { (96.0, 20.0) };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::Role::Meter,
@@ -1361,13 +1497,48 @@ fn draw_master_meter(
     );
     let led = egui::Rect::from_min_max(
         egui::pos2(rect.right() - 16.0, rect.top() + 4.0),
-        egui::pos2(rect.right() - 4.0, rect.bottom() - 4.0),
+        egui::pos2(
+            rect.right() - 4.0,
+            if scaled {
+                rect.top() + 16.0
+            } else {
+                rect.bottom() - 4.0
+            },
+        ),
     );
     painter.rect_filled(led, 2.0, if *clipped { role::DANGER } else { palette::BG3 });
     let bars = egui::Rect::from_min_max(
         egui::pos2(rect.left() + 4.0, rect.top() + 4.0),
-        egui::pos2(led.left() - 4.0, rect.bottom() - 4.0),
+        egui::pos2(
+            led.left() - 4.0,
+            if scaled {
+                rect.top() + 16.0
+            } else {
+                rect.bottom() - 4.0
+            },
+        ),
     );
+    if scaled {
+        for db in [-48.0_f32, -24.0, -12.0, -6.0, 0.0] {
+            let x = bars.left() + bars.width() * (db + 60.0) / 60.0;
+            painter.vline(
+                x,
+                egui::Rangef::new(bars.bottom() + 1.0, bars.bottom() + 3.0),
+                egui::Stroke::new(1.0, palette::TEXT_FAINT),
+            );
+            painter.text(
+                egui::pos2(x, rect.bottom() - 2.0),
+                if db == 0.0 {
+                    egui::Align2::RIGHT_BOTTOM
+                } else {
+                    egui::Align2::CENTER_BOTTOM
+                },
+                format!("{}", db.abs()),
+                egui::FontId::monospace(8.5),
+                palette::TEXT_FAINT,
+            );
+        }
+    }
     let row_h = (bars.height() - 2.0) / 2.0;
     for (index, (amp, hold)) in [(peak_left, hold_left), (peak_right, hold_right)]
         .into_iter()
@@ -1534,6 +1705,8 @@ mod tests {
                             count_in_beats_left,
                             playhead_tick: 0,
                             auto_write_mode: &mut auto_write_mode,
+                            auto_follow: &mut true,
+                            touch_return_ms: &mut 0.0,
                             auto_write_writing: false,
                             count_in_bars: &mut count_in_bars,
                             pre_roll_bars: &mut 0,
@@ -1560,6 +1733,8 @@ mod tests {
                             hold_left: 0.0,
                             hold_right: 0.0,
                             clipped: &mut master_clipped,
+                            loudness_short_term: None,
+                            loudness_integrated: None,
                         },
                         TransportToastUi {
                             message: None,

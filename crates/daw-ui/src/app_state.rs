@@ -168,6 +168,9 @@ pub(crate) struct Layout {
     pub(crate) show_shortcuts: bool,
     pub(crate) show_audio_settings: bool,
     pub(crate) show_synth_panel: bool,
+    /// Inspector in the Mixer view, kept apart so the strips get the width by
+    /// default without closing the Arrange/Devices inspector.
+    pub(crate) show_mixer_inspector: bool,
     pub(crate) show_compact_inspector: bool,
     pub(crate) show_keyboard_panel: bool,
 }

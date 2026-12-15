@@ -143,7 +143,9 @@ impl DawApp {
                     .unwrap_or(&template.track.name)
                     .to_owned();
                 self.set_status(
-                    format!("Saved track template “{name}” (Arrangement › From Template)"),
+                    format!(
+                        "Saved track template “{name}” (Arrangement › Add › Track from Template)"
+                    ),
                     false,
                     ui_time,
                 );

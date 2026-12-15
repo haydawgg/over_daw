@@ -25,79 +25,99 @@ impl DawApp {
         }
         let entries = self.palette_entries(ctx);
         let mut chosen = None;
-        let modal = egui::Modal::new(egui::Id::unique("command_palette")).show(ctx, |ui| {
-            ui.set_width(360.0);
-            ui.heading("Commands");
-            let query = self.palette.query.as_mut().expect("palette is open");
-            let search = ui.add(
-                egui::TextEdit::singleline(query)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("Find a command"),
-            );
-            search.request_focus();
-            if search.changed() {
-                self.palette.selected = 0;
-            }
-            let matches = rank_palette_entries(&entries, query);
-            if matches.is_empty() {
-                ui.label("No matching commands");
-                return;
-            }
-            let selected = &mut self.palette.selected;
-            *selected = (*selected).min(matches.len() - 1);
-            let previous = *selected;
-            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
-                && let Some(next) = (*selected + 1..matches.len()).find(|&i| matches[i].enabled)
-            {
-                *selected = next;
-            }
-            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
-                && let Some(prev) = (0..*selected).rev().find(|&i| matches[i].enabled)
-            {
-                *selected = prev;
-            }
-            // Leave wheel scrolling alone until keyboard navigation resumes.
-            let reveal = search.changed() || search.gained_focus() || previous != *selected;
-            if matches[*selected].enabled && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                chosen = Some(matches[*selected].action.clone());
-            }
-            egui::ScrollArea::vertical()
-                .max_height(320.0)
-                .show(ui, |ui| {
-                    for (idx, entry) in matches.iter().enumerate() {
-                        let response = ui
-                            .horizontal(|ui| {
-                                crate::theme::badge(
-                                    ui,
-                                    entry.badge,
-                                    palette_badge_color(entry.badge),
-                                );
-                                let resp = ui.add_enabled(
-                                    entry.enabled,
-                                    egui::Button::new(&entry.label)
-                                        .truncate()
-                                        .selected(idx == *selected),
-                                );
-                                if !entry.shortcut.is_empty() {
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            crate::theme::keycap(ui, &entry.shortcut);
-                                        },
-                                    );
-                                }
-                                resp
-                            })
-                            .inner;
-                        if response.clicked() {
-                            chosen = Some(entry.action.clone());
+        let id = egui::Id::unique("command_palette");
+        // Spotlight-style: anchored near the top so results grow downward under the
+        // search box instead of re-centering as the list length changes.
+        let modal = egui::Modal::new(id)
+            .area(egui::Modal::default_area(id).anchor(egui::Align2::CENTER_TOP, [0.0, 88.0]))
+            .frame(crate::theme::dialog_frame().inner_margin(egui::Margin::same(10)))
+            .show(ctx, |ui| {
+                ui.set_width(PALETTE_WIDTH);
+                let query = self.palette.query.as_mut().expect("palette is open");
+                let search = crate::theme::search_field(
+                    ui,
+                    "command_palette_query",
+                    query,
+                    "Search commands, tracks, markers and plug-ins",
+                );
+                search.request_focus();
+                if search.changed() {
+                    self.palette.selected = 0;
+                }
+                let matches = rank_palette_entries(&entries, query);
+                ui.add_space(6.0);
+                if matches.is_empty() {
+                    ui.add_space(10.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            egui::RichText::new("No matching commands")
+                                .color(crate::theme::palette::TEXT_MUTED),
+                        );
+                    });
+                    ui.add_space(10.0);
+                    return;
+                }
+                let selected = &mut self.palette.selected;
+                *selected = (*selected).min(matches.len() - 1);
+                let previous = *selected;
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
+                    && let Some(next) = (*selected + 1..matches.len()).find(|&i| matches[i].enabled)
+                {
+                    *selected = next;
+                }
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
+                    && let Some(prev) = (0..*selected).rev().find(|&i| matches[i].enabled)
+                {
+                    *selected = prev;
+                }
+                // Leave wheel scrolling alone until keyboard navigation resumes.
+                let reveal = search.changed() || search.gained_focus() || previous != *selected;
+                if matches[*selected].enabled && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    chosen = Some(matches[*selected].action.clone());
+                }
+                let query = query.clone();
+                egui::ScrollArea::vertical()
+                    .max_height(400.0)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        for (idx, entry) in matches.iter().enumerate() {
+                            let response = palette_row(ui, entry, &query, idx == *selected);
+                            if response.clicked() {
+                                chosen = Some(entry.action.clone());
+                            }
+                            if reveal && idx == *selected {
+                                response.scroll_to_me(None);
+                            }
                         }
-                        if reveal && idx == *selected {
-                            response.scroll_to_me(None);
-                        }
-                    }
+                    });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let hint = |ui: &mut egui::Ui, key: &str, text: &str| {
+                        crate::theme::keycap(ui, key);
+                        ui.label(
+                            egui::RichText::new(text)
+                                .size(11.0)
+                                .color(crate::theme::palette::TEXT_FAINT),
+                        );
+                        ui.add_space(8.0);
+                    };
+                    hint(ui, "\u{2191}\u{2193}", "Navigate");
+                    hint(ui, "Enter", "Run");
+                    hint(ui, "Esc", "Close");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} result{}",
+                                matches.len(),
+                                if matches.len() == 1 { "" } else { "s" }
+                            ))
+                            .size(11.0)
+                            .color(crate::theme::palette::TEXT_FAINT),
+                        );
+                    });
                 });
-        });
+            });
         if chosen.is_some()
             || self
                 .focus
@@ -232,14 +252,154 @@ impl PaletteEntry {
     }
 }
 
-fn palette_badge_color(badge: &str) -> egui::Color32 {
+const PALETTE_WIDTH: f32 = 560.0;
+
+/// Human-readable category shown on the right of rows that have no shortcut.
+/// Commands stay untagged: they are the common case and the tag would be noise.
+fn palette_category(badge: &str) -> Option<&'static str> {
     match badge {
-        "TRK" => crate::theme::role::PLAY,
-        "MRK" => crate::theme::role::MARKER,
-        "FX" => crate::theme::role::AUTO_PARAM,
-        "INST" => crate::theme::role::PLAYHEAD,
-        _ => crate::theme::role::ACCENT,
+        "TRK" => Some("Track"),
+        "MRK" => Some("Marker"),
+        "FX" => Some("Effect"),
+        "INST" => Some("Instrument"),
+        "HIST" => Some("History"),
+        "FILE" => Some("Recent"),
+        _ => None,
     }
+}
+
+/// Character indices of `label` that `query` matched, mirroring [`palette_score`]:
+/// a word-start or other contiguous substring when there is one, else the greedy
+/// subsequence.
+fn palette_match_indices(label: &str, query: &str) -> Vec<usize> {
+    let query: Vec<char> = query.trim().to_lowercase().chars().collect();
+    let lower: Vec<char> = label.to_lowercase().chars().collect();
+    // Lowercasing can change the char count (e.g. 'İ'); skip highlighting then.
+    if query.is_empty() || lower.len() != label.chars().count() || query.len() > lower.len() {
+        return Vec::new();
+    }
+    let starts = |at: usize| lower[at..].starts_with(&query);
+    let candidates = 0..=lower.len() - query.len();
+    let word_start = candidates
+        .clone()
+        .filter(|&at| at == 0 || lower[at - 1].is_whitespace())
+        .find(|&at| starts(at));
+    if let Some(at) = word_start.or_else(|| candidates.clone().find(|&at| starts(at))) {
+        return (at..at + query.len()).collect();
+    }
+    let mut wanted = query.iter().peekable();
+    let mut hits = Vec::new();
+    for (index, c) in lower.iter().enumerate() {
+        if wanted.peek() == Some(&c) {
+            hits.push(index);
+            wanted.next();
+        }
+    }
+    if wanted.peek().is_none() {
+        hits
+    } else {
+        Vec::new()
+    }
+}
+
+/// One full-width palette row: label with matched characters highlighted, and a
+/// shortcut keycap or category tag on the right. The selected row uses the primary
+/// container tone, like a menu's keyboard highlight.
+fn palette_row(
+    ui: &mut egui::Ui,
+    entry: &PaletteEntry,
+    query: &str,
+    selected: bool,
+) -> egui::Response {
+    use crate::theme::{palette, role, typography};
+    let sense = if entry.enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), sense);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, entry.enabled, selected, &entry.label)
+    });
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let fill = if selected {
+        role::PRIMARY_CONTAINER
+    } else if response.hovered() && entry.enabled {
+        palette::BG3
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(
+        rect,
+        egui::CornerRadius::same(crate::theme::radius::SM),
+        fill,
+    );
+    let base = if !entry.enabled {
+        palette::TEXT_FAINT.gamma_multiply(0.7)
+    } else if selected {
+        role::ON_PRIMARY_CONTAINER
+    } else {
+        palette::TEXT
+    };
+    let highlight = if entry.enabled {
+        role::ACCENT_HOVER
+    } else {
+        base
+    };
+    // Right side first, so the label truncates before it.
+    let mut right = rect.right() - 10.0;
+    if !entry.shortcut.is_empty() {
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(egui::Rect::from_min_max(
+                    rect.min,
+                    egui::pos2(right, rect.max.y),
+                ))
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        crate::theme::keycap(&mut child, &entry.shortcut);
+        right = child.min_rect().left() - 8.0;
+    } else if let Some(category) = palette_category(entry.badge) {
+        let galley = ui.painter().layout_no_wrap(
+            category.to_owned(),
+            typography::label_regular(),
+            palette::TEXT_FAINT,
+        );
+        let pos = egui::pos2(
+            right - galley.size().x,
+            rect.center().y - galley.size().y / 2.0,
+        );
+        right = pos.x - 8.0;
+        ui.painter().galley(pos, galley, palette::TEXT_FAINT);
+    }
+    let matched = palette_match_indices(&entry.label, query);
+    let mut job = egui::text::LayoutJob::default();
+    for (index, c) in entry.label.chars().enumerate() {
+        let hit = matched.contains(&index);
+        job.append(
+            c.encode_utf8(&mut [0; 4]),
+            0.0,
+            egui::TextFormat {
+                font_id: if hit {
+                    typography::body_medium()
+                } else {
+                    typography::body()
+                },
+                color: if hit { highlight } else { base },
+                ..Default::default()
+            },
+        );
+    }
+    job.wrap = egui::text::TextWrapping::truncate_at_width((right - rect.left() - 12.0).max(40.0));
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(
+        egui::pos2(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        base,
+    );
+    response
 }
 
 /// Match tier for `query` against `label` (lower is better, `None` no match):
@@ -428,6 +588,25 @@ mod tests {
             .collect();
         assert_eq!(all.len(), 4);
         assert_eq!(all[0], "Toggle master reverb");
+    }
+
+    #[test]
+    fn match_highlight_follows_the_ranking_tiers() {
+        // Word start beats an earlier mid-word hit.
+        assert_eq!(
+            palette_match_indices("Toggle master reverb", "rev"),
+            vec![14, 15, 16]
+        );
+        assert_eq!(palette_match_indices("Reverb plate", "REV"), vec![0, 1, 2]);
+        // Mid-word substring, then subsequence.
+        assert_eq!(palette_match_indices("Unmute", "mut"), vec![2, 3, 4]);
+        assert_eq!(
+            palette_match_indices("Prepare a verse", "pav"),
+            vec![0, 4, 10]
+        );
+        assert!(palette_match_indices("Play", "zz").is_empty());
+        assert!(palette_match_indices("Play", "").is_empty());
+        assert!(palette_match_indices("Pl", "play").is_empty());
     }
 
     #[test]

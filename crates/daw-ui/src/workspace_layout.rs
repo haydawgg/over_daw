@@ -39,21 +39,6 @@ impl WorkspacePreset {
 }
 
 impl DawApp {
-    pub(crate) fn current_workspace_preset(&self) -> WorkspacePreset {
-        if !self.layout.show_synth_panel
-            && !self.samples.open
-            && self.bottom_tab == BottomTab::PianoRoll
-            && self.layout.arrange_height.is_none()
-        {
-            return WorkspacePreset::Focus;
-        }
-        match self.bottom_tab {
-            BottomTab::Mixer => WorkspacePreset::Mix,
-            BottomTab::PianoRoll if !self.layout.show_synth_panel => WorkspacePreset::Edit,
-            _ => WorkspacePreset::Arrange,
-        }
-    }
-
     pub(crate) fn apply_workspace_preset(
         &mut self,
         preset: WorkspacePreset,
@@ -116,43 +101,6 @@ impl DawApp {
             !(shared && timeline_focused && preset == WorkspacePreset::Arrange)
                 && preset.command().consume(ctx)
         })
-    }
-
-    pub(crate) fn draw_workspace_switcher(
-        &mut self,
-        ui: &mut egui::Ui,
-        content_height: f32,
-        ui_time: f64,
-    ) {
-        let mut active = self.current_workspace_preset();
-        let before = active;
-        let options = WorkspacePreset::ALL.map(|preset| (preset, preset.label()));
-        let tips = WorkspacePreset::ALL.map(|preset| {
-            let description = match preset {
-                WorkspacePreset::Arrange => "Inspector + large Timeline",
-                WorkspacePreset::Edit => "Tall Piano Roll / Audio Editor",
-                WorkspacePreset::Mix => "Full-height Mixer",
-                WorkspacePreset::Focus => "Hide sidebars for distraction-free writing",
-            };
-            format!(
-                "{} · {description}",
-                preset
-                    .command()
-                    .hint(ui.ctx(), &format!("{} view", preset.label()))
-            )
-        });
-        let tips = tips.each_ref().map(String::as_str);
-        if theme::segmented_with_tips(
-            ui,
-            "workspace_preset_switcher",
-            &mut active,
-            &options,
-            &tips,
-            theme::Size::Small,
-        ) && active != before
-        {
-            self.apply_workspace_preset(active, content_height, ui_time);
-        }
     }
 }
 
