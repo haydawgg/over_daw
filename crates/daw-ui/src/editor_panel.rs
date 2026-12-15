@@ -534,6 +534,7 @@ impl DawApp {
                     self.mixer.midi_learn_mode = self.midi_learn.mode;
                     self.mixer.midi_learn_target = self.midi_learn.target.clone();
                     self.mixer.available_output_pairs = self.available_output_pairs();
+                    self.mixer.global_auto_mode = self.timeline.auto_write_mode;
                     let m_out = self.mixer.ui(
                         ui,
                         &mut self.project,

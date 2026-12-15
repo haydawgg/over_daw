@@ -196,6 +196,10 @@ pub struct Project {
     /// Master fader automation (linear gain, `0.0..=1.5`).
     #[serde(default)]
     pub master_volume_automation: AutomationLane,
+    /// Master bus live automation write mode override; `None` follows the
+    /// global toolbar mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_automation_mode: Option<AutomationMode>,
     /// Master insert plug-in parameter automation lanes (at most [`MAX_PARAM_LANES`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub master_param_automation: Vec<ParamLane>,
@@ -479,6 +483,7 @@ impl Project {
             kind: TrackKind::Instrument,
             output_bus: None,
             hardware_output: None,
+            automation_mode: None,
             sends: Vec::new(),
             send_automation: Vec::new(),
             color: Some(0),
@@ -519,6 +524,7 @@ impl Project {
             markers: Vec::new(),
             master_mono: false,
             master_volume_automation: AutomationLane::default(),
+            master_automation_mode: None,
             master_param_automation: Vec::new(),
             midi_mappings: Vec::new(),
             device_comparisons: Shared::default(),

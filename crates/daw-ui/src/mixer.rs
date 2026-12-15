@@ -167,6 +167,9 @@ pub struct MixerView {
     /// Stereo hardware output pairs exposed by the active device (clamped
     /// to `MAX_OUTPUT_PAIRS`; 0 is treated as the main stereo pair).
     pub available_output_pairs: usize,
+    /// Global toolbar automation write mode, mirrored for the master
+    /// strip's mode picker label.
+    pub global_auto_mode: crate::timeline::AutoWriteMode,
 }
 
 fn track_continuous_undo(
@@ -2086,7 +2089,33 @@ impl MixerView {
                                         out.discrete_edited = true;
                                         ui.close();
                                     }
+                                    ui.separator();
+                                    ui.horizontal(|ui| {
+                                        ui.label("Automation");
+                                        if crate::auto_write::automation_mode_picker(
+                                            ui,
+                                            "master_auto_mode",
+                                            &mut project.master_automation_mode,
+                                            self.global_auto_mode,
+                                        ) {
+                                            out.discrete_edited = true;
+                                        }
+                                    });
                                 });
+                                if let Some(mode) = project.master_automation_mode {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Auto {}",
+                                            crate::auto_write::automation_mode_label(mode)
+                                        ))
+                                        .size(10.0)
+                                        .color(theme::palette::TEXT_FAINT),
+                                    )
+                                    .on_hover_text(
+                                        "Master automation mode overrides the toolbar \
+                                         (right-click the master level to change)",
+                                    );
+                                }
 
                                 // Master mono compatibility check.
                                 if ui

@@ -456,7 +456,7 @@ impl DawApp {
                 self.send_command(daw_core::Command::SetMasterVolume(
                     self.project.master_volume,
                 ));
-                self.note_auto_write(
+                self.note_auto_write_from_controller(
                     daw_core::MASTER_BUS_ID,
                     crate::auto_write::AutoLaneKind::Volume,
                     self.project.master_volume,
@@ -474,7 +474,7 @@ impl DawApp {
                     track_id: *track_id,
                     volume,
                 });
-                self.note_auto_write(
+                self.note_auto_write_from_controller(
                     *track_id,
                     crate::auto_write::AutoLaneKind::Volume,
                     volume,
@@ -492,7 +492,7 @@ impl DawApp {
                     track_id: *track_id,
                     pan,
                 });
-                self.note_auto_write(
+                self.note_auto_write_from_controller(
                     *track_id,
                     crate::auto_write::AutoLaneKind::Pan,
                     pan,
@@ -547,7 +547,7 @@ impl DawApp {
                         sends: Box::new(sends),
                     });
                 }
-                self.note_auto_write(
+                self.note_auto_write_from_controller(
                     *track_id,
                     crate::auto_write::AutoLaneKind::Send {
                         return_id: *return_id,
@@ -639,12 +639,10 @@ impl DawApp {
                 // returns there instead of holding the last value (Latch).
                 // Read once per gesture only (`list_params` crosses into the
                 // plug-in), never on later CCs of the same session.
-                let starting = self.timeline.auto_write_mode
+                let starting = self.effective_auto_mode(*track_id)
                     == crate::timeline::AutoWriteMode::Touch
                     && self.project.transport.playing
-                    && !self.auto_write.session.as_ref().is_some_and(|session| {
-                        session.track_id == *track_id && session.kind == kind
-                    });
+                    && !self.auto_write.writing_lane(*track_id, &kind);
                 if starting {
                     let current = self
                         .clap
@@ -661,7 +659,9 @@ impl DawApp {
                         } else {
                             0.0
                         };
-                        self.auto_write.pending_origin = Some((*track_id, kind.clone(), norm));
+                        self.auto_write
+                            .pending_origins
+                            .push((*track_id, kind.clone(), norm));
                     }
                 }
                 if let Some(channels) = &mut self.audio.engine {
@@ -672,7 +672,7 @@ impl DawApp {
                         value: param_value,
                     });
                 }
-                self.note_auto_write(*track_id, kind, value, ui_time);
+                self.note_auto_write_from_controller(*track_id, kind, value, ui_time);
                 true
             }
         }
@@ -816,8 +816,7 @@ mod tests {
             time,
         );
         // The frame's auto-write heartbeat (mouse up; controller decides).
-        let held = app.auto_write_control_held(false);
-        app.poll_auto_write(time, held);
+        app.poll_auto_write(time, false);
     }
 
     #[test]
@@ -831,16 +830,12 @@ mod tests {
                 960 + step as u64 * 240,
                 0.1 + step as f64 * 0.05,
             );
-            assert!(
-                app.auto_write.session.is_some(),
-                "one session for the whole sweep"
-            );
+            assert!(app.auto_write.writing(), "one session for the whole sweep");
         }
         // Controller idle past the gesture window: Touch releases.
         app.poll_midi_learn_gesture(1.0);
-        let held = app.auto_write_control_held(false);
-        app.poll_auto_write(1.0, held);
-        assert!(app.auto_write.session.is_none());
+        app.poll_auto_write(1.0, false);
+        assert!(!app.auto_write.writing());
         let lane = &app.project.track(track).unwrap().param_automation[0].lane;
         let before = daw_core::automation_value(&lane.points, 0).unwrap();
         let during = daw_core::automation_value(&lane.points, 960 + 3 * 240).unwrap();
@@ -879,7 +874,7 @@ mod tests {
             );
         }
         app.poll_midi_learn_gesture(3.0);
-        app.poll_auto_write(3.0, app.auto_write_control_held(false));
+        app.poll_auto_write(3.0, false);
         let lane = &app.project.track(track).unwrap().param_automation[0].lane;
         assert_eq!(daw_core::automation_value(&lane.points, 30_000), Some(0.25));
         assert!(app.undo.history.undo_len() > steps);

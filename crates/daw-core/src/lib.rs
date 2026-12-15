@@ -41,9 +41,9 @@ pub use midi::{
     export_project_to_midi_file, import_midi_bytes, import_midi_file,
 };
 pub use model::{
-    AdsrParams, ArpMode, AudioClip, AudioTake, AutoLaneKey, AutomationLane, AutomationPoint,
-    AutomationTransfer, CURRENT_FORMAT_VERSION, ClapPluginConfig, Clip, FadeCurve, FilterParams,
-    FixedTrackModulator, LfoShape, MASTER_BUS_ID, MAX_COMPILED_CONTROL_EVENTS,
+    AdsrParams, ArpMode, AudioClip, AudioTake, AutoLaneKey, AutomationLane, AutomationMode,
+    AutomationPoint, AutomationTransfer, CURRENT_FORMAT_VERSION, ClapPluginConfig, Clip, FadeCurve,
+    FilterParams, FixedTrackModulator, LfoShape, MASTER_BUS_ID, MAX_COMPILED_CONTROL_EVENTS,
     MAX_COMPILED_NOTE_EVENTS, MAX_GROUPS, MAX_LOOP_ITERATIONS_PER_CLIP, MAX_MIDI_IN_PORTS,
     MAX_MIDI_MAPPINGS, MAX_MIDI_OUT_PORTS, MAX_MOD_TARGETS, MAX_MODULATORS, MAX_NOTE_FX,
     MAX_OUTPUT_CHANNELS, MAX_OUTPUT_PAIRS, MAX_PARAM_LANES, MAX_RETURNS, MAX_SCHEDULED_AUDIO_CLIPS,

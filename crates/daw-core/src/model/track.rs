@@ -405,6 +405,10 @@ pub struct Track {
     /// inserts and mono check. Mutually exclusive with `output_bus`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware_output: Option<u8>,
+    /// Live automation write mode override; `None` follows the global
+    /// toolbar mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_mode: Option<AutomationMode>,
     /// Post-fader sends to return tracks.
     #[serde(default)]
     pub sends: Vec<TrackSend>,
@@ -484,6 +488,7 @@ impl Track {
             kind: TrackKind::Instrument,
             output_bus: None,
             hardware_output: None,
+            automation_mode: None,
             sends: Vec::new(),
             send_automation: Vec::new(),
             color: Some(color),

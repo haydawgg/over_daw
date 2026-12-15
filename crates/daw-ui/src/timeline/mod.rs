@@ -80,14 +80,9 @@ pub struct TimelineOutput {
     pub status: Option<String>,
 }
 
-/// Live automation writing mode (runtime only, never persisted).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum AutoWriteMode {
-    #[default]
-    Read,
-    Touch,
-    Latch,
-}
+/// Live automation writing mode: the global toolbar default, which tracks
+/// (and the master bus) may override with a persisted per-track mode.
+pub(crate) type AutoWriteMode = daw_core::AutomationMode;
 
 /// Which track parameter an automation lane edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

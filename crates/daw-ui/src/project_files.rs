@@ -346,7 +346,7 @@ impl DawApp {
             || self.recording.session.is_some()
             || self.recording.is_finalizing()
             || !self.recording.unsaved_takes.is_empty()
-            || self.auto_write.session.is_some()
+            || self.auto_write.writing()
         {
             self.files.pending_action = Some(action);
             self.files.action_error = None;
@@ -433,8 +433,7 @@ impl DawApp {
         self.track_render = None;
         // Transient gesture state belonging to the old project must not
         // leak into the new one (stale `before` snapshots / write targets).
-        self.auto_write.session = None;
-        self.auto_write.request = None;
+        self.auto_write.discard();
         self.clip_process = None;
         // The old import belongs to the replaced project: cancel it and clear
         // its panel so it cannot block or attach to the new project.
@@ -733,7 +732,7 @@ impl DawApp {
                 || self.files.export.is_running()
                 || self.audio_to_midi.is_running()
                 || self.files.pending_action.is_some()
-                || self.auto_write.session.is_some()
+                || self.auto_write.writing()
                 || self.recording.session.is_some()
                 || self.recording.is_finalizing()
                 || !self.recording.unsaved_takes.is_empty())
@@ -1208,8 +1207,7 @@ impl DawApp {
                 if self.recording.session.is_some() {
                     self.finish_recording(ui_time, false);
                 }
-                self.auto_write.session = None;
-                self.auto_write.request = None;
+                self.auto_write.discard();
                 if let Some(action) = self.files.pending_action.take() {
                     self.apply_project_action(action, ui_time);
                 }
@@ -1220,8 +1218,7 @@ impl DawApp {
                 if self.recording.session.is_some() {
                     self.finish_recording(ui_time, false);
                 }
-                self.auto_write.session = None;
-                self.auto_write.request = None;
+                self.auto_write.discard();
                 if let Some(action) = self.files.pending_action.take() {
                     self.apply_project_action(action, ui_time);
                 }
@@ -1240,7 +1237,7 @@ impl DawApp {
                 if !self.doc.dirty
                     && !self.undo.gesture_in_progress
                     && self.recording.session.is_none()
-                    && self.auto_write.session.is_none()
+                    && !self.auto_write.writing()
                     && let Some(action) = self.files.pending_action.take()
                 {
                     self.apply_project_action(action, ui_time);
@@ -3249,17 +3246,12 @@ mod tests {
     fn replace_project_clears_auto_write_transients() {
         let mut app = DawApp::new();
         let track_id = app.project.tracks[0].id;
-        app.auto_write.session = Some(crate::auto_write::AutoWriteSession {
-            track_id,
-            kind: crate::auto_write::AutoLaneKind::Volume,
-            start_tick: 0,
-            last_write_tick: 0,
-            last_value: 0.5,
-            last_call: 0.0,
-            before: app.project.clone(),
-            origin: None,
-        });
-        app.auto_write.request = Some((track_id, crate::auto_write::AutoLaneKind::Volume, 0.5));
+        app.timeline.auto_write_mode = crate::timeline::AutoWriteMode::Latch;
+        app.project.transport.playing = true;
+        app.note_auto_write(track_id, crate::auto_write::AutoLaneKind::Volume, 0.5, 0.0);
+        app.auto_write
+            .requests
+            .push((track_id, crate::auto_write::AutoLaneKind::Volume, 0.5));
         app.project.name = "Guarded song".to_owned();
         assert!(!app.doc.dirty);
 
@@ -3270,19 +3262,13 @@ mod tests {
             matches!(app.files.pending_action, Some(ProjectAction::New)),
             "New must queue behind the guard dialog"
         );
-        assert!(
-            app.auto_write.session.is_some(),
-            "session survives until a choice"
-        );
+        assert!(app.auto_write.writing(), "session survives until a choice");
         assert_eq!(app.project.name, "Guarded song");
 
         app.apply_project_guard_choice("Discard Changes", 0.1);
 
-        assert!(
-            app.auto_write.session.is_none(),
-            "stale write session cleared"
-        );
-        assert!(app.auto_write.request.is_none(), "queued write cleared");
+        assert!(!app.auto_write.writing(), "stale write session cleared");
+        assert!(app.auto_write.requests.is_empty(), "queued write cleared");
     }
     #[test]
     fn guard_save_finalizes_latch_session_into_project() {
@@ -3294,15 +3280,12 @@ mod tests {
         app.note_auto_write(track_id, crate::auto_write::AutoLaneKind::Volume, 0.5, 0.0);
         app.transport.playhead_tick = 480;
         app.note_auto_write(track_id, crate::auto_write::AutoLaneKind::Volume, 0.6, 0.01);
-        assert!(app.auto_write.session.is_some());
+        assert!(app.auto_write.writing());
         app.request_project_action(ProjectAction::New, 0.02);
         assert!(matches!(app.files.pending_action, Some(ProjectAction::New)));
         // Save finalizes the live write (thins into the lane) before saving.
         app.apply_project_guard_choice("Save", 0.03);
-        assert!(
-            app.auto_write.session.is_none(),
-            "session finalized by Save"
-        );
+        assert!(!app.auto_write.writing(), "session finalized by Save");
         let lane = &app.project.track(track_id).unwrap().volume_automation;
         assert!(lane.enabled);
         assert!(

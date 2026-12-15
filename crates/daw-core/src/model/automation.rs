@@ -12,6 +12,20 @@ pub struct AutomationPoint {
     pub curve: f32,
 }
 
+/// Live automation write mode. Persisted per track (and for the master
+/// bus) as an optional override of the global toolbar mode; modes control
+/// only writing — a lane's `enabled` flag still controls playback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AutomationMode {
+    /// Lanes play back as written; moving a control does not write.
+    #[default]
+    Read,
+    /// Write while a control is held, then glide back.
+    Touch,
+    /// Write from the first move and hold the value until stop.
+    Latch,
+}
+
 /// Breakpoint automation for one track parameter. While `enabled` (Read) and holding at
 /// least one point, the parameter follows the lane; otherwise the fader or knob rules.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

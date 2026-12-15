@@ -31,6 +31,7 @@ impl TimelineView {
             }
             let track_id = project.tracks[idx].id;
             let track_name = project.tracks[idx].name.clone();
+            let auto_override = project.tracks[idx].automation_mode;
             let muted = project.tracks[idx].muted;
             let solo = project.tracks[idx].solo;
             // Silent because another track is soloed (not muted itself).
@@ -313,6 +314,23 @@ impl TimelineView {
                                 self.collapsed_groups.insert(track_id);
                             }
                         }
+                    }
+                    if let Some(mode) = auto_override {
+                        // Per-track write-mode override (toolbar is global).
+                        let text = crate::auto_write::automation_mode_label(mode);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&text[..1])
+                                    .size(10.0)
+                                    .strong()
+                                    .color(role::AUTO_PARAM),
+                            )
+                            .selectable(false),
+                        )
+                        .on_hover_text(format!(
+                            "Automation {text} on this track (overrides the toolbar mode; \
+                             change it in the Inspector)"
+                        ));
                     }
                     ui.add(
                         egui::Label::new(egui::RichText::new(&track_name).strong().color(

@@ -423,7 +423,7 @@ impl DawApp {
                 let mut punch_region = self.project.transport.punch_region;
                 let loop_region = self.project.transport.loop_region;
                 let playhead_tick = self.transport.playhead_tick;
-                let auto_write_writing = self.auto_write.session.is_some();
+                let auto_write_writing = self.auto_write.writing();
                 let learn_badges = [
                     daw_core::MidiLearnTarget::TransportPlay,
                     daw_core::MidiLearnTarget::TransportStop,
@@ -580,7 +580,7 @@ impl DawApp {
                     self.timeline.scroll_to(tick);
                 }
                 if let Some(volume) = transport_out.master_volume_written {
-                    self.auto_write.request = Some((
+                    self.auto_write.requests.push((
                         daw_core::MASTER_BUS_ID,
                         auto_write::AutoLaneKind::Volume,
                         volume,

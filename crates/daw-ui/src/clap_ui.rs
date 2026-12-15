@@ -1222,13 +1222,14 @@ impl DawApp {
                                             };
                                             // `p.value` is still the pre-edit
                                             // value: Touch's return target.
-                                            self.auto_write.pending_origin = Some((
+                                            self.auto_write.pending_origins.push((
                                                 track_id,
                                                 kind.clone(),
                                                 normalize(p.value),
                                             ));
-                                            self.auto_write.request =
-                                                Some((track_id, kind, normalize(val)));
+                                            self.auto_write
+                                                .requests
+                                                .push((track_id, kind, normalize(val)));
                                         }
                                         resp.changed()
                                     };
@@ -1404,8 +1405,7 @@ impl DawApp {
             // While Touch/Latch writing is active the lane stays enabled
             // (the write itself drives it); switching it Off mid-gesture
             // would fight the live write.
-            let writing = self.project.transport.playing
-                && self.timeline.auto_write_mode != crate::timeline::AutoWriteMode::Read;
+            let writing = self.auto_writes_track(track_id);
             let mut switched_off = false;
             if !writing {
                 for (param_id, _) in &edited_params {

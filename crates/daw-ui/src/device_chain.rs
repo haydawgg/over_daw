@@ -324,8 +324,7 @@ impl DawApp {
     ) {
         // Frame-1 Touch/Latch must count as writing before any session
         // exists, or the lane is switched Off under the first drag.
-        let writing = self.project.transport.playing
-            && self.timeline.auto_write_mode != crate::timeline::AutoWriteMode::Read;
+        let writing = self.auto_writes_track(track_id);
         if (param_held || !edited_params.is_empty())
             && self.begin_param_gesture(crate::edit::ParamGestureKey::DeviceChain)
         {
@@ -3586,9 +3585,9 @@ mod tests {
         let (mut app, track_id) = app_with_read_param_lane();
         app.project.transport.playing = true;
         app.timeline.auto_write_mode = crate::timeline::AutoWriteMode::Touch;
-        app.auto_write.session = Some(crate::auto_write::AutoWriteSession {
+        app.note_auto_write(
             track_id,
-            kind: crate::auto_write::AutoLaneKind::Param {
+            crate::auto_write::AutoLaneKind::Param {
                 slot: 1,
                 param_id: 5,
                 min: 0.0,
@@ -3596,13 +3595,10 @@ mod tests {
                 stepped: false,
                 name: "Makeup".to_owned(),
             },
-            start_tick: 0,
-            last_write_tick: 0,
-            last_value: 0.0,
-            last_call: 0.0,
-            before: app.project.clone(),
-            origin: None,
-        });
+            0.0,
+            0.0,
+        );
+        assert!(app.auto_write.writing());
 
         app.apply_device_param_edits(track_id, &[(ClapPluginRole::Effect(0), 5, 12.0)], true);
 
@@ -3616,7 +3612,7 @@ mod tests {
         // Frame-1 Touch: no session exists yet, but mode + playing must
         // still count as writing (the lane must not switch Off under the
         // first drag).
-        app.auto_write.session = None;
+        app.auto_write.discard();
         app.apply_device_param_edits(track_id, &[(ClapPluginRole::Effect(0), 5, 12.0)], true);
         assert!(
             app.project.track(track_id).unwrap().param_automation[0]

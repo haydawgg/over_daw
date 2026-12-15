@@ -30,8 +30,7 @@ impl DawApp {
         self.flush_midi_learn_gesture();
         // A live-write session's `before` snapshot belongs to the pre-undo
         // project; abandon it instead of finishing against the undone one.
-        self.auto_write.session = None;
-        self.auto_write.request = None;
+        self.auto_write.discard();
         // A param drag in flight belongs to the pre-undo state too: abandon
         // it so the next dragged frame records a fresh snapshot instead of
         // folding into the undone gesture (which would lose its undo step).
@@ -57,8 +56,7 @@ impl DawApp {
             return;
         }
         self.flush_midi_learn_gesture();
-        self.auto_write.session = None;
-        self.auto_write.request = None;
+        self.auto_write.discard();
         self.undo.param_gesture = None;
         if let Some(next) = self.undo.history.redo(&self.project) {
             let label = daw_core::describe_change(&self.project, &next);
@@ -84,8 +82,7 @@ impl DawApp {
             return;
         }
         self.flush_midi_learn_gesture();
-        self.auto_write.session = None;
-        self.auto_write.request = None;
+        self.auto_write.discard();
         self.undo.param_gesture = None;
         if steps < 0 {
             self.snapshot_clap_states_into_project();
@@ -239,6 +236,7 @@ pub(crate) fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool
         markers,
         master_mono,
         master_volume_automation,
+        master_automation_mode,
         master_param_automation,
         midi_mappings,
         device_comparisons: _, // Session-only A/B scratch slots.
@@ -258,6 +256,7 @@ pub(crate) fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool
         || *master_effects != b.master_effects
         || *master_mono != b.master_mono
         || *master_volume_automation != b.master_volume_automation
+        || *master_automation_mode != b.master_automation_mode
         || *master_param_automation != b.master_param_automation
         || *midi_mappings != b.midi_mappings
         || *markers != b.markers

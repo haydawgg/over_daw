@@ -79,6 +79,7 @@ fn strip_for_template(track: &mut Track) {
     track.frozen = None;
     track.output_bus = None;
     track.hardware_output = None;
+    track.automation_mode = None;
     track.sends.clear();
     track.send_automation.clear();
     track.volume_automation = AutomationLane::default();

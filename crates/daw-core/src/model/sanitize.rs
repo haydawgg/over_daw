@@ -875,6 +875,7 @@ fn fallback_instrument_track(id: u64) -> Track {
         kind: TrackKind::Instrument,
         output_bus: None,
         hardware_output: None,
+        automation_mode: None,
         sends: Vec::new(),
         send_automation: Vec::new(),
         color: Some(0),

@@ -24,28 +24,130 @@ pub(crate) enum AutoLaneKind {
     },
 }
 
-/// One in-progress live-write gesture.
+/// Short label for a write mode.
+pub(crate) const fn automation_mode_label(mode: crate::timeline::AutoWriteMode) -> &'static str {
+    use crate::timeline::AutoWriteMode;
+    match mode {
+        AutoWriteMode::Read => "Read",
+        AutoWriteMode::Touch => "Touch",
+        AutoWriteMode::Latch => "Latch",
+    }
+}
+
+/// Per-track (or master) write-mode picker: "Global" follows the toolbar
+/// mode, or the track overrides it. Returns whether the choice changed.
+pub(crate) fn automation_mode_picker(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    mode: &mut Option<crate::timeline::AutoWriteMode>,
+    global: crate::timeline::AutoWriteMode,
+) -> bool {
+    use crate::timeline::AutoWriteMode;
+    let selected = match *mode {
+        None => format!("Global ({})", automation_mode_label(global)),
+        Some(mode) => automation_mode_label(mode).to_owned(),
+    };
+    let mut changed = false;
+    egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(selected)
+        .width(120.0)
+        .show_ui(ui, |ui| {
+            for (value, label) in [
+                (None, format!("Global ({})", automation_mode_label(global))),
+                (Some(AutoWriteMode::Read), "Read".to_owned()),
+                (Some(AutoWriteMode::Touch), "Touch".to_owned()),
+                (Some(AutoWriteMode::Latch), "Latch".to_owned()),
+            ] {
+                if ui.selectable_label(*mode == value, label).clicked() && *mode != value {
+                    *mode = value;
+                    changed = true;
+                }
+            }
+        })
+        .response
+        .on_hover_text(
+            "Live automation write mode for this track. Global follows the toolbar \
+             mode; Read never writes, Touch writes while held, Latch holds until stop.",
+        );
+    changed
+}
+
+/// One in-progress live-write gesture on a single lane. Several sessions
+/// (one per `(track, lane)`) can write at once; they share the batch's
+/// pre-gesture project snapshot for a single undo step.
 #[derive(Debug, Clone)]
 pub(crate) struct AutoWriteSession {
     pub(crate) track_id: u64,
     pub(crate) kind: AutoLaneKind,
+    /// Effective write mode (Touch/Latch) the lane started under; a mode
+    /// change mid-gesture finalizes the lane.
+    pub(crate) mode: crate::timeline::AutoWriteMode,
     pub(crate) start_tick: u64,
     pub(crate) last_write_tick: u64,
     pub(crate) last_value: f32,
+    /// UI time of the last write into this lane (control or heartbeat).
     pub(crate) last_call: f64,
-    /// Project as it was before the gesture, for one undo step on finish.
-    pub(crate) before: Project,
+    /// UI time the control itself last moved (heartbeats excluded).
+    pub(crate) last_input: f64,
+    /// Driven by a hardware controller (MIDI Learn) rather than the mouse:
+    /// a Touch session stays held while its own CCs keep arriving.
+    pub(crate) controller: bool,
+    /// This lane as it was before the gesture (`None`: no lane existed).
+    pub(crate) before_lane: Option<AutomationLane>,
+    /// The control's static (un-automated) value before the gesture, for
+    /// volume / pan / sends. `None` for plug-in parameters (see `origin`).
+    pub(crate) before_static: Option<f32>,
     /// Normalized value the control had before the gesture, when the
     /// caller knows it (plug-in parameters have no project field to read
     /// it back from). Touch returns here when no lane existed.
     pub(crate) origin: Option<f32>,
 }
 
+/// How long a hardware controller counts as "still touching" its control
+/// after its last CC (matches the MIDI Learn gesture window).
+const CONTROLLER_HOLD_SECS: f64 = 0.3;
+
+impl AutoWriteSession {
+    fn matches(&self, track_id: u64, kind: &AutoLaneKind) -> bool {
+        self.track_id == track_id && self.kind == *kind
+    }
+
+    /// Whether the control behind this session is still being touched.
+    fn held(&self, pointer_down: bool, ui_time: f64) -> bool {
+        if self.controller {
+            ui_time - self.last_input <= CONTROLLER_HOLD_SECS
+        } else {
+            pointer_down
+        }
+    }
+}
+
 impl DawApp {
+    /// The write mode in force for `track_id` (or the master bus): its own
+    /// override when set, otherwise the global toolbar mode.
+    pub(crate) fn effective_auto_mode(&self, track_id: u64) -> crate::timeline::AutoWriteMode {
+        let local = if track_id == daw_core::MASTER_BUS_ID {
+            self.project.master_automation_mode
+        } else {
+            self.project
+                .track(track_id)
+                .and_then(|track| track.automation_mode)
+        };
+        local.unwrap_or(self.timeline.auto_write_mode)
+    }
+
+    /// Whether moving one of `track_id`'s controls right now writes
+    /// automation (playing, and its effective mode is Touch or Latch).
+    pub(crate) fn auto_writes_track(&self, track_id: u64) -> bool {
+        self.project.transport.playing
+            && self.effective_auto_mode(track_id) != crate::timeline::AutoWriteMode::Read
+    }
+
     /// Records one live automation point at the playhead (called from slider
     /// drags while playing in Touch/Latch mode). Rewrites the segment since
     /// the last write, enables the lane, and pushes updated sequence data
     /// throttled to ~20 Hz.
+    #[cfg(test)]
     pub(crate) fn note_auto_write(
         &mut self,
         track_id: u64,
@@ -56,9 +158,23 @@ impl DawApp {
         self.note_auto_write_with_snapshot(track_id, kind, value, ui_time, None);
     }
 
-    /// Like [`Self::note_auto_write`] but the session's `before` snapshot is
-    /// the caller-supplied pre-widget project (captured before the fader /
-    /// knob mutation), so Touch return ramps target the pre-drag value.
+    /// Like [`Self::note_auto_write`] for a hardware controller (MIDI Learn):
+    /// its Touch session stays held while CCs keep arriving, independently
+    /// of the mouse and of other lanes being written at the same time.
+    pub(crate) fn note_auto_write_from_controller(
+        &mut self,
+        track_id: u64,
+        kind: AutoLaneKind,
+        value: f32,
+        ui_time: f64,
+    ) {
+        self.note_auto_write_inner(track_id, kind, value, ui_time, None, true, true);
+    }
+
+    /// Like [`Self::note_auto_write`] but a new session's pre-gesture state
+    /// comes from the caller-supplied pre-widget project (captured before
+    /// the fader / knob mutation), so Touch return ramps target the
+    /// pre-drag value.
     pub(crate) fn note_auto_write_with_snapshot(
         &mut self,
         track_id: u64,
@@ -67,46 +183,88 @@ impl DawApp {
         ui_time: f64,
         before_snapshot: Option<Project>,
     ) {
+        self.note_auto_write_inner(track_id, kind, value, ui_time, before_snapshot, false, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn note_auto_write_inner(
+        &mut self,
+        track_id: u64,
+        kind: AutoLaneKind,
+        value: f32,
+        ui_time: f64,
+        before_snapshot: Option<Project>,
+        controller: bool,
+        from_input: bool,
+    ) {
         use crate::timeline::AutoWriteMode;
 
-        if self.timeline.auto_write_mode == AutoWriteMode::Read || !self.project.transport.playing {
+        if !self.project.transport.playing {
             self.finish_auto_write(ui_time);
             return;
         }
-        let tick = self.transport.playhead_tick;
-        let restart = !self
+        let mode = self.effective_auto_mode(track_id);
+        let mut existing = self
             .auto_write
-            .session
-            .as_ref()
-            .is_some_and(|session| session.track_id == track_id && session.kind == kind);
-        if restart {
-            self.finish_auto_write(ui_time);
+            .sessions
+            .iter()
+            .position(|session| session.matches(track_id, &kind));
+        if let Some(index) = existing
+            && self.auto_write.sessions[index].mode != mode
+        {
+            // The lane's mode changed mid-gesture: close what was written.
+            self.finish_auto_write_session(index, false);
+            existing = None;
+        }
+        if mode == AutoWriteMode::Read {
+            return;
+        }
+        let tick = self.transport.playhead_tick;
+        let restart = existing.is_none();
+        let index = if let Some(index) = existing {
+            index
+        } else {
             let origin = self
                 .auto_write
-                .pending_origin
-                .take()
-                .filter(|(origin_track, origin_kind, _)| {
+                .pending_origins
+                .iter()
+                .position(|(origin_track, origin_kind, _)| {
                     *origin_track == track_id && *origin_kind == kind
                 })
-                .map(|(_, _, value)| value);
-            self.auto_write.session = Some(AutoWriteSession {
+                .map(|at| self.auto_write.pending_origins.remove(at).2);
+            // The first lane of a batch snapshots the project once for the
+            // batch's single undo step; later lanes only copy their own
+            // lane and static value (no further whole-project clones).
+            let snapshot = before_snapshot.unwrap_or_else(|| self.project.clone());
+            let before_lane = Self::auto_lane_ref(&snapshot, track_id, &kind).cloned();
+            let before_static = Self::auto_static_value(&snapshot, track_id, &kind);
+            if self.auto_write.batch_before.is_none() {
+                self.auto_write.batch_before = Some(snapshot);
+                self.auto_write.batch_changed = false;
+            }
+            self.auto_write.sessions.push(AutoWriteSession {
                 track_id,
                 kind: kind.clone(),
+                mode,
                 start_tick: tick,
                 last_write_tick: tick,
                 last_value: value,
                 last_call: ui_time,
-                before: before_snapshot.unwrap_or_else(|| self.project.clone()),
+                last_input: ui_time,
+                controller,
+                before_lane,
+                before_static,
                 origin,
             });
-        }
+            self.auto_write.sessions.len() - 1
+        };
         // A backward playhead jump (loop wrap or seek) closes the current
         // write span cleanly: the finished span is thinned in place below
         // and a new span starts at the jump target, instead of one
         // segment stretching across the discontinuity.
         let mut split_span: Option<(u64, u64)> = None;
         let (from, to) = {
-            let session = self.auto_write.session.as_mut().expect("session just set");
+            let session = &mut self.auto_write.sessions[index];
             if tick < session.last_write_tick {
                 split_span = Some((session.start_tick, session.last_write_tick));
                 session.start_tick = tick;
@@ -121,17 +279,10 @@ impl DawApp {
         // to be cleared. Without it the first written value would play
         // from the last earlier point (or the song start) instead.
         let pre_anchor = if (restart || split_span.is_some()) && tick > 0 {
-            let session = self.auto_write.session.as_ref().expect("session just set");
+            let session = &self.auto_write.sessions[index];
             Some((
                 tick - 1,
-                Self::auto_underlying_value(
-                    &session.before,
-                    track_id,
-                    &kind,
-                    session.origin,
-                    tick - 1,
-                    value,
-                ),
+                Self::auto_underlying_value(session, tick - 1, value),
             ))
         } else {
             None
@@ -141,7 +292,7 @@ impl DawApp {
                 // A switched-off lane was not playing: the control's static
                 // value was. Writing into it starts fresh instead of
                 // silently re-enabling stale points around the new ones
-                // (undoable: the session's `before` keeps them).
+                // (undoable: the session's `before_lane` keeps them).
                 lane.points.clear();
             }
             if let Some((lo, hi)) = split_span {
@@ -154,91 +305,103 @@ impl DawApp {
             lane.points.retain(|p| p.tick <= from || p.tick > to);
             lane.insert_point(tick, value);
         }
-        if let Some(session) = &mut self.auto_write.session {
-            session.last_write_tick = tick;
-            session.last_value = value;
-            session.last_call = ui_time;
+        let session = &mut self.auto_write.sessions[index];
+        session.last_write_tick = tick;
+        session.last_value = value;
+        session.last_call = ui_time;
+        if from_input {
+            session.last_input = ui_time;
+            session.controller = controller;
         }
-        // An origin is only meaningful for the write it was queued with.
-        self.auto_write.pending_origin = None;
+        // An origin is only meaningful for the write it was queued with:
+        // keep only those whose own write is still queued this frame.
+        let requests = &self.auto_write.requests;
+        self.auto_write
+            .pending_origins
+            .retain(|(t, k, _)| requests.iter().any(|(rt, rk, _)| rt == t && rk == k));
         if ui_time - self.auto_write.last_sync >= 0.05 {
             self.auto_write.last_sync = ui_time;
             self.sync_sequence_to_engine();
         }
     }
 
-    /// Per-frame housekeeping: Touch finishes on pointer release (with a
-    /// return ramp), Latch keeps writing the held value until playback
-    /// stops, and any session finalizes when the transport stops.
-    /// `control_held` is whether the pointer is currently down: while a
-    /// Touch control is held still, widgets stop emitting `changed()`
-    /// events, so the heartbeat here refreshes `last_call` and keeps
-    /// writing the held value at the playhead instead of letting the
-    /// session time out mid-drag.
-    pub(crate) fn poll_auto_write(&mut self, ui_time: f64, control_held: bool) {
+    /// Drains live-write requests queued by widgets this frame, in order.
+    pub(crate) fn drain_auto_write_requests(&mut self, ui_time: f64, snapshot: Option<&Project>) {
+        while !self.auto_write.requests.is_empty() {
+            let (track_id, kind, value) = self.auto_write.requests.remove(0);
+            self.note_auto_write_with_snapshot(track_id, kind, value, ui_time, snapshot.cloned());
+        }
+        // Origins whose write never arrived (mode Read, stopped) are stale.
+        self.auto_write.pending_origins.clear();
+    }
+
+    /// Per-frame housekeeping for every active lane: Touch finishes a lane
+    /// on release (with a return ramp), Latch keeps writing the held value
+    /// until playback stops, and everything finalizes when the transport
+    /// stops. `pointer_down` is whether the mouse is down: while a Touch
+    /// control is held still, widgets stop emitting `changed()` events, so
+    /// the heartbeat here keeps writing the held value at the playhead
+    /// instead of letting the session time out mid-drag. Hardware
+    /// controller sessions are held while their own CCs keep arriving.
+    pub(crate) fn poll_auto_write(&mut self, ui_time: f64, pointer_down: bool) {
         use crate::timeline::AutoWriteMode;
 
-        let Some(session) = self.auto_write.session.as_ref() else {
+        if self.auto_write.sessions.is_empty() {
             return;
-        };
-        if !self.project.transport.playing || self.timeline.auto_write_mode == AutoWriteMode::Read {
+        }
+        if !self.project.transport.playing {
             self.finish_auto_write(ui_time);
             return;
         }
-        if self.timeline.auto_write_mode == AutoWriteMode::Touch {
-            if control_held {
-                if self.transport.playhead_tick == session.last_write_tick {
-                    if let Some(active) = &mut self.auto_write.session {
-                        active.last_call = ui_time;
-                    }
-                } else {
-                    let (track_id, kind, value) =
-                        (session.track_id, session.kind.clone(), session.last_value);
-                    self.note_auto_write(track_id, kind, value, ui_time);
-                }
-                return;
+        let mut index = 0;
+        while index < self.auto_write.sessions.len() {
+            let session = &self.auto_write.sessions[index];
+            let (track_id, kind, value) =
+                (session.track_id, session.kind.clone(), session.last_value);
+            let mode = self.effective_auto_mode(track_id);
+            if mode != session.mode {
+                // Switched (globally or on this track): finalize plainly.
+                self.finish_auto_write_session(index, false);
+                continue;
             }
-            // Released: finalize now, no arbitrary 50 ms grace period.
-            self.finish_auto_write_touch(ui_time);
-            return;
-        }
-        if ui_time - session.last_call < 0.05 {
-            return;
-        }
-        match self.timeline.auto_write_mode {
-            AutoWriteMode::Read => self.finish_auto_write(ui_time),
-            AutoWriteMode::Touch => self.finish_auto_write_touch(ui_time),
-            AutoWriteMode::Latch => {
-                let (track_id, kind, value) =
-                    (session.track_id, session.kind.clone(), session.last_value);
-                self.note_auto_write(track_id, kind, value, ui_time);
+            let touch = mode == AutoWriteMode::Touch;
+            let held = session.held(pointer_down, ui_time);
+            let due = ui_time - session.last_call >= 0.05;
+            let at_playhead = self.transport.playhead_tick == session.last_write_tick;
+            let controller = session.controller;
+            if touch && !held {
+                // Released: finalize this lane now, no grace period.
+                self.finish_auto_write_session(index, true);
+                continue;
             }
+            if touch && at_playhead {
+                self.auto_write.sessions[index].last_call = ui_time;
+            } else if touch || due {
+                // Touch held still, or Latch heartbeat: keep writing the
+                // held value at the playhead.
+                self.note_auto_write_inner(track_id, kind, value, ui_time, None, controller, false);
+            }
+            index += 1;
         }
     }
 
-    /// Whether the control driving a live write is still being touched: the
-    /// mouse is down, or a hardware controller is mid-sweep (a learned CC
-    /// arrived within the MIDI Learn gesture window, ~300 ms). Without the
-    /// second half every CC would end the Touch session immediately and the
-    /// next one would restart it from the already-moved value — Latch.
-    pub(crate) fn auto_write_control_held(&self, pointer_down: bool) -> bool {
-        pointer_down || self.midi_learn.gesture_last.is_some()
-    }
-
-    /// Finalizes the session plainly (mode switch, track switch, stop).
+    /// Finalizes every active lane plainly (mode switch, stop, save) and
+    /// commits the batch as one undo step.
     pub(crate) fn finish_auto_write(&mut self, _ui_time: f64) {
-        self.finish_auto_write_inner(false);
+        while !self.auto_write.sessions.is_empty() {
+            let last = self.auto_write.sessions.len() - 1;
+            self.finish_auto_write_session(last, false);
+        }
     }
 
-    /// Touch release: ramp back to the underlying lane value, then thin.
-    fn finish_auto_write_touch(&mut self, _ui_time: f64) {
-        self.finish_auto_write_inner(true);
-    }
-
-    fn finish_auto_write_inner(&mut self, touch_release: bool) {
-        let Some(session) = self.auto_write.session.take() else {
+    /// Finalizes one lane (Touch release ramps back to the underlying lane
+    /// value first). The batch's single undo step is committed when its
+    /// last lane finishes.
+    fn finish_auto_write_session(&mut self, index: usize, touch_release: bool) {
+        if index >= self.auto_write.sessions.len() {
             return;
-        };
+        }
+        let session = self.auto_write.sessions.remove(index);
         // Where the Touch return lands: `touch_return_ms` after the last
         // written point (at least one tick).
         let return_tick = if touch_release {
@@ -253,22 +416,17 @@ impl DawApp {
         };
         // A disabled lane did not sound before the touch: return to the
         // control's static value, as if there were no lane.
-        let had_points = Self::auto_lane_ref(&session.before, session.track_id, &session.kind)
+        let had_points = session
+            .before_lane
+            .as_ref()
             .filter(|lane| lane.enabled)
             .is_some_and(|lane| !lane.points.is_empty());
         if touch_release {
             // Underlying value: what the pre-gesture lane sounded where the
-            // return lands (evaluated on the session's `before` snapshot,
-            // so written points never pollute the ramp target), or the
+            // return lands (evaluated on the session's `before_lane`, so
+            // written points never pollute the ramp target), or the
             // control's pre-gesture value when there was no automation.
-            let underlying = Self::auto_underlying_value(
-                &session.before,
-                session.track_id,
-                &session.kind,
-                session.origin,
-                return_tick,
-                session.last_value,
-            );
+            let underlying = Self::auto_underlying_value(&session, return_tick, session.last_value);
             if let Some(lane) =
                 Self::auto_lane_mut(&mut self.project, session.track_id, &session.kind)
             {
@@ -284,19 +442,15 @@ impl DawApp {
                 }
             }
         }
-        let Some(lane) = Self::auto_lane_mut(&mut self.project, session.track_id, &session.kind)
-        else {
-            return;
-        };
-        // Thin only what was written: the last held value is the
-        // segment's endpoint, so the Touch return (outside it) can never
-        // thin it away and turn the hold into an early ramp.
-        Self::thin_auto_segment(lane, session.start_tick, session.last_write_tick);
-        // One undo step + dirty tracking for the whole gesture, when the
-        // lane actually changed (points and/or enabled state).
-        let before_lane = Self::auto_lane_ref(&session.before, session.track_id, &session.kind);
+        if let Some(lane) = Self::auto_lane_mut(&mut self.project, session.track_id, &session.kind)
+        {
+            // Thin only what was written: the last held value is the
+            // segment's endpoint, so the Touch return (outside it) can never
+            // thin it away and turn the hold into an early ramp.
+            Self::thin_auto_segment(lane, session.start_tick, session.last_write_tick);
+        }
         let lane_changed = match (
-            before_lane,
+            session.before_lane.as_ref(),
             Self::auto_lane_ref(&self.project, session.track_id, &session.kind),
         ) {
             (Some(before), Some(after)) => {
@@ -306,48 +460,63 @@ impl DawApp {
             (Some(_), None) => true,
             (None, None) => false,
         };
-        if lane_changed {
-            // The slider drag that drove this write may also have a
-            // coalesced gesture entry pending; cancel it so the frame
-            // commit does not record a second, slightly different step.
-            self.undo.history.cancel_gesture();
-            self.undo.gesture_in_progress = false;
-            self.commit_session_edit(&session.before, crate::edit::Sync::SEQUENCE);
-        } else {
+        self.auto_write.batch_changed |= lane_changed;
+        if !self.auto_write.sessions.is_empty() {
+            // Other lanes are still writing: the batch commits once, with
+            // the last of them.
             self.sync_sequence_to_engine();
+            return;
+        }
+        let before = self.auto_write.batch_before.take();
+        let changed = std::mem::take(&mut self.auto_write.batch_changed);
+        match before {
+            Some(before) if changed => {
+                // The slider drag that drove this write may also have a
+                // coalesced gesture entry pending; cancel it so the frame
+                // commit does not record a second, slightly different step.
+                self.undo.history.cancel_gesture();
+                self.undo.gesture_in_progress = false;
+                self.commit_session_edit(&before, crate::edit::Sync::SEQUENCE);
+            }
+            _ => self.sync_sequence_to_engine(),
         }
     }
 
-    /// The value a lane sounded at `at_tick` before a write gesture: the
+    /// The value a lane sounded at `at_tick` before its write gesture: the
     /// pre-gesture lane's value there when it was enabled, otherwise the
     /// control's static pre-gesture value (plug-in parameters: the
     /// queued origin, falling back to `fallback` when unknown).
-    fn auto_underlying_value(
-        before: &Project,
-        track_id: u64,
-        kind: &AutoLaneKind,
-        origin: Option<f32>,
-        at_tick: u64,
-        fallback: f32,
-    ) -> f32 {
-        let before_points = Self::auto_lane_ref(before, track_id, kind)
+    fn auto_underlying_value(session: &AutoWriteSession, at_tick: u64, fallback: f32) -> f32 {
+        let before_points = session
+            .before_lane
+            .as_ref()
             .filter(|lane| lane.enabled)
             .map(|lane| lane.points.as_slice())
             .unwrap_or_default();
         if let Some(value) = daw_core::automation_value(before_points, at_tick) {
             return value;
         }
+        // Plug-in parameters: back to where the knob was before it was
+        // touched. Only when that is unknown does Touch fall back to
+        // holding the last value.
+        session.before_static.or(session.origin).unwrap_or(fallback)
+    }
+
+    /// Static (un-automated) control value in `project`, for lanes whose
+    /// control lives in the project model.
+    fn auto_static_value(project: &Project, track_id: u64, kind: &AutoLaneKind) -> Option<f32> {
         match kind {
-            AutoLaneKind::Volume if track_id == daw_core::MASTER_BUS_ID => before.master_volume,
-            AutoLaneKind::Volume => before.track(track_id).map_or(0.8, |t| t.volume),
-            AutoLaneKind::Pan => before.track(track_id).map_or(0.0, |t| t.pan),
-            AutoLaneKind::Send { return_id } => before
-                .track(track_id)
-                .map_or(0.0, |t| t.send_level(*return_id)),
-            // Plug-in parameters: back to where the knob was before it
-            // was touched. Only when that is unknown does Touch fall
-            // back to holding the last value.
-            AutoLaneKind::Param { .. } => origin.unwrap_or(fallback),
+            AutoLaneKind::Volume if track_id == daw_core::MASTER_BUS_ID => {
+                Some(project.master_volume)
+            }
+            AutoLaneKind::Volume => Some(project.track(track_id).map_or(0.8, |t| t.volume)),
+            AutoLaneKind::Pan => Some(project.track(track_id).map_or(0.0, |t| t.pan)),
+            AutoLaneKind::Send { return_id } => Some(
+                project
+                    .track(track_id)
+                    .map_or(0.0, |t| t.send_level(*return_id)),
+            ),
+            AutoLaneKind::Param { .. } => None,
         }
     }
 
@@ -523,7 +692,7 @@ mod tests {
         app.note_auto_write(track, AutoLaneKind::Volume, 0.8, 0.02);
         // Released: poll finishes with a return ramp to the underlying value.
         app.poll_auto_write(0.2, false);
-        assert!(app.auto_write.session.is_none());
+        assert!(!app.auto_write.writing());
         let lane = &app.project.track(track).unwrap().volume_automation;
         assert!(lane.enabled);
         let ticks: Vec<u64> = lane.points.iter().map(|p| p.tick).collect();
@@ -615,7 +784,7 @@ mod tests {
         // Slider released, playback continues: poll keeps writing the held value.
         app.transport.playhead_tick = 960;
         app.poll_auto_write(0.1, false);
-        assert!(app.auto_write.session.is_some(), "latch session persists");
+        assert!(app.auto_write.writing(), "latch session persists");
         let lane = &app.project.track(track).unwrap().pan_automation;
         assert!(
             lane.points
@@ -625,7 +794,7 @@ mod tests {
         // Stopping finalizes (thins) and clears the session.
         app.project.transport.playing = false;
         app.poll_auto_write(0.2, false);
-        assert!(app.auto_write.session.is_none());
+        assert!(!app.auto_write.writing());
     }
     #[test]
     fn touch_held_still_does_not_finish_until_release() {
@@ -639,7 +808,7 @@ mod tests {
             app.transport.playhead_tick = step * 480;
             app.poll_auto_write(0.05 * step as f64, true);
             assert!(
-                app.auto_write.session.is_some(),
+                app.auto_write.writing(),
                 "held Touch session finished early at step {step}"
             );
         }
@@ -656,10 +825,7 @@ mod tests {
         );
         // Release finalizes immediately (next poll, no 50 ms wait).
         app.poll_auto_write(0.26, false);
-        assert!(
-            app.auto_write.session.is_none(),
-            "release finalizes the session"
-        );
+        assert!(!app.auto_write.writing(), "release finalizes the session");
         let lane = &app.project.track(track).unwrap().volume_automation;
         assert!(
             lane.points.iter().any(|p| p.tick == 2_401),
@@ -688,10 +854,12 @@ mod tests {
             ..Default::default()
         }];
         // The knob sat at 0.3 (no automation) and is dragged to 0.9.
-        app.auto_write.pending_origin = Some((track, param_kind(), 0.3));
+        app.auto_write
+            .pending_origins
+            .push((track, param_kind(), 0.3));
         app.transport.playhead_tick = 960;
         app.note_auto_write(track, param_kind(), 0.6, 0.0);
-        assert!(app.auto_write.pending_origin.is_none(), "origin consumed");
+        assert!(app.auto_write.pending_origins.is_empty(), "origin consumed");
         app.transport.playhead_tick = 1_440;
         app.note_auto_write(track, param_kind(), 0.9, 0.01);
         app.poll_auto_write(0.2, false);
@@ -734,11 +902,13 @@ mod tests {
     #[test]
     fn stale_origin_is_not_applied_to_a_different_write() {
         let (mut app, track) = playing_app(AutoWriteMode::Touch);
-        app.auto_write.pending_origin = Some((track, param_kind(), 0.3));
+        app.auto_write
+            .pending_origins
+            .push((track, param_kind(), 0.3));
         app.transport.playhead_tick = 0;
         app.note_auto_write(track, AutoLaneKind::Pan, 0.5, 0.0);
-        assert!(app.auto_write.pending_origin.is_none());
-        assert_eq!(app.auto_write.session.as_ref().unwrap().origin, None);
+        assert!(app.auto_write.pending_origins.is_empty());
+        assert_eq!(app.auto_write.sessions[0].origin, None);
     }
 
     #[test]
@@ -819,7 +989,7 @@ mod tests {
         app.note_auto_write(track, AutoLaneKind::Volume, 0.6, 0.01);
         app.project.transport.playing = false;
         app.poll_auto_write(0.2, false);
-        assert!(app.auto_write.session.is_none());
+        assert!(!app.auto_write.writing());
         let lane = &app.project.track(track).unwrap().volume_automation;
         assert_eq!(
             daw_core::automation_value(&lane.points, 0),
@@ -888,8 +1058,7 @@ mod tests {
         app.transport.playhead_tick = 240;
         app.note_auto_write(track, AutoLaneKind::Volume, 0.7, 0.02);
         assert_eq!(
-            app.auto_write.session.as_ref().unwrap().start_tick,
-            240,
+            app.auto_write.sessions[0].start_tick, 240,
             "a new span starts at the jump target"
         );
         let lane = &app.project.track(track).unwrap().volume_automation;
@@ -905,5 +1074,264 @@ mod tests {
             "the closed previous span keeps its endpoint"
         );
         assert_eq!(daw_core::automation_value(&lane.points, 240), Some(0.7));
+    }
+
+    #[test]
+    fn latch_writes_two_lanes_at_once_and_commits_one_undo_step() {
+        let (mut app, track) = playing_app(AutoWriteMode::Latch);
+        let before = app.project.clone();
+        app.transport.playhead_tick = 0;
+        app.note_auto_write(track, AutoLaneKind::Volume, 0.4, 0.0);
+        app.transport.playhead_tick = 240;
+        app.note_auto_write(track, AutoLaneKind::Pan, -0.5, 0.01);
+        assert_eq!(app.auto_write.sessions.len(), 2, "second lane joins");
+        app.transport.playhead_tick = 480;
+        app.note_auto_write(track, AutoLaneKind::Volume, 0.6, 0.02);
+        // Both lanes keep writing their held values after release.
+        app.transport.playhead_tick = 960;
+        app.poll_auto_write(0.2, false);
+        assert_eq!(app.auto_write.sessions.len(), 2);
+        let t = app.project.track(track).unwrap();
+        assert_eq!(
+            daw_core::automation_value(&t.volume_automation.points, 960),
+            Some(0.6)
+        );
+        assert_eq!(
+            daw_core::automation_value(&t.pan_automation.points, 960),
+            Some(-0.5)
+        );
+        // Stop: both finalize and commit exactly one undo step.
+        app.project.transport.playing = false;
+        app.poll_auto_write(0.3, false);
+        assert!(!app.auto_write.writing());
+        assert_eq!(app.undo.history.undo_len(), 1);
+        let restored = app.undo.history.undo(&app.project).unwrap();
+        let t = restored.track(track).unwrap();
+        let b = before.track(track).unwrap();
+        assert_eq!(t.volume_automation, b.volume_automation);
+        assert_eq!(t.pan_automation, b.pan_automation);
+    }
+
+    #[test]
+    fn touch_releases_each_lane_independently() {
+        let (mut app, track) = playing_app(AutoWriteMode::Touch);
+        let static_volume = app.project.track(track).unwrap().volume;
+        let static_pan = app.project.track(track).unwrap().pan;
+        // Mouse rides the fader while a hardware knob sweeps pan.
+        app.transport.playhead_tick = 0;
+        app.note_auto_write(track, AutoLaneKind::Volume, 0.3, 0.0);
+        app.note_auto_write_from_controller(track, AutoLaneKind::Pan, 0.7, 0.0);
+        app.transport.playhead_tick = 480;
+        app.note_auto_write_from_controller(track, AutoLaneKind::Pan, 0.9, 0.1);
+        app.poll_auto_write(0.1, true);
+        assert_eq!(app.auto_write.sessions.len(), 2);
+        // Mouse released; the knob is still moving: only volume returns.
+        app.transport.playhead_tick = 720;
+        app.note_auto_write_from_controller(track, AutoLaneKind::Pan, 0.8, 0.2);
+        app.poll_auto_write(0.2, false);
+        assert_eq!(app.auto_write.sessions.len(), 1);
+        assert_eq!(app.auto_write.sessions[0].kind, AutoLaneKind::Pan);
+        assert_eq!(app.undo.history.undo_len(), 0, "batch still open");
+        let t = app.project.track(track).unwrap();
+        assert_eq!(
+            daw_core::automation_value(&t.volume_automation.points, 50_000),
+            Some(static_volume),
+            "volume returned on release"
+        );
+        // Knob idle past the hold window: pan returns too, one undo step.
+        app.transport.playhead_tick = 960;
+        app.poll_auto_write(0.6, false);
+        assert!(!app.auto_write.writing());
+        assert_eq!(app.undo.history.undo_len(), 1);
+        let t = app.project.track(track).unwrap();
+        assert_eq!(
+            daw_core::automation_value(&t.pan_automation.points, 480),
+            Some(0.9)
+        );
+        assert_eq!(
+            daw_core::automation_value(&t.pan_automation.points, 50_000),
+            Some(static_pan)
+        );
+        let restored = app.undo.history.undo(&app.project).unwrap();
+        let t = restored.track(track).unwrap();
+        assert!(t.volume_automation.points.is_empty() && t.pan_automation.points.is_empty());
+    }
+
+    #[test]
+    fn retouching_a_lane_inside_a_batch_returns_to_its_own_written_value() {
+        // Lane A is still held while lane B is touched twice: B's second
+        // touch must ramp back to what B's first touch wrote, not to the
+        // pre-batch value.
+        let (mut app, track) = playing_app(AutoWriteMode::Touch);
+        app.transport.playhead_tick = 0;
+        app.note_auto_write_from_controller(track, AutoLaneKind::Volume, 0.2, 0.0);
+        app.note_auto_write(track, AutoLaneKind::Pan, 0.5, 0.0);
+        app.transport.playhead_tick = 4_000;
+        app.note_auto_write(track, AutoLaneKind::Pan, 0.5, 0.05);
+        app.note_auto_write_from_controller(track, AutoLaneKind::Volume, 0.2, 0.05);
+        app.poll_auto_write(0.06, false); // pan released, volume held
+        app.transport.playhead_tick = 1_000;
+        app.note_auto_write(track, AutoLaneKind::Pan, -0.5, 0.1);
+        app.note_auto_write_from_controller(track, AutoLaneKind::Volume, 0.2, 0.1);
+        app.poll_auto_write(0.11, false);
+        let pan = &app.project.track(track).unwrap().pan_automation;
+        assert_eq!(daw_core::automation_value(&pan.points, 1_000), Some(-0.5));
+        let after = daw_core::automation_value(&pan.points, 3_000).unwrap();
+        assert!((after - 0.5).abs() < 1e-6, "{after}: {:?}", pan.points);
+        app.finish_auto_write(0.2);
+        assert_eq!(app.undo.history.undo_len(), 1);
+    }
+
+    #[test]
+    fn several_requests_in_one_frame_all_write_with_their_origins() {
+        let (mut app, track) = playing_app(AutoWriteMode::Touch);
+        let other = AutoLaneKind::Param {
+            slot: 1,
+            param_id: 8,
+            min: 0.0,
+            max: 1.0,
+            stepped: false,
+            name: "Res".to_owned(),
+        };
+        app.auto_write
+            .pending_origins
+            .push((track, param_kind(), 0.1));
+        app.auto_write
+            .pending_origins
+            .push((track, other.clone(), 0.2));
+        app.auto_write.requests.push((track, param_kind(), 0.7));
+        app.auto_write.requests.push((track, other.clone(), 0.8));
+        app.transport.playhead_tick = 960;
+        app.drain_auto_write_requests(0.0, None);
+        assert_eq!(app.auto_write.sessions.len(), 2);
+        assert_eq!(app.auto_write.sessions[0].origin, Some(0.1));
+        assert_eq!(app.auto_write.sessions[1].origin, Some(0.2));
+        assert!(app.auto_write.requests.is_empty());
+        assert!(app.auto_write.pending_origins.is_empty());
+    }
+
+    #[test]
+    fn backward_seek_splits_each_lane_on_its_own() {
+        let (mut app, track) = playing_app(AutoWriteMode::Latch);
+        app.transport.playhead_tick = 480;
+        app.note_auto_write(track, AutoLaneKind::Volume, 0.5, 0.0);
+        app.transport.playhead_tick = 960;
+        app.note_auto_write(track, AutoLaneKind::Pan, 0.25, 0.01);
+        app.note_auto_write(track, AutoLaneKind::Volume, 0.6, 0.01);
+        app.transport.playhead_tick = 240;
+        app.poll_auto_write(0.2, false);
+        for session in &app.auto_write.sessions {
+            assert_eq!(session.start_tick, 240, "{:?}", session.kind);
+        }
+        let t = app.project.track(track).unwrap();
+        assert_eq!(
+            daw_core::automation_value(&t.volume_automation.points, 960),
+            Some(0.6)
+        );
+        assert_eq!(
+            daw_core::automation_value(&t.pan_automation.points, 960),
+            Some(0.25)
+        );
+        assert_eq!(
+            daw_core::automation_value(&t.volume_automation.points, 240),
+            Some(0.6)
+        );
+    }
+
+    #[test]
+    fn per_track_modes_override_the_global_mode() {
+        let (mut app, touch_track) = playing_app(AutoWriteMode::Read);
+        let read_track = app.project.add_track("Read").unwrap();
+        let latch_track = app.project.add_track("Latch").unwrap();
+        app.project.track_mut(touch_track).unwrap().automation_mode = Some(AutoWriteMode::Touch);
+        app.project.track_mut(read_track).unwrap().automation_mode = Some(AutoWriteMode::Read);
+        app.project.track_mut(latch_track).unwrap().automation_mode = Some(AutoWriteMode::Latch);
+        app.transport.playhead_tick = 0;
+        app.note_auto_write(touch_track, AutoLaneKind::Volume, 0.3, 0.0);
+        app.note_auto_write(read_track, AutoLaneKind::Volume, 0.3, 0.0);
+        app.note_auto_write(latch_track, AutoLaneKind::Volume, 0.3, 0.0);
+        let writing: Vec<_> = app
+            .auto_write
+            .sessions
+            .iter()
+            .map(|s| (s.track_id, s.mode))
+            .collect();
+        assert_eq!(
+            writing,
+            vec![
+                (touch_track, AutoWriteMode::Touch),
+                (latch_track, AutoWriteMode::Latch)
+            ]
+        );
+        assert!(app.auto_writes_track(touch_track));
+        assert!(!app.auto_writes_track(read_track));
+        // Released: Touch lane finishes, Latch keeps going.
+        app.transport.playhead_tick = 480;
+        app.poll_auto_write(0.1, false);
+        assert_eq!(app.auto_write.sessions.len(), 1);
+        assert_eq!(app.auto_write.sessions[0].track_id, latch_track);
+        assert!(
+            app.project
+                .track(read_track)
+                .unwrap()
+                .volume_automation
+                .points
+                .is_empty()
+        );
+        // A global-mode change does not disturb an overridden track.
+        app.timeline.auto_write_mode = AutoWriteMode::Touch;
+        app.poll_auto_write(0.2, false);
+        assert_eq!(app.auto_write.sessions.len(), 1);
+        // Switching the track's own mode mid-gesture finalizes its lane.
+        app.project.track_mut(latch_track).unwrap().automation_mode = Some(AutoWriteMode::Read);
+        app.poll_auto_write(0.3, false);
+        assert!(!app.auto_write.writing());
+        assert_eq!(app.undo.history.undo_len(), 1, "one step for the batch");
+    }
+
+    #[test]
+    fn master_mode_override_and_global_fallback() {
+        let (mut app, track) = playing_app(AutoWriteMode::Latch);
+        assert_eq!(app.effective_auto_mode(track), AutoWriteMode::Latch);
+        assert_eq!(
+            app.effective_auto_mode(daw_core::MASTER_BUS_ID),
+            AutoWriteMode::Latch
+        );
+        app.project.master_automation_mode = Some(AutoWriteMode::Read);
+        app.note_auto_write(daw_core::MASTER_BUS_ID, AutoLaneKind::Volume, 0.5, 0.0);
+        assert!(!app.auto_write.writing(), "master overridden to Read");
+        app.note_auto_write(track, AutoLaneKind::Volume, 0.5, 0.0);
+        assert!(app.auto_write.writing(), "tracks still follow the toolbar");
+    }
+
+    #[test]
+    fn automation_modes_persist_and_templates_reset_them() {
+        let mut project = daw_core::Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.track_mut(track).unwrap().automation_mode = Some(AutoWriteMode::Latch);
+        project.master_automation_mode = Some(AutoWriteMode::Touch);
+        let loaded = daw_core::Project::from_json(&project.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(
+            loaded.track(track).unwrap().automation_mode,
+            Some(AutoWriteMode::Latch)
+        );
+        assert_eq!(loaded.master_automation_mode, Some(AutoWriteMode::Touch));
+        // Unset modes are not written, so older files stay unchanged.
+        let plain = daw_core::Project::demo_4bar().to_json_pretty().unwrap();
+        assert!(!plain.contains("automation_mode"));
+        let template = loaded.track_template(track).unwrap();
+        let mut other = daw_core::Project::demo_4bar();
+        let added = other
+            .add_track_from_template(&template, None)
+            .expect("template adds");
+        assert_eq!(other.track(added).unwrap().automation_mode, None);
+        assert!(crate::history::projects_differ_ignoring_runtime(
+            &project,
+            &{
+                let mut p = project.clone();
+                p.master_automation_mode = None;
+                p
+            }
+        ));
     }
 }

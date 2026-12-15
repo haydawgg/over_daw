@@ -175,6 +175,7 @@ impl DawApp {
         discrete_edited: &mut bool,
     ) {
         let output_pairs = self.available_output_pairs();
+        let global_auto_mode = self.timeline.auto_write_mode;
         if let Some(track) = self.active_track_id().and_then(|id| self.project.track(id))
             && track.is_frozen()
         {
@@ -1227,6 +1228,25 @@ impl DawApp {
                         });
                         ui.add_space(2.0);
                     }
+                    theme::card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(theme::micro_heading("Automation"));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if crate::auto_write::automation_mode_picker(
+                                        ui,
+                                        format!("inspector_auto_mode_{tid}"),
+                                        &mut track.automation_mode,
+                                        global_auto_mode,
+                                    ) {
+                                        synth_discrete = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+                    ui.add_space(2.0);
                     if track.is_return()
                         && (!inspector_outputs.is_empty()
                             || track.hardware_output.is_some()
@@ -1273,8 +1293,8 @@ impl DawApp {
                 for cmd in pending_cmds {
                     self.send_command(cmd);
                 }
-                if auto_write_local.is_some() {
-                    self.auto_write.request = auto_write_local;
+                if let Some(request) = auto_write_local {
+                    self.auto_write.requests.push(request);
                 }
 
                 if toggle_tuner {

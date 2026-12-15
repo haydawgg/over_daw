@@ -256,18 +256,47 @@ impl Default for LiveKeys {
 /// Touch/Latch live automation writing.
 #[derive(Default)]
 pub(crate) struct AutoWriteState {
-    /// In-progress Touch/Latch live automation write, if any.
-    pub(crate) session: Option<auto_write::AutoWriteSession>,
+    /// In-progress Touch/Latch live automation writes, one per
+    /// `(track, lane)`; several lanes can be written at once.
+    pub(crate) sessions: Vec<auto_write::AutoWriteSession>,
+    /// Project before the first lane of the current batch started: the
+    /// whole batch commits as one undo step when its last lane finishes.
+    pub(crate) batch_before: Option<daw_core::Project>,
+    /// Whether any already-finished lane of the batch changed.
+    pub(crate) batch_changed: bool,
     /// UI time of the last throttled sequence sync from live writing.
     pub(crate) last_sync: f64,
-    /// Live-write request queued by a slider drag (applied by the app shell).
-    pub(crate) request: Option<(u64, auto_write::AutoLaneKind, f32)>,
-    /// Pre-gesture normalized value of a control whose live write is about
-    /// to start (plug-in parameters), consumed by the session it matches.
-    pub(crate) pending_origin: Option<(u64, auto_write::AutoLaneKind, f32)>,
+    /// Live-write requests queued by control drags this frame (applied by
+    /// the app shell, in order).
+    pub(crate) requests: Vec<(u64, auto_write::AutoLaneKind, f32)>,
+    /// Pre-gesture normalized values of controls whose live write is about
+    /// to start (plug-in parameters), consumed by the session they match.
+    pub(crate) pending_origins: Vec<(u64, auto_write::AutoLaneKind, f32)>,
 }
 
 impl AutoWriteState {
+    /// Whether any lane is being live-written.
+    pub(crate) fn writing(&self) -> bool {
+        !self.sessions.is_empty()
+    }
+
+    /// Whether `(track_id, kind)` is being live-written.
+    pub(crate) fn writing_lane(&self, track_id: u64, kind: &auto_write::AutoLaneKind) -> bool {
+        self.sessions
+            .iter()
+            .any(|session| session.track_id == track_id && session.kind == *kind)
+    }
+
+    /// Drops every live-write session and queued request without
+    /// committing (undo/redo, project replacement).
+    pub(crate) fn discard(&mut self) {
+        self.sessions.clear();
+        self.batch_before = None;
+        self.batch_changed = false;
+        self.requests.clear();
+        self.pending_origins.clear();
+    }
+
     /// Queues a Touch/Latch live-write for a plug-in parameter drag, mirroring
     /// the floating editor window (`clap_ui.rs`). `note_auto_write` ignores
     /// the request unless a write mode is active and the transport plays.
@@ -300,8 +329,11 @@ impl AutoWriteState {
         };
         // `info` is this frame's pre-edit snapshot: the value Touch
         // returns to when the parameter had no automation.
-        self.pending_origin = Some((track_id, kind.clone(), normalize(info.value)));
-        self.request = Some((track_id, kind, normalize(value)));
+        self.pending_origins
+            .retain(|(t, k, _)| !(*t == track_id && *k == kind));
+        self.pending_origins
+            .push((track_id, kind.clone(), normalize(info.value)));
+        self.requests.push((track_id, kind, normalize(value)));
     }
 }
 

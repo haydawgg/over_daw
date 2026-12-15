@@ -558,8 +558,7 @@ impl eframe::App for DawApp {
         self.poll_audio_stream_errors(ui_time);
         self.poll_recording(ctx, ui_time);
         let pointer_down = ctx.input(|i| i.pointer.any_down());
-        let control_held = self.auto_write_control_held(pointer_down);
-        self.poll_auto_write(ui_time, control_held);
+        self.poll_auto_write(ui_time, pointer_down);
 
         if self.midi.poll_activity(ui_time) {
             self.set_status("MIDI input overflowed; some notes were lost", true, ui_time);
@@ -661,15 +660,8 @@ impl eframe::App for DawApp {
             &mut edits.gesture,
             &mut edits.discrete,
         );
-        if let Some((tid, kind, value)) = self.auto_write.request.take() {
-            self.note_auto_write_with_snapshot(
-                tid,
-                kind,
-                value,
-                ui_time,
-                self.undo.frame_before.clone(),
-            );
-        }
+        let frame_snapshot = self.undo.frame_before.clone();
+        self.drain_auto_write_requests(ui_time, frame_snapshot.as_ref());
         self.capture_new_dialogs(&ctx);
         self.draw_sample_browser(ui, ui_time);
 
@@ -712,9 +704,7 @@ impl eframe::App for DawApp {
         self.draw_clap_editor_window(&ctx, ui_time);
         // The floating plug-in window runs after the inspector drain above;
         // drain again so Touch/Latch writes from its sliders land same-frame.
-        if let Some((tid, kind, value)) = self.auto_write.request.take() {
-            self.note_auto_write_with_snapshot(tid, kind, value, ui_time, frame_before.clone());
-        }
+        self.drain_auto_write_requests(ui_time, frame_before.as_ref());
         self.draw_shortcuts_window(&ctx);
         if self
             .capture
