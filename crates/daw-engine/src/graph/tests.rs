@@ -5264,20 +5264,28 @@ fn path_latency_computation_is_cheap_at_the_track_limit() {
         }
     }
     let (engine, _channels) = AudioEngine::from_project(48_000, &project);
-    let runs = 2_000_u32;
-    let started = std::time::Instant::now();
+    // Best of several batches: a shared CI runner's preemption only ever
+    // inflates a batch, so the fastest one reflects the real cost (a single
+    // 2,000-call mean swung between ~0.6 and ~1.75 ms on macOS runners).
+    let runs = 400_u32;
     let mut master = 0;
-    for _ in 0..runs {
-        master += std::hint::black_box(engine.mixer.path_latencies()).master;
-    }
-    let per_call = started.elapsed() / runs;
+    let per_call = (0..5)
+        .map(|_| {
+            let started = std::time::Instant::now();
+            for _ in 0..runs {
+                master += std::hint::black_box(engine.mixer.path_latencies()).master;
+            }
+            started.elapsed() / runs
+        })
+        .min()
+        .unwrap();
     println!(
         "path_latencies at {} nodes: {per_call:?} per call (master {master})",
         project.tracks.len()
     );
-    // Debug build; a 128-frame block at 48 kHz is 2.67 ms. Shared CI
-    // runners (macOS) measure ~1.05 ms at the 128-track limit, so keep a
-    // margin while still catching a complexity regression.
+    // Debug build; a 128-frame block at 48 kHz is 2.67 ms. The bound keeps
+    // headroom for slower runners while still catching a complexity
+    // regression.
     assert!(
         per_call < std::time::Duration::from_micros(1_500),
         "{per_call:?}"
