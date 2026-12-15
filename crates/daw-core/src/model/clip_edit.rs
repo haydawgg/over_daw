@@ -378,11 +378,13 @@ impl Project {
         // cycles comp with their repetitions intact.
         {
             let mut nid = self.next_id.max(1);
-            original.materialize_loop(&mut || {
+            if !original.materialize_loop(&mut || {
                 let id = nid;
                 nid = nid.saturating_add(1);
                 id
-            });
+            }) {
+                return false;
+            }
             self.next_id = nid;
         }
         let clip_start = original.start_tick;
@@ -414,14 +416,19 @@ impl Project {
         // Split into [before, rest) then [middle, after).
         let mut pieces: Vec<(Clip, u64, u64)> = Vec::new(); // (clip, local_from, local_to)
         let (head, tail) = if local_start > 0 {
-            let (l, r) = Self::split_midi_at(&mut allocate, &original, local_start);
+            let Some((l, r)) = Self::split_midi_at(&mut allocate, &original, local_start) else {
+                return false;
+            };
             pieces.push((l, 0, local_start));
             (r, local_start)
         } else {
             (original.clone(), 0)
         };
         let middle_id = if local_end < original.length_ticks {
-            let (mid, right) = Self::split_midi_at(&mut allocate, &head, local_end - tail);
+            let Some((mid, right)) = Self::split_midi_at(&mut allocate, &head, local_end - tail)
+            else {
+                return false;
+            };
             let mid_id = mid.id;
             pieces.push((mid, local_start, local_end));
             pieces.push((right, local_end, original.length_ticks));

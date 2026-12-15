@@ -419,6 +419,8 @@ impl DawApp {
                 let previous_tempo = self.project.tempo_map();
                 let mut punch_region = self.project.transport.punch_region;
                 let loop_region = self.project.transport.loop_region;
+                let playhead_tick = self.transport.playhead_tick;
+                let auto_write_writing = self.auto_write.session.is_some();
                 let learn_badges = [
                     daw_core::MidiLearnTarget::TransportPlay,
                     daw_core::MidiLearnTarget::TransportStop,
@@ -436,6 +438,9 @@ impl DawApp {
                     TransportRecordUi {
                         recording,
                         count_in_beats_left,
+                        playhead_tick,
+                        auto_write_mode: &mut self.timeline.auto_write_mode,
+                        auto_write_writing,
                         count_in_bars: &mut self.recording.count_in_bars,
                         pre_roll_bars: &mut self.recording.pre_roll_bars,
                         punch_region: &mut punch_region,

@@ -62,6 +62,9 @@ pub(crate) struct FileWorkflow {
     pub show_missing_media: bool,
     /// Run Collect All & Save once the pending save picker completes.
     pub collect_after_save: bool,
+    /// Second confirmation before discarding parked recordings with the
+    /// project's unsaved changes.
+    confirm_discard_takes: bool,
     last_directory: Option<PathBuf>,
     action_error: Option<String>,
     active_picker: Option<ActivePicker>,
@@ -412,7 +415,6 @@ impl DawApp {
         self.audio_cache = AudioBufferCache::default();
         self.stop_sample_preview();
         self.recording.session = None;
-        self.discard_unsaved_takes();
         self.clap.editor_slot = None;
         self.files.show_missing_media = false;
         if !self.files.export.is_running() {
@@ -1071,6 +1073,43 @@ impl DawApp {
             );
             return;
         }
+        if self.files.confirm_discard_takes {
+            let mut choice = None;
+            let modal = egui::Modal::new(egui::Id::unique("discard_take_too")).show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(crate::theme::heading("Discard the unsaved recording too?").size(16.0));
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "The parked take is the only copy of that performance. \
+                         Don't Save will delete it along with the project's unsaved changes.",
+                    )
+                    .color(crate::theme::palette::TEXT_MUTED),
+                );
+                ui.add_space(12.0);
+                crate::theme::footer(ui, |ui| {
+                    use crate::theme::Button;
+                    if ui.add(Button::danger("Discard Take & Changes")).clicked() {
+                        choice = Some("Discard Take And Changes");
+                    }
+                    if ui.add(Button::primary("Save Take As…")).clicked() {
+                        choice = Some("Save Take As");
+                    }
+                    if ui.add(Button::new("Cancel")).clicked() {
+                        choice = Some("Cancel");
+                    }
+                });
+            });
+            if let Some(choice) = choice {
+                self.apply_project_guard_choice(choice, ui_time);
+            } else if self
+                .focus
+                .modal_should_close(&modal, crate::modal_focus::Modal::Files)
+            {
+                self.files.confirm_discard_takes = false;
+            }
+            return;
+        }
         let mut choice = None;
         let modal = egui::Modal::new(egui::Id::unique("save_project_first")).show(ctx, |ui| {
             ui.set_width(360.0);
@@ -1108,6 +1147,7 @@ impl DawApp {
             .focus
             .modal_should_close(&modal, crate::modal_focus::Modal::Files)
         {
+            self.files.confirm_discard_takes = false;
             self.files.pending_action = None;
         }
     }
@@ -1155,6 +1195,13 @@ impl DawApp {
                 self.save_project_or_pick(true, ui_time);
             }
             "Discard Changes" => {
+                if !self.recording.unsaved_takes.is_empty() {
+                    // Never delete the only copy of a parked performance as
+                    // a side effect of discarding project changes.
+                    self.files.confirm_discard_takes = true;
+                    return;
+                }
+                self.files.confirm_discard_takes = false;
                 if self.recording.session.is_some() {
                     self.finish_recording(ui_time, false);
                 }
@@ -1163,6 +1210,23 @@ impl DawApp {
                 if let Some(action) = self.files.pending_action.take() {
                     self.apply_project_action(action, ui_time);
                 }
+            }
+            "Discard Take And Changes" => {
+                self.files.confirm_discard_takes = false;
+                self.discard_unsaved_takes();
+                if self.recording.session.is_some() {
+                    self.finish_recording(ui_time, false);
+                }
+                self.auto_write.session = None;
+                self.auto_write.request = None;
+                if let Some(action) = self.files.pending_action.take() {
+                    self.apply_project_action(action, ui_time);
+                }
+            }
+            "Save Take As" => {
+                self.files.confirm_discard_takes = false;
+                self.files.picker = Some(FilePicker::SaveTakeAs);
+                self.set_status("Save the unsaved recording take first", true, ui_time);
             }
             "Discard Take Only" => {
                 self.discard_unsaved_takes();
@@ -1179,7 +1243,10 @@ impl DawApp {
                     self.apply_project_action(action, ui_time);
                 }
             }
-            "Cancel" => self.files.pending_action = None,
+            "Cancel" => {
+                self.files.confirm_discard_takes = false;
+                self.files.pending_action = None;
+            }
             _ => {}
         }
     }

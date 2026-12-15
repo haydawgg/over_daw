@@ -169,10 +169,19 @@ impl Project {
         allocate: &mut impl FnMut() -> u64,
         clip: &Clip,
         cut: u64,
-    ) -> (Clip, Clip) {
+    ) -> Option<(Clip, Clip)> {
         let mut full = clip.clone();
-        full.materialize_loop(allocate);
+        if !full.materialize_loop(allocate) {
+            return None;
+        }
         let original_length = full.length_ticks;
+        // Materialization clamps a pathological loop at the iteration cap.
+        // The caller validated `cut` against the pre-materialization length,
+        // so the cut can now sit past the surviving content. Refuse instead
+        // of underflowing `original_length - cut`.
+        if cut >= original_length {
+            return None;
+        }
 
         let mut left = full.clone();
         left.length_ticks = cut;
@@ -234,7 +243,7 @@ impl Project {
         right.offset_ticks = 0;
         right.looped = false;
         right.loop_length_ticks = None;
-        (left, right)
+        Some((left, right))
     }
 
     /// Splits an audio clip at absolute `cut_tick` into pieces that preserve
@@ -279,7 +288,7 @@ impl Project {
             next_id = next_id.saturating_add(1);
             id
         };
-        let (left, right) = Self::split_midi_at(&mut allocate, &clip, cut);
+        let (left, right) = Self::split_midi_at(&mut allocate, &clip, cut)?;
         let right_id = right.id;
         let track = self.track_mut(track_id).filter(|t| !t.is_frozen())?;
         let pos = track.clips.iter().position(|c| c.id == clip_id)?;

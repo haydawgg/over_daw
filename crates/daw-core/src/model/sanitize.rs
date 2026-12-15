@@ -206,16 +206,16 @@ impl Project {
         };
         self.master_delay = self.master_delay.sanitized();
         self.master_reverb = self.master_reverb.sanitized();
-        self.master_effects.retain(ClapPluginConfig::is_valid);
-        self.master_effects.truncate(MAX_TRACK_EFFECTS);
         self.master_volume_automation.sanitize(0.0..=1.5);
         // Bind automation lanes and MIDI mappings to stable plug-in uids
         // before invalid configs are stripped: slot indices shift afterwards,
         // so an unbound lane on a later valid insert would otherwise be
-        // mistaken for an orphan and dropped.
+        // mistaken for an orphan and dropped. Normalize a second time after
+        // the strip so surviving uids re-derive their new slots.
         self.normalize_plugin_refs();
         self.master_effects.retain(ClapPluginConfig::is_valid);
         self.master_effects.truncate(MAX_TRACK_EFFECTS);
+        self.normalize_plugin_refs();
         let master_effect_uids: Vec<u64> = self.master_effects.iter().map(|c| c.uid).collect();
         let master_effect_count = self.master_effects.len();
         let mut seen_master_params = Vec::new();
@@ -276,9 +276,16 @@ impl Project {
         for marker in &self.markers {
             max_id = max_id.max(marker.id);
         }
+        let next_fresh = max_id.saturating_add(1).max(1);
         IdRepairer {
             seen: HashSet::new(),
-            next_fresh: max_id.saturating_add(1).max(1),
+            // max_id can itself be the master-bus sentinel; never start
+            // fresh IDs there.
+            next_fresh: if next_fresh == MASTER_BUS_ID {
+                1
+            } else {
+                next_fresh
+            },
             repairs: 0,
         }
     }
@@ -441,7 +448,6 @@ impl Project {
             seen_sources.push(mapping.source);
             keep
         });
-        self.midi_mappings.truncate(MAX_MIDI_MAPPINGS);
         let track_shapes: Vec<(u64, bool, usize, usize, Vec<u64>)> = self
             .tracks
             .iter()
@@ -503,6 +509,9 @@ impl Project {
                 _ => true,
             }
         });
+        // Truncate only after invalid targets are pruned, or a valid mapping
+        // past the cap is discarded while the first 256 contain orphans.
+        self.midi_mappings.truncate(MAX_MIDI_MAPPINGS);
     }
 
     /// Keeps only sends and send lanes that point at a surviving return

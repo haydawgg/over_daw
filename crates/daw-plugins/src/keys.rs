@@ -45,6 +45,7 @@ enum Stage {
 #[derive(Clone, Copy)]
 struct Voice {
     key: u8,
+    note_id: Option<u32>,
     stage: Stage,
     age: u64,
     velocity: f32,
@@ -59,6 +60,7 @@ struct Voice {
 impl Voice {
     const IDLE: Self = Self {
         key: 0,
+        note_id: None,
         stage: Stage::Idle,
         age: 0,
         velocity: 0.0,
@@ -81,11 +83,11 @@ pub struct FmKeys {
 }
 
 impl FmKeys {
-    fn pick_voice(&self, key: u8) -> usize {
+    fn pick_voice(&self, key: u8, note_id: Option<u32>) -> usize {
         if let Some(index) = self
             .voices
             .iter()
-            .position(|v| v.stage != Stage::Idle && v.key == key)
+            .position(|v| v.stage != Stage::Idle && v.key == key && v.note_id == note_id)
         {
             return index;
         }
@@ -140,12 +142,18 @@ impl Kernel for FmKeys {
     }
 
     fn note_on(&mut self, key: u8, velocity: f32) {
-        let index = self.pick_voice(key);
+        self.note_on_with_id(key, velocity, None);
+    }
+
+    fn note_on_with_id(&mut self, key: u8, velocity: f32, note_id: Option<u32>) {
+        let index = self.pick_voice(key, note_id);
         self.clock += 1;
         let previous = self.voices[index];
-        let retrigger = previous.stage != Stage::Idle && previous.key == key;
+        let retrigger =
+            previous.stage != Stage::Idle && previous.key == key && previous.note_id == note_id;
         self.voices[index] = Voice {
             key,
+            note_id,
             stage: Stage::Attack,
             age: self.clock,
             velocity: velocity.clamp(0.0, 1.0),
@@ -160,11 +168,15 @@ impl Kernel for FmKeys {
     }
 
     fn note_off(&mut self, key: u8) {
-        for voice in self
-            .voices
-            .iter_mut()
-            .filter(|v| v.key == key && matches!(v.stage, Stage::Attack | Stage::Decay))
-        {
+        self.note_off_with_id(key, None);
+    }
+
+    fn note_off_with_id(&mut self, key: u8, note_id: Option<u32>) {
+        for voice in self.voices.iter_mut().filter(|v| {
+            v.key == key
+                && note_id.is_none_or(|id| v.note_id == Some(id))
+                && matches!(v.stage, Stage::Attack | Stage::Decay)
+        }) {
             voice.stage = Stage::Release;
         }
     }
@@ -239,5 +251,40 @@ impl Kernel for FmKeys {
             *l = (sum_l * level).tanh();
             *r = (sum_r * level).tanh();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_same_key_ids_release_independently() {
+        let mut keys = FmKeys::new(48_000.0, 512);
+        keys.note_on_with_id(60, 1.0, Some(1));
+        keys.note_on_with_id(60, 1.0, Some(2));
+        assert_eq!(
+            keys.voices
+                .iter()
+                .filter(|voice| voice.stage != Stage::Idle && voice.key == 60)
+                .count(),
+            2,
+            "distinct IDs must take distinct voices"
+        );
+
+        keys.note_off_with_id(60, Some(1));
+        assert!(
+            keys.voices
+                .iter()
+                .any(|voice| voice.note_id == Some(2) && voice.stage != Stage::Release),
+            "the first note-off must not release the second ID"
+        );
+        keys.note_off_with_id(60, Some(2));
+        assert!(
+            keys.voices
+                .iter()
+                .filter(|voice| voice.note_id == Some(2))
+                .all(|voice| voice.stage == Stage::Release)
+        );
     }
 }

@@ -111,10 +111,14 @@ impl Project {
     /// cheap when nothing changed: tracks shared with undo snapshots are
     /// only copied when they actually need an update.
     pub fn normalize_plugin_refs(&mut self) {
-        let mut next_id = self.next_id.max(1);
+        let mut next_id = self.next_id.clamp(1, MASTER_BUS_ID - 1);
         let mut allocate = || {
             let id = next_id;
-            next_id = next_id.saturating_add(1);
+            next_id = if next_id >= MASTER_BUS_ID - 1 {
+                1
+            } else {
+                next_id.saturating_add(1)
+            };
             id
         };
         for shared in &mut self.tracks {

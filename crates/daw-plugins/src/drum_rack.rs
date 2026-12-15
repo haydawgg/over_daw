@@ -653,6 +653,7 @@ impl PadSlot {
 struct RackVoice {
     active: bool,
     pad: usize,
+    note_id: Option<u32>,
     pos: f64,
     vel: f32,
     env: f32,
@@ -671,6 +672,7 @@ impl RackVoice {
         Self {
             active: false,
             pad: 0,
+            note_id: None,
             pos: 0.0,
             vel: 0.0,
             env: 0.0,
@@ -724,7 +726,7 @@ impl DrumRack {
 
     /// Starts one voice, choking the pad's group and stealing the quietest
     /// voice when all are busy.
-    fn start_voice(&mut self, pad_index: usize, velocity: f32) {
+    fn start_voice(&mut self, pad_index: usize, velocity: f32, note_id: Option<u32>) {
         let pad = &self.pads[pad_index];
         if pad.frames() == 0 {
             return;
@@ -759,6 +761,7 @@ impl DrumRack {
         let mut voice = RackVoice::idle();
         voice.active = true;
         voice.pad = pad_index;
+        voice.note_id = note_id;
         voice.vel = velocity.clamp(0.0, 1.0);
         voice.env = 1.0;
         voice.pos = if pad.reverse {
@@ -856,6 +859,10 @@ impl Kernel for DrumRack {
     }
 
     fn note_on(&mut self, key: u8, velocity: f32) {
+        self.note_on_with_id(key, velocity, None);
+    }
+
+    fn note_on_with_id(&mut self, key: u8, velocity: f32, note_id: Option<u32>) {
         let Some(offset) = key.checked_sub(RACK_BASE_KEY) else {
             return;
         };
@@ -867,10 +874,14 @@ impl Kernel for DrumRack {
         if !self.pad_audible(&self.pads[pad_index], any_solo) {
             return;
         }
-        self.start_voice(pad_index, velocity);
+        self.start_voice(pad_index, velocity, note_id);
     }
 
     fn note_off(&mut self, key: u8) {
+        self.note_off_with_id(key, None);
+    }
+
+    fn note_off_with_id(&mut self, key: u8, note_id: Option<u32>) {
         let Some(offset) = key.checked_sub(RACK_BASE_KEY) else {
             return;
         };
@@ -879,7 +890,10 @@ impl Kernel for DrumRack {
             return;
         }
         for voice in &mut self.voices {
-            if voice.active && voice.pad == pad_index {
+            if voice.active
+                && voice.pad == pad_index
+                && note_id.is_none_or(|id| voice.note_id == Some(id))
+            {
                 voice.release = true;
             }
         }
@@ -1214,6 +1228,37 @@ mod tests {
             (f32::from_bits(rack.publish_meter()) as u32) & 1,
             0,
             "pad 0 voice still active after choke"
+        );
+    }
+
+    #[test]
+    fn overlapping_same_pad_ids_release_independently() {
+        let state = state_with_pad(4_800);
+        let mut rack = DrumRack::new(48_000.0, 512);
+        rack.load_extra(&state);
+        rack.pads[0].one_shot = false;
+        rack.note_on_with_id(RACK_BASE_KEY, 1.0, Some(21));
+        rack.note_on_with_id(RACK_BASE_KEY, 1.0, Some(22));
+        assert_eq!(
+            rack.voices
+                .iter()
+                .filter(|voice| voice.active && voice.pad == 0)
+                .count(),
+            2
+        );
+        rack.note_off_with_id(RACK_BASE_KEY, Some(21));
+        assert!(
+            rack.voices.iter().any(|voice| {
+                voice.pad == 0 && voice.note_id == Some(22) && voice.active && !voice.release
+            }),
+            "the second ID must keep its voice"
+        );
+        rack.note_off_with_id(RACK_BASE_KEY, Some(22));
+        assert!(
+            rack.voices
+                .iter()
+                .filter(|voice| voice.note_id == Some(22))
+                .all(|voice| voice.release)
         );
     }
 }

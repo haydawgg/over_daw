@@ -220,13 +220,78 @@ impl Clip {
         out
     }
 
+    /// Length the clip would have after [`Self::materialize_loop`] clamps
+    /// its expansion at the per-clip iteration cap.
+    pub(super) fn loop_materialized_length(&self) -> u64 {
+        if !self.looped {
+            return self.length_ticks;
+        }
+        self.length_ticks.min(
+            self.loop_cycle_ticks()
+                .saturating_mul(MAX_LOOP_ITERATIONS_PER_CLIP),
+        )
+    }
+
+    /// Whether materializing this clip stays inside the per-clip event and
+    /// byte caps. Called before any allocation so a safe-mode/hand-edited
+    /// project cannot OOM while an edit is being applied.
+    pub(super) fn loop_expansion_fits(&self) -> bool {
+        if !self.looped {
+            return true;
+        }
+        let cycle = self.loop_cycle_ticks();
+        let length = self.loop_materialized_length();
+        let iterations = u128::from(length.div_ceil(cycle).max(1));
+        let mut notes = 0_u128;
+        let mut controls = 0_u128;
+        for clip_notes in
+            std::iter::once(&self.notes).chain(self.takes.iter().map(|take| &take.notes))
+        {
+            notes = notes.saturating_add(
+                u128::from(
+                    clip_notes
+                        .iter()
+                        .filter(|note| note.start_tick < cycle)
+                        .count() as u64,
+                )
+                .saturating_mul(iterations),
+            );
+        }
+        for clip_controls in std::iter::once(&self.control_events)
+            .chain(self.takes.iter().map(|take| &take.control_events))
+        {
+            controls = controls.saturating_add(
+                u128::from(
+                    clip_controls
+                        .iter()
+                        .filter(|point| point.tick < cycle)
+                        .count() as u64,
+                )
+                .saturating_mul(iterations),
+            );
+        }
+        let bytes = notes
+            .saturating_mul(std::mem::size_of::<MidiNote>() as u128)
+            .saturating_add(
+                controls.saturating_mul(std::mem::size_of::<MidiControlPoint>() as u128),
+            );
+        notes <= MAX_COMPILED_NOTE_EVENTS as u128
+            && controls <= MAX_COMPILED_CONTROL_EVENTS as u128
+            && bytes <= 64 * 1024 * 1024
+    }
+
     /// Unrolls a looped clip's pattern (notes, controls and every take)
     /// across `[0, length_ticks)` and clears looping, so slicing the result
     /// preserves every repetition. Repeats past the first occurrence get
     /// fresh IDs from `allocate`; occurrences clamp at their cycle end.
-    pub fn materialize_loop(&mut self, allocate: &mut impl FnMut() -> u64) {
+    /// Returns `false` without mutating when the expansion exceeds the
+    /// per-clip event/byte cap.
+    pub fn materialize_loop(&mut self, allocate: &mut impl FnMut() -> u64) -> bool {
         if !self.looped {
-            return;
+            return true;
+        }
+        if !self.loop_expansion_fits() {
+            return false;
         }
         fn unroll_notes(
             notes: &[MidiNote],
@@ -311,8 +376,12 @@ impl Clip {
             let take_controls = std::mem::take(&mut take.control_events);
             take.control_events = unroll_controls(&take_controls, cycle, length, allocate);
         }
+        // Materialization is explicit about the clamp: the clip now carries
+        // only the content that was actually unrolled.
+        self.length_ticks = length;
         self.looped = false;
         self.loop_length_ticks = None;
+        true
     }
 
     /// Assigns fresh IDs while keeping the two pieces of a note crossing the trim boundary linked.
@@ -335,7 +404,7 @@ impl Clip {
         }
     }
 
-    pub fn trim_left(&mut self, next: u64) {
+    pub fn trim_left(&mut self, next: u64) -> bool {
         if self.looped {
             // A left trim rotates/materialises the pattern: unroll first so
             // the content-space trim below sees every repetition. Fresh IDs
@@ -363,17 +432,16 @@ impl Clip {
                 nid = nid.saturating_add(1);
                 id
             };
-            self.trim_left_with(next, &mut allocate);
-            return;
+            return self.trim_left_with(next, &mut allocate);
         }
-        self.trim_left_with(next, &mut || 1_u64);
+        self.trim_left_with(next, &mut || 1_u64)
     }
 
     /// Left-trims the clip, allocating materialised loop repeat IDs from
     /// `allocate` so they can never collide with IDs elsewhere in a project.
-    pub fn trim_left_with(&mut self, next: u64, allocate: &mut impl FnMut() -> u64) {
-        if self.looped {
-            self.materialize_loop(allocate);
+    pub fn trim_left_with(&mut self, next: u64, allocate: &mut impl FnMut() -> u64) -> bool {
+        if self.looped && !self.materialize_loop(allocate) {
+            return false;
         }
         let end = self.start_tick.saturating_add(self.length_ticks);
         // Signed clip-relative move of the left edge, for the alternate takes.
@@ -454,6 +522,7 @@ impl Clip {
         self.offset_ticks = offset;
         self.start_tick = next;
         self.length_ticks = end.saturating_sub(next).max(1);
+        true
     }
 }
 

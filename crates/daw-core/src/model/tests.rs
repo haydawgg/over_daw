@@ -832,7 +832,9 @@ fn delete_time_ripples_and_removes_inside_content() {
             .iter()
             .map(|p| (p.tick, p.bpm))
             .collect::<Vec<_>>(),
-        vec![(1_920, 140.0)]
+        // The cut removed the 100 BPM span; splice the tempo at the cut end
+        // (100 BPM at tick 2880) back in at the new start (960).
+        vec![(960, 100.0), (1_920, 140.0)]
     );
     let auto_ticks: Vec<u64> = project
         .track(track)
@@ -843,6 +845,62 @@ fn delete_time_ripples_and_removes_inside_content() {
         .map(|p| p.tick)
         .collect();
     assert_eq!(auto_ticks, vec![0, 5_760]);
+}
+
+#[test]
+fn delete_time_splices_tempo_at_the_cut_end() {
+    let mut project = Project::demo_4bar();
+    project.transport.bpm = 120.0;
+    project.tempo_points = vec![
+        TempoPoint {
+            tick: 1_920,
+            bpm: 100.0,
+        },
+        TempoPoint {
+            tick: 3_840,
+            bpm: 140.0,
+        },
+    ];
+    project.delete_time(960, 2_880);
+
+    let map = project.tempo_map();
+    assert_eq!(map.bpm_at_tick(959), 120.0, "pre-cut material keeps base");
+    assert_eq!(
+        map.bpm_at_tick(960),
+        100.0,
+        "cut-end tempo resumes at start"
+    );
+    assert_eq!(map.bpm_at_tick(1_919), 100.0);
+    assert_eq!(map.bpm_at_tick(1_920), 140.0, "later change stays later");
+    assert_eq!(
+        project
+            .tempo_points
+            .iter()
+            .map(|p| (p.tick, p.bpm))
+            .collect::<Vec<_>>(),
+        vec![(960, 100.0), (1_920, 140.0)]
+    );
+}
+
+#[test]
+fn delete_time_from_zero_adopts_cut_end_tempo_as_base() {
+    let mut project = Project::demo_4bar();
+    project.transport.bpm = 120.0;
+    project.tempo_points = vec![
+        TempoPoint {
+            tick: 1_920,
+            bpm: 100.0,
+        },
+        TempoPoint {
+            tick: 3_840,
+            bpm: 140.0,
+        },
+    ];
+    project.delete_time(0, 1_920);
+
+    assert_eq!(project.transport.bpm, 100.0);
+    assert_eq!(project.tempo_map().bpm_at_tick(0), 100.0);
+    assert_eq!(project.tempo_map().bpm_at_tick(1_920), 140.0);
 }
 
 #[test]
@@ -2545,6 +2603,53 @@ fn section_insert_preserves_looped_midi_repetitions() {
         ],
         "right half keeps cycles 2-4"
     );
+}
+
+#[test]
+fn materialize_loop_refuses_an_over_cap_expansion_without_mutating() {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    let cycle = 960;
+    let clip = project.add_clip(track, "Huge loop", 0, cycle).unwrap();
+    for i in 0..300_u64 {
+        project
+            .add_note(track, clip, (i % 128) as u8, 100, i % cycle, 120)
+            .unwrap();
+    }
+    let clip = project.clip_mut(track, clip).unwrap();
+    clip.looped = true;
+    clip.loop_length_ticks = Some(cycle);
+    clip.length_ticks = cycle * 1_000; // 300k notes after expansion, over the cap
+    let mut next = 10_000;
+    assert!(!clip.materialize_loop(&mut || {
+        let id = next;
+        next += 1;
+        id
+    }));
+    assert_eq!(clip.notes.len(), 300, "refusal must not consume the notes");
+    assert!(clip.looped, "refusal must leave the clip looped");
+    assert_eq!(clip.length_ticks, cycle * 1_000);
+}
+
+#[test]
+fn split_refuses_when_the_cut_is_past_the_materialized_length() {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    let cycle = 960_u64;
+    let clip = project.add_clip(track, "Past cap", 0, cycle).unwrap();
+    project.add_note(track, clip, 60, 100, 0, 120).unwrap();
+    let clip_ref = project.clip_mut(track, clip).unwrap();
+    clip_ref.looped = true;
+    clip_ref.loop_length_ticks = Some(cycle);
+    clip_ref.length_ticks = cycle * 5_000;
+
+    // The pre-materialization length accepts this cut; the 4096-cycle clamp
+    // does not. The split must refuse instead of underflowing.
+    assert_eq!(project.split_midi_clip(track, clip, cycle * 4_500), None);
+    let clip = project.clip(track, clip).unwrap();
+    assert!(clip.looped);
+    assert_eq!(clip.length_ticks, cycle * 5_000);
+    assert_eq!(clip.notes.len(), 1);
 }
 
 #[test]
@@ -4296,6 +4401,113 @@ fn sanitize_strips_orphan_master_param_automation() {
     let (project, _) = project.sanitized_with_report();
     assert_eq!(project.master_param_automation.len(), 1);
     assert_eq!(project.master_param_automation[0].slot, 1);
+}
+
+#[test]
+fn master_invalid_first_insert_keeps_later_lane_and_mapping() {
+    let mut project = Project::demo_4bar();
+    project.master_effects = vec![ClapPluginConfig::default(), valid_master_effect()];
+    project.master_param_automation.push(ParamLane {
+        plugin_uid: 0,
+        slot: 2,
+        param_id: 7,
+        name: "Mix".to_owned(),
+        min: 0.0,
+        max: 1.0,
+        stepped: false,
+        lane: active_lane(vec![point(0, 0.25)]),
+    });
+    project.midi_mappings.push(MidiMapping {
+        source: MidiControlSource {
+            channel: 0,
+            kind: MidiLearnSourceKind::Cc(30),
+        },
+        target: MidiLearnTarget::ClapParam {
+            track_id: MASTER_BUS_ID,
+            slot: 2,
+            param_id: 7,
+            plugin_uid: 0,
+        },
+        min: 0.0,
+        max: 1.0,
+        invert: false,
+    });
+
+    let (project, _) = project.sanitized_with_report();
+    assert_eq!(project.master_effects.len(), 1);
+    let uid = project.master_effects[0].uid;
+    assert_ne!(uid, 0);
+    assert_eq!(project.master_param_automation.len(), 1);
+    assert_eq!(project.master_param_automation[0].slot, 1);
+    assert_eq!(project.master_param_automation[0].plugin_uid, uid);
+    assert_eq!(project.midi_mappings.len(), 1);
+    assert!(matches!(
+        project.midi_mappings[0].target,
+        MidiLearnTarget::ClapParam {
+            track_id: MASTER_BUS_ID,
+            slot: 1,
+            plugin_uid,
+            ..
+        } if plugin_uid == uid
+    ));
+}
+
+#[test]
+fn sanitize_never_allocates_the_master_sentinel_id() {
+    let mut project = Project::demo_4bar();
+    project.next_id = u64::MAX;
+    for note in &mut project.tracks[0].clips[0].notes {
+        note.id = MASTER_BUS_ID;
+    }
+    let mut project = project.sanitized();
+    assert!(
+        project
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .flat_map(|clip| clip.notes.iter())
+            .all(|note| note.id != MASTER_BUS_ID)
+    );
+    assert_ne!(project.next_id, MASTER_BUS_ID);
+    assert_ne!(project.allocate_id(), MASTER_BUS_ID);
+}
+
+#[test]
+fn midi_mappings_filter_invalid_targets_before_truncating() {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    for i in 0..256_u16 {
+        project.midi_mappings.push(MidiMapping {
+            source: MidiControlSource {
+                channel: (i / 128) as u8,
+                kind: MidiLearnSourceKind::Cc((i % 128) as u8),
+            },
+            target: MidiLearnTarget::TrackVolume {
+                track_id: 1_000_000,
+            },
+            min: 0.0,
+            max: 1.0,
+            invert: false,
+        });
+    }
+    for i in 0..10_u16 {
+        project.midi_mappings.push(MidiMapping {
+            source: MidiControlSource {
+                channel: 2,
+                kind: MidiLearnSourceKind::Note(i as u8),
+            },
+            target: MidiLearnTarget::TrackVolume { track_id: track },
+            min: 0.0,
+            max: 1.0,
+            invert: false,
+        });
+    }
+    let project = project.sanitized();
+    assert_eq!(project.midi_mappings.len(), 10);
+    assert!(project.midi_mappings.iter().all(|mapping| matches!(
+        mapping.target,
+        MidiLearnTarget::TrackVolume { track_id } if track_id == track
+    )));
 }
 
 #[test]

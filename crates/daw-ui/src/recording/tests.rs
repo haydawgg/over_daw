@@ -2373,3 +2373,40 @@ fn poll_loop_wraps_stamps_extra_pass_frames() {
         _ => panic!("recording session with phase list expected"),
     }
 }
+
+#[test]
+fn guard_dont_save_requires_confirmation_before_deleting_a_parked_take() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("only-copy.wav");
+    let samples = vec![0.1_f32; 1_024 * 2];
+    daw_engine::write_recording_wav(&path, 48_000, &samples).unwrap();
+    let mut app = DawApp::new();
+    let track_id = app.project.tracks[0].id;
+    app.project.name = "Parked take guard".to_owned();
+    app.recording.unsaved_takes.push(UnsavedTake {
+        track_id,
+        start_tick: 0,
+        source: ParkedSamples::File {
+            path: path.clone(),
+            offset_ms: 0.0,
+        },
+        recovery: None,
+        sample_rate: 48_000,
+        dropped: 0,
+        take_offsets: Vec::new(),
+        loop_span: None,
+    });
+    app.request_project_action(crate::project_files::ProjectAction::New, 0.0);
+    assert!(app.files.pending_action.is_some());
+
+    app.apply_project_guard_choice("Discard Changes", 0.1);
+    assert!(
+        path.exists(),
+        "Don't Save must not delete the only copy before confirmation"
+    );
+    assert_eq!(app.project.name, "Parked take guard");
+
+    app.apply_project_guard_choice("Discard Take And Changes", 0.2);
+    assert!(!path.exists(), "explicit discard deletes the parked take");
+    assert_eq!(app.project.name, "Untitled");
+}

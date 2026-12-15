@@ -151,6 +151,14 @@ impl DawApp {
 
         let meter = self.project.signature_map();
         let punch = self.project.transport.punch_region;
+        if punch.punch_in && !punch.is_valid() {
+            self.set_status(
+                "Set a punch range or turn Punch In off before recording",
+                true,
+                ui_time,
+            );
+            return;
+        }
         let punch_in_tick = if punch.punch_in {
             punch.start_tick
         } else {

@@ -289,7 +289,15 @@ impl Project {
         for marker in &self.markers {
             max_id = max_id.max(marker.id);
         }
-        self.next_id = self.next_id.max(max_id.saturating_add(1)).max(1);
+        let candidate = self.next_id.max(max_id.saturating_add(1)).max(1);
+        // Never hand out the master-bus sentinel. A project whose counter
+        // saturated at u64::MAX is pathological, but it must not make the
+        // next allocation address the master rack.
+        self.next_id = if candidate == MASTER_BUS_ID {
+            1
+        } else {
+            candidate
+        };
     }
 
     /// Adds a marker named "Marker N" at `tick` and returns its id.
@@ -343,8 +351,12 @@ impl Project {
 
     /// Allocates a globally unique positive identifier within this project.
     pub fn allocate_id(&mut self) -> u64 {
-        let id = self.next_id.max(1);
-        self.next_id = id.saturating_add(1);
+        let id = self.next_id.clamp(1, MASTER_BUS_ID - 1);
+        self.next_id = if id >= MASTER_BUS_ID - 1 {
+            1
+        } else {
+            id.saturating_add(1)
+        };
         id
     }
 
@@ -554,8 +566,7 @@ impl Project {
             let id = (*next_id).max(1);
             *next_id = id.saturating_add(1);
             id
-        });
-        true
+        })
     }
 }
 
@@ -585,11 +596,24 @@ pub fn midi_target_track_id(target: &MidiLearnTarget) -> Option<u64> {
 }
 
 fn repair_unique_id(id: &mut u64, seen_ids: &mut HashSet<u64>, next_fresh: &mut u64) -> bool {
-    if *id == 0 || !seen_ids.insert(*id) {
-        let assigned = *next_fresh;
-        *next_fresh = next_fresh.saturating_add(1);
+    if *id == 0 || *id == MASTER_BUS_ID || !seen_ids.insert(*id) {
+        let mut assigned = *next_fresh;
+        loop {
+            if assigned != 0 && assigned != MASTER_BUS_ID && seen_ids.insert(assigned) {
+                break;
+            }
+            assigned = if assigned >= MASTER_BUS_ID - 1 {
+                1
+            } else {
+                assigned.saturating_add(1)
+            };
+        }
+        *next_fresh = if assigned >= MASTER_BUS_ID - 1 {
+            1
+        } else {
+            assigned.saturating_add(1)
+        };
         *id = assigned;
-        seen_ids.insert(assigned);
         true
     } else {
         false

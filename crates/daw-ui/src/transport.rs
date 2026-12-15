@@ -4,8 +4,8 @@
 use crate::engine_commands::EngineCommands;
 use crate::theme::{self, Button, Icon, OnStyle, Size, palette, role};
 use daw_core::{
-    Command, MAX_BPM, MIN_BPM, SignatureMap, TelemetrySnapshot, TempoMap, TimeSignature,
-    TransportState,
+    Command, GridDivision, MAX_BPM, MIN_BPM, SignatureMap, TelemetrySnapshot, TempoMap,
+    TimeSignature, TransportState,
 };
 use eframe::egui;
 
@@ -68,6 +68,11 @@ fn master_controls(
 pub struct TransportRecordUi<'a> {
     pub recording: bool,
     pub count_in_beats_left: Option<u32>,
+    /// Playhead used to seed a punch range when none is set.
+    pub playhead_tick: u64,
+    /// Global automation write mode, visible in every view.
+    pub auto_write_mode: &'a mut crate::timeline::AutoWriteMode,
+    pub auto_write_writing: bool,
     pub count_in_bars: &'a mut u8,
     pub pre_roll_bars: &'a mut u8,
     pub punch_region: &'a mut daw_core::PunchRegion,
@@ -210,6 +215,21 @@ pub(crate) const TIME_SIGNATURES: [(u8, u8); 8] = [
 
 /// Tempo from tap times: the average of the last (up to) four intervals, or `None`
 /// until there are two taps.
+/// Seeds a usable punch range when the user enables Punch In/Out without
+/// having set one. Prefer the loop, then the current bar.
+pub(crate) fn default_punch_range(
+    loop_region: daw_core::LoopRegion,
+    playhead_tick: u64,
+    meter: &SignatureMap,
+) -> (u64, u64) {
+    if loop_region.enabled && loop_region.is_valid() {
+        return (loop_region.start_tick, loop_region.end_tick);
+    }
+    let start = meter.floor(playhead_tick, GridDivision::Bar);
+    let end = start.saturating_add(meter.at(start).ticks_per_bar());
+    (start, end)
+}
+
 pub(crate) fn tap_tempo(taps: &[f64]) -> Option<f64> {
     let recent = &taps[taps.len().saturating_sub(5)..];
     if recent.len() < 2 {
@@ -513,6 +533,37 @@ impl TransportBar {
                     },
                 )
                 .inner;
+            {
+                use crate::timeline::AutoWriteMode;
+                let mode = *record.auto_write_mode;
+                let label = match mode {
+                    AutoWriteMode::Read => "AUTO Read",
+                    AutoWriteMode::Touch => "AUTO Touch",
+                    AutoWriteMode::Latch => "AUTO Latch",
+                };
+                let resp = ui
+                    .add(
+                        Button::new(label)
+                            .small()
+                            .toggled(mode != AutoWriteMode::Read, role::AUTO_PARAM, OnStyle::Tint)
+                            .tooltip(
+                                "Global automation write mode. Touch/Latch write \
+                                 fader and device moves during playback; click to cycle.",
+                            ),
+                    )
+                    .on_hover_text("Automation write mode (visible in every view)");
+                if resp.clicked() {
+                    *record.auto_write_mode = match mode {
+                        AutoWriteMode::Read => AutoWriteMode::Touch,
+                        AutoWriteMode::Touch => AutoWriteMode::Latch,
+                        AutoWriteMode::Latch => AutoWriteMode::Read,
+                    };
+                }
+                if record.auto_write_writing {
+                    ui.colored_label(role::RECORD, "●")
+                        .on_hover_text("Automation is being written at the playhead");
+                }
+            }
             if !compact && ui
                 .add_enabled(
                     record.capture_ready && !recording,
@@ -632,8 +683,22 @@ impl TransportBar {
                     }
                     ui.add_space(6.0);
                     ui.label(theme::heading("Auto Punch"));
-                    ui.checkbox(&mut record.punch_region.punch_in, "Punch In");
-                    ui.checkbox(&mut record.punch_region.punch_out, "Punch Out");
+                    let punch_in =
+                        ui.checkbox(&mut record.punch_region.punch_in, "Punch In");
+                    let punch_out =
+                        ui.checkbox(&mut record.punch_region.punch_out, "Punch Out");
+                    if (punch_in.changed() || punch_out.changed())
+                        && (record.punch_region.punch_in || record.punch_region.punch_out)
+                        && !record.punch_region.is_valid()
+                    {
+                        let (start, end) = default_punch_range(
+                            record.loop_region,
+                            record.playhead_tick,
+                            &meter,
+                        );
+                        record.punch_region.start_tick = start;
+                        record.punch_region.end_tick = end;
+                    }
                     if ui
                         .add(Button::new("Set Punch = Loop").small())
                         .clicked()
@@ -1409,6 +1474,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn punch_defaults_to_the_loop_or_one_bar_from_the_playhead() {
+        let meter = SignatureMap::new(TimeSignature::FOUR_FOUR, &[]);
+        let (start, end) = default_punch_range(
+            daw_core::LoopRegion::bars(2, 4, TimeSignature::FOUR_FOUR, true),
+            0,
+            &meter,
+        );
+        assert_eq!((start, end), (7_680, 15_360));
+
+        let (start, end) = default_punch_range(
+            daw_core::LoopRegion {
+                enabled: false,
+                ..daw_core::LoopRegion::default()
+            },
+            meter.at(1).ticks_per_bar() + 10,
+            &meter,
+        );
+        assert_eq!(start, meter.at(1).ticks_per_bar());
+        assert_eq!(end, start + meter.at(start).ticks_per_bar());
+        assert!(end > start);
+    }
+
+    #[test]
     fn record_and_options_stay_put_during_count_in_at_minimum_width() {
         let ctx = egui::Context::default();
         theme::install(&ctx);
@@ -1421,6 +1509,7 @@ mod tests {
             let mut count_in_bars = 2;
             let mut metronome_enabled = false;
             let mut metronome_gain = 0.5;
+            let mut auto_write_mode = crate::timeline::AutoWriteMode::Read;
             let mut master_volume = 1.0;
             let mut master_clipped = false;
             let mut output = ctx.run_ui(
@@ -1443,6 +1532,9 @@ mod tests {
                         TransportRecordUi {
                             recording,
                             count_in_beats_left,
+                            playhead_tick: 0,
+                            auto_write_mode: &mut auto_write_mode,
+                            auto_write_writing: false,
                             count_in_bars: &mut count_in_bars,
                             pre_roll_bars: &mut 0,
                             punch_region: &mut daw_core::PunchRegion::default(),

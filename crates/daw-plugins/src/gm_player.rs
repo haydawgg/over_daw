@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -12,6 +12,10 @@ use crate::framework::{Kernel, PITCH_BEND_RANGE, ParamSpec, PluginInfo, Unit};
 
 pub const GM_PLAYER_ID: &str = "org.overdaw.gm-player";
 pub const SOUNDFONT_MAGIC: &[u8; 4] = b"ODSF";
+/// A project can reference any path; refuse to feed an unbounded blob into
+/// `rustysynth`. MuseScore General is ~215 MB, so 512 MiB leaves headroom.
+const MAX_SOUNDFONT_BYTES: u64 = 512 * 1024 * 1024;
+const SOUNDFONT_HEADER_BYTES: usize = 12;
 
 const PROGRAM: usize = 0;
 const DRUM_MODE: usize = 1;
@@ -365,21 +369,52 @@ fn remember_weak<T>(cache: &mut HashMap<PathBuf, Weak<T>>, key: PathBuf, value: 
     cache.insert(key, Arc::downgrade(value));
 }
 
-fn load_soundfont_cached(path: &Path) -> Option<Arc<SoundFont>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SoundFontLoadError {
+    Unreadable,
+    TooLarge,
+    NotSoundFont,
+    Parse,
+}
+
+impl SoundFontLoadError {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Unreadable => "SoundFont could not be opened",
+            Self::TooLarge => "SoundFont is larger than the 512 MiB limit",
+            Self::NotSoundFont => "file is not a SoundFont2 RIFF/sfbk container",
+            Self::Parse => "SoundFont2 parse failed",
+        }
+    }
+}
+
+fn load_soundfont_cached(path: &Path) -> Result<Arc<SoundFont>, SoundFontLoadError> {
     let cache = SOUNDFONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = path.to_path_buf();
     if let Ok(guard) = cache.lock()
         && let Some(existing) = guard.get(&key).and_then(Weak::upgrade)
     {
-        return Some(existing);
+        return Ok(existing);
     }
-    let file = File::open(path).ok()?;
+    let metadata = std::fs::metadata(path).map_err(|_| SoundFontLoadError::Unreadable)?;
+    if metadata.len() > MAX_SOUNDFONT_BYTES {
+        return Err(SoundFontLoadError::TooLarge);
+    }
+    let mut file = File::open(path).map_err(|_| SoundFontLoadError::Unreadable)?;
+    let mut header = [0_u8; SOUNDFONT_HEADER_BYTES];
+    file.read_exact(&mut header)
+        .map_err(|_| SoundFontLoadError::NotSoundFont)?;
+    if &header[..4] != b"RIFF" || &header[8..12] != b"sfbk" {
+        return Err(SoundFontLoadError::NotSoundFont);
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| SoundFontLoadError::Unreadable)?;
     let mut reader = BufReader::new(file);
-    let sf = Arc::new(SoundFont::new(&mut reader).ok()?);
+    let sf = Arc::new(SoundFont::new(&mut reader).map_err(|_| SoundFontLoadError::Parse)?);
     if let Ok(mut guard) = cache.lock() {
         remember_weak(&mut guard, key, &sf);
     }
-    Some(sf)
+    Ok(sf)
 }
 
 pub struct GmPlayer {
@@ -391,6 +426,12 @@ pub struct GmPlayer {
     last_reverb_cc: i32,
     last_chorus_cc: i32,
     level: Smoothed,
+    /// Active CLAP note IDs per key. rustysynth has no note-ID parameter, so
+    /// this refcount only defers note-off until the last same-key ID ends.
+    active_ids: [u16; 128],
+    /// Last load failure, for diagnostics (the rack surfaces the fail-closed
+    /// mount; this keeps the reason available to tests/support).
+    load_error: Option<&'static str>,
 }
 
 impl GmPlayer {
@@ -467,6 +508,8 @@ impl Kernel for GmPlayer {
             last_reverb_cc: -1,
             last_chorus_cc: -1,
             level: Smoothed::new(0.015, sample_rate.max(1.0)),
+            active_ids: [0; 128],
+            load_error: None,
         }
     }
 
@@ -479,42 +522,50 @@ impl Kernel for GmPlayer {
         self.last_bank = -1;
         self.last_reverb_cc = -1;
         self.last_chorus_cc = -1;
+        self.active_ids.fill(0);
+        self.load_error = None;
         self.level.reset();
     }
 
     fn load_extra(&mut self, data: &[u8]) {
         // A manually inserted GM Player (or a project whose stored path
-        // moved) must not stay silent: fall back to any discovered
-        // SoundFont before giving up.
-        let owned_path;
-        let path: &Path =
-            match parse_soundfont_path(data).filter(|stored| Path::new(stored).is_file()) {
-                Some(stored) => {
-                    owned_path = PathBuf::from(stored);
-                    &owned_path
-                }
-                None => match find_available_soundfont() {
-                    Some(discovered) => {
-                        owned_path = discovered;
-                        &owned_path
-                    }
-                    None => {
-                        self.synth = None;
-                        return;
-                    }
-                },
-            };
-        let Some(sf) = load_soundfont_cached(path) else {
-            self.synth = None;
-            return;
-        };
+        // moved/corrupted) must not stay silent: fall back to any
+        // discovered SoundFont before giving up, but validate every
+        // candidate (size and SoundFont2 magic) first.
+        let stored = parse_soundfont_path(data)
+            .filter(|stored| Path::new(stored).is_file())
+            .map(PathBuf::from);
+        let discovered = find_available_soundfont();
+        let candidates = stored.into_iter().chain(
+            discovered
+                .into_iter()
+                .filter(|candidate| candidate.is_file()),
+        );
         let sr = (self.sample_rate.round() as i32).clamp(16_000, 192_000);
         let settings = SynthesizerSettings::new(sr);
-        self.synth = Synthesizer::new(&sf, &settings).ok();
-        self.last_program = -1;
-        self.last_bank = -1;
-        self.last_reverb_cc = -1;
-        self.last_chorus_cc = -1;
+        let mut last_error = SoundFontLoadError::Unreadable;
+        for path in candidates {
+            let sf = match load_soundfont_cached(&path) {
+                Ok(sf) => sf,
+                Err(err) => {
+                    last_error = err;
+                    continue;
+                }
+            };
+            let Some(synth) = Synthesizer::new(&sf, &settings).ok() else {
+                last_error = SoundFontLoadError::Parse;
+                continue;
+            };
+            self.synth = Some(synth);
+            self.load_error = None;
+            self.last_program = -1;
+            self.last_bank = -1;
+            self.last_reverb_cc = -1;
+            self.last_chorus_cc = -1;
+            return;
+        }
+        self.synth = None;
+        self.load_error = Some(last_error.message());
     }
 
     fn sync_params(&mut self, params: &[f32]) {
@@ -524,17 +575,40 @@ impl Kernel for GmPlayer {
     }
 
     fn note_on(&mut self, key: u8, velocity: f32) {
+        self.note_on_with_id(key, velocity, None);
+    }
+
+    fn note_on_with_id(&mut self, key: u8, velocity: f32, note_id: Option<u32>) {
+        let key = key.min(127);
+        if note_id.is_some() {
+            let count = &mut self.active_ids[usize::from(key)];
+            *count = count.saturating_add(1);
+        }
         let ch = self.channel();
         if let Some(synth) = &mut self.synth {
             let vel = (velocity.clamp(0.0, 1.0) * 127.0).round().clamp(1.0, 127.0) as i32;
-            synth.note_on(ch, i32::from(key.min(127)), vel);
+            synth.note_on(ch, i32::from(key), vel);
         }
     }
 
     fn note_off(&mut self, key: u8) {
+        self.note_off_with_id(key, None);
+    }
+
+    fn note_off_with_id(&mut self, key: u8, note_id: Option<u32>) {
+        let key = key.min(127);
+        if note_id.is_some() {
+            let count = &mut self.active_ids[usize::from(key)];
+            *count = count.saturating_sub(1);
+            if *count > 0 {
+                return;
+            }
+        } else {
+            self.active_ids[usize::from(key)] = 0;
+        }
         let ch = self.channel();
         if let Some(synth) = &mut self.synth {
-            synth.note_off(ch, i32::from(key.min(127)));
+            synth.note_off(ch, i32::from(key));
         }
     }
 
@@ -657,5 +731,54 @@ mod tests {
             u32::from_le_bytes(state[extra_pos + 4..extra_pos + 8].try_into().unwrap()) as usize;
         let parsed = parse_soundfont_path(&state[extra_pos + 8..extra_pos + 8 + len]);
         assert_eq!(parsed.as_deref(), Some("/tmp/MuseScore_General.sf2"));
+    }
+
+    fn temp_soundfont(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("overdaw-sf-{}-{nanos}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn soundfont_loader_rejects_wrong_magic_and_oversized_files() {
+        let path = temp_soundfont("bad.sf2");
+        std::fs::write(&path, b"not a soundfont").unwrap();
+        assert_eq!(
+            load_soundfont_cached(&path).unwrap_err(),
+            SoundFontLoadError::NotSoundFont
+        );
+        let _ = std::fs::remove_file(&path);
+
+        let path = temp_soundfont("huge.sf2");
+        let file = File::create(&path).unwrap();
+        file.set_len(MAX_SOUNDFONT_BYTES + 1).unwrap();
+        drop(file);
+        assert_eq!(
+            load_soundfont_cached(&path).unwrap_err(),
+            SoundFontLoadError::TooLarge
+        );
+        let _ = std::fs::remove_file(&path);
+
+        let path = temp_soundfont("truncated.sf2");
+        std::fs::write(&path, b"RIFF\x00\x00\x00\x00sfbk").unwrap();
+        assert_eq!(
+            load_soundfont_cached(&path).unwrap_err(),
+            SoundFontLoadError::Parse
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn gm_active_id_refcount_defers_note_off_until_the_last_id() {
+        let mut player = GmPlayer::new(48_000.0, 256);
+        player.note_on_with_id(60, 0.8, Some(1));
+        player.note_on_with_id(60, 0.8, Some(2));
+        assert_eq!(player.active_ids[60], 2);
+        player.note_off_with_id(60, Some(1));
+        assert_eq!(player.active_ids[60], 1);
+        player.note_off_with_id(60, Some(2));
+        assert_eq!(player.active_ids[60], 0);
     }
 }

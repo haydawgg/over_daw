@@ -192,6 +192,16 @@ pub trait Kernel: Send + Sized + 'static {
     fn reset(&mut self);
     fn note_on(&mut self, _key: u8, _velocity: f32) {}
     fn note_off(&mut self, _key: u8) {}
+    /// ID-aware note entry used by the CLAP event loop. `note_id` is `None`
+    /// for live MIDI input and panic/all-notes-off paths; built-in kernels
+    /// that can hold overlapping same-key voices override these and keep the
+    /// legacy methods delegating with `None`.
+    fn note_on_with_id(&mut self, key: u8, velocity: f32, _note_id: Option<u32>) {
+        self.note_on(key, velocity);
+    }
+    fn note_off_with_id(&mut self, key: u8, _note_id: Option<u32>) {
+        self.note_off(key);
+    }
     /// Whether the kernel interprets sustain pedal (CC 64) itself, so the
     /// framework must pass it through instead of latching note-offs. Used by
     /// instruments whose engine (e.g. rustysynth) already tracks the pedal.
@@ -1003,12 +1013,15 @@ fn dispatch_note_off<K: Kernel>(
     damper: &mut bool,
     sustained: &mut [bool; 128],
     key: u8,
+    note_id: Option<u32>,
 ) {
     let key = key.min(127);
     if *damper && !kernel.handles_sustain() {
+        // The latch is per key; when the pedal lifts, every voice on the
+        // key is released. This preserves overlap until the pedal-up.
         sustained[usize::from(key)] = true;
     } else {
-        kernel.note_off(key);
+        kernel.note_off_with_id(key, note_id);
     }
 }
 
@@ -1017,7 +1030,7 @@ fn release_sustained<K: Kernel>(kernel: &mut K, sustained: &mut [bool; 128]) {
     for (key, latched) in sustained.iter_mut().enumerate() {
         if *latched {
             *latched = false;
-            kernel.note_off(key as u8);
+            kernel.note_off_with_id(key as u8, None);
         }
     }
 }
@@ -1043,29 +1056,39 @@ fn handle_event<K: Kernel>(
             Some(CoreEventSpace::NoteOn(note)) => {
                 if let Match::Specific(key) = note.key() {
                     let key = key.min(127) as u8;
+                    let note_id = match note.note_id() {
+                        Match::Specific(id) => Some(id),
+                        Match::All => None,
+                    };
                     if note.velocity() > 0.0 {
                         // A re-struck key is no longer pedal-latched.
                         sustained[usize::from(key)] = false;
-                        kernel.note_on(key, note.velocity() as f32);
+                        kernel.note_on_with_id(key, note.velocity() as f32, note_id);
                     } else {
-                        dispatch_note_off(kernel, damper, sustained, key);
+                        dispatch_note_off(kernel, damper, sustained, key, note_id);
                     }
                 }
             }
-            Some(CoreEventSpace::NoteOff(note)) => match note.key() {
-                Match::Specific(key) => {
-                    dispatch_note_off(kernel, damper, sustained, key.min(127) as u8)
+            Some(CoreEventSpace::NoteOff(note)) => {
+                let note_id = match note.note_id() {
+                    Match::Specific(id) => Some(id),
+                    Match::All => None,
+                };
+                match note.key() {
+                    Match::Specific(key) => {
+                        dispatch_note_off(kernel, damper, sustained, key.min(127) as u8, note_id)
+                    }
+                    Match::All => {
+                        // A match-all note-off is a panic, not 128 pedal latches:
+                        // clear the pedal and release every key immediately.
+                        clear_pedal(damper, sustained);
+                        // Kernels with their own pedal state (GmPlayer) must
+                        // clear it too, or sustained notes outlive the panic.
+                        kernel.control_change(121, 0);
+                        (0..128).for_each(|key| kernel.note_off_with_id(key as u8, None));
+                    }
                 }
-                Match::All => {
-                    // A match-all note-off is a panic, not 128 pedal latches:
-                    // clear the pedal and release every key immediately.
-                    clear_pedal(damper, sustained);
-                    // Kernels with their own pedal state (GmPlayer) must
-                    // clear it too, or sustained notes outlive the panic.
-                    kernel.control_change(121, 0);
-                    (0..128).for_each(|key| kernel.note_off(key as u8));
-                }
-            },
+            }
             Some(CoreEventSpace::NoteChoke(_)) => {
                 clear_pedal(damper, sustained);
                 kernel.choke();
@@ -1093,9 +1116,9 @@ fn handle_event<K: Kernel>(
                     0x90 if data2 > 0 => {
                         let key = data1 & 0x7F;
                         sustained[usize::from(key)] = false;
-                        kernel.note_on(key, f32::from(data2) / 127.0);
+                        kernel.note_on_with_id(key, f32::from(data2) / 127.0, None);
                     }
-                    0x80 | 0x90 => dispatch_note_off(kernel, damper, sustained, data1 & 0x7F),
+                    0x80 | 0x90 => dispatch_note_off(kernel, damper, sustained, data1 & 0x7F, None),
                     0xE0 => {
                         let bend = (i32::from(data2 & 0x7F) << 7 | i32::from(data1 & 0x7F)) - 8192;
                         kernel.pitch_bend(bend as f32 / 8192.0 * PITCH_BEND_RANGE);
@@ -1127,7 +1150,7 @@ fn handle_event<K: Kernel>(
                     0xB0 if data1 == 123 => {
                         clear_pedal(damper, sustained);
                         kernel.control_change(121, 0);
-                        (0..128).for_each(|key| kernel.note_off(key));
+                        (0..128).for_each(|key| kernel.note_off_with_id(key, None));
                     }
                     0xB0 if matches!(data1, 1 | 7 | 10 | 11) => {
                         // Standard performance controllers (mod wheel,
@@ -1284,7 +1307,7 @@ mod tests {
 
         // CC 64 down (127): the note-off latches instead of releasing.
         damper = true;
-        dispatch_note_off(&mut keys, &mut damper, &mut sustained, 60);
+        dispatch_note_off(&mut keys, &mut damper, &mut sustained, 60, None);
         assert!(sustained[60]);
         assert!(
             render_peak(&mut keys, &mut left, &mut right) > 0.01,

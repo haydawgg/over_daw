@@ -37,6 +37,9 @@ pub enum MidiFileError {
     Io(std::io::Error),
     Parse(midly::Error),
     UnsupportedTimecodeTiming,
+    /// The project expands past the loop budgets; exporting would silently
+    /// truncate repetitions, so it is refused instead.
+    BudgetExceeded(String),
 }
 
 impl fmt::Display for MidiFileError {
@@ -50,6 +53,7 @@ impl fmt::Display for MidiFileError {
                     "SMPTE timecode MIDI timing is unsupported (requires PPQ metrical)"
                 )
             }
+            Self::BudgetExceeded(err) => write!(f, "project too large to export: {err}"),
         }
     }
 }
@@ -304,6 +308,9 @@ pub fn import_midi_file(path: &Path) -> Result<ImportedMidi, MidiFileError> {
 
 /// Serializes `project` into an SMF Format 1 byte vector at `PPQ = 960`.
 pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFileError> {
+    project
+        .validate_loop_budgets()
+        .map_err(MidiFileError::BudgetExceeded)?;
     let header = Header::new(Format::Parallel, Timing::Metrical(u15::new(PPQ as u16)));
     let mut smf = Smf::new(header);
 
@@ -924,5 +931,20 @@ mod tests {
             .map(|p| (p.kind, p.value))
             .collect();
         assert_eq!(got, vec![(MidiControlKind::ControlChange(64), 127)]);
+    }
+
+    #[test]
+    fn midi_export_refuses_a_project_past_the_loop_budget() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip = project.tracks[0].clips[0].id;
+        let clip = project.clip_mut(track, clip).unwrap();
+        clip.looped = true;
+        clip.loop_length_ticks = Some(960);
+        clip.length_ticks = 960 * 5_000;
+        assert!(matches!(
+            export_project_to_midi_bytes(&project),
+            Err(MidiFileError::BudgetExceeded(_))
+        ));
     }
 }

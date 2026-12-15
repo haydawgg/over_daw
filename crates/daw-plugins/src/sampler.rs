@@ -175,6 +175,7 @@ enum Stage {
 struct Voice {
     active: bool,
     key: u8,
+    note_id: Option<u32>,
     pos: f64,
     vel: f32,
     env: f32,
@@ -194,6 +195,7 @@ impl Voice {
         Self {
             active: false,
             key: 0,
+            note_id: None,
             pos: 0.0,
             vel: 0.0,
             env: 0.0,
@@ -371,12 +373,17 @@ impl Kernel for Sampler {
     }
 
     fn note_on(&mut self, key: u8, velocity: f32) {
+        self.note_on_with_id(key, velocity, None);
+    }
+
+    fn note_on_with_id(&mut self, key: u8, velocity: f32, note_id: Option<u32>) {
         let key = key.min(127);
-        // Retrigger a voice already on this key.
+        // Retrigger the same note identity; a different ID on the same key
+        // takes another voice instead of cutting the first note short.
         let target = self
             .voices
             .iter()
-            .position(|voice| voice.active && voice.key == key)
+            .position(|voice| voice.active && voice.key == key && voice.note_id == note_id)
             .or_else(|| self.voices.iter().position(|voice| !voice.active))
             .or_else(|| {
                 self.voices
@@ -393,6 +400,7 @@ impl Kernel for Sampler {
             let voice = &mut self.voices[index];
             voice.active = true;
             voice.key = key;
+            voice.note_id = note_id;
             voice.slice = slice;
             // -1.0 = "not yet positioned": render() snaps to the Start frame
             // (Start is a render-time param the kernel does not see here).
@@ -416,11 +424,19 @@ impl Kernel for Sampler {
     }
 
     fn note_off(&mut self, key: u8) {
+        self.note_off_with_id(key, None);
+    }
+
+    fn note_off_with_id(&mut self, key: u8, note_id: Option<u32>) {
         // Voices latched one-shot at note-on ignore note-off entirely, so
         // releasing a short trigger during Attack still finishes the full
         // envelope. Toggling One-Shot mid-note does not affect them.
         for voice in &mut self.voices {
-            if voice.active && !voice.one_shot && voice.key == key && voice.stage != Stage::Release
+            if voice.active
+                && !voice.one_shot
+                && voice.key == key
+                && note_id.is_none_or(|id| voice.note_id == Some(id))
+                && voice.stage != Stage::Release
             {
                 voice.stage = Stage::Release;
             }
@@ -859,6 +875,39 @@ mod tests {
         assert!(
             peak < 0.25,
             "adjacent spike bled into slice 0 playback: peak {peak}"
+        );
+    }
+
+    #[test]
+    fn overlapping_same_key_ids_take_separate_voices_and_release_independently() {
+        let (left_data, right_data) = sine_pcm(4_800);
+        let packed = pack_sample_state(48_000, &left_data, &right_data);
+        let mut sampler = Sampler::new(48_000.0, 512);
+        sampler.load_extra(&packed);
+        sampler.note_on_with_id(60, 0.9, Some(11));
+        sampler.note_on_with_id(60, 0.9, Some(12));
+        assert_eq!(
+            sampler
+                .voices
+                .iter()
+                .filter(|voice| voice.active && voice.key == 60)
+                .count(),
+            2
+        );
+        sampler.note_off_with_id(60, Some(11));
+        assert!(
+            sampler.voices.iter().any(|voice| {
+                voice.note_id == Some(12) && voice.active && voice.stage != Stage::Release
+            }),
+            "the second ID must keep sounding"
+        );
+        sampler.note_off_with_id(60, Some(12));
+        assert!(
+            sampler
+                .voices
+                .iter()
+                .filter(|voice| voice.note_id == Some(12))
+                .all(|voice| voice.stage == Stage::Release)
         );
     }
 }

@@ -3,12 +3,47 @@
 use super::*;
 
 impl Project {
+    /// Whether a section edit would have to materialize a loop past the
+    /// per-clip cap, or split past the materialized length. Such an edit is
+    /// refused before anything mutates.
+    fn loop_edit_refused(&self, start_tick: u64, end_tick: u64) -> bool {
+        for track in &self.tracks {
+            for clip in &track.clips {
+                if !clip.looped
+                    || clip.start_tick >= end_tick
+                    || clip.start_tick.saturating_add(clip.length_ticks) <= start_tick
+                {
+                    continue;
+                }
+                if !clip.loop_expansion_fits() {
+                    return true;
+                }
+                let materialized = clip.loop_materialized_length();
+                let cut_start = start_tick.saturating_sub(clip.start_tick);
+                let cut_end = end_tick.saturating_sub(clip.start_tick);
+                if clip.start_tick < start_tick && cut_start >= materialized {
+                    return true;
+                }
+                if clip.start_tick < end_tick
+                    && end_tick < clip.start_tick.saturating_add(clip.length_ticks)
+                    && cut_end >= materialized
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Inserts `length_ticks` of silence at `at_tick`: clips straddling the
     /// point are split, and everything at/after it (clips, markers, tempo
     /// points, automation) shifts later by the inserted length.
-    pub fn insert_time(&mut self, at_tick: u64, length_ticks: u64) {
+    pub fn insert_time(&mut self, at_tick: u64, length_ticks: u64) -> bool {
         if length_ticks == 0 {
-            return;
+            return true;
+        }
+        if self.loop_edit_refused(at_tick, at_tick) {
+            return false;
         }
         let tempo = self.tempo_map();
         // Allocate split IDs from a seeded counter (written back after the
@@ -33,8 +68,13 @@ impl Project {
                     clip.start_tick = clip.start_tick.saturating_add(length_ticks);
                     clips.push(clip);
                 } else {
-                    let (left, right) =
-                        Self::split_midi_at(&mut allocate, &clip, at_tick - clip.start_tick);
+                    let Some((left, right)) =
+                        Self::split_midi_at(&mut allocate, &clip, at_tick - clip.start_tick)
+                    else {
+                        // Preflight refused this edit; keep the clip intact.
+                        clips.push(clip);
+                        continue;
+                    };
                     clips.push(left);
                     let mut right = right;
                     right.start_tick = right.start_tick.saturating_add(length_ticks);
@@ -131,19 +171,24 @@ impl Project {
         }
         normalize_tempo_points(&mut self.tempo_points);
         crate::normalize_signature_points(&mut self.signature_points);
+        true
     }
 
     /// Ripple-deletes `[start_tick, end_tick)`: content inside is removed
     /// (clips are split at both edges), everything after shifts earlier.
-    pub fn delete_time(&mut self, start_tick: u64, end_tick: u64) {
+    pub fn delete_time(&mut self, start_tick: u64, end_tick: u64) -> bool {
         if end_tick <= start_tick {
-            return;
+            return true;
+        }
+        if self.loop_edit_refused(start_tick, end_tick) {
+            return false;
         }
         let removed = end_tick - start_tick;
         let tempo = self.tempo_map();
         // The tempo map after deletion, precomputed so shifted
         // fixed-tempo clips can be retimed from their old start to their
         // new start while the old positions are still on the clips.
+        let tempo_at_end = tempo.bpm_at_tick(end_tick);
         let mut after_points: Vec<TempoPoint> = self
             .tempo_points
             .iter()
@@ -157,8 +202,22 @@ impl Project {
                 bpm: point.bpm,
             })
             .collect();
+        // A ripple cut must splice the tempo as it stood at the cut's end on
+        // top of the material before the cut, exactly like the meter splice
+        // below. Without this, deleting a region that contains a tempo
+        // change leaves the earlier tempo playing over the surviving after
+        // section, and fixed-tempo audio clips are retimed from the wrong map.
+        let mut after_bpm = self.transport.bpm;
+        if start_tick == 0 {
+            after_bpm = tempo_at_end;
+        } else if tempo_at_end != tempo.bpm_at_tick(start_tick - 1) {
+            after_points.push(TempoPoint {
+                tick: start_tick,
+                bpm: tempo_at_end,
+            });
+        }
         normalize_tempo_points(&mut after_points);
-        let after_tempo = TempoMap::new(self.transport.bpm, &after_points);
+        let after_tempo = TempoMap::new(after_bpm, &after_points);
         let mut next_id = self.next_id.max(1);
         for track_idx in 0..self.tracks.len() {
             let mut allocate = || {
@@ -185,7 +244,11 @@ impl Project {
                 // Looped patterns are materialised first so later cycles
                 // survive the ripple exactly as played.
                 let mut clip = clip;
-                clip.materialize_loop(&mut allocate);
+                if !clip.materialize_loop(&mut allocate) {
+                    debug_assert!(false, "loop preflight must prevent this");
+                    clips.push(clip);
+                    continue;
+                }
                 if clip.start_tick < start_tick {
                     let cut = start_tick - clip.start_tick;
                     let mut left = clip.clone();
@@ -417,23 +480,21 @@ impl Project {
                 signature: meter.at(end_tick),
             });
         }
-        self.tempo_points
-            .retain(|point| !(start_tick..end_tick).contains(&point.tick));
-        for point in &mut self.tempo_points {
-            if point.tick >= end_tick {
-                point.tick -= removed;
-            }
-        }
-        normalize_tempo_points(&mut self.tempo_points);
+        self.transport.bpm = after_bpm;
+        self.tempo_points = after_points;
         crate::normalize_signature_points(&mut self.signature_points);
+        true
     }
 
     /// Duplicates `[start_tick, end_tick)`: inserts the section length at
     /// `end_tick` and copies the section (clips sliced to the range, markers,
     /// tempo points, automation) into the inserted space.
-    pub fn duplicate_time(&mut self, start_tick: u64, end_tick: u64) {
+    pub fn duplicate_time(&mut self, start_tick: u64, end_tick: u64) -> bool {
         if end_tick <= start_tick {
-            return;
+            return true;
+        }
+        if self.loop_edit_refused(start_tick, end_tick) {
+            return false;
         }
         let len = end_tick - start_tick;
         let tempo = self.tempo_map();
@@ -465,7 +526,10 @@ impl Project {
                     continue;
                 }
                 let mut copy = clip.clone();
-                copy.materialize_loop(&mut || 0);
+                if !copy.materialize_loop(&mut || 0) {
+                    debug_assert!(false, "loop preflight must prevent this");
+                    continue;
+                }
                 copy.id = 0;
                 copy.start_tick = from.saturating_add(len);
                 copy.length_ticks = to - from;
@@ -639,7 +703,9 @@ impl Project {
             })
             .collect();
 
-        self.insert_time(end_tick, len);
+        if !self.insert_time(end_tick, len) {
+            return false;
+        }
         for index in frozen_invalidated {
             self.tracks[index].frozen = None;
         }
@@ -743,5 +809,6 @@ impl Project {
         self.tempo_points.extend(tempo_copies);
         normalize_tempo_points(&mut self.tempo_points);
         crate::normalize_signature_points(&mut self.signature_points);
+        true
     }
 }

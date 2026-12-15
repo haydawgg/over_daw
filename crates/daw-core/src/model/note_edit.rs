@@ -547,11 +547,13 @@ impl Project {
         picked.sort_by_key(|clip| (clip.start_tick, clip.id));
         // Looped clips contribute every repetition, not just the pattern.
         for clip in &mut picked {
-            clip.materialize_loop(&mut || {
+            if !clip.materialize_loop(&mut || {
                 let id = nid;
                 nid = nid.saturating_add(1);
                 id
-            });
+            }) {
+                return None;
+            }
         }
         let start = picked[0].start_tick;
         let end = picked

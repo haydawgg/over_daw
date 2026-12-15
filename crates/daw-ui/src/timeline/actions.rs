@@ -328,7 +328,7 @@ impl TimelineView {
             ClipAction::InsertSilence | ClipAction::DeleteTime | ClipAction::DuplicateTime => {
                 let region = project.transport.loop_region;
                 if region.enabled && region.is_valid() {
-                    match action {
+                    let applied = match action {
                         ClipAction::InsertSilence => {
                             project.insert_time(region.start_tick, region.length_ticks())
                         }
@@ -336,16 +336,25 @@ impl TimelineView {
                             project.delete_time(region.start_tick, region.end_tick)
                         }
                         _ => project.duplicate_time(region.start_tick, region.end_tick),
+                    };
+                    if applied {
+                        out.sequence_dirty = true;
+                        out.audio_clips_dirty = true;
+                        out.full_engine_sync = true;
+                        out.discrete_edited = true;
+                        out.status = Some(match action {
+                            ClipAction::InsertSilence => {
+                                "Inserted loop length of silence".to_owned()
+                            }
+                            ClipAction::DeleteTime => "Deleted loop time (ripple)".to_owned(),
+                            _ => "Duplicated loop section".to_owned(),
+                        });
+                    } else {
+                        out.status = Some(
+                            "Section edit refused: a looped clip expands too far to edit safely"
+                                .to_owned(),
+                        );
                     }
-                    out.sequence_dirty = true;
-                    out.audio_clips_dirty = true;
-                    out.full_engine_sync = true;
-                    out.discrete_edited = true;
-                    out.status = Some(match action {
-                        ClipAction::InsertSilence => "Inserted loop length of silence".to_owned(),
-                        ClipAction::DeleteTime => "Deleted loop time (ripple)".to_owned(),
-                        _ => "Duplicated loop section".to_owned(),
-                    });
                 }
             }
             ClipAction::Process(process) => {
