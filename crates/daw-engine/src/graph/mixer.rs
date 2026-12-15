@@ -352,7 +352,8 @@ impl TrackMixer {
         let _ = self.midi_out_tx.push(MidiOutPacket {
             port_index,
             bytes: [kind | channel, data1.min(127), data2.min(127)],
-            len: 3,
+            // Program change and channel pressure are 2-byte messages.
+            len: if matches!(kind, 0xC0 | 0xD0) { 2 } else { 3 },
         });
     }
 

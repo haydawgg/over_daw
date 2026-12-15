@@ -173,6 +173,24 @@ pub(super) fn pair_phrase(
                     channel,
                 });
             }
+            LiveMidiEvent::ChannelPressure { value }
+            | LiveMidiEvent::PolyPressure { value, .. } => {
+                let kind = match event.event {
+                    LiveMidiEvent::PolyPressure { pitch, .. } => {
+                        MidiControlKind::PolyPressure(pitch)
+                    }
+                    _ => MidiControlKind::ChannelPressure,
+                };
+                if kind.is_persistable() {
+                    controls.push(MidiControlPoint {
+                        id: 0,
+                        tick,
+                        kind,
+                        value: kind.clamp_value(i16::from(value)),
+                        channel,
+                    });
+                }
+            }
             LiveMidiEvent::AllNotesOff => {
                 for ((note_channel, pitch), stack) in open.iter_mut() {
                     for (start, velocity) in stack.drain(..) {

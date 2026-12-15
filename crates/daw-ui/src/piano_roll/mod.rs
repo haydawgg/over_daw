@@ -122,15 +122,18 @@ pub enum ControllerLane {
     ModWheel,
     PitchBend,
     Expression,
+    /// Channel pressure (mono aftertouch).
+    Aftertouch,
 }
 
 impl ControllerLane {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Velocity,
         Self::Sustain,
         Self::ModWheel,
         Self::PitchBend,
         Self::Expression,
+        Self::Aftertouch,
     ];
 
     /// Full name for the lane-picker menu.
@@ -142,6 +145,7 @@ impl ControllerLane {
             Self::ModWheel => "Mod Wheel (CC 1)",
             Self::PitchBend => "Pitch Bend",
             Self::Expression => "Expression (CC 11)",
+            Self::Aftertouch => "Aftertouch (Channel Pressure)",
         }
     }
 
@@ -154,6 +158,7 @@ impl ControllerLane {
             Self::ModWheel => "Mod",
             Self::PitchBend => "Bend",
             Self::Expression => "Expr",
+            Self::Aftertouch => "AT",
         }
     }
 
@@ -166,6 +171,7 @@ impl ControllerLane {
             Self::ModWheel => Some(MidiControlKind::ControlChange(1)),
             Self::PitchBend => Some(MidiControlKind::PitchBend),
             Self::Expression => Some(MidiControlKind::ControlChange(11)),
+            Self::Aftertouch => Some(MidiControlKind::ChannelPressure),
         }
     }
 

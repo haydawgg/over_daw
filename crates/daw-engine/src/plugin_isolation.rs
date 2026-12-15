@@ -63,6 +63,10 @@ pub const EVENT_PARAM_MOD: u32 = 8;
 /// bypass state so in-flight blocks and the resume after unbypassing
 /// cannot resurrect stale notes/events.
 pub const EVENT_BYPASS: u32 = 9;
+/// MIDI channel pressure (`b` = value `0..=127`).
+pub const EVENT_CHANNEL_PRESSURE: u32 = 10;
+/// Polyphonic key pressure (`a` = pitch, `b` = value `0..=127`).
+pub const EVENT_POLY_PRESSURE: u32 = 11;
 
 pub(crate) struct Events {
     items: [IsolationEvent; MAX_EVENTS],

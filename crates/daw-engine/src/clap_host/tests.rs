@@ -2349,6 +2349,64 @@ fn instrument_events_use_the_track_midi_channel() {
 }
 
 #[test]
+fn pressure_uses_midi_aftertouch_or_clap_pressure_expressions() {
+    let (mut drums, mut node) = LoadedClapPlugin::load_from_path(
+        Path::new(BUILTIN_BUNDLE_PATH),
+        "org.overdaw.drums",
+        "",
+        ClapPluginRole::Instrument,
+        48_000,
+        256,
+        None,
+    )
+    .unwrap();
+    node.set_midi_channel(5);
+
+    // MIDI dialect: 2-byte channel pressure and 3-byte poly pressure.
+    node.supports_midi_notes = true;
+    node.supports_clap_notes = false;
+    node.input_events.clear();
+    node.queue_channel_pressure(3, 99, None);
+    node.queue_poly_pressure(4, 60, 77, Some(2));
+    let midi: Vec<[u8; 3]> = node
+        .input_events
+        .iter()
+        .filter_map(|e| e.as_event::<MidiEvent>().map(|m| m.data()))
+        .collect();
+    assert_eq!(midi, vec![[0xD5, 99, 0], [0xA2, 60, 77]]);
+
+    // CLAP-note-only plug-ins get pressure note expressions instead.
+    node.supports_midi_notes = false;
+    node.supports_clap_notes = true;
+    node.input_events.clear();
+    node.queue_channel_pressure(0, 127, None);
+    node.queue_poly_pressure(0, 64, 0, Some(1));
+    let expressions: Vec<(i16, i16, i32, f64)> = node
+        .input_events
+        .iter()
+        .filter_map(|e| e.as_event::<NoteExpressionEvent>())
+        .map(|e| {
+            assert_eq!(e.expression_type(), Some(NoteExpressionType::Pressure));
+            let raw = e.as_raw();
+            (raw.channel, raw.key, raw.note_id, e.value())
+        })
+        .collect();
+    assert_eq!(
+        expressions,
+        vec![(5, -1, -1, 1.0), (1, 64, -1, 0.0)],
+        "channel pressure addresses every key; poly pressure one key"
+    );
+
+    // Bypassed nodes drop pressure like every other note event.
+    node.set_bypassed(true);
+    node.input_events.clear();
+    node.queue_channel_pressure(0, 10, None);
+    assert_eq!(node.input_events.len(), 0);
+    node.set_bypassed(false);
+    drums.deactivate_node(node);
+}
+
+#[test]
 fn changing_the_midi_channel_releases_held_notes() {
     let (mut drums, mut node) = LoadedClapPlugin::load_from_path(
         Path::new(BUILTIN_BUNDLE_PATH),

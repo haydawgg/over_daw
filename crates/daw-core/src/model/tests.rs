@@ -5550,3 +5550,68 @@ fn duplicate_track_and_midi_import_preflight_the_note_budget() {
     assert!(project.import_midi(imported).is_empty());
     assert_eq!(project, before, "nothing adopted, no partial tracks");
 }
+
+#[test]
+fn pressure_points_persist_clamp_and_follow_transposed_notes() {
+    let mut project = Project::demo_4bar();
+    let track = project.add_track("Aftertouch").unwrap();
+    let clip = project.add_clip(track, "Press", 0, 3_840).unwrap();
+    let held = project.add_note(track, clip, 60, 100, 0, 960).unwrap();
+    project.add_note(track, clip, 64, 100, 0, 960).unwrap();
+    project
+        .add_control_point(track, clip, MidiControlKind::ChannelPressure, 0, 300)
+        .unwrap();
+    project
+        .add_control_point(track, clip, MidiControlKind::PolyPressure(60), 240, 70)
+        .unwrap();
+    project
+        .add_control_point(track, clip, MidiControlKind::PolyPressure(64), 240, 50)
+        .unwrap();
+    // Channel pressure clamps into the 7-bit range like a CC.
+    assert!(
+        project
+            .clip(track, clip)
+            .unwrap()
+            .control_events
+            .iter()
+            .any(|p| p.kind == MidiControlKind::ChannelPressure && p.value == 127)
+    );
+
+    let json = project.to_json_pretty().unwrap();
+    let mut loaded = Project::from_json(&json).unwrap();
+    let kinds: Vec<_> = loaded
+        .clip(track, clip)
+        .unwrap()
+        .control_events
+        .iter()
+        .map(|p| (p.kind, p.value))
+        .collect();
+    assert!(kinds.contains(&(MidiControlKind::ChannelPressure, 127)));
+    assert!(kinds.contains(&(MidiControlKind::PolyPressure(60), 70)));
+    assert!(kinds.contains(&(MidiControlKind::PolyPressure(64), 50)));
+
+    // Transposing one note moves only its own poly pressure.
+    assert!(loaded.transpose_notes(track, clip, &[held], 2));
+    let kinds: Vec<_> = loaded
+        .clip(track, clip)
+        .unwrap()
+        .control_events
+        .iter()
+        .map(|p| p.kind)
+        .collect();
+    assert!(kinds.contains(&MidiControlKind::PolyPressure(62)));
+    assert!(kinds.contains(&MidiControlKind::PolyPressure(64)));
+    assert!(!kinds.contains(&MidiControlKind::PolyPressure(60)));
+
+    // Transposing the whole clip moves all of it.
+    assert!(loaded.transpose_clip(track, clip, -12));
+    let kinds: Vec<_> = loaded
+        .clip(track, clip)
+        .unwrap()
+        .control_events
+        .iter()
+        .map(|p| p.kind)
+        .collect();
+    assert!(kinds.contains(&MidiControlKind::PolyPressure(50)));
+    assert!(kinds.contains(&MidiControlKind::PolyPressure(52)));
+}

@@ -31,33 +31,45 @@ pub enum MidiControlKind {
     ControlChange(u8),
     /// 14-bit signed pitch bend (`-8192..=8191`).
     PitchBend,
+    /// Channel pressure / mono aftertouch (`0..=127`).
+    ChannelPressure,
+    /// Polyphonic key pressure for one pitch (`0..=127`).
+    PolyPressure(u8),
 }
 
 impl MidiControlKind {
-    /// Deterministic ordering key: CC numbers ascending, pitch bend last.
+    /// Deterministic ordering key: CC numbers ascending, then pitch bend,
+    /// channel pressure and per-pitch poly pressure.
     #[must_use]
     pub fn order_key(self) -> u16 {
         match self {
             Self::ControlChange(cc) => u16::from(cc.min(119)),
             Self::PitchBend => 120,
+            Self::ChannelPressure => 121,
+            Self::PolyPressure(pitch) => 122 + u16::from(pitch.min(127)),
         }
     }
 
-    /// Clamps `value` into this kind's valid range (CC `0..=127`, bend `-8192..=8191`).
+    /// Clamps `value` into this kind's valid range (CC and pressure
+    /// `0..=127`, bend `-8192..=8191`).
     #[must_use]
     pub fn clamp_value(self, value: i16) -> i16 {
         match self {
-            Self::ControlChange(_) => value.clamp(0, 127),
+            Self::ControlChange(_) | Self::ChannelPressure | Self::PolyPressure(_) => {
+                value.clamp(0, 127)
+            }
             Self::PitchBend => value.clamp(-8192, 8191),
         }
     }
 
-    /// Whether this kind survives sanitization (channel-mode CCs `120..=127` do not).
+    /// Whether this kind survives sanitization (channel-mode CCs `120..=127`
+    /// and out-of-range poly-pressure pitches do not).
     #[must_use]
     pub const fn is_persistable(self) -> bool {
         match self {
             Self::ControlChange(cc) => cc <= 119,
-            Self::PitchBend => true,
+            Self::PolyPressure(pitch) => pitch <= 127,
+            Self::PitchBend | Self::ChannelPressure => true,
         }
     }
 }
@@ -68,7 +80,7 @@ pub struct MidiControlPoint {
     pub id: u64,
     pub tick: u64, // clip-local tick
     pub kind: MidiControlKind,
-    /// `0..=127` for CC, `-8192..=8191` for PitchBend.
+    /// `0..=127` for CC and pressure, `-8192..=8191` for PitchBend.
     pub value: i16,
     /// Explicit MIDI channel (`0..=15`) this point was recorded on, or
     /// `None` to follow the track's configured MIDI channel.

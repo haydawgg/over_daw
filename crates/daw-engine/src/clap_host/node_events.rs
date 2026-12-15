@@ -217,6 +217,71 @@ impl ClapAudioNode {
         );
     }
 
+    /// Queues channel pressure (aftertouch, `0..=127`), allocation-free.
+    /// MIDI-dialect plug-ins get a `0xDn` message; CLAP-note-only plug-ins
+    /// get a pressure note expression addressed to every key on the channel.
+    pub fn queue_channel_pressure(&mut self, sample_offset: u32, value: u8, channel: Option<u8>) {
+        self.queue_pressure(sample_offset, None, value, channel);
+    }
+
+    /// Queues polyphonic key pressure for `pitch` (`0..=127`), allocation-free.
+    pub fn queue_poly_pressure(
+        &mut self,
+        sample_offset: u32,
+        pitch: u8,
+        value: u8,
+        channel: Option<u8>,
+    ) {
+        self.queue_pressure(sample_offset, Some(pitch.min(127)), value, channel);
+    }
+
+    fn queue_pressure(
+        &mut self,
+        sample_offset: u32,
+        pitch: Option<u8>,
+        value: u8,
+        channel: Option<u8>,
+    ) {
+        if self.bypassed || !(self.supports_midi_notes || self.supports_clap_notes) {
+            return;
+        }
+        if !self.has_room() {
+            return;
+        }
+        let channel = channel.unwrap_or(self.midi_channel).min(15);
+        let value = value.min(127);
+        if self.supports_midi_notes {
+            let bytes = match pitch {
+                Some(pitch) => [0xA0 | channel, pitch, value],
+                None => [0xD0 | channel, value, 0],
+            };
+            self.input_events
+                .push(&MidiEvent::new(sample_offset, 0, bytes));
+        } else {
+            let key = pitch.map_or(Match::All, |pitch| Match::Specific(u16::from(pitch)));
+            let ev = NoteExpressionEvent::new(
+                sample_offset,
+                Pckn::new(0_u16, u16::from(channel), key, Match::<u32>::All),
+                NoteExpressionType::Pressure,
+                f64::from(value) / 127.0,
+            );
+            self.input_events.push(&ev);
+        }
+        self.mirror_isolation_event(
+            if pitch.is_some() {
+                crate::plugin_isolation::EVENT_POLY_PRESSURE
+            } else {
+                crate::plugin_isolation::EVENT_CHANNEL_PRESSURE
+            },
+            sample_offset,
+            u32::from(pitch.unwrap_or(0)),
+            u32::from(value),
+            0.0,
+            None,
+            Some(channel),
+        );
+    }
+
     /// Releases all currently held sequencer notes without disturbing live keyboard notes.
     pub fn release_sequencer_notes(&mut self) {
         // Reset controllers on every channel this node sounded on, not only

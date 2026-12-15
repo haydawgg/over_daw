@@ -530,6 +530,13 @@ impl Project {
                 changed = true;
             }
         }
+        // Poly pressure is addressed by key: it follows its notes.
+        for point in &mut clip.control_events {
+            if let MidiControlKind::PolyPressure(pitch) = point.kind {
+                let next_pitch = (i16::from(pitch) + shift).clamp(0, 127) as u8;
+                point.kind = MidiControlKind::PolyPressure(next_pitch);
+            }
+        }
         changed
     }
 
@@ -549,6 +556,27 @@ impl Project {
         };
         let shift = i16::from(semitones);
         let mut changed = false;
+        // Poly pressure inside a moved note's span (same key and channel)
+        // follows that note; pressure belonging to unselected notes stays.
+        let moved: Vec<MidiNote> = clip
+            .notes
+            .iter()
+            .filter(|note| note_ids.contains(&note.id))
+            .copied()
+            .collect();
+        for point in &mut clip.control_events {
+            if let MidiControlKind::PolyPressure(pitch) = point.kind
+                && let Some(note) = moved.iter().find(|note| {
+                    note.pitch == pitch
+                        && note.channel == point.channel
+                        && (note.start_tick..note.end_tick().max(note.start_tick + 1))
+                            .contains(&point.tick)
+                })
+            {
+                let next_pitch = (i16::from(note.pitch) + shift).clamp(0, 127) as u8;
+                point.kind = MidiControlKind::PolyPressure(next_pitch);
+            }
+        }
         for note in &mut clip.notes {
             if !note_ids.contains(&note.id) {
                 continue;

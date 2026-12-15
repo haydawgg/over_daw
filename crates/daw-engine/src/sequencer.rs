@@ -77,6 +77,27 @@ pub trait NoteSink {
     ) {
     }
 
+    /// Sequencer/live channel pressure (`0..=127`). Default: ignored.
+    fn channel_pressure(
+        &mut self,
+        _track_id: u64,
+        _value: u8,
+        _channel: Option<u8>,
+        _source: NoteSource,
+    ) {
+    }
+
+    /// Sequencer/live polyphonic key pressure (`0..=127`). Default: ignored.
+    fn poly_pressure(
+        &mut self,
+        _track_id: u64,
+        _pitch: u8,
+        _value: u8,
+        _channel: Option<u8>,
+        _source: NoteSource,
+    ) {
+    }
+
     fn release_source(&mut self, source: NoteSource);
 
     fn release_sequencer_voices_except(&mut self, keep: impl FnMut(u64, u64, u8) -> bool);
@@ -104,7 +125,7 @@ pub struct Sequencer {
     /// Preallocated latest-per-key control events collected during a chase
     /// (reverse scan), fired in forward order afterwards. Capacity covers
     /// the maximum distinct keys from a sanitized project (`MAX_TRACKS`
-    /// (64) tracks × 129 kinds), so chasing never allocates.
+    /// tracks × 130 kinds), so chasing never allocates.
     chase_scratch: Vec<ControlEvent>,
     /// Checkpointed controller-chase index of the current prepared sequence
     /// (stale after a legacy unprepared swap; see `ControlChaseIndex::covers`).
@@ -143,7 +164,7 @@ impl Sequencer {
                 end_tick: loop_end_tick,
                 ..loop_region
             },
-            chase_scratch: Vec::with_capacity(daw_core::MAX_TRACKS * 129),
+            chase_scratch: Vec::with_capacity(daw_core::MAX_TRACKS * 130),
             playhead_sample: 0,
             next_event_idx: 0,
             next_control_idx: 0,
@@ -706,19 +727,24 @@ impl Sequencer {
         let before = controls.partition_point(|ev| self.tick_to_sample(ev.tick) < target_sample);
         if self.notes_indexed && self.controls.covers(controls) {
             // Checkpointed index: at most one checkpoint span is scanned.
+            // Poly pressure is per-key performance data: it is never chased
+            // (the chased notes start with fresh pressure).
             self.controls
                 .visit_latest_before(controls, before, track, |ev| {
-                    fire_control_event(ev, sink);
+                    if !matches!(ev.kind, MidiControlKind::PolyPressure(_)) {
+                        fire_control_event(ev, sink);
+                    }
                 });
         } else {
             // Legacy (unprepared) sequence: reverse scan. The first event met
             // per (track, kind, channel) is the latest. Seen-set is a fixed
-            // per-track bitset (CC 0..=127 + pitch bend = 129 kinds, times 17
+            // per-track bitset (CC 0..=127 + pitch bend + channel pressure =
+            // 130 kinds (poly pressure is never chased), times 17
             // channel slots: default plus 0..=15, <= MAX_TRACKS tracks) on the
             // stack — linear in event count, zero allocation. Latest events
             // are collected (reverse order) into the preallocated scratch,
             // then fired in forward tick order.
-            const KIND_COUNT: usize = 129;
+            const KIND_COUNT: usize = 130;
             const CHANNEL_SLOTS: usize = 17;
             const MASK_WORDS: usize = (KIND_COUNT * CHANNEL_SLOTS).div_ceil(64);
             let mut seen: [(u64, [u64; MASK_WORDS]); daw_core::MAX_TRACKS] =
@@ -733,6 +759,8 @@ impl Sequencer {
                 let kind_idx = match ev.kind {
                     MidiControlKind::ControlChange(cc) => usize::from(cc),
                     MidiControlKind::PitchBend => 128,
+                    MidiControlKind::ChannelPressure => 129,
+                    MidiControlKind::PolyPressure(_) => continue,
                 };
                 let channel_slot = ev
                     .channel
@@ -824,6 +852,23 @@ fn fire_control_event(ev: ControlEvent, sink: &mut impl NoteSink) {
             sink.pitch_bend(
                 ev.track_id,
                 ev.value.clamp(-8192, 8191),
+                ev.channel,
+                NoteSource::Sequencer,
+            );
+        }
+        MidiControlKind::ChannelPressure => {
+            sink.channel_pressure(
+                ev.track_id,
+                ev.value.clamp(0, 127) as u8,
+                ev.channel,
+                NoteSource::Sequencer,
+            );
+        }
+        MidiControlKind::PolyPressure(pitch) => {
+            sink.poly_pressure(
+                ev.track_id,
+                pitch.min(127),
+                ev.value.clamp(0, 127) as u8,
                 ev.channel,
                 NoteSource::Sequencer,
             );
@@ -982,6 +1027,33 @@ mod tests {
             self.control_channels.push(channel);
         }
 
+        fn channel_pressure(&mut self, _: u64, value: u8, channel: Option<u8>, _: NoteSource) {
+            self.order.push(4);
+            self.controls.push((
+                self.rendered,
+                MidiControlKind::ChannelPressure,
+                i16::from(value),
+            ));
+            self.control_channels.push(channel);
+        }
+
+        fn poly_pressure(
+            &mut self,
+            _: u64,
+            pitch: u8,
+            value: u8,
+            channel: Option<u8>,
+            _: NoteSource,
+        ) {
+            self.order.push(5);
+            self.controls.push((
+                self.rendered,
+                MidiControlKind::PolyPressure(pitch),
+                i16::from(value),
+            ));
+            self.control_channels.push(channel);
+        }
+
         fn release_source(&mut self, _: NoteSource) {}
 
         fn release_sequencer_voices_except(&mut self, _: impl FnMut(u64, u64, u8) -> bool) {}
@@ -1074,6 +1146,56 @@ mod tests {
         sequencer.process_block(&mut sink, &mut left, &mut right, 512);
         assert_eq!(sink.note_channels, [Some(4), Some(4)]);
         assert_eq!(sink.control_channels, [Some(5)]);
+    }
+
+    #[test]
+    fn pressure_reaches_the_sink_and_only_channel_pressure_is_chased() {
+        let pressure = |tick, kind, value| ControlEvent {
+            tick,
+            track_id: 1,
+            kind,
+            value,
+            channel: Some(2),
+        };
+        let sequence = SequenceData {
+            control_events: vec![
+                pressure(0, MidiControlKind::ChannelPressure, 40),
+                pressure(0, MidiControlKind::PolyPressure(60), 90),
+                pressure(960, MidiControlKind::PolyPressure(62), 5),
+            ],
+            ..Default::default()
+        };
+        let loop_region = LoopRegion {
+            enabled: false,
+            start_tick: 0,
+            end_tick: 48_000,
+        };
+        let mut sequencer = Sequencer::new(48_000, sequence, loop_region);
+        let mut sink = RecordingSink::default();
+        sequencer.set_playing(true, &mut sink);
+        let mut left = vec![0.0_f32; 512];
+        let mut right = vec![0.0_f32; 512];
+        sequencer.process_block(&mut sink, &mut left, &mut right, 512);
+        assert_eq!(
+            sink.controls,
+            vec![
+                (0, MidiControlKind::ChannelPressure, 40),
+                (0, MidiControlKind::PolyPressure(60), 90),
+            ]
+        );
+        assert_eq!(sink.control_channels, [Some(2), Some(2)]);
+
+        // A seek past both chases channel pressure but never stale per-key
+        // poly pressure.
+        sequencer.seek_tick(480, 1, &mut sink);
+        sink.controls.clear();
+        sequencer.process_block(&mut sink, &mut left, &mut right, 512);
+        let chased: Vec<_> = sink
+            .controls
+            .iter()
+            .map(|&(_, kind, value)| (kind, value))
+            .collect();
+        assert_eq!(chased, vec![(MidiControlKind::ChannelPressure, 40)]);
     }
 
     #[test]

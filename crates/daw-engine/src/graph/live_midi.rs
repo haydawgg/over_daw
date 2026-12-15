@@ -123,6 +123,20 @@ impl AudioEngine {
                     self.mixer.pitch_bend(id, bend, None, NoteSource::Live);
                 }
             }
+            LiveMidiEvent::ChannelPressure { value } => {
+                for slot in midi_slots(targets) {
+                    let id = self.mixer.channels[slot].track_id;
+                    self.mixer
+                        .channel_pressure(id, value, None, NoteSource::Live);
+                }
+            }
+            LiveMidiEvent::PolyPressure { pitch, value } => {
+                for slot in midi_slots(targets) {
+                    let id = self.mixer.channels[slot].track_id;
+                    self.mixer
+                        .poly_pressure(id, pitch, value, None, NoteSource::Live);
+                }
+            }
             LiveMidiEvent::AllNotesOff => {
                 self.update_live_pedal(source, 0, SlotMask::EMPTY);
                 for pitch in 0..self.midi_held.len() {

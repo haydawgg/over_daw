@@ -64,13 +64,21 @@ pub fn parse_midi_bytes_with_channel(data: &[u8]) -> Option<(u8, LiveMidiEvent)>
         return Some((0, LiveMidiEvent::AllNotesOff));
     }
     // System Common / Real-Time messages (< 0x80 or >= 0xF0) carry no note events.
-    if !(0x80..0xF0).contains(&status) || data.len() < 3 {
+    if !(0x80..0xF0).contains(&status) || data.len() < 2 {
         return None;
     }
 
     let channel = status & 0x0F;
     let kind = status & 0xF0;
     let d1 = data[1] & 0x7F;
+    // Channel pressure (0xDn) is a 2-byte message; everything else we
+    // understand needs both data bytes.
+    if kind == 0xD0 {
+        return Some((channel, LiveMidiEvent::ChannelPressure { value: d1 }));
+    }
+    if data.len() < 3 {
+        return None;
+    }
     let d2 = data[2] & 0x7F;
 
     let event = match kind {
@@ -89,6 +97,10 @@ pub fn parse_midi_bytes_with_channel(data: &[u8]) -> Option<(u8, LiveMidiEvent)>
         0xB0 if d1 == 120 || d1 == 123 => LiveMidiEvent::AllNotesOff,
         0xB0 => LiveMidiEvent::ControlChange { cc: d1, value: d2 },
         0xE0 => LiveMidiEvent::PitchBend((i16::from(d2) << 7 | i16::from(d1)) - 8192),
+        0xA0 => LiveMidiEvent::PolyPressure {
+            pitch: d1,
+            value: d2,
+        },
         _ => return None,
     };
     Some((channel, event))
@@ -478,5 +490,31 @@ mod tests {
             Some(LiveMidiEvent::PitchBend(0))
         );
         assert_eq!(parse_midi_bytes(&[0xF0, 0x7E, 0x7F, 0xF7]), None);
+    }
+
+    #[test]
+    fn parse_midi_bytes_decodes_two_byte_channel_and_three_byte_poly_pressure() {
+        assert_eq!(
+            parse_midi_bytes_with_channel(&[0xD5, 99]),
+            Some((5, LiveMidiEvent::ChannelPressure { value: 99 }))
+        );
+        // A trailing running-status byte must not change the meaning.
+        assert_eq!(
+            parse_midi_bytes(&[0xD0, 12, 0]),
+            Some(LiveMidiEvent::ChannelPressure { value: 12 })
+        );
+        assert_eq!(
+            parse_midi_bytes_with_channel(&[0xA3, 60, 77]),
+            Some((
+                3,
+                LiveMidiEvent::PolyPressure {
+                    pitch: 60,
+                    value: 77
+                }
+            ))
+        );
+        // Poly pressure needs both data bytes; program change stays ignored.
+        assert_eq!(parse_midi_bytes(&[0xA0, 60]), None);
+        assert_eq!(parse_midi_bytes(&[0xC0, 5]), None);
     }
 }

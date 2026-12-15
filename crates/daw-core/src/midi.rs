@@ -200,6 +200,34 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
                             control_channels.push(ch);
                             temp_note_id += 1;
                         }
+                        MidiMessage::ChannelAftertouch { vel } => {
+                            if let Some(slot) = channel_has_events.get_mut(usize::from(ch)) {
+                                *slot = true;
+                            }
+                            control_events.push(MidiControlPoint {
+                                id: temp_note_id,
+                                tick,
+                                kind: MidiControlKind::ChannelPressure,
+                                value: i16::from(vel.as_int()),
+                                channel: Some(ch),
+                            });
+                            control_channels.push(ch);
+                            temp_note_id += 1;
+                        }
+                        MidiMessage::Aftertouch { key, vel } => {
+                            if let Some(slot) = channel_has_events.get_mut(usize::from(ch)) {
+                                *slot = true;
+                            }
+                            control_events.push(MidiControlPoint {
+                                id: temp_note_id,
+                                tick,
+                                kind: MidiControlKind::PolyPressure(key.as_int()),
+                                value: i16::from(vel.as_int()),
+                                channel: Some(ch),
+                            });
+                            control_channels.push(ch);
+                            temp_note_id += 1;
+                        }
                         _ => {}
                     }
                 }
@@ -552,6 +580,27 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
                     channel,
                     MidiMessage::PitchBend {
                         bend: midly::PitchBend::from_int(value.clamp(-8192, 8191)),
+                    },
+                ),
+                ExportEvent::Control {
+                    kind: MidiControlKind::ChannelPressure,
+                    value,
+                    channel,
+                } => (
+                    channel,
+                    MidiMessage::ChannelAftertouch {
+                        vel: u7::new(value.clamp(0, 127) as u8),
+                    },
+                ),
+                ExportEvent::Control {
+                    kind: MidiControlKind::PolyPressure(pitch),
+                    value,
+                    channel,
+                } => (
+                    channel,
+                    MidiMessage::Aftertouch {
+                        key: u7::new(pitch.min(127)),
+                        vel: u7::new(value.clamp(0, 127) as u8),
                     },
                 ),
             };
@@ -995,6 +1044,46 @@ mod tests {
             ]
         );
         assert_eq!(track.notes.len(), 1);
+    }
+
+    #[test]
+    fn midi_round_trip_preserves_channel_and_poly_pressure() {
+        let mut project = Project::demo_4bar();
+        let t2 = project.add_track("Pressure").unwrap();
+        let c2 = project.add_clip(t2, "Squeeze", 0, 3_840).unwrap();
+        project.add_note(t2, c2, 60, 100, 0, 960).unwrap();
+        for (kind, tick, value, channel) in [
+            (MidiControlKind::ChannelPressure, 0_u64, 10, None),
+            (MidiControlKind::PolyPressure(60), 120, 99, None),
+            (MidiControlKind::ChannelPressure, 480, 127, Some(14)),
+            (MidiControlKind::PolyPressure(64), 720, 1, Some(14)),
+        ] {
+            project
+                .add_control_point_with_channel(t2, c2, kind, tick, value, channel)
+                .unwrap();
+        }
+
+        let bytes = export_project_to_midi_bytes(&project).expect("export MIDI");
+        let imported = import_midi_bytes(&bytes).expect("import MIDI");
+        let track = imported
+            .tracks
+            .iter()
+            .find(|t| t.name == "Pressure")
+            .expect("pressure track imported");
+        let got: Vec<_> = track
+            .control_events
+            .iter()
+            .map(|p| (p.tick, p.kind, p.value, p.channel == Some(14)))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, MidiControlKind::ChannelPressure, 10, false),
+                (120, MidiControlKind::PolyPressure(60), 99, false),
+                (480, MidiControlKind::ChannelPressure, 127, true),
+                (720, MidiControlKind::PolyPressure(64), 1, true),
+            ]
+        );
     }
 
     #[test]

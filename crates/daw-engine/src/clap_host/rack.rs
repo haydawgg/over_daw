@@ -358,6 +358,30 @@ impl ClapPluginRack {
         }
     }
 
+    /// Queues sequenced/live channel pressure on `track_id`'s CLAP instrument.
+    pub fn queue_channel_pressure(&mut self, track_id: u64, channel: Option<u8>, value: u8) {
+        if let Some(slot) = self.find_slot_mut(track_id)
+            && let Some(inst) = &mut slot.instrument
+        {
+            inst.queue_channel_pressure(0, value, channel);
+        }
+    }
+
+    /// Queues sequenced/live poly key pressure on `track_id`'s CLAP instrument.
+    pub fn queue_poly_pressure(
+        &mut self,
+        track_id: u64,
+        channel: Option<u8>,
+        pitch: u8,
+        value: u8,
+    ) {
+        if let Some(slot) = self.find_slot_mut(track_id)
+            && let Some(inst) = &mut slot.instrument
+        {
+            inst.queue_poly_pressure(0, pitch, value, channel);
+        }
+    }
+
     pub fn queue_live_midi(&mut self, track_id: u64, bytes: [u8; 3]) {
         if let Some(inst) = self
             .find_slot_mut(track_id)
@@ -404,6 +428,24 @@ impl ClapPluginRack {
                     0,
                     (((i32::from(bytes[2]) << 7) | i32::from(bytes[1])) - 8192) as u32,
                     0,
+                    0.0,
+                    None,
+                    channel,
+                ),
+                0xA0 => inst.mirror_isolation_event(
+                    crate::plugin_isolation::EVENT_POLY_PRESSURE,
+                    0,
+                    u32::from(bytes[1]),
+                    u32::from(bytes[2]),
+                    0.0,
+                    None,
+                    channel,
+                ),
+                0xD0 => inst.mirror_isolation_event(
+                    crate::plugin_isolation::EVENT_CHANNEL_PRESSURE,
+                    0,
+                    0,
+                    u32::from(bytes[1]),
                     0.0,
                     None,
                     channel,

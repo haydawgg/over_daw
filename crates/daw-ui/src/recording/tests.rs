@@ -2626,6 +2626,77 @@ fn armed_midi_tracks_record_independent_ports_channels_and_controllers() {
 }
 
 #[test]
+fn recorded_channel_and_poly_pressure_survive_save_and_reload() {
+    let mut app = DawApp::new();
+    let keys = app.project.tracks[0].id;
+    {
+        let track = app.project.track_mut(keys).unwrap();
+        track.armed = true;
+        track.midi_input_port = Some("A".to_owned());
+        track.midi_input_channel = None;
+    }
+    app.midi.host = None;
+    app.midi.enabled_ports = vec!["A".into()];
+    app.recording.count_in_bars = 0;
+    app.recording.midi_overdub = false;
+    let _engine = crate::edit::tests::attach_engine(&mut app);
+    app.start_recording(0.0);
+    set_midi_clock(&mut app, 960);
+    app.process_recording_batch(
+        &mut [
+            (
+                tagged(
+                    0,
+                    3,
+                    LiveMidiEvent::NoteOn {
+                        pitch: 60,
+                        velocity: 100,
+                    },
+                ),
+                500_000_000,
+            ),
+            (
+                tagged(0, 3, LiveMidiEvent::ChannelPressure { value: 64 }),
+                550_000_000,
+            ),
+            (
+                tagged(
+                    0,
+                    3,
+                    LiveMidiEvent::PolyPressure {
+                        pitch: 60,
+                        value: 110,
+                    },
+                ),
+                600_000_000,
+            ),
+            (
+                tagged(0, 3, LiveMidiEvent::NoteOff { pitch: 60 }),
+                750_000_000,
+            ),
+        ],
+        0.1,
+    );
+    assert!(app.finish_recording_as_edit(0.2));
+    let project = Project::from_json(&app.project.to_json_pretty().unwrap()).unwrap();
+    let clip = &project.track(keys).unwrap().clips[0];
+    let mut points: Vec<_> = clip
+        .control_events
+        .iter()
+        .map(|p| (p.kind, p.value, p.channel))
+        .collect();
+    points.sort_by_key(|&(kind, ..)| kind.order_key());
+    assert_eq!(
+        points,
+        vec![
+            (MidiControlKind::ChannelPressure, 64, Some(3)),
+            (MidiControlKind::PolyPressure(60), 110, Some(3)),
+        ]
+    );
+    assert_eq!(clip.notes[0].channel, Some(3));
+}
+
+#[test]
 fn mixed_pass_uses_matching_routes_and_lands_together_at_punch_out() {
     use daw_core::TrackInputSource::*;
     use daw_engine::InputChannelMap::{Mono, StereoPair};

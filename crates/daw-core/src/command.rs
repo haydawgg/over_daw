@@ -193,6 +193,8 @@ impl ControlChaseIndex {
             let kind = match ev.kind {
                 MidiControlKind::ControlChange(cc) => u16::from(cc),
                 MidiControlKind::PitchBend => 128,
+                MidiControlKind::ChannelPressure => 129,
+                MidiControlKind::PolyPressure(pitch) => 130 + u16::from(pitch.min(127)),
             };
             (ev.track_id, kind, ev.channel)
         };
@@ -513,10 +515,27 @@ impl PreparedAudioClips {
 /// Lock-free hardware MIDI input event pushed from the OS MIDI callback thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveMidiEvent {
-    NoteOn { pitch: u8, velocity: u8 },
-    NoteOff { pitch: u8 },
-    ControlChange { cc: u8, value: u8 },
+    NoteOn {
+        pitch: u8,
+        velocity: u8,
+    },
+    NoteOff {
+        pitch: u8,
+    },
+    ControlChange {
+        cc: u8,
+        value: u8,
+    },
     PitchBend(i16),
+    /// Channel pressure / mono aftertouch (`0..=127`).
+    ChannelPressure {
+        value: u8,
+    },
+    /// Polyphonic key pressure (`0..=127`).
+    PolyPressure {
+        pitch: u8,
+        value: u8,
+    },
     AllNotesOff,
 }
 

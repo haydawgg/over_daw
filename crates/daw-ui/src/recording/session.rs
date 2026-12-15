@@ -407,6 +407,12 @@ impl MidiRecording {
                 control(MidiControlKind::ControlChange(cc), i16::from(value))
             }
             LiveMidiEvent::PitchBend(value) => control(MidiControlKind::PitchBend, value),
+            LiveMidiEvent::ChannelPressure { value } => {
+                control(MidiControlKind::ChannelPressure, i16::from(value));
+            }
+            LiveMidiEvent::PolyPressure { pitch, value } => {
+                control(MidiControlKind::PolyPressure(pitch), i16::from(value));
+            }
         }
     }
 }

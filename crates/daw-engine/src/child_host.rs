@@ -34,7 +34,7 @@ use crate::plugin_isolation::{HostProcessor, IsolatedClient, IsolationEvent};
 /// Wire-format version exchanged in the INIT handshake. Bump it whenever
 /// the parent/child byte layout changes so a stale `overdaw-plugin-host`
 /// binary is rejected at startup instead of silently misparsing events.
-const CHILD_PROTOCOL_VERSION: u32 = 2;
+const CHILD_PROTOCOL_VERSION: u32 = 3;
 
 const MSG_INIT: u8 = 1;
 const MSG_BLOCK: u8 = 6; // Includes transport. Older helpers must reject this frame.
@@ -837,8 +837,8 @@ fn spawn_isolated_node_from(
 /// same voices (dropping it here made every note-off a live-key release).
 fn apply_event(node: &mut ClapAudioNode, event: &IsolationEvent) {
     use crate::plugin_isolation::{
-        EVENT_BYPASS, EVENT_CC, EVENT_CHOKE, EVENT_NOTE_OFF, EVENT_NOTE_ON, EVENT_PARAM,
-        EVENT_PARAM_MOD, EVENT_PITCH_BEND, EVENT_RESET,
+        EVENT_BYPASS, EVENT_CC, EVENT_CHANNEL_PRESSURE, EVENT_CHOKE, EVENT_NOTE_OFF, EVENT_NOTE_ON,
+        EVENT_PARAM, EVENT_PARAM_MOD, EVENT_PITCH_BEND, EVENT_POLY_PRESSURE, EVENT_RESET,
     };
     match event.kind {
         EVENT_NOTE_ON => node.queue_note_on(
@@ -870,6 +870,15 @@ fn apply_event(node: &mut ClapAudioNode, event: &IsolationEvent) {
         EVENT_PITCH_BEND => node.queue_pitch_bend(
             event.sample_offset,
             (event.a as i32).clamp(-8192, 8191) as i16,
+            event.channel,
+        ),
+        EVENT_CHANNEL_PRESSURE => {
+            node.queue_channel_pressure(event.sample_offset, event.b.min(127) as u8, event.channel)
+        }
+        EVENT_POLY_PRESSURE => node.queue_poly_pressure(
+            event.sample_offset,
+            event.a.min(127) as u8,
+            event.b.min(127) as u8,
             event.channel,
         ),
         EVENT_BYPASS => {

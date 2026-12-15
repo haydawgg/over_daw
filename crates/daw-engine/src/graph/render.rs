@@ -161,6 +161,31 @@ impl NoteSink for TrackMixer {
         self.clap_rack.queue_pitch_bend(track_id, channel, bend);
     }
 
+    fn channel_pressure(
+        &mut self,
+        track_id: u64,
+        value: u8,
+        channel: Option<u8>,
+        _source: NoteSource,
+    ) {
+        self.queue_midi_out(track_id, channel, 0xD0, value.min(127), 0);
+        self.clap_rack
+            .queue_channel_pressure(track_id, channel, value);
+    }
+
+    fn poly_pressure(
+        &mut self,
+        track_id: u64,
+        pitch: u8,
+        value: u8,
+        channel: Option<u8>,
+        _source: NoteSource,
+    ) {
+        self.queue_midi_out(track_id, channel, 0xA0, pitch.min(127), value.min(127));
+        self.clap_rack
+            .queue_poly_pressure(track_id, channel, pitch, value);
+    }
+
     fn release_source(&mut self, source: NoteSource) {
         for index in 0..self.channels.len() {
             if !self.channels[index].in_use {

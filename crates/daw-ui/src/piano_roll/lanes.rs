@@ -468,7 +468,10 @@ impl PianoRollView {
             focus_piano_roll(ui, editor_focus);
             let smooth_lane = matches!(
                 lane,
-                ControllerLane::ModWheel | ControllerLane::PitchBend | ControllerLane::Expression
+                ControllerLane::ModWheel
+                    | ControllerLane::PitchBend
+                    | ControllerLane::Expression
+                    | ControllerLane::Aftertouch
             );
             if smooth_lane && ui.input(|i| i.modifiers.shift) {
                 self.drag = PianoDrag::ControllerRamp { from: pos, to: pos };
@@ -597,7 +600,10 @@ impl PianoRollView {
             // expression) draw diagonal linear ramps between points.
             let smooth_lane = matches!(
                 lane,
-                ControllerLane::ModWheel | ControllerLane::PitchBend | ControllerLane::Expression
+                ControllerLane::ModWheel
+                    | ControllerLane::PitchBend
+                    | ControllerLane::Expression
+                    | ControllerLane::Aftertouch
             );
             for pair in points.windows(2) {
                 let (a, b) = (pair[0], pair[1]);
