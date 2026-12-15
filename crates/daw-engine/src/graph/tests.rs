@@ -5275,9 +5275,11 @@ fn path_latency_computation_is_cheap_at_the_track_limit() {
         "path_latencies at {} nodes: {per_call:?} per call (master {master})",
         project.tracks.len()
     );
-    // Debug build; a 128-frame block at 48 kHz is 2.67 ms.
+    // Debug build; a 128-frame block at 48 kHz is 2.67 ms. Shared CI
+    // runners (macOS) measure ~1.05 ms at the 128-track limit, so keep a
+    // margin while still catching a complexity regression.
     assert!(
-        per_call < std::time::Duration::from_millis(1),
+        per_call < std::time::Duration::from_micros(1_500),
         "{per_call:?}"
     );
 }
