@@ -876,6 +876,8 @@ fn fallback_instrument_track(id: u64) -> Track {
         output_bus: None,
         hardware_output: None,
         automation_mode: None,
+        edit_group: 0,
+        folder: String::new(),
         sends: Vec::new(),
         send_automation: Vec::new(),
         color: Some(0),
@@ -927,6 +929,12 @@ fn repair_track(
 }
 
 fn repair_track_mix(track: &mut Track) {
+    track.patch.mpe.members = track.patch.mpe.members.min(15);
+    track.patch.mpe.bend_semitones = track.patch.mpe.bend_semitones.clamp(1, 96);
+    if track.edit_group > 16 {
+        track.edit_group = 0;
+    }
+    track.folder = track.folder.chars().take(96).collect();
     track.volume = if track.volume.is_finite() {
         track.volume.clamp(0.0, 1.5)
     } else {
@@ -1150,6 +1158,10 @@ fn repair_audio_clip(
     tempo: &TempoMap,
 ) {
     ids.repair(&mut audio_clip.id);
+    audio_clip
+        .recording_gaps
+        .retain(|&(a, b)| a.is_finite() && b.is_finite() && a >= 0. && b > a);
+    audio_clip.recording_gaps.truncate(4096);
     audio_clip.length_ticks = audio_clip.length_ticks.max(1);
     audio_clip.pitch_semitones = audio_clip.pitch_semitones.clamp(-24, 24);
     audio_clip.detune_cents = if audio_clip.detune_cents.is_finite() {

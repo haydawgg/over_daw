@@ -351,10 +351,20 @@ impl ClapPluginRack {
 
     /// Queues a sequenced/live pitch bend on `track_id`'s CLAP instrument.
     pub fn queue_pitch_bend(&mut self, track_id: u64, channel: Option<u8>, bend: i16) {
+        self.queue_bend_with_range(track_id, channel, bend, 2);
+    }
+
+    pub(crate) fn queue_bend_with_range(
+        &mut self,
+        track_id: u64,
+        channel: Option<u8>,
+        bend: i16,
+        range: u8,
+    ) {
         if let Some(slot) = self.find_slot_mut(track_id)
             && let Some(inst) = &mut slot.instrument
         {
-            inst.queue_pitch_bend(0, bend, channel);
+            inst.queue_bend_with_range(0, bend, channel, range);
         }
     }
 

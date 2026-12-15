@@ -158,12 +158,16 @@ impl TimelineView {
                     let relative = (pointer_tick(pos, rect, px_per_tick) as i64 - grab_offset_ticks)
                         .max(0) as u64;
                     let tick = meter.snap(relative, self.snap);
-                    let group =
+                    let mut group =
                         if self.selection.len() > 1 && self.selection.contains(&(track_id, clip)) {
                             self.selection.clone()
                         } else {
                             vec![(track_id, clip)]
                         };
+                    let linked_ok = link_selection(project, &mut group);
+                    if !linked_ok && release {
+                        out.status = Some(LINK_WARNING.into());
+                    }
                     // Track delta is in project.tracks index space
                     // (what `move_clips` expects), NOT lane-rect
                     // space: collapsed-group members have no lane,
@@ -175,17 +179,24 @@ impl TimelineView {
                         clipboard::group_span(project, &group).map_or(0, |(start, _)| start);
                     let tick_delta = (tick as i64 - old_start as i64).max(-(earliest as i64));
                     // Drops must land on visible, clip-accepting tracks.
-                    let fits = group.iter().all(|&(t, _)| {
-                        proj_index_of(t).is_some_and(|i| {
-                            let to = i as i64 + track_delta;
-                            (0..project.tracks.len() as i64).contains(&to)
-                                && project.tracks[to as usize].accepts_clips()
-                                && !self.track_hidden(project, to as usize)
-                                && lane_rects.iter().any(|(lane_track, _, _)| {
-                                    *lane_track == project.tracks[to as usize].id
-                                })
-                        })
+                    let linked = group.iter().any(|(t, c)| {
+                        matches!(c, SelectedClip::Audio(_))
+                            && project.track(*t).is_some_and(|t| t.edit_group != 0)
                     });
+                    let fits = linked_ok
+                        && (!linked || track_delta == 0)
+                        && group.iter().all(|&(t, _)| {
+                            proj_index_of(t).is_some_and(|i| {
+                                let to = i as i64 + track_delta;
+                                (0..project.tracks.len() as i64).contains(&to)
+                                    && project.tracks[to as usize].accepts_clips()
+                                    && (track_delta == 0
+                                        || !self.track_hidden(project, to as usize)
+                                            && lane_rects.iter().any(|(lane_track, _, _)| {
+                                                *lane_track == project.tracks[to as usize].id
+                                            }))
+                            })
+                        });
                     if fits {
                         for &(member_track, member) in &group {
                             let Some((start, len)) = member.bounds(project, member_track) else {
@@ -298,16 +309,21 @@ impl TimelineView {
                     );
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                     if release {
-                        let changed = if start {
-                            clip.trim_start(project, track_id, next_start)
-                        } else {
-                            match clip {
-                                SelectedClip::Midi(id) => {
-                                    project.resize_clip(track_id, id, next_length)
-                                }
-                                SelectedClip::Audio(id) => {
-                                    project.resize_audio_clip(track_id, id, next_length)
-                                }
+                        let changed = match clip {
+                            SelectedClip::Audio(id) => linked_trim(
+                                project,
+                                track_id,
+                                id,
+                                start,
+                                next_start,
+                                next_length,
+                                out,
+                            ),
+                            SelectedClip::Midi(_) if start => {
+                                clip.trim_start(project, track_id, next_start)
+                            }
+                            SelectedClip::Midi(id) => {
+                                project.resize_clip(track_id, id, next_length)
                             }
                         };
                         if changed {
@@ -323,28 +339,44 @@ impl TimelineView {
             } => {
                 if let Some(pos) = pointer
                     && let Some((_, rect, _)) = lane_rects.iter().find(|(id, _, _)| *id == track_id)
-                    && let Some(ac) = project.audio_clip_mut(track_id, clip_id)
+                    && let Some(ac) = project.audio_clip(track_id, clip_id)
                 {
                     let tick = pointer_tick(pos, *rect, px_per_tick);
                     let end = ac.start_tick.saturating_add(ac.length_ticks);
-                    let previous = (ac.fade_in_ticks, ac.fade_out_ticks);
-                    if fade_out {
-                        ac.fade_out_ticks = end
-                            .saturating_sub(tick)
-                            .min(ac.length_ticks.saturating_sub(ac.fade_in_ticks));
+                    let begin = ac.start_tick;
+                    let Some(ids) = members(project, track_id, clip_id) else {
+                        out.status = Some(LINK_WARNING.into());
+                        return;
+                    };
+                    let requested = if fade_out {
+                        end.saturating_sub(tick)
                     } else {
-                        ac.fade_in_ticks = tick
-                            .saturating_sub(ac.start_tick)
-                            .min(ac.length_ticks.saturating_sub(ac.fade_out_ticks));
+                        tick.saturating_sub(begin)
+                    };
+                    let amount = ids
+                        .iter()
+                        .filter_map(|&(t, id)| project.audio_clip(t, id))
+                        .fold(requested, |n, c| {
+                            n.min(c.length_ticks.saturating_sub(if fade_out {
+                                c.fade_in_ticks
+                            } else {
+                                c.fade_out_ticks
+                            }))
+                        });
+                    for (t, id) in ids {
+                        let c = project.audio_clip_mut(t, id).unwrap();
+                        let value = if fade_out {
+                            &mut c.fade_out_ticks
+                        } else {
+                            &mut c.fade_in_ticks
+                        };
+                        out.audio_clips_dirty |= *value != amount;
+                        *value = amount;
                     }
-                    out.audio_clips_dirty |= previous != (ac.fade_in_ticks, ac.fade_out_ticks);
                     let (from, to) = if fade_out {
-                        (end.saturating_sub(ac.fade_out_ticks), end)
+                        (end.saturating_sub(amount), end)
                     } else {
-                        (
-                            ac.start_tick,
-                            ac.start_tick.saturating_add(ac.fade_in_ticks),
-                        )
+                        (begin, begin.saturating_add(amount))
                     };
                     let secs = tempo.tick_to_seconds(to) - tempo.tick_to_seconds(from);
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);

@@ -138,11 +138,17 @@ impl TrackMixer {
                         note.note_id,
                     );
                 } else if let Some(slot) = self.find_slot_mut(track_id) {
-                    slot.synth
-                        .note_on(note.pitch, note.velocity, note.source, note.note_id);
+                    slot.synth.note_on_channel(
+                        note.pitch,
+                        note.velocity,
+                        note.source,
+                        note.note_id,
+                        note.channel,
+                    );
                 }
             } else if let Some(slot) = self.find_slot_mut(track_id) {
-                slot.synth.note_off(note.pitch, note.source, note.note_id);
+                slot.synth
+                    .note_off_channel(note.pitch, note.source, note.note_id, note.channel);
             }
             if !note.on {
                 self.clap_rack
@@ -195,14 +201,20 @@ impl TrackMixer {
                     for note in out.iter() {
                         if !self.clap_rack.has_active_instrument(track_id) {
                             if note.on {
-                                slot.synth.note_on(
+                                slot.synth.note_on_channel(
                                     note.pitch,
                                     note.velocity,
                                     note.source,
                                     note.note_id,
+                                    note.channel,
                                 );
                             } else {
-                                slot.synth.note_off(note.pitch, note.source, note.note_id);
+                                slot.synth.note_off_channel(
+                                    note.pitch,
+                                    note.source,
+                                    note.note_id,
+                                    note.channel,
+                                );
                             }
                         }
                     }

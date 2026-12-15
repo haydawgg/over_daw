@@ -345,6 +345,8 @@ struct PathLatencies {
     capped: bool,
 }
 
+type PendingMod = (u64, f32, [ModTarget; MAX_MOD_TARGETS], usize);
+
 /// Pre-allocated multi-track synth + filter + mixer rack receiving events from [`Sequencer`].
 struct TrackMixer {
     channels: Vec<TrackChannel>,
@@ -397,11 +399,11 @@ struct TrackMixer {
     monitor: Option<Box<MonitorFeed>>,
     /// Fixed-size pending queues filled during `advance_modulation` and
     /// replayed after channel borrows end (no RT allocation).
-    // Heap-allocated at construction: 64 × 128-note buffers inline would
+    // Heap-allocated at construction: 128 × 128-note buffers inline would
     // overflow the stack of every `TrackMixer` temporary.
-    pending_fx: Box<[(u64, FxOut); MAX_TRACKS]>,
+    pending_fx: Box<[(u64, FxOut)]>,
     pending_fx_count: usize,
-    pending_mods: [(u64, f32, [ModTarget; MAX_MOD_TARGETS], usize); MAX_TRACKS * MAX_MODULATORS],
+    pending_mods: Box<[PendingMod]>,
     pending_mods_count: usize,
     /// Hardware MIDI output queue (UI-owned consumer).
     midi_out_tx: Producer<MidiOutPacket>,

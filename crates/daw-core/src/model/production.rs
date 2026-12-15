@@ -1,0 +1,302 @@
+//! Project-level mixer recall. Use permanent IDs so reordering a track or
+//! inserting a return between capture and recall cannot retarget a setting.
+use super::*;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MixSnapshot {
+    master: f32,
+    strips: Vec<Strip>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Strip {
+    id: u64,
+    level: f32,
+    pan: f32,
+    muted: bool,
+    solo: bool,
+    trim: f32,
+    width: f32,
+    invert: bool,
+    sends: Vec<TrackSend>,
+}
+
+impl Project {
+    pub fn capture_mix(&mut self, slot: usize) {
+        let Some(target) = self.mixes.get_mut(slot) else {
+            return;
+        };
+        *target = Some(MixSnapshot {
+            master: self.master_volume,
+            strips: self
+                .tracks
+                .iter()
+                .map(|t| Strip {
+                    id: t.id,
+                    level: t.volume,
+                    pan: t.pan,
+                    muted: t.muted,
+                    solo: t.solo,
+                    trim: t.input_trim_db,
+                    width: t.stereo_width,
+                    invert: t.phase_invert,
+                    sends: t.sends.clone(),
+                })
+                .collect(),
+        });
+    }
+
+    pub fn recall_mix(&mut self, slot: usize) {
+        let Some(Some(snapshot)) = self.mixes.get(slot).cloned() else {
+            return;
+        };
+        self.master_volume = snapshot.master.clamp(0., 1.5);
+        for s in snapshot.strips.iter().take(MAX_TRACKS) {
+            let Some(t) = self.tracks.iter_mut().find(|t| t.id == s.id) else {
+                continue;
+            };
+            t.volume = s.level.clamp(0., 1.5);
+            t.pan = s.pan.clamp(-1., 1.);
+            t.muted = s.muted;
+            t.solo = s.solo;
+            t.input_trim_db = s.trim.clamp(-24., 24.);
+            t.stereo_width = s.width.clamp(0., 2.);
+            t.phase_invert = s.invert;
+            t.sends.clear();
+        }
+        // The bus graph may have changed since capture. Apply through the
+        // normal routing checks after removing all recalled sends.
+        for s in snapshot.strips.iter().take(MAX_TRACKS) {
+            for send in s.sends.iter().take(MAX_RETURNS) {
+                if self.set_send_level(s.id, send.return_id, send.level) {
+                    self.set_send_pre_fader(s.id, send.return_id, send.pre_fader);
+                }
+            }
+        }
+    }
+}
+
+impl Project {
+    /// Move [start,end) before another boundary, preserving elapsed musical
+    /// time in both ranges. Split on a private draft so a refused split is atomic.
+    pub fn move_section(&mut self, start: u64, end: u64, before: u64) -> Result<(), &'static str> {
+        if start >= end || (start..=end).contains(&before) {
+            return Err("Choose a boundary outside this section");
+        }
+        let (a, b, c) = if before < start {
+            (before, start, end)
+        } else {
+            (start, end, before)
+        };
+        let shift = |x: u64| {
+            if (a..b).contains(&x) {
+                x + (c - b)
+            } else if (b..c).contains(&x) {
+                x - (b - a)
+            } else {
+                x
+            }
+        };
+        let mut draft = self.clone();
+        let tempo = self.tempo_map();
+        let meter = self.signature_map();
+        let refused = "This section would expand a loop beyond the project limit";
+        for track in &self.tracks {
+            if track.is_frozen() {
+                return Err("Unfreeze tracks before moving song sections");
+            }
+            for cut in [a, b, c] {
+                let row = draft.track(track.id).unwrap();
+                let midi: Vec<_> = row
+                    .clips
+                    .iter()
+                    .filter(|x| {
+                        x.start_tick < cut && cut < x.start_tick.saturating_add(x.length_ticks)
+                    })
+                    .map(|x| x.id)
+                    .collect();
+                let audio: Vec<_> = row
+                    .audio_clips
+                    .iter()
+                    .filter(|x| x.start_tick < cut && cut < x.end_tick())
+                    .map(|x| x.id)
+                    .collect();
+                for id in midi {
+                    draft.split_midi_clip(track.id, id, cut).ok_or(refused)?;
+                }
+                for id in audio {
+                    draft.split_audio_clip(track.id, id, cut).ok_or(refused)?;
+                }
+            }
+        }
+        let lane = |l: &mut AutomationLane| {
+            if l.points.is_empty() {
+                return;
+            }
+            // Guard both sides of the splice against interpolation to a
+            // formerly distant breakpoint.
+            let mut edges = Vec::new();
+            for tick in [a, b, c] {
+                for x in [tick.checked_sub(1), Some(tick)].into_iter().flatten() {
+                    if let Some(v) = l.value_at(x) {
+                        edges.push((x, v))
+                    }
+                }
+            }
+            for (x, v) in edges {
+                l.insert_point(x, v);
+            }
+            for p in &mut l.points {
+                p.tick = shift(p.tick);
+            }
+            l.points.sort_by_key(|p| p.tick);
+        };
+        for t in &mut draft.tracks {
+            for x in &mut t.clips {
+                x.start_tick = shift(x.start_tick);
+            }
+            for x in &mut t.audio_clips {
+                x.start_tick = shift(x.start_tick);
+            }
+            t.clips.sort_by_key(|x| x.start_tick);
+            t.audio_clips.sort_by_key(|x| x.start_tick);
+            lane(&mut t.volume_automation);
+            lane(&mut t.pan_automation);
+            for send in &mut t.send_automation {
+                lane(&mut send.lane);
+            }
+            for param in &mut t.param_automation {
+                lane(&mut param.lane);
+            }
+        }
+        lane(&mut draft.master_volume_automation);
+        for param in &mut draft.master_param_automation {
+            lane(&mut param.lane);
+        }
+        for m in &mut draft.markers {
+            m.tick = shift(m.tick)
+        }
+        draft.markers.sort_by_key(|m| m.tick);
+        for p in &mut draft.tempo_points {
+            p.tick = shift(p.tick);
+        }
+        for p in &mut draft.signature_points {
+            p.tick = shift(p.tick);
+        }
+        for old in [b, a, c] {
+            let tick = shift(old);
+            let bpm = tempo.bpm_at_tick(old);
+            let signature = meter.at(old);
+            draft.tempo_points.retain(|p| p.tick != tick);
+            draft.signature_points.retain(|p| p.tick != tick);
+            if tick == 0 {
+                draft.transport.bpm = bpm;
+                draft.transport.time_signature = signature;
+            } else {
+                draft.tempo_points.push(TempoPoint { tick, bpm });
+                draft
+                    .signature_points
+                    .push(crate::SignaturePoint { tick, signature });
+            }
+        }
+        normalize_tempo_points(&mut draft.tempo_points);
+        crate::normalize_signature_points(&mut draft.signature_points);
+        let mut last = draft.transport.bpm;
+        draft.tempo_points.retain(|p| {
+            let changed = p.bpm != last;
+            last = p.bpm;
+            changed
+        });
+        let mut last = draft.transport.time_signature;
+        draft.signature_points.retain(|p| {
+            let changed = p.signature != last;
+            last = p.signature;
+            changed
+        });
+        draft.validate_loop_budgets().map_err(|_| refused)?;
+        *self = draft;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn section_move_splits_boundaries_and_carries_tempo_markers_and_automation() {
+        let mut p = Project::demo_4bar();
+        p.tracks[0].clips.clear();
+        let id = p.tracks[0].id;
+        p.transport.bpm = 120.;
+        p.tempo_points = vec![TempoPoint {
+            tick: 960,
+            bpm: 90.,
+        }];
+        p.add_audio_clip(id, "room", "room.wav", 0, 2880).unwrap();
+        let verse = p.add_marker(0);
+        let chorus = p.add_marker(960);
+        p.tracks[0].pan_automation.insert_point(1440, 0.75);
+        p.master_volume_automation.insert_point(480, 0.35);
+        p.move_section(960, 1920, 0).unwrap();
+        assert_eq!(p.markers[0].id, chorus);
+        assert_eq!(p.markers[1].id, verse);
+        assert_eq!(p.tempo_map().bpm_at_tick(0), 90.);
+        assert_eq!(p.tempo_map().bpm_at_tick(960), 120.);
+        assert_eq!(p.tempo_map().bpm_at_tick(1920), 90.);
+        assert_eq!(p.tracks[0].pan_automation.value_at(480), Some(0.75));
+        assert_eq!(p.master_volume_automation.value_at(1440), Some(0.35));
+        let clips = &p.tracks[0].audio_clips;
+        assert_eq!(clips.len(), 3);
+        assert!((clips[0].offset_secs - 0.5).abs() < 1e-6);
+        assert_eq!(clips[1].offset_secs, 0.);
+        p.move_section(0, 960, 1920).unwrap();
+        assert_eq!(p.markers[0].id, verse);
+        assert_eq!(p.tempo_map().bpm_at_tick(960), 90.);
+        let before = p.clone();
+        assert!(p.move_section(0, 960, 480).is_err());
+        assert_eq!(before, p);
+    }
+    #[test]
+    fn mix_recall_survives_reordering_and_ignores_new_channels() {
+        let mut p = Project::demo_4bar();
+        let track = p.tracks[0].id;
+        let bus = p.add_return_track("Cue").unwrap();
+        p.set_send_level(track, bus, 0.4);
+        p.tracks[0].pan = 0.25;
+        p.capture_mix(0);
+        p.set_send_level(track, bus, 0.);
+        p.tracks[0].pan = -0.3;
+        p.capture_mix(1);
+        p.tracks.reverse();
+        let fresh = p.add_track("Later").unwrap();
+        p.track_mut(fresh).unwrap().pan = 0.9;
+        let mut p: Project = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+        p.recall_mix(0);
+        assert_eq!(p.track(track).unwrap().pan, 0.25);
+        assert_eq!(p.track(track).unwrap().send_level(bus), 0.4);
+        assert_eq!(p.track(fresh).unwrap().pan, 0.9);
+        p.recall_mix(1);
+        assert_eq!(p.track(track).unwrap().pan, -0.3);
+        assert_eq!(p.track(track).unwrap().send_level(bus), 0.);
+    }
+    #[test]
+    fn dropout_positions_follow_loop_repetitions_and_take_offsets() {
+        let mut p = Project::demo_4bar();
+        p.transport.bpm = 120.;
+        let tempo = p.tempo_map();
+        let t = p.tracks[0].id;
+        let id = p
+            .add_audio_clip(t, "voice", "voice.wav", 100, 2880)
+            .unwrap();
+        let c = p.audio_clip_mut(t, id).unwrap();
+        c.recording_gaps = vec![(0.25, 0.375)];
+        c.looped = true;
+        c.loop_length_ticks = Some(960);
+        assert_eq!(
+            c.gap_ticks(&tempo, 0, 4000),
+            [(580, 820), (1540, 1780), (2500, 2740)]
+        );
+        c.offset_secs = 1.;
+        assert!(c.gap_ticks(&tempo, 0, 4000).is_empty());
+    }
+}

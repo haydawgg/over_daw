@@ -334,6 +334,7 @@ pub(super) fn load(
     ));
     node.in_map.sidechain = (side != 0).then_some(1);
     let loaded = LoadedClapPlugin {
+        meter: node.meter.clone(),
         instance_id: node.instance_id(),
         bundle_path: path.display().to_string(),
         plugin_id: id.into(),

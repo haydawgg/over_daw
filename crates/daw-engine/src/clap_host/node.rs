@@ -97,6 +97,7 @@ impl ClapAudioNode {
         let instance_id = NEXT_CLAP_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
 
         Self {
+            meter: Default::default(),
             instance_id,
             plugin_id,
             plugin_name,

@@ -94,9 +94,17 @@ fn lanterns_production_session() {
         t.patch.adsr.release_secs = release;
         t.patch.adsr.sustain_level = if id == bass { 0.8 } else { 0.22 };
     }
+    for id in [lead, keys, arp] {
+        p.track_mut(id).unwrap().folder = "Melody".into();
+    }
+    for id in [kit, bass] {
+        p.track_mut(id).unwrap().folder = "Rhythm".into();
+    }
     for section in 0..4 {
         let offset = section * 4 * BAR;
         let name = ["Glow", "Theme", "Bridge", "Return"][section as usize];
+        let marker = p.add_marker(offset);
+        p.rename_marker(marker, name);
         let [k, b, a, d] =
             [keys, bass, arp, kit].map(|id| p.add_clip(id, name, offset, 4 * BAR).unwrap());
         for bar in 0..4 {
@@ -156,6 +164,14 @@ fn lanterns_production_session() {
         lane.insert_point(tick, gain);
     }
     p.master_volume = 0.82;
+    p.capture_mix(0);
+    // B is a quieter, stripped-back arrangement. Keep A as the default bounce.
+    p.track_mut(kit).unwrap().muted = true;
+    p.track_mut(bass).unwrap().volume = 0.46;
+    p.track_mut(lead).unwrap().pan = 0.;
+    p.track_mut(keys).unwrap().pan = -0.45;
+    p.capture_mix(1);
+    p.recall_mix(0);
     p.transport.playhead_tick = 0;
     p.transport.playing = false;
     let tmp = tempfile::tempdir().unwrap();
@@ -169,6 +185,23 @@ fn lanterns_production_session() {
     p.save_to_file_with_overwrite(&file, false).unwrap();
     let reopened = Project::load_from_file(&file).unwrap();
     assert_eq!(reopened.tracks, p.tracks);
+    assert_eq!(reopened.mixes, p.mixes);
+    assert_eq!(reopened.markers, p.markers);
+    let mut variation = reopened.clone();
+    variation.recall_mix(1);
+    assert!(variation.track(kit).unwrap().muted);
+    variation.recall_mix(0);
+    assert_eq!(variation.tracks, reopened.tracks);
+    variation.move_section(8 * BAR, 12 * BAR, 4 * BAR).unwrap();
+    assert_eq!(variation.markers[1].name, "Bridge");
+    assert_eq!(
+        variation
+            .track(arp)
+            .unwrap()
+            .volume_automation
+            .value_at(4 * BAR),
+        Some(0.58)
+    );
     let config = ExportConfig {
         dither: false,
         ..Default::default()

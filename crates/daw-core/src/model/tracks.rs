@@ -31,6 +31,8 @@ impl Project {
             output_bus: None,
             hardware_output: None,
             automation_mode: None,
+            edit_group: 0,
+            folder: String::new(),
             sends: Vec::new(),
             send_automation: Vec::new(),
             color: Some(color),

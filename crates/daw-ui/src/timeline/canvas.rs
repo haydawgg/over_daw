@@ -789,6 +789,26 @@ impl TimelineView {
                     );
                 }
                 paint_fades(&lp, cr, ac, px_per_tick);
+                if !ac.recording_gaps.is_empty() {
+                    let visible = lp.clip_rect();
+                    for (a, b) in ac.gap_ticks(
+                        tempo,
+                        pointer_tick(visible.min, lane_rect, px_per_tick),
+                        pointer_tick(visible.max, lane_rect, px_per_tick).saturating_add(1),
+                    ) {
+                        let x = lane_rect.left() + a as f32 * px_per_tick;
+                        let width = ((b - a) as f32 * px_per_tick).max(3.);
+                        let gap = egui::Rect::from_min_size(
+                            egui::pos2(x, cr.top()),
+                            egui::vec2(width, cr.height()),
+                        );
+                        lp.rect_filled(
+                            gap.intersect(cr),
+                            0.,
+                            egui::Color32::from_rgba_unmultiplied(255, 76, 56, 190),
+                        );
+                    }
+                }
                 if ac.looped {
                     paint_loop_dividers(&lp, cr, ac.length_ticks, ac.loop_cycle_ticks());
                 }
@@ -1058,6 +1078,12 @@ impl TimelineView {
                                 && let Some((t0, t1)) = drag_range
                                 && t1 > t0
                             {
+                                // Validate the entire swipe across adjacent clips
+                                // before changing any lane, including mixed MIDI.
+                                if !swipe_ready(project, track_id, &audio_takes, take_idx, t0, t1) {
+                                    out.status = Some(LINK_WARNING.into());
+                                    continue;
+                                }
                                 let mut comped = false;
                                 // No early exit: a swipe spanning
                                 // several clips comps them all.
@@ -1075,7 +1101,16 @@ impl TimelineView {
                                 for &(cid, _, tc) in &audio_takes {
                                     if take_idx < tc
                                         && project
-                                            .comp_audio_take_range(track_id, cid, take_idx, t0, t1)
+                                            .audio_clip(track_id, cid)
+                                            .is_some_and(|c| c.start_tick < t1 && c.end_tick() > t0)
+                                        && linked_take(
+                                            project,
+                                            track_id,
+                                            cid,
+                                            take_idx,
+                                            Some((t0, t1)),
+                                            out,
+                                        )
                                     {
                                         comped = true;
                                         out.audio_clips_dirty = true;
@@ -1109,15 +1144,16 @@ impl TimelineView {
                                             break;
                                         }
                                     }
-                                    for &(cid, active, tc) in &audio_takes {
+                                    for &(cid, _active, tc) in &audio_takes {
                                         let covers =
                                             project.audio_clip(track_id, cid).is_some_and(|c| {
                                                 c.start_tick <= tick && tick < c.end_tick()
                                             });
                                         if covers
                                             && take_idx < tc
-                                            && take_idx != active
-                                            && project.set_audio_clip_take(track_id, cid, take_idx)
+                                            && linked_take(
+                                                project, track_id, cid, take_idx, None, out,
+                                            )
                                         {
                                             out.audio_clips_dirty = true;
                                             out.discrete_edited = true;

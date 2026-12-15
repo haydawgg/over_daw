@@ -355,6 +355,7 @@ impl DawApp {
                             });
                         });
                     });
+                    track_edit_options(ui,track,input_locked,&mut synth_gesture,&mut synth_discrete,&mut midi_routing_changed,&mut pending_cmds);
                     if track.is_return() {
                         ui.weak("Return track: other tracks feed it through their sends, and its insert effects process the mix.");
                     } else if track.is_group() {
@@ -1341,5 +1342,113 @@ impl DawApp {
                 *gesture_active |= synth_gesture;
                 *discrete_edited |= synth_discrete;
             });
+    }
+}
+
+fn track_edit_options(
+    ui: &mut egui::Ui,
+    track: &mut daw_core::Track,
+    locked: bool,
+    synth_gesture: &mut bool,
+    synth_discrete: &mut bool,
+    midi_routing_changed: &mut bool,
+    pending_cmds: &mut Vec<Command>,
+) {
+    let tid = track.id;
+    ui.horizontal(|ui| {
+        ui.label("Folder");
+        let path = ui
+            .add(
+                egui::TextEdit::singleline(&mut track.folder)
+                    .hint_text("Drums / Room")
+                    .char_limit(96)
+                    .desired_width(ui.available_width()),
+            )
+            .on_hover_text("Separate nested folders with / and fold them in View > Studio.");
+        *synth_gesture |= path.has_focus();
+        if path.lost_focus() {
+            track.folder = track
+                .folder
+                .split('/')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("/");
+        }
+    });
+    if track.accepts_clips() {
+        ui.horizontal(|ui| {
+            ui.label("Edit group");
+            let label = |n: u8| {
+                if n == 0 {
+                    String::from("Off")
+                } else {
+                    n.to_string()
+                }
+            };
+            egui::ComboBox::from_id_salt(("edits", tid))
+                .selected_text(label(track.edit_group))
+                .show_ui(ui, |ui| {
+                    for i in 0..=16 {
+                        *synth_discrete |= ui
+                            .selectable_value(&mut track.edit_group, i, label(i))
+                            .changed();
+                    }
+                })
+                .response
+                .on_hover_text(
+                    "Link aligned microphone clips for moves, cuts, trims, fades and comping.",
+                );
+        });
+    }
+    if track.input_source == daw_core::TrackInputSource::Midi && track.accepts_clips() {
+        let old = track.patch.mpe;
+        let zone = &mut track.patch.mpe;
+        ui.add_enabled_ui(!locked, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let mut enabled = zone.members > 0;
+                if ui
+                    .checkbox(&mut enabled, "MPE")
+                    .on_hover_text(
+                        "Match the zone and pitch range on your controller and instrument.",
+                    )
+                    .changed()
+                {
+                    zone.members = if enabled { 15 } else { 0 };
+                }
+                if enabled {
+                    ui.selectable_value(&mut zone.upper, false, "Lower");
+                    ui.selectable_value(&mut zone.upper, true, "Upper");
+                    ui.add(
+                        egui::DragValue::new(&mut zone.members)
+                            .range(1..=15)
+                            .suffix(" members"),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut zone.bend_semitones)
+                            .range(1..=96)
+                            .suffix(" st"),
+                    )
+                    .on_hover_text("Pitch bend range per member channel, in semitones");
+                }
+            });
+        });
+        if old != *zone {
+            if zone.members > 0 {
+                track.midi_input_channel = None;
+                *midi_routing_changed = true;
+            }
+            pending_cmds.push(Command::UpsertTrack {
+                track_id: tid,
+                patch: track.patch,
+                frozen: track.is_frozen(),
+                volume: track.volume,
+                pan: track.pan,
+                muted: track.muted,
+                solo: track.solo,
+                filter: track.filter,
+            });
+            *synth_discrete = true;
+        }
     }
 }

@@ -410,6 +410,7 @@ impl DawApp {
         crate::recording::normalize_armed_tracks(&mut self.project);
         let _ = self.piano_roll.close_clip();
         self.timeline.reset_project_state();
+        self.studio.last_takes.clear();
         self.mixer = Default::default();
         self.doc.path = path;
         self.doc.saved = (!dirty).then(|| self.project.clone());

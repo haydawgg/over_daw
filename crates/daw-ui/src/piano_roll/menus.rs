@@ -174,6 +174,10 @@ impl PianoRollView {
                     }
                     responses.push(len_resp);
                 }
+                let mut channel=value.channel.map_or(0,|ch|ch+1);
+                let response=ui.add(egui::DragValue::new(&mut channel).range(0..=16).prefix("Ch ")).on_hover_text("MIDI channel (0 uses the track default). Give overlapping MPE notes separate member channels.");
+                if response.changed(){value.channel=channel.checked_sub(1);}
+                responses.push(response);
                 let velocity = ui.label("Velocity");
                 responses.push(
                     ui.add(egui::DragValue::new(&mut value.velocity).range(1..=127))
@@ -199,6 +203,14 @@ impl PianoRollView {
             *editor_focus = EditorFocus::PianoRoll;
             self.selected_notes.clear();
             self.selected_notes.push(value.id);
+            if let Some(n) = project
+                .clip_mut(track_id, clip_id)
+                .and_then(|c| c.notes.iter_mut().find(|n| n.id == value.id))
+                && n.channel != value.channel
+            {
+                n.channel = value.channel;
+                out.sequence_dirty = true;
+            }
             out.sequence_dirty |=
                 project.move_note(track_id, clip_id, value.id, value.start_tick, value.pitch);
             out.sequence_dirty |= project.resize_note(

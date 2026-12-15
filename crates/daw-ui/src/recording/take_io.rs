@@ -21,6 +21,7 @@ pub(super) fn finalize_take(
     });
     let total_frames_before = audio.captured_frames() as usize;
     let AudioTake {
+        gaps,
         mut samples,
         sample_rate,
         journal,
@@ -175,6 +176,18 @@ pub(super) fn finalize_take(
             recovery,
             sample_rate,
             dropped,
+            stream_errors,
+            gaps: gaps
+                .into_iter()
+                .filter_map(|(a, b)| {
+                    let shifted = |v: u64| {
+                        (v as i128 - i128::from(offset_frames)).clamp(0, frames as i128) as f64
+                            / f64::from(sample_rate.max(1))
+                    };
+                    let (a, b) = (shifted(a), shifted(b));
+                    (a < b).then_some((a, b))
+                })
+                .collect(),
             take_offsets,
             loop_span: settings.loop_span,
         },

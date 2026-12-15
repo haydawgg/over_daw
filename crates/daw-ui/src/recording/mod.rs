@@ -245,6 +245,7 @@ struct AudioTake {
     dropped_at_start: u64,
     /// Dropped-frame count already accounted for by silence padding.
     dropped_seen: u64,
+    gaps: Vec<(u64, u64)>,
     /// The input stream's backend error count when the take began.
     errors_at_start: u64,
     /// Loop-pass start frames within `samples`, stamped per take so extra
@@ -298,6 +299,12 @@ impl AudioTake {
         let gap = dropped.saturating_sub(self.dropped_seen);
         self.dropped_seen = self.dropped_seen.max(dropped);
         if gap > 0 && gap <= u64::from(self.sample_rate) * MAX_DROP_PAD_SECS {
+            let at = self.captured_frames();
+            if let Some(last) = self.gaps.last_mut().filter(|last| last.1 == at) {
+                last.1 += gap;
+            } else {
+                self.gaps.push((at, at + gap));
+            }
             // Chunked: a long stall must not allocate one huge silence run.
             let mut remaining = gap as usize;
             while remaining > 0 {
@@ -358,8 +365,20 @@ fn apply_drained_raw(
         take.append_interleaved(&fresh);
         take.pad_dropped(dropped);
     } else {
-        take.append_first_drain(&fresh, elapsed_frames);
-        take.dropped_seen = dropped;
+        // A full ring contains the oldest available frames. Lost frames
+        // belong at the end of that batch, including on the first poll.
+        let missing = dropped
+            .saturating_sub(take.dropped_seen)
+            .min(elapsed_frames);
+        let missing = if missing <= u64::from(take.sample_rate) * MAX_DROP_PAD_SECS {
+            missing
+        } else {
+            0
+        };
+        take.append_first_drain(&fresh, elapsed_frames - missing);
+        take.dropped_seen = dropped - missing;
+        take.pad_dropped(dropped);
+        take.started = elapsed_frames > 0;
     }
     take.sync_journal()
 }
@@ -439,6 +458,8 @@ pub(super) struct UnsavedTake {
     recovery: Option<FinishedJournal>,
     sample_rate: u32,
     dropped: u64,
+    gaps: Vec<(f64, f64)>,
+    stream_errors: u64,
     /// Loop-pass source offsets (seconds) captured before the save failed.
     take_offsets: Vec<f64>,
     loop_span: Option<(u64, u64)>,

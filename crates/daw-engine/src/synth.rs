@@ -31,6 +31,11 @@ struct Voice {
     pitch: u8,
     note_id: u64,
     velocity_gain: f32,
+    channel: u8,
+    pressure: f32,
+    key_pressure: f32,
+    timbre: f32,
+    bend: f64,
     source: NoteSource,
     age: u64,
     phase: f64,
@@ -53,6 +58,11 @@ impl Voice {
             pitch: 0,
             note_id: 0,
             velocity_gain: 0.0,
+            channel: 0,
+            pressure: 0.,
+            key_pressure: 0.,
+            timbre: 0.,
+            bend: 1.,
             source: NoteSource::Live,
             age: 0,
             phase: 0.0,
@@ -90,6 +100,16 @@ fn poly_blep(t: f64, dt: f64) -> f64 {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Expression {
+    pressure: u8,
+    slide: Option<u8>,
+    bend: i16,
+    rpn_hi: Option<u8>,
+    rpn_lo: Option<u8>,
+    range: Option<u8>,
+}
+
 /// Real-time safe polyphonic synthesizer with zero heap allocations.
 pub struct Synth {
     voices: [Voice; MAX_VOICES],
@@ -105,6 +125,8 @@ pub struct Synth {
     seq_damper: bool,
     seq_bend_ratio: f64,
     trigger_counter: u64,
+    pub(crate) zone: daw_core::model::MpeZone,
+    expression: [[Expression; 16]; 2],
 }
 
 impl Synth {
@@ -127,6 +149,8 @@ impl Synth {
             seq_damper: false,
             seq_bend_ratio: 1.0,
             trigger_counter: 0,
+            zone: Default::default(),
+            expression: Default::default(),
         }
     }
 
@@ -143,7 +167,8 @@ impl Synth {
                     NoteSource::Live => self.live_bend_ratio,
                     NoteSource::Sequencer => self.seq_bend_ratio,
                 };
-                voice.phase_inc = midi_note_to_freq(voice.pitch) * ratio * inv_sr;
+                voice.phase_inc =
+                    (midi_note_to_freq(voice.pitch) * ratio * voice.bend * inv_sr).min(0.49);
             }
         }
     }
@@ -181,6 +206,11 @@ impl Synth {
 
     /// Applies an entire [`SynthPatch`] (waveform, ADSR, and voice gain).
     pub fn apply_patch(&mut self, patch: SynthPatch) {
+        if self.zone != patch.mpe {
+            self.zone = patch.mpe;
+            self.refresh_expression(NoteSource::Live);
+            self.refresh_expression(NoteSource::Sequencer);
+        }
         self.set_waveform(patch.waveform);
         self.set_adsr(patch.adsr);
         self.set_voice_gain(patch.gain);
@@ -199,15 +229,29 @@ impl Synth {
     /// For [`NoteSource::Sequencer`], `note_id` distinguishes overlapping notes on the same pitch.
     /// For [`NoteSource::Live`], held voices are matched by `pitch`.
     pub fn note_on(&mut self, pitch: u8, velocity: u8, source: NoteSource, note_id: Option<u64>) {
+        self.note_on_channel(pitch, velocity, source, note_id, None);
+    }
+
+    pub(crate) fn note_on_channel(
+        &mut self,
+        pitch: u8,
+        velocity: u8,
+        source: NoteSource,
+        note_id: Option<u64>,
+        channel: Option<u8>,
+    ) {
+        let channel = channel.unwrap_or(self.zone.manager()).min(15);
+        let (bend, pressure, timbre) = self.expression_for(source, channel);
         let pitch = pitch.min(127);
         let resolved_note_id = note_id.unwrap_or_else(|| u64::from(pitch));
         let vel = velocity.clamp(1, 127);
         let velocity_gain = f32::from(vel) / 127.0;
-        let mut phase_inc = midi_note_to_freq(pitch) / f64::from(self.sample_rate);
+        let mut phase_inc = midi_note_to_freq(pitch) * bend / f64::from(self.sample_rate);
         match source {
             NoteSource::Live => phase_inc *= self.live_bend_ratio,
             NoteSource::Sequencer => phase_inc *= self.seq_bend_ratio,
         }
+        phase_inc = phase_inc.min(0.49);
         self.trigger_counter = self.trigger_counter.saturating_add(1);
         let age = self.trigger_counter;
 
@@ -219,7 +263,7 @@ impl Synth {
                 && v.stage != EnvStage::Idle
                 && match source {
                     NoteSource::Sequencer => v.note_id == resolved_note_id,
-                    NoteSource::Live => v.pitch == pitch,
+                    NoteSource::Live => v.pitch == pitch && v.channel == channel,
                 }
         });
         if let Some(idx) = existing_idx {
@@ -227,6 +271,11 @@ impl Synth {
             v.pitch = pitch;
             v.note_id = resolved_note_id;
             v.velocity_gain = velocity_gain;
+            v.channel = channel;
+            v.pressure = pressure;
+            v.key_pressure = 0.;
+            v.timbre = timbre;
+            v.bend = bend;
             v.phase_inc = phase_inc;
             v.age = age;
             v.stage = EnvStage::Attack;
@@ -283,6 +332,11 @@ impl Synth {
         v.pitch = pitch;
         v.note_id = resolved_note_id;
         v.velocity_gain = velocity_gain;
+        v.channel = channel;
+        v.pressure = pressure;
+        v.key_pressure = 0.;
+        v.timbre = timbre;
+        v.bend = bend;
         v.source = source;
         v.age = age;
         v.phase_inc = phase_inc;
@@ -293,6 +347,16 @@ impl Synth {
 
     /// Releases active voices matching `(source, note_id)` for sequencer or `(source, pitch)` for live.
     pub fn note_off(&mut self, pitch: u8, source: NoteSource, note_id: Option<u64>) {
+        self.note_off_channel(pitch, source, note_id, None);
+    }
+
+    pub(crate) fn note_off_channel(
+        &mut self,
+        pitch: u8,
+        source: NoteSource,
+        note_id: Option<u64>,
+        channel: Option<u8>,
+    ) {
         let pitch = pitch.min(127);
         let damper = match source {
             NoteSource::Live => self.live_damper,
@@ -305,7 +369,7 @@ impl Synth {
                 }
                 let matches = match (source, note_id) {
                     (NoteSource::Sequencer, Some(id)) => v.note_id == id,
-                    _ => v.pitch == pitch,
+                    _ => v.pitch == pitch && channel.is_none_or(|ch| v.channel == ch),
                 };
                 if matches {
                     v.sustained = true;
@@ -323,7 +387,7 @@ impl Synth {
             }
             let matches = match (source, note_id) {
                 (NoteSource::Sequencer, Some(id)) => v.note_id == id,
-                _ => v.pitch == pitch,
+                _ => v.pitch == pitch && channel.is_none_or(|ch| v.channel == ch),
             };
             if matches {
                 v.sustained = false;
@@ -335,6 +399,7 @@ impl Synth {
 
     /// Releases all voices owned by `source` (used on transport stop and loop wraps).
     pub fn release_source(&mut self, source: NoteSource) {
+        self.expression[source as usize] = Default::default();
         for v in &mut self.voices {
             if v.active
                 && v.source == source
@@ -404,27 +469,150 @@ impl Synth {
         }
     }
 
-    fn bend_ratio(bend: i16) -> f64 {
-        2.0_f64.powf(f64::from(bend) / (8192.0 * 6.0))
+    fn expression_for(&self, source: NoteSource, channel: u8) -> (f64, f32, f32) {
+        let row = &self.expression[source as usize];
+        let e = row[channel as usize];
+        let member = self.zone.member(channel);
+        let manager = if member {
+            row[self.zone.manager() as usize]
+        } else {
+            Expression::default()
+        };
+        let bend = if member && e.bend != 0 {
+            let span = e.range.unwrap_or(self.zone.bend_semitones).min(96);
+            2f64.powf(f64::from(e.bend) * f64::from(span) / (8192. * 12.))
+        } else {
+            1.
+        };
+        let pressure = f32::from(e.pressure.max(manager.pressure)) / 127.;
+        let slide = if member {
+            (f32::from(e.slide.or(manager.slide).unwrap_or(64)) - 64.) / 64.
+        } else {
+            0.
+        };
+        (bend, pressure, slide)
+    }
+
+    fn refresh_expression(&mut self, source: NoteSource) {
+        let global = match source {
+            NoteSource::Live => self.live_bend_ratio,
+            NoteSource::Sequencer => self.seq_bend_ratio,
+        };
+        for i in 0..MAX_VOICES {
+            let v = &self.voices[i];
+            if !v.active || v.source != source || v.stage == EnvStage::Release {
+                continue;
+            }
+            let (bend, pressure, timbre) = self.expression_for(source, v.channel);
+            let v = &mut self.voices[i];
+            v.bend = bend;
+            v.phase_inc = (midi_note_to_freq(v.pitch) * global * bend
+                / f64::from(self.sample_rate))
+            .min(0.49);
+            v.pressure = pressure;
+            v.timbre = timbre;
+        }
+    }
+
+    pub(crate) fn pressure(
+        &mut self,
+        source: NoteSource,
+        channel: Option<u8>,
+        pitch: Option<u8>,
+        value: u8,
+    ) {
+        let ch = channel.unwrap_or(self.zone.manager()).min(15);
+        if let Some(pitch) = pitch {
+            for v in &mut self.voices {
+                if v.active && v.source == source && v.channel == ch && v.pitch == pitch {
+                    v.key_pressure = f32::from(value.min(127)) / 127.;
+                }
+            }
+        } else {
+            self.expression[source as usize][ch as usize].pressure = value.min(127);
+            self.refresh_expression(source);
+        }
+    }
+
+    pub(crate) fn channel_cc(
+        &mut self,
+        cc: u8,
+        value: u8,
+        source: NoteSource,
+        channel: Option<u8>,
+    ) {
+        let ch = channel.unwrap_or(self.zone.manager()).min(15);
+        let e = &mut self.expression[source as usize][ch as usize];
+        match cc {
+            101 => e.rpn_hi = Some(value),
+            100 => e.rpn_lo = Some(value),
+            6 if (e.rpn_hi, e.rpn_lo) == (Some(0), Some(0)) => e.range = Some(value.min(96)),
+            74 if self.zone.members != 0 => e.slide = Some(value),
+            121 => {
+                *e = Expression::default();
+                for v in &mut self.voices {
+                    if v.active && v.source == source && v.channel == ch {
+                        v.key_pressure = 0.;
+                    }
+                }
+                if ch == self.zone.manager() {
+                    self.pitch_bend(0, source);
+                    self.control_change(64, 0, source);
+                }
+            }
+            _ => {
+                self.control_change(cc, value, source);
+                return;
+            }
+        }
+        self.refresh_expression(source);
+    }
+
+    pub(crate) fn bend_range(&self, source: NoteSource, channel: Option<u8>) -> u8 {
+        let ch = channel.unwrap_or(self.zone.manager()).min(15);
+        self.expression[source as usize][ch as usize]
+            .range
+            .unwrap_or(if self.zone.member(ch) {
+                self.zone.bend_semitones
+            } else {
+                2
+            })
+            .min(96)
+    }
+
+    pub(crate) fn channel_bend(&mut self, bend: i16, source: NoteSource, channel: Option<u8>) {
+        if let Some(ch) = channel.filter(|ch| self.zone.member(*ch)) {
+            self.expression[source as usize][ch as usize].bend = bend;
+            self.refresh_expression(source);
+        } else {
+            self.pitch_bend(bend, source);
+        }
+    }
+
+    fn bend_ratio(&self, bend: i16, source: NoteSource) -> f64 {
+        let range = self.bend_range(source, None);
+        2.0_f64.powf(f64::from(bend) * f64::from(range) / (8192.0 * 12.0))
     }
 
     pub fn set_live_bend(&mut self, bend: i16) {
-        self.live_bend_ratio = Self::bend_ratio(bend);
+        self.live_bend_ratio = self.bend_ratio(bend, NoteSource::Live);
         for v in &mut self.voices {
             if v.active && v.source == NoteSource::Live {
-                v.phase_inc =
-                    midi_note_to_freq(v.pitch) * self.live_bend_ratio / f64::from(self.sample_rate);
+                v.phase_inc = (midi_note_to_freq(v.pitch) * self.live_bend_ratio * v.bend
+                    / f64::from(self.sample_rate))
+                .min(0.49);
             }
         }
     }
 
     /// Sequencer pitch bend: retunes sounding sequencer voices, leaves live alone.
     pub fn set_sequencer_bend(&mut self, bend: i16) {
-        self.seq_bend_ratio = Self::bend_ratio(bend);
+        self.seq_bend_ratio = self.bend_ratio(bend, NoteSource::Sequencer);
         for v in &mut self.voices {
             if v.active && v.source == NoteSource::Sequencer {
-                v.phase_inc =
-                    midi_note_to_freq(v.pitch) * self.seq_bend_ratio / f64::from(self.sample_rate);
+                v.phase_inc = (midi_note_to_freq(v.pitch) * self.seq_bend_ratio * v.bend
+                    / f64::from(self.sample_rate))
+                .min(0.49);
             }
         }
     }
@@ -452,6 +640,7 @@ impl Synth {
         // Release the sustain pedals too, or later note-offs would stay latched.
         self.live_damper = false;
         self.seq_damper = false;
+        self.expression = Default::default();
         self.live_bend_ratio = 1.0;
         self.seq_bend_ratio = 1.0;
         for v in &mut self.voices {
@@ -470,6 +659,7 @@ impl Synth {
     pub fn hard_reset(&mut self) {
         self.live_damper = false;
         self.seq_damper = false;
+        self.expression = Default::default();
         self.live_bend_ratio = 1.0;
         self.seq_bend_ratio = 1.0;
         self.voices = [Voice::empty(); MAX_VOICES];
@@ -588,7 +778,15 @@ impl Synth {
                     if voice.phase >= 1.0 {
                         voice.phase -= 1.0;
                     }
-                    (osc as f32) * voice.env_level * voice.velocity_gain * voice_gain
+                    let tone = if voice.timbre != 0. && voice.phase_inc < 0.24 {
+                        osc as f32 + 0.28 * voice.timbre * (voice.phase * TAU * 2.).sin() as f32
+                    } else {
+                        osc as f32
+                    };
+                    tone * voice.env_level
+                        * voice.velocity_gain
+                        * voice_gain
+                        * (1. + 0.5 * voice.pressure.max(voice.key_pressure))
                 };
 
                 let out = voice_sample + voice.declick_level;
@@ -770,5 +968,55 @@ mod tests {
             jump < 0.25,
             "voice stealing produced excessive sample discontinuity: {jump}"
         );
+    }
+}
+
+#[cfg(test)]
+mod expression_tests {
+    use super::*;
+    #[test]
+    fn key_pressure_survives_expression_until_key_reuse_or_reset() {
+        let mut s = Synth::new(48000);
+        s.zone.members = 3;
+        let src = NoteSource::Live;
+        s.note_on_channel(60, 100, src, None, Some(1));
+        s.pressure(src, Some(1), Some(60), 127);
+        s.channel_bend(2048, src, Some(2));
+        s.channel_cc(74, 120, src, Some(1));
+        assert_eq!(s.voices[0].key_pressure, 1.);
+        s.channel_cc(121, 0, src, Some(1));
+        assert_eq!(s.voices[0].key_pressure, 0.);
+        s.pressure(src, Some(1), Some(60), 127);
+        s.note_on_channel(60, 100, src, None, Some(1));
+        assert_eq!(s.voices[0].key_pressure, 0.);
+        for (cc, value) in [(101, 0), (100, 0), (6, 24)] {
+            s.channel_cc(cc, value, src, Some(0));
+        }
+        s.channel_bend(4096, src, Some(0));
+        assert_eq!(s.live_bend_ratio, 2.);
+    }
+    #[test]
+    fn upper_and_lower_zone_pressure_bend_and_slide_are_independent() {
+        for upper in [false, true] {
+            let mut s = Synth::new(48000);
+            s.zone.members = 4;
+            s.zone.upper = upper;
+            let (a, b) = if upper { (14, 13) } else { (1, 2) };
+            let src = NoteSource::Live;
+            for ch in [a, b] {
+                s.note_on_channel(60, 100, src, None, Some(ch));
+            }
+            s.channel_bend(2048, src, Some(a));
+            s.pressure(src, Some(b), None, 127);
+            s.channel_cc(74, 110, src, Some(b));
+            assert_eq!(s.active_voice_count(), 2);
+            assert!((s.voices[0].phase_inc / s.voices[1].phase_inc - 2.).abs() < 1e-7);
+            assert_eq!(s.voices[0].pressure, 0.);
+            assert_eq!(s.voices[1].pressure, 1.);
+            assert!(s.voices[1].timbre > 0.);
+            s.note_off_channel(60, src, None, Some(a));
+            assert_eq!(s.voices[0].stage, EnvStage::Release);
+            assert_ne!(s.voices[1].stage, EnvStage::Release);
+        }
     }
 }

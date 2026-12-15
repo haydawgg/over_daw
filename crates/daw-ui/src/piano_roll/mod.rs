@@ -124,16 +124,20 @@ pub enum ControllerLane {
     Expression,
     /// Channel pressure (mono aftertouch).
     Aftertouch,
+    Slide,
+    KeyPressure,
 }
 
 impl ControllerLane {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Velocity,
         Self::Sustain,
         Self::ModWheel,
         Self::PitchBend,
         Self::Expression,
         Self::Aftertouch,
+        Self::Slide,
+        Self::KeyPressure,
     ];
 
     /// Full name for the lane-picker menu.
@@ -146,6 +150,8 @@ impl ControllerLane {
             Self::PitchBend => "Pitch Bend",
             Self::Expression => "Expression (CC 11)",
             Self::Aftertouch => "Aftertouch (Channel Pressure)",
+            Self::Slide => "Slide (CC 74)",
+            Self::KeyPressure => "Key pressure · selected note",
         }
     }
 
@@ -159,6 +165,8 @@ impl ControllerLane {
             Self::PitchBend => "Bend",
             Self::Expression => "Expr",
             Self::Aftertouch => "AT",
+            Self::Slide => "Slide",
+            Self::KeyPressure => "Key AT",
         }
     }
 
@@ -172,6 +180,8 @@ impl ControllerLane {
             Self::PitchBend => Some(MidiControlKind::PitchBend),
             Self::Expression => Some(MidiControlKind::ControlChange(11)),
             Self::Aftertouch => Some(MidiControlKind::ChannelPressure),
+            Self::Slide => Some(MidiControlKind::ControlChange(74)),
+            Self::KeyPressure => Some(MidiControlKind::PolyPressure(60)),
         }
     }
 
@@ -223,8 +233,8 @@ pub struct PianoRollView {
     /// Quantize swing (`0.0` straight .. `1.0` triplet 2:1) for 1/8 and 1/16 grids.
     pub swing: f32,
     /// Signed sixteenth offsets, repeated each bar across clips.
-    groove: Vec<i64>,
-    groove_strength: f32,
+    pub(crate) groove: Vec<i64>,
+    pub(crate) groove_strength: f32,
     pub pixels_per_beat: f32,
     pub row_height: f32,
     last_duration_ticks: u64,
@@ -263,6 +273,7 @@ pub struct PianoRollView {
     pub show_ghosts: bool,
     /// Bottom lane content (velocity stems or a controller lane).
     pub controller_lane: ControllerLane,
+    follow_note_channel: bool,
     /// Which pitch rows are shown (Piano / folded / drum kit).
     pub pitch_view_mode: PitchViewMode,
     /// Row-major visible pitches (highest first), rebuilt each frame for the open clip.
@@ -305,6 +316,7 @@ impl Default for PianoRollView {
             drum_step_mode: false,
             show_ghosts: false,
             controller_lane: ControllerLane::Velocity,
+            follow_note_channel: false,
             pitch_view_mode: PitchViewMode::Piano,
             visible_pitches: (MIN_PITCH..=MAX_PITCH).rev().collect(),
             pitch_flash: [0.0; 128],

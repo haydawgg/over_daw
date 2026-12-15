@@ -159,7 +159,17 @@ impl DawApp {
         };
         let mut journal_errors: Vec<String> = Vec::new();
         match phase {
-            RecordPhase::CountIn { .. } | RecordPhase::PreRoll { .. } => input.discard(),
+            RecordPhase::CountIn { .. } | RecordPhase::PreRoll { .. } => {
+                input.discard();
+                let dropped = input.dropped_frames();
+                for dest in
+                    std::iter::once(take).chain(extra_audio.iter_mut().map(|(_, take)| take))
+                {
+                    dest.dropped_at_start = dropped;
+                    dest.dropped_seen = dropped;
+                    dest.errors_at_start = input.error_count();
+                }
+            }
             RecordPhase::Recording { start_tick, .. } => {
                 let Some(clock) = clock else {
                     input.discard();

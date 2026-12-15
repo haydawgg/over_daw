@@ -116,13 +116,15 @@ impl TimelineView {
             }
             ClipAction::Split => {
                 if let (Some(track), Some(clip)) = (*selected_track, *selected_clip)
-                    && let Some(right) = clip.split(project, track, playhead)
+                    && let Some(right) = linked_split(project, track, clip, playhead, out)
                 {
                     mark_clip_edit(out, clip);
                     *selected_clip = Some(right);
                     self.selection = vec![(track, right)];
                 } else {
-                    out.status = Some("Move the playhead inside the clip to split it".to_owned());
+                    out.status.get_or_insert_with(|| {
+                        "Move the playhead inside the clip to split it".to_owned()
+                    });
                 }
             }
             ClipAction::Join => {

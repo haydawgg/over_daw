@@ -84,6 +84,7 @@ pub(crate) enum Escape {
 pub(crate) enum Window {
     Inspector,
     Tempo,
+    Studio,
     Reliability,
     Settings,
     Plugin,
@@ -97,6 +98,7 @@ impl Window {
         match self {
             Self::Inspector => egui::Id::unique("Track Inspector"),
             Self::Tempo => egui::Id::unique("arrangement_tempo_change"),
+            Self::Studio => egui::Id::unique("Studio"),
             Self::Reliability => egui::Id::unique("Session reliability"),
             Self::Settings => egui::Id::unique("Audio & MIDI Settings"),
             Self::Plugin => egui::Id::NULL.with("clap_plugin_editor_window"),
@@ -119,7 +121,7 @@ pub(crate) enum Modal {
 /// but still allows transport shortcuts while auditioning a sound.
 struct ModalStack {
     foreground: Option<Modal>,
-    windows: [(Window, bool); 8],
+    windows: [(Window, bool); 9],
 }
 
 impl ModalStack {
@@ -145,6 +147,7 @@ impl ModalStack {
                         && app.timeline.tempo_lane.editing(),
                 ),
                 (Window::Reliability, app.reliability.open),
+                (Window::Studio, app.studio.open),
                 (Window::Settings, app.layout.show_audio_settings),
                 (Window::Plugin, app.clap.editor_slot.is_some()),
                 (Window::Shortcuts, app.layout.show_shortcuts),
@@ -159,7 +162,7 @@ impl ModalStack {
             || self
                 .windows
                 .iter()
-                .any(|&(w, open)| open && w != Window::Plugin)
+                .any(|&(w, open)| open && !matches!(w, Window::Plugin | Window::Studio))
     }
 
     fn top_window(&self, ctx: &Context) -> Option<Window> {
@@ -287,6 +290,7 @@ impl DawApp {
             return None;
         }
         match pass.window {
+            Some(Window::Studio) => self.studio.open = false,
             Some(Window::Reliability) => self.reliability.open = false,
             Some(Window::Settings) => self.layout.show_audio_settings = false,
             Some(Window::Shortcuts) => self.layout.show_shortcuts = false,

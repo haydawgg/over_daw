@@ -80,6 +80,8 @@ fn strip_for_template(track: &mut Track) {
     track.output_bus = None;
     track.hardware_output = None;
     track.automation_mode = None;
+    track.edit_group = 0;
+    track.folder.clear();
     track.sends.clear();
     track.send_automation.clear();
     track.volume_automation = AutomationLane::default();

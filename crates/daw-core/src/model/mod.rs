@@ -20,6 +20,8 @@ mod compile;
 mod instrument;
 mod note_edit;
 mod persistence;
+mod production;
+pub use production::*;
 mod routing;
 mod sanitize;
 mod split;
@@ -176,6 +178,8 @@ pub struct Project {
     pub next_id: u64,
     #[serde(default = "default_master_volume")]
     pub master_volume: f32,
+    #[serde(default)]
+    pub mixes: [Option<MixSnapshot>; 2],
     /// Legacy (format < 3) master delay switch: read for migration only,
     /// never written; loading moves an enabled one onto the master rack
     /// (see `master_fx_migration`).
@@ -484,6 +488,8 @@ impl Project {
             output_bus: None,
             hardware_output: None,
             automation_mode: None,
+            edit_group: 0,
+            folder: String::new(),
             sends: Vec::new(),
             send_automation: Vec::new(),
             color: Some(0),
@@ -528,6 +534,7 @@ impl Project {
             master_param_automation: Vec::new(),
             midi_mappings: Vec::new(),
             device_comparisons: Shared::default(),
+            mixes: Default::default(),
         }
     }
 

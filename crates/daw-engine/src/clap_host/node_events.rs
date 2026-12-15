@@ -38,7 +38,7 @@ impl ClapAudioNode {
                 }
                 clap_id
             }
-            None => 0x4000_0000 + u32::from(pitch),
+            None => 0x4000_0000 + 128 * u32::from(channel) + u32::from(pitch),
         };
         if self.supports_clap_notes {
             let ev = NoteOnEvent::new(
@@ -100,7 +100,10 @@ impl ClapAudioNode {
                     None => (None, default_channel),
                 }
             }
-            None => (Some(0x4000_0000 + u32::from(pitch)), default_channel),
+            None => (
+                Some(0x4000_0000 + 128 * u32::from(default_channel) + u32::from(pitch)),
+                default_channel,
+            ),
         };
         self.push_note_off(sample_offset, pitch, clap_match, channel, note_id);
     }
@@ -164,7 +167,7 @@ impl ClapAudioNode {
         value: u8,
         channel: Option<u8>,
     ) {
-        if self.bypassed || !self.supports_midi_notes {
+        if self.bypassed || !(self.supports_midi_notes || self.supports_clap_notes && cc == 74) {
             return;
         }
         // Pedal-up / all-notes-off are releases and may use the reserve.
@@ -173,12 +176,21 @@ impl ClapAudioNode {
             return;
         }
         let channel = channel.unwrap_or(self.midi_channel).min(15);
-        let ev = MidiEvent::new(
-            sample_offset,
-            0,
-            [0xB0 | channel, cc.min(127), value.min(127)],
-        );
-        self.input_events.push(&ev);
+        if self.supports_midi_notes {
+            let ev = MidiEvent::new(
+                sample_offset,
+                0,
+                [0xB0 | channel, cc.min(127), value.min(127)],
+            );
+            self.input_events.push(&ev);
+        } else {
+            self.queue_expression(
+                sample_offset,
+                channel,
+                NoteExpressionType::Brightness,
+                f64::from(value.min(127)) / 127.,
+            );
+        }
         self.mirror_isolation_event(
             crate::plugin_isolation::EVENT_CC,
             sample_offset,
@@ -192,7 +204,32 @@ impl ClapAudioNode {
 
     /// Queues a sequenced/live pitch-bend event (allocation-free, `-8192..=8191`).
     pub fn queue_pitch_bend(&mut self, sample_offset: u32, bend: i16, channel: Option<u8>) {
-        if self.bypassed || !self.supports_midi_notes {
+        self.queue_bend_with_range(sample_offset, bend, channel, 2);
+    }
+
+    fn queue_expression(&mut self, offset: u32, channel: u8, kind: NoteExpressionType, value: f64) {
+        let ev = NoteExpressionEvent::new(
+            offset,
+            Pckn::new(
+                0_u16,
+                u16::from(channel),
+                Match::<u16>::All,
+                Match::<u32>::All,
+            ),
+            kind,
+            value,
+        );
+        self.input_events.push(&ev);
+    }
+
+    pub(crate) fn queue_bend_with_range(
+        &mut self,
+        sample_offset: u32,
+        bend: i16,
+        channel: Option<u8>,
+        range: u8,
+    ) {
+        if self.bypassed || !(self.supports_midi_notes || self.supports_clap_notes) {
             return;
         }
         if !self.has_room() {
@@ -200,17 +237,26 @@ impl ClapAudioNode {
         }
         let channel = channel.unwrap_or(self.midi_channel).min(15);
         let raw = (i32::from(bend.clamp(-8192, 8191)) + 8192) as u16;
-        let ev = MidiEvent::new(
-            sample_offset,
-            0,
-            [0xE0 | channel, (raw & 127) as u8, ((raw >> 7) & 127) as u8],
-        );
-        self.input_events.push(&ev);
+        if self.supports_midi_notes {
+            let ev = MidiEvent::new(
+                sample_offset,
+                0,
+                [0xE0 | channel, (raw & 127) as u8, ((raw >> 7) & 127) as u8],
+            );
+            self.input_events.push(&ev);
+        } else {
+            self.queue_expression(
+                sample_offset,
+                channel,
+                NoteExpressionType::Tuning,
+                f64::from(bend.clamp(-8192, 8191)) * f64::from(range.min(96)) / 8192.,
+            );
+        }
         self.mirror_isolation_event(
             crate::plugin_isolation::EVENT_PITCH_BEND,
             sample_offset,
             bend.clamp(-8192, 8191) as u32,
-            0,
+            u32::from(range),
             0.0,
             None,
             Some(channel),

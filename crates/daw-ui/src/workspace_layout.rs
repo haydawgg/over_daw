@@ -107,6 +107,7 @@ impl DawApp {
 impl DawApp {
     pub(crate) fn current_settings(&self) -> app_settings::AppSettings {
         app_settings::AppSettings {
+            studio: self.studio.library.clone(),
             shortcuts: self.shortcuts.preferences.clone(),
             metronome_enabled: self.metronome.enabled,
             metronome_gain: self.metronome.gain,

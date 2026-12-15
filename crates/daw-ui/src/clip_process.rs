@@ -524,6 +524,22 @@ impl DawApp {
             clip.file_path = path.to_string_lossy().into_owned();
             clip.offset_secs = 0.0;
             clip.source_window_secs = Some(duration);
+            let scale = if let ClipProcess::Stretch(percent) = process {
+                f64::from(percent) / 100.
+            } else {
+                1.
+            };
+            clip.recording_gaps.retain_mut(|gap| {
+                let a = ((gap.0 - old_offset_secs) * scale).clamp(0., duration);
+                let b = ((gap.1 - old_offset_secs) * scale).clamp(0., duration);
+                *gap = if matches!(process, ClipProcess::Reverse) {
+                    (duration - b, duration - a)
+                } else {
+                    (a, b)
+                };
+                b > a
+            });
+            clip.recording_gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
             if matches!(process, ClipProcess::Normalize) {
                 // Markers pin absolute source positions in the OLD file;
                 // rebase them into the normalized file (which starts at 0)

@@ -204,7 +204,11 @@ impl DawApp {
                         &connected,
                         track.midi_input_port.as_deref(),
                     );
+                    let zone = track.patch.mpe;
                     if mask & bit != 0
+                        && (zone.members == 0
+                            || tagged.channel == zone.manager()
+                            || zone.member(tagged.channel))
                         && track
                             .midi_input_channel
                             .is_none_or(|ch| ch == tagged.channel)

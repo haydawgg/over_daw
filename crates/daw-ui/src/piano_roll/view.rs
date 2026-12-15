@@ -707,6 +707,7 @@ impl PianoRollView {
                     .tooltip("Bottom lane: velocity stems or an editable MIDI controller lane")
                     .show(ui, |ui| {
                         ui.set_min_width(190.0);
+                        ui.checkbox(&mut self.follow_note_channel,"Follow selected note channel").on_hover_text("Draw and edit only this note’s MIDI channel. MPE tracks always follow the selected note.");
                         for lane in ControllerLane::ALL {
                             if ui
                                 .selectable_label(self.controller_lane == lane, lane.label())

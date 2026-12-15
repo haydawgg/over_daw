@@ -168,6 +168,7 @@ impl LoadedClapPlugin {
         )?;
 
         let loaded = Self {
+            meter: node.meter.clone(),
             instance_id: node.instance_id(),
             bundle_path: bundle_path.to_owned(),
             plugin_id: trimmed_id.to_owned(),
@@ -442,6 +443,7 @@ impl LoadedClapPlugin {
             sample_rate,
             max_frames,
         )?;
+        self.meter = node.meter.clone();
         self.instance_id = node.instance_id();
         self.tail_frames = node.tail_frames();
         Ok(Box::new(node))

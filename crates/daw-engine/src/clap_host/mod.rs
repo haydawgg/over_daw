@@ -210,8 +210,41 @@ pub struct DiscoveredClapPlugin {
 /// finite render length instead of rendering that many frames.
 pub const CLAP_INFINITE_TAIL: u32 = i32::MAX as u32;
 
+/// Opt-in per-node timing. The audio thread is the only writer of the totals.
+/// Readers use deltas so a sample boundary never resets a running callback.
+#[derive(Default)]
+struct ProcessMeter {
+    remaining: AtomicU64,
+    frames: AtomicU64,
+    nanos: AtomicU64,
+    latency: AtomicU64,
+}
+
+/// Cumulative processing time on the host audio thread, including IPC for
+/// isolated nodes. The worker process runs independently of this thread.
+#[derive(Clone, Copy, Default)]
+pub struct ProcessingStats {
+    pub frames: u64,
+    pub nanos: u64,
+    pub latency_frames: u64,
+}
+
+impl LoadedClapPlugin {
+    pub fn measure_processing(&self, sample_rate: u32) -> ProcessingStats {
+        self.meter
+            .remaining
+            .store(u64::from(sample_rate), Ordering::Relaxed);
+        ProcessingStats {
+            frames: self.meter.frames.load(Ordering::Acquire),
+            nanos: self.meter.nanos.load(Ordering::Relaxed),
+            latency_frames: self.meter.latency.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Main-thread owner of an instantiated CLAP plugin and its metadata/state handles.
 pub struct LoadedClapPlugin {
+    meter: std::sync::Arc<ProcessMeter>,
     instance_id: u64,
     pub bundle_path: String,
     pub plugin_id: String,
@@ -252,6 +285,7 @@ impl fmt::Debug for LoadedClapPlugin {
 /// Real-time audio-thread DSP node wrapping a started CLAP audio processor and pre-allocated
 /// audio/event buffers (`assert_no_alloc`-clean during processing).
 pub struct ClapAudioNode {
+    meter: std::sync::Arc<ProcessMeter>,
     instance_id: u64,
     plugin_id: String,
     plugin_name: String,
@@ -328,7 +362,7 @@ struct HeldNote {
     channel: u8,
 }
 
-/// Highest CLAP note ID the node allocates; `0x4000_0000 + pitch` is
+/// Highest CLAP note ID the node allocates; `0x4000_0000 + 128 * channel + pitch` is
 /// reserved for ID-less (live keyboard) notes.
 const CLAP_NOTE_ID_MASK: u32 = 0x3FFF_FFFF;
 

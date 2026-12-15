@@ -229,6 +229,7 @@ pub(crate) fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool
         tracks,
         next_id,
         master_volume,
+        mixes,
         // Legacy switches: always migrated off on load, never edited.
         master_delay: _,
         master_reverb: _,
@@ -252,6 +253,7 @@ pub(crate) fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool
     *name != b.name
         || *tracks != b.tracks
         || *next_id != b.next_id
+        || *mixes != b.mixes
         || *master_volume != b.master_volume
         || *master_effects != b.master_effects
         || *master_mono != b.master_mono

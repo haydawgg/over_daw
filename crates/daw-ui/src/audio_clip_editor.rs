@@ -530,6 +530,23 @@ impl AudioClipEditor {
                 self.scroll_secs = 0.0;
                 span = window_secs.min(full_secs.max(0.05));
             }
+            if ui
+                .small_button("Playhead")
+                .on_hover_text("Zoom to one second around the playhead")
+                .clicked()
+            {
+                let at = clip.source_secs_at_tick(playhead_tick, &tempo) - clip.offset_secs;
+                let length = window_secs.min(1.);
+                self.span_secs = Some(length);
+                self.scroll_secs = (at - length / 2.).clamp(0., (window_secs - length).max(0.));
+            }
+            if span < window_secs {
+                ui.add(
+                    egui::Slider::new(&mut self.scroll_secs, 0.0..=window_secs - span)
+                        .show_value(false),
+                )
+                .on_hover_text("Scroll through the waveform");
+            }
             ui.weak("Ctrl+wheel zooms · drag ruler to seek · Alt+drag slips · drag fade handles");
         });
 
@@ -815,6 +832,20 @@ impl AudioClipEditor {
             }
         }
 
+        for &(a, b) in &clip.recording_gaps {
+            let x = x_of_source;
+            if b > vis_start && a < vis_start + span {
+                let rect = egui::Rect::from_min_max(
+                    egui::pos2(x(a), wave_rect.top()),
+                    egui::pos2(x(b).max(x(a) + 3.), wave_rect.bottom()),
+                );
+                wp.rect_filled(
+                    rect.intersect(wave_rect),
+                    0.,
+                    egui::Color32::from_rgba_unmultiplied(255, 76, 56, 155),
+                );
+            }
+        }
         // Ctrl+wheel zoom around the pointer.
         if wave_resp.hovered() {
             let delta: f32 = ui.input(|i| {

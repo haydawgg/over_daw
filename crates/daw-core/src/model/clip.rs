@@ -655,6 +655,12 @@ pub struct AudioClip {
         skip_serializing_if = "Option::is_none"
     )]
     pub source_window_secs: Option<f64>,
+    /// Silence inserted on input overflow, as half-open source-file seconds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recording_gaps: Vec<(f64, f64)>,
+
+    #[serde(default)]
+    pub recording_errors: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub follow_tempo: bool,
     #[serde(default)]
@@ -839,6 +845,54 @@ impl AudioClip {
             // stretch immediately.
             self.retime_inner(tempo, tempo, self.start_tick, true);
         }
+    }
+
+    /// Map source-file gaps through trims, take offsets, warp and loop repeats.
+    /// Limit the number emitted for extremely short loops in long arrangements.
+    pub fn gap_ticks(&self, tempo: &TempoMap, from: u64, until: u64) -> Vec<(u64, u64)> {
+        let mut result = Vec::new();
+        let cycle = if self.looped {
+            self.loop_cycle_ticks()
+        } else {
+            self.length_ticks
+        }
+        .max(1);
+        let source = |i| self.source_secs_at_cycle_offset(i, tempo);
+        let inverse = |s: f64| {
+            let (mut lo, mut hi) = (0, cycle);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if source(mid) + 1e-10 < s {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+        let end = self.end_tick().min(until);
+        for &(a, b) in self.recording_gaps.iter().take(4096) {
+            if b <= source(0) || a >= source(cycle) || b <= a {
+                continue;
+            }
+            let left = inverse(a).min(cycle - 1);
+            let right = inverse(b).max(left + 1);
+            let first = from.saturating_sub(self.start_tick) / cycle;
+            let mut base = self.start_tick.saturating_add(first * cycle);
+            while base < end && result.len() < 4096 {
+                let start = base.saturating_add(left);
+                let stop = base.saturating_add(right).min(end);
+                if stop > from && start < stop {
+                    result.push((start, stop));
+                }
+                base = base.saturating_add(cycle);
+            }
+            if result.len() >= 4096 {
+                break;
+            }
+        }
+        result.sort_unstable();
+        result
     }
 
     /// Updates the clip region after a trim or resize.

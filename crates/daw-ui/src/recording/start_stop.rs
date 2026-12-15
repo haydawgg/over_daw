@@ -87,6 +87,7 @@ impl DawApp {
                 ));
             }
         }
+        self.studio.last_takes.clear();
         set_track_armed(&mut self.project, target_track, true);
         self.sync_armed_track();
         let mut takes = takes.into_iter();

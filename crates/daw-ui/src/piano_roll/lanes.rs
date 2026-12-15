@@ -408,9 +408,34 @@ impl PianoRollView {
         out: &mut PianoRollOutput,
     ) {
         let lane = self.controller_lane;
-        let Some(kind) = lane.kind() else {
+        let Some(mut kind) = lane.kind() else {
             return;
         };
+        let isolate = self.follow_note_channel
+            || lane == ControllerLane::KeyPressure
+            || project
+                .track(track_id)
+                .is_some_and(|t| t.patch.mpe.members > 0);
+        let mut channel = None;
+        if isolate {
+            let note = project
+                .clip(track_id, clip_id)
+                .and_then(|c| c.notes.iter().find(|n| self.selected_notes.contains(&n.id)));
+            let Some(note) = note else {
+                ui.painter_at(lane_rect).text(
+                    lane_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Select a note to edit its expression",
+                    egui::FontId::proportional(12.),
+                    ui.visuals().text_color(),
+                );
+                return;
+            };
+            channel = note.channel;
+            if lane == ControllerLane::KeyPressure {
+                kind = MidiControlKind::PolyPressure(note.pitch);
+            }
+        }
         let vp = ui.painter_at(lane_rect);
         vp.rect_filled(lane_rect, 2.0, egui::Color32::from_rgb(18, 22, 28));
         vp.rect_stroke(
@@ -448,7 +473,7 @@ impl PianoRollView {
             let clip = project.clip(track_id, clip_id)?;
             clip.control_events
                 .iter()
-                .filter(|p| p.kind == kind)
+                .filter(|p| p.kind == kind && (!isolate || p.channel == channel))
                 .map(|p| ((x_of(p.tick) - pos.x).abs(), p.id))
                 .filter(|(dist, _)| *dist <= 10.0)
                 .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -472,14 +497,21 @@ impl PianoRollView {
                     | ControllerLane::PitchBend
                     | ControllerLane::Expression
                     | ControllerLane::Aftertouch
+                    | ControllerLane::Slide
+                    | ControllerLane::KeyPressure
             );
             if smooth_lane && ui.input(|i| i.modifiers.shift) {
                 self.drag = PianoDrag::ControllerRamp { from: pos, to: pos };
             } else if let Some(point_id) = nearest_point(project, pos) {
                 self.drag = PianoDrag::EditingController { point_id };
-            } else if let Some(point_id) =
-                project.add_control_point(track_id, clip_id, kind, tick_at(pos), value_at(pos))
-            {
+            } else if let Some(point_id) = project.add_control_point_with_channel(
+                track_id,
+                clip_id,
+                kind,
+                tick_at(pos),
+                value_at(pos),
+                channel,
+            ) {
                 self.drag = PianoDrag::EditingController { point_id };
                 out.sequence_dirty = true;
                 out.discrete_edited = true;
@@ -511,7 +543,12 @@ impl PianoRollView {
                     .map(|clip| {
                         clip.control_events
                             .iter()
-                            .filter(|p| p.kind == kind && p.tick >= lo && p.tick <= hi)
+                            .filter(|p| {
+                                p.kind == kind
+                                    && (!isolate || p.channel == channel)
+                                    && p.tick >= lo
+                                    && p.tick <= hi
+                            })
                             .map(|p| p.id)
                             .collect()
                     })
@@ -539,7 +576,7 @@ impl PianoRollView {
                         tick,
                         kind,
                         value: kind.clamp_value(value),
-                        channel: None,
+                        channel,
                     });
                     if tick >= hi {
                         break;
@@ -594,7 +631,7 @@ impl PianoRollView {
             let points: Vec<&daw_core::MidiControlPoint> = clip
                 .control_events
                 .iter()
-                .filter(|p| p.kind == kind)
+                .filter(|p| p.kind == kind && (!isolate || p.channel == channel))
                 .collect();
             // Sustain draws step blocks; smooth lanes (mod wheel, pitch bend,
             // expression) draw diagonal linear ramps between points.
@@ -604,6 +641,8 @@ impl PianoRollView {
                     | ControllerLane::PitchBend
                     | ControllerLane::Expression
                     | ControllerLane::Aftertouch
+                    | ControllerLane::Slide
+                    | ControllerLane::KeyPressure
             );
             for pair in points.windows(2) {
                 let (a, b) = (pair[0], pair[1]);

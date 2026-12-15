@@ -62,19 +62,23 @@ impl TrackMixer {
                 (MAX_TRACKS + 1) * daw_core::MAX_PARAM_LANES
             ],
             monitor: None,
-            pending_fx: Box::new([(0, FxOut::new()); MAX_TRACKS]),
+            pending_fx: vec![(0, FxOut::new()); MAX_TRACKS].into_boxed_slice(),
             pending_fx_count: 0,
-            pending_mods: [(
-                0,
-                0.0,
-                [ModTarget {
-                    plugin_uid: 0,
-                    slot: 0,
-                    param_id: 0,
-                    depth: 0.0,
-                }; MAX_MOD_TARGETS],
-                0,
-            ); MAX_TRACKS * MAX_MODULATORS],
+            pending_mods: vec![
+                (
+                    0,
+                    0.0,
+                    [ModTarget {
+                        plugin_uid: 0,
+                        slot: 0,
+                        param_id: 0,
+                        depth: 0.0,
+                    }; MAX_MOD_TARGETS],
+                    0,
+                );
+                MAX_TRACKS * MAX_MODULATORS
+            ]
+            .into_boxed_slice(),
             pending_mods_count: 0,
             midi_out_tx,
             control_frames_left: 0,

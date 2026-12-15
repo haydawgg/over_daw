@@ -113,6 +113,11 @@ impl AudioEngine {
                     solo,
                     filter,
                 } => {
+                    if let Some(index) = self.mixer.channels.iter().position(|s| {
+                        s.in_use && s.track_id == track_id && s.synth.zone != patch.mpe
+                    }) {
+                        self.release_live_slot(index);
+                    }
                     self.mixer.upsert_track(TrackParams {
                         track_id,
                         frozen,

@@ -375,6 +375,12 @@ pub struct Track {
     pub solo: bool,
     #[serde(default)]
     pub armed: bool,
+    /// Zero leaves audio editing independent of other tracks.
+    #[serde(default)]
+    pub edit_group: u8,
+    /// Slash-separated arrangement path, independent of signal routing.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub folder: String,
     #[serde(default = "default_true")]
     pub monitor_input: bool,
     pub patch: SynthPatch,
@@ -489,6 +495,8 @@ impl Track {
             output_bus: None,
             hardware_output: None,
             automation_mode: None,
+            edit_group: 0,
+            folder: String::new(),
             sends: Vec::new(),
             send_automation: Vec::new(),
             color: Some(color),

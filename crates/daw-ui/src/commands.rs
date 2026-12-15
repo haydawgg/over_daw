@@ -91,6 +91,7 @@ commands! {
     ChooseReference, General, "Choose reference audio…";
     ToggleReference, General, "Switch A/B reference monitoring";
     ClearReference, General, "Clear reference audio";
+    Studio, General, "Studio · sections, folders, takes and mix";
     Reliability, General, "Session reliability";
     AudioSettings, General, "Audio settings";
     Shortcuts, General, "Keyboard shortcuts", plain(Key::F1);
@@ -192,6 +193,7 @@ impl CommandId {
             ExportAudio => "Export Audio…",
             ExportStems => "Export Stems…",
             ReleaseNotes => "Release All Notes",
+            Studio => "Studio",
             Inspector => "Track Inspector",
             KeyboardPanel => "Keyboard Panel",
             Shortcuts => "Keyboard Shortcuts",
@@ -612,6 +614,7 @@ impl DawApp {
             ChooseReference => self.choose_reference(),
             ToggleReference => self.toggle_reference(),
             ClearReference => self.clear_reference(),
+            Studio => self.studio.open = !self.studio.open,
             Reliability => self.reliability.open = true,
             AudioSettings => self.layout.show_audio_settings = true,
             Shortcuts => self.layout.show_shortcuts = !self.layout.show_shortcuts,

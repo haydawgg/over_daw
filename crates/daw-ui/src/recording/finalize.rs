@@ -229,6 +229,8 @@ impl DawApp {
                     take.start_tick,
                     take.sample_rate,
                     take.dropped,
+                    &take.gaps,
+                    take.stream_errors,
                     &take.take_offsets,
                     take.loop_span,
                     media,

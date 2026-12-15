@@ -6475,3 +6475,47 @@ fn hardware_direct_track_renders_into_stem_export() {
         "stem render taps the hardware-direct track"
     );
 }
+
+#[test]
+fn mpe_unisons_bends_and_note_off_keep_member_channels() {
+    let mut p = Project::demo_4bar();
+    p.tracks[0].armed = true;
+    p.tracks[0].monitor_input = true;
+    p.tracks[0].patch.mpe.members = 2;
+    let id = p.tracks[0].id;
+    let (mut e, mut io) = AudioEngine::from_project_live(48000, &p);
+    io.cmd_tx
+        .push(Command::SetTrackMidiOutput {
+            track_id: id,
+            port_index: Some(0),
+            channel: 0,
+        })
+        .unwrap();
+    for ch in [1, 2, 3] {
+        let sent = send_hardware_event(
+            &mut e,
+            &mut io,
+            (0, ch),
+            LiveMidiEvent::NoteOn {
+                pitch: 60,
+                velocity: 90,
+            },
+        );
+        if ch == 3 {
+            assert!(sent.is_empty());
+        } else {
+            assert_eq!(sent, [(0, [0x90 | ch, 60, 90], 3)]);
+        }
+    }
+    let sent = send_hardware_event(&mut e, &mut io, (0, 2), LiveMidiEvent::PitchBend(4096));
+    assert_eq!(sent, [(0, [0xe2, 0, 96], 3)]);
+    for ch in [2, 1] {
+        let sent = send_hardware_event(
+            &mut e,
+            &mut io,
+            (0, ch),
+            LiveMidiEvent::NoteOff { pitch: 60 },
+        );
+        assert_eq!(sent, [(0, [0x80 | ch, 60, 0], 3)]);
+    }
+}

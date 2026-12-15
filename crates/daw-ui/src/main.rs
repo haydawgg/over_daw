@@ -50,6 +50,7 @@ mod shortcuts;
 mod spectrum;
 mod status_bar;
 mod step_editor;
+mod studio;
 mod tempo_lane;
 mod theme;
 mod timeline;
@@ -207,6 +208,7 @@ struct DawApp {
     audio_cache: AudioBufferCache,
     reference: reference::ReferenceState,
     step_editor: step_editor::StepEditor,
+    studio: studio::Studio,
     shortcuts: shortcuts::Editor,
     palette: command_palette::Palette,
     status_bar: StatusBar,
@@ -334,6 +336,7 @@ impl DawApp {
             audio_cache: AudioBufferCache::default(),
             reference: Default::default(),
             step_editor: Default::default(),
+            studio: studio::Studio::new(settings.studio.clone()),
             shortcuts: shortcuts::Editor::new(settings.shortcuts.clone()),
             palette: Default::default(),
             status_bar: StatusBar::default(),
@@ -695,6 +698,7 @@ impl eframe::App for DawApp {
 
         self.draw_audio_to_midi_panel(&ctx, ui_time);
         self.draw_reliability(&ctx);
+        self.draw_studio(&ctx);
         self.draw_audio_settings(&ctx, ui_time);
         if !self.layout.show_audio_settings {
             // Every close path (window X, Escape, top-bar toggle) lands here;

@@ -123,6 +123,8 @@ impl Project {
             file_path: file_path.into(),
             start_tick,
             length_ticks: length_ticks.max(1),
+            recording_gaps: Vec::new(),
+            recording_errors: 0,
             source_window_secs: None,
             follow_tempo: false,
             offset_secs: 0.0,

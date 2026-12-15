@@ -494,6 +494,8 @@ fn commit_adopts_the_finished_journal_by_moving_it() {
         &samples,
         48_000,
         0,
+        &[],
+        0,
         None,
         false,
         &[],
@@ -528,6 +530,8 @@ fn commit_falls_back_to_encoding_when_the_journal_is_missing() {
         &samples,
         48_000,
         0,
+        &[],
+        0,
         None,
         false,
         &[],
@@ -554,6 +558,8 @@ fn parked_take_on_disk_pins_no_ram_and_lands_on_retry() {
     let path = dir.path().join("parked.wav");
     daw_engine::write_recording_wav(&path, 48_000, &samples).unwrap();
     let take = UnsavedTake {
+        gaps: vec![],
+        stream_errors: 0,
         max_frames: None,
         track_id,
         start_tick: 0,
@@ -591,6 +597,8 @@ fn parked_file_applies_the_record_offset_when_read_back() {
     let path = dir.path().join("parked-offset.wav");
     daw_engine::write_recording_wav(&path, 48_000, &samples).unwrap();
     let take = UnsavedTake {
+        gaps: vec![],
+        stream_errors: 0,
         max_frames: None,
         track_id,
         start_tick: 0,
@@ -824,6 +832,8 @@ fn commit_take_to_missing_track_writes_no_orphan_wav() {
         0,
         &[0.25; 200],
         48_000,
+        0,
+        &[],
         0,
         Some(&path),
         false,
@@ -1160,6 +1170,8 @@ fn clean_project_action_is_guarded_by_a_parked_take() {
     app.project.name = "Keep Me".to_owned();
     let track_id = app.project.tracks[0].id;
     app.recording.unsaved_takes = vec![UnsavedTake {
+        gaps: vec![],
+        stream_errors: 0,
         max_frames: None,
         track_id,
         start_tick: 0,
@@ -1626,6 +1638,8 @@ fn guard_discard_take_only_does_not_apply_the_action_during_recording() {
     app.project.name = "Keep Me".to_owned();
     let track_id = app.project.tracks[0].id;
     app.recording.unsaved_takes = vec![UnsavedTake {
+        gaps: vec![],
+        stream_errors: 0,
         max_frames: None,
         track_id,
         start_tick: 0,
@@ -1661,6 +1675,8 @@ fn start_recording_refuses_while_a_take_is_parked() {
     let mut app = DawApp::new();
     let track_id = app.project.tracks[0].id;
     app.recording.unsaved_takes = vec![UnsavedTake {
+        gaps: vec![],
+        stream_errors: 0,
         max_frames: None,
         track_id,
         start_tick: 0,
@@ -1735,6 +1751,8 @@ fn guard_save_with_parked_take_routes_to_save_take_as() {
     app.doc.path = Some(std::path::PathBuf::from("song.json"));
     let track_id = app.project.tracks[0].id;
     app.recording.unsaved_takes = vec![UnsavedTake {
+        gaps: vec![],
+        stream_errors: 0,
         max_frames: None,
         track_id,
         start_tick: 0,
@@ -1803,6 +1821,8 @@ fn save_take_as_refuses_project_media_and_keeps_take_parked() {
         clip.active_take = 0;
     }
     app.recording.unsaved_takes = vec![UnsavedTake {
+        gaps: vec![],
+        stream_errors: 0,
         max_frames: None,
         track_id,
         start_tick: 0,
@@ -2385,6 +2405,7 @@ fn input_overflow_is_padded_with_silence_to_keep_the_take_aligned() {
         14,
         "3 dropped frames -> 3 silent frames"
     );
+    assert_eq!(take.gaps, vec![(4, 7)]);
     assert!(take.samples[8..].iter().all(|s| *s == 0.0));
     take.pad_dropped(13);
     assert_eq!(take.samples.len(), 14, "a gap is padded once");
@@ -2541,6 +2562,8 @@ fn guard_dont_save_requires_confirmation_before_deleting_a_parked_take() {
     let track_id = app.project.tracks[0].id;
     app.project.name = "Parked take guard".to_owned();
     app.recording.unsaved_takes.push(UnsavedTake {
+        gaps: vec![],
+        stream_errors: 0,
         max_frames: None,
         track_id,
         start_tick: 0,
@@ -2872,5 +2895,119 @@ fn parked_punch_retry_does_not_adopt_untrimmed_journal() {
     assert_eq!(
         hound::WavReader::open(&clip.file_path).unwrap().duration(),
         22_050
+    );
+}
+
+#[test]
+fn recording_gaps_survive_latency_trim_and_punch_out() {
+    let mut audio = AudioTake {
+        sample_rate: 48000,
+        ..Default::default()
+    };
+    apply_drained_raw(&mut audio, &[0.25; 200], 2, 12, 112);
+    apply_drained_raw(&mut audio, &[0.5; 200], 2, 24, 224);
+    assert_eq!(audio.gaps, [(100, 112), (212, 224)]);
+    let settings = FinalizeSettings {
+        max_frames: Some(170),
+        start_tick: 0,
+        offset_ms: 1.,
+        loop_span: None,
+        input_counters: Some((24, 0)),
+        project_path: None,
+    };
+    let result = finalize_take(
+        StoppedTake {
+            track_id: 1,
+            audio,
+            pass_frames: vec![],
+            destination: None,
+        },
+        &settings,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        result.take.gaps,
+        [(52. / 48000., 64. / 48000.), (164. / 48000., 170. / 48000.)]
+    );
+}
+
+#[test]
+#[ignore = "Opt-in sustained recording and insert processing stress check"]
+fn multitrack_capture_under_insert_load() {
+    use daw_engine::clap_host::{BUILTIN_BUNDLE_PATH, ClapPluginRole, LoadedClapPlugin};
+    use daw_engine::{AudioEngine, MAX_BLOCK_FRAMES};
+    let mut p = Project::demo_4bar();
+    let lead = p.tracks[0].id;
+    while p.tracks.len() < 24 {
+        p.duplicate_track(lead).unwrap();
+    }
+    let mut owners = Vec::new();
+    let (mut engine, mut io) = AudioEngine::from_project_live(48000, &p);
+    for t in &p.tracks {
+        let role = ClapPluginRole::Effect(0);
+        let (plugin, node) = LoadedClapPlugin::load_from_path(
+            Path::new(BUILTIN_BUNDLE_PATH),
+            "org.overdaw.compressor",
+            "",
+            role,
+            48000,
+            MAX_BLOCK_FRAMES,
+            None,
+        )
+        .unwrap();
+        io.clap_cmd_tx
+            .push(ClapTrackCommand::SetNode {
+                track_id: t.id,
+                role,
+                node: Some(node),
+            })
+            .unwrap();
+        owners.push(plugin);
+    }
+    io.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+    let mut output = [0f32; 256];
+    for _ in 0..32 {
+        engine.render_interleaved_f32(&mut output, 2);
+    }
+    for plugin in &owners {
+        plugin.measure_processing(48000);
+    }
+    let before = io.telemetry.read_and_reset_peaks();
+    let mut takes: Vec<_> = (0..8)
+        .map(|i| AudioTake {
+            map: daw_engine::InputChannelMap::Mono(i),
+            sample_rate: 48000,
+            started: true,
+            ..Default::default()
+        })
+        .collect();
+    for n in 0..1875 {
+        engine.render_interleaved_f32(&mut output, 2);
+        let mut raw = [0.; 8 * 128];
+        for (i, x) in raw.iter_mut().enumerate() {
+            *x = ((n * 128 * 8 + i) % 8192) as f32 / 8192.;
+        }
+        for take in &mut takes {
+            assert!(apply_drained_raw(take, &raw, 8, 0, 0).is_none());
+        }
+    }
+    for (channel, take) in takes.iter().enumerate() {
+        assert_eq!(take.captured_frames(), 240000);
+        for (frame, pair) in take.samples.as_chunks::<2>().0.iter().copied().enumerate() {
+            let expected = ((frame * 8 + channel) % 8192) as f32 / 8192.;
+            assert_eq!(pair, [expected, expected]);
+        }
+    }
+    assert!(
+        owners
+            .iter()
+            .all(|p| p.measure_processing(48000).frames >= 48000)
+    );
+    let after = io.telemetry.read_and_reset_peaks();
+    assert_eq!(after.sample_position - before.sample_position, 240000);
+    println!(
+        "8 inputs, 24 compressors, 240000 frames, {} late render blocks",
+        after.overruns - before.overruns
     );
 }

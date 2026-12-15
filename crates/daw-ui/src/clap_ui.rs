@@ -23,6 +23,7 @@ enum ChainEdit {
 /// Everything the app tracks about hosted CLAP plug-ins: the scanned catalog, live
 /// instances and the track slots they are mounted in, and the open editor's state.
 pub(crate) struct ClapHosting {
+    pub(crate) last_editor_capture: f64,
     pub(crate) discovered: Vec<DiscoveredClapPlugin>,
     pub(crate) scan_rx: Option<mpsc::Receiver<Vec<DiscoveredClapPlugin>>>,
     /// A background scan already ran to relink foreign plug-in paths.
@@ -72,6 +73,7 @@ impl Default for ClapHosting {
             discovered: daw_engine::clap_host::builtin_clap_plugins(),
             scan_rx: None,
             auto_scanned: false,
+            last_editor_capture: 0.,
             editor_slot: None,
             param_filter: String::new(),
             param_cache: None,

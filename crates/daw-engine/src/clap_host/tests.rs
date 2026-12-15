@@ -2397,6 +2397,35 @@ fn pressure_uses_midi_aftertouch_or_clap_pressure_expressions() {
         "channel pressure addresses every key; poly pressure one key"
     );
 
+    node.input_events.clear();
+    node.queue_bend_with_range(0, 2048, Some(3), 48);
+    node.queue_control_change(0, 74, 127, Some(4));
+    let expression: Vec<_> = node
+        .input_events
+        .iter()
+        .filter_map(|e| e.as_event::<NoteExpressionEvent>())
+        .map(|e| (e.as_raw().channel, e.expression_type(), e.value()))
+        .collect();
+    assert_eq!(
+        expression,
+        [
+            (3, Some(NoteExpressionType::Tuning), 12.),
+            (4, Some(NoteExpressionType::Brightness), 1.)
+        ]
+    );
+    node.input_events.clear();
+    for ch in [2, 3] {
+        node.queue_note_on(0, 60, 100, Some(ch), None);
+    }
+    let ids: Vec<_> = node
+        .input_events
+        .iter()
+        .filter_map(|e| e.as_event::<NoteOnEvent>())
+        .map(|n| n.as_raw().note_id)
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+
     // Bypassed nodes drop pressure like every other note event.
     node.set_bypassed(true);
     node.input_events.clear();

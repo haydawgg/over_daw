@@ -19,6 +19,8 @@ impl DawApp {
         samples: &[f32],
         sample_rate: u32,
         dropped: u64,
+        gaps: &[(f64, f64)],
+        stream_errors: u64,
         forced_path: Option<&std::path::Path>,
         forced_overwrite: bool,
         take_offsets: &[f64],
@@ -63,6 +65,8 @@ impl DawApp {
             start_tick,
             sample_rate,
             dropped,
+            gaps,
+            stream_errors,
             take_offsets,
             loop_span,
             media,
@@ -82,6 +86,8 @@ impl DawApp {
         start_tick: u64,
         sample_rate: u32,
         dropped: u64,
+        gaps: &[(f64, f64)],
+        stream_errors: u64,
         take_offsets: &[f64],
         loop_span: Option<(u64, u64)>,
         media: PublishedTake,
@@ -140,6 +146,8 @@ impl DawApp {
         };
         if let Some(clip) = self.project.audio_clip_mut(track_id, clip_id) {
             clip.source_window_secs = Some(window_secs);
+            clip.recording_gaps = gaps.to_vec();
+            clip.recording_errors = stream_errors;
             if !take_offsets.is_empty() {
                 clip.takes = take_offsets
                     .iter()
@@ -158,6 +166,8 @@ impl DawApp {
         self.selected_track_id = Some(track_id);
         self.selected_clip = Some(SelectedClip::Audio(clip_id));
         let secs = frames as f64 / f64::from(sample_rate);
+        self.studio
+            .recorded(track_name.clone(), secs, dropped, stream_errors);
         if dropped > 0 {
             self.set_status(
                 format!("Recorded {secs:.1} s of audio; {dropped} frames were lost while the app was busy and replaced with silence"),
@@ -310,6 +320,8 @@ impl DawApp {
             &samples,
             take.sample_rate,
             take.dropped,
+            &take.gaps,
+            take.stream_errors,
             forced_path,
             forced_overwrite,
             &take.take_offsets,

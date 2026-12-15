@@ -25,6 +25,7 @@ pub(crate) const MAX_RECENT_PROJECTS: usize = 8;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct AppSettings {
+    pub studio: crate::studio::Library,
     pub shortcuts: crate::shortcuts::Preferences,
     pub metronome_enabled: bool,
     pub metronome_gain: f32,
@@ -88,6 +89,7 @@ fn legacy_setup_complete() -> bool {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            studio: Default::default(),
             shortcuts: Default::default(),
             metronome_enabled: false,
             metronome_gain: 0.5,
@@ -205,6 +207,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("overdaw-settings-{}", std::process::id()));
         let path = dir.join("settings.json");
         let saved = AppSettings {
+            studio: Default::default(),
             shortcuts: Default::default(),
             metronome_enabled: true,
             metronome_gain: 0.8,

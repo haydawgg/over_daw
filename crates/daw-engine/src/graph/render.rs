@@ -45,11 +45,21 @@ impl NoteSink for TrackMixer {
                             note.note_id,
                         );
                     } else {
-                        slot.synth
-                            .note_on(note.pitch, note.velocity, note.source, note.note_id);
+                        slot.synth.note_on_channel(
+                            note.pitch,
+                            note.velocity,
+                            note.source,
+                            note.note_id,
+                            note.channel,
+                        );
                     }
                 } else if !has_inst {
-                    slot.synth.note_off(note.pitch, note.source, note.note_id);
+                    slot.synth.note_off_channel(
+                        note.pitch,
+                        note.source,
+                        note.note_id,
+                        note.channel,
+                    );
                 }
             }
             if has_inst {
@@ -77,7 +87,8 @@ impl NoteSink for TrackMixer {
             self.clap_rack
                 .queue_note_on(track_id, 0, pitch, velocity, channel, note_id);
         } else {
-            slot.synth.note_on(pitch, velocity, source, note_id);
+            slot.synth
+                .note_on_channel(pitch, velocity, source, note_id, channel);
         }
         self.queue_midi_out(track_id, channel, 0x90, pitch, velocity.max(1));
     }
@@ -103,7 +114,12 @@ impl NoteSink for TrackMixer {
                 .note_off(pitch, channel, source, note_id, &mut out);
             for note in out.iter() {
                 if !has_inst {
-                    slot.synth.note_off(note.pitch, note.source, note.note_id);
+                    slot.synth.note_off_channel(
+                        note.pitch,
+                        note.source,
+                        note.note_id,
+                        note.channel,
+                    );
                 }
             }
             if has_inst {
@@ -124,7 +140,7 @@ impl NoteSink for TrackMixer {
         }
         self.queue_midi_out(track_id, channel, 0x80, pitch, 0);
         if let Some(slot) = self.find_slot_mut(track_id) {
-            slot.synth.note_off(pitch, source, note_id);
+            slot.synth.note_off_channel(pitch, source, note_id, channel);
         }
         self.clap_rack
             .queue_note_off(track_id, 0, pitch, channel, note_id);
@@ -140,7 +156,7 @@ impl NoteSink for TrackMixer {
     ) {
         self.queue_midi_out(track_id, channel, 0xB0, cc, value);
         if let Some(slot) = self.find_slot_mut(track_id) {
-            slot.synth.control_change(cc, value, source);
+            slot.synth.channel_cc(cc, value, source, channel);
         }
         self.clap_rack
             .queue_control_change(track_id, channel, cc, value);
@@ -155,10 +171,13 @@ impl NoteSink for TrackMixer {
             (value & 0x7F) as u8,
             ((value >> 7) & 0x7F) as u8,
         );
+        let mut range = 2;
         if let Some(slot) = self.find_slot_mut(track_id) {
-            slot.synth.pitch_bend(bend, source);
+            slot.synth.channel_bend(bend, source, channel);
+            range = slot.synth.bend_range(source, channel);
         }
-        self.clap_rack.queue_pitch_bend(track_id, channel, bend);
+        self.clap_rack
+            .queue_bend_with_range(track_id, channel, bend, range);
     }
 
     fn channel_pressure(
@@ -166,8 +185,11 @@ impl NoteSink for TrackMixer {
         track_id: u64,
         value: u8,
         channel: Option<u8>,
-        _source: NoteSource,
+        source: NoteSource,
     ) {
+        if let Some(slot) = self.find_slot_mut(track_id) {
+            slot.synth.pressure(source, channel, None, value);
+        }
         self.queue_midi_out(track_id, channel, 0xD0, value.min(127), 0);
         self.clap_rack
             .queue_channel_pressure(track_id, channel, value);
@@ -179,8 +201,11 @@ impl NoteSink for TrackMixer {
         pitch: u8,
         value: u8,
         channel: Option<u8>,
-        _source: NoteSource,
+        source: NoteSource,
     ) {
+        if let Some(slot) = self.find_slot_mut(track_id) {
+            slot.synth.pressure(source, channel, Some(pitch), value);
+        }
         self.queue_midi_out(track_id, channel, 0xA0, pitch.min(127), value.min(127));
         self.clap_rack
             .queue_poly_pressure(track_id, channel, pitch, value);
@@ -199,9 +224,12 @@ impl NoteSink for TrackMixer {
                     .note_fx
                     .release_source(source, &mut out);
                 for note in out.iter() {
-                    self.channels[index]
-                        .synth
-                        .note_off(note.pitch, note.source, note.note_id);
+                    self.channels[index].synth.note_off_channel(
+                        note.pitch,
+                        note.source,
+                        note.note_id,
+                        note.channel,
+                    );
                 }
                 // Notes the chain generated may live on a CLAP
                 // instrument, which the synth release above cannot
@@ -261,9 +289,12 @@ impl NoteSink for TrackMixer {
                     .note_fx
                     .release_sequencer_except(tid, &mut keep, &mut out);
                 for note in out.iter() {
-                    self.channels[index]
-                        .synth
-                        .note_off(note.pitch, note.source, note.note_id);
+                    self.channels[index].synth.note_off_channel(
+                        note.pitch,
+                        note.source,
+                        note.note_id,
+                        note.channel,
+                    );
                 }
                 if self.clap_rack.has_active_instrument(tid) {
                     for note in out.iter().filter(|note| !note.on) {

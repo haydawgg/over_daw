@@ -68,9 +68,38 @@ impl AdsrParams {
     }
 }
 
+/// One MPE zone. Member count zero keeps ordinary MIDI pitch bend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MpeZone {
+    pub upper: bool,
+    pub members: u8,
+    pub bend_semitones: u8,
+}
+impl Default for MpeZone {
+    fn default() -> Self {
+        Self {
+            upper: false,
+            members: 0,
+            bend_semitones: 48,
+        }
+    }
+}
+impl MpeZone {
+    pub fn manager(self) -> u8 {
+        if self.upper { 15 } else { 0 }
+    }
+    pub fn member(self, channel: u8) -> bool {
+        channel < 16
+            && channel != self.manager()
+            && channel.abs_diff(self.manager()) <= self.members.min(15)
+    }
+}
+
 /// Synth instrument patch configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SynthPatch {
+    #[serde(default)]
+    pub mpe: MpeZone,
     pub waveform: Waveform,
     pub adsr: AdsrParams,
     pub gain: f32,
@@ -79,6 +108,7 @@ pub struct SynthPatch {
 impl Default for SynthPatch {
     fn default() -> Self {
         Self {
+            mpe: Default::default(),
             waveform: Waveform::Saw,
             adsr: AdsrParams::default(),
             gain: 0.25,

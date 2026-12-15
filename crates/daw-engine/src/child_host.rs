@@ -867,10 +867,11 @@ fn apply_event(node: &mut ClapAudioNode, event: &IsolationEvent) {
             event.channel,
         ),
         // Pitch bend rides in `a` as its `i32` bit pattern.
-        EVENT_PITCH_BEND => node.queue_pitch_bend(
+        EVENT_PITCH_BEND => node.queue_bend_with_range(
             event.sample_offset,
             (event.a as i32).clamp(-8192, 8191) as i16,
             event.channel,
+            event.b.min(96) as u8,
         ),
         EVENT_CHANNEL_PRESSURE => {
             node.queue_channel_pressure(event.sample_offset, event.b.min(127) as u8, event.channel)

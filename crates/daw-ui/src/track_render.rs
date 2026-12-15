@@ -228,6 +228,8 @@ impl DawApp {
                     file_path: reference,
                     start_tick: 0,
                     length_ticks: length,
+                    recording_gaps: Vec::new(),
+                    recording_errors: 0,
                     source_window_secs: Some(duration),
                     // The render stands in for tick-based MIDI/plug-in content,
                     // so it must stay on the grid when the tempo changes later

@@ -97,7 +97,7 @@ Focused tests cover direct pairs 1/2, 3/4 and 7/8 bypassing a zeroed Master fade
 
 ### Expressive MIDI, automation and long exports · 2026-12-15
 
-Recorded MIDI keeps each note's and controller's source channel through takes, saves, Standard MIDI File import/export, sequencer playback, hardware MIDI out and plug-in dispatch, including isolated plug-ins. Recorded notes keep their real length down to one tick (the earlier 60-tick floor is gone). Channel pressure and polyphonic key pressure are recorded (2-byte `0xDn` messages included), saved, exported, edited (piano-roll Aftertouch lane for channel pressure) and delivered as MIDI aftertouch, or as CLAP pressure note expressions to CLAP-note-only instruments. Poly pressure follows transposed notes and is not chased on seek. The helper protocol is now v3; a stale `overdaw-plugin-host` fails loudly instead of misreading events. The built-in synth ignores pressure for now. Full per-note MPE (member-channel zones, per-note bend ranges) is not implemented and still needs an MPE controller or a known MPE plug-in to validate against.
+Recorded MIDI keeps each note's and controller's source channel through takes, saves, Standard MIDI File import/export, sequencer playback, hardware MIDI out and plug-in dispatch, including isolated plug-ins. Recorded notes keep their real length down to one tick (the earlier 60-tick floor is gone). Channel pressure and polyphonic key pressure are recorded (2-byte `0xDn` messages included), saved, exported, edited (piano-roll Aftertouch lane for channel pressure) and delivered as MIDI aftertouch, or as CLAP pressure note expressions to CLAP-note-only instruments. Poly pressure follows transposed notes and is not chased on seek. The helper protocol is now v3; a stale `overdaw-plugin-host` fails loudly instead of misreading events. The built-in synth and MPE controls are covered in the Studio update below.
 
 Live automation writes one session per lane, so a fader ride, a pan move and hardware-controller parameters can be written together. Each lane keeps its own Touch release, Latch hold and loop-wrap split; the batch commits one undo step when its last lane finishes. Tracks and the master bus can override the toolbar write mode (Inspector, master level menu; a header badge shows overrides). Templates reset the override.
 
@@ -199,3 +199,64 @@ cargo test --release -p daw-ui editing_during_playback -- --ignored --nocapture
 When space is limited, open Master for the fader and meters, the record options for Capture Recent MIDI, the automation mode menu for row height and automation controls, and Notes for Ghosts and the Note Editor. Selecting a track or shrinking the timeline brings the selected row into view. F1 explains when the timeline owns F2.
 
 In Devices, use Expand on an OverDAW EQ to enlarge the graph. Drag a handle to change frequency and gain, or use the wheel over it to change Q. Collapse returns to the small graph. The developer capture scenario `expanded-eq` opens the large graph with playback running.
+
+## Studio update · 2026-12-15
+
+Open **View → Studio** or search for Studio in the command palette. Older projects start with independent edits, no folder assignments and MPE off.
+
+### Try it with Lanterns
+
+On Windows, extract the whole package and keep `overdaw-plugin-host.exe` beside `daw-ui.exe`. Launch `daw-ui.exe` and open `Lanterns.overdaw.json`. The project uses built-in sounds.
+
+1. Play from the start. In **Studio → Mix**, switch between **Recall A** and **Recall B**. A has the full band. B mutes the drums, lowers the bass and changes the stereo placement of the keys and lead.
+2. Open **Arrange** and fold **Rhythm**. The bass and kit keep playing in A while their rows are hidden. Expand the folder again.
+3. Drag **Bridge** onto the top half of **Theme**. The four-bar bridge and its arpeggio volume automation now start at bar five. Undo to restore the original order.
+4. Open **Plug-ins** during playback to see the drum instrument's processing time. In **Library**, save the current layout under a name you can recall in another project.
+
+Use **Save As** to keep your version. The included stereo WAV is the original A mix.
+
+### Arrange
+
+- In the inspector, give each microphone track the same **Edit group** number. With matching audio clips, moving horizontally, splitting, dragging either edge, adjusting fades, selecting a take and swiping the take lanes apply across the group. Overlaps use the existing automatic crossfade. One Undo restores the edit. Each member needs one unfrozen clip at exactly the same start and length. For swipes, the active take and requested take must agree across the group. Select a whole take first if necessary. Linked moves stay on their original tracks. Slip editing and offline audio processing remain individual clip edits.
+- Set **Folder** to a path such as *Drums/Room*. Fold the parent or a subfolder in Studio. This keeps the current mixer routing intact.
+- **Mark at playhead** names a section starting at the current tick. The next marker ends it. The last section extends to the end of the clips, with a one-bar minimum for an empty final section. Click a section to seek. Drop a section in the top or bottom half of another row to insert it before or after that row. The edit splits crossing clips and carries their automation, markers, tempo and meter. Unfreeze tracks first. Loop and punch locators keep their absolute timeline positions.
+
+### Takes
+
+The latest recording lists duration, dropped input frames and stream errors per placed track. The report opens automatically on loss. Red marks on the arrangement and waveform show the silence inserted by the recorder. The jump buttons follow the active take, source offset and loop repetitions. A driver error alone provides no exact position. The latest summary is session-only. Gap positions and error counts travel with saved clips. The waveform editor includes a horizontal scroll slider when zoomed in and a **Playhead** shortcut.
+
+### Mix and plug-ins
+
+- Store A and B in the project. A snapshot includes the master fader and each strip's gain, pan, mute, solo, trim, width, polarity and sends. Recall uses stable track IDs, checks sends against current routing, and leaves automation and plug-ins in place. Automation can override recalled levels. The target loudness readout estimates a gain change using integrated LUFS and recent sample peaks. It does not apply gain or measure true peak.
+- **Plug-ins** ranks mounted slots by measured time on the audio thread and shows latency in samples. Timing is enabled on demand and expires after another second of rendered audio. The chain estimate sums the slots on a track. Isolated helpers run separately, so their internal DSP time is excluded. The panel can open native editors, fall back to parameters, close all native windows and capture states. Open editors also trigger a background snapshot attempt every five seconds, subject to pending child edits. Save the project to persist those snapshots.
+
+### MIDI and reusable presets
+
+Enable **MPE** in the MIDI track inspector. Select a lower or upper zone, the member count and bend range. Each track uses one zone. Match the controller and external instrument settings. The built-in synth responds to pressure, member pitch bend and CC 74. CLAP-note-only instruments receive pressure, tuning and brightness expressions. The note editor uses channels 1 through 16, with 0 for the track default. Give simultaneous notes different member channels. The bottom lane follows the selected note's channel on MPE tracks. On other tracks, choose **Follow selected note channel** in the lane menu. Key pressure is also filtered by pitch.
+
+Capture groove from the piano roll, then name and save it in **Library**. Recall a groove in another project and quantize on the sixteenth-note grid. Layouts remember the editor tab, arrangement height and zoom, inspectors, sample browser, keyboard and overview. Shortcuts opens the existing binding and preset editor.
+
+### Verification
+
+Run the silent output check with the duration in seconds after `--` for each requested buffer size. It opens the default output, runs 16 synth tracks with compressor inserts and sets the project master to zero. The simulated recording test exercises eight inputs while processing 24 compressor inserts. It checks each stereo sample against the original channel data.
+
+~~~sh
+cargo run --release -p daw-engine --example driver_check -- 10
+cargo test --release -p daw-ui multitrack_capture_under_insert_load -- --ignored --nocapture
+~~~
+
+The output check leaves the input closed. It cannot measure microphone latency, cable routing, monitoring delay or alignment between physical output pairs. Use the hardware matrix above for those checks.
+
+### Windows x64 results · 2026-12-15
+
+Formatting, strict Clippy, 1,160 regular tests and two serial timing checks passed. The Windows bridge checks used the VST3 gain example and the standalone OverDAW CLAP bundle. Live processing, export, isolated state restoration, bundle discovery and transport checks passed. Native interaction with third-party commercial editors and a physical MPE controller remains unverified.
+
+The Lanterns test saved and reopened all five tracks, four markers and both mixer snapshots. It recalled B and restored A, moved Bridge ahead of Theme and verified the arpeggio automation at the new boundary. The original arrangement rendered at 48 kHz with signal in every bar and no clipped samples.
+
+The five-second synthetic input test checked 240,000 frames per channel across eight inputs with 24 compressors running. All samples matched. The release build had zero late blocks. In the debug run during compilation, 1,866 of 1,875 render blocks missed the 128-frame deadline. This test uses generated buffers. It bypasses the input driver and cannot establish physical recording reliability.
+
+The release build ran 48 piano-roll drags with sequence updates during playback across 50 tracks. The 95th percentile was 1.31 ms, with zero overruns and zero dropped commands. This headless measurement excludes display latency. Native layout captures at 1280 × 800 at 100% and 1366 × 768 at 125% showed Studio below the transport controls.
+
+On the default stereo WASAPI output, 64, 128 and 256 frame requests all produced 480-frame callbacks at 48 kHz. With concurrent compilation the optimized engine reported 0, 7 and 21 late blocks respectively over ten seconds each. All 16 inserts ran. The driver reported zero xruns and stream errors. These are three runs at the same actual buffer size.
+
+After compilation stopped, each repeat rendered 480,000 frames in ten seconds with zero late blocks, xruns or stream errors. Smaller actual buffers, ASIO, disconnection during capture, physical loopback and multichannel cue alignment still need hardware checks.

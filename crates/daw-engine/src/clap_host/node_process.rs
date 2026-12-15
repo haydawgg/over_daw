@@ -184,6 +184,43 @@ impl ClapAudioNode {
         frames: usize,
         transport: Option<&TransportEvent>,
     ) {
+        let remaining = self.meter.remaining.load(Ordering::Relaxed);
+        let start = (remaining != 0).then(std::time::Instant::now);
+        let count = frames
+            .min(out_l.len())
+            .min(out_r.len())
+            .min(self.max_frames) as u64;
+        self.run_block(in_l, in_r, sidechain, out_l, out_r, frames, transport);
+        if let Some(start) = start
+            && count != 0
+        {
+            self.meter
+                .nanos
+                .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            self.meter.frames.fetch_add(count, Ordering::Release);
+            self.meter
+                .latency
+                .store(self.latency() as u64, Ordering::Relaxed);
+            let _ = self.meter.remaining.compare_exchange(
+                remaining,
+                remaining.saturating_sub(count),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_block(
+        &mut self,
+        in_l: &[f32],
+        in_r: &[f32],
+        sidechain: Option<(&[f32], &[f32])>,
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+        frames: usize,
+        transport: Option<&TransportEvent>,
+    ) {
         let frames = frames
             .min(out_l.len())
             .min(out_r.len())

@@ -593,6 +593,7 @@ pub fn configure_track_for_role(
         }
         InstrumentRole::WarmElectricBass => {
             track.patch = SynthPatch {
+                mpe: track.patch.mpe,
                 waveform: Waveform::Sine,
                 adsr: AdsrParams {
                     attack_secs: 0.006,
@@ -620,6 +621,7 @@ pub fn configure_track_for_role(
         }
         InstrumentRole::SynthBass => {
             track.patch = SynthPatch {
+                mpe: track.patch.mpe,
                 waveform: Waveform::Saw,
                 adsr: AdsrParams {
                     attack_secs: 0.004,
@@ -680,6 +682,7 @@ pub fn configure_track_for_role(
         }
         InstrumentRole::DistortedGuitar => {
             track.patch = SynthPatch {
+                mpe: track.patch.mpe,
                 waveform: Waveform::Saw,
                 adsr: AdsrParams {
                     attack_secs: 0.005,
@@ -766,6 +769,7 @@ pub fn configure_track_for_role(
         }
         InstrumentRole::StringsPad => {
             track.patch = SynthPatch {
+                mpe: track.patch.mpe,
                 waveform: Waveform::Saw,
                 adsr: AdsrParams {
                     attack_secs: 0.28,
@@ -793,6 +797,7 @@ pub fn configure_track_for_role(
         }
         InstrumentRole::SynthLead => {
             track.patch = SynthPatch {
+                mpe: track.patch.mpe,
                 waveform: Waveform::Saw,
                 adsr: AdsrParams {
                     attack_secs: 0.012,
@@ -816,6 +821,7 @@ pub fn configure_track_for_role(
         }
         InstrumentRole::SynthPluck => {
             track.patch = SynthPatch {
+                mpe: track.patch.mpe,
                 waveform: Waveform::Square,
                 adsr: AdsrParams {
                     attack_secs: 0.003,
@@ -856,6 +862,7 @@ pub fn configure_track_for_role(
         }
         InstrumentRole::LeadVocal => {
             track.patch = SynthPatch {
+                mpe: track.patch.mpe,
                 waveform: Waveform::Saw,
                 adsr: AdsrParams {
                     attack_secs: 0.035,
@@ -879,6 +886,7 @@ pub fn configure_track_for_role(
         }
         InstrumentRole::VocalHarmony => {
             track.patch = SynthPatch {
+                mpe: track.patch.mpe,
                 waveform: Waveform::Sine,
                 adsr: AdsrParams {
                     attack_secs: 0.16,

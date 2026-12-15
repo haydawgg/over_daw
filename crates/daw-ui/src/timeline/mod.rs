@@ -21,6 +21,8 @@ mod automation;
 mod canvas;
 mod drag;
 mod geometry;
+mod linked;
+use linked::*;
 mod gutter;
 mod menus;
 mod navigation;
@@ -165,6 +167,7 @@ pub struct TimelineView {
     pub(crate) show_master_automation: bool,
     pub(crate) master_auto_lanes: Vec<AutoParam>,
     /// Group track ids whose member tracks are folded away (folder view).
+    pub(crate) folded_folders: HashSet<String>,
     pub(crate) collapsed_groups: HashSet<u64>,
     /// Track ids whose clip take-lanes are expanded vertically.
     pub(crate) expanded_takes: HashSet<u64>,
@@ -243,6 +246,7 @@ impl Default for TimelineView {
             automation_lanes: HashMap::new(),
             show_master_automation: false,
             master_auto_lanes: vec![AutoParam::Volume],
+            folded_folders: HashSet::new(),
             collapsed_groups: HashSet::new(),
             expanded_takes: HashSet::new(),
             hover_hint: None,
@@ -320,7 +324,13 @@ impl TimelineView {
 
     /// Whether this track row is folded away inside a collapsed group.
     fn track_hidden(&self, project: &Project, idx: usize) -> bool {
-        project.tracks[idx].output_bus.is_some_and(|gid| {
+        let folder = &project.tracks[idx].folder;
+        self.folded_folders.iter().any(|parent| {
+            folder == parent
+                || folder
+                    .strip_prefix(parent)
+                    .is_some_and(|suffix| suffix.starts_with('/'))
+        }) || project.tracks[idx].output_bus.is_some_and(|gid| {
             gid != project.tracks[idx].id && self.collapsed_groups.contains(&gid)
         })
     }
@@ -336,6 +346,7 @@ impl TimelineView {
         self.show_master_automation = false;
         self.master_auto_lanes = vec![AutoParam::Volume];
         self.collapsed_groups.clear();
+        self.folded_folders.clear();
         self.expanded_takes.clear();
         self.auto_drag = None;
         self.auto_menu = None;

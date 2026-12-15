@@ -35,6 +35,7 @@ pub(crate) enum Scenario {
     Reference,
     Setup,
     Reliability,
+    Studio,
     /// The demo with the keyboard, Export WAV, and Audio & MIDI panels open.
     Panels,
     /// An audio take recording from the default input (needs an input device).
@@ -70,6 +71,7 @@ impl Capture {
             Ok("palette") => Scenario::Palette,
             Ok("reference") => Scenario::Reference,
             Ok("setup") => Scenario::Setup,
+            Ok("studio") => Scenario::Studio,
             Ok("reliability") => Scenario::Reliability,
             Ok("correction") => Scenario::Correction,
             Ok("steps") => Scenario::Steps,
@@ -178,6 +180,15 @@ impl DawApp {
             Scenario::Setup => {
                 self.audio.setup_complete = false;
                 self.layout.show_audio_settings = true;
+            }
+            Scenario::Studio => {
+                self.studio.open = true;
+                self.project.tracks[0].folder = "Keys/Lead".into();
+                self.project.tracks[0].patch.mpe.members = 15;
+                for (tick, name) in [(0, "Intro"), (3840, "Verse"), (11520, "Chorus")] {
+                    let id = self.project.add_marker(tick);
+                    self.project.rename_marker(id, name);
+                }
             }
             Scenario::Reliability => self.reliability.open = true,
             Scenario::Correction => self.capture_correction(),

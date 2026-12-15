@@ -126,7 +126,7 @@ impl TimelineView {
             self.take_menu = None;
             let changed = match clip {
                 SelectedClip::Midi(id) => project.set_midi_clip_take(track_id, id, index),
-                SelectedClip::Audio(id) => project.set_audio_clip_take(track_id, id, index),
+                SelectedClip::Audio(id) => linked_take(project, track_id, id, index, None, out),
             };
             if changed {
                 mark_clip_edit(out, clip);

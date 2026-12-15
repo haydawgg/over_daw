@@ -219,6 +219,14 @@ impl DawApp {
         if let Some(err) = restart_error {
             self.set_status(err, true, self.last_ui_time);
         }
+        // Some native editors change parameters without mark_dirty. The
+        // normal snapshot path skips children with unacknowledged edits.
+        if self.last_ui_time - self.clap.last_editor_capture >= 5.0
+            && self.clap.instances.values().any(|p| p.editor_open())
+        {
+            self.clap.last_editor_capture = self.last_ui_time;
+            state_dirty = true;
+        }
         if state_dirty {
             let failures = self.snapshot_clap_states_into_project();
             if !self.poll_snapshot_failed(&failures) {

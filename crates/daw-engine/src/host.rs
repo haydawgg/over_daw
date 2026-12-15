@@ -346,6 +346,10 @@ impl AudioHost {
             // Live playback: delay lines grow on demand instead of
             // preallocating the worst case for every channel.
             let (engine, engine_channels) = AudioEngine::from_project_live(sample_rate, project);
+            // CPAL moves the callback through several layers on stream
+            // creation. Only move a pointer to the preallocated engine,
+            // especially on Windows' small default main-thread stack.
+            let engine = Box::new(engine);
             let stream = match sample_format {
                 SampleFormat::F32 => build_stream::<f32>(
                     &device,
@@ -688,7 +692,7 @@ fn narrow_supported_config(
 fn build_stream<T>(
     device: &cpal::Device,
     config: StreamConfig,
-    mut engine: AudioEngine,
+    mut engine: Box<AudioEngine>,
     error_count: Arc<AtomicU64>,
     xruns: Arc<AtomicU64>,
     playback_delay_us: Arc<AtomicU64>,

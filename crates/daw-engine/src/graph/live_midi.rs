@@ -16,6 +16,10 @@ impl AudioEngine {
             }
             // An explicit filter miss must not fall through to a legacy track.
             use_fallback &= !slot.midi_armed;
+            let zone = slot.synth.zone;
+            if zone.members > 0 && channel != zone.manager() && !zone.member(channel) {
+                continue;
+            }
             if slot.midi_in_port_mask & bit != 0
                 && slot.midi_in_channel.is_none_or(|filter| filter == channel)
             {
@@ -32,15 +36,40 @@ impl AudioEngine {
 
     fn update_live_key(&mut self, source: usize, pitch: u8, velocity: u8, targets: SlotMask) {
         let pitch = pitch.min(127);
-        let (off, on) = change_midi_owners(&mut self.midi_held[pitch as usize], source, targets);
+        let owners = &mut self.midi_held[pitch as usize];
+        let previous = owners[source];
+        let (mut off, mut on) = change_midi_owners(owners, source, targets);
+        // In MPE the same key on another member channel is an independent
+        // voice. Ports feeding the same member still share ownership.
+        let channel = source % MIDI_CHANNELS;
+        for slot in midi_slots(previous.union(targets)) {
+            if self.mixer.channels[slot].synth.zone.members == 0 {
+                continue;
+            }
+            off.remove(slot);
+            on.remove(slot);
+            if (channel..MIDI_SOURCES)
+                .step_by(MIDI_CHANNELS)
+                .any(|s| s != source && owners[s].contains(slot))
+            {
+                continue;
+            }
+            if targets.contains(slot) {
+                on.insert(slot);
+            } else {
+                off.insert(slot);
+            }
+        }
         for slot in midi_slots(off) {
             let id = self.mixer.channels[slot].track_id;
-            self.mixer.note_off(id, pitch, None, NoteSource::Live, None);
+            let ch = (self.mixer.channels[slot].synth.zone.members > 0).then_some(channel as u8);
+            self.mixer.note_off(id, pitch, ch, NoteSource::Live, None);
         }
         for slot in midi_slots(on) {
             let id = self.mixer.channels[slot].track_id;
+            let ch = (self.mixer.channels[slot].synth.zone.members > 0).then_some(channel as u8);
             self.mixer
-                .note_on(id, pitch, velocity, None, NoteSource::Live, None);
+                .note_on(id, pitch, velocity, ch, NoteSource::Live, None);
         }
     }
 
@@ -69,7 +98,20 @@ impl AudioEngine {
             self.mixer.control_change(id, 64, 0, None, NoteSource::Live);
         }
         for (pitch, owners) in self.midi_held.iter_mut().enumerate() {
-            if clear(owners) {
+            if self.mixer.channels[slot].synth.zone.members > 0 {
+                let mut channels = 0u16;
+                for (s, mask) in owners.iter_mut().enumerate() {
+                    if mask.remove(slot) {
+                        channels |= 1 << (s % MIDI_CHANNELS);
+                    }
+                }
+                for ch in 0..16 {
+                    if channels & (1 << ch) != 0 {
+                        self.mixer
+                            .note_off(id, pitch as u8, Some(ch), NoteSource::Live, None);
+                    }
+                }
+            } else if clear(owners) {
                 self.mixer
                     .note_off(id, pitch as u8, None, NoteSource::Live, None);
             }
@@ -82,6 +124,9 @@ impl AudioEngine {
         }
         let source = usize::from(port) * MIDI_CHANNELS + usize::from(channel);
         let targets = self.midi_targets(port, channel);
+        let expression_channel = |mixer: &TrackMixer, slot: usize| {
+            (mixer.channels[slot].synth.zone.members > 0).then_some(channel)
+        };
         match event {
             LiveMidiEvent::NoteOn { pitch, velocity } => {
                 self.update_live_key(source, pitch, velocity, targets);
@@ -112,29 +157,48 @@ impl AudioEngine {
                 } else {
                     for slot in midi_slots(targets) {
                         let id = self.mixer.channels[slot].track_id;
-                        self.mixer
-                            .control_change(id, cc, value, None, NoteSource::Live);
+                        self.mixer.control_change(
+                            id,
+                            cc,
+                            value,
+                            expression_channel(&self.mixer, slot),
+                            NoteSource::Live,
+                        );
                     }
                 }
             }
             LiveMidiEvent::PitchBend(bend) => {
                 for slot in midi_slots(targets) {
                     let id = self.mixer.channels[slot].track_id;
-                    self.mixer.pitch_bend(id, bend, None, NoteSource::Live);
+                    self.mixer.pitch_bend(
+                        id,
+                        bend,
+                        expression_channel(&self.mixer, slot),
+                        NoteSource::Live,
+                    );
                 }
             }
             LiveMidiEvent::ChannelPressure { value } => {
                 for slot in midi_slots(targets) {
                     let id = self.mixer.channels[slot].track_id;
-                    self.mixer
-                        .channel_pressure(id, value, None, NoteSource::Live);
+                    self.mixer.channel_pressure(
+                        id,
+                        value,
+                        expression_channel(&self.mixer, slot),
+                        NoteSource::Live,
+                    );
                 }
             }
             LiveMidiEvent::PolyPressure { pitch, value } => {
                 for slot in midi_slots(targets) {
                     let id = self.mixer.channels[slot].track_id;
-                    self.mixer
-                        .poly_pressure(id, pitch, value, None, NoteSource::Live);
+                    self.mixer.poly_pressure(
+                        id,
+                        pitch,
+                        value,
+                        expression_channel(&self.mixer, slot),
+                        NoteSource::Live,
+                    );
                 }
             }
             LiveMidiEvent::AllNotesOff => {
