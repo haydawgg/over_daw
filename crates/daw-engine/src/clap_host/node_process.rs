@@ -138,7 +138,15 @@ impl ClapAudioNode {
         // belong to the pre-reset world, and the child must reset too or
         // its held notes/stale events survive ours.
         self.iso_events.clear();
-        self.mirror_isolation_event(crate::plugin_isolation::EVENT_RESET, 0, 0, 0, 0.0, None);
+        self.mirror_isolation_event(
+            crate::plugin_isolation::EVENT_RESET,
+            0,
+            0,
+            0,
+            0.0,
+            None,
+            None,
+        );
     }
 
     /// Processes `frames` stereo samples through the CLAP plugin without allocating.

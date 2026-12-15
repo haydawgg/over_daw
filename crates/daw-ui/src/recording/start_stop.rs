@@ -334,13 +334,14 @@ impl DawApp {
             overdub,
             ..
         } = *batch;
-        for ((_, pitch), (note_start, velocity)) in active_notes {
+        for ((source, pitch), (note_start, velocity)) in active_notes {
             notes.push(MidiNote {
                 id: 0,
                 pitch,
                 velocity: velocity.clamp(1, 127),
                 start_tick: note_start,
-                duration_ticks: rel_end.saturating_sub(note_start).max(60),
+                duration_ticks: rel_end.saturating_sub(note_start).max(1),
+                channel: source.channel(),
             });
         }
         // The usual minimum note length must not extend a last-moment
@@ -403,13 +404,14 @@ impl DawApp {
                     let local_end =
                         (note.end_tick().min(base + loop_len) - base).max(local_start + 1);
                     let id = if pass == active_pass {
-                        match self.project.add_note(
+                        match self.project.add_note_with_channel(
                             track_id,
                             clip_id,
                             note.pitch,
                             note.velocity,
                             local_start,
                             local_end - local_start,
+                            note.channel,
                         ) {
                             Some(id) => id,
                             None => continue,
@@ -423,6 +425,7 @@ impl DawApp {
                         velocity: note.velocity,
                         start_tick: local_start,
                         duration_ticks: local_end - local_start,
+                        channel: note.channel,
                     });
                 }
                 let mut take_controls = Vec::new();
@@ -432,12 +435,13 @@ impl DawApp {
                     }
                     let local = point.tick - base;
                     let id = if pass == active_pass {
-                        match self.project.add_control_point(
+                        match self.project.add_control_point_with_channel(
                             track_id,
                             clip_id,
                             point.kind,
                             local,
                             point.value,
+                            point.channel,
                         ) {
                             Some(id) => id,
                             None => continue,
@@ -450,6 +454,7 @@ impl DawApp {
                         tick: local,
                         kind: point.kind,
                         value: point.value,
+                        channel: point.channel,
                     });
                 }
                 takes.push(MidiTake {
@@ -525,22 +530,24 @@ impl DawApp {
             if let Some((existing_id, existing_start, existing_end)) = existing {
                 let local = |tick: u64| clip_start.saturating_add(tick) - existing_start;
                 for note in &notes {
-                    self.project.add_note(
+                    self.project.add_note_with_channel(
                         track_id,
                         existing_id,
                         note.pitch,
                         note.velocity,
                         local(note.start_tick),
                         note.duration_ticks,
+                        note.channel,
                     );
                 }
                 for point in &control_events {
-                    self.project.add_control_point(
+                    self.project.add_control_point_with_channel(
                         track_id,
                         existing_id,
                         point.kind,
                         local(point.tick),
                         point.value,
+                        point.channel,
                     );
                 }
                 let needed_end = existing_end.max(take_end);
@@ -570,22 +577,24 @@ impl DawApp {
                 .add_clip(track_id, "Recorded MIDI", clip_start, clip_len)
         {
             for note in notes {
-                let _ = self.project.add_note(
+                let _ = self.project.add_note_with_channel(
                     track_id,
                     clip_id,
                     note.pitch,
                     note.velocity,
                     note.start_tick,
                     note.duration_ticks,
+                    note.channel,
                 );
             }
             for point in control_events {
-                let _ = self.project.add_control_point(
+                let _ = self.project.add_control_point_with_channel(
                     track_id,
                     clip_id,
                     point.kind,
                     point.tick,
                     point.value,
+                    point.channel,
                 );
             }
             self.selected_track_id = Some(track_id);

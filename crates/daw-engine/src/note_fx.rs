@@ -17,6 +17,8 @@ pub struct FxNote {
     pub on: bool,
     pub source: NoteSource,
     pub note_id: Option<u64>,
+    /// Explicit MIDI channel carried through the chain, or the track default.
+    pub channel: Option<u8>,
 }
 
 /// Fixed-size emission buffer for one `note_on`/`note_off`/`tick` call.
@@ -36,6 +38,7 @@ impl FxOut {
     pub const fn new() -> Self {
         Self {
             notes: [FxNote {
+                channel: None,
                 pitch: 60,
                 velocity: 0,
                 on: false,
@@ -53,6 +56,7 @@ impl FxOut {
         on: bool,
         source: NoteSource,
         note_id: Option<u64>,
+        channel: Option<u8>,
     ) {
         if self.len < self.notes.len() {
             self.notes[self.len] = FxNote {
@@ -61,6 +65,7 @@ impl FxOut {
                 on,
                 source,
                 note_id,
+                channel,
             };
             self.len += 1;
         }
@@ -85,6 +90,8 @@ struct HeldNote {
     note_id: Option<u64>,
     /// Voice ID emitted for this exact tone (root ID, or its chord derivative).
     tone_id: Option<u64>,
+    /// Explicit MIDI channel carried from the originating note.
+    channel: Option<u8>,
 }
 
 /// Deterministic per-interval voice identity for chord tones: the root
@@ -109,6 +116,8 @@ struct ArpSounding {
     root_note_id: Option<u64>,
     /// Input pitch of the originating physical note before note FX.
     input_pitch: u8,
+    /// Explicit MIDI channel carried from the originating note.
+    channel: Option<u8>,
 }
 
 /// Pre-allocated note-FX state for one track channel.
@@ -264,10 +273,12 @@ impl TrackNoteFxChain {
     }
 
     /// Feeds a note-on through the chain at song `tick`.
+    #[allow(clippy::too_many_arguments)]
     pub fn note_on(
         &mut self,
         pitch: u8,
         velocity: u8,
+        channel: Option<u8>,
         tick: u64,
         source: NoteSource,
         note_id: Option<u64>,
@@ -327,6 +338,7 @@ impl TrackNoteFxChain {
                 h.is_some_and(|note| {
                     note.source == source
                         && note.note_id == note_id
+                        && note.channel == channel
                         && note.root_pitch == root_pitch
                         && note.pitch == tone_pitch
                 })
@@ -344,6 +356,7 @@ impl TrackNoteFxChain {
                     source,
                     note_id,
                     tone_id,
+                    channel,
                 });
             }
         }
@@ -356,7 +369,7 @@ impl TrackNoteFxChain {
             return;
         }
         for &(tone_pitch, _, tone_id) in &tones[..tone_count] {
-            out.push(tone_pitch, velocity, true, source, tone_id);
+            out.push(tone_pitch, velocity, true, source, tone_id, channel);
         }
     }
 
@@ -364,6 +377,7 @@ impl TrackNoteFxChain {
     pub fn note_off(
         &mut self,
         pitch: u8,
+        channel: Option<u8>,
         source: NoteSource,
         note_id: Option<u64>,
         out: &mut FxOut,
@@ -378,11 +392,22 @@ impl TrackNoteFxChain {
             // Match the exact physical note that created the expansion:
             // (source, note_id, root_pitch). A live key has no note_id, so
             // the root pitch keeps sibling chord/arp keys held.
-            if note.source == source && note.note_id == note_id && note.root_pitch == root_pitch {
+            if note.source == source
+                && note.note_id == note_id
+                && note.channel == channel
+                && note.root_pitch == root_pitch
+            {
                 *slot = None;
                 released += 1;
                 if !arp {
-                    out.push(note.pitch, 0, false, note.source, note.tone_id);
+                    out.push(
+                        note.pitch,
+                        0,
+                        false,
+                        note.source,
+                        note.tone_id,
+                        note.channel,
+                    );
                 }
             }
         }
@@ -395,7 +420,7 @@ impl TrackNoteFxChain {
         if released == 0 {
             // The chain never expanded this note (chance-dropped, or FX
             // changed mid-note): emit a raw off so nothing hangs.
-            out.push(root_pitch, 0, false, source, note_id);
+            out.push(root_pitch, 0, false, source, note_id, channel);
         }
     }
 
@@ -446,7 +471,14 @@ impl TrackNoteFxChain {
             self.gate_off_phase = None;
             for slot in self.arp_sounding.iter_mut().take(self.arp_sounding_count) {
                 if let Some(entry) = slot.take() {
-                    out.push(entry.pitch, 0, false, entry.source, entry.note_id);
+                    out.push(
+                        entry.pitch,
+                        0,
+                        false,
+                        entry.source,
+                        entry.note_id,
+                        entry.channel,
+                    );
                 }
             }
             self.arp_sounding_count = 0;
@@ -476,7 +508,14 @@ impl TrackNoteFxChain {
     fn stop_arp(&mut self, out: &mut FxOut) {
         for slot in self.arp_sounding.iter_mut().take(self.arp_sounding_count) {
             if let Some(entry) = slot.take() {
-                out.push(entry.pitch, 0, false, entry.source, entry.note_id);
+                out.push(
+                    entry.pitch,
+                    0,
+                    false,
+                    entry.source,
+                    entry.note_id,
+                    entry.channel,
+                );
             }
         }
         self.arp_sounding_count = 0;
@@ -505,7 +544,14 @@ impl TrackNoteFxChain {
         for slot in &mut self.arp_sounding {
             if slot.is_some_and(|entry| entry.source == source) {
                 let entry = slot.take().expect("sounding entry present");
-                out.push(entry.pitch, 0, false, entry.source, entry.note_id);
+                out.push(
+                    entry.pitch,
+                    0,
+                    false,
+                    entry.source,
+                    entry.note_id,
+                    entry.channel,
+                );
             }
         }
         self.compact_arp_sounding();
@@ -534,7 +580,14 @@ impl TrackNoteFxChain {
             });
             if rejected {
                 let entry = slot.take().expect("sounding entry present");
-                out.push(entry.pitch, 0, false, entry.source, entry.note_id);
+                out.push(
+                    entry.pitch,
+                    0,
+                    false,
+                    entry.source,
+                    entry.note_id,
+                    entry.channel,
+                );
             }
         }
         self.compact_arp_sounding();
@@ -560,7 +613,14 @@ impl TrackNoteFxChain {
         note: HeldNote,
         out: &mut FxOut,
     ) {
-        out.push(note.pitch, 0, false, note.source, note.tone_id);
+        out.push(
+            note.pitch,
+            0,
+            false,
+            note.source,
+            note.tone_id,
+            note.channel,
+        );
     }
 
     /// Releases every held and arpeggiated note.
@@ -582,7 +642,14 @@ impl TrackNoteFxChain {
         // its matching note-off even when the gate window has not elapsed.
         for slot in self.arp_sounding.iter_mut().take(self.arp_sounding_count) {
             if let Some(entry) = slot.take() {
-                out.push(entry.pitch, 0, false, entry.source, entry.note_id);
+                out.push(
+                    entry.pitch,
+                    0,
+                    false,
+                    entry.source,
+                    entry.note_id,
+                    entry.channel,
+                );
             }
         }
         self.arp_sounding_count = 0;
@@ -637,7 +704,7 @@ impl TrackNoteFxChain {
         };
         let _ = self.arp_up;
         let pitch = pattern[idx.min(count - 1)];
-        let (velocity, source, root_note_id, root_pitch) = self
+        let (velocity, source, root_note_id, root_pitch, channel) = self
             .held
             .iter()
             .flatten()
@@ -648,11 +715,11 @@ impl TrackNoteFxChain {
                         .iter()
                         .flatten()
                         .next()
-                        .map_or((100, NoteSource::Sequencer, None, pitch), |h| {
-                            (h.velocity, h.source, h.note_id, h.root_pitch)
+                        .map_or((100, NoteSource::Sequencer, None, pitch, None), |h| {
+                            (h.velocity, h.source, h.note_id, h.root_pitch, h.channel)
                         })
                 },
-                |h| (h.velocity, h.source, h.note_id, h.root_pitch),
+                |h| (h.velocity, h.source, h.note_id, h.root_pitch, h.channel),
             );
         // Chord configs after the Arpeggiator harmonize each arp step.
         let mut post_arp_chords: [[i8; 4]; 4] = [[0; 4]; 4];
@@ -674,7 +741,7 @@ impl TrackNoteFxChain {
                 }
             }
         }
-        out.push(pitch, velocity, true, source, root_note_id);
+        out.push(pitch, velocity, true, source, root_note_id, channel);
         self.arp_sounding_count = 0;
         if self.arp_sounding_count < 16 {
             self.arp_sounding[self.arp_sounding_count] = Some(ArpSounding {
@@ -683,6 +750,7 @@ impl TrackNoteFxChain {
                 note_id: root_note_id,
                 root_note_id,
                 input_pitch: root_pitch,
+                channel,
             });
             self.arp_sounding_count += 1;
         }
@@ -693,7 +761,7 @@ impl TrackNoteFxChain {
                     continue;
                 }
                 let tone_id = chord_note_id(root_note_id, index);
-                out.push(p as u8, velocity, true, source, tone_id);
+                out.push(p as u8, velocity, true, source, tone_id, channel);
                 if self.arp_sounding_count < 16 {
                     self.arp_sounding[self.arp_sounding_count] = Some(ArpSounding {
                         pitch: p as u8,
@@ -701,6 +769,7 @@ impl TrackNoteFxChain {
                         note_id: tone_id,
                         root_note_id,
                         input_pitch: root_pitch,
+                        channel,
                     });
                     self.arp_sounding_count += 1;
                 }
@@ -768,7 +837,7 @@ mod tests {
             }],
             &mut out,
         );
-        chain.note_on(60, 100, 0, NoteSource::Sequencer, None, &mut out);
+        chain.note_on(60, 100, None, 0, NoteSource::Sequencer, None, &mut out);
         assert_eq!(
             out_notes(&out),
             vec![
@@ -779,7 +848,7 @@ mod tests {
             ]
         );
         let mut out = FxOut::new();
-        chain.note_off(60, NoteSource::Sequencer, None, &mut out);
+        chain.note_off(60, None, NoteSource::Sequencer, None, &mut out);
         assert_eq!(out_notes(&out).len(), 4);
         assert!(out.iter().all(|n| !n.on));
     }
@@ -795,7 +864,7 @@ mod tests {
             }],
             &mut out,
         );
-        chain.note_on(60, 100, 0, NoteSource::Sequencer, Some(7), &mut out);
+        chain.note_on(60, 100, None, 0, NoteSource::Sequencer, Some(7), &mut out);
         let ids: Vec<Option<u64>> = out.iter().map(|n| n.note_id).collect();
         assert_eq!(ids.len(), 4);
         let mut unique = ids.clone();
@@ -809,7 +878,7 @@ mod tests {
         }
         assert_eq!(synth.active_voice_count(), 4);
         let mut out = FxOut::new();
-        chain.note_off(60, NoteSource::Sequencer, Some(7), &mut out);
+        chain.note_off(60, None, NoteSource::Sequencer, Some(7), &mut out);
         for note in out.iter() {
             synth.note_off(note.pitch, note.source, note.note_id);
         }
@@ -824,8 +893,8 @@ mod tests {
     fn duplicate_note_on_dedupes_held_entry() {
         let mut chain = TrackNoteFxChain::new(48_000);
         let mut out = FxOut::new();
-        chain.note_on(60, 100, 0, NoteSource::Sequencer, Some(7), &mut out);
-        chain.note_on(60, 100, 0, NoteSource::Sequencer, Some(7), &mut out);
+        chain.note_on(60, 100, None, 0, NoteSource::Sequencer, Some(7), &mut out);
+        chain.note_on(60, 100, None, 0, NoteSource::Sequencer, Some(7), &mut out);
         let mut out = FxOut::new();
         chain.release_all(&mut out);
         let offs: Vec<_> = out.iter().filter(|n| !n.on && n.pitch == 60).collect();
@@ -836,10 +905,10 @@ mod tests {
     fn overlapping_same_pitch_releases_matching_id() {
         let mut chain = TrackNoteFxChain::new(48_000);
         let mut out = FxOut::new();
-        chain.note_on(60, 100, 0, NoteSource::Sequencer, Some(1), &mut out);
-        chain.note_on(60, 100, 0, NoteSource::Sequencer, Some(2), &mut out);
+        chain.note_on(60, 100, None, 0, NoteSource::Sequencer, Some(1), &mut out);
+        chain.note_on(60, 100, None, 0, NoteSource::Sequencer, Some(2), &mut out);
         let mut out = FxOut::new();
-        chain.note_off(60, NoteSource::Sequencer, Some(2), &mut out);
+        chain.note_off(60, None, NoteSource::Sequencer, Some(2), &mut out);
         assert_eq!(out.iter().next().unwrap().note_id, Some(2));
         let mut out = FxOut::new();
         chain.release_all(&mut out);
@@ -869,9 +938,9 @@ mod tests {
         let collect = |out: &FxOut, all: &mut Vec<(u8, bool)>| {
             all.extend(out.iter().map(|n| (n.pitch, n.on)));
         };
-        chain.note_on(60, 100, 0, NoteSource::Sequencer, Some(1), &mut out);
+        chain.note_on(60, 100, None, 0, NoteSource::Sequencer, Some(1), &mut out);
         collect(&out, &mut all);
-        chain.note_on(64, 100, 0, NoteSource::Sequencer, Some(2), &mut out);
+        chain.note_on(64, 100, None, 0, NoteSource::Sequencer, Some(2), &mut out);
         collect(&out, &mut all);
         // 25_000 frames spans two eighth steps (12_000 samples each).
         let mut out = FxOut::new();
@@ -913,9 +982,9 @@ mod tests {
             &mut out,
         );
         let sig = TimeSignature::FOUR_FOUR;
-        chain.note_on(60, 100, 0, NoteSource::Sequencer, None, &mut out);
-        chain.note_on(64, 100, 0, NoteSource::Sequencer, None, &mut out);
-        chain.note_on(67, 100, 0, NoteSource::Sequencer, None, &mut out);
+        chain.note_on(60, 100, None, 0, NoteSource::Sequencer, None, &mut out);
+        chain.note_on(64, 100, None, 0, NoteSource::Sequencer, None, &mut out);
+        chain.note_on(67, 100, None, 0, NoteSource::Sequencer, None, &mut out);
         // First note fires immediately (lowest held pitch in Up mode).
         assert!(
             out.iter().any(|n| n.on && n.pitch == 60),
@@ -936,9 +1005,9 @@ mod tests {
         assert!(out.iter().any(|n| n.on && n.pitch == 67));
         // Releasing all held notes silences the pattern.
         let mut out = FxOut::new();
-        chain.note_off(60, NoteSource::Sequencer, None, &mut out);
-        chain.note_off(64, NoteSource::Sequencer, None, &mut out);
-        chain.note_off(67, NoteSource::Sequencer, None, &mut out);
+        chain.note_off(60, None, NoteSource::Sequencer, None, &mut out);
+        chain.note_off(64, None, NoteSource::Sequencer, None, &mut out);
+        chain.note_off(67, None, NoteSource::Sequencer, None, &mut out);
         assert!(out.iter().all(|n| !n.on));
     }
 
@@ -960,8 +1029,8 @@ mod tests {
             &mut out,
         );
         let sig = TimeSignature::FOUR_FOUR;
-        chain.note_on(60, 100, 10_000, NoteSource::Sequencer, None, &mut out);
-        chain.note_on(64, 100, 10_000, NoteSource::Sequencer, None, &mut out);
+        chain.note_on(60, 100, None, 10_000, NoteSource::Sequencer, None, &mut out);
+        chain.note_on(64, 100, None, 10_000, NoteSource::Sequencer, None, &mut out);
         assert!(out.iter().any(|n| n.on && n.pitch == 60));
         // Stopped transport (now_tick pinned at 0): the first call resyncs
         // the boundary (backward from the note_on tick) without stepping…
@@ -1011,8 +1080,8 @@ mod tests {
             }],
             &mut out,
         );
-        chain.note_on(60, 100, 0, NoteSource::Live, Some(7), &mut out);
-        chain.note_on(64, 100, 0, NoteSource::Sequencer, Some(9), &mut out);
+        chain.note_on(60, 100, None, 0, NoteSource::Live, Some(7), &mut out);
+        chain.note_on(64, 100, None, 0, NoteSource::Sequencer, Some(9), &mut out);
 
         let mut out = FxOut::new();
         chain.release_source(NoteSource::Live, &mut out);
@@ -1049,11 +1118,11 @@ mod tests {
             &mut out,
         );
         let sig = TimeSignature::FOUR_FOUR;
-        chain.note_on(60, 100, 0, NoteSource::Live, None, &mut out);
-        chain.note_on(64, 100, 0, NoteSource::Live, None, &mut out);
-        chain.note_on(67, 100, 0, NoteSource::Live, None, &mut out);
+        chain.note_on(60, 100, None, 0, NoteSource::Live, None, &mut out);
+        chain.note_on(64, 100, None, 0, NoteSource::Live, None, &mut out);
+        chain.note_on(67, 100, None, 0, NoteSource::Live, None, &mut out);
         let mut out = FxOut::new();
-        chain.note_off(60, NoteSource::Live, None, &mut out);
+        chain.note_off(60, None, NoteSource::Live, None, &mut out);
         assert!(
             chain.held.iter().flatten().all(|h| h.root_pitch != 60),
             "only the lifted key's held entries are removed"
@@ -1092,11 +1161,11 @@ mod tests {
             ],
             &mut out,
         );
-        chain.note_on(60, 100, 0, NoteSource::Sequencer, Some(11), &mut out);
+        chain.note_on(60, 100, None, 0, NoteSource::Sequencer, Some(11), &mut out);
         let mut ons: Vec<(u8, Option<u64>)> = out.iter().map(|n| (n.pitch, n.note_id)).collect();
         assert_eq!(ons.len(), 4, "root plus both chord layers");
         let mut out = FxOut::new();
-        chain.note_off(60, NoteSource::Sequencer, Some(11), &mut out);
+        chain.note_off(60, None, NoteSource::Sequencer, Some(11), &mut out);
         let mut offs: Vec<(u8, Option<u64>)> = out.iter().map(|n| (n.pitch, n.note_id)).collect();
         ons.sort_unstable();
         offs.sort_unstable();
@@ -1121,7 +1190,7 @@ mod tests {
             &mut out,
         );
         let sig = TimeSignature::FOUR_FOUR;
-        chain.note_on(60, 100, 0, NoteSource::Sequencer, Some(5), &mut out);
+        chain.note_on(60, 100, None, 0, NoteSource::Sequencer, Some(5), &mut out);
         let mut out = FxOut::new();
         chain.tick(12_000, 48_000, 120.0, sig, 480, &mut out);
         assert!(
@@ -1153,7 +1222,7 @@ mod tests {
             }],
             &mut out,
         );
-        chain.note_on(61, 100, 0, NoteSource::Sequencer, None, &mut out);
+        chain.note_on(61, 100, None, 0, NoteSource::Sequencer, None, &mut out);
         assert_eq!(
             out_notes(&out),
             vec![(62, 100, true)],
@@ -1171,7 +1240,7 @@ mod tests {
             }],
             &mut out,
         );
-        chain.note_on(60, 42, 0, NoteSource::Sequencer, None, &mut out);
+        chain.note_on(60, 42, None, 0, NoteSource::Sequencer, None, &mut out);
         assert_eq!(
             out_notes(&out),
             vec![
@@ -1201,8 +1270,8 @@ mod tests {
             }],
             &mut out,
         );
-        chain.note_on(60, 100, 0, NoteSource::Sequencer, Some(1), &mut out);
-        chain.note_on(64, 100, 0, NoteSource::Sequencer, Some(2), &mut out);
+        chain.note_on(60, 100, None, 0, NoteSource::Sequencer, Some(1), &mut out);
+        chain.note_on(64, 100, None, 0, NoteSource::Sequencer, Some(2), &mut out);
         let sig = TimeSignature::FOUR_FOUR;
         let mut out = FxOut::new();
         chain.tick(22_049, 44_100, 60.0, sig, 480, &mut out);
@@ -1232,8 +1301,8 @@ mod tests {
         };
         let mut out = FxOut::new();
         chain.set_configs(&[cfg], &mut out);
-        chain.note_on(60, 100, 0, NoteSource::Sequencer, Some(1), &mut out);
-        chain.note_on(64, 100, 0, NoteSource::Sequencer, Some(2), &mut out);
+        chain.note_on(60, 100, None, 0, NoteSource::Sequencer, Some(1), &mut out);
+        chain.note_on(64, 100, None, 0, NoteSource::Sequencer, Some(2), &mut out);
         assert!(out.iter().any(|n| n.on));
         // An unrelated sync re-sends the identical config mid-arp.
         let mut out = FxOut::new();

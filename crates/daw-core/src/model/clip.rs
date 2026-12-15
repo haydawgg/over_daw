@@ -10,6 +10,10 @@ pub struct MidiNote {
     pub velocity: u8,
     pub start_tick: u64,
     pub duration_ticks: u64,
+    /// Explicit MIDI channel (`0..=15`) this note was recorded on, or `None`
+    /// to follow the track's configured MIDI channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<u8>,
 }
 
 impl MidiNote {
@@ -66,6 +70,10 @@ pub struct MidiControlPoint {
     pub kind: MidiControlKind,
     /// `0..=127` for CC, `-8192..=8191` for PitchBend.
     pub value: i16,
+    /// Explicit MIDI channel (`0..=15`) this point was recorded on, or
+    /// `None` to follow the track's configured MIDI channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<u8>,
 }
 
 /// One alternate recorded pass of a MIDI clip (comping lane).

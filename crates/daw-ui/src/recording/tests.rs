@@ -15,6 +15,117 @@ fn wait_for_recording(app: &mut DawApp) {
 }
 
 #[test]
+fn hardware_recording_preserves_channel_and_allows_one_tick_notes() {
+    let mut recording = MidiRecording::default();
+    let source = MidiSource::Hardware {
+        port: 0,
+        channel: 2,
+    };
+    recording.record(
+        source,
+        LiveMidiEvent::NoteOn {
+            pitch: 60,
+            velocity: 100,
+        },
+        0,
+    );
+    recording.record(source, LiveMidiEvent::NoteOff { pitch: 60 }, 1);
+    assert_eq!(recording.notes.len(), 1);
+    assert_eq!(recording.notes[0].channel, Some(2));
+    assert_eq!(
+        recording.notes[0].duration_ticks, 1,
+        "a tapped key is no longer padded to 60 ticks"
+    );
+
+    recording.record(source, LiveMidiEvent::ControlChange { cc: 1, value: 64 }, 2);
+    assert_eq!(recording.control_events.len(), 1);
+    assert_eq!(recording.control_events[0].channel, Some(2));
+}
+
+#[test]
+fn hardware_recording_keeps_same_pitch_notes_on_different_channels_apart() {
+    let mut recording = MidiRecording::default();
+    let ch2 = MidiSource::Hardware {
+        port: 0,
+        channel: 2,
+    };
+    let ch3 = MidiSource::Hardware {
+        port: 0,
+        channel: 3,
+    };
+    recording.record(
+        ch2,
+        LiveMidiEvent::NoteOn {
+            pitch: 64,
+            velocity: 100,
+        },
+        0,
+    );
+    recording.record(
+        ch3,
+        LiveMidiEvent::NoteOn {
+            pitch: 64,
+            velocity: 110,
+        },
+        10,
+    );
+    recording.record(ch2, LiveMidiEvent::NoteOff { pitch: 64 }, 20);
+    recording.record(ch3, LiveMidiEvent::NoteOff { pitch: 64 }, 30);
+    assert_eq!(recording.notes.len(), 2);
+    let ch2_note = recording
+        .notes
+        .iter()
+        .find(|note| note.channel == Some(2))
+        .unwrap();
+    assert_eq!((ch2_note.start_tick, ch2_note.duration_ticks), (0, 20));
+    let ch3_note = recording
+        .notes
+        .iter()
+        .find(|note| note.channel == Some(3))
+        .unwrap();
+    assert_eq!((ch3_note.start_tick, ch3_note.duration_ticks), (10, 20));
+}
+
+#[test]
+fn retro_pairs_same_pitch_notes_per_channel() {
+    use super::retro::pair_phrase;
+    let event = |event, channel, song_tick| RetroEvent {
+        event,
+        at_ns: song_tick,
+        song_tick: Some(song_tick),
+        channel,
+    };
+    let phrase = vec![
+        event(
+            LiveMidiEvent::NoteOn {
+                pitch: 64,
+                velocity: 100,
+            },
+            Some(2),
+            100,
+        ),
+        event(
+            LiveMidiEvent::NoteOn {
+                pitch: 64,
+                velocity: 110,
+            },
+            Some(3),
+            110,
+        ),
+        event(LiveMidiEvent::NoteOff { pitch: 64 }, Some(2), 220),
+        event(LiveMidiEvent::NoteOff { pitch: 64 }, Some(3), 330),
+    ];
+    let (notes, controls, last_tick) = pair_phrase(&phrase, |event| event.song_tick.unwrap(), 0);
+    assert!(controls.is_empty());
+    assert_eq!(last_tick, 330);
+    assert_eq!(notes.len(), 2);
+    let ch2 = notes.iter().find(|note| note.channel == Some(2)).unwrap();
+    assert_eq!((ch2.start_tick, ch2.duration_ticks), (100, 120));
+    let ch3 = notes.iter().find(|note| note.channel == Some(3)).unwrap();
+    assert_eq!((ch3.start_tick, ch3.duration_ticks), (110, 220));
+}
+
+#[test]
 fn retro_phrase_extracts_latest_continuous_phrase() {
     use daw_core::LiveMidiEvent;
     let mut retro = RetrospectiveMidiBuffer::default();
@@ -24,19 +135,31 @@ fn retro_phrase_extracts_latest_continuous_phrase() {
             pitch: 50,
             velocity: 90,
         },
+        None,
         0,
         None,
     );
-    retro.push(LiveMidiEvent::NoteOff { pitch: 50 }, 200_000_000, None);
+    retro.push(
+        LiveMidiEvent::NoteOff { pitch: 50 },
+        None,
+        200_000_000,
+        None,
+    );
     retro.push(
         LiveMidiEvent::NoteOn {
             pitch: 60,
             velocity: 100,
         },
+        None,
         10_000_000_000,
         None,
     );
-    retro.push(LiveMidiEvent::NoteOff { pitch: 60 }, 10_300_000_000, None);
+    retro.push(
+        LiveMidiEvent::NoteOff { pitch: 60 },
+        None,
+        10_300_000_000,
+        None,
+    );
     assert!(retro.has_notes());
     let phrase = retro.phrase(1_920);
     assert_eq!(phrase.len(), 2, "only the latest phrase survives the gap");
@@ -52,6 +175,7 @@ fn retro_phrase_extracts_latest_continuous_phrase() {
             pitch: 60,
             velocity: 100,
         },
+        None,
         0,
         Some(0),
     );
@@ -60,6 +184,7 @@ fn retro_phrase_extracts_latest_continuous_phrase() {
             pitch: 62,
             velocity: 100,
         },
+        None,
         500_000_000,
         Some(20_000),
     );
@@ -805,6 +930,7 @@ fn midi_overdub_merges_into_existing_clip_as_one_undo_step() {
             track_id,
             active_notes: HashMap::new(),
             notes: vec![MidiNote {
+                channel: None,
                 id: 0,
                 pitch: 38,
                 velocity: 100,
@@ -812,6 +938,7 @@ fn midi_overdub_merges_into_existing_clip_as_one_undo_step() {
                 duration_ticks: 240,
             }],
             control_events: vec![MidiControlPoint {
+                channel: None,
                 id: 0,
                 tick: 480,
                 kind: MidiControlKind::ControlChange(64),
@@ -1069,6 +1196,7 @@ fn midi_recording_session(track_id: u64) -> RecordSession {
             track_id,
             active_notes: HashMap::new(),
             notes: vec![MidiNote {
+                channel: None,
                 id: 0,
                 pitch: 60,
                 velocity: 100,

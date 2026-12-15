@@ -39,6 +39,7 @@ fn trim_fixture() -> Clip {
         velocity: 100,
         start_tick,
         duration_ticks,
+        channel: None,
     };
     Clip {
         pattern: None,
@@ -267,18 +268,21 @@ fn control_points_trim_join_and_sanitize_with_notes() {
     let c = wild.tracks[0].clips[0].id;
     wild.clip_mut(t, c).unwrap().control_events = vec![
         MidiControlPoint {
+            channel: None,
             id: 9001,
             tick: 0,
             kind: MidiControlKind::ControlChange(64),
             value: 999,
         },
         MidiControlPoint {
+            channel: None,
             id: 9002,
             tick: 10,
             kind: MidiControlKind::ControlChange(123),
             value: 127,
         },
         MidiControlPoint {
+            channel: None,
             id: 9003,
             tick: 20,
             kind: MidiControlKind::PitchBend,
@@ -1336,6 +1340,7 @@ fn switching_takes_does_not_resurrect_the_previous_hidden_head() {
         MidiTake {
             name: "B".to_owned(),
             notes: vec![MidiNote {
+                channel: None,
                 id: 20,
                 pitch: 67,
                 velocity: 90,
@@ -1619,6 +1624,109 @@ fn project_serializes_and_compiles_demo_sequence() {
 }
 
 #[test]
+fn compile_sequence_preserves_note_and_controller_channels() {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    let clip = project.tracks[0].clips[0].id;
+    project.track_mut(track).unwrap().clips[0].notes.clear();
+    project
+        .add_note_with_channel(track, clip, 60, 100, 0, 480, Some(4))
+        .unwrap();
+    project
+        .add_control_point_with_channel(
+            track,
+            clip,
+            MidiControlKind::ControlChange(1),
+            0,
+            77,
+            Some(5),
+        )
+        .unwrap();
+    let sequence = project.compile_sequence();
+    assert!(sequence.events.iter().any(|event| {
+        event.kind == NoteEventKind::NoteOn && event.pitch == 60 && event.channel == Some(4)
+    }));
+    assert!(sequence.events.iter().any(|event| {
+        event.kind == NoteEventKind::NoteOff && event.pitch == 60 && event.channel == Some(4)
+    }));
+    assert!(sequence.control_events.iter().any(|event| {
+        event.kind == MidiControlKind::ControlChange(1)
+            && event.value == 77
+            && event.channel == Some(5)
+    }));
+}
+
+#[test]
+fn project_json_round_trips_midi_channels_and_accepts_legacy_files() {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    let clip_id = project.tracks[0].clips[0].id;
+    project.track_mut(track).unwrap().clips[0].notes[0].channel = Some(5);
+    let pitch = project.tracks[0].clips[0].notes[0].pitch;
+    project
+        .add_control_point_with_channel(
+            track,
+            clip_id,
+            MidiControlKind::ControlChange(1),
+            0,
+            99,
+            Some(6),
+        )
+        .unwrap();
+
+    let json = project.to_json_pretty().unwrap();
+    let loaded = Project::from_json(&json).unwrap();
+    let clip = loaded.clip(track, clip_id).unwrap();
+    assert_eq!(
+        clip.notes
+            .iter()
+            .find(|note| note.pitch == pitch)
+            .map(|note| note.channel),
+        Some(Some(5))
+    );
+    assert!(
+        clip.control_events
+            .iter()
+            .any(|point| point.kind == MidiControlKind::ControlChange(1)
+                && point.value == 99
+                && point.channel == Some(6))
+    );
+
+    // Pre-M1 files have no channel fields: they load with `None` (track
+    // default) rather than failing.
+    fn strip_channels(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                map.remove("channel");
+                for value in map.values_mut() {
+                    strip_channels(value);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for value in items {
+                    strip_channels(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut legacy: serde_json::Value = serde_json::from_str(&json).unwrap();
+    strip_channels(&mut legacy);
+    let legacy = Project::from_json(&legacy.to_string()).unwrap();
+    assert!(
+        legacy
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .all(|clip| clip.notes.iter().all(|note| note.channel.is_none())
+                && clip
+                    .control_events
+                    .iter()
+                    .all(|point| point.channel.is_none()))
+    );
+}
+
+#[test]
 fn muted_clips_compile_to_silence_and_legacy_json_defaults_new_fields() {
     let mut project = Project::demo_4bar();
     let track = project.tracks[0].id;
@@ -1673,6 +1781,7 @@ fn swipe_comp_splits_clip_and_activates_take_on_middle() {
             velocity: 100,
             start_tick: start,
             duration_ticks: 240,
+            channel: None,
         }],
         control_events: Vec::new(),
     };
@@ -1820,6 +1929,7 @@ fn compile_sequence_enforces_clip_bounds_and_tags_ids() {
         notes: vec![
             // Starts inside clip, extends past clip end -> clamped to 1920.
             MidiNote {
+                channel: None,
                 id: 101,
                 pitch: 60,
                 velocity: 100,
@@ -1828,6 +1938,7 @@ fn compile_sequence_enforces_clip_bounds_and_tags_ids() {
             },
             // Starts exactly at clip length -> dropped.
             MidiNote {
+                channel: None,
                 id: 102,
                 pitch: 64,
                 velocity: 100,
@@ -1836,6 +1947,7 @@ fn compile_sequence_enforces_clip_bounds_and_tags_ids() {
             },
             // Starts past clip length -> dropped.
             MidiNote {
+                channel: None,
                 id: 103,
                 pitch: 67,
                 velocity: 100,
@@ -1845,6 +1957,7 @@ fn compile_sequence_enforces_clip_bounds_and_tags_ids() {
         ],
         control_events: vec![
             MidiControlPoint {
+                channel: None,
                 id: 201,
                 tick: 240,
                 kind: MidiControlKind::ControlChange(64),
@@ -1852,6 +1965,7 @@ fn compile_sequence_enforces_clip_bounds_and_tags_ids() {
             },
             // At clip length: dropped by compile (window is [0, length)).
             MidiControlPoint {
+                channel: None,
                 id: 202,
                 tick: 960,
                 kind: MidiControlKind::PitchBend,
@@ -1874,6 +1988,7 @@ fn compile_sequence_enforces_clip_bounds_and_tags_ids() {
         start_tick: 0,
         length_ticks: 0,
         notes: vec![MidiNote {
+            channel: None,
             id: 104,
             pitch: 72,
             velocity: 100,
@@ -1933,6 +2048,7 @@ fn compile_sequence_enforces_clip_bounds_and_tags_ids() {
     assert_eq!(
         seq.events[0],
         NoteEvent {
+            channel: None,
             tick: 1_440,
             kind: NoteEventKind::NoteOn,
             track_id: 42,
@@ -1944,6 +2060,7 @@ fn compile_sequence_enforces_clip_bounds_and_tags_ids() {
     assert_eq!(
         seq.events[1],
         NoteEvent {
+            channel: None,
             tick: 1_920,
             kind: NoteEventKind::NoteOff,
             track_id: 42,
@@ -1957,6 +2074,7 @@ fn compile_sequence_enforces_clip_bounds_and_tags_ids() {
     assert_eq!(
         seq.control_events,
         vec![crate::ControlEvent {
+            channel: None,
             tick: 1_200,
             track_id: 42,
             kind: MidiControlKind::ControlChange(64),
@@ -3778,6 +3896,7 @@ fn comp_midi_active_take_is_noop_and_pieces_have_unique_ids() {
             MidiTake {
                 name: "T2".to_owned(),
                 notes: vec![MidiNote {
+                    channel: None,
                     id: 500_001,
                     pitch: 72,
                     velocity: 100,

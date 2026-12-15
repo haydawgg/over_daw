@@ -525,6 +525,7 @@ mod tests {
 
         let mut controlled = project.clone();
         controlled.tracks[0].clips[0].control_events = vec![crate::model::MidiControlPoint {
+            channel: None,
             id: 42_424,
             tick: 0,
             kind: crate::model::MidiControlKind::ControlChange(64),

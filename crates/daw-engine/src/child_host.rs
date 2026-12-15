@@ -31,6 +31,11 @@ use std::time::Duration;
 use crate::clap_host::{ClapAudioNode, ClapPluginRole, LoadedClapPlugin};
 use crate::plugin_isolation::{HostProcessor, IsolatedClient, IsolationEvent};
 
+/// Wire-format version exchanged in the INIT handshake. Bump it whenever
+/// the parent/child byte layout changes so a stale `overdaw-plugin-host`
+/// binary is rejected at startup instead of silently misparsing events.
+const CHILD_PROTOCOL_VERSION: u32 = 2;
+
 const MSG_INIT: u8 = 1;
 const MSG_BLOCK: u8 = 6; // Includes transport. Older helpers must reject this frame.
 const MSG_SAVE_STATE: u8 = 3;
@@ -79,9 +84,11 @@ fn read_u64(input: &mut impl Read) -> std::io::Result<u64> {
 
 /// Serializes one [`IsolationEvent`] for the BLOCK message: offset, kind,
 /// `a`, `b` (full `u32`s), the `f64` value, then the note-id presence byte
-/// and the `u64` note id when present. Parent and child are the same
+/// and the `u64` note id when present, then the channel presence byte and
+/// the explicit channel when present. Parent and child are the same
 /// build, so the format only has to round-trip losslessly — parameter IDs
-/// above `i32::MAX`, `f64` precision, and sequenced note IDs included.
+/// above `i32::MAX`, `f64` precision, sequenced note IDs, and per-note
+/// MIDI channels included.
 fn write_isolation_event(out: &mut impl Write, event: &IsolationEvent) -> std::io::Result<()> {
     write_u32(out, event.sample_offset)?;
     write_u32(out, event.kind)?;
@@ -91,6 +98,10 @@ fn write_isolation_event(out: &mut impl Write, event: &IsolationEvent) -> std::i
     out.write_all(&[u8::from(event.note_id.is_some())])?;
     if let Some(note_id) = event.note_id {
         write_u64(out, note_id)?;
+    }
+    out.write_all(&[u8::from(event.channel.is_some())])?;
+    if let Some(channel) = event.channel {
+        out.write_all(&[channel])?;
     }
     Ok(())
 }
@@ -111,6 +122,15 @@ fn read_isolation_event(input: &mut impl Read) -> std::io::Result<IsolationEvent
     } else {
         None
     };
+    let mut channel_flag = [0_u8; 1];
+    input.read_exact(&mut channel_flag)?;
+    let channel = if channel_flag[0] != 0 {
+        let mut raw_channel = [0_u8; 1];
+        input.read_exact(&mut raw_channel)?;
+        Some(raw_channel[0])
+    } else {
+        None
+    };
     Ok(IsolationEvent {
         sample_offset,
         kind,
@@ -118,6 +138,7 @@ fn read_isolation_event(input: &mut impl Read) -> std::io::Result<IsolationEvent
         b,
         value,
         note_id,
+        channel,
     })
 }
 
@@ -639,6 +660,7 @@ fn encode_init_message(init: &ChildInit) -> Vec<u8> {
             + init.state.as_ref().map_or(0, Vec::len),
     );
     let _ = bytes.write_all(&[MSG_INIT]);
+    let _ = write_u32(&mut bytes, CHILD_PROTOCOL_VERSION);
     let _ = write_len_prefixed(&mut bytes, init.bundle_path.as_bytes());
     let _ = write_len_prefixed(&mut bytes, init.plugin_id.as_bytes());
     let _ = write_len_prefixed(&mut bytes, init.plugin_name.as_bytes());
@@ -823,11 +845,15 @@ fn apply_event(node: &mut ClapAudioNode, event: &IsolationEvent) {
             event.sample_offset,
             event.a.min(127) as u8,
             event.b.min(127) as u8,
+            event.channel,
             event.note_id,
         ),
-        EVENT_NOTE_OFF => {
-            node.queue_note_off(event.sample_offset, event.a.min(127) as u8, event.note_id)
-        }
+        EVENT_NOTE_OFF => node.queue_note_off(
+            event.sample_offset,
+            event.a.min(127) as u8,
+            event.channel,
+            event.note_id,
+        ),
         EVENT_PARAM => {
             node.queue_automation_value(event.a, event.value);
         }
@@ -838,11 +864,13 @@ fn apply_event(node: &mut ClapAudioNode, event: &IsolationEvent) {
             event.sample_offset,
             event.a.min(127) as u8,
             event.b.min(127) as u8,
+            event.channel,
         ),
         // Pitch bend rides in `a` as its `i32` bit pattern.
         EVENT_PITCH_BEND => node.queue_pitch_bend(
             event.sample_offset,
             (event.a as i32).clamp(-8192, 8191) as i16,
+            event.channel,
         ),
         EVENT_BYPASS => {
             node.set_bypassed(event.a != 0);
@@ -876,6 +904,7 @@ pub fn run_child_host() -> i32 {
         }
         match tag[0] {
             MSG_INIT => {
+                let protocol_version = read_u32(&mut input).ok();
                 let bundle = read_len_prefixed(&mut input, MAX_STRING_BYTES)
                     .map(|b| String::from_utf8_lossy(&b).into_owned());
                 let plugin_id = read_len_prefixed(&mut input, MAX_STRING_BYTES)
@@ -894,6 +923,17 @@ pub fn run_child_host() -> i32 {
                     read_u32(&mut input).ok(),
                 );
                 let parsed = (|| -> Result<(), String> {
+                    match protocol_version {
+                        Some(version) if version == CHILD_PROTOCOL_VERSION => {}
+                        Some(version) => {
+                            return Err(format!(
+                                "plug-in host protocol mismatch: parent speaks \
+                                 {CHILD_PROTOCOL_VERSION}, helper speaks {version}; \
+                                 rebuild overdaw-plugin-host"
+                            ));
+                        }
+                        None => return Err("plug-in host handshake truncated".to_owned()),
+                    }
                     let (bundle, plugin_id, plugin_name) = (
                         bundle.map_err(|e| e.to_string())?,
                         plugin_id.map_err(|e| e.to_string())?,
@@ -1052,12 +1092,13 @@ mod tests {
     };
 
     #[test]
-    fn event_wire_round_trips_high_bit_param_ids_f64_values_and_note_ids() {
+    fn event_wire_round_trips_high_bit_param_ids_f64_values_note_ids_and_channels() {
         // The old i32/f32 wire format clamped parameter IDs at i32::MAX
         // and downcast values; both must now survive bit-exactly, along
-        // with sequenced note IDs.
+        // with sequenced note IDs and explicit MIDI channels.
         let events = vec![
             IsolationEvent {
+                channel: None,
                 sample_offset: 3,
                 kind: EVENT_PARAM,
                 a: 0x8000_0001,
@@ -1066,6 +1107,7 @@ mod tests {
                 note_id: None,
             },
             IsolationEvent {
+                channel: None,
                 sample_offset: 0,
                 kind: EVENT_PARAM_MOD,
                 a: u32::MAX,
@@ -1074,6 +1116,7 @@ mod tests {
                 note_id: None,
             },
             IsolationEvent {
+                channel: Some(5),
                 sample_offset: 17,
                 kind: EVENT_NOTE_ON,
                 a: 60,
@@ -1082,6 +1125,7 @@ mod tests {
                 note_id: Some(0x01FF_FFFF_FFFF_FFFF),
             },
             IsolationEvent {
+                channel: Some(15),
                 sample_offset: 0,
                 kind: EVENT_PITCH_BEND,
                 a: (-8192_i32) as u32,

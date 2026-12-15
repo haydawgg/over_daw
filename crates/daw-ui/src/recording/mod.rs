@@ -38,6 +38,8 @@ pub(crate) struct RetroEvent {
     pub(crate) at_ns: u64,
     /// Song tick when played during playback (`None` when stopped).
     pub(crate) song_tick: Option<u64>,
+    /// Hardware channel the event arrived on; `None` for local keys.
+    pub(crate) channel: Option<u8>,
 }
 
 /// Rolling 60-second buffer of live MIDI played while not recording, so the
@@ -52,7 +54,13 @@ const RETRO_MAX_AGE_NS: u64 = 60_000_000_000;
 const RETRO_PHRASE_GAP_NS: u64 = 4_000_000_000;
 
 impl RetrospectiveMidiBuffer {
-    pub(crate) fn push(&mut self, event: LiveMidiEvent, at_ns: u64, song_tick: Option<u64>) {
+    pub(crate) fn push(
+        &mut self,
+        event: LiveMidiEvent,
+        channel: Option<u8>,
+        at_ns: u64,
+        song_tick: Option<u64>,
+    ) {
         while self
             .events
             .front()
@@ -64,6 +72,7 @@ impl RetrospectiveMidiBuffer {
             event,
             at_ns,
             song_tick,
+            channel: channel.map(|channel| channel.min(15)),
         });
         while self.events.len() > RETRO_MAX_EVENTS {
             self.events.pop_front();
@@ -114,6 +123,17 @@ impl RetrospectiveMidiBuffer {
 enum MidiSource {
     Local,
     Hardware { port: u8, channel: u8 },
+}
+
+impl MidiSource {
+    /// Explicit MIDI channel to persist with captured events, or `None`
+    /// for local keys that should follow the track setting.
+    fn channel(self) -> Option<u8> {
+        match self {
+            Self::Local => None,
+            Self::Hardware { channel, .. } => Some(channel.min(15)),
+        }
+    }
 }
 
 enum RecordPhase {

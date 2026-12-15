@@ -51,7 +51,7 @@ fn main() {
             param.min_value + target * (param.max_value - param.min_value),
         );
         if p.is_instrument {
-            node.queue_note_on(0, 60, 100, Some(1));
+            node.queue_note_on(0, 60, 100, None, Some(1));
         }
         let mut peak = 0f32;
         for block in 0..200 {
@@ -69,7 +69,7 @@ fn main() {
                 peak = peak.max(v.abs());
             }
             if block == 120 {
-                node.queue_note_off(0, 60, Some(1));
+                node.queue_note_off(0, 60, None, Some(1));
             }
         }
         assert!(peak > 0.00001);

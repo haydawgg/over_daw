@@ -272,6 +272,7 @@ mod tests {
             MidiTake {
                 name: "Take 2".to_owned(),
                 notes: vec![MidiNote {
+                    channel: None,
                     id: alt_id,
                     pitch: 62,
                     velocity: 100,

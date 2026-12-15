@@ -848,8 +848,8 @@ fn run_probe(job: &ProbeJob) -> Result<(), String> {
         }
         if job.instrument {
             match block {
-                2 => node.queue_note_on(0, 60, 100, None),
-                6 => node.queue_note_off(0, 60, None),
+                2 => node.queue_note_on(0, 60, 100, None, None),
+                6 => node.queue_note_off(0, 60, None, None),
                 _ => {}
             }
         }

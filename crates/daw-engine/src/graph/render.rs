@@ -9,6 +9,7 @@ impl NoteSink for TrackMixer {
         track_id: u64,
         pitch: u8,
         velocity: u8,
+        channel: Option<u8>,
         source: NoteSource,
         note_id: Option<u64>,
     ) {
@@ -23,7 +24,7 @@ impl NoteSink for TrackMixer {
             let mut out = FxOut::new();
             let tick = slot.note_fx.last_tick();
             slot.note_fx
-                .note_on(pitch, velocity, tick, source, note_id, &mut out);
+                .note_on(pitch, velocity, channel, tick, source, note_id, &mut out);
             let has_inst = self.clap_rack.has_active_instrument(track_id);
             for note in out.iter() {
                 if note.on {
@@ -40,6 +41,7 @@ impl NoteSink for TrackMixer {
                             0,
                             note.pitch,
                             note.velocity,
+                            note.channel,
                             note.note_id,
                         );
                     } else {
@@ -52,8 +54,13 @@ impl NoteSink for TrackMixer {
             }
             if has_inst {
                 for note in out.iter().filter(|n| !n.on) {
-                    self.clap_rack
-                        .queue_note_off(track_id, 0, note.pitch, note.note_id);
+                    self.clap_rack.queue_note_off(
+                        track_id,
+                        0,
+                        note.pitch,
+                        note.channel,
+                        note.note_id,
+                    );
                 }
             }
             // Hardware hears the transformed notes, not the raw input.
@@ -68,14 +75,21 @@ impl NoteSink for TrackMixer {
         }
         if self.clap_rack.has_active_instrument(track_id) {
             self.clap_rack
-                .queue_note_on(track_id, 0, pitch, velocity, note_id);
+                .queue_note_on(track_id, 0, pitch, velocity, channel, note_id);
         } else {
             slot.synth.note_on(pitch, velocity, source, note_id);
         }
-        self.queue_midi_out(track_id, 0x90, pitch, velocity.max(1));
+        self.queue_midi_out(track_id, channel, 0x90, pitch, velocity.max(1));
     }
 
-    fn note_off(&mut self, track_id: u64, pitch: u8, source: NoteSource, note_id: Option<u64>) {
+    fn note_off(
+        &mut self,
+        track_id: u64,
+        pitch: u8,
+        channel: Option<u8>,
+        source: NoteSource,
+        note_id: Option<u64>,
+    ) {
         let fx_active = self
             .find_slot_mut(track_id)
             .is_some_and(|slot| slot.note_fx.has_enabled());
@@ -85,7 +99,8 @@ impl NoteSink for TrackMixer {
                 return;
             };
             let mut out = FxOut::new();
-            slot.note_fx.note_off(pitch, source, note_id, &mut out);
+            slot.note_fx
+                .note_off(pitch, channel, source, note_id, &mut out);
             for note in out.iter() {
                 if !has_inst {
                     slot.synth.note_off(note.pitch, note.source, note.note_id);
@@ -93,8 +108,13 @@ impl NoteSink for TrackMixer {
             }
             if has_inst {
                 for note in out.iter() {
-                    self.clap_rack
-                        .queue_note_off(track_id, 0, note.pitch, note.note_id);
+                    self.clap_rack.queue_note_off(
+                        track_id,
+                        0,
+                        note.pitch,
+                        note.channel,
+                        note.note_id,
+                    );
                 }
             }
             for note in out.iter() {
@@ -102,25 +122,35 @@ impl NoteSink for TrackMixer {
             }
             return;
         }
-        self.queue_midi_out(track_id, 0x80, pitch, 0);
+        self.queue_midi_out(track_id, channel, 0x80, pitch, 0);
         if let Some(slot) = self.find_slot_mut(track_id) {
             slot.synth.note_off(pitch, source, note_id);
         }
-        self.clap_rack.queue_note_off(track_id, 0, pitch, note_id);
+        self.clap_rack
+            .queue_note_off(track_id, 0, pitch, channel, note_id);
     }
 
-    fn control_change(&mut self, track_id: u64, cc: u8, value: u8, source: NoteSource) {
-        self.queue_midi_out(track_id, 0xB0, cc, value);
+    fn control_change(
+        &mut self,
+        track_id: u64,
+        cc: u8,
+        value: u8,
+        channel: Option<u8>,
+        source: NoteSource,
+    ) {
+        self.queue_midi_out(track_id, channel, 0xB0, cc, value);
         if let Some(slot) = self.find_slot_mut(track_id) {
             slot.synth.control_change(cc, value, source);
         }
-        self.clap_rack.queue_control_change(track_id, cc, value);
+        self.clap_rack
+            .queue_control_change(track_id, channel, cc, value);
     }
 
-    fn pitch_bend(&mut self, track_id: u64, bend: i16, source: NoteSource) {
+    fn pitch_bend(&mut self, track_id: u64, bend: i16, channel: Option<u8>, source: NoteSource) {
         let value = u16::try_from(i32::from(bend.clamp(-8192, 8191)) + 8192).unwrap_or(8192);
         self.queue_midi_out(
             track_id,
+            channel,
             0xE0,
             (value & 0x7F) as u8,
             ((value >> 7) & 0x7F) as u8,
@@ -128,7 +158,7 @@ impl NoteSink for TrackMixer {
         if let Some(slot) = self.find_slot_mut(track_id) {
             slot.synth.pitch_bend(bend, source);
         }
-        self.clap_rack.queue_pitch_bend(track_id, bend);
+        self.clap_rack.queue_pitch_bend(track_id, channel, bend);
     }
 
     fn release_source(&mut self, source: NoteSource) {
@@ -154,8 +184,13 @@ impl NoteSink for TrackMixer {
                 if self.clap_rack.has_active_instrument(track_id) {
                     for note in out.iter() {
                         if !note.on {
-                            self.clap_rack
-                                .queue_note_off(track_id, 0, note.pitch, note.note_id);
+                            self.clap_rack.queue_note_off(
+                                track_id,
+                                0,
+                                note.pitch,
+                                note.channel,
+                                note.note_id,
+                            );
                         }
                     }
                 }
@@ -171,11 +206,16 @@ impl NoteSink for TrackMixer {
             for index in 0..self.channels.len() {
                 if self.channels[index].in_use && self.channels[index].midi_out_port.is_some() {
                     let track_id = self.channels[index].track_id;
-                    self.queue_midi_out(track_id, 0xB0, 64, 0);
-                    self.queue_midi_out(track_id, 0xB0, 123, 0);
-                    // Center pitch bend too: a bend latched on hardware
-                    // at release would leave every later note detuned.
-                    self.queue_midi_out(track_id, 0xE0, 0x00, 0x40);
+                    // Notes may carry explicit channels (imported clips,
+                    // MPE takes), so reset every channel of the port.
+                    for channel in 0..16_u8 {
+                        self.queue_midi_out(track_id, Some(channel), 0xB0, 64, 0);
+                        self.queue_midi_out(track_id, Some(channel), 0xB0, 123, 0);
+                        // Center pitch bend too: a bend latched on
+                        // hardware at release would leave every later
+                        // note detuned.
+                        self.queue_midi_out(track_id, Some(channel), 0xE0, 0x00, 0x40);
+                    }
                 }
             }
         }
@@ -202,8 +242,13 @@ impl NoteSink for TrackMixer {
                 }
                 if self.clap_rack.has_active_instrument(tid) {
                     for note in out.iter().filter(|note| !note.on) {
-                        self.clap_rack
-                            .queue_note_off(tid, 0, note.pitch, note.note_id);
+                        self.clap_rack.queue_note_off(
+                            tid,
+                            0,
+                            note.pitch,
+                            note.channel,
+                            note.note_id,
+                        );
                     }
                 }
                 for note in out.iter() {

@@ -149,13 +149,14 @@ impl Project {
                 meter.bar_tick(meter.bar_index(imp_track.length_ticks.saturating_sub(1)) + 1);
             if let Some(cid) = self.add_clip(tid, "MIDI Import", 0, clip_len) {
                 for note in imp_track.notes {
-                    let _ = self.add_note(
+                    let _ = self.add_note_with_channel(
                         tid,
                         cid,
                         note.pitch,
                         note.velocity,
                         note.start_tick,
                         note.duration_ticks,
+                        note.channel,
                     );
                 }
                 // Bulk-insert control points: `add_control_point` per
@@ -173,11 +174,15 @@ impl Project {
                         tick: point.tick,
                         kind: point.kind,
                         value: point.kind.clamp_value(point.value),
+                        channel: point.channel,
                     });
                 }
-                pending.sort_by_key(|p| (p.tick, p.kind.order_key()));
+                pending.sort_by_key(|p| (p.tick, p.kind.order_key(), p.channel));
                 pending.dedup_by(|later, kept| {
-                    if later.kind == kept.kind && later.tick == kept.tick {
+                    if later.kind == kept.kind
+                        && later.tick == kept.tick
+                        && later.channel == kept.channel
+                    {
                         kept.value = later.value;
                         true
                     } else {

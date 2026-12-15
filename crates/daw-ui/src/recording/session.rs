@@ -323,7 +323,7 @@ impl DawApp {
 
     fn record_local_event(&mut self, event: LiveMidiEvent, at_ns: u64) {
         if self.recording.session.is_none() {
-            self.retro.push(event, at_ns, self.retro_song_tick());
+            self.retro.push(event, None, at_ns, self.retro_song_tick());
             return;
         }
         let rel = self.record_rel_tick(at_ns);
@@ -360,13 +360,17 @@ impl MidiRecording {
             control_events,
             ..
         } = self;
-        let mut finish_note = |pitch, (start, velocity): (u64, u8)| {
+        let channel = source.channel();
+        let mut finish_note = |pitch, channel, (start, velocity): (u64, u8)| {
             notes.push(MidiNote {
                 id: 0,
                 pitch,
                 velocity: velocity.clamp(1, 127),
                 start_tick: start,
-                duration_ticks: rel.saturating_sub(start).max(60),
+                // A tapped key can be shorter than the former 60-tick
+                // minimum; punch-out still trims it at landing time.
+                duration_ticks: rel.saturating_sub(start).max(1),
+                channel,
             });
         };
         let mut control = |kind: MidiControlKind, value| {
@@ -376,24 +380,25 @@ impl MidiRecording {
                     tick: rel,
                     kind,
                     value: kind.clamp_value(value),
+                    channel,
                 });
             }
         };
         match event {
             LiveMidiEvent::NoteOn { pitch, velocity } => {
                 if let Some(previous) = active_notes.insert((source, pitch), (rel, velocity)) {
-                    finish_note(pitch, previous);
+                    finish_note(pitch, channel, previous);
                 }
             }
             LiveMidiEvent::NoteOff { pitch } => {
                 if let Some(previous) = active_notes.remove(&(source, pitch)) {
-                    finish_note(pitch, previous);
+                    finish_note(pitch, channel, previous);
                 }
             }
             LiveMidiEvent::AllNotesOff => {
                 active_notes.retain(|&(owner, pitch), &mut previous| {
                     if owner == source {
-                        finish_note(pitch, previous);
+                        finish_note(pitch, owner.channel(), previous);
                     }
                     owner != source
                 });

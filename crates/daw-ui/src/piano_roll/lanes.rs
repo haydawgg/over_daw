@@ -536,6 +536,7 @@ impl PianoRollView {
                         tick,
                         kind,
                         value: kind.clamp_value(value),
+                        channel: None,
                     });
                     if tick >= hi {
                         break;
@@ -546,7 +547,7 @@ impl PianoRollView {
                 if let Some(clip) = project.clip_mut(track_id, clip_id) {
                     clip.control_events.extend(batch);
                     clip.control_events
-                        .sort_by_key(|p| (p.tick, p.kind.order_key()));
+                        .sort_by_key(|p| (p.tick, p.kind.order_key(), p.channel));
                 }
                 if inserted > 0 || !doomed.is_empty() {
                     out.sequence_dirty = true;

@@ -397,6 +397,7 @@ impl Project {
 
             // Root bass pulse on beats 1 and 3.
             notes.push(MidiNote {
+                channel: None,
                 id: alloc(),
                 pitch: *bass,
                 velocity: 108,
@@ -405,6 +406,7 @@ impl Project {
             });
 
             notes.push(MidiNote {
+                channel: None,
                 id: alloc(),
                 pitch: *bass,
                 velocity: 96,
@@ -434,6 +436,7 @@ impl Project {
                     velocity: if step % 2 == 0 { 92 } else { 76 },
                     start_tick,
                     duration_ticks,
+                    channel: None,
                 });
             }
         }

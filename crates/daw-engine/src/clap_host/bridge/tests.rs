@@ -217,7 +217,7 @@ fn isolated_clap_instrument_and_state() {
         .unwrap();
     let target = p.min_value + 0.37 * (p.max_value - p.min_value);
     node.queue_param_value(p.id, target);
-    node.queue_note_on(17, 36, 110, Some(1));
+    node.queue_note_on(17, 36, 110, None, Some(1));
     let mut l = [0.; 512];
     let mut r = [0.; 512];
     node.process_block(&[], &[], &mut l, &mut r, 512, None);

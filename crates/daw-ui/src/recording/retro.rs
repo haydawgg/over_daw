@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Open note-ons per `(channel, pitch)`, FIFO by start tick.
+type OpenNotes = HashMap<(Option<u8>, u8), Vec<(u64, u8)>>;
+
 impl DawApp {
     /// Turns the most recent played-but-not-recorded phrase into a MIDI clip
     /// on the armed (or selected) track.
@@ -54,78 +57,10 @@ impl DawApp {
             }
         };
 
-        // Pair note on/off per pitch (FIFO), collecting controls along the way.
-        let mut open: HashMap<u8, Vec<(u64, u8)>> = HashMap::new();
-        let mut notes: Vec<MidiNote> = Vec::new();
-        let mut controls: Vec<MidiControlPoint> = Vec::new();
-        let mut last_tick = anchor_tick;
-        for event in &phrase {
-            let tick = tick_of(event);
-            last_tick = last_tick.max(tick);
-            match event.event {
-                LiveMidiEvent::NoteOn { pitch, velocity } => {
-                    open.entry(pitch).or_default().push((tick, velocity));
-                }
-                LiveMidiEvent::NoteOff { pitch } => {
-                    if let Some(stack) = open.get_mut(&pitch)
-                        && let Some((start, velocity)) = stack.first().copied()
-                    {
-                        stack.remove(0);
-                        notes.push(MidiNote {
-                            id: 0,
-                            pitch,
-                            velocity: velocity.clamp(1, 127),
-                            start_tick: start,
-                            duration_ticks: tick.saturating_sub(start).max(60),
-                        });
-                    }
-                }
-                LiveMidiEvent::ControlChange { cc, value } => {
-                    let kind = MidiControlKind::ControlChange(cc);
-                    if kind.is_persistable() {
-                        controls.push(MidiControlPoint {
-                            id: 0,
-                            tick,
-                            kind,
-                            value: kind.clamp_value(i16::from(value)),
-                        });
-                    }
-                }
-                LiveMidiEvent::PitchBend(bend) => {
-                    controls.push(MidiControlPoint {
-                        id: 0,
-                        tick,
-                        kind: MidiControlKind::PitchBend,
-                        value: MidiControlKind::PitchBend.clamp_value(bend),
-                    });
-                }
-                LiveMidiEvent::AllNotesOff => {
-                    for (pitch, stack) in open.iter_mut() {
-                        for (start, velocity) in stack.drain(..) {
-                            notes.push(MidiNote {
-                                id: 0,
-                                pitch: *pitch,
-                                velocity: velocity.clamp(1, 127),
-                                start_tick: start,
-                                duration_ticks: tick.saturating_sub(start).max(60),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        // Close still-open notes at the phrase end.
-        for (pitch, stack) in open {
-            for (start, velocity) in stack {
-                notes.push(MidiNote {
-                    id: 0,
-                    pitch,
-                    velocity: velocity.clamp(1, 127),
-                    start_tick: start,
-                    duration_ticks: last_tick.saturating_sub(start).max(60),
-                });
-            }
-        }
+        // Pair note on/off per (channel, pitch) FIFO, collecting controls
+        // along the way. Keeping the channel separates MPE member channels
+        // and avoids pairing a release on one channel with a note on another.
+        let (mut notes, mut controls, last_tick) = pair_phrase(&phrase, tick_of, anchor_tick);
         if notes.is_empty() {
             self.set_status("No complete notes in the captured phrase", true, ui_time);
             return;
@@ -168,7 +103,7 @@ impl DawApp {
             clip.notes = notes;
             clip.control_events = controls;
             clip.control_events
-                .sort_by_key(|p| (p.tick, p.kind.order_key()));
+                .sort_by_key(|p| (p.tick, p.kind.order_key(), p.channel));
         }
         self.commit_recorded_edit(&before, crate::edit::Sync::NONE);
         self.selected_track_id = Some(track_id);
@@ -177,4 +112,95 @@ impl DawApp {
         self.retro.clear();
         self.set_status("Captured the played phrase as a MIDI clip", false, ui_time);
     }
+}
+
+/// Pairs note-ons and -offs per `(channel, pitch)` FIFO, collecting
+/// persistable controller points along the way. Returns the notes, controls
+/// and the latest event tick (seeded with `anchor_tick`). Notes left open at
+/// the end of the phrase are closed at that last tick.
+pub(super) fn pair_phrase(
+    phrase: &[RetroEvent],
+    tick_of: impl Fn(&RetroEvent) -> u64,
+    anchor_tick: u64,
+) -> (Vec<MidiNote>, Vec<MidiControlPoint>, u64) {
+    let mut open = OpenNotes::new();
+    let mut notes: Vec<MidiNote> = Vec::new();
+    let mut controls: Vec<MidiControlPoint> = Vec::new();
+    let mut last_tick = anchor_tick;
+    for event in phrase {
+        let tick = tick_of(event);
+        last_tick = last_tick.max(tick);
+        let channel = event.channel;
+        match event.event {
+            LiveMidiEvent::NoteOn { pitch, velocity } => {
+                open.entry((channel, pitch))
+                    .or_default()
+                    .push((tick, velocity));
+            }
+            LiveMidiEvent::NoteOff { pitch } => {
+                if let Some(stack) = open.get_mut(&(channel, pitch))
+                    && let Some((start, velocity)) = stack.first().copied()
+                {
+                    stack.remove(0);
+                    notes.push(MidiNote {
+                        id: 0,
+                        pitch,
+                        velocity: velocity.clamp(1, 127),
+                        start_tick: start,
+                        duration_ticks: tick.saturating_sub(start).max(1),
+                        channel,
+                    });
+                }
+            }
+            LiveMidiEvent::ControlChange { cc, value } => {
+                let kind = MidiControlKind::ControlChange(cc);
+                if kind.is_persistable() {
+                    controls.push(MidiControlPoint {
+                        id: 0,
+                        tick,
+                        kind,
+                        value: kind.clamp_value(i16::from(value)),
+                        channel,
+                    });
+                }
+            }
+            LiveMidiEvent::PitchBend(bend) => {
+                controls.push(MidiControlPoint {
+                    id: 0,
+                    tick,
+                    kind: MidiControlKind::PitchBend,
+                    value: MidiControlKind::PitchBend.clamp_value(bend),
+                    channel,
+                });
+            }
+            LiveMidiEvent::AllNotesOff => {
+                for ((note_channel, pitch), stack) in open.iter_mut() {
+                    for (start, velocity) in stack.drain(..) {
+                        notes.push(MidiNote {
+                            id: 0,
+                            pitch: *pitch,
+                            velocity: velocity.clamp(1, 127),
+                            start_tick: start,
+                            duration_ticks: tick.saturating_sub(start).max(1),
+                            channel: *note_channel,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // Close still-open notes at the phrase end.
+    for ((channel, pitch), stack) in open {
+        for (start, velocity) in stack {
+            notes.push(MidiNote {
+                id: 0,
+                pitch,
+                velocity: velocity.clamp(1, 127),
+                start_tick: start,
+                duration_ticks: last_tick.saturating_sub(start).max(1),
+                channel,
+            });
+        }
+    }
+    (notes, controls, last_tick)
 }

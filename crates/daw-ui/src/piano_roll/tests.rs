@@ -498,6 +498,7 @@ fn scale_lock_snaps_and_steps_within_the_scale() {
 #[test]
 fn velocity_ramp_interpolates_across_notes_and_prefers_the_selection() {
     let note = |id, start_tick| MidiNote {
+        channel: None,
         id,
         pitch: 60,
         velocity: 64,
@@ -1051,6 +1052,7 @@ fn mean_pitch_centers_on_note_average() {
             velocity: 100,
             start_tick: 0,
             duration_ticks: 120,
+            channel: None,
         })
         .collect();
     assert_eq!(mean_pitch(&notes), Some(191.0 / 3.0));
@@ -1380,6 +1382,7 @@ fn center_scroll_row_targets_visible_rows_in_folded_views() {
         velocity: 100,
         start_tick: 0,
         duration_ticks: 120,
+        channel: None,
     };
     // FoldUsed-style visible set {64, 60}: mean 62 is NOT visible; the
     // centre must land on a visible row (60, row 1), never pitch_row's

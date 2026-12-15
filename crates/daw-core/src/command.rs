@@ -52,6 +52,9 @@ pub struct NoteEvent {
     pub note_id: u64,
     pub pitch: u8,
     pub velocity: u8,
+    /// Explicit MIDI channel, or `None` to use the track's channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<u8>,
 }
 
 /// One sequencer controller event (sustain / mod / expression / pitch bend) in a
@@ -63,6 +66,9 @@ pub struct ControlEvent {
     pub kind: MidiControlKind,
     /// `0..=127` for CC, `-8192..=8191` for PitchBend.
     pub value: i16,
+    /// Explicit MIDI channel, or `None` to use the track's channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<u8>,
 }
 
 /// Immutable sequence snapshot allocated on the UI thread and swapped into the engine.
@@ -188,9 +194,9 @@ impl ControlChaseIndex {
                 MidiControlKind::ControlChange(cc) => u16::from(cc),
                 MidiControlKind::PitchBend => 128,
             };
-            (ev.track_id, kind)
+            (ev.track_id, kind, ev.channel)
         };
-        let mut keys: HashMap<(u64, u16), u32> = HashMap::new();
+        let mut keys: HashMap<(u64, u16, Option<u8>), u32> = HashMap::new();
         let event_keys: Vec<u32> = events
             .iter()
             .map(|ev| {
@@ -1420,6 +1426,7 @@ mod tests {
             .map(|i| {
                 let r = rand();
                 ControlEvent {
+                    channel: None,
                     tick: i * 3,
                     track_id: u64::from(r % 5) + 1,
                     kind: if r % 7 == 0 {
@@ -1458,6 +1465,7 @@ mod tests {
     fn cloned_chase_index_keeps_scratch_capacity() {
         let events: Vec<ControlEvent> = (0..32_u64)
             .map(|i| ControlEvent {
+                channel: None,
                 tick: i,
                 track_id: 1,
                 kind: MidiControlKind::ControlChange((i % 4) as u8),
@@ -1476,6 +1484,7 @@ mod tests {
     fn chase_index_cost_is_bounded_by_one_checkpoint_span() {
         let events: Vec<ControlEvent> = (0..250_000_u64)
             .map(|i| ControlEvent {
+                channel: None,
                 tick: i,
                 track_id: i % 8 + 1,
                 kind: MidiControlKind::ControlChange((i % 16) as u8),

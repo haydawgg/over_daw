@@ -41,18 +41,41 @@ pub trait NoteSink {
         track_id: u64,
         pitch: u8,
         velocity: u8,
+        channel: Option<u8>,
         source: NoteSource,
         note_id: Option<u64>,
     );
 
-    fn note_off(&mut self, track_id: u64, pitch: u8, source: NoteSource, note_id: Option<u64>);
+    fn note_off(
+        &mut self,
+        track_id: u64,
+        pitch: u8,
+        channel: Option<u8>,
+        source: NoteSource,
+        note_id: Option<u64>,
+    );
 
     /// Sequencer/live controller change (sustain, mod wheel, expression, …).
     /// Default: ignored (sinks without controller support stay silent).
-    fn control_change(&mut self, _track_id: u64, _cc: u8, _value: u8, _source: NoteSource) {}
+    fn control_change(
+        &mut self,
+        _track_id: u64,
+        _cc: u8,
+        _value: u8,
+        _channel: Option<u8>,
+        _source: NoteSource,
+    ) {
+    }
 
     /// Sequencer/live pitch bend (`-8192..=8191`). Default: ignored.
-    fn pitch_bend(&mut self, _track_id: u64, _bend: i16, _source: NoteSource) {}
+    fn pitch_bend(
+        &mut self,
+        _track_id: u64,
+        _bend: i16,
+        _channel: Option<u8>,
+        _source: NoteSource,
+    ) {
+    }
 
     fn release_source(&mut self, source: NoteSource);
 
@@ -555,6 +578,7 @@ impl Sequencer {
                             ev.track_id,
                             ev.pitch,
                             ev.velocity,
+                            ev.channel,
                             NoteSource::Sequencer,
                             Some(ev.note_id),
                         );
@@ -563,6 +587,7 @@ impl Sequencer {
                         sink.note_off(
                             ev.track_id,
                             ev.pitch,
+                            ev.channel,
                             NoteSource::Sequencer,
                             Some(ev.note_id),
                         );
@@ -618,6 +643,7 @@ impl Sequencer {
                         sink.note_off(
                             ev.track_id,
                             ev.pitch,
+                            ev.channel,
                             NoteSource::Sequencer,
                             Some(ev.note_id),
                         );
@@ -686,13 +712,17 @@ impl Sequencer {
                 });
         } else {
             // Legacy (unprepared) sequence: reverse scan. The first event met
-            // per (track, kind) is the latest. Seen-set is a fixed per-track
-            // kind bitset (CC 0..=127 + pitch bend = 129 kinds, <= MAX_TRACKS
-            // tracks) on the stack — linear in event count, zero allocation.
-            // Latest events are collected (reverse order) into the preallocated
-            // scratch, then fired in forward tick order.
-            let mut seen: [(u64, [u64; 3]); daw_core::MAX_TRACKS] =
-                [(0, [0; 3]); daw_core::MAX_TRACKS];
+            // per (track, kind, channel) is the latest. Seen-set is a fixed
+            // per-track bitset (CC 0..=127 + pitch bend = 129 kinds, times 17
+            // channel slots: default plus 0..=15, <= MAX_TRACKS tracks) on the
+            // stack — linear in event count, zero allocation. Latest events
+            // are collected (reverse order) into the preallocated scratch,
+            // then fired in forward tick order.
+            const KIND_COUNT: usize = 129;
+            const CHANNEL_SLOTS: usize = 17;
+            const MASK_WORDS: usize = (KIND_COUNT * CHANNEL_SLOTS).div_ceil(64);
+            let mut seen: [(u64, [u64; MASK_WORDS]); daw_core::MAX_TRACKS] =
+                [(0, [0; MASK_WORDS]); daw_core::MAX_TRACKS];
             let mut seen_count = 0_usize;
             let scratch = &mut self.chase_scratch;
             scratch.clear();
@@ -704,6 +734,10 @@ impl Sequencer {
                     MidiControlKind::ControlChange(cc) => usize::from(cc),
                     MidiControlKind::PitchBend => 128,
                 };
+                let channel_slot = ev
+                    .channel
+                    .map_or(0, |channel| usize::from(channel.min(15)) + 1);
+                let key_idx = channel_slot * KIND_COUNT + kind_idx;
                 let mask = match seen[..seen_count]
                     .iter_mut()
                     .find(|(id, _)| *id == ev.track_id)
@@ -713,16 +747,16 @@ impl Sequencer {
                         if seen_count >= seen.len() {
                             continue;
                         }
-                        seen[seen_count] = (ev.track_id, [0; 3]);
+                        seen[seen_count] = (ev.track_id, [0; MASK_WORDS]);
                         seen_count += 1;
                         &mut seen[seen_count - 1].1
                     }
                 };
-                let bit = 1_u64 << (kind_idx % 64);
-                if mask[kind_idx / 64] & bit != 0 {
+                let bit = 1_u64 << (key_idx % 64);
+                if mask[key_idx / 64] & bit != 0 {
                     continue;
                 }
-                mask[kind_idx / 64] |= bit;
+                mask[key_idx / 64] |= bit;
                 if scratch.len() < scratch.capacity() {
                     scratch.push(*ev);
                 }
@@ -742,6 +776,7 @@ impl Sequencer {
                     event.track_id,
                     event.pitch,
                     event.velocity,
+                    event.channel,
                     NoteSource::Sequencer,
                     Some(event.note_id),
                 );
@@ -781,6 +816,7 @@ fn fire_control_event(ev: ControlEvent, sink: &mut impl NoteSink) {
                 ev.track_id,
                 cc,
                 ev.value.clamp(0, 127) as u8,
+                ev.channel,
                 NoteSource::Sequencer,
             );
         }
@@ -788,6 +824,7 @@ fn fire_control_event(ev: ControlEvent, sink: &mut impl NoteSink) {
             sink.pitch_bend(
                 ev.track_id,
                 ev.value.clamp(-8192, 8191),
+                ev.channel,
                 NoteSource::Sequencer,
             );
         }
@@ -820,6 +857,7 @@ mod tests {
             track_id: u64,
             pitch: u8,
             velocity: u8,
+            _channel: Option<u8>,
             source: NoteSource,
             note_id: Option<u64>,
         ) {
@@ -828,19 +866,39 @@ mod tests {
             }
         }
 
-        fn note_off(&mut self, track_id: u64, pitch: u8, source: NoteSource, note_id: Option<u64>) {
+        fn note_off(
+            &mut self,
+            track_id: u64,
+            pitch: u8,
+            _channel: Option<u8>,
+            source: NoteSource,
+            note_id: Option<u64>,
+        ) {
             if track_id == self.track_id {
                 self.synth.note_off(pitch, source, note_id);
             }
         }
 
-        fn control_change(&mut self, track_id: u64, cc: u8, value: u8, source: NoteSource) {
+        fn control_change(
+            &mut self,
+            track_id: u64,
+            cc: u8,
+            value: u8,
+            _channel: Option<u8>,
+            source: NoteSource,
+        ) {
             if track_id == self.track_id {
                 self.synth.control_change(cc, value, source);
             }
         }
 
-        fn pitch_bend(&mut self, track_id: u64, bend: i16, source: NoteSource) {
+        fn pitch_bend(
+            &mut self,
+            track_id: u64,
+            bend: i16,
+            _channel: Option<u8>,
+            source: NoteSource,
+        ) {
             if track_id == self.track_id {
                 self.synth.pitch_bend(bend, source);
             }
@@ -872,35 +930,56 @@ mod tests {
         rendered: usize,
         notes: Vec<(usize, NoteEventKind)>,
         controls: Vec<(usize, MidiControlKind, i16)>,
+        note_channels: Vec<Option<u8>>,
+        control_channels: Vec<Option<u8>>,
         chunks: Vec<(u64, usize, f64)>,
         /// Cross-type arrival order: 0 note-on, 1 note-off, 2 control, 3 bend.
         order: Vec<u8>,
     }
 
     impl NoteSink for RecordingSink {
-        fn note_on(&mut self, _: u64, _: u8, _: u8, _: NoteSource, _: Option<u64>) {
+        fn note_on(
+            &mut self,
+            _: u64,
+            _: u8,
+            _: u8,
+            channel: Option<u8>,
+            _: NoteSource,
+            _: Option<u64>,
+        ) {
             self.order.push(0);
             self.notes.push((self.rendered, NoteEventKind::NoteOn));
+            self.note_channels.push(channel);
         }
 
-        fn note_off(&mut self, _: u64, _: u8, _: NoteSource, _: Option<u64>) {
+        fn note_off(&mut self, _: u64, _: u8, channel: Option<u8>, _: NoteSource, _: Option<u64>) {
             self.order.push(1);
             self.notes.push((self.rendered, NoteEventKind::NoteOff));
+            self.note_channels.push(channel);
         }
 
-        fn control_change(&mut self, _: u64, cc: u8, value: u8, _: NoteSource) {
+        fn control_change(
+            &mut self,
+            _: u64,
+            cc: u8,
+            value: u8,
+            channel: Option<u8>,
+            _: NoteSource,
+        ) {
             self.order.push(2);
             self.controls.push((
                 self.rendered,
                 MidiControlKind::ControlChange(cc),
                 i16::from(value),
             ));
+            self.control_channels.push(channel);
         }
 
-        fn pitch_bend(&mut self, _: u64, bend: i16, _: NoteSource) {
+        fn pitch_bend(&mut self, _: u64, bend: i16, channel: Option<u8>, _: NoteSource) {
             self.order.push(3);
             self.controls
                 .push((self.rendered, MidiControlKind::PitchBend, bend));
+            self.control_channels.push(channel);
         }
 
         fn release_source(&mut self, _: NoteSource) {}
@@ -925,6 +1004,7 @@ mod tests {
 
     fn single_note(start_tick: u64, end_tick: u64) -> SequenceData {
         let on = NoteEvent {
+            channel: None,
             tick: start_tick,
             kind: NoteEventKind::NoteOn,
             track_id: 1,
@@ -944,6 +1024,56 @@ mod tests {
             ],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn note_and_control_channels_reach_the_sink() {
+        let sequence = SequenceData {
+            events: vec![
+                NoteEvent {
+                    tick: 0,
+                    kind: NoteEventKind::NoteOn,
+                    track_id: 1,
+                    note_id: 1,
+                    pitch: 60,
+                    velocity: 100,
+                    channel: Some(4),
+                },
+                NoteEvent {
+                    tick: 48,
+                    kind: NoteEventKind::NoteOff,
+                    track_id: 1,
+                    note_id: 1,
+                    pitch: 60,
+                    velocity: 0,
+                    channel: Some(4),
+                },
+            ],
+            control_events: vec![ControlEvent {
+                tick: 0,
+                track_id: 1,
+                kind: MidiControlKind::ControlChange(1),
+                value: 77,
+                channel: Some(5),
+            }],
+            ..Default::default()
+        };
+        let mut sequencer = Sequencer::new(
+            9_600,
+            sequence,
+            LoopRegion {
+                enabled: false,
+                start_tick: 0,
+                end_tick: 48_000,
+            },
+        );
+        let mut sink = RecordingSink::default();
+        sequencer.set_playing(true, &mut sink);
+        let mut left = vec![0.0_f32; 512];
+        let mut right = vec![0.0_f32; 512];
+        sequencer.process_block(&mut sink, &mut left, &mut right, 512);
+        assert_eq!(sink.note_channels, [Some(4), Some(4)]);
+        assert_eq!(sink.control_channels, [Some(5)]);
     }
 
     #[test]
@@ -1055,6 +1185,7 @@ mod tests {
         let seq = SequenceData {
             events: vec![
                 NoteEvent {
+                    channel: None,
                     tick: 240,
                     kind: NoteEventKind::NoteOn,
                     track_id: 1,
@@ -1063,6 +1194,7 @@ mod tests {
                     velocity: 100,
                 },
                 NoteEvent {
+                    channel: None,
                     tick: 480,
                     kind: NoteEventKind::NoteOff,
                     track_id: 1,
@@ -1109,6 +1241,7 @@ mod tests {
         let seq = SequenceData {
             events: vec![
                 NoteEvent {
+                    channel: None,
                     tick: 0,
                     kind: NoteEventKind::NoteOn,
                     track_id: 1,
@@ -1117,6 +1250,7 @@ mod tests {
                     velocity: 120,
                 },
                 NoteEvent {
+                    channel: None,
                     tick: 240,
                     kind: NoteEventKind::NoteOff,
                     track_id: 1,
@@ -1154,6 +1288,7 @@ mod tests {
         let seq = SequenceData {
             events: vec![
                 NoteEvent {
+                    channel: None,
                     tick: 480,
                     kind: NoteEventKind::NoteOn,
                     track_id: 1,
@@ -1162,6 +1297,7 @@ mod tests {
                     velocity: 100,
                 },
                 NoteEvent {
+                    channel: None,
                     tick: 1_440,
                     kind: NoteEventKind::NoteOff,
                     track_id: 1,
@@ -1229,6 +1365,7 @@ mod tests {
         let seq = SequenceData {
             events: vec![
                 NoteEvent {
+                    channel: None,
                     tick: 0,
                     kind: NoteEventKind::NoteOn,
                     track_id: 1,
@@ -1237,6 +1374,7 @@ mod tests {
                     velocity: 100,
                 },
                 NoteEvent {
+                    channel: None,
                     tick: 480,
                     kind: NoteEventKind::NoteOn,
                     track_id: 1,
@@ -1245,6 +1383,7 @@ mod tests {
                     velocity: 100,
                 },
                 NoteEvent {
+                    channel: None,
                     tick: 960,
                     kind: NoteEventKind::NoteOff,
                     track_id: 1,
@@ -1253,6 +1392,7 @@ mod tests {
                     velocity: 0,
                 },
                 NoteEvent {
+                    channel: None,
                     tick: 1_440,
                     kind: NoteEventKind::NoteOff,
                     track_id: 1,
@@ -1293,6 +1433,7 @@ mod tests {
         let initial = SequenceData {
             events: vec![
                 NoteEvent {
+                    channel: None,
                     tick: 0,
                     kind: NoteEventKind::NoteOn,
                     track_id: 1,
@@ -1301,6 +1442,7 @@ mod tests {
                     velocity: 100,
                 },
                 NoteEvent {
+                    channel: None,
                     tick: 0,
                     kind: NoteEventKind::NoteOn,
                     track_id: 1,
@@ -1309,6 +1451,7 @@ mod tests {
                     velocity: 100,
                 },
                 NoteEvent {
+                    channel: None,
                     tick: 1_920,
                     kind: NoteEventKind::NoteOff,
                     track_id: 1,
@@ -1317,6 +1460,7 @@ mod tests {
                     velocity: 0,
                 },
                 NoteEvent {
+                    channel: None,
                     tick: 1_920,
                     kind: NoteEventKind::NoteOff,
                     track_id: 1,
@@ -1347,6 +1491,7 @@ mod tests {
         let edited = Box::new(SequenceData {
             events: vec![
                 NoteEvent {
+                    channel: None,
                     tick: 0,
                     kind: NoteEventKind::NoteOn,
                     track_id: 1,
@@ -1355,6 +1500,7 @@ mod tests {
                     velocity: 100,
                 },
                 NoteEvent {
+                    channel: None,
                     tick: 1_920,
                     kind: NoteEventKind::NoteOff,
                     track_id: 1,
@@ -1378,6 +1524,7 @@ mod tests {
         let initial = SequenceData {
             events: vec![
                 NoteEvent {
+                    channel: None,
                     tick: 0,
                     kind: NoteEventKind::NoteOn,
                     track_id: 1,
@@ -1386,6 +1533,7 @@ mod tests {
                     velocity: 100,
                 },
                 NoteEvent {
+                    channel: None,
                     tick: 0,
                     kind: NoteEventKind::NoteOn,
                     track_id: 1,
@@ -1394,6 +1542,7 @@ mod tests {
                     velocity: 100,
                 },
                 NoteEvent {
+                    channel: None,
                     tick: 0,
                     kind: NoteEventKind::NoteOn,
                     track_id: 1,
@@ -1402,6 +1551,7 @@ mod tests {
                     velocity: 100,
                 },
                 NoteEvent {
+                    channel: None,
                     tick: 1_920,
                     kind: NoteEventKind::NoteOff,
                     track_id: 1,
@@ -1410,6 +1560,7 @@ mod tests {
                     velocity: 0,
                 },
                 NoteEvent {
+                    channel: None,
                     tick: 1_920,
                     kind: NoteEventKind::NoteOff,
                     track_id: 1,
@@ -1418,6 +1569,7 @@ mod tests {
                     velocity: 0,
                 },
                 NoteEvent {
+                    channel: None,
                     tick: 1_920,
                     kind: NoteEventKind::NoteOff,
                     track_id: 1,
@@ -1448,6 +1600,7 @@ mod tests {
         let edited = Box::new(SequenceData {
             events: vec![
                 NoteEvent {
+                    channel: None,
                     tick: 0,
                     kind: NoteEventKind::NoteOn,
                     track_id: 1,
@@ -1456,6 +1609,7 @@ mod tests {
                     velocity: 100,
                 },
                 NoteEvent {
+                    channel: None,
                     tick: 0,
                     kind: NoteEventKind::NoteOn,
                     track_id: 1,
@@ -1464,6 +1618,7 @@ mod tests {
                     velocity: 100,
                 },
                 NoteEvent {
+                    channel: None,
                     tick: 960,
                     kind: NoteEventKind::NoteOn,
                     track_id: 1,
@@ -1472,6 +1627,7 @@ mod tests {
                     velocity: 100,
                 },
                 NoteEvent {
+                    channel: None,
                     tick: 1_920,
                     kind: NoteEventKind::NoteOff,
                     track_id: 1,
@@ -1480,6 +1636,7 @@ mod tests {
                     velocity: 0,
                 },
                 NoteEvent {
+                    channel: None,
                     tick: 1_920,
                     kind: NoteEventKind::NoteOff,
                     track_id: 1,
@@ -1488,6 +1645,7 @@ mod tests {
                     velocity: 0,
                 },
                 NoteEvent {
+                    channel: None,
                     tick: 1_920,
                     kind: NoteEventKind::NoteOff,
                     track_id: 1,
@@ -1514,6 +1672,7 @@ mod tests {
 
     fn expressive_sequence() -> SequenceData {
         let note = |tick, kind| NoteEvent {
+            channel: None,
             tick,
             kind,
             track_id: 1,
@@ -1528,24 +1687,28 @@ mod tests {
             ],
             control_events: vec![
                 ControlEvent {
+                    channel: None,
                     tick: 0,
                     track_id: 1,
                     kind: MidiControlKind::ControlChange(64),
                     value: 127,
                 },
                 ControlEvent {
+                    channel: None,
                     tick: 120,
                     track_id: 1,
                     kind: MidiControlKind::ControlChange(1),
                     value: 90,
                 },
                 ControlEvent {
+                    channel: None,
                     tick: 240,
                     track_id: 1,
                     kind: MidiControlKind::PitchBend,
                     value: 4096,
                 },
                 ControlEvent {
+                    channel: None,
                     tick: 480,
                     track_id: 1,
                     kind: MidiControlKind::ControlChange(64),
@@ -1622,6 +1785,7 @@ mod tests {
         // not turn a seek-chase quadratic on the audio thread.
         let control_events: Vec<ControlEvent> = (0..20_000)
             .map(|i| ControlEvent {
+                channel: None,
                 tick: i * 10,
                 track_id: 1,
                 kind: MidiControlKind::ControlChange(1),
@@ -1678,12 +1842,14 @@ mod tests {
             events: Vec::new(),
             control_events: vec![
                 ControlEvent {
+                    channel: None,
                     tick: 0,
                     track_id: 1,
                     kind: MidiControlKind::ControlChange(1),
                     value: 5,
                 },
                 ControlEvent {
+                    channel: None,
                     tick: 3_840,
                     track_id: 1,
                     kind: MidiControlKind::ControlChange(1),
@@ -1722,6 +1888,7 @@ mod tests {
         // sink captures the wrong order.
         let mut sequence = single_note(0, 3_840);
         sequence.control_events.push(ControlEvent {
+            channel: None,
             tick: 480,
             track_id: 1,
             kind: MidiControlKind::PitchBend,
@@ -1764,12 +1931,14 @@ mod tests {
         let mut control_events = Vec::new();
         for track in 1..=25_u64 {
             control_events.push(ControlEvent {
+                channel: None,
                 tick: track * 100,
                 track_id: track,
                 kind: MidiControlKind::ControlChange(1),
                 value: 10,
             });
             control_events.push(ControlEvent {
+                channel: None,
                 tick: track * 100 + 50,
                 track_id: track,
                 kind: MidiControlKind::ControlChange(1),

@@ -43,6 +43,8 @@ pub struct IsolationEvent {
     pub b: u32,
     pub value: f64,
     pub note_id: Option<u64>,
+    /// Explicit MIDI channel, or the child node's configured channel.
+    pub channel: Option<u8>,
 }
 
 pub const EVENT_NOTE_ON: u32 = 1;

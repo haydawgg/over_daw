@@ -134,6 +134,7 @@ impl TrackMixer {
                         0,
                         note.pitch,
                         note.velocity,
+                        note.channel,
                         note.note_id,
                     );
                 } else if let Some(slot) = self.find_slot_mut(track_id) {
@@ -145,7 +146,7 @@ impl TrackMixer {
             }
             if !note.on {
                 self.clap_rack
-                    .queue_note_off(track_id, 0, note.pitch, note.note_id);
+                    .queue_note_off(track_id, 0, note.pitch, note.channel, note.note_id);
             }
         }
     }
@@ -298,11 +299,17 @@ impl TrackMixer {
                             0,
                             note.pitch,
                             note.velocity,
+                            note.channel,
                             note.note_id,
                         );
                     } else {
-                        self.clap_rack
-                            .queue_note_off(track_id, 0, note.pitch, note.note_id);
+                        self.clap_rack.queue_note_off(
+                            track_id,
+                            0,
+                            note.pitch,
+                            note.channel,
+                            note.note_id,
+                        );
                     }
                 }
             }

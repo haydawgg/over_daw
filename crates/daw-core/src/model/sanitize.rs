@@ -1074,6 +1074,7 @@ fn clamp_note(note: &mut MidiNote) {
     note.pitch = note.pitch.min(127);
     note.velocity = note.velocity.clamp(1, 127);
     note.duration_ticks = note.duration_ticks.max(1);
+    note.channel = note.channel.map(|channel| channel.min(15));
 }
 
 /// Drops non-persistable control points, repairs their IDs and values, and
@@ -1083,8 +1084,9 @@ fn repair_control_points(points: &mut Vec<MidiControlPoint>, ids: &mut IdRepaire
     for point in points.iter_mut() {
         ids.repair(&mut point.id);
         point.value = point.kind.clamp_value(point.value);
+        point.channel = point.channel.map(|channel| channel.min(15));
     }
-    points.sort_by_key(|point| (point.tick, point.kind.order_key()));
+    points.sort_by_key(|point| (point.tick, point.kind.order_key(), point.channel));
 }
 
 fn repair_midi_clip(clip: &mut Clip, ids: &mut IdRepairer) {

@@ -12,10 +12,11 @@ impl AudioEngine {
                     velocity,
                 } => {
                     self.mixer
-                        .note_on(track_id, pitch, velocity, NoteSource::Live, None);
+                        .note_on(track_id, pitch, velocity, None, NoteSource::Live, None);
                 }
                 Command::NoteOff { track_id, pitch } => {
-                    self.mixer.note_off(track_id, pitch, NoteSource::Live, None);
+                    self.mixer
+                        .note_off(track_id, pitch, None, NoteSource::Live, None);
                 }
                 Command::AllNotesOff => {
                     self.midi_held.fill([SlotMask::EMPTY; MIDI_SOURCES]);

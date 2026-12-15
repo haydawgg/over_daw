@@ -1297,6 +1297,7 @@ impl crate::DawApp {
             });
             let id = self.project.allocate_id();
             notes.push(daw_core::MidiNote {
+                channel: None,
                 id,
                 pitch: (36 + idx).min(127) as u8,
                 velocity: 110,

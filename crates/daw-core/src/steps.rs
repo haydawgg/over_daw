@@ -125,6 +125,7 @@ impl Pattern {
                 let interval = (TICKS - delay) / hit.repeats as u64;
                 for repeat in 0..hit.repeats as u64 {
                     notes.push(MidiNote {
+                        channel: None,
                         id: 0,
                         pitch: PITCHES[lane],
                         velocity: if hit.accent {

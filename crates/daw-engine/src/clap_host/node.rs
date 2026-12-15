@@ -228,7 +228,15 @@ impl ClapAudioNode {
         // The child starts unbypassed; sync an already-bypassed node so
         // its first forwarded block starts from the same state.
         if self.bypassed {
-            self.mirror_isolation_event(crate::plugin_isolation::EVENT_BYPASS, 0, 1, 0, 0.0, None);
+            self.mirror_isolation_event(
+                crate::plugin_isolation::EVENT_BYPASS,
+                0,
+                1,
+                0,
+                0.0,
+                None,
+                None,
+            );
         }
         Ok(())
     }
@@ -241,6 +249,7 @@ impl ClapAudioNode {
 
     /// Mirrors one queued event into the isolated child's event stream
     /// (no-op unless isolated; fixed-capacity, allocation-free).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn mirror_isolation_event(
         &mut self,
         kind: u32,
@@ -249,6 +258,7 @@ impl ClapAudioNode {
         b: u32,
         value: f64,
         note_id: Option<u64>,
+        channel: Option<u8>,
     ) {
         if self.isolated.is_some() {
             self.iso_events
@@ -259,6 +269,7 @@ impl ClapAudioNode {
                     b,
                     value,
                     note_id,
+                    channel,
                 });
         }
     }
@@ -327,6 +338,7 @@ impl ClapAudioNode {
             0,
             0.0,
             None,
+            None,
         );
     }
 
@@ -388,6 +400,7 @@ impl ClapAudioNode {
             edit_sequence,
             value,
             None,
+            None,
         );
         true
     }
@@ -414,6 +427,7 @@ impl ClapAudioNode {
             param_id,
             0,
             amount,
+            None,
             None,
         );
         true

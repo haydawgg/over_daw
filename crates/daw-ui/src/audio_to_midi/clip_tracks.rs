@@ -367,6 +367,7 @@ impl DawApp {
                         velocity: 127,
                         start_tick,
                         duration_ticks,
+                        channel: None,
                     })
                     .collect();
                 project.clip_mut(tid, cid).unwrap().notes = notes;

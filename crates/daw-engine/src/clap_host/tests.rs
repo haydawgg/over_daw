@@ -1400,8 +1400,8 @@ fn isolated_instrument_produces_audio_and_matches_direct() {
                      (cargo build -p daw-engine --bin overdaw-plugin-host)",
         );
 
-    direct.queue_note_on(0, 60, 100, Some(7));
-    iso.queue_note_on(0, 60, 100, Some(7));
+    direct.queue_note_on(0, 60, 100, None, Some(7));
+    iso.queue_note_on(0, 60, 100, None, Some(7));
     let mut direct_out = Vec::new();
     let mut iso_out = Vec::new();
     for blk in 0..200 {
@@ -1760,7 +1760,7 @@ fn clap_synth_and_effect_rack_render_and_state_roundtrip_allocation_free() {
     let mut out_r = [0.0_f32; 128];
 
     assert_no_alloc(|| {
-        rack.queue_note_on(1, 0, 69, 127, Some(7));
+        rack.queue_note_on(1, 0, 69, 127, None, Some(7));
         assert!(rack.process_instrument_add(1, &mut out_l, &mut out_r, 128, None));
         rack.process_effect_in_place(1, &mut out_l, &mut out_r, 128, None);
     });
@@ -1839,7 +1839,7 @@ fn effect_chain_processes_every_slot_in_order_and_skips_bypassed_ones() {
     let peak = |rack: &mut ClapPluginRack| {
         let (mut l, mut r) = ([0.0_f32; 128], [0.0_f32; 128]);
         assert_no_alloc(|| {
-            rack.queue_note_on(1, 0, 69, 127, Some(1));
+            rack.queue_note_on(1, 0, 69, 127, None, Some(1));
             rack.process_instrument_add(1, &mut l, &mut r, 128, None);
             rack.process_effect_in_place(1, &mut l, &mut r, 128, None);
         });
@@ -1931,7 +1931,7 @@ fn builtin_plugins_are_listed_and_render_through_the_host() {
     let mut out_r = [0.0_f32; 256];
     let mut peak = 0.0_f32;
     assert_no_alloc(|| {
-        rack.queue_note_on(1, 10, 36, 127, Some(1));
+        rack.queue_note_on(1, 10, 36, 127, None, Some(1));
         for _ in 0..8 {
             out_l.fill(0.0);
             out_r.fill(0.0);
@@ -2011,7 +2011,7 @@ fn sampler_full_state_loads_sample_and_honours_start() {
     rack.swap_node(1, ClapPluginRole::Instrument, Some(node))
         .unwrap();
 
-    rack.queue_note_on(1, 0, 60, 127, Some(1));
+    rack.queue_note_on(1, 0, 60, 127, None, Some(1));
     let mut out_l = [0.0_f32; 512];
     let mut out_r = [0.0_f32; 512];
     rack.process_instrument_add(1, &mut out_l, &mut out_r, 512, None);
@@ -2110,7 +2110,7 @@ fn drum_pad_mix_edits_apply_live_without_restart() {
         rack.process_instrument_add(1, &mut l, &mut r, 256, None);
         l.iter().fold(0.0_f32, |m, s| m.max(s.abs()))
     };
-    rack.queue_note_on(1, 0, daw_plugins::RACK_BASE_KEY, 127, Some(1));
+    rack.queue_note_on(1, 0, daw_plugins::RACK_BASE_KEY, 127, None, Some(1));
     let loud = block_peak(&mut rack);
     assert!(loud > 0.05, "pad sounds ({loud})");
 
@@ -2169,7 +2169,7 @@ fn loop_repeats_and_chord_voices_get_distinct_clap_note_ids() {
         daw_core::derive_note_id(base, daw_core::NoteSalt::ChordInterval(1)),
     ];
     for id in ids {
-        node.queue_note_on(0, 36, 100, Some(id));
+        node.queue_note_on(0, 36, 100, None, Some(id));
     }
     let clap_ids = |node: &ClapAudioNode, want_on: bool| -> Vec<i32> {
         node.input_events
@@ -2196,14 +2196,14 @@ fn loop_repeats_and_chord_voices_get_distinct_clap_note_ids() {
     node.input_events.clear();
     // Release in reverse: each off targets exactly its own on.
     for id in ids.iter().rev() {
-        node.queue_note_off(0, 36, Some(*id));
+        node.queue_note_off(0, 36, None, Some(*id));
     }
     let mut off = clap_ids(&node, false);
     off.reverse();
     assert_eq!(off, on);
     // An off for a note that never started sends nothing.
     node.input_events.clear();
-    node.queue_note_off(0, 36, Some(999));
+    node.queue_note_off(0, 36, None, Some(999));
     assert!(clap_ids(&node, false).is_empty());
     drums.deactivate_node(node);
 }
@@ -2245,12 +2245,12 @@ fn saturated_event_buffer_keeps_notes_and_reports_dropped_params() {
     };
     // A chord still gets through a block saturated by automation...
     for (i, pitch) in [36_u8, 40, 43, 47].iter().enumerate() {
-        node.queue_note_on(0, *pitch, 100, Some(i as u64 + 1));
+        node.queue_note_on(0, *pitch, 100, None, Some(i as u64 + 1));
     }
     assert_eq!(count(&node, true), 4);
     // ...and so do all of its releases, without wiping queued events.
     for (i, pitch) in [36_u8, 40, 43, 47].iter().enumerate() {
-        node.queue_note_off(10, *pitch, Some(i as u64 + 1));
+        node.queue_note_off(10, *pitch, None, Some(i as u64 + 1));
     }
     assert_eq!(count(&node, true), 4, "note-ons survive");
     assert_eq!(count(&node, false), 4);
@@ -2325,8 +2325,8 @@ fn instrument_events_use_the_track_midi_channel() {
     )
     .unwrap();
     node.set_midi_channel(5);
-    node.queue_note_on(0, 36, 100, Some(1));
-    node.queue_note_off(10, 36, Some(1));
+    node.queue_note_on(0, 36, 100, None, Some(1));
+    node.queue_note_off(10, 36, None, Some(1));
     let channels: Vec<i16> = node
         .input_events
         .iter()
@@ -2339,7 +2339,7 @@ fn instrument_events_use_the_track_midi_channel() {
     assert_eq!(channels, vec![5, 5]);
     node.set_midi_channel(200);
     node.input_events.clear();
-    node.queue_note_on(0, 36, 100, None);
+    node.queue_note_on(0, 36, 100, None, None);
     let channel = node
         .input_events
         .iter()
@@ -2361,7 +2361,7 @@ fn changing_the_midi_channel_releases_held_notes() {
     )
     .unwrap();
     node.set_midi_channel(5);
-    node.queue_note_on(0, 36, 100, Some(1));
+    node.queue_note_on(0, 36, 100, None, Some(1));
     assert!(node.held_seq_notes.iter().any(Option::is_some));
     node.input_events.clear();
     node.set_midi_channel(6);
@@ -2410,23 +2410,23 @@ fn refused_note_off_is_not_emitted_on_midi_dialect_plugins() {
     node.supports_clap_notes = false;
     node.supports_midi_notes = true;
     for id in 0..MAX_HELD_SEQ_NOTES as u64 {
-        node.queue_note_on(0, 60, 100, Some(id));
+        node.queue_note_on(0, 60, 100, None, Some(id));
     }
     assert!(node.held_seq_notes.iter().all(Option::is_some));
     node.input_events.clear();
     let refused = MAX_HELD_SEQ_NOTES as u64;
-    node.queue_note_on(0, 60, 100, Some(refused));
+    node.queue_note_on(0, 60, 100, None, Some(refused));
     assert!(
         node.input_events.is_empty(),
         "refused note-on emits nothing"
     );
-    node.queue_note_off(0, 60, Some(refused));
+    node.queue_note_off(0, 60, None, Some(refused));
     assert!(
         node.input_events.is_empty(),
         "refused note-off must not cut a held voice on a MIDI-dialect plug-in"
     );
     // A matched note-off still emits its MIDI note-off.
-    node.queue_note_off(0, 60, Some(0));
+    node.queue_note_off(0, 60, None, Some(0));
     assert_eq!(node.input_events.len(), 1, "matched note-off is emitted");
 }
 
@@ -2446,17 +2446,17 @@ fn held_note_table_overflow_refuses_the_note_on_instead_of_leaking() {
     .unwrap();
     node.input_events.clear();
     for id in 0..MAX_HELD_SEQ_NOTES as u64 {
-        node.queue_note_on(0, 60, 100, Some(id));
+        node.queue_note_on(0, 60, 100, None, Some(id));
     }
     assert!(node.held_seq_notes.iter().all(Option::is_some));
     let queued = node.input_events.len();
-    node.queue_note_on(0, 60, 100, Some(MAX_HELD_SEQ_NOTES as u64));
+    node.queue_note_on(0, 60, 100, None, Some(MAX_HELD_SEQ_NOTES as u64));
     assert_eq!(
         node.input_events.len(),
         queued,
         "an unmatched note-on must not be emitted when the table is full"
     );
-    node.queue_note_off(0, 60, Some(MAX_HELD_SEQ_NOTES as u64));
+    node.queue_note_off(0, 60, None, Some(MAX_HELD_SEQ_NOTES as u64));
     assert!(
         node.held_seq_notes.iter().all(Option::is_some),
         "the refused note-off must not steal a held voice"

@@ -161,6 +161,7 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
                                     velocity: velocity.clamp(1, 127),
                                     start_tick,
                                     duration_ticks: duration,
+                                    channel: Some(ch),
                                 });
                                 note_channels.push(ch);
                                 temp_note_id += 1;
@@ -178,6 +179,7 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
                                     tick,
                                     kind: MidiControlKind::ControlChange(cc),
                                     value: i16::from(value.as_int()),
+                                    channel: Some(ch),
                                 });
                                 control_channels.push(ch);
                                 temp_note_id += 1;
@@ -193,6 +195,7 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
                                 tick,
                                 kind: MidiControlKind::PitchBend,
                                 value: bend,
+                                channel: Some(ch),
                             });
                             control_channels.push(ch);
                             temp_note_id += 1;
@@ -215,6 +218,7 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
                     velocity: velocity.clamp(1, 127),
                     start_tick,
                     duration_ticks: duration,
+                    channel: Some(ch),
                 });
                 note_channels.push(ch);
                 temp_note_id += 1;
@@ -434,9 +438,20 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
         let midi_channel = u4::new(channel_index.min(15));
         #[derive(Clone, Copy)]
         enum ExportEvent {
-            NoteOn { pitch: u8, vel: u8 },
-            NoteOff { pitch: u8 },
-            Control { kind: MidiControlKind, value: i16 },
+            NoteOn {
+                pitch: u8,
+                vel: u8,
+                channel: u4,
+            },
+            NoteOff {
+                pitch: u8,
+                channel: u4,
+            },
+            Control {
+                kind: MidiControlKind,
+                value: i16,
+                channel: u4,
+            },
         }
         // (tick, order, event): controllers first at a tick (sustain down /
         // bend before the note it shapes), then NoteOff, then NoteOn.
@@ -454,6 +469,9 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
                         ExportEvent::Control {
                             kind: point.kind,
                             value: point.kind.clamp_value(point.value),
+                            channel: point
+                                .channel
+                                .map_or(midi_channel, |channel| u4::new(channel.min(15))),
                         },
                     ));
                 }
@@ -466,8 +484,19 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
                 }
                 let pitch = note.pitch.min(127);
                 let vel = note.velocity.clamp(1, 127);
-                events.push((start, 2, ExportEvent::NoteOn { pitch, vel }));
-                events.push((end, 1, ExportEvent::NoteOff { pitch }));
+                let channel = note
+                    .channel
+                    .map_or(midi_channel, |channel| u4::new(channel.min(15)));
+                events.push((
+                    start,
+                    2,
+                    ExportEvent::NoteOn {
+                        pitch,
+                        vel,
+                        channel,
+                    },
+                ));
+                events.push((end, 1, ExportEvent::NoteOff { pitch, channel }));
             }
         }
 
@@ -485,35 +514,50 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
                 .saturating_sub(prev_tick)
                 .min(u64::from(u28::max_value().as_int()));
             prev_tick = tick;
-            let message = match event {
-                ExportEvent::NoteOn { pitch, vel } => MidiMessage::NoteOn {
-                    key: u7::new(pitch),
-                    vel: u7::new(vel),
-                },
-                ExportEvent::NoteOff { pitch } => MidiMessage::NoteOff {
-                    key: u7::new(pitch),
-                    vel: u7::new(0),
-                },
+            let (channel, message) = match event {
+                ExportEvent::NoteOn {
+                    pitch,
+                    vel,
+                    channel,
+                } => (
+                    channel,
+                    MidiMessage::NoteOn {
+                        key: u7::new(pitch),
+                        vel: u7::new(vel),
+                    },
+                ),
+                ExportEvent::NoteOff { pitch, channel } => (
+                    channel,
+                    MidiMessage::NoteOff {
+                        key: u7::new(pitch),
+                        vel: u7::new(0),
+                    },
+                ),
                 ExportEvent::Control {
                     kind: MidiControlKind::ControlChange(cc),
                     value,
-                } => MidiMessage::Controller {
-                    controller: u7::new(cc.min(127)),
-                    value: u7::new(value.clamp(0, 127) as u8),
-                },
+                    channel,
+                } => (
+                    channel,
+                    MidiMessage::Controller {
+                        controller: u7::new(cc.min(127)),
+                        value: u7::new(value.clamp(0, 127) as u8),
+                    },
+                ),
                 ExportEvent::Control {
                     kind: MidiControlKind::PitchBend,
                     value,
-                } => MidiMessage::PitchBend {
-                    bend: midly::PitchBend::from_int(value.clamp(-8192, 8191)),
-                },
+                    channel,
+                } => (
+                    channel,
+                    MidiMessage::PitchBend {
+                        bend: midly::PitchBend::from_int(value.clamp(-8192, 8191)),
+                    },
+                ),
             };
             midi_track.push(TrackEvent {
                 delta: u28::new(delta_ticks as u32),
-                kind: TrackEventKind::Midi {
-                    channel: midi_channel,
-                    message,
-                },
+                kind: TrackEventKind::Midi { channel, message },
             });
         }
 
@@ -627,6 +671,78 @@ mod tests {
         assert_eq!(imported.tracks[1].notes[0].velocity, 112);
         assert_eq!(imported.tracks[1].notes[0].start_tick, 960);
         assert_eq!(imported.tracks[1].notes[0].duration_ticks, 480);
+    }
+
+    #[test]
+    fn midi_export_preserves_explicit_note_and_controller_channels() {
+        let mut project = Project::demo_4bar();
+        for track in &mut project.tracks {
+            track.clips.clear();
+        }
+        let track = project.tracks[0].id;
+        let clip = project.add_clip(track, "Channels", 0, 1_920).unwrap();
+        project
+            .add_note_with_channel(track, clip, 60, 100, 0, 480, Some(3))
+            .unwrap();
+        project
+            .add_note_with_channel(track, clip, 64, 100, 480, 480, None)
+            .unwrap();
+        project
+            .add_control_point_with_channel(
+                track,
+                clip,
+                MidiControlKind::ControlChange(1),
+                0,
+                99,
+                Some(5),
+            )
+            .unwrap();
+        project
+            .add_control_point_with_channel(
+                track,
+                clip,
+                MidiControlKind::PitchBend,
+                240,
+                4_096,
+                Some(6),
+            )
+            .unwrap();
+
+        let bytes = export_project_to_midi_bytes(&project).expect("export MIDI");
+        let imported = import_midi_bytes(&bytes).expect("import MIDI");
+        let imported_track = &imported.tracks[0];
+        let explicit = imported_track
+            .notes
+            .iter()
+            .find(|note| note.pitch == 60)
+            .expect("explicit-channel note exported");
+        assert_eq!(explicit.channel, Some(3));
+        let fallback = imported_track
+            .notes
+            .iter()
+            .find(|note| note.pitch == 64)
+            .expect("default-channel note exported");
+        assert_eq!(
+            fallback.channel,
+            Some(0),
+            "a channel-less note exports on the track's assigned channel"
+        );
+        assert!(
+            imported_track
+                .control_events
+                .iter()
+                .any(|point| point.kind == MidiControlKind::ControlChange(1)
+                    && point.value == 99
+                    && point.channel == Some(5))
+        );
+        assert!(
+            imported_track
+                .control_events
+                .iter()
+                .any(|point| point.kind == MidiControlKind::PitchBend
+                    && point.value == 4_096
+                    && point.channel == Some(6))
+        );
     }
 
     #[test]

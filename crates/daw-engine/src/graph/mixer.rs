@@ -330,7 +330,14 @@ impl TrackMixer {
     /// Queues one hardware MIDI message for a track's configured output.
     /// Frozen tracks emit nothing (their internal playback is suppressed,
     /// and external gear must not hear notes the DAW is not playing).
-    pub(super) fn queue_midi_out(&mut self, track_id: u64, kind: u8, data1: u8, data2: u8) {
+    pub(super) fn queue_midi_out(
+        &mut self,
+        track_id: u64,
+        channel: Option<u8>,
+        kind: u8,
+        data1: u8,
+        data2: u8,
+    ) {
         let Some(slot) = self
             .channels
             .iter()
@@ -341,7 +348,7 @@ impl TrackMixer {
         let Some(port_index) = slot.midi_out_port else {
             return;
         };
-        let channel = slot.midi_out_channel.min(15);
+        let channel = channel.unwrap_or(slot.midi_out_channel).min(15);
         let _ = self.midi_out_tx.push(MidiOutPacket {
             port_index,
             bytes: [kind | channel, data1.min(127), data2.min(127)],
@@ -352,9 +359,15 @@ impl TrackMixer {
     /// Emits the hardware equivalent of one post-NoteFX note.
     pub(super) fn queue_fx_note_midi_out(&mut self, track_id: u64, note: &FxNote) {
         if note.on {
-            self.queue_midi_out(track_id, 0x90, note.pitch, note.velocity.max(1));
+            self.queue_midi_out(
+                track_id,
+                note.channel,
+                0x90,
+                note.pitch,
+                note.velocity.max(1),
+            );
         } else {
-            self.queue_midi_out(track_id, 0x80, note.pitch, 0);
+            self.queue_midi_out(track_id, note.channel, 0x80, note.pitch, 0);
         }
     }
 
@@ -454,7 +467,7 @@ impl TrackMixer {
         if fx_out.len > 0 && self.clap_rack.has_active_instrument(track_id) {
             for note in fx_out.iter().filter(|note| !note.on) {
                 self.clap_rack
-                    .queue_note_off(track_id, 0, note.pitch, note.note_id);
+                    .queue_note_off(track_id, 0, note.pitch, note.channel, note.note_id);
             }
         }
     }
@@ -463,7 +476,10 @@ impl TrackMixer {
         for index in 0..self.channels.len() {
             if self.channels[index].in_use && self.channels[index].midi_out_port.is_some() {
                 let track_id = self.channels[index].track_id;
-                self.queue_midi_out(track_id, 0xB0, 123, 0);
+                // Explicit per-note channels may have sounded anywhere.
+                for channel in 0..16_u8 {
+                    self.queue_midi_out(track_id, Some(channel), 0xB0, 123, 0);
+                }
             }
         }
         for index in 0..self.channels.len() {
@@ -482,8 +498,13 @@ impl TrackMixer {
             }
             if self.clap_rack.has_active_instrument(track_id) {
                 for note in out.iter().filter(|note| !note.on) {
-                    self.clap_rack
-                        .queue_note_off(track_id, 0, note.pitch, note.note_id);
+                    self.clap_rack.queue_note_off(
+                        track_id,
+                        0,
+                        note.pitch,
+                        note.channel,
+                        note.note_id,
+                    );
                 }
             }
         }

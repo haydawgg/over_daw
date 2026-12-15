@@ -35,12 +35,12 @@ impl AudioEngine {
         let (off, on) = change_midi_owners(&mut self.midi_held[pitch as usize], source, targets);
         for slot in midi_slots(off) {
             let id = self.mixer.channels[slot].track_id;
-            self.mixer.note_off(id, pitch, NoteSource::Live, None);
+            self.mixer.note_off(id, pitch, None, NoteSource::Live, None);
         }
         for slot in midi_slots(on) {
             let id = self.mixer.channels[slot].track_id;
             self.mixer
-                .note_on(id, pitch, velocity, NoteSource::Live, None);
+                .note_on(id, pitch, velocity, None, NoteSource::Live, None);
         }
     }
 
@@ -49,7 +49,8 @@ impl AudioEngine {
         for slot in midi_slots(off.union(on)) {
             let id = self.mixer.channels[slot].track_id;
             let level = if on.contains(slot) { value } else { 0 };
-            self.mixer.control_change(id, 64, level, NoteSource::Live);
+            self.mixer
+                .control_change(id, 64, level, None, NoteSource::Live);
         }
     }
 
@@ -65,11 +66,12 @@ impl AudioEngine {
             held
         };
         if clear(&mut self.live_damper) {
-            self.mixer.control_change(id, 64, 0, NoteSource::Live);
+            self.mixer.control_change(id, 64, 0, None, NoteSource::Live);
         }
         for (pitch, owners) in self.midi_held.iter_mut().enumerate() {
             if clear(owners) {
-                self.mixer.note_off(id, pitch as u8, NoteSource::Live, None);
+                self.mixer
+                    .note_off(id, pitch as u8, None, NoteSource::Live, None);
             }
         }
     }
@@ -110,14 +112,15 @@ impl AudioEngine {
                 } else {
                     for slot in midi_slots(targets) {
                         let id = self.mixer.channels[slot].track_id;
-                        self.mixer.control_change(id, cc, value, NoteSource::Live);
+                        self.mixer
+                            .control_change(id, cc, value, None, NoteSource::Live);
                     }
                 }
             }
             LiveMidiEvent::PitchBend(bend) => {
                 for slot in midi_slots(targets) {
                     let id = self.mixer.channels[slot].track_id;
-                    self.mixer.pitch_bend(id, bend, NoteSource::Live);
+                    self.mixer.pitch_bend(id, bend, None, NoteSource::Live);
                 }
             }
             LiveMidiEvent::AllNotesOff => {

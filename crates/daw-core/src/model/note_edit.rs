@@ -279,6 +279,29 @@ impl Project {
         start_tick: u64,
         duration_ticks: u64,
     ) -> Option<u64> {
+        self.add_note_with_channel(
+            track_id,
+            clip_id,
+            pitch,
+            velocity,
+            start_tick,
+            duration_ticks,
+            None,
+        )
+    }
+
+    /// Like [`Self::add_note`], pinning the note to an explicit MIDI channel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_note_with_channel(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        pitch: u8,
+        velocity: u8,
+        start_tick: u64,
+        duration_ticks: u64,
+        channel: Option<u8>,
+    ) -> Option<u64> {
         let note_id = self.allocate_id();
         let clip = self.clip_mut(track_id, clip_id)?;
         clip.notes.push(MidiNote {
@@ -287,6 +310,7 @@ impl Project {
             velocity: velocity.clamp(1, 127),
             start_tick,
             duration_ticks: duration_ticks.max(1),
+            channel: channel.map(|channel| channel.min(15)),
         });
         Some(note_id)
     }
@@ -387,16 +411,30 @@ impl Project {
         tick: u64,
         value: i16,
     ) -> Option<u64> {
+        self.add_control_point_with_channel(track_id, clip_id, kind, tick, value, None)
+    }
+
+    /// Like [`Self::add_control_point`], pinning the point to an explicit MIDI channel.
+    pub fn add_control_point_with_channel(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        kind: MidiControlKind,
+        tick: u64,
+        value: i16,
+        channel: Option<u8>,
+    ) -> Option<u64> {
         if !kind.is_persistable() {
             return None;
         }
         let value = kind.clamp_value(value);
+        let channel = channel.map(|channel| channel.min(15));
         {
             let clip = self.clip_mut(track_id, clip_id)?;
             if let Some(point) = clip
                 .control_events
                 .iter_mut()
-                .find(|p| p.kind == kind && p.tick == tick)
+                .find(|p| p.kind == kind && p.tick == tick && p.channel == channel)
             {
                 point.value = value;
                 return Some(point.id);
@@ -409,9 +447,10 @@ impl Project {
             tick,
             kind,
             value,
+            channel,
         });
         clip.control_events
-            .sort_by_key(|p| (p.tick, p.kind.order_key()));
+            .sort_by_key(|p| (p.tick, p.kind.order_key(), p.channel));
         Some(id)
     }
 

@@ -480,13 +480,14 @@ pub(crate) fn paste_notes(
         .iter()
         .filter_map(|note| {
             let start = tick.checked_add(note.start_tick)?;
-            project.add_note(
+            project.add_note_with_channel(
                 track,
                 clip,
                 note.pitch,
                 note.velocity,
                 start,
                 note.duration_ticks,
+                note.channel,
             )
         })
         .collect();
@@ -604,6 +605,7 @@ mod tests {
     #[test]
     fn clipboard_text_round_trips_and_rejects_foreign_text() {
         let item = ClipboardItem::Notes(vec![MidiNote {
+            channel: None,
             id: 7,
             pitch: 60,
             velocity: 90,
@@ -651,6 +653,7 @@ mod tests {
         let track = project.tracks[0].id;
         let clip = project.add_clip(track, "A", 0, 1_920).unwrap();
         let notes = vec![MidiNote {
+            channel: None,
             id: 9,
             pitch: 60,
             velocity: 90,

@@ -38,6 +38,7 @@ impl Project {
                         track_id: track.id,
                         kind: point.kind,
                         value: point.kind.clamp_value(point.value),
+                        channel: point.channel.map(|channel| channel.min(15)),
                     });
                 }
                 for (note, occ_start, occ_end) in clip.effective_note_occurrences() {
@@ -69,6 +70,7 @@ impl Project {
                         note_id,
                         pitch,
                         velocity,
+                        channel: note.channel.map(|channel| channel.min(15)),
                     });
                     events.push(NoteEvent {
                         tick: end,
@@ -77,6 +79,7 @@ impl Project {
                         note_id,
                         pitch,
                         velocity: 0,
+                        channel: note.channel.map(|channel| channel.min(15)),
                     });
                 }
             }
@@ -88,11 +91,12 @@ impl Project {
                 ev.kind.sort_order(),
                 ev.track_id,
                 ev.pitch,
+                ev.channel,
                 ev.note_id,
             )
         });
 
-        control_events.sort_by_key(|ev| (ev.tick, ev.track_id, ev.kind.order_key()));
+        control_events.sort_by_key(|ev| (ev.tick, ev.track_id, ev.kind.order_key(), ev.channel));
 
         let automation = self
             .tracks

@@ -173,7 +173,12 @@ impl DawApp {
                     ..
                 }) = self.recording.session.as_ref()
                 else {
-                    self.retro.push(tagged.event, at_ns, self.retro_song_tick());
+                    self.retro.push(
+                        tagged.event,
+                        Some(tagged.channel),
+                        at_ns,
+                        self.retro_song_tick(),
+                    );
                     continue;
                 };
                 if midi.is_empty() {

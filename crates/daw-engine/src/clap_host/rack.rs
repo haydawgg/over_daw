@@ -314,12 +314,13 @@ impl ClapPluginRack {
         sample_offset: u32,
         pitch: u8,
         velocity: u8,
+        channel: Option<u8>,
         note_id: Option<u64>,
     ) {
         if let Some(slot) = self.find_slot_mut(track_id)
             && let Some(inst) = &mut slot.instrument
         {
-            inst.queue_note_on(sample_offset, pitch, velocity, note_id);
+            inst.queue_note_on(sample_offset, pitch, velocity, channel, note_id);
         }
     }
 
@@ -329,30 +330,31 @@ impl ClapPluginRack {
         track_id: u64,
         sample_offset: u32,
         pitch: u8,
+        channel: Option<u8>,
         note_id: Option<u64>,
     ) {
         if let Some(slot) = self.find_slot_mut(track_id)
             && let Some(inst) = &mut slot.instrument
         {
-            inst.queue_note_off(sample_offset, pitch, note_id);
+            inst.queue_note_off(sample_offset, pitch, channel, note_id);
         }
     }
 
     /// Queues a sequenced/live CC on `track_id`'s CLAP instrument.
-    pub fn queue_control_change(&mut self, track_id: u64, cc: u8, value: u8) {
+    pub fn queue_control_change(&mut self, track_id: u64, channel: Option<u8>, cc: u8, value: u8) {
         if let Some(slot) = self.find_slot_mut(track_id)
             && let Some(inst) = &mut slot.instrument
         {
-            inst.queue_control_change(0, cc, value);
+            inst.queue_control_change(0, cc, value, channel);
         }
     }
 
     /// Queues a sequenced/live pitch bend on `track_id`'s CLAP instrument.
-    pub fn queue_pitch_bend(&mut self, track_id: u64, bend: i16) {
+    pub fn queue_pitch_bend(&mut self, track_id: u64, channel: Option<u8>, bend: i16) {
         if let Some(slot) = self.find_slot_mut(track_id)
             && let Some(inst) = &mut slot.instrument
         {
-            inst.queue_pitch_bend(0, bend);
+            inst.queue_pitch_bend(0, bend, channel);
         }
     }
 
@@ -366,7 +368,9 @@ impl ClapPluginRack {
         {
             inst.input_events.push(&MidiEvent::new(0, 0, bytes));
             // Mirror for an isolated child (raw live MIDI, offset 0):
-            // note on/off, CC and pitch bend are representable.
+            // note on/off, CC and pitch bend are representable. Preserve
+            // the message's channel instead of folding it onto the node's.
+            let channel = Some(bytes[0] & 0x0F);
             match bytes[0] & 0xF0 {
                 0x90 if bytes[2] > 0 => inst.mirror_isolation_event(
                     crate::plugin_isolation::EVENT_NOTE_ON,
@@ -375,6 +379,7 @@ impl ClapPluginRack {
                     u32::from(bytes[2]),
                     0.0,
                     None,
+                    channel,
                 ),
                 0x80 | 0x90 => inst.mirror_isolation_event(
                     crate::plugin_isolation::EVENT_NOTE_OFF,
@@ -383,6 +388,7 @@ impl ClapPluginRack {
                     0,
                     0.0,
                     None,
+                    channel,
                 ),
                 0xB0 => inst.mirror_isolation_event(
                     crate::plugin_isolation::EVENT_CC,
@@ -391,6 +397,7 @@ impl ClapPluginRack {
                     u32::from(bytes[2]),
                     0.0,
                     None,
+                    channel,
                 ),
                 0xE0 => inst.mirror_isolation_event(
                     crate::plugin_isolation::EVENT_PITCH_BEND,
@@ -399,6 +406,7 @@ impl ClapPluginRack {
                     0,
                     0.0,
                     None,
+                    channel,
                 ),
                 _ => {}
             }
