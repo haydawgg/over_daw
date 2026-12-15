@@ -83,23 +83,34 @@ impl DawApp {
         }
     }
 
-    /// Returns `(track_id, monitor_input)` for live computer/on-screen keyboard input.
-    pub(crate) fn live_input_target(&self) -> Option<(u64, bool)> {
-        if let Some(track) = self
-            .project
-            .tracks
-            .iter()
-            .find(|t| t.armed && !t.is_frozen())
-        {
-            return Some((track.id, track.monitor_input));
+    /// Local keys feed all armed MIDI tracks. An empty list still records
+    /// when every monitor is off. None means there is no MIDI destination.
+    pub(crate) fn live_input_targets(&self) -> Option<Vec<u64>> {
+        let mut targets = Vec::new();
+        let mut armed = false;
+        let mut midi = false;
+        for track in &self.project.tracks {
+            if track.armed && track.accepts_clips() {
+                armed = true;
+                if track.input_source == daw_core::TrackInputSource::Midi {
+                    midi = true;
+                    if track.monitor_input {
+                        targets.push(track.id);
+                    }
+                }
+            }
         }
-        let id = self.active_track_id()?;
-        let monitor = self
-            .project
-            .track(id)
-            .filter(|t| !t.is_frozen())?
-            .monitor_input;
-        Some((id, monitor))
+        if armed {
+            return midi.then_some(targets);
+        }
+        let track = self.project.track(self.active_track_id()?)?;
+        if !track.accepts_clips() || track.input_source != daw_core::TrackInputSource::Midi {
+            return None;
+        }
+        if track.monitor_input {
+            targets.push(track.id);
+        }
+        Some(targets)
     }
 
     pub(crate) fn is_recording(&self) -> bool {
@@ -209,18 +220,6 @@ impl DawApp {
         }
     }
 
-    pub(crate) fn recording_preview(&self) -> Option<(u64, u64, u64)> {
-        let session = self.recording.session.as_ref()?;
-        let RecordPhase::Recording { start_tick, .. } = session.phase else {
-            return None;
-        };
-        Some((
-            session.track_id,
-            start_tick,
-            self.transport.playhead_tick.max(start_tick),
-        ))
-    }
-
     /// Cumulative tick relative to the recording start: loop wraps observed
     /// by per-frame polling advance the base by the loop length so each pass
     /// keeps increasing ticks (pass N = `[N*loop_len, (N+1)*loop_len)`).
@@ -256,7 +255,8 @@ impl DawApp {
         let RecordSession {
             phase,
             audio,
-            track_id: _,
+            extra_audio,
+            ..
         } = session;
         let RecordPhase::Recording {
             start_tick,
@@ -296,7 +296,7 @@ impl DawApp {
                     }
                 };
                 audio_pass_frames.push(boundary(primary));
-                for (_, extra) in &mut self.recording.extra_audio {
+                for (_, extra) in extra_audio {
                     extra.pass_frames.push(boundary(extra));
                 }
             }
@@ -332,15 +332,8 @@ impl DawApp {
 
     pub(super) fn record_midi_event(&mut self, source: MidiSource, event: LiveMidiEvent, rel: u64) {
         let Some(RecordSession {
-            audio: None,
-            phase:
-                RecordPhase::Recording {
-                    start_tick,
-                    active_notes,
-                    notes,
-                    control_events,
-                    ..
-                },
+            phase: RecordPhase::Recording { start_tick, .. },
+            midi,
             ..
         }) = self.recording.session.as_mut()
         else {
@@ -353,6 +346,20 @@ impl DawApp {
         {
             return;
         }
+        for take in midi {
+            take.record(source, event, rel);
+        }
+    }
+}
+
+impl MidiRecording {
+    pub(super) fn record(&mut self, source: MidiSource, event: LiveMidiEvent, rel: u64) {
+        let Self {
+            active_notes,
+            notes,
+            control_events,
+            ..
+        } = self;
         let mut finish_note = |pitch, (start, velocity): (u64, u8)| {
             notes.push(MidiNote {
                 id: 0,
@@ -397,14 +404,23 @@ impl DawApp {
             LiveMidiEvent::PitchBend(value) => control(MidiControlKind::PitchBend, value),
         }
     }
+}
 
+impl DawApp {
     pub(crate) fn release_all_live_inputs(&mut self) {
         let mut cmds = Vec::new();
-        for (_, (track_id, pitch)) in self.keys.qwerty_held.drain() {
-            cmds.push(Command::NoteOff { track_id, pitch });
-        }
-        if let Some((track_id, pitch)) = self.keys.mouse_held_note.take() {
-            cmds.push(Command::NoteOff { track_id, pitch });
+        let held = self
+            .keys
+            .qwerty_held
+            .drain()
+            .map(|(_, held)| held)
+            .chain(self.keys.mouse_held_note.take())
+            .collect::<Vec<_>>();
+        for (targets, pitch) in held {
+            self.record_note_off(pitch, monotonic_ns());
+            for track_id in targets {
+                cmds.push(Command::NoteOff { track_id, pitch });
+            }
         }
         if let Some((track_id, pitch)) = self.piano_roll.cancel_active_drag() {
             cmds.push(Command::NoteOff { track_id, pitch });

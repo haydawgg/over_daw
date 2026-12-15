@@ -12,6 +12,37 @@ use crate::theme::{self, Button, Icon, OnStyle, palette, role};
 const PEAK_HOLD_SECS: f32 = 1.2;
 const CLIP_THRESHOLD: f32 = 0.999;
 
+/// User-facing label for a direct stereo hardware output pair.
+pub(crate) fn hardware_output_label(pair: u8) -> String {
+    format!(
+        "Out {}/{}",
+        u16::from(pair) * 2 + 1,
+        u16::from(pair) * 2 + 2
+    )
+}
+
+/// Pairs offered in a track's Output menu: every pair the active device
+/// exposes, plus an already-assigned pair that is unavailable on this device
+/// so the current route remains visible and editable.
+pub(crate) fn hardware_output_choices(available_pairs: usize, current: Option<u8>) -> Vec<u8> {
+    let available = available_pairs.clamp(1, daw_core::MAX_OUTPUT_PAIRS);
+    let mut choices: Vec<u8> = (0..available as u8).collect();
+    if let Some(pair) = current
+        && usize::from(pair) < daw_core::MAX_OUTPUT_PAIRS
+        && !choices.contains(&pair)
+    {
+        choices.push(pair);
+    }
+    choices
+}
+
+#[derive(Clone, Copy)]
+enum OutputChoice {
+    Master,
+    Bus(u64),
+    Hardware(u8),
+}
+
 /// Commands and undo-tracking signals returned by [`MixerView::ui`].
 #[derive(Debug, Default)]
 pub struct MixerOutput {
@@ -133,6 +164,9 @@ pub struct MixerView {
     master_overhead: [Option<f32>; 2],
     /// Inline strip rename: `(track_id, draft, focus already requested)`.
     renaming: Option<(u64, String, bool)>,
+    /// Stereo hardware output pairs exposed by the active device (clamped
+    /// to `MAX_OUTPUT_PAIRS`; 0 is treated as the main stereo pair).
+    pub available_output_pairs: usize,
 }
 
 fn track_continuous_undo(
@@ -333,6 +367,9 @@ impl MixerView {
         let can_add_return =
             returns.len() < daw_core::MAX_RETURNS && project.tracks.len() < MAX_TRACKS;
         let track_count = project.tracks.len();
+        let output_pairs = self
+            .available_output_pairs
+            .clamp(1, daw_core::MAX_OUTPUT_PAIRS);
         // Like arming, these touch other tracks and run after the strip loop.
         let mut fx_remove_request: Option<(u64, usize)> = None;
         let mut fx_drop_request: Option<(u64, usize, u64, usize, bool)> = None;
@@ -857,7 +894,7 @@ impl MixerView {
                                                             Button::icon(Icon::Record)
                                                                 .min_width(btn_w)
                                                                 .toggled(track.armed, role::RECORD, OnStyle::Solid)
-                                                                .tooltip("Record arm: MIDI recording and live input go to this track"),
+                                                                .tooltip("Arm this track to record its selected MIDI or audio input"),
                                                         )
                                                         .clicked()
                                                     {
@@ -869,7 +906,7 @@ impl MixerView {
                                                             Button::icon(Icon::Monitor)
                                                                 .min_width(btn_w)
                                                                 .toggled(track.monitor_input, role::MONITOR, OnStyle::Tint)
-                                                                .tooltip("Input monitoring: hear live MIDI through this track"),
+                                                                .tooltip("Hear this armed track. For audio, enable Monitor input in Recording options."),
                                                         )
                                                         .clicked()
                                                     {
@@ -1327,7 +1364,11 @@ impl MixerView {
                                                     }
                                                     });
                                                 }
-                                                if !returns.is_empty() || !groups.is_empty() {
+                                                if !returns.is_empty()
+                                                    || !groups.is_empty()
+                                                    || track.hardware_output.is_some()
+                                                    || output_pairs > 1
+                                                {
                                                     let mut routing_changed = false;
                                                     let track_outputs = output_choices
                                                         .iter()
@@ -1336,10 +1377,10 @@ impl MixerView {
                                                         .unwrap_or(&[]);
                                                     // Only draw the separator when the
                                                     // routing section renders something:
-                                                    // an output picker (choices exist or
-                                                    // a bus is already assigned) or at
-                                                    // least one allowed send. A lone
-                                                    // Return/Group strip has neither.
+                                                    // an output picker (bus/hardware choices
+                                                    // or an assigned route) or at least one
+                                                    // allowed send. A lone Return/Group strip
+                                                    // on a stereo device has neither.
                                                     let has_sends = !track.is_return()
                                                         && returns.iter().any(|(return_id, _)| {
                                                             send_choices
@@ -1349,25 +1390,47 @@ impl MixerView {
                                                                     allowed.contains(return_id)
                                                                 })
                                                         });
-                                                    if !track_outputs.is_empty()
+                                                    let show_output = !track_outputs.is_empty()
                                                         || track.output_bus.is_some()
-                                                        || has_sends
-                                                    {
+                                                        || track.hardware_output.is_some()
+                                                        || output_pairs > 1;
+                                                    if show_output || has_sends {
                                                         ui.separator();
                                                     }
-                                                    if !track_outputs.is_empty()
-                                                        || track.output_bus.is_some()
-                                                    {
-                                                        let current = track
-                                                            .output_bus
-                                                            .and_then(|gid| {
-                                                                track_outputs
-                                                                    .iter()
-                                                                    .find(|(id, _)| *id == gid)
-                                                                    .map(|(_, name)| name.clone())
-                                                            })
-                                                            .unwrap_or_else(|| "Master".to_owned());
-                                                        let mut chosen: Option<Option<u64>> =
+                                                    if show_output {
+                                                        let current_hw = track.hardware_output;
+                                                        let current = if let Some(pair) =
+                                                            current_hw
+                                                        {
+                                                            let mut label =
+                                                                hardware_output_label(pair);
+                                                            if usize::from(pair) >= output_pairs {
+                                                                label.push_str(" (unavailable)");
+                                                            }
+                                                            label
+                                                        } else {
+                                                            track
+                                                                .output_bus
+                                                                .and_then(|gid| {
+                                                                    track_outputs
+                                                                        .iter()
+                                                                        .find(|(id, _)| {
+                                                                            *id == gid
+                                                                        })
+                                                                        .map(|(_, name)| {
+                                                                            name.clone()
+                                                                        })
+                                                                })
+                                                                .unwrap_or_else(|| {
+                                                                    "Master".to_owned()
+                                                                })
+                                                        };
+                                                        let hardware_choices =
+                                                            hardware_output_choices(
+                                                                output_pairs,
+                                                                current_hw,
+                                                            );
+                                                        let mut chosen: Option<OutputChoice> =
                                                             None;
                                                         theme::Dropdown::new(
                                                             format!("mixer_output_{}", track.id),
@@ -1376,39 +1439,116 @@ impl MixerView {
                                                         .small()
                                                         .width(118.0)
                                                         .tooltip(
-                                                            "Send this track's output to the Master bus, a group bus, or a return bus",
+                                                            "Route to Master, a group/return bus, or a direct hardware output pair (bypasses Master)",
                                                         )
                                                         .show(ui, |ui| {
+                                                            let master_selected = current_hw
+                                                                .is_none()
+                                                                && track.output_bus.is_none();
                                                             if ui
                                                                 .selectable_label(
-                                                                    track.output_bus.is_none(),
+                                                                    master_selected,
                                                                     "Master",
                                                                 )
                                                                 .clicked()
                                                             {
-                                                                chosen = Some(None);
+                                                                chosen =
+                                                                    Some(OutputChoice::Master);
                                                                 ui.close();
                                                             }
                                                             for (gid, gname) in track_outputs {
+                                                                let selected = current_hw
+                                                                    .is_none()
+                                                                    && track.output_bus
+                                                                        == Some(*gid);
                                                                 if ui
                                                                     .selectable_label(
-                                                                        track.output_bus
-                                                                            == Some(*gid),
-                                                                        gname,
+                                                                        selected, gname,
                                                                     )
                                                                     .clicked()
                                                                 {
-                                                                    chosen = Some(Some(*gid));
+                                                                    chosen = Some(
+                                                                        OutputChoice::Bus(*gid),
+                                                                    );
+                                                                    ui.close();
+                                                                }
+                                                            }
+                                                            ui.separator();
+                                                            ui.label(
+                                                                theme::micro_heading(
+                                                                    "Hardware outputs",
+                                                                ),
+                                                            );
+                                                            for pair in hardware_choices {
+                                                                let mut label =
+                                                                    hardware_output_label(pair);
+                                                                if usize::from(pair)
+                                                                    >= output_pairs
+                                                                {
+                                                                    label.push_str(
+                                                                        " (unavailable)",
+                                                                    );
+                                                                }
+                                                                if ui
+                                                                    .selectable_label(
+                                                                        current_hw
+                                                                            == Some(pair),
+                                                                        label,
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    chosen = Some(
+                                                                        OutputChoice::Hardware(
+                                                                            pair,
+                                                                        ),
+                                                                    );
                                                                     ui.close();
                                                                 }
                                                             }
                                                         });
-                                                        if let Some(new_bus) = chosen
-                                                            && track.output_bus != new_bus
-                                                        {
-                                                            track.output_bus = new_bus;
-                                                            routing_changed = true;
-                                                            out.discrete_edited = true;
+                                                        if let Some(choice) = chosen {
+                                                            let changed = match choice {
+                                                                OutputChoice::Master => {
+                                                                    let changed = track
+                                                                        .output_bus
+                                                                        .is_some()
+                                                                        || track
+                                                                            .hardware_output
+                                                                            .is_some();
+                                                                    track.output_bus = None;
+                                                                    track.hardware_output =
+                                                                        None;
+                                                                    changed
+                                                                }
+                                                                OutputChoice::Bus(id) => {
+                                                                    let changed = track
+                                                                        .output_bus
+                                                                        != Some(id)
+                                                                        || track
+                                                                            .hardware_output
+                                                                            .is_some();
+                                                                    track.output_bus = Some(id);
+                                                                    track.hardware_output =
+                                                                        None;
+                                                                    changed
+                                                                }
+                                                                OutputChoice::Hardware(pair) => {
+                                                                    let changed = track
+                                                                        .hardware_output
+                                                                        != Some(pair)
+                                                                        || track
+                                                                            .output_bus
+                                                                            .is_some();
+                                                                    track.output_bus = None;
+                                                                    track.hardware_output =
+                                                                        Some(pair);
+                                                                    changed
+                                                                }
+                                                            };
+                                                            if changed {
+                                                                routing_changed = true;
+                                                                out.discrete_edited = true;
+                                                            }
                                                         }
                                                     }
                                                     if !track.is_return() {
@@ -1505,12 +1645,17 @@ impl MixerView {
                                                         }
                                                     }
                                                     if routing_changed {
-                                                        let (kind, output_bus, sends) =
-                                                            track.routing();
+                                                        let (
+                                                            kind,
+                                                            output_bus,
+                                                            hardware_output,
+                                                            sends,
+                                                        ) = track.routing();
                                                         out.commands.push(Command::SetTrackRouting {
                                                             track_id: track.id,
                                                             kind,
                                                             output_bus,
+                                                            hardware_output,
                                                             sends: Box::new(sends),
                                                         });
                                                     }
@@ -2120,6 +2265,7 @@ impl MixerView {
                                                     .clicked()
                                                 {
                                                     picked = Some(daw_core::ClapPluginConfig {
+                                                        isolated: plugin.default_isolation(),
                                                         bundle_path: plugin
                                                             .path
                                                             .to_string_lossy()
@@ -2133,7 +2279,7 @@ impl MixerView {
                                             }
                                             if !any {
                                                 ui.weak(
-                                                    "No effects listed. Scan in the Inspector to search the CLAP folders.",
+                                                    "No effects listed. Scan in the Inspector to search the plug-in folders.",
                                                 );
                                             }
                                         });
@@ -2845,6 +2991,108 @@ mod tests {
         assert_eq!(strip_plugin_name("Surge XT"), "Surge XT");
         // Never strip a name down to nothing.
         assert_eq!(strip_plugin_name("OverDAW "), "OverDAW ");
+    }
+
+    #[test]
+    fn hardware_output_choices_cover_device_pairs_and_keep_missing_routes_visible() {
+        assert_eq!(hardware_output_choices(1, None), vec![0]);
+        assert_eq!(hardware_output_choices(4, None), vec![0, 1, 2, 3]);
+        assert_eq!(
+            hardware_output_choices(2, Some(5)),
+            vec![0, 1, 5],
+            "a saved route beyond the active device stays selectable/visible"
+        );
+        assert_eq!(
+            hardware_output_choices(99, None).len(),
+            daw_core::MAX_OUTPUT_PAIRS
+        );
+        assert_eq!(hardware_output_label(0), "Out 1/2");
+        assert_eq!(hardware_output_label(7), "Out 15/16");
+    }
+
+    #[test]
+    fn mixer_output_menu_routes_a_track_to_a_hardware_pair() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        ctx.enable_accesskit();
+        let mut project = crate::empty_project();
+        let track_id = project.tracks[0].id;
+        let mut selected = Some(track_id);
+        let mut mixer = MixerView {
+            available_output_pairs: 4,
+            ..Default::default()
+        };
+        let mut frame = |events| {
+            let mut changes = MixerOutput::default();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 1400.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    changes = mixer.ui(ui, &mut project, &mut selected, false, &[], &[], &[]);
+                },
+            );
+            output.textures_delta.clear();
+            (output, changes)
+        };
+        let center_of = |output: &egui::FullOutput, label: &str| {
+            output
+                .platform_output
+                .accesskit_update
+                .as_ref()?
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label) && node.bounds().is_some())
+                .and_then(|(_, node)| node.bounds())
+                .map(|rect| {
+                    egui::pos2(
+                        ((rect.x0 + rect.x1) / 2.0) as f32,
+                        ((rect.y0 + rect.y1) / 2.0) as f32,
+                    )
+                })
+        };
+        let click = |pos: egui::Pos2, pressed: bool| {
+            vec![egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        let (output, _) = frame(vec![]);
+        let button = center_of(&output, "Output: Master").expect("output dropdown");
+        frame(vec![egui::Event::PointerMoved(button)]);
+        frame(click(button, true));
+        frame(vec![egui::Event::PointerMoved(button)]);
+        frame(click(button, false));
+        let (output, _) = frame(vec![]);
+        let choice = center_of(&output, "Out 3/4").expect("hardware output pair in the open menu");
+        frame(vec![egui::Event::PointerMoved(choice)]);
+        frame(click(choice, true));
+        frame(vec![egui::Event::PointerMoved(choice)]);
+        let (output, result) = frame(click(choice, false));
+        let (_, result) = if result.commands.is_empty() {
+            let (_, after) = frame(vec![]);
+            (output, after)
+        } else {
+            (output, result)
+        };
+        let track = project.track(track_id).unwrap();
+        assert_eq!(track.hardware_output, Some(1));
+        assert_eq!(track.output_bus, None);
+        assert!(result.commands.iter().any(|cmd| matches!(
+            cmd,
+            Command::SetTrackRouting {
+                track_id: id,
+                hardware_output: Some(1),
+                ..
+            } if *id == track_id
+        )));
     }
 
     #[test]

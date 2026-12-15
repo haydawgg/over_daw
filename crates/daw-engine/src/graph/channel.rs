@@ -53,24 +53,18 @@ impl TrackChannel {
     }
 
     pub(super) fn new(sample_rate: u32, growable: bool) -> Self {
-        let line = |max: usize| {
-            if growable {
-                CompensationDelay::growable()
-            } else {
-                CompensationDelay::new(max)
-            }
-        };
         Self {
             in_use: false,
             track_id: 0,
             sample_rate: sample_rate.max(1),
             synth: Synth::new(sample_rate),
             filter: StereoSvfFilter::new(sample_rate),
-            dry_compensation: line(DELAY_LINE_MAX[0]),
-            track_compensation: line(DELAY_LINE_MAX[1]),
-            return_alignment: line(DELAY_LINE_MAX[2]),
-            // Send edges are sparse: offline engines size them on first use
-            // instead of reserving 8 worst-case lines per channel.
+            // Every compensation line starts empty. Live engines request
+            // growth from the host; offline engines grow inline on first use,
+            // so 128 idle tracks do not reserve the worst-case delay memory.
+            dry_compensation: CompensationDelay::growable(),
+            track_compensation: CompensationDelay::growable(),
+            return_alignment: CompensationDelay::growable(),
             send_delays: std::array::from_fn(|_| CompensationDelay::growable()),
             sc_delays: std::array::from_fn(|_| CompensationDelay::growable()),
             sc_sources: [0; daw_core::MAX_TRACK_EFFECTS],
@@ -105,9 +99,11 @@ impl TrackChannel {
             is_return: false,
             is_group: false,
             output_bus: 0,
+            hardware_output: None,
             midi_in_port_mask: 0xFF,
             midi_in_channel: None,
             midi_armed: false,
+            monitor_map: None,
             midi_out_port: None,
             midi_out_channel: 0,
             sends: [(0, 0.0, false); MAX_RETURNS],
@@ -127,6 +123,15 @@ impl TrackChannel {
         self.track_id = params.track_id;
         self.synth.hard_reset();
         self.reset_delays();
+        // Offline engines preallocate the always-needed dry/output lines when
+        // the project is loaded (`immediate`), so rendering stays
+        // allocation-free. Idle slots stay empty, channels added later in an
+        // offline session grow only if their path actually needs delay, and
+        // the stem-only alignment line is added by set_stem_taps.
+        if self.inline_growth && immediate {
+            self.dry_compensation = CompensationDelay::new(DELAY_LINE_MAX[0]);
+            self.track_compensation = CompensationDelay::new(DELAY_LINE_MAX[1]);
+        }
         if immediate {
             self.synth.apply_patch_immediate(params.patch);
             self.filter.set_params_immediate(params.filter);
@@ -167,9 +172,11 @@ impl TrackChannel {
         self.is_return = false;
         self.is_group = false;
         self.output_bus = 0;
+        self.hardware_output = None;
         self.midi_in_port_mask = 0xFF;
         self.midi_in_channel = None;
         self.midi_armed = false;
+        self.monitor_map = None;
         self.midi_out_port = None;
         self.midi_out_channel = 0;
         self.sends = [(0, 0.0, false); MAX_RETURNS];

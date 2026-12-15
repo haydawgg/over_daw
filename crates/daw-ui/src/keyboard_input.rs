@@ -23,7 +23,7 @@ impl DawApp {
         let map = crate::shortcuts::Keymap::get(ctx);
         // Without a target (e.g. the selected track is frozen) keys play no notes, but the
         // global shortcuts below still work.
-        let target = self.live_input_target();
+        let target = self.live_input_targets();
 
         let mut pending_cmds: Vec<Command> = Vec::new();
         let mut recorded_on: Vec<(u8, u8)> = Vec::new();
@@ -74,7 +74,7 @@ impl DawApp {
             }
 
             for &(key, semitone_offset) in QWERTY_PIANO_KEYS {
-                if let Some((active_tid, monitor_input)) = target
+                if let Some(targets) = &target
                     && self.keys.computer_keyboard_enabled
                     && no_cmd_mod
                     && input.key_pressed(key)
@@ -83,9 +83,9 @@ impl DawApp {
                     let pitch = ((i16::from(self.keys.base_octave) + 1) * 12
                         + i16::from(semitone_offset))
                     .clamp(0, 127) as u8;
-                    self.keys.qwerty_held.insert(key, (active_tid, pitch));
+                    self.keys.qwerty_held.insert(key, (targets.clone(), pitch));
                     recorded_on.push((pitch, 105));
-                    if monitor_input {
+                    for &active_tid in targets {
                         pending_cmds.push(Command::NoteOn {
                             track_id: active_tid,
                             pitch,
@@ -94,13 +94,12 @@ impl DawApp {
                     }
                 }
                 if input.key_released(key)
-                    && let Some((tid, pitch)) = self.keys.qwerty_held.remove(&key)
+                    && let Some((targets, pitch)) = self.keys.qwerty_held.remove(&key)
                 {
                     recorded_off.push(pitch);
-                    pending_cmds.push(Command::NoteOff {
-                        track_id: tid,
-                        pitch,
-                    });
+                    for track_id in targets {
+                        pending_cmds.push(Command::NoteOff { track_id, pitch });
+                    }
                 }
             }
         });
@@ -138,8 +137,18 @@ impl DawApp {
         }
     }
 
+    fn release_mouse_note(&mut self) {
+        if let Some((targets, pitch)) = self.keys.mouse_held_note.take() {
+            self.record_note_off(pitch, monotonic_ns());
+            for track_id in targets {
+                self.send_command(Command::NoteOff { track_id, pitch });
+            }
+        }
+    }
+
     pub(crate) fn draw_piano_keyboard(&mut self, ui: &mut egui::Ui) {
-        let Some((active_tid, monitor_input)) = self.live_input_target() else {
+        let Some(targets) = self.live_input_targets() else {
+            self.release_mouse_note();
             return;
         };
         // Same octave the QWERTY keys play; 25 keys from C8 still end below MIDI 127.
@@ -256,31 +265,27 @@ impl DawApp {
             None
         };
 
-        let next_note = hovered_pitch.map(|p| (active_tid, p));
-        if next_note != self.keys.mouse_held_note {
-            if let Some((old_tid, old_pitch)) = self.keys.mouse_held_note {
-                self.record_note_off(old_pitch, monotonic_ns());
-                self.send_command(Command::NoteOff {
-                    track_id: old_tid,
-                    pitch: old_pitch,
-                });
-            }
-            if let Some((new_tid, new_pitch)) = next_note {
-                self.record_note_on(new_pitch, 108, monotonic_ns());
-                if monitor_input {
+        if hovered_pitch != self.keys.mouse_held_note.as_ref().map(|(_, pitch)| *pitch) {
+            self.release_mouse_note();
+            if let Some(pitch) = hovered_pitch {
+                self.record_note_on(pitch, 108, monotonic_ns());
+                for &track_id in &targets {
                     self.send_command(Command::NoteOn {
-                        track_id: new_tid,
-                        pitch: new_pitch,
+                        track_id,
+                        pitch,
                         velocity: 108,
                     });
                 }
+                self.keys.mouse_held_note = Some((targets, pitch));
             }
-            self.keys.mouse_held_note = next_note;
         }
 
         let is_pitch_active = |midi: u8| -> bool {
-            self.keys.mouse_held_note.is_some_and(|(_, p)| p == midi)
-                || self.keys.qwerty_held.values().any(|&(_, p)| p == midi)
+            self.keys
+                .mouse_held_note
+                .as_ref()
+                .is_some_and(|(_, p)| *p == midi)
+                || self.keys.qwerty_held.values().any(|(_, p)| *p == midi)
         };
         // Sequenced selected-track notes light keys via pitch_flash too.
         let flash_of = |midi: u8| {

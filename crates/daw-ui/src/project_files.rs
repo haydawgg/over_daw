@@ -2178,11 +2178,11 @@ impl DawApp {
                                         crate::theme::Switch::new(
                                             &mut export.config.auto_plugin_tail,
                                         )
-                                        .text("Extend for CLAP tails"),
+                                        .text("Extend for plug-in tails"),
                                     )
                                     .on_hover_text(
                                         "Extend the export to at least the longest tail reported \
-                                         by active CLAP plug-ins (capped at 30 s)",
+                                         by active plug-ins (capped at 30 s)",
                                     )
                                     .changed();
                             });
@@ -3317,7 +3317,7 @@ mod tests {
         let first_id = project.tracks[0].id;
         let second = project.add_track("Second").unwrap();
         project.track_mut(second).unwrap().id = first_id;
-        while project.tracks.len() < 100 {
+        while project.tracks.len() < daw_core::MAX_TRACKS + 2 {
             let mut extra = project.tracks[0].clone();
             extra.id = 100_000 + project.tracks.len() as u64;
             project.tracks.push(extra);
@@ -3335,7 +3335,7 @@ mod tests {
         assert!(
             app.status_messages_for_test()
                 .iter()
-                .any(|msg| msg.contains("64-track limit"))
+                .any(|msg| msg.contains(&format!("{}-track limit", daw_core::MAX_TRACKS)))
         );
         assert!(app.doc.dirty, "repaired load must mark the project dirty");
         assert!(

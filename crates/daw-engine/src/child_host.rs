@@ -10,15 +10,18 @@
 //! marked crashed, ready to be reloaded.
 //!
 //! Protocol (little-endian, length-prefixed strings/blobs):
-//! parent → child: `1` INIT, `2` BLOCK, `3` SAVE_STATE, `4` LOAD_STATE,
+//! parent → child: `1` INIT, `6` BLOCK, `3` SAVE_STATE, `4` LOAD_STATE,
 //! `5` SHUTDOWN. Child → parent: `101` INIT_OK, `102` BLOCK_OUT,
 //! `103` STATE (u32::MAX length = error), `255` ERROR.
 //!
-//! Known v1 limits (experimental, opt-in): transport/tempo position is
-//! not forwarded (child processes with `transport: None`). Isolated
-//! instances use host parameter controls because native windows would
-//! only edit the shadow. Project snapshots read the child directly.
+//! The portable CLAP helper uses generic controls. The native bridge
+//! uses its own shared-memory protocol and hosts the editor as well.
 
+use clack_host::events::{
+    EventFlags, EventHeader,
+    event_types::{TransportEvent, TransportFlags},
+};
+use clack_host::utils::{BeatTime, SecondsTime};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -29,7 +32,7 @@ use crate::clap_host::{ClapAudioNode, ClapPluginRole, LoadedClapPlugin};
 use crate::plugin_isolation::{HostProcessor, IsolatedClient, IsolationEvent};
 
 const MSG_INIT: u8 = 1;
-const MSG_BLOCK: u8 = 2;
+const MSG_BLOCK: u8 = 6; // Includes transport. Older helpers must reject this frame.
 const MSG_SAVE_STATE: u8 = 3;
 const MSG_LOAD_STATE: u8 = 4;
 const MSG_SHUTDOWN: u8 = 5;
@@ -116,6 +119,68 @@ fn read_isolation_event(input: &mut impl Read) -> std::io::Result<IsolationEvent
         value,
         note_id,
     })
+}
+
+pub(crate) fn write_transport(
+    out: &mut impl Write,
+    transport: Option<TransportEvent>,
+) -> std::io::Result<()> {
+    let Some(t) = transport else {
+        return write_u32(out, u32::MAX);
+    };
+    write_u32(out, t.flags.bits())?;
+    for value in [
+        t.song_pos_beats.to_bits(),
+        t.song_pos_seconds.to_bits(),
+        t.loop_start_beats.to_bits(),
+        t.loop_end_beats.to_bits(),
+        t.loop_start_seconds.to_bits(),
+        t.loop_end_seconds.to_bits(),
+        t.bar_start.to_bits(),
+    ] {
+        write_u64(out, value as u64)?;
+    }
+    write_u64(out, t.tempo.to_bits())?;
+    write_u64(out, t.tempo_inc.to_bits())?;
+    write_u32(out, t.bar_number as u32)?;
+    write_u32(
+        out,
+        (u32::from(t.time_signature_numerator) << 16) | u32::from(t.time_signature_denominator),
+    )
+}
+
+pub(crate) fn read_transport(input: &mut impl Read) -> std::io::Result<Option<TransportEvent>> {
+    let flags = read_u32(input)?;
+    if flags == u32::MAX {
+        return Ok(None);
+    }
+    let song_pos_beats = BeatTime::from_bits(read_u64(input)? as i64);
+    let song_pos_seconds = SecondsTime::from_bits(read_u64(input)? as i64);
+    let loop_start_beats = BeatTime::from_bits(read_u64(input)? as i64);
+    let loop_end_beats = BeatTime::from_bits(read_u64(input)? as i64);
+    let loop_start_seconds = SecondsTime::from_bits(read_u64(input)? as i64);
+    let loop_end_seconds = SecondsTime::from_bits(read_u64(input)? as i64);
+    let bar_start = BeatTime::from_bits(read_u64(input)? as i64);
+    let tempo = f64::from_bits(read_u64(input)?);
+    let tempo_inc = f64::from_bits(read_u64(input)?);
+    let bar_number = read_u32(input)? as i32;
+    let meter = read_u32(input)?;
+    Ok(Some(TransportEvent {
+        header: EventHeader::new_core(0, EventFlags::empty()),
+        flags: TransportFlags::from_bits_truncate(flags),
+        song_pos_beats,
+        song_pos_seconds,
+        loop_start_beats,
+        loop_end_beats,
+        loop_start_seconds,
+        loop_end_seconds,
+        bar_start,
+        tempo,
+        tempo_inc,
+        bar_number,
+        time_signature_numerator: (meter >> 16) as u16,
+        time_signature_denominator: meter as u16,
+    }))
 }
 
 fn read_len_prefixed(input: &mut impl Read, max: usize) -> std::io::Result<Vec<u8>> {
@@ -295,6 +360,7 @@ impl IsolatedBackend {
     }
 
     /// Delegates one block to the isolation client (audio thread).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn process_sc(
         &mut self,
         input_l: &[f32],
@@ -303,9 +369,11 @@ impl IsolatedBackend {
         output_l: &mut [f32],
         output_r: &mut [f32],
         events: &[IsolationEvent],
+        transport: Option<&TransportEvent>,
     ) -> bool {
-        self.client
-            .process_sc(input_l, input_r, sidechain, output_l, output_r, events)
+        self.client.process_with_transport(
+            input_l, input_r, sidechain, output_l, output_r, events, transport,
+        )
     }
 
     /// Asks the child for its current state blob (bounded wait).
@@ -359,6 +427,7 @@ impl Drop for IsolatedBackend {
 /// Runs on the host thread; between block request/response pairs it
 /// services queued control requests (state save/load).
 struct PipeHostProcessor<W: Write + Send + 'static, R: Read + Send + 'static> {
+    transport: Option<TransportEvent>,
     writer: std::io::BufWriter<W>,
     reader: std::io::BufReader<R>,
     control_rx: mpsc::Receiver<ControlRequest>,
@@ -424,6 +493,9 @@ impl<W: Write + Send + 'static, R: Read + Send + 'static> PipeHostProcessor<W, R
 impl<W: Write + Send + 'static, R: Read + Send + 'static> HostProcessor
     for PipeHostProcessor<W, R>
 {
+    fn set_transport(&mut self, transport: Option<TransportEvent>) {
+        self.transport = transport;
+    }
     fn idle(&mut self) {
         if !self.crashed.load(Ordering::Acquire) {
             self.service_control();
@@ -464,6 +536,7 @@ impl<W: Write + Send + 'static, R: Read + Send + 'static> HostProcessor
             self.writer.write_all(&[MSG_BLOCK])?;
             write_u64(&mut self.writer, 0)?; // sequence (informational)
             write_u32(&mut self.writer, frames)?;
+            write_transport(&mut self.writer, self.transport)?;
             self.writer.write_all(&f32s_to_bytes(input_l))?;
             self.writer.write_all(&f32s_to_bytes(input_r))?;
             self.writer.write_all(&f32s_to_bytes(sidechain_l))?;
@@ -548,7 +621,7 @@ fn resolve_host_executable_from(exe: &Path) -> Option<PathBuf> {
 /// Locates the `overdaw-plugin-host` executable: `OVERDAW_PLUGIN_HOST_PATH`
 /// override, else next to the current executable or in an enclosing Cargo
 /// profile directory (`target/<profile>/`).
-fn resolve_host_executable() -> Option<PathBuf> {
+pub(crate) fn resolve_host_executable() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("OVERDAW_PLUGIN_HOST_PATH")
         && !path.is_empty()
     {
@@ -705,6 +778,7 @@ fn spawn_isolated_node_from(
     let param_output = Arc::new(AtomicBool::new(false));
     let applied_edit = Arc::new(AtomicU32::new(0));
     let processor = PipeHostProcessor {
+        transport: None,
         applied_edit: Arc::clone(&applied_edit),
         writer,
         reader,
@@ -874,6 +948,9 @@ pub fn run_child_host() -> i32 {
                 if frames > crate::MAX_BLOCK_FRAMES {
                     return 1;
                 }
+                let Ok(transport) = read_transport(&mut input) else {
+                    return 1;
+                };
                 let in_l = match read_f32s(&mut input, frames) {
                     Ok(v) => v,
                     Err(_) => return 0,
@@ -911,7 +988,7 @@ pub fn run_child_host() -> i32 {
                     &mut out_l,
                     &mut out_r,
                     frames,
-                    None,
+                    transport.as_ref(),
                 );
                 let param_output = node.take_plugin_param_output();
                 let process_failed = node.processing_failed();
@@ -1157,6 +1234,7 @@ mod tests {
         let process_failed = Arc::new(AtomicBool::new(false));
         let param_output = Arc::new(AtomicBool::new(false));
         let mut processor = PipeHostProcessor {
+            transport: None,
             writer: std::io::BufWriter::new(req_w),
             reader: std::io::BufReader::new(resp_r),
             control_rx,

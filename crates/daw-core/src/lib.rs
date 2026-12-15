@@ -46,13 +46,13 @@ pub use model::{
     FixedTrackModulator, LfoShape, MASTER_BUS_ID, MAX_COMPILED_CONTROL_EVENTS,
     MAX_COMPILED_NOTE_EVENTS, MAX_GROUPS, MAX_LOOP_ITERATIONS_PER_CLIP, MAX_MIDI_IN_PORTS,
     MAX_MIDI_MAPPINGS, MAX_MIDI_OUT_PORTS, MAX_MOD_TARGETS, MAX_MODULATORS, MAX_NOTE_FX,
-    MAX_PARAM_LANES, MAX_RETURNS, MAX_SCHEDULED_AUDIO_CLIPS, MAX_TRACK_EFFECTS, MAX_TRACKS, Marker,
-    MasterDelayParams, MasterReverbParams, MidiControlKind, MidiControlPoint, MidiControlSource,
-    MidiLearnSourceKind, MidiLearnTarget, MidiMapping, MidiNote, MidiTake, ModSource, ModTarget,
-    NoteFxConfig, ParamLane, Project, SendLane, StretchMode, SynthPatch, TRACK_COLOR_COUNT, Track,
-    TrackInputSource, TrackKind, TrackModulator, TrackSend, TransportState, WarpMarker, Waveform,
-    automation_curve, automation_value, midi_target_track_id, shifted_warp_markers,
-    thin_automation_points,
+    MAX_OUTPUT_CHANNELS, MAX_OUTPUT_PAIRS, MAX_PARAM_LANES, MAX_RETURNS, MAX_SCHEDULED_AUDIO_CLIPS,
+    MAX_TRACK_EFFECTS, MAX_TRACKS, Marker, MasterDelayParams, MasterReverbParams, MidiControlKind,
+    MidiControlPoint, MidiControlSource, MidiLearnSourceKind, MidiLearnTarget, MidiMapping,
+    MidiNote, MidiTake, ModSource, ModTarget, NoteFxConfig, ParamLane, Project, SendLane,
+    StretchMode, SynthPatch, TRACK_COLOR_COUNT, Track, TrackInputSource, TrackKind, TrackModulator,
+    TrackRouting, TrackSend, TransportState, WarpMarker, Waveform, automation_curve,
+    automation_value, midi_target_track_id, shifted_warp_markers, thin_automation_points,
 };
 pub use shared::Shared;
 pub use signature::{SignatureMap, SignaturePoint, normalize_signature_points};

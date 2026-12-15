@@ -4,12 +4,12 @@ use super::*;
 
 impl AudioEngine {
     /// Mixer slots monitoring this hardware input.
-    fn midi_targets(&self, port: u8, channel: u8) -> u64 {
+    fn midi_targets(&self, port: u8, channel: u8) -> SlotMask {
         let bit = 1_u8 << port;
         let fallback = self.armed_track_id.load(Ordering::Relaxed);
         let mut use_fallback = !self.explicit_midi_arming;
-        let mut fallback_mask = 0;
-        let mut targets = 0;
+        let mut fallback_mask = SlotMask::EMPTY;
+        let mut targets = SlotMask::EMPTY;
         for (index, slot) in self.mixer.channels.iter().enumerate() {
             if !slot.in_use {
                 continue;
@@ -20,17 +20,17 @@ impl AudioEngine {
                 && slot.midi_in_channel.is_none_or(|filter| filter == channel)
             {
                 if slot.midi_armed {
-                    targets |= 1_u64 << index;
+                    targets.insert(index);
                 }
                 if slot.track_id == fallback {
-                    fallback_mask = 1_u64 << index;
+                    fallback_mask.insert(index);
                 }
             }
         }
         if use_fallback { fallback_mask } else { targets }
     }
 
-    fn update_live_key(&mut self, source: usize, pitch: u8, velocity: u8, targets: u64) {
+    fn update_live_key(&mut self, source: usize, pitch: u8, velocity: u8, targets: SlotMask) {
         let pitch = pitch.min(127);
         let (off, on) = change_midi_owners(&mut self.midi_held[pitch as usize], source, targets);
         for slot in midi_slots(off) {
@@ -44,11 +44,11 @@ impl AudioEngine {
         }
     }
 
-    fn update_live_pedal(&mut self, source: usize, value: u8, targets: u64) {
+    fn update_live_pedal(&mut self, source: usize, value: u8, targets: SlotMask) {
         let (off, on) = change_midi_owners(&mut self.live_damper, source, targets);
-        for slot in midi_slots(off | on) {
+        for slot in midi_slots(off.union(on)) {
             let id = self.mixer.channels[slot].track_id;
-            let level = if on & (1_u64 << slot) != 0 { value } else { 0 };
+            let level = if on.contains(slot) { value } else { 0 };
             self.mixer.control_change(id, 64, level, NoteSource::Live);
         }
     }
@@ -57,12 +57,10 @@ impl AudioEngine {
     /// slot. Sequencer voices on the same track keep playing.
     pub(super) fn release_live_slot(&mut self, slot: usize) {
         let id = self.mixer.channels[slot].track_id;
-        let bit = 1_u64 << slot;
         let clear = |owners: &mut MidiOwners| {
             let mut held = false;
             for mask in owners {
-                held |= *mask & bit != 0;
-                *mask &= !bit;
+                held |= mask.remove(slot);
             }
             held
         };
@@ -87,7 +85,7 @@ impl AudioEngine {
                 self.update_live_key(source, pitch, velocity, targets);
             }
             LiveMidiEvent::NoteOff { pitch } => {
-                self.update_live_key(source, pitch, 0, 0);
+                self.update_live_key(source, pitch, 0, SlotMask::EMPTY);
             }
             LiveMidiEvent::ControlChange { cc, value } => {
                 let cc = cc.min(127);
@@ -104,9 +102,9 @@ impl AudioEngine {
                     let recipients = if value >= 64 {
                         self.midi_held
                             .iter()
-                            .fold(targets, |mask, row| mask | row[source])
+                            .fold(targets, |mask, row| mask.union(row[source]))
                     } else {
-                        0
+                        SlotMask::EMPTY
                     };
                     self.update_live_pedal(source, value, recipients);
                 } else {
@@ -123,10 +121,10 @@ impl AudioEngine {
                 }
             }
             LiveMidiEvent::AllNotesOff => {
-                self.update_live_pedal(source, 0, 0);
+                self.update_live_pedal(source, 0, SlotMask::EMPTY);
                 for pitch in 0..self.midi_held.len() {
-                    if self.midi_held[pitch][source] != 0 {
-                        self.update_live_key(source, pitch as u8, 0, 0);
+                    if !self.midi_held[pitch][source].is_empty() {
+                        self.update_live_key(source, pitch as u8, 0, SlotMask::EMPTY);
                     }
                 }
             }

@@ -40,7 +40,7 @@ impl TrackMixer {
         let mut own_base = [0_u32; MAX_TRACKS];
         let mut target = [usize::MAX; MAX_TRACKS];
         let mut sends = [[usize::MAX; MAX_RETURNS]; MAX_TRACKS];
-        let mut deps = [0_u64; MAX_TRACKS];
+        let mut deps = [SlotMask::EMPTY; MAX_TRACKS];
         // Only buses can be edge targets: index them once (at most
         // MAX_RETURNS + MAX_GROUPS, plus slack) instead of scanning every
         // slot per edge.
@@ -75,15 +75,17 @@ impl TrackMixer {
                 paths.capped |= chain > MAX_CHAIN_LATENCY;
                 own_base[idx] = chain.min(MAX_CHAIN_LATENCY) as u32;
             }
-            if let Some(bus) = bus_slot(slot.output_bus, false).filter(|&bus| bus != idx) {
+            if slot.hardware_output.is_none()
+                && let Some(bus) = bus_slot(slot.output_bus, false).filter(|&bus| bus != idx)
+            {
                 target[idx] = bus;
-                deps[bus] |= 1 << idx;
+                deps[bus].insert(idx);
             }
             if !slot.is_return {
                 for (send, &(id, _, _)) in slot.sends.iter().enumerate() {
                     if let Some(ret) = bus_slot(id, true).filter(|&ret| ret != idx) {
                         sends[idx][send] = ret;
-                        deps[ret] |= 1 << idx;
+                        deps[ret].insert(idx);
                     }
                 }
             }
@@ -96,6 +98,7 @@ impl TrackMixer {
         let mut own_extra = [0_u32; MAX_TRACKS];
         let in_use = |idx: usize| self.channels[idx].in_use;
         let total = (0..count).filter(|&idx| in_use(idx)).count();
+        let any_sidechain = self.clap_rack.has_track_sidechain_sources();
         for _iteration in 0..6 {
             let mut own = [0_u32; MAX_TRACKS];
             for idx in 0..count {
@@ -104,16 +107,18 @@ impl TrackMixer {
             paths.arrival = [0; MAX_TRACKS];
             paths.out_time = [0; MAX_TRACKS];
             paths.master = 0;
-            // Kahn's order over bitmasks (cycle: take the first remaining node).
-            let mut visited = 0_u64;
+            // Kahn's order over slot masks (cycle: take the first remaining node).
+            let mut visited = SlotMask::EMPTY;
             for _ in 0..total {
                 let next = (0..count)
                     .find(|&idx| {
-                        in_use(idx) && visited & (1 << idx) == 0 && deps[idx] & !visited == 0
+                        in_use(idx)
+                            && !visited.contains(idx)
+                            && deps[idx].and_not(visited).is_empty()
                     })
-                    .or_else(|| (0..count).find(|&idx| in_use(idx) && visited & (1 << idx) == 0));
+                    .or_else(|| (0..count).find(|&idx| in_use(idx) && !visited.contains(idx)));
                 let Some(idx) = next else { break };
-                visited |= 1 << idx;
+                visited.insert(idx);
                 let out = paths.arrival[idx].saturating_add(own[idx]);
                 paths.out_time[idx] = out;
                 if target[idx] != usize::MAX {
@@ -127,6 +132,9 @@ impl TrackMixer {
                         paths.arrival[ret] = paths.arrival[ret].max(out);
                     }
                 }
+            }
+            if !any_sidechain {
+                break;
             }
             // Per-insert sidechain alignment. Insert `fx` on slot `idx`
             // processes its main audio at
@@ -200,10 +208,18 @@ impl TrackMixer {
         if paths.master as usize > MAX_PATH_LATENCY {
             paths.capped = true;
         }
+        // Hardware-direct outputs bypass the Master chain, so delay them by
+        // the Master inserts' latency to keep every hardware pair aligned
+        // with the final main output.
+        let raw_master_latency = self.clap_rack.master_latency();
+        if raw_master_latency > MAX_CHAIN_LATENCY {
+            paths.capped = true;
+        }
+        let master_tail = raw_master_latency.min(MAX_CHAIN_LATENCY) as u32;
         let clamp = |frames: u32, capped: &mut bool| {
-            if frames as usize > MAX_PATH_LATENCY {
+            if frames as usize > MAX_OUTPUT_DELAY {
                 *capped = true;
-                MAX_PATH_LATENCY as u32
+                MAX_OUTPUT_DELAY as u32
             } else {
                 frames
             }
@@ -212,8 +228,11 @@ impl TrackMixer {
             if !in_use(idx) {
                 continue;
             }
+            let direct = self.channels[idx].hardware_output.is_some();
             let reach = if target[idx] == usize::MAX {
-                paths.master
+                paths
+                    .master
+                    .saturating_add(if direct { master_tail } else { 0 })
             } else {
                 paths.arrival[target[idx]]
             };

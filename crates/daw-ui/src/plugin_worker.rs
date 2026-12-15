@@ -768,6 +768,8 @@ fn render_outcome(result: RenderResult) -> Result<ExportSummary, ExportError> {
 /// A pre-mount safety check of one plug-in (Plan 7.4 phase A).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub(crate) struct ProbeJob {
+    #[serde(default)]
+    pub isolated: bool,
     pub bundle_path: String,
     pub plugin_id: String,
     pub plugin_name: String,
@@ -812,13 +814,19 @@ fn run_probe(job: &ProbeJob) -> Result<(), String> {
     } else {
         ClapPluginRole::Effect(0)
     };
-    let (mut loaded, mut node) = LoadedClapPlugin::load_from_path(
-        Path::new(&job.bundle_path),
-        &job.plugin_id,
-        &job.plugin_name,
+    let cfg = daw_core::ClapPluginConfig {
+        isolated: job.isolated,
+        plugin_id: job.plugin_id.clone(),
+        plugin_name: job.plugin_name.clone(),
+        bundle_path: job.bundle_path.clone(),
+        ..Default::default()
+    };
+    let (mut loaded, mut node) = LoadedClapPlugin::load_configured(
+        &cfg,
         role,
         job.sample_rate.max(8_000),
         daw_engine::MAX_BLOCK_FRAMES,
+        None,
         None,
     )
     .map_err(|err| err.to_string())?;
@@ -855,11 +863,22 @@ fn run_probe(job: &ProbeJob) -> Result<(), String> {
         return Err("plug-in failed to start processing during the safety check".to_owned());
     }
     let state = loaded.save_state().map_err(|err| err.to_string())?;
-    if !state.is_empty() {
-        loaded.load_state(&state).map_err(|err| err.to_string())?;
-    }
-    drop(node);
+    loaded.deactivate_node(node);
     drop(loaded);
+    // Reload a fresh instance, as a project reopen does. Parameter-only
+    // CLAP snapshots can only be applied before activation.
+    if !state.is_empty() {
+        let (mut restored, node) = LoadedClapPlugin::load_configured(
+            &cfg,
+            role,
+            job.sample_rate.max(8_000),
+            daw_engine::MAX_BLOCK_FRAMES,
+            Some(&state),
+            None,
+        )
+        .map_err(|err| err.to_string())?;
+        restored.deactivate_node(node);
+    }
     Ok(())
 }
 
@@ -1219,6 +1238,7 @@ mod tests {
     fn probe_runs_a_builtin_plugin_cleanly_in_process() {
         for (plugin_id, instrument) in [("org.overdaw.eq", false), ("org.overdaw.drums", true)] {
             let job = ProbeJob {
+                isolated: false,
                 bundle_path: daw_engine::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
                 plugin_id: plugin_id.to_owned(),
                 plugin_name: plugin_id.to_owned(),
@@ -1228,6 +1248,7 @@ mod tests {
             assert_eq!(run_probe(&job), Ok(()), "{plugin_id}");
         }
         let missing = ProbeJob {
+            isolated: false,
             bundle_path: "C:/nowhere/missing.clap".to_owned(),
             plugin_id: "com.example.missing".to_owned(),
             plugin_name: "Missing".to_owned(),

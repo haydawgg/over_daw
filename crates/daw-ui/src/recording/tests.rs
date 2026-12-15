@@ -11,7 +11,7 @@ fn wait_for_recording(app: &mut DawApp) {
         .finished
         .recv_timeout(Duration::from_secs(15))
         .expect("recording job finished");
-    app.complete_recording_finalization(job.generation, Some(results), 0.0);
+    app.complete_recording_finalization(job.generation, Some(results), job.midi, 0.0);
 }
 
 #[test]
@@ -104,11 +104,10 @@ fn failed_take_is_parked_and_retry_commits_it() {
     app.doc.path = Some(blocker.join("Song.overdaw.json"));
     app.recording.session = Some(RecordSession {
         track_id,
+        extra_audio: Vec::new(),
+        midi: Vec::new(),
         phase: RecordPhase::Recording {
             start_tick: 0,
-            active_notes: HashMap::new(),
-            notes: Vec::new(),
-            control_events: Vec::new(),
             loop_len_ticks: 0,
             wrap_count: 0,
             last_raw_tick: 0,
@@ -163,11 +162,10 @@ fn project_switch_during_finalization_parks_the_finished_take() {
     app.doc.path = Some(dir.path().join("Old.overdaw.json"));
     app.recording.session = Some(RecordSession {
         track_id,
+        extra_audio: Vec::new(),
+        midi: Vec::new(),
         phase: RecordPhase::Recording {
             start_tick: 0,
-            active_notes: HashMap::new(),
-            notes: Vec::new(),
-            control_events: Vec::new(),
             loop_len_ticks: 0,
             wrap_count: 0,
             last_raw_tick: 0,
@@ -216,11 +214,10 @@ fn tempo_stays_locked_until_async_finalization_completes() {
     let locked_bpm = app.project.transport.bpm;
     app.recording.session = Some(RecordSession {
         track_id,
+        extra_audio: Vec::new(),
+        midi: Vec::new(),
         phase: RecordPhase::Recording {
             start_tick: 0,
-            active_notes: HashMap::new(),
-            notes: Vec::new(),
-            control_events: Vec::new(),
             loop_len_ticks: 0,
             wrap_count: 0,
             last_raw_tick: 0,
@@ -275,9 +272,10 @@ fn secondary_take_is_an_edit_even_when_primary_cannot_land() {
         ..Default::default()
     };
     let mut session = midi_recording_session(primary);
+    session.midi.clear();
     session.audio = Some(take());
     app.recording.session = Some(session);
-    app.recording.extra_audio = vec![(secondary, take())];
+    app.recording.session.as_mut().unwrap().extra_audio = vec![(secondary, take())];
     app.finish_recording_as_edit(0.0);
     // Simulate the primary destination disappearing before placement.
     assert!(app.project.delete_track(primary));
@@ -320,11 +318,10 @@ fn multi_track_failed_takes_are_all_parked_and_recoverable() {
     };
     app.recording.session = Some(RecordSession {
         track_id,
+        extra_audio: Vec::new(),
+        midi: Vec::new(),
         phase: RecordPhase::Recording {
             start_tick: 0,
-            active_notes: HashMap::new(),
-            notes: Vec::new(),
-            control_events: Vec::new(),
             loop_len_ticks: 0,
             wrap_count: 0,
             last_raw_tick: 0,
@@ -333,7 +330,7 @@ fn multi_track_failed_takes_are_all_parked_and_recoverable() {
         },
         audio: Some(take(0.25)),
     });
-    app.recording.extra_audio = vec![(extra_id, take(0.5))];
+    app.recording.session.as_mut().unwrap().extra_audio = vec![(extra_id, take(0.5))];
 
     assert!(!app.finish_recording(0.0, true), "stop queues both tracks");
     wait_for_recording(&mut app);
@@ -432,6 +429,7 @@ fn parked_take_on_disk_pins_no_ram_and_lands_on_retry() {
     let path = dir.path().join("parked.wav");
     daw_engine::write_recording_wav(&path, 48_000, &samples).unwrap();
     let take = UnsavedTake {
+        max_frames: None,
         track_id,
         start_tick: 0,
         source: ParkedSamples::File {
@@ -468,6 +466,7 @@ fn parked_file_applies_the_record_offset_when_read_back() {
     let path = dir.path().join("parked-offset.wav");
     daw_engine::write_recording_wav(&path, 48_000, &samples).unwrap();
     let take = UnsavedTake {
+        max_frames: None,
         track_id,
         start_tick: 0,
         source: ParkedSamples::File {
@@ -525,12 +524,14 @@ fn failed_commit_parks_the_journal_file_not_the_take_buffer() {
             destination: None,
         }],
         FinalizeSettings {
+            max_frames: None,
             start_tick: 0,
             offset_ms: 0.0,
             loop_span: None,
             input_counters: None,
             project_path: None,
         },
+        StoppedMidi::default(),
         0.0,
     );
     wait_for_recording(&mut app);
@@ -648,12 +649,14 @@ fn journaled_take_with_offset_publishes_via_splice() {
             destination: Some(destination),
         }],
         FinalizeSettings {
+            max_frames: None,
             start_tick: 0,
             offset_ms: 10.0,
             loop_span: None,
             input_counters: None,
             project_path: app.doc.path.clone(),
         },
+        StoppedMidi::default(),
         0.0,
     );
     wait_for_recording(&mut app);
@@ -728,11 +731,10 @@ fn punch_out_stop_lands_take_as_one_undoable_edit() {
     ));
     app.recording.session = Some(RecordSession {
         track_id,
+        extra_audio: Vec::new(),
+        midi: Vec::new(),
         phase: RecordPhase::Recording {
             start_tick: 0,
-            active_notes: HashMap::new(),
-            notes: Vec::new(),
-            control_events: Vec::new(),
             loop_len_ticks: 0,
             wrap_count: 0,
             last_raw_tick: 0,
@@ -742,7 +744,7 @@ fn punch_out_stop_lands_take_as_one_undoable_edit() {
         audio: Some(AudioTake {
             journal: None,
             journal_error: None,
-            samples: vec![0.25; 48_000 * 2],
+            samples: vec![0.25; 24_480 * 2],
             started: true,
             sample_rate: 48_000,
             dropped_at_start: 0,
@@ -753,7 +755,10 @@ fn punch_out_stop_lands_take_as_one_undoable_edit() {
         }),
     });
     app.recording.punch_out_tick = Some(960);
-    app.transport.playhead_tick = 960;
+    // The UI observes punch-out 10 ms late.
+    app.project.transport.bpm = 120.0;
+    app.recording.offset_ms = 0.0;
+    app.transport.playhead_tick = 979;
     let undo_before = app.undo.history.undo_len();
 
     let ctx = egui::Context::default();
@@ -774,6 +779,13 @@ fn punch_out_stop_lands_take_as_one_undoable_edit() {
         undo_before + 1,
         "auto-stopped take is its own undo step"
     );
+    let clip = &app.project.track(track_id).unwrap().audio_clips[0];
+    assert_eq!(clip.start_tick + clip.length_ticks, 960);
+    assert_eq!(clip.source_window_secs, Some(0.5));
+    assert_eq!(
+        hound::WavReader::open(&clip.file_path).unwrap().duration(),
+        24_000
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -788,8 +800,9 @@ fn midi_overdub_merges_into_existing_clip_as_one_undo_step() {
     app.recording.midi_overdub = true;
     app.recording.session = Some(RecordSession {
         track_id,
-        phase: RecordPhase::Recording {
-            start_tick: 0,
+        extra_audio: Vec::new(),
+        midi: vec![MidiRecording {
+            track_id,
             active_notes: HashMap::new(),
             notes: vec![MidiNote {
                 id: 0,
@@ -804,6 +817,9 @@ fn midi_overdub_merges_into_existing_clip_as_one_undo_step() {
                 kind: MidiControlKind::ControlChange(64),
                 value: 127,
             }],
+        }],
+        phase: RecordPhase::Recording {
+            start_tick: 0,
             loop_len_ticks: 0,
             wrap_count: 0,
             last_raw_tick: 0,
@@ -848,11 +864,15 @@ fn loop_recording_captures_one_take_per_pass() {
     app.project.transport.loop_region = daw_core::LoopRegion::bars(0, 1, sig, true);
     app.recording.session = Some(RecordSession {
         track_id,
-        phase: RecordPhase::Recording {
-            start_tick: 0,
+        extra_audio: Vec::new(),
+        midi: vec![MidiRecording {
+            track_id,
             active_notes: HashMap::new(),
             notes: Vec::new(),
             control_events: Vec::new(),
+        }],
+        phase: RecordPhase::Recording {
+            start_tick: 0,
             loop_len_ticks: 3_840,
             wrap_count: 0,
             last_raw_tick: 0,
@@ -943,6 +963,11 @@ fn escape_cancels_count_in_unless_a_dialog_owns_escape() {
     let track_id = app.project.tracks[0].id;
     let count_in = || RecordSession {
         track_id,
+        extra_audio: Vec::new(),
+        midi: vec![MidiRecording {
+            track_id,
+            ..Default::default()
+        }],
         phase: RecordPhase::CountIn {
             started_at: 0.0,
             total_beats: 4,
@@ -1008,6 +1033,7 @@ fn clean_project_action_is_guarded_by_a_parked_take() {
     app.project.name = "Keep Me".to_owned();
     let track_id = app.project.tracks[0].id;
     app.recording.unsaved_takes = vec![UnsavedTake {
+        max_frames: None,
         track_id,
         start_tick: 0,
         source: ParkedSamples::Memory(vec![0.0, 0.0]),
@@ -1038,8 +1064,9 @@ fn clean_project_action_is_guarded_by_a_parked_take() {
 fn midi_recording_session(track_id: u64) -> RecordSession {
     RecordSession {
         track_id,
-        phase: RecordPhase::Recording {
-            start_tick: 0,
+        extra_audio: Vec::new(),
+        midi: vec![MidiRecording {
+            track_id,
             active_notes: HashMap::new(),
             notes: vec![MidiNote {
                 id: 0,
@@ -1049,6 +1076,9 @@ fn midi_recording_session(track_id: u64) -> RecordSession {
                 duration_ticks: 480,
             }],
             control_events: Vec::new(),
+        }],
+        phase: RecordPhase::Recording {
+            start_tick: 0,
             loop_len_ticks: 0,
             wrap_count: 0,
             last_raw_tick: 0,
@@ -1066,9 +1096,7 @@ fn midi_test_app() -> (DawApp, u64) {
     app.midi.host = None; // Test fixtures use enabled-list slots without opening hardware.
     let id = app.project.tracks[0].id;
     let mut session = midi_recording_session(id);
-    if let RecordPhase::Recording { notes, .. } = &mut session.phase {
-        notes.clear();
-    }
+    session.midi[0].notes.clear();
     app.recording.session = Some(session);
     (app, id)
 }
@@ -1470,6 +1498,7 @@ fn guard_discard_take_only_does_not_apply_the_action_during_recording() {
     app.project.name = "Keep Me".to_owned();
     let track_id = app.project.tracks[0].id;
     app.recording.unsaved_takes = vec![UnsavedTake {
+        max_frames: None,
         track_id,
         start_tick: 0,
         source: ParkedSamples::Memory(vec![0.0, 0.0]),
@@ -1504,6 +1533,7 @@ fn start_recording_refuses_while_a_take_is_parked() {
     let mut app = DawApp::new();
     let track_id = app.project.tracks[0].id;
     app.recording.unsaved_takes = vec![UnsavedTake {
+        max_frames: None,
         track_id,
         start_tick: 0,
         source: ParkedSamples::Memory(vec![0.0, 0.0]),
@@ -1548,6 +1578,7 @@ fn undo_redo_and_history_jump_are_guarded_during_recording() {
     app.recording.session = None;
     let (_tx, finished) = std::sync::mpsc::channel();
     app.recording.finalization = Some(RecordingFinalization {
+        midi: StoppedMidi::default(),
         generation: app.doc.generation,
         finished,
     });
@@ -1576,6 +1607,7 @@ fn guard_save_with_parked_take_routes_to_save_take_as() {
     app.doc.path = Some(std::path::PathBuf::from("song.json"));
     let track_id = app.project.tracks[0].id;
     app.recording.unsaved_takes = vec![UnsavedTake {
+        max_frames: None,
         track_id,
         start_tick: 0,
         source: ParkedSamples::Memory(vec![0.0, 0.0]),
@@ -1643,6 +1675,7 @@ fn save_take_as_refuses_project_media_and_keeps_take_parked() {
         clip.active_take = 0;
     }
     app.recording.unsaved_takes = vec![UnsavedTake {
+        max_frames: None,
         track_id,
         start_tick: 0,
         source: ParkedSamples::Memory(vec![0.25; 4_800 * 2]),
@@ -1734,11 +1767,15 @@ fn loop_stop_after_wrap_selects_last_nonempty_pass() {
     app.project.transport.loop_region = daw_core::LoopRegion::bars(0, 1, sig, true);
     app.recording.session = Some(RecordSession {
         track_id,
-        phase: RecordPhase::Recording {
-            start_tick: 0,
+        extra_audio: Vec::new(),
+        midi: vec![MidiRecording {
+            track_id,
             active_notes: HashMap::new(),
             notes: Vec::new(),
             control_events: Vec::new(),
+        }],
+        phase: RecordPhase::Recording {
+            start_tick: 0,
             loop_len_ticks: 3_840,
             wrap_count: 0,
             last_raw_tick: 0,
@@ -1939,11 +1976,10 @@ fn audio_loop_take_offsets_follow_record_latency() {
         app.project.transport.loop_region = daw_core::LoopRegion::bars(0, 1, sig, true);
         app.recording.session = Some(RecordSession {
             track_id,
+            extra_audio: Vec::new(),
+            midi: Vec::new(),
             phase: RecordPhase::Recording {
                 start_tick: 0,
-                active_notes: HashMap::new(),
-                notes: Vec::new(),
-                control_events: Vec::new(),
                 loop_len_ticks: 3_840,
                 wrap_count: 1,
                 last_raw_tick: 0,
@@ -2058,11 +2094,15 @@ fn sparse_loop_recording_keeps_pass_indices_across_silent_wrap() {
     app.project.transport.loop_region = daw_core::LoopRegion::bars(0, 1, sig, true);
     app.recording.session = Some(RecordSession {
         track_id,
-        phase: RecordPhase::Recording {
-            start_tick: 0,
+        extra_audio: Vec::new(),
+        midi: vec![MidiRecording {
+            track_id,
             active_notes: HashMap::new(),
             notes: Vec::new(),
             control_events: Vec::new(),
+        }],
+        phase: RecordPhase::Recording {
+            start_tick: 0,
             loop_len_ticks: 3_840,
             wrap_count: 0,
             last_raw_tick: 0,
@@ -2287,22 +2327,10 @@ fn finish_drain_demuxes_residual_into_primary_and_extras() {
     };
     let mut primary = take(99.0);
     let mut extra = take(88.0);
-    apply_drained_raw(
-        &mut primary,
-        &raw,
-        4,
-        daw_engine::InputChannelMap::StereoPair(0),
-        0,
-        0,
-    );
-    apply_drained_raw(
-        &mut extra,
-        &raw,
-        4,
-        daw_engine::InputChannelMap::StereoPair(2),
-        0,
-        0,
-    );
+    primary.map = daw_engine::InputChannelMap::StereoPair(0);
+    extra.map = daw_engine::InputChannelMap::StereoPair(2);
+    assert_eq!(apply_drained_raw(&mut primary, &raw, 4, 0, 0), None);
+    assert_eq!(apply_drained_raw(&mut extra, &raw, 4, 0, 0), None);
     assert_eq!(
         primary.samples,
         vec![99.0, 99.0, 0.0, 10.0, 1.0, 11.0, 2.0, 12.0],
@@ -2335,11 +2363,10 @@ fn poll_loop_wraps_stamps_extra_pass_frames() {
     };
     app.recording.session = Some(RecordSession {
         track_id,
+        extra_audio: Vec::new(),
+        midi: Vec::new(),
         phase: RecordPhase::Recording {
             start_tick: 0,
-            active_notes: HashMap::new(),
-            notes: Vec::new(),
-            control_events: Vec::new(),
             loop_len_ticks: 1_920,
             wrap_count: 0,
             last_raw_tick: 3_840,
@@ -2348,12 +2375,14 @@ fn poll_loop_wraps_stamps_extra_pass_frames() {
         },
         audio: Some(take(4_800)),
     });
-    app.recording.extra_audio = vec![(extra_id, take(2_400))];
+    app.recording.session.as_mut().unwrap().extra_audio = vec![(extra_id, take(2_400))];
 
     app.poll_loop_wraps();
 
     assert_eq!(
-        app.recording.extra_audio[0].1.pass_frames,
+        app.recording.session.as_ref().unwrap().extra_audio[0]
+            .1
+            .pass_frames,
         vec![2_400],
         "extra take stamps its own loop-pass frame"
     );
@@ -2384,6 +2413,7 @@ fn guard_dont_save_requires_confirmation_before_deleting_a_parked_take() {
     let track_id = app.project.tracks[0].id;
     app.project.name = "Parked take guard".to_owned();
     app.recording.unsaved_takes.push(UnsavedTake {
+        max_frames: None,
         track_id,
         start_tick: 0,
         source: ParkedSamples::File {
@@ -2409,4 +2439,239 @@ fn guard_dont_save_requires_confirmation_before_deleting_a_parked_take() {
     app.apply_project_guard_choice("Discard Take And Changes", 0.2);
     assert!(!path.exists(), "explicit discard deletes the parked take");
     assert_eq!(app.project.name, "Untitled");
+}
+
+#[test]
+fn armed_midi_tracks_record_independent_ports_channels_and_controllers() {
+    let mut app = DawApp::new();
+    let first = app.project.tracks[0].id;
+    let second = app.project.add_track("Pads").unwrap();
+    let third = app.project.add_track("Layer").unwrap();
+    let idle = app.project.add_track("Not armed").unwrap();
+    for (id, port, channel) in [(first, "A", 0), (second, "B", 1), (third, "A", 0)] {
+        let track = app.project.track_mut(id).unwrap();
+        track.armed = true;
+        track.monitor_input = id != second;
+        track.midi_input_port = Some(port.to_owned());
+        track.midi_input_channel = Some(channel);
+    }
+    app.midi.host = None;
+    app.midi.enabled_ports = vec!["A".into(), "B".into()];
+    app.recording.count_in_bars = 0;
+    app.recording.midi_overdub = false;
+    let _engine = crate::edit::tests::attach_engine(&mut app);
+    app.start_recording(0.0);
+    assert!(app.recording.session.as_ref().unwrap().includes(second));
+    set_midi_clock(&mut app, 960);
+    let on = |pitch| LiveMidiEvent::NoteOn {
+        pitch,
+        velocity: 100,
+    };
+    let off = |pitch| LiveMidiEvent::NoteOff { pitch };
+    app.process_recording_batch(
+        &mut [
+            (tagged(0, 0, on(60)), 500_000_000),
+            (tagged(1, 1, on(60)), 550_000_000),
+            (tagged(1, 0, on(87)), 570_000_000),
+            (tagged(1, 1, LiveMidiEvent::PitchBend(123)), 600_000_000),
+            (tagged(0, 0, off(60)), 750_000_000),
+            (tagged(1, 1, off(60)), 900_000_000),
+        ],
+        0.1,
+    );
+    assert!(app.finish_recording_as_edit(0.2));
+    let project = Project::from_json(&app.project.to_json_pretty().unwrap()).unwrap();
+    for id in [first, second, third] {
+        let clip = &project.track(id).unwrap().clips[0];
+        assert_eq!(clip.notes.len(), 1);
+        assert_eq!(clip.notes[0].pitch, 60);
+        assert_eq!(
+            clip.notes[0].duration_ticks,
+            if id == second { 672 } else { 480 }
+        );
+        assert_eq!(clip.control_events.len(), usize::from(id == second));
+    }
+    assert!(project.track(idle).unwrap().clips.is_empty());
+    assert_eq!(app.undo.history.undo_len(), 1);
+    let before = app.undo.history.undo(&app.project).unwrap();
+    assert!(before.tracks.iter().all(|t| t.clips.is_empty()));
+}
+
+#[test]
+fn mixed_pass_uses_matching_routes_and_lands_together_at_punch_out() {
+    use daw_core::TrackInputSource::*;
+    use daw_engine::InputChannelMap::{Mono, StereoPair};
+    let (mut app, keys) = midi_test_app();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mixed.overdaw.json");
+    app.doc.path = Some(path.clone());
+    let mic = app.project.add_track("Mic").unwrap();
+    let pair = app.project.add_track("Line").unwrap();
+    for (id, source) in [(keys, Midi), (mic, AudioMono(1)), (pair, AudioStereo(2))] {
+        let track = app.project.track_mut(id).unwrap();
+        track.armed = true;
+        track.input_source = source;
+        track.monitor_input = true;
+    }
+    assert_eq!(app.live_input_targets(), Some(vec![keys]));
+    assert!(!monitors_live_midi(app.project.track(mic).unwrap()));
+    let (midi, routes) = start_stop::armed_inputs(&app.project, keys);
+    assert_eq!(routes, vec![(mic, Mono(1)), (pair, StereoPair(2))]);
+    assert_eq!(live_input::monitor_routes(&app.project), routes);
+    app.project.track_mut(mic).unwrap().monitor_input = false;
+    assert_eq!(
+        live_input::monitor_routes(&app.project),
+        vec![(pair, StereoPair(2))]
+    );
+    assert_eq!(start_stop::armed_inputs(&app.project, keys).1, routes);
+    assert_eq!(midi.len(), 1);
+    assert_eq!(midi[0].track_id, keys);
+    let raw = [0.0, 0.25, 0.5, -0.75].repeat(24_480);
+    let capture = |name, map| {
+        let mut take = AudioTake {
+            map,
+            sample_rate: 48_000,
+            journal: Some(TakeJournal::start(dir.path(), name, 48_000).unwrap()),
+            ..Default::default()
+        };
+        assert_eq!(apply_drained_raw(&mut take, &raw, 4, 0, 24_480), None);
+        take
+    };
+    let session = app.recording.session.as_mut().unwrap();
+    session.track_id = mic;
+    session.midi = midi;
+    session.audio = Some(capture("Mic", routes[0].1));
+    session
+        .extra_audio
+        .push((pair, capture("Line", routes[1].1)));
+    for id in [mic, pair, keys] {
+        assert_eq!(session.preview_start(id), Some(0));
+    }
+    assert!(session.waveform(keys).is_none());
+    assert_eq!(session.waveform(mic).unwrap().0[0], 0.25);
+    assert_eq!(session.waveform(pair).unwrap().0[0], 0.75);
+    app.recording.offset_ms = 1.0;
+    app.recording.punch_out_tick = Some(960);
+    set_midi_clock(&mut app, 979);
+    app.process_recording_batch(
+        &mut [
+            (
+                tagged(
+                    0,
+                    0,
+                    LiveMidiEvent::NoteOn {
+                        pitch: 67,
+                        velocity: 96,
+                    },
+                ),
+                750_000_000,
+            ),
+            (
+                tagged(
+                    0,
+                    0,
+                    LiveMidiEvent::NoteOn {
+                        pitch: 70,
+                        velocity: 96,
+                    },
+                ),
+                999_000_000,
+            ),
+        ],
+        0.2,
+    );
+    wait_for_recording(&mut app);
+    assert_eq!(app.undo.history.undo_len(), 1);
+    app.project.save_to_file(&path).unwrap();
+    let loaded = Project::load_from_file(&path).unwrap();
+    let clip = &loaded.track(keys).unwrap().clips[0];
+    assert_eq!(clip.notes.len(), 1);
+    assert_eq!(clip.notes[0].end_tick(), 960);
+    for (id, expected) in [(mic, [0.25, 0.25]), (pair, [0.5, -0.75])] {
+        let track = loaded.track(id).unwrap();
+        assert!(track.clips.is_empty());
+        let audio = &track.audio_clips[0];
+        assert_eq!(audio.length_ticks, 960);
+        let samples = read_parked_take(&dir.path().join(&audio.file_path)).unwrap();
+        assert_eq!(samples.len(), 48_000);
+        assert!(
+            samples
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|frame| *frame == expected)
+        );
+    }
+    let before = app.undo.history.undo(&app.project).unwrap();
+    assert!(
+        before
+            .tracks
+            .iter()
+            .all(|t| t.clips.is_empty() && t.audio_clips.is_empty())
+    );
+}
+
+#[test]
+fn local_keyboard_records_armed_layers_even_when_one_monitor_is_off() {
+    let mut app = DawApp::new();
+    let first = app.project.tracks[0].id;
+    let second = app.project.add_track("Quiet layer").unwrap();
+    set_track_armed(&mut app.project, first, true);
+    set_track_armed(&mut app.project, second, true);
+    app.project.track_mut(second).unwrap().monitor_input = false;
+    app.recording.count_in_bars = 0;
+    app.recording.midi_overdub = false;
+    let _engine = crate::edit::tests::attach_engine(&mut app);
+    app.start_recording(0.0);
+    assert_eq!(app.live_input_targets(), Some(vec![first]));
+    app.transport.playhead_tick = 120;
+    app.record_note_on(65, 90, 0);
+    app.transport.playhead_tick = 480;
+    app.record_note_off(65, 0);
+    assert!(app.finish_recording_as_edit(0.2));
+    for id in [first, second] {
+        let note = &app.project.track(id).unwrap().clips[0].notes[0];
+        assert_eq!(
+            (note.pitch, note.start_tick, note.duration_ticks),
+            (65, 120, 360)
+        );
+    }
+}
+
+#[test]
+fn parked_punch_retry_does_not_adopt_untrimmed_journal() {
+    let mut app = DawApp::new();
+    let dir = tempfile::tempdir().unwrap();
+    app.doc.path = Some(dir.path().join("song.json"));
+    let id = app.project.tracks[0].id;
+    let take = AudioTake {
+        journal: Some(TakeJournal::start(dir.path(), "late", 44_100).unwrap()),
+        sample_rate: 44_100,
+        samples: vec![0.25; 46000],
+        ..Default::default()
+    };
+    let stopped = StoppedTake {
+        track_id: id,
+        audio: take,
+        pass_frames: Vec::new(),
+        destination: None,
+    };
+    let settings = FinalizeSettings {
+        start_tick: 0,
+        offset_ms: 0.0,
+        loop_span: None,
+        input_counters: None,
+        project_path: None,
+        max_frames: Some(22050),
+    };
+    let result = finalize_take(stopped, &settings, true).unwrap();
+    assert!(
+        app.try_commit_parked_take(result.take, None, false, 0.0)
+            .is_ok()
+    );
+    let clip = &app.project.track(id).unwrap().audio_clips[0];
+    assert_eq!(
+        hound::WavReader::open(&clip.file_path).unwrap().duration(),
+        22_050
+    );
 }

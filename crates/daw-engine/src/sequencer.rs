@@ -1759,8 +1759,8 @@ mod tests {
 
     #[test]
     fn chase_covers_tracks_beyond_sixteen() {
-        // Regression test (audit #6 / test #2): MAX_TRACKS is 64 now; the
-        // chase seen-set and scratch must cover track 25 accurately.
+        // Regression test (audit #6 / test #2): the chase seen-set and
+        // scratch must cover track 25 accurately (MAX_TRACKS is 128).
         let mut control_events = Vec::new();
         for track in 1..=25_u64 {
             control_events.push(ControlEvent {

@@ -672,6 +672,7 @@ impl DawApp {
                 && let Some(probe_key) =
                     crate::plugin_probe::probe_key(&cfg.bundle_path, &cfg.plugin_id)
             {
+                let probe_key = format!("{}|isolated={}", probe_key, cfg.isolated);
                 use crate::plugin_probe::Gate;
                 match self.clap.probes.gate(&probe_key) {
                     Gate::Mount => {}
@@ -679,6 +680,7 @@ impl DawApp {
                         self.clap.probes.start(
                             &probe_key,
                             crate::plugin_worker::ProbeJob {
+                                isolated: cfg.isolated,
                                 bundle_path: cfg.bundle_path.clone(),
                                 plugin_id: cfg.plugin_id.clone(),
                                 plugin_name: cfg.plugin_name.clone(),
@@ -733,18 +735,24 @@ impl DawApp {
                 }
             };
             let state_opt = (!expanded.is_empty()).then_some(expanded.as_slice());
-            match LoadedClapPlugin::load_from_path(
-                Path::new(&cfg.bundle_path),
-                &cfg.plugin_id,
-                &cfg.plugin_name,
+            match LoadedClapPlugin::load_configured(
+                cfg,
                 role,
                 sample_rate,
                 MAX_BLOCK_FRAMES,
                 state_opt,
+                Some(
+                    self.latest_telemetry
+                        .map(|s| s.block_frames)
+                        .filter(|&n| n > 0)
+                        .or(self.audio.requested_output.buffer)
+                        .unwrap_or(512) as usize,
+                ),
             ) {
                 Ok((mut loaded, mut node)) => {
                     node.set_bypassed(cfg.bypassed);
                     if cfg.isolated
+                        && !node.is_isolated()
                         && let Err(msg) = isolate_node_with(
                             &mut node,
                             &cfg.bundle_path,

@@ -3,6 +3,42 @@
 use super::*;
 
 impl LoadedClapPlugin {
+    /// Use the same format and isolation policy on tracks, buses and the master.
+    /// Only an offline worker may use the synchronous endpoint.
+    pub fn load_configured(
+        cfg: &daw_core::ClapPluginConfig,
+        role: ClapPluginRole,
+        sample_rate: u32,
+        max_frames: usize,
+        state: Option<&[u8]>,
+        live_buffer: Option<usize>,
+    ) -> Result<(Self, Box<ClapAudioNode>), ClapHostError> {
+        let path = Path::new(&cfg.bundle_path);
+        #[cfg(plugin_bridge)]
+        if requires_plugin_bridge(path) || (cfg.isolated && !is_builtin_bundle(path)) {
+            return bridge::load(
+                path,
+                &cfg.plugin_id,
+                role,
+                sample_rate,
+                max_frames,
+                state,
+                live_buffer,
+            );
+        }
+        #[cfg(not(plugin_bridge))]
+        let _ = live_buffer;
+        Self::load_from_path(
+            path,
+            &cfg.plugin_id,
+            &cfg.plugin_name,
+            role,
+            sample_rate,
+            max_frames,
+            state,
+        )
+    }
+
     /// Loads a `.clap` bundle from disk, restores optional state bytes, activates audio
     /// processing at `sample_rate`, and returns `(LoadedClapPlugin, Box<ClapAudioNode>)`.
     pub fn load_from_path(
@@ -14,6 +50,18 @@ impl LoadedClapPlugin {
         max_frames: usize,
         initial_state: Option<&[u8]>,
     ) -> Result<(Self, Box<ClapAudioNode>), ClapHostError> {
+        #[cfg(plugin_bridge)]
+        if requires_plugin_bridge(path) {
+            return bridge::load(
+                path,
+                plugin_id,
+                role,
+                sample_rate,
+                max_frames,
+                initial_state,
+                Some(512),
+            );
+        }
         if is_builtin_bundle(path) {
             return Self::load_from_entry(
                 &builtin_entry()?,
@@ -125,7 +173,7 @@ impl LoadedClapPlugin {
             plugin_id: trimmed_id.to_owned(),
             plugin_name: resolved_name,
             role,
-            instance,
+            instance: MainInstance::Local(instance),
             has_sidechain: node.has_sidechain(),
             gui_open: false,
             dirty: false,
@@ -162,7 +210,12 @@ impl LoadedClapPlugin {
     /// The shadow instance can outlive a crashed child. It must never
     /// stand in for the child when writing a project or user preset.
     pub fn child_exited(&self) -> bool {
-        self.instance.access_shared_handler(|h| {
+        let local = match &self.instance {
+            MainInstance::Local(local) => local,
+            #[cfg(plugin_bridge)]
+            MainInstance::Remote(remote) => return remote.failed(),
+        };
+        local.access_shared_handler(|h| {
             h.child_state()
                 .as_ref()
                 .is_some_and(crate::child_host::ChildState::crashed)
@@ -173,10 +226,12 @@ impl LoadedClapPlugin {
     /// otherwise a snapshot of its parameter values (see [`PARAM_SNAPSHOT_MAGIC`]), empty
     /// when it has neither extension.
     pub fn save_state(&mut self) -> Result<Vec<u8>, ClapHostError> {
-        if let Some(child) = self
-            .instance
-            .access_shared_handler(OverDawSharedHandler::child_state)
-        {
+        let local = match &mut self.instance {
+            MainInstance::Local(local) => local,
+            #[cfg(plugin_bridge)]
+            MainInstance::Remote(remote) => return remote.save(),
+        };
+        if let Some(child) = local.access_shared_handler(OverDawSharedHandler::child_state) {
             let state = child.save(std::time::Duration::from_millis(250)).ok_or_else(|| {
                 ClapHostError::State(if child.crashed() {
                     "isolated plug-in exited or stopped responding. Reload the last captured state".to_owned()
@@ -186,18 +241,16 @@ impl LoadedClapPlugin {
             })?;
             // Refresh generic editor readback from the authoritative child.
             if !state.is_empty() {
-                let _ = try_load_instance_state(&mut self.instance, &state);
+                let _ = try_load_instance_state(local, &state);
             }
             return Ok(state);
         }
-        let Some(state_ext) = self
-            .instance
-            .access_shared_handler(|h| h.state.get().copied().flatten())
+        let Some(state_ext) = local.access_shared_handler(|h| h.state.get().copied().flatten())
         else {
-            return Ok(snapshot_param_values(&mut self.instance));
+            return Ok(snapshot_param_values(local));
         };
         let mut buf = Vec::new();
-        let handle = self.instance.plugin_handle();
+        let handle = local.plugin_handle();
         state_ext
             .save(&handle, &mut buf)
             .map_err(|err| ClapHostError::State(err.to_string()))?;
@@ -210,36 +263,48 @@ impl LoadedClapPlugin {
     /// instance is inactive; on an active instance this fails, so the caller reloads the
     /// plug-in with the blob as its initial state.
     pub fn load_state(&mut self, blob: &[u8]) -> Result<(), ClapHostError> {
+        let local = match &mut self.instance {
+            MainInstance::Local(local) => local,
+            #[cfg(plugin_bridge)]
+            MainInstance::Remote(remote) => return remote.restore(blob),
+        };
         // Preset/undo changes must remount both halves together. Updating
         // just the shadow would leave the audible child on the old preset.
-        if self
-            .instance
-            .access_shared_handler(|h| h.child_state().is_some())
-        {
+        if local.access_shared_handler(|h| h.child_state().is_some()) {
             return Err(ClapHostError::State(
                 "reload the isolated instance".to_owned(),
             ));
         }
-        try_load_instance_state(&mut self.instance, blob)
+        try_load_instance_state(local, blob)
     }
 
     /// Timers may run even without a visible editor. Wake the idle UI for
     /// the next deadline without making every plugin poll continuously.
     pub fn next_timer(&self) -> Option<std::time::Instant> {
-        self.instance
-            .access_handler(|h| h.timers.borrow().iter().map(|t| t.2).min())
+        let local = match &self.instance {
+            MainInstance::Local(local) => local,
+            #[cfg(plugin_bridge)]
+            MainInstance::Remote(_) => return None,
+        };
+        local.access_handler(|h| h.timers.borrow().iter().map(|t| t.2).min())
     }
 
     /// Dispatches any pending main-thread callbacks requested by the plugin.
     pub fn poll_main_thread(&mut self) {
+        let local = match &mut self.instance {
+            MainInstance::Local(local) => local,
+            #[cfg(plugin_bridge)]
+            MainInstance::Remote(remote) => {
+                return {
+                    remote.poll();
+                };
+            }
+        };
         // Release handler borrows before entering plugin code. A callback can
         // unregister itself or another pending timer.
-        if let Some(timer) = self
-            .instance
-            .access_shared_handler(|h| h.timer.get().copied().flatten())
-        {
+        if let Some(timer) = local.access_shared_handler(|h| h.timer.get().copied().flatten()) {
             let now = std::time::Instant::now();
-            let due = self.instance.access_handler(|h| {
+            let due = local.access_handler(|h| {
                 h.timers
                     .borrow()
                     .iter()
@@ -248,7 +313,7 @@ impl LoadedClapPlugin {
                     .collect::<Vec<_>>()
             });
             for id in due {
-                if self.instance.access_handler(|h| {
+                if local.access_handler(|h| {
                     let mut timers = h.timers.borrow_mut();
                     let Some(t) = timers.iter_mut().find(|t| t.0 == id) else {
                         return false;
@@ -256,27 +321,34 @@ impl LoadedClapPlugin {
                     t.2 = now + t.1;
                     true
                 }) {
-                    timer.on_timer(&self.instance.plugin_handle(), id);
+                    timer.on_timer(&local.plugin_handle(), id);
                 }
             }
         }
-        let needs_callback = self
-            .instance
-            .access_shared_handler(OverDawSharedHandler::take_callback_requested);
+        let needs_callback =
+            local.access_shared_handler(OverDawSharedHandler::take_callback_requested);
         if needs_callback {
-            self.instance.call_on_main_thread_callback();
+            local.call_on_main_thread_callback();
         }
     }
 
-    pub fn take_params_rescan(&self) -> bool {
-        self.instance
-            .access_handler(|h| h.params_rescan_flags.swap(0, Ordering::AcqRel) != 0)
+    pub fn take_params_rescan(&mut self) -> bool {
+        let local = match &mut self.instance {
+            MainInstance::Local(local) => local,
+            #[cfg(plugin_bridge)]
+            MainInstance::Remote(remote) => return remote.take_rescan(),
+        };
+        local.access_handler(|h| h.params_rescan_flags.swap(0, Ordering::AcqRel) != 0)
     }
 
     pub fn take_restart_requested(&self) -> bool {
-        self.instance
-            .access_shared_handler(OverDawSharedHandler::take_restart_requested)
-            | self.instance.access_handler(|handler| {
+        let local = match &self.instance {
+            MainInstance::Local(local) => local,
+            #[cfg(plugin_bridge)]
+            MainInstance::Remote(_) => return false,
+        };
+        local.access_shared_handler(OverDawSharedHandler::take_restart_requested)
+            | local.access_handler(|handler| {
                 // A new latency only takes effect on re-activation, which a restart does.
                 handler.ports_rescan_requested.swap(false, Ordering::AcqRel)
                     | handler.latency_changed.swap(false, Ordering::AcqRel)
@@ -284,11 +356,13 @@ impl LoadedClapPlugin {
     }
 
     fn take_state_dirty(&self) -> bool {
-        self.instance
-            .access_handler(|handler| handler.take_state_dirty())
-            | self
-                .instance
-                .access_shared_handler(|h| h.params_applied.swap(false, Ordering::AcqRel))
+        let local = match &self.instance {
+            MainInstance::Local(local) => local,
+            #[cfg(plugin_bridge)]
+            MainInstance::Remote(remote) => return remote.take_dirty(),
+        };
+        local.access_handler(|handler| handler.take_state_dirty())
+            | local.access_shared_handler(|h| h.params_applied.swap(false, Ordering::AcqRel))
     }
 
     /// Folds pending dirty notifications into the sticky flag and returns it.
@@ -313,10 +387,7 @@ impl LoadedClapPlugin {
         }
         // A partial quantum is normal during playback. Delay background
         // capture until the child confirms it, but reject forced saves.
-        if self.instance.access_shared_handler(|h| {
-            h.child_state()
-                .is_some_and(|child| !child.crashed() && child.edit_pending())
-        }) {
+        if self.edit_pending() {
             return None;
         }
         let result = self.save_state();
@@ -324,6 +395,18 @@ impl LoadedClapPlugin {
             self.dirty = false;
         }
         Some(result)
+    }
+
+    fn edit_pending(&self) -> bool {
+        let local = match &self.instance {
+            MainInstance::Local(local) => local,
+            #[cfg(plugin_bridge)]
+            MainInstance::Remote(remote) => return remote.pending(),
+        };
+        local.access_shared_handler(|h| {
+            h.child_state()
+                .is_some_and(|child| !child.crashed() && child.edit_pending())
+        })
     }
 
     /// Unconditionally saves state and clears the dirty flag (forced snapshots).
@@ -342,8 +425,17 @@ impl LoadedClapPlugin {
         sample_rate: u32,
         max_frames: usize,
     ) -> Result<Box<ClapAudioNode>, ClapHostError> {
+        let local = match &mut self.instance {
+            MainInstance::Local(local) => local,
+            #[cfg(plugin_bridge)]
+            MainInstance::Remote(_) => {
+                return Err(ClapHostError::ActivationFailed(
+                    "reload the isolated plug-in".into(),
+                ));
+            }
+        };
         let node = ClapAudioNode::activate_from_instance(
-            &mut self.instance,
+            local,
             self.role,
             self.plugin_id.clone(),
             self.plugin_name.clone(),
@@ -355,16 +447,18 @@ impl LoadedClapPlugin {
         Ok(Box::new(node))
     }
 
-    fn floating_gui(&mut self) -> Option<(PluginGui, GuiConfiguration<'static>)> {
+    fn floating_gui(
+        local: &mut PluginInstance<OverDawClapHost>,
+    ) -> Option<(PluginGui, GuiConfiguration<'static>)> {
         // The native window would edit only the inactive shadow. Keep
         // isolated edits on the generic controls that reach child audio.
-        let gui = self.instance.access_shared_handler(|h| {
+        let gui = local.access_shared_handler(|h| {
             if h.child_state().is_some() {
                 return None;
             }
             h.gui.get().copied().flatten()
         })?;
-        let handle = self.instance.plugin_handle();
+        let handle = local.plugin_handle();
         floating_api_candidates()
             .into_iter()
             .flatten()
@@ -379,7 +473,12 @@ impl LoadedClapPlugin {
     /// Whether the plug-in can open its own floating editor window.
     #[must_use]
     pub fn has_editor(&mut self) -> bool {
-        self.floating_gui().is_some()
+        let local = match &mut self.instance {
+            MainInstance::Local(local) => local,
+            #[cfg(plugin_bridge)]
+            MainInstance::Remote(remote) => return remote.has_editor,
+        };
+        Self::floating_gui(local).is_some()
     }
 
     /// Whether the plug-in's own editor window is open.
@@ -390,14 +489,24 @@ impl LoadedClapPlugin {
 
     /// Opens (or re-shows) the plug-in's own floating editor window titled `title`.
     pub fn open_editor(&mut self, title: &str) -> Result<(), ClapHostError> {
+        let local = match &mut self.instance {
+            MainInstance::Local(local) => local,
+            #[cfg(plugin_bridge)]
+            MainInstance::Remote(remote) => {
+                return {
+                    remote.open()?;
+                    self.gui_open = true;
+                    Ok(())
+                };
+            }
+        };
         let unsupported =
             || ClapHostError::Editor("this plug-in has no floating editor window".to_owned());
-        let (gui, configuration) = self.floating_gui().ok_or_else(unsupported)?;
+        let (gui, configuration) = Self::floating_gui(local).ok_or_else(unsupported)?;
         if !self.gui_open {
-            self.instance
-                .access_shared_handler(|h| h.clear_gui_requests());
+            local.access_shared_handler(|h| h.clear_gui_requests());
         }
-        let handle = self.instance.plugin_handle();
+        let handle = local.plugin_handle();
         if !self.gui_open {
             gui.create(&handle, configuration)
                 .map_err(|err| ClapHostError::Editor(format!("could not create it: {err}")))?;
@@ -412,6 +521,19 @@ impl LoadedClapPlugin {
 
     /// Hides and destroys the plug-in's editor window if it is open.
     pub fn close_editor(&mut self) {
+        let local = match &mut self.instance {
+            MainInstance::Local(local) => local,
+            #[cfg(plugin_bridge)]
+            MainInstance::Remote(remote) => {
+                return {
+                    if self.gui_open {
+                        remote.close();
+                        self.gui_open = false;
+                        self.dirty = true;
+                    }
+                };
+            }
+        };
         if !self.gui_open {
             return;
         }
@@ -420,13 +542,9 @@ impl LoadedClapPlugin {
         // window is the last chance to snapshot it. Keep the sticky dirty
         // flag set so `save_state_if_dirty` reads the plug-in again.
         self.dirty = true;
-        self.instance
-            .access_shared_handler(|h| h.clear_gui_requests());
-        if let Some(gui) = self
-            .instance
-            .access_shared_handler(|h| h.gui.get().copied().flatten())
-        {
-            let handle = self.instance.plugin_handle();
+        local.access_shared_handler(|h| h.clear_gui_requests());
+        if let Some(gui) = local.access_shared_handler(|h| h.gui.get().copied().flatten()) {
+            let handle = local.plugin_handle();
             let _ = gui.hide(&handle);
             gui.destroy(&handle);
         }
@@ -434,23 +552,32 @@ impl LoadedClapPlugin {
 
     /// Handles show/hide/close requests from the plug-in's editor. Call on the main thread.
     pub fn poll_editor(&mut self) {
+        let local = match &mut self.instance {
+            MainInstance::Local(local) => local,
+            #[cfg(plugin_bridge)]
+            MainInstance::Remote(remote) => {
+                return {
+                    if self.gui_open && !remote.editor_open() {
+                        self.gui_open = false;
+                        self.dirty = true;
+                    }
+                };
+            }
+        };
         if !self.gui_open {
             return;
         }
-        let (closed, show, hide) = self.instance.access_shared_handler(|h| {
+        let (closed, show, hide) = local.access_shared_handler(|h| {
             (
                 h.gui_closed.swap(false, Ordering::AcqRel),
                 h.gui_show_requested.swap(false, Ordering::AcqRel),
                 h.gui_hide_requested.swap(false, Ordering::AcqRel),
             )
         });
-        let Some(gui) = self
-            .instance
-            .access_shared_handler(|h| h.gui.get().copied().flatten())
-        else {
+        let Some(gui) = local.access_shared_handler(|h| h.gui.get().copied().flatten()) else {
             return;
         };
-        let handle = self.instance.plugin_handle();
+        let handle = local.plugin_handle();
         if closed {
             // The user closed the floating window: release the editor's
             // resources, but keep a dirty flag so silent GUI state edits are
@@ -468,13 +595,16 @@ impl LoadedClapPlugin {
     /// Returns the number of exposed CLAP parameters if the `params` extension is implemented.
     #[must_use]
     pub fn param_count(&mut self) -> u32 {
-        let Some(params_ext) = self
-            .instance
-            .access_shared_handler(|h| h.params.get().copied().flatten())
+        let local = match &mut self.instance {
+            MainInstance::Local(local) => local,
+            #[cfg(plugin_bridge)]
+            MainInstance::Remote(remote) => return remote.params.len() as u32,
+        };
+        let Some(params_ext) = local.access_shared_handler(|h| h.params.get().copied().flatten())
         else {
             return 0;
         };
-        let handle = self.instance.plugin_handle();
+        let handle = local.plugin_handle();
         params_ext.count(&handle)
     }
 
@@ -482,10 +612,13 @@ impl LoadedClapPlugin {
     /// (`METER_PARAM_ID`): gain-reduction dB for dynamics, voice bitmask
     /// for drums (returned as an exact f32). `None` for plug-ins without it.
     pub fn read_builtin_meter(&mut self) -> Option<f32> {
-        let params_ext = self
-            .instance
-            .access_shared_handler(|h| h.params.get().copied().flatten())?;
-        let handle = self.instance.plugin_handle();
+        let local = match &mut self.instance {
+            MainInstance::Local(local) => local,
+            #[cfg(plugin_bridge)]
+            MainInstance::Remote(_) => return None,
+        };
+        let params_ext = local.access_shared_handler(|h| h.params.get().copied().flatten())?;
+        let handle = local.plugin_handle();
         params_ext
             .get_value(&handle, ClapId::new(daw_plugins::METER_PARAM_ID))
             .map(|value| value as f32)
@@ -494,13 +627,16 @@ impl LoadedClapPlugin {
     /// Lists all exposed CLAP parameters and their current values/formatted labels.
     #[must_use]
     pub fn list_params(&mut self) -> Vec<ClapParamInfo> {
-        let Some(params_ext) = self
-            .instance
-            .access_shared_handler(|h| h.params.get().copied().flatten())
+        let local = match &mut self.instance {
+            MainInstance::Local(local) => local,
+            #[cfg(plugin_bridge)]
+            MainInstance::Remote(remote) => return remote.list_params(),
+        };
+        let Some(params_ext) = local.access_shared_handler(|h| h.params.get().copied().flatten())
         else {
             return Vec::new();
         };
-        let handle = self.instance.plugin_handle();
+        let handle = local.plugin_handle();
         // A buggy/malformed plug-in can report an absurd count: clamp it
         // before allocating (the unclamped capacity overflow panicked).
         let count = params_ext.count(&handle).min(MAX_PARAM_COUNT);
@@ -558,11 +694,14 @@ impl LoadedClapPlugin {
     /// Formats a parameter value using the plugin's `params.value_to_text` if available.
     #[must_use]
     pub fn format_param_value(&mut self, param_id: u32, value: f64) -> Option<String> {
-        let params_ext = self
-            .instance
-            .access_shared_handler(|h| h.params.get().copied().flatten())?;
+        let local = match &mut self.instance {
+            MainInstance::Local(local) => local,
+            #[cfg(plugin_bridge)]
+            MainInstance::Remote(remote) => return remote.format(param_id, value),
+        };
+        let params_ext = local.access_shared_handler(|h| h.params.get().copied().flatten())?;
         let clap_id = ClapId::new(param_id);
-        let handle = self.instance.plugin_handle();
+        let handle = local.plugin_handle();
         let mut text_buf = [0_u8; 128];
         params_ext
             .value_to_text(&handle, clap_id, value, &mut text_buf)
@@ -572,11 +711,17 @@ impl LoadedClapPlugin {
 
     /// Safely stops and deactivates a returned [`ClapAudioNode`] associated with this instance.
     pub fn deactivate_node(&mut self, node: Box<ClapAudioNode>) {
+        let local = match &mut self.instance {
+            MainInstance::Local(local) => local,
+            #[cfg(plugin_bridge)]
+            MainInstance::Remote(_) => return,
+        };
         if node.is_isolated() {
-            self.instance
-                .access_shared_handler(OverDawSharedHandler::clear_child_state);
+            local.access_shared_handler(OverDawSharedHandler::clear_child_state);
         }
-        let stopped = node.into_stopped();
-        self.instance.deactivate(stopped);
+        let Some(stopped) = node.into_stopped() else {
+            return;
+        };
+        local.deactivate(stopped);
     }
 }

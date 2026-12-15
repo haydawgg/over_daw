@@ -18,8 +18,8 @@ impl AudioEngine {
                     self.mixer.note_off(track_id, pitch, NoteSource::Live, None);
                 }
                 Command::AllNotesOff => {
-                    self.midi_held.fill([0; MIDI_SOURCES]);
-                    self.live_damper.fill(0);
+                    self.midi_held.fill([SlotMask::EMPTY; MIDI_SOURCES]);
+                    self.live_damper.fill(SlotMask::EMPTY);
                     self.mixer.all_notes_off();
                 }
                 Command::SetPlaying(playing) => {
@@ -121,9 +121,11 @@ impl AudioEngine {
                     track_id,
                     kind,
                     output_bus,
+                    hardware_output,
                     sends,
                 } => {
-                    self.mixer.set_routing(track_id, kind, output_bus, *sends);
+                    self.mixer
+                        .set_routing(track_id, kind, output_bus, hardware_output, *sends);
                     self.retire_garbage(Garbage::Sends(sends));
                 }
                 Command::RemoveTrack { track_id } => {
@@ -436,7 +438,16 @@ impl AudioEngine {
                     }
                 }
                 ClapTrackCommand::SetMonitorTrack { track_id } => {
-                    self.mixer.monitor_track = track_id
+                    for slot in &mut self.mixer.channels {
+                        slot.monitor_map =
+                            (slot.in_use && slot.track_id == track_id && track_id != 0)
+                                .then_some(crate::InputChannelMap::default());
+                    }
+                }
+                ClapTrackCommand::SetMonitorRoute { track_id, map } => {
+                    if let Some(slot) = self.mixer.find_slot_mut(track_id) {
+                        slot.monitor_map = map;
+                    }
                 }
             }
         }

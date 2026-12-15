@@ -237,7 +237,7 @@ impl NoteSink for TrackMixer {
             audio_ctx,
             transport: audio_ctx.map(|ctx| transport_event(ctx, &self.signature)),
             solo_mask,
-            any_solo: solo_mask != 0,
+            any_solo: !solo_mask.is_empty(),
             coeff: self.gain_smooth_coeff,
             max_latency: paths.master as usize,
             paths,

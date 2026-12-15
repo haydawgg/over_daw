@@ -538,11 +538,12 @@ impl DawApp {
                     return false;
                 }
                 if let Some(track) = self.project.track(*track_id) {
-                    let (kind, output_bus, sends) = track.routing();
+                    let (kind, output_bus, hardware_output, sends) = track.routing();
                     self.send_command(daw_core::Command::SetTrackRouting {
                         track_id: *track_id,
                         kind,
                         output_bus,
+                        hardware_output,
                         sends: Box::new(sends),
                     });
                 }

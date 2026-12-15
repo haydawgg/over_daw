@@ -29,6 +29,7 @@ impl Project {
             legacy_clap_effect: None,
             kind: TrackKind::Instrument,
             output_bus: None,
+            hardware_output: None,
             sends: Vec::new(),
             send_automation: Vec::new(),
             color: Some(color),

@@ -300,7 +300,12 @@ impl DawApp {
                     // Takes land beside the (unsaved) project path, not in the data directory.
                     self.doc.path = Some(std::path::PathBuf::from(dir).join("Capture.json"));
                 }
-                self.recording.record_audio = true;
+                if let Ok(id) =
+                    crate::recording::recording_target(&self.project, self.active_track_id())
+                {
+                    self.project.track_mut(id).unwrap().input_source =
+                        crate::recording::audio_source(self.recording.input_channel_map);
+                }
                 // The live take also exercises monitoring (this scenario's input is usually silent).
                 self.recording.monitor_audio = scenario == Scenario::Recording;
                 self.recording.count_in_bars = 0;

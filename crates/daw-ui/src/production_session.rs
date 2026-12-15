@@ -20,7 +20,6 @@ fn lanterns_production_session() {
     app.project.tempo_points.clear();
     app.project.resize_clip(lead, clip, 4 * BAR);
     let _engine = crate::edit::tests::attach_engine(&mut app);
-    app.recording.record_audio = false;
     app.recording.count_in_bars = 0;
     app.recording.midi_overdub = true;
     app.start_recording(0.);

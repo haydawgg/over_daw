@@ -103,12 +103,7 @@ impl DawApp {
             self.set_status("A track render is already running", true, ui_time);
             return false;
         }
-        if self
-            .recording
-            .session
-            .as_ref()
-            .is_some_and(|session| session.track_id == track_id)
-        {
+        if self.recording.protects_track(track_id) {
             self.set_status("Stop recording before rendering this track", true, ui_time);
             return false;
         }
@@ -185,11 +180,7 @@ impl DawApp {
             })
             || self.project.tempo_map() != job.tempo
             || self.project.signature_map() != job.signature
-            || self
-                .recording
-                .session
-                .as_ref()
-                .is_some_and(|session| session.track_id == track_id)
+            || self.recording.protects_track(track_id)
         {
             self.set_status(
                 "The track changed during rendering. Render it again.",

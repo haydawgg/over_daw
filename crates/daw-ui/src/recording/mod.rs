@@ -133,9 +133,6 @@ enum RecordPhase {
     },
     Recording {
         start_tick: u64,
-        active_notes: HashMap<(MidiSource, u8), (u64, u8)>,
-        notes: Vec<MidiNote>,
-        control_events: Vec<MidiControlPoint>,
         /// Loop length in ticks when loop recording is armed (0 = off).
         loop_len_ticks: u64,
         /// Completed loop wraps seen via timestamps (cumulative tick base).
@@ -151,13 +148,66 @@ enum RecordPhase {
 pub(super) struct RecordSession {
     pub(super) track_id: u64,
     phase: RecordPhase,
-    /// Set when recording the audio input instead of MIDI.
+    /// First audio take, if present, belongs to track_id.
     audio: Option<AudioTake>,
+    extra_audio: Vec<(u64, AudioTake)>,
+    midi: Vec<MidiRecording>,
+}
+
+impl RecordSession {
+    pub(crate) fn includes(&self, id: u64) -> bool {
+        self.track_id == id
+            || self.extra_audio.iter().any(|(tid, _)| *tid == id)
+            || self.midi.iter().any(|take| take.track_id == id)
+    }
+
+    pub(crate) fn preview_start(&self, id: u64) -> Option<u64> {
+        match self.phase {
+            RecordPhase::Recording { start_tick, .. } if self.includes(id) => Some(start_tick),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn waveform(&self, id: u64) -> Option<(&[f32], u32)> {
+        let take = if self.track_id == id {
+            self.audio.as_ref()?
+        } else {
+            &self.extra_audio.iter().find(|(tid, _)| *tid == id)?.1
+        };
+        Some((&take.peaks_done, take.sample_rate))
+    }
+
+    fn source(&self) -> &'static str {
+        match (self.audio.is_some(), self.midi.is_empty()) {
+            (true, false) => "audio and MIDI",
+            (true, true) => "audio",
+            _ => "MIDI",
+        }
+    }
+}
+
+#[derive(Default)]
+struct MidiRecording {
+    track_id: u64,
+    active_notes: HashMap<(MidiSource, u8), (u64, u8)>,
+    notes: Vec<MidiNote>,
+    control_events: Vec<MidiControlPoint>,
+}
+
+#[derive(Default)]
+struct StoppedMidi {
+    tracks: Vec<MidiRecording>,
+    start_tick: u64,
+    loop_len_ticks: u64,
+    rel_end: u64,
+    punch_limit: Option<u64>,
+    overdub: bool,
 }
 
 /// Audio captured from the input while recording.
 #[derive(Default)]
 struct AudioTake {
+    map: daw_engine::InputChannelMap,
     /// Interleaved stereo tail not yet accepted by the journal writer.
     /// Under normal journalling this stays bounded (the writer queue);
     /// without a journal it retains the whole take (tests/fallback).
@@ -223,11 +273,6 @@ impl AudioTake {
         self.started = elapsed > 0;
     }
 
-    /// Drains completed live-waveform buckets.
-    fn take_peaks(&mut self) -> Vec<f32> {
-        std::mem::take(&mut self.peaks_done)
-    }
-
     /// Appends silence for frames dropped since the last drain.
     fn pad_dropped(&mut self, dropped: u64) {
         let gap = dropped.saturating_sub(self.dropped_seen);
@@ -278,22 +323,17 @@ fn start_journal(track_name: &str, sample_rate: u32) -> (Option<TakeJournal>, Op
     }
 }
 
-/// Applies one raw input drain to a take at finish time: demuxes by the
-/// take's channel map, appending + silence-padding a started take, or
-/// keeping only the elapsed tail of a not-yet-started one (mirrors the
-/// capture poll's apply step). Used to distribute the residual ring
-/// buffer (frames since the last poll) into the primary and every extra
-/// take before any of them is finished.
+/// Capture polls and the stop-time residual drain use the same channel
+/// selection, first-frame trim and dropout padding for each armed take.
 fn apply_drained_raw(
     take: &mut AudioTake,
     raw: &[f32],
     raw_channels: usize,
-    map: daw_engine::InputChannelMap,
     dropped: u64,
     elapsed_frames: u64,
-) {
+) -> Option<String> {
     let mut fresh = Vec::new();
-    daw_engine::demux_interleaved(raw, raw_channels, map, &mut fresh);
+    daw_engine::demux_interleaved(raw, raw_channels, take.map, &mut fresh);
     if take.started {
         take.append_interleaved(&fresh);
         take.pad_dropped(dropped);
@@ -301,11 +341,7 @@ fn apply_drained_raw(
         take.append_first_drain(&fresh, elapsed_frames);
         take.dropped_seen = dropped;
     }
-    // Residual-drain path has no status surface; re-queue any failure
-    // so the next live sync surfaces it.
-    if let Some(error) = take.sync_journal() {
-        take.journal_error = Some(error);
-    }
+    take.sync_journal()
 }
 
 /// Where a parked take's audio lives. A take that reached the journal is
@@ -373,6 +409,7 @@ impl ParkedSamples {
 /// already gone (transport is unlocked); the take waits here until it is
 /// retried, saved to a chosen path, or discarded.
 pub(super) struct UnsavedTake {
+    max_frames: Option<usize>,
     track_id: u64,
     start_tick: u64,
     /// Interleaved stereo audio and its location (memory or finished WAV).
@@ -401,6 +438,8 @@ struct RecordingDestination {
 
 #[derive(Clone)]
 struct FinalizeSettings {
+    /// Exclusive punch boundary in input frames, after latency correction.
+    max_frames: Option<usize>,
     start_tick: u64,
     offset_ms: f32,
     loop_span: Option<(u64, u64)>,
@@ -423,6 +462,7 @@ struct FinalizedTake {
 
 struct RecordingFinalization {
     generation: u64,
+    midi: StoppedMidi,
     finished: mpsc::Receiver<Vec<FinalizedTake>>,
 }
 
@@ -481,9 +521,6 @@ pub(crate) struct RecordingState {
     pending_punch: Option<(u64, Option<u64>)>,
     /// Tick where an in-progress punch recording stops automatically.
     punch_out_tick: Option<u64>,
-    /// Additional armed audio tracks captured alongside the primary take.
-    extra_audio: Vec<(u64, AudioTake)>,
-    pub(crate) record_audio: bool,
     /// MIDI takes merge into an existing overlapping clip (overdub) instead of a new clip.
     pub(crate) midi_overdub: bool,
     pub(crate) input_device: Option<String>,
@@ -498,8 +535,7 @@ pub(crate) struct RecordingState {
     pub(crate) input_testing: bool,
     /// Hear the input through the armed track (not saved: it can feed back on speakers).
     pub(crate) monitor_audio: bool,
-    /// Track the engine was last told to monitor on (`u64::MAX` = resend).
-    pub(crate) monitor_sent_track: u64,
+    monitor_routes: Vec<(u64, daw_engine::InputChannelMap)>,
     /// Smoothed input peak for the status-bar meter.
     pub(crate) input_level: f32,
     pub(crate) available_inputs: Vec<daw_engine::OutputDeviceInfo>,
@@ -521,6 +557,16 @@ pub(crate) struct RecordingState {
 }
 
 impl RecordingState {
+    pub(crate) fn protects_track(&self, id: u64) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.includes(id))
+            || self
+                .finalization
+                .as_ref()
+                .is_some_and(|job| job.midi.tracks.iter().any(|take| take.track_id == id))
+    }
+
     pub(crate) fn is_finalizing(&self) -> bool {
         self.finalization.is_some()
     }
@@ -532,8 +578,6 @@ impl RecordingState {
             pre_roll_bars: settings.pre_roll_bars,
             pending_punch: None,
             punch_out_tick: None,
-            extra_audio: Vec::new(),
-            record_audio: settings.record_audio,
             midi_overdub: settings.midi_overdub,
             input_device: settings.input_device.clone(),
             input_channel_map: settings.input_channels,
@@ -542,7 +586,7 @@ impl RecordingState {
             live_input: None,
             input_testing: false,
             monitor_audio: false,
-            monitor_sent_track: 0,
+            monitor_routes: Vec::new(),
             input_level: 0.0,
             available_inputs: Vec::new(),
             inputs_listed: false,
@@ -556,17 +600,45 @@ impl RecordingState {
     }
 }
 
+pub(crate) fn audio_map(source: daw_core::TrackInputSource) -> Option<daw_engine::InputChannelMap> {
+    use daw_core::TrackInputSource::*;
+    match source {
+        Midi => None,
+        AudioMono(ch) => Some(daw_engine::InputChannelMap::Mono(ch)),
+        AudioStereo(ch) => Some(daw_engine::InputChannelMap::StereoPair(ch)),
+    }
+}
+
+pub(crate) fn audio_source(map: daw_engine::InputChannelMap) -> daw_core::TrackInputSource {
+    match map {
+        daw_engine::InputChannelMap::Mono(ch) => daw_core::TrackInputSource::AudioMono(ch),
+        daw_engine::InputChannelMap::StereoPair(ch) => daw_core::TrackInputSource::AudioStereo(ch),
+    }
+}
+
 /// Monitoring controls only the live instrument path. A silent armed
 /// track must still receive the separate timestamped recording queue.
 fn monitors_live_midi(track: &daw_core::Track) -> bool {
-    track.armed && track.monitor_input && track.accepts_clips()
+    track.armed
+        && track.monitor_input
+        && track.accepts_clips()
+        && track.input_source == daw_core::TrackInputSource::Midi
 }
 
 /// Recording target: the armed clip-accepting track, else the selected
 /// track when it can accept clips. Group/return/frozen selections are
 /// refused by name instead of silently capturing into a track that cannot
 /// hold the take.
-fn recording_target(project: &Project, selected: Option<u64>) -> Result<u64, &'static str> {
+pub(crate) fn recording_target(
+    project: &Project,
+    selected: Option<u64>,
+) -> Result<u64, &'static str> {
+    if let Some(track) = selected
+        .and_then(|id| project.track(id))
+        .filter(|t| t.armed && t.accepts_clips())
+    {
+        return Ok(track.id);
+    }
     if let Some(track) = project.tracks.iter().find(|t| t.armed && t.accepts_clips()) {
         return Ok(track.id);
     }

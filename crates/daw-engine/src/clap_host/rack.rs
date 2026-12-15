@@ -460,7 +460,7 @@ impl ClapPluginRack {
         let Some(inst) = &mut self.slots[idx].instrument else {
             return false;
         };
-        if inst.is_bypassed() {
+        if inst.is_bypassed() && !inst.is_isolated() {
             inst.flush_bypassed();
             return false;
         }
@@ -479,7 +479,7 @@ impl ClapPluginRack {
             out_l[i] += self.scratch_l[i];
             out_r[i] += self.scratch_r[i];
         }
-        true
+        !inst.is_bypassed()
     }
 
     /// Processes `(io_l, io_r)` in-place through `track_id`'s mounted CLAP insert effect.
@@ -528,7 +528,7 @@ impl ClapPluginRack {
         let Some(Some(fx)) = slot.effects.get_mut(effect_index) else {
             return;
         };
-        if fx.is_bypassed() {
+        if fx.is_bypassed() && !fx.is_isolated() {
             fx.flush_bypassed();
             return;
         }
@@ -553,6 +553,14 @@ impl ClapPluginRack {
         {
             *slot_source = source;
         }
+    }
+
+    /// Whether any track-mounted insert has a sidechain source configured.
+    #[must_use]
+    pub fn has_track_sidechain_sources(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| slot.track_id != 0 && slot.sidechain_sources.iter().any(|&id| id != 0))
     }
 
     /// Whether any mounted effect uses `track_id` as its sidechain source.

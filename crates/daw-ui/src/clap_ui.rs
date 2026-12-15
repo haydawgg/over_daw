@@ -107,11 +107,7 @@ impl DawApp {
                 let count = found.len();
                 self.clap.discovered = found;
                 self.clap.scan_rx = None;
-                self.set_status(
-                    format!("Scanned CLAP plugins: found {count}"),
-                    false,
-                    ui_time,
-                );
+                self.set_status(format!("Found {count} plug-ins"), false, ui_time);
                 // Plug-ins that failed to load from a foreign path may now
                 // resolve by ID; remount them.
                 if self.relink_plugins_to_local_installs(ui_time) > 0 {
@@ -155,7 +151,7 @@ impl DawApp {
                         theme::Button::new("Scan")
                             .small()
                             .kind(theme::Kind::Ghost)
-                            .tooltip("Search the standard CLAP folders for plug-ins"),
+                            .tooltip("Search the standard plug-in folders"),
                     )
                     .clicked()
                 {
@@ -277,6 +273,7 @@ impl DawApp {
                                                     && !selected
                                                 {
                                                     replacement = Some(Some(ClapPluginConfig {
+                                                        isolated: plugin.default_isolation(),
                                                         bundle_path: plugin.path.to_string_lossy().into_owned(),
                                                         plugin_id: plugin.id.clone(),
                                                         plugin_name: plugin.name.clone(),
@@ -286,7 +283,7 @@ impl DawApp {
                                                 }
                                             }
                                             if !any {
-                                                ui.weak("No effects listed. Use Scan to search the CLAP folders.");
+                                                ui.weak("No effects listed. Use Scan to search the plug-in folders.");
                                             }
                                         },
                                     );
@@ -470,6 +467,7 @@ impl DawApp {
                             .clicked()
                         {
                             replacement = Some(Some(ClapPluginConfig {
+                                isolated: plugin.default_isolation(),
                                 bundle_path: plugin.path.to_string_lossy().into_owned(),
                                 plugin_id: plugin.id.clone(),
                                 plugin_name: plugin.name.clone(),
@@ -479,7 +477,7 @@ impl DawApp {
                         }
                     }
                     if !any {
-                        ui.weak("No effects listed. Use Scan to search the CLAP folders.");
+                        ui.weak("No effects listed. Use Scan to search the plug-in folders.");
                     }
                 });
                 if let Some(config) = replacement {
@@ -1051,7 +1049,7 @@ impl DawApp {
                 ui.separator();
 
                 if params.is_empty() {
-                    ui.weak("This CLAP plugin exposes no editable parameters.");
+                    ui.weak("This plug-in exposes no editable parameters.");
                 } else {
                     let needle = self.clap.param_filter.trim().to_ascii_lowercase();
                     egui::ScrollArea::vertical()

@@ -40,17 +40,21 @@ pub const MAX_MOD_TARGETS: usize = 4;
 /// Maximum pre-instrument note-FX modules per track.
 pub const MAX_NOTE_FX: usize = 4;
 
-/// Maximum number of pre-allocated instrument tracks supported by the audio mixer.
-pub const MAX_TRACKS: usize = 64;
+/// Maximum number of pre-allocated tracks (including buses) supported by the audio mixer.
+pub const MAX_TRACKS: usize = 128;
 /// Insert-effect slots in each track's CLAP chain.
-pub const MAX_TRACK_EFFECTS: usize = 8;
+pub const MAX_TRACK_EFFECTS: usize = 16;
 /// Return (send effect) tracks a project may have.
-pub const MAX_RETURNS: usize = 8;
+pub const MAX_RETURNS: usize = 16;
+/// Maximum number of stereo hardware output pairs the mixer can address.
+pub const MAX_OUTPUT_PAIRS: usize = 8;
+/// Maximum interleaved output channels passed to the mixer (`MAX_OUTPUT_PAIRS` stereo pairs).
+pub const MAX_OUTPUT_CHANNELS: usize = MAX_OUTPUT_PAIRS * 2;
 pub const MAX_MIDI_IN_PORTS: usize = 8;
 pub const MAX_MIDI_OUT_PORTS: usize = 8;
 pub const MAX_MIDI_MAPPINGS: usize = 256;
-/// Most plug-in parameter automation lanes per track.
-pub const MAX_PARAM_LANES: usize = 16;
+/// Most plug-in parameter automation lanes per track or on the master.
+pub const MAX_PARAM_LANES: usize = 64;
 /// Maximum loop repetitions expanded for any single clip.
 pub const MAX_LOOP_ITERATIONS_PER_CLIP: u64 = 4_096;
 /// Maximum compiled note events (on/off pairs count as two) per project.
@@ -471,6 +475,7 @@ impl Project {
             legacy_clap_effect: None,
             kind: TrackKind::Instrument,
             output_bus: None,
+            hardware_output: None,
             sends: Vec::new(),
             send_automation: Vec::new(),
             color: Some(0),

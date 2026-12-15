@@ -282,8 +282,13 @@ impl DawApp {
                     if *offset_ms != 0.0 {
                         apply_record_offset(&mut samples, *offset_ms, take.sample_rate);
                     }
-                    // Only an unadjusted journal can be adopted by move.
-                    let journal = (*offset_ms == 0.0).then_some(path.as_path());
+                    let original_len = samples.len();
+                    if let Some(limit) = take.max_frames {
+                        samples.truncate(limit.saturating_mul(2));
+                    }
+                    // Moving the unedited journal would restore the post-punch tail.
+                    let journal = (*offset_ms == 0.0 && samples.len() == original_len)
+                        .then_some(path.as_path());
                     (std::borrow::Cow::Owned(samples), journal)
                 }
                 Err(err) => {

@@ -85,11 +85,23 @@ The release test recorded a synthetic MIDI phrase and ran 48 drags with undo at 
 
 Gain and pan writing now retains short turns near block boundaries and loop wraps. Thinning only replaces the affected slice and avoids copying unrelated lane data. The live callback and 32-bit float WAV export matched sample for sample at 48 kHz for dry and routed cases including a nonzero reverb tail. The routed test uses two 240-frame limiters, a parallel group and a sidechained return. Peak residual was zero. Separate checks cover reference isolation, meter readings, smooth gain changes, bypass, seek, mute and solo.
 
-## 5. CLAP compatibility and recovery
+### Larger mixes and hardware outputs · 2026-12-15
+
+Projects now support 128 tracks including buses, 16 inserts per rack, 16 group buses, 16 returns, and 64 plug-in automation lanes per track or on the master. The slot bitmask is sized from `MAX_TRACKS` (two 64-bit words at 128), so solo and routing order stay allocation-free. The 128-node, 16-send path-latency cost check completes in about 0.56 ms per call in a debug build after skipping sidechain alignment when no track insert has a sidechain source. Idle slots do not reserve delay buffers: live engines grow compensation lines on demand, while offline engines reserve dry/output lines only for active channels at load and add the stem-only alignment line when stems are selected.
+
+The mixer exposes up to 8 stereo hardware output pairs (16 channels; `Out 1/2` through `Out 15/16`) in the track Output menus. A direct hardware route replaces the track/bus output-bus edge and bypasses the Master fader, inserts, mono check and master-bus routing. A Return track routed to a hardware pair works as an independent cue/headphone mix fed by ordinary track sends. Direct pairs are delayed by the Master insert latency so they stay phase-aligned with the main mix, and their buffers are included in the callback's soft-clip stage. Audio export remains the stereo main mix; tracks routed exclusively to higher hardware pairs are not folded into that main mix, but track/stem renders tap hardware-routed nodes so freezing and stems still work.
+
+On startup the audio host prefers the widest supported output layout up to 16 channels, falling back to a narrow stereo/default layout with a note if the driver refuses to open the wider layout. When a project saved with a higher output pair is opened on a smaller device, the menu keeps that pair visible and marked unavailable instead of silently changing the route.
+
+Focused tests cover direct pairs 1/2, 3/4 and 7/8 bypassing a zeroed Master fader, a send-fed return as a separate hardware cue mix, phase alignment with a 37-frame Master insert, stereo stem tapping of a hardware-direct track, host layout ranking, model persistence/conflict repair, and selecting `Out 3/4` from the mixer menu.
+
+## 5. Plug-in compatibility and recovery
 
 Linux tests used OverDAW 0.1.0 built-ins in native and isolated modes. The child provides the state snapshot. Pending child edits delay background snapshots and prevent forced capture of stale state. A terminated child reports the affected slot, passes dry effects through or silences the instrument and offers reload from the last captured state. Reload can lose changes since that snapshot. The test duplicates and reopens a saved project, kills the test child, checks an unrelated instance, reloads and compares stereo output. Invalid preset bytes and mismatched plug-in IDs are rejected.
 
-Isolated instances use host parameter controls. Native windows would edit only a shadow instance, so they are unavailable in this mode. The child transport adds 512 frames of delay and does not forward tempo/transport events. No third-party CLAP bundles were found in the configured search locations.
+On Windows x64 and Apple Silicon, the helper hosts VST3 and isolated CLAP instances, including supported native editors. Apple Silicon also has an Audio Unit bundle path. The live bridge adds two processing blocks of delay, included in latency compensation. Offline workers use the same formats and state through a synchronous endpoint without the extra live delay. The portable CLAP helper uses generic controls and a 512-frame pipeline. Both helpers now receive tempo and transport.
+
+The Windows fixture checks use the Rust VST3 gain example and the standalone OverDAW CLAP bundle. They cover uneven callback slices, state reload, helper failure, timed notes, and track and master gain in a WAV render. See [plug-in test instructions](plugins/README.md).
 
 ## Reproduction
 

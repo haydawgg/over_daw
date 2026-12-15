@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub use cpal::HostId;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
-use daw_core::Project;
+use daw_core::{MAX_OUTPUT_CHANNELS, Project};
 
 use crate::graph::{AudioEngine, EngineChannels};
 
@@ -203,10 +203,7 @@ pub fn list_output_devices(
         if let Ok(desc) = device.description() {
             let name = desc.name().to_owned();
             let is_default = default_name.as_deref() == Some(name.as_str());
-            let channels = device
-                .default_output_config()
-                .map(|config| config.channels())
-                .unwrap_or(0);
+            let channels = widest_output_channels(&device);
             out.push(OutputDeviceInfo {
                 name,
                 is_default,
@@ -215,6 +212,26 @@ pub fn list_output_devices(
         }
     }
     Ok(out)
+}
+
+/// Widest supported output channel count (capped to the mixer's hardware
+/// output pairs), falling back to the device default when probing fails.
+fn widest_output_channels(device: &cpal::Device) -> u16 {
+    let default = device
+        .default_output_config()
+        .map(|config| config.channels())
+        .unwrap_or(0);
+    let widest = device
+        .supported_output_configs()
+        .ok()
+        .and_then(|ranges| {
+            ranges
+                .filter(|range| supported_stream_format(range.sample_format()))
+                .map(|range| range.channels().min(MAX_OUTPUT_CHANNELS as u16))
+                .max()
+        })
+        .unwrap_or(0);
+    widest.max(default)
 }
 
 /// Enumerates input devices (microphones, interfaces) on the CPAL host.
@@ -448,6 +465,26 @@ impl AudioHost {
                 Err(err) => last_error = Some(err),
             }
         }
+        if built.is_none() && chosen_channels > 2 {
+            // Some drivers advertise a multichannel range they cannot open
+            // in shared mode. Fall back to the narrowest stereo/default range
+            // instead of leaving the user with no audio device at all.
+            if let Some(fallback) = narrow_supported_config(&device, Some(chosen_rate)) {
+                let fallback_format = fallback.sample_format();
+                let fallback_config: StreamConfig = fallback.into();
+                fallback_notes.push(format!(
+                    "Could not open {} output channels; using {}. Higher hardware outputs are unavailable.",
+                    chosen_channels, fallback_config.channels
+                ));
+                effective_buffer_size = None;
+                chosen_rate = fallback_config.sample_rate;
+                chosen_channels = fallback_config.channels;
+                match build_once(fallback_config, fallback_format, chosen_rate) {
+                    Ok(pair) => built = Some(pair),
+                    Err(err) => last_error = Some(err),
+                }
+            }
+        }
         let Some((stream, engine_channels)) = built else {
             return Err(last_error
                 .unwrap_or_else(|| AudioHostError::PlayStream("no output config".to_owned())));
@@ -479,22 +516,29 @@ impl AudioHost {
     }
 }
 
+fn supported_stream_format(format: SampleFormat) -> bool {
+    matches!(
+        format,
+        SampleFormat::F32
+            | SampleFormat::I16
+            | SampleFormat::U16
+            | SampleFormat::I32
+            | SampleFormat::I24
+            | SampleFormat::U24
+            | SampleFormat::U32
+            | SampleFormat::F64
+    )
+}
+
 fn default_supported_config(
     device: &cpal::Device,
 ) -> Result<cpal::SupportedStreamConfig, AudioHostError> {
     let supported = device
         .default_output_config()
         .map_err(|e| AudioHostError::Config(e.to_string()))?;
-    match supported.sample_format() {
-        SampleFormat::F32
-        | SampleFormat::I16
-        | SampleFormat::U16
-        | SampleFormat::I32
-        | SampleFormat::I24
-        | SampleFormat::U24
-        | SampleFormat::U32
-        | SampleFormat::F64 => Ok(supported),
-        unsupported => device
+    if !supported_stream_format(supported.sample_format()) {
+        let unsupported = supported.sample_format();
+        return device
             .supported_output_configs()
             .map_err(|e| AudioHostError::Config(e.to_string()))?
             .filter(|range| {
@@ -507,20 +551,65 @@ fn default_supported_config(
                 let rate = 48_000u32.clamp(range.min_sample_rate(), range.max_sample_rate());
                 range.with_sample_rate(rate)
             })
-            .min_by_key(|cfg| (cfg.channels() != 2, cfg.sample_rate().abs_diff(48_000)))
-            .ok_or(AudioHostError::UnsupportedSampleFormat(unsupported)),
+            .min_by_key(|cfg| {
+                config_rank(
+                    cfg.channels(),
+                    cfg.sample_format(),
+                    cfg.sample_rate(),
+                    48_000,
+                )
+            })
+            .ok_or(AudioHostError::UnsupportedSampleFormat(unsupported));
     }
+    // Open the device as wide as it supports (up to the mixer's 16 output
+    // channels) so direct hardware outputs are available without reopening.
+    let default_rate = supported.sample_rate();
+    if supported.channels() < MAX_OUTPUT_CHANNELS as u16
+        && let Some(wider) = device.supported_output_configs().ok().and_then(|ranges| {
+            ranges
+                .filter(|range| {
+                    supported_stream_format(range.sample_format())
+                        && range.channels() > supported.channels()
+                        && range.min_sample_rate() <= default_rate
+                        && default_rate <= range.max_sample_rate()
+                })
+                .min_by_key(|range| {
+                    config_rank(
+                        range.channels(),
+                        range.sample_format(),
+                        range.min_sample_rate(),
+                        default_rate,
+                    )
+                })
+        })
+    {
+        return Ok(wider.with_sample_rate(default_rate));
+    }
+    Ok(supported)
 }
 
-/// Ranking key for choosing a supported output config: stereo first,
-/// then sample format, then closeness to the requested rate. Channel count
-/// must come first: a mono F32 range should never win over stereo I32.
-fn config_rank(channels: u16, format: SampleFormat, min_rate: u32, want: u32) -> (bool, u8, u32) {
-    (channels != 2, format_rank(format), min_rate.abs_diff(want))
+/// Ranking key for choosing a supported output config: stereo-or-wider
+/// first, then the widest usable hardware output count (capped at 16
+/// channels), then sample format, then closeness to the requested rate.
+/// A mono F32 range must never win over stereo I32.
+fn config_rank(
+    channels: u16,
+    format: SampleFormat,
+    min_rate: u32,
+    want: u32,
+) -> (bool, u16, u8, u32) {
+    let usable = channels.min(MAX_OUTPUT_CHANNELS as u16);
+    (
+        channels < 2,
+        u16::MAX - usable,
+        format_rank(format),
+        min_rate.abs_diff(want),
+    )
 }
 
-/// Picks a supported config for `want_rate`, falling back to the device
-/// default with a note when unsupported.
+/// Picks a supported config for `want_rate`, preferring the widest
+/// multichannel layout, falling back to the device default with a note when
+/// the requested rate is unsupported.
 fn pick_supported_config(
     device: &cpal::Device,
     want_rate: Option<u32>,
@@ -557,6 +646,37 @@ fn pick_supported_config(
             default_supported_config(device)
         }
     }
+}
+
+/// Narrowest viable stereo/default configuration, used only when the driver
+/// refuses to open the wider hardware-output layout.
+fn narrow_supported_config(
+    device: &cpal::Device,
+    want_rate: Option<u32>,
+) -> Option<cpal::SupportedStreamConfig> {
+    let ranges = device.supported_output_configs().ok()?;
+    let want = want_rate.unwrap_or(48_000);
+    ranges
+        .filter(|range| {
+            matches!(
+                range.sample_format(),
+                SampleFormat::F32 | SampleFormat::I32 | SampleFormat::I16
+            )
+        })
+        .map(|range| {
+            let rate = want.clamp(range.min_sample_rate(), range.max_sample_rate());
+            (range, rate)
+        })
+        .min_by_key(|(range, rate)| {
+            (
+                range.channels() < 2,
+                range.channels().abs_diff(2),
+                format_rank(range.sample_format()),
+                rate.abs_diff(want),
+            )
+        })
+        .map(|(range, rate)| range.with_sample_rate(rate))
+        .or_else(|| device.default_output_config().ok())
 }
 
 fn build_stream<T>(
@@ -606,6 +726,19 @@ mod tests {
         let mono_f32 = config_rank(1, SampleFormat::F32, 48_000, 48_000);
         let stereo_i32 = config_rank(2, SampleFormat::I32, 48_000, 48_000);
         assert!(stereo_i32 < mono_f32, "{stereo_i32:?} < {mono_f32:?}");
+    }
+
+    #[test]
+    fn wider_hardware_layouts_rank_ahead_of_stereo_up_to_the_mixer_limit() {
+        let stereo_f32 = config_rank(2, SampleFormat::F32, 48_000, 48_000);
+        let eight_i32 = config_rank(8, SampleFormat::I32, 48_000, 48_000);
+        assert!(eight_i32 < stereo_f32, "{eight_i32:?} < {stereo_f32:?}");
+        let sixteen = config_rank(16, SampleFormat::F32, 48_000, 48_000);
+        let thirty_two = config_rank(32, SampleFormat::F32, 48_000, 48_000);
+        assert_eq!(
+            sixteen, thirty_two,
+            "channel counts past the 16-channel mixer limit rank equally"
+        );
     }
 
     #[test]

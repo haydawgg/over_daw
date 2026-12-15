@@ -9,6 +9,104 @@ use crate::{
     track_slider_undo,
 };
 
+#[derive(Clone, Copy)]
+enum InspectorOutputChoice {
+    Master,
+    Bus(u64),
+    Hardware(u8),
+}
+
+/// Output destination dropdown shared by instrument and return inspector
+/// cards. Returns whether the track's routing changed.
+fn track_output_dropdown(
+    ui: &mut egui::Ui,
+    id: String,
+    track: &mut daw_core::Track,
+    outputs: &[(u64, String)],
+    available_pairs: usize,
+) -> bool {
+    let current_hw = track.hardware_output;
+    let current_bus = track.output_bus;
+    let current = if let Some(pair) = current_hw {
+        let mut label = mixer::hardware_output_label(pair);
+        if usize::from(pair) >= available_pairs {
+            label.push_str(" (unavailable)");
+        }
+        label
+    } else {
+        current_bus
+            .and_then(|gid| {
+                outputs
+                    .iter()
+                    .find(|(id, _)| *id == gid)
+                    .map(|(_, name)| name.clone())
+            })
+            .unwrap_or_else(|| "Master".to_owned())
+    };
+    let hardware_choices = mixer::hardware_output_choices(available_pairs, current_hw);
+    let mut chosen: Option<InspectorOutputChoice> = None;
+    theme::Dropdown::new(id, format!("Output: {current}"))
+        .small()
+        .width(160.0)
+        .tooltip("Route to Master, a group/return bus, or a direct hardware output pair (bypasses Master)")
+        .show(ui, |ui| {
+            if ui
+                .selectable_label(current_hw.is_none() && current_bus.is_none(), "Master")
+                .clicked()
+            {
+                chosen = Some(InspectorOutputChoice::Master);
+                ui.close();
+            }
+            for (gid, gname) in outputs {
+                if ui
+                    .selectable_label(current_hw.is_none() && current_bus == Some(*gid), gname)
+                    .clicked()
+                {
+                    chosen = Some(InspectorOutputChoice::Bus(*gid));
+                    ui.close();
+                }
+            }
+            ui.separator();
+            ui.label(theme::micro_heading("Hardware outputs"));
+            for pair in hardware_choices {
+                let mut label = mixer::hardware_output_label(pair);
+                if usize::from(pair) >= available_pairs {
+                    label.push_str(" (unavailable)");
+                }
+                if ui
+                    .selectable_label(current_hw == Some(pair), label)
+                    .clicked()
+                {
+                    chosen = Some(InspectorOutputChoice::Hardware(pair));
+                    ui.close();
+                }
+            }
+        });
+    let Some(choice) = chosen else {
+        return false;
+    };
+    match choice {
+        InspectorOutputChoice::Master => {
+            let changed = current_bus.is_some() || current_hw.is_some();
+            track.output_bus = None;
+            track.hardware_output = None;
+            changed
+        }
+        InspectorOutputChoice::Bus(id) => {
+            let changed = current_bus != Some(id) || current_hw.is_some();
+            track.output_bus = Some(id);
+            track.hardware_output = None;
+            changed
+        }
+        InspectorOutputChoice::Hardware(pair) => {
+            let changed = current_hw != Some(pair) || current_bus.is_some();
+            track.output_bus = None;
+            track.hardware_output = Some(pair);
+            changed
+        }
+    }
+}
+
 impl DawApp {
     /// The inspector visibility flag for the current window size and view.
     pub(crate) fn inspector_open_mut(&mut self, compact: bool) -> &mut bool {
@@ -76,6 +174,7 @@ impl DawApp {
         gesture_active: &mut bool,
         discrete_edited: &mut bool,
     ) {
+        let output_pairs = self.available_output_pairs();
         if let Some(track) = self.active_track_id().and_then(|id| self.project.track(id))
             && track.is_frozen()
         {
@@ -100,6 +199,7 @@ impl DawApp {
                 let mut synth_discrete = false;
                 let mut arm_request: Option<(u64, bool)> = None;
                 let mut midi_routing_changed = false;
+                let input_locked = self.recording.session.is_some();
 
                 let midi_input_ports = self.midi.available_ports.clone();
                 let midi_output_ports = self.midi_out.enabled_ports.clone();
@@ -107,7 +207,7 @@ impl DawApp {
                     .recording
                     .live_input
                     .as_ref()
-                    .map_or(8, |input| usize::from(input.channels).min(16));
+                    .map_or(daw_engine::MAX_CAPTURE_CHANNELS, |input| input.capture_channels());
                 let inspector_returns: Vec<(u64, String)> =
                     self.project.tracks.iter().filter(|t| t.is_return()).map(|t| (t.id, t.name.clone())).collect();
                 // Sends that would close a Return -> Group -> Return loop are hidden.
@@ -122,8 +222,6 @@ impl DawApp {
                             .collect()
                     })
                     .unwrap_or_default();
-                let inspector_groups: Vec<(u64, String)> =
-                    self.project.tracks.iter().filter(|t| t.is_group()).map(|t| (t.id, t.name.clone())).collect();
                 let inspector_outputs: Vec<(u64, String)> = self
                     .active_track_id()
                     .map(|id| self.project.output_bus_targets(id))
@@ -270,7 +368,7 @@ impl DawApp {
                                     .small()
                                     .pill()
                                     .toggled(track.armed, role::RECORD, OnStyle::Solid)
-                                    .tooltip("Record MIDI onto this track (R in the track header)"),
+                                    .tooltip("Record the selected input onto this track (R in the track header)"),
                             )
                             .clicked()
                         {
@@ -279,15 +377,16 @@ impl DawApp {
                         }
                         if ui
                             .add(
-                                Button::new("MIDI Monitor")
+                                Button::new("Monitor")
                                     .small()
                                     .pill()
                                     .toggled(track.monitor_input, role::MONITOR, OnStyle::Tint)
-                                    .tooltip("MIDI Monitor: hear live MIDI input through this track (In in the track header)"),
+                                    .tooltip("Hear this armed track. For audio, enable Monitor input in Recording options."),
                             )
                             .clicked()
                         {
                             track.monitor_input = !track.monitor_input;
+                            midi_routing_changed = true;
                             synth_discrete = true;
                         }
                         if ui
@@ -326,6 +425,7 @@ impl DawApp {
                         .id_salt(("inspector_io_routing", tid))
                         .default_open(non_default_io)
                         .show(ui, |ui| {
+                    if input_locked { ui.weak("Input routing is locked during recording."); ui.disable(); }
                     ui.horizontal_wrapped(|ui| {
                         theme::caption_fixed(ui, "MIDI In");
                         let port = track
@@ -498,6 +598,7 @@ impl DawApp {
                             && track.input_source != source
                         {
                             track.input_source = source;
+                            midi_routing_changed = true;
                             synth_discrete = true;
                         }
                     });
@@ -803,7 +904,7 @@ impl DawApp {
                                     }
                                     ui.separator();
                                     if instrument_plugins.is_empty() {
-                                        ui.weak("No instruments listed. Scan to search the CLAP folders.");
+                                        ui.weak("No instruments listed. Scan to search the plug-in folders.");
                                     }
                                     for plugin in &instrument_plugins {
                                         let selected = instrument_slot.as_ref().is_some_and(|cfg| {
@@ -826,6 +927,7 @@ impl DawApp {
                                             && !selected
                                         {
                                             instrument_slot = Some(daw_core::ClapPluginConfig {
+                                                isolated: plugin.default_isolation(),
                                                 bundle_path: plugin.path.to_string_lossy().into_owned(),
                                                 plugin_id: plugin.id.clone(),
                                                 plugin_name: plugin.name.clone(),
@@ -1033,56 +1135,23 @@ impl DawApp {
                     }
                     });
                     if !track.is_return()
-                        && (!inspector_send_returns.is_empty() || !inspector_groups.is_empty())
+                        && (!inspector_send_returns.is_empty()
+                            || !inspector_outputs.is_empty()
+                            || track.hardware_output.is_some()
+                            || output_pairs > 1)
                     {
                         theme::card(ui, |ui| {
                         ui.label(theme::micro_heading("Sends"));
                         let mut routing_changed = false;
-                        {
-                            let current = track
-                                .output_bus
-                                .and_then(|gid| {
-                                    inspector_outputs
-                                        .iter()
-                                        .find(|(id, _)| *id == gid)
-                                        .map(|(_, name)| name.clone())
-                                })
-                                .unwrap_or_else(|| "Master".to_owned());
-                            let mut chosen: Option<Option<u64>> = None;
-                            theme::Dropdown::new(
-                                format!("inspector_output_{tid}"),
-                                format!("Output: {current}"),
-                            )
-                            .small()
-                            .width(160.0)
-                            .tooltip(
-                                "Send this track's output to the Master bus, a group bus, or a return bus",
-                            )
-                            .show(ui, |ui| {
-                                if ui
-                                    .selectable_label(track.output_bus.is_none(), "Master")
-                                    .clicked()
-                                {
-                                    chosen = Some(None);
-                                    ui.close();
-                                }
-                                for (gid, gname) in &inspector_outputs {
-                                    if ui
-                                        .selectable_label(track.output_bus == Some(*gid), gname)
-                                        .clicked()
-                                    {
-                                        chosen = Some(Some(*gid));
-                                        ui.close();
-                                    }
-                                }
-                            });
-                            if let Some(new_bus) = chosen
-                                && track.output_bus != new_bus
-                            {
-                                track.output_bus = new_bus;
-                                routing_changed = true;
-                                synth_discrete = true;
-                            }
+                        if track_output_dropdown(
+                            ui,
+                            format!("inspector_output_{tid}"),
+                            track,
+                            &inspector_outputs,
+                            output_pairs,
+                        ) {
+                            routing_changed = true;
+                            synth_discrete = true;
                         }
                         for (return_id, return_name) in &inspector_send_returns {
                             let mut level = track.send_level(*return_id);
@@ -1146,64 +1215,39 @@ impl DawApp {
                             }
                         }
                         if routing_changed {
-                            let (kind, output_bus, sends) = track.routing();
+                            let (kind, output_bus, hardware_output, sends) = track.routing();
                             pending_cmds.push(Command::SetTrackRouting {
                                 track_id: tid,
                                 kind,
                                 output_bus,
+                                hardware_output,
                                 sends: Box::new(sends),
                             });
                         }
                         });
                         ui.add_space(2.0);
                     }
-                    if track.is_return() && !inspector_outputs.is_empty() {
+                    if track.is_return()
+                        && (!inspector_outputs.is_empty()
+                            || track.hardware_output.is_some()
+                            || output_pairs > 1)
+                    {
                         theme::card(ui, |ui| {
                             ui.label(theme::micro_heading("Output"));
-                            let current = track
-                                .output_bus
-                                .and_then(|gid| {
-                                    inspector_outputs
-                                        .iter()
-                                        .find(|(id, _)| *id == gid)
-                                        .map(|(_, name)| name.clone())
-                                })
-                                .unwrap_or_else(|| "Master".to_owned());
-                            let mut chosen: Option<Option<u64>> = None;
-                            theme::Dropdown::new(
+                            if track_output_dropdown(
+                                ui,
                                 format!("inspector_output_{tid}"),
-                                format!("Output: {current}"),
-                            )
-                            .small()
-                            .width(160.0)
-                            .tooltip("Send this return's output to Master or another bus")
-                            .show(ui, |ui| {
-                                if ui
-                                    .selectable_label(track.output_bus.is_none(), "Master")
-                                    .clicked()
-                                {
-                                    chosen = Some(None);
-                                    ui.close();
-                                }
-                                for (gid, gname) in &inspector_outputs {
-                                    if ui
-                                        .selectable_label(track.output_bus == Some(*gid), gname)
-                                        .clicked()
-                                    {
-                                        chosen = Some(Some(*gid));
-                                        ui.close();
-                                    }
-                                }
-                            });
-                            if let Some(new_bus) = chosen
-                                && track.output_bus != new_bus
-                            {
-                                track.output_bus = new_bus;
-                                let (kind, output_bus, sends) = track.routing();
+                                track,
+                                &inspector_outputs,
+                                output_pairs,
+                            ) {
+                                let (kind, output_bus, hardware_output, sends) =
+                                    track.routing();
                                 pending_cmds.push(Command::SetTrackRouting {
                                     track_id: tid,
                                     kind,
                                     output_bus,
+                                    hardware_output,
                                     sends: Box::new(sends),
                                 });
                                 synth_discrete = true;

@@ -133,15 +133,17 @@ pub struct TransportRecordUi<'a> {
     pub loop_region: daw_core::LoopRegion,
     /// Record the audio input (true) or MIDI (false).
     pub record_audio: &'a mut bool,
+    pub target_id: Option<u64>,
+    pub source_locked: bool,
     /// MIDI recording overdubs into an existing overlapping clip (true) or replaces (false).
     pub midi_overdub: &'a mut bool,
-    /// Hear the audio input through the armed track.
+    /// Enable live monitoring on armed audio tracks.
     pub monitor_audio: &'a mut bool,
     pub metronome_enabled: &'a mut bool,
     pub metronome_gain: &'a mut f32,
     /// 0..=1 flash at each count-in beat (1 right on the beat).
     pub count_in_flash: f32,
-    /// Name of the armed track recording lands on, when one is armed.
+    /// Armed track name or destination count.
     pub armed_track_name: Option<String>,
     /// Display name of the active audio input ("System default" when unset).
     pub audio_input_name: Option<String>,
@@ -532,14 +534,14 @@ impl TransportBar {
                 .accessible_label(match counting {
                     Some(beats) => format!("Cancel count-in, {beats} beats left"),
                     None if record.recording => "Stop recording".to_owned(),
-                    None => "Record MIDI".to_owned(),
+                    None => "Record armed tracks".to_owned(),
                 })
                 .tooltip(if record.recording {
                     "Stop recording"
                 } else if counting.is_some() {
                     "Counting in — click to cancel"
                 } else {
-                    "Record MIDI onto the armed track"
+                    "Record all armed tracks or the selected track if none are armed"
                 });
             let options = ui
                 .allocate_ui_with_layout(
@@ -691,32 +693,41 @@ impl TransportBar {
                         out.capture_clicked=true;
                         ui.close();
                     }
-                    let mut audio = *record.record_audio;
-                    if theme::segmented(
-                        ui,
-                        "record_source",
-                        &mut audio,
-                        &[(false, "MIDI"), (true, "Audio In")],
-                        Size::Small,
-                    ) {
-                        *record.record_audio = audio;
+                    ui.set_max_width(320.0);
+                    if let Some(track) = tracks.iter().find(|t| Some(t.id) == record.target_id) {
+                        ui.label(format!("Rec Input for {}", track.name));
+                        ui.add_enabled_ui(!record.source_locked, |ui| {
+                            theme::segmented(
+                                ui,
+                                "record_source",
+                                record.record_audio,
+                                &[(false, "MIDI"), (true, "Audio In")],
+                                Size::Small,
+                            );
+                        });
                     }
-                    let armed = record
-                        .armed_track_name
-                        .as_deref()
-                        .unwrap_or("the armed track");
-                    if audio {
-                        let input_name = record
-                            .audio_input_name
-                            .as_deref()
-                            .unwrap_or("System default");
-                        let channel_label = record
-                            .audio_channel_label
-                            .as_deref()
-                            .unwrap_or("Stereo 1–2");
-                        ui.weak(format!(
-                            "Records the audio input ({input_name} · {channel_label}) onto {armed}."
-                        ));
+                    let mut has_audio = false;
+                    let mut has_midi = false;
+                    egui::ScrollArea::vertical()
+                        .id_salt("record_destinations")
+                        .max_height(96.0)
+                        .show(ui, |ui| {
+                            for track in tracks.iter().filter(|t| {
+                                t.accepts_clips() && (t.armed || Some(t.id) == record.target_id)
+                            }) {
+                                let label = if Some(track.id) == record.target_id {
+                                    record.audio_channel_label.clone().filter(|_| *record.record_audio)
+                                } else {
+                                    crate::recording::audio_map(track.input_source).map(|map| map.label())
+                                };
+                                has_audio |= label.is_some();
+                                has_midi |= label.is_none();
+                                ui.weak(format!("{} / {}", track.name, label.as_deref().unwrap_or("MIDI")));
+                            }
+                        });
+                    ui.weak("Set each track's Rec Input in the inspector.");
+                    if has_audio || *record.monitor_audio {
+                        ui.label(record.audio_input_name.as_deref().unwrap_or("System default"));
                         ui.horizontal(|ui| {
                             let (icon_rect, _) = ui
                                 .allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
@@ -730,7 +741,7 @@ impl TransportBar {
                             if ui
                                 .checkbox(record.monitor_audio, "Monitor input")
                                 .on_hover_text(
-                                    "Hear the input through the armed track's effects and fader. \
+                                    "Hear armed audio tracks with their Monitor switch on. \
                                      Use headphones: speakers can feed back into a microphone.",
                                 )
                                 .clicked()
@@ -745,8 +756,8 @@ impl TransportBar {
                             out.open_audio_settings = true;
                             ui.close();
                         }
-                    } else {
-                        ui.weak(format!("Records MIDI notes onto {armed}."));
+                    }
+                    if has_midi {
                         let mut overdub = *record.midi_overdub;
                         if theme::segmented(
                             ui,
@@ -1713,6 +1724,8 @@ mod tests {
                             punch_region: &mut daw_core::PunchRegion::default(),
                             loop_region: daw_core::LoopRegion::default(),
                             record_audio: &mut false,
+                            target_id: None,
+                            source_locked: false,
                             midi_overdub: &mut false,
                             monitor_audio: &mut false,
                             metronome_enabled: &mut metronome_enabled,
@@ -1762,7 +1775,7 @@ mod tests {
             } else if count_in_beats_left.is_some() {
                 "Cancel count-in"
             } else {
-                "Record MIDI"
+                "Record armed tracks"
             };
             (bounds(record), bounds("Recording options"))
         };

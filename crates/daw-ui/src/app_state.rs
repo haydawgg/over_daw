@@ -238,8 +238,8 @@ pub(crate) struct LiveKeys {
     pub(crate) computer_keyboard_enabled: bool,
     pub(crate) base_octave: i8,
     /// Held QWERTY keys and the (track, pitch) each one started.
-    pub(crate) qwerty_held: HashMap<egui::Key, (u64, u8)>,
-    pub(crate) mouse_held_note: Option<(u64, u8)>,
+    pub(crate) qwerty_held: HashMap<egui::Key, (Vec<u64>, u8)>,
+    pub(crate) mouse_held_note: Option<(Vec<u64>, u8)>,
 }
 
 impl Default for LiveKeys {

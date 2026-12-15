@@ -101,9 +101,6 @@ impl DawApp {
             } else {
                 session.phase = RecordPhase::Recording {
                     start_tick: punch_in_tick,
-                    active_notes: HashMap::new(),
-                    notes: Vec::new(),
-                    control_events: Vec::new(),
                     loop_len_ticks,
                     wrap_count: 0,
                     last_raw_tick: punch_in_tick,
@@ -111,11 +108,7 @@ impl DawApp {
                     audio_pass_frames: Vec::new(),
                 };
                 self.recording.punch_out_tick = punch_out_tick;
-                let source = if session.audio.is_some() {
-                    "audio"
-                } else {
-                    "MIDI"
-                };
+                let source = session.source();
                 self.set_status(format!("Recording {source}…"), false, ui_time);
             }
         }
@@ -138,9 +131,6 @@ impl DawApp {
             };
             session.phase = RecordPhase::Recording {
                 start_tick: punch_in_tick,
-                active_notes: HashMap::new(),
-                notes: Vec::new(),
-                control_events: Vec::new(),
                 loop_len_ticks,
                 wrap_count: 0,
                 last_raw_tick: punch_in_tick,
@@ -148,11 +138,7 @@ impl DawApp {
                 audio_pass_frames: Vec::new(),
             };
             self.recording.punch_out_tick = punch_out_tick;
-            let source = if session.audio.is_some() {
-                "audio"
-            } else {
-                "MIDI"
-            };
+            let source = session.source();
             self.set_status(format!("Recording {source}…"), false, ui_time);
         }
         self.capture_audio_input();
@@ -176,7 +162,6 @@ impl DawApp {
                     self.apply_midi_mappings(&tagged, ui_time);
                 }
                 let Some(RecordSession {
-                    track_id,
                     phase:
                         RecordPhase::Recording {
                             start_tick,
@@ -184,35 +169,43 @@ impl DawApp {
                             loop_len_ticks,
                             ..
                         },
-                    audio,
+                    midi,
+                    ..
                 }) = self.recording.session.as_ref()
                 else {
                     self.retro.push(tagged.event, at_ns, self.retro_song_tick());
                     continue;
                 };
-                if audio.is_some() {
-                    continue;
-                }
-                let Some(track) = self.project.track(*track_id) else {
-                    continue;
-                };
-                let mask =
-                    crate::midi_input::in_port_mask(&connected, track.midi_input_port.as_deref());
-                let bit = 1_u8.checked_shl(u32::from(tagged.port_index)).unwrap_or(0);
-                if mask & bit == 0
-                    || track
-                        .midi_input_channel
-                        .is_some_and(|ch| ch != tagged.channel)
-                {
+                if midi.is_empty() {
                     continue;
                 }
                 let tick = self.hardware_midi_tick(at_ns, &tempo, *wrap_count, *loop_len_ticks);
-                if let Some(rel) = tick.checked_sub(*start_tick) {
-                    let source = MidiSource::Hardware {
-                        port: tagged.port_index,
-                        channel: tagged.channel,
+                let Some(rel) = tick.checked_sub(*start_tick) else {
+                    continue;
+                };
+                if self.recording.punch_out_tick.is_some_and(|end| tick >= end) {
+                    continue;
+                }
+                let bit = 1_u8.checked_shl(u32::from(tagged.port_index)).unwrap_or(0);
+                let source = MidiSource::Hardware {
+                    port: tagged.port_index,
+                    channel: tagged.channel,
+                };
+                for take in &mut self.recording.session.as_mut().unwrap().midi {
+                    let Some(track) = self.project.track(take.track_id) else {
+                        continue;
                     };
-                    self.record_midi_event(source, tagged.event, rel);
+                    let mask = crate::midi_input::in_port_mask(
+                        &connected,
+                        track.midi_input_port.as_deref(),
+                    );
+                    if mask & bit != 0
+                        && track
+                            .midi_input_channel
+                            .is_none_or(|ch| ch == tagged.channel)
+                    {
+                        take.record(source, tagged.event, rel);
+                    }
                 }
             }
         }

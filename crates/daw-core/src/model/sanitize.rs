@@ -33,6 +33,7 @@ impl Project {
             repair_track(track, &mut ids, &mut counts, loaded_format, &tempo);
         }
         self.cap_bus_tracks();
+        counts.invalid_hardware_outputs = self.repair_hardware_outputs();
         counts.invalid_output_buses = self.repair_output_buses();
         self.repair_sidechains();
         let return_ids: Vec<u64> = self
@@ -311,6 +312,27 @@ impl Project {
                 }
             }
         }
+    }
+
+    /// Clears out-of-range direct hardware outputs and conflicting bus
+    /// assignments. A valid hardware output wins over a corrupt/conflicting
+    /// bus assignment so hand-edited routing cannot silently keep a bus copy.
+    fn repair_hardware_outputs(&mut self) -> usize {
+        let mut cleared = 0;
+        for track in &mut self.tracks {
+            let track = &mut **track;
+            if let Some(pair) = track.hardware_output
+                && (usize::from(pair) >= MAX_OUTPUT_PAIRS || track.output_bus.is_some())
+            {
+                if usize::from(pair) >= MAX_OUTPUT_PAIRS {
+                    track.hardware_output = None;
+                } else {
+                    track.output_bus = None;
+                }
+                cleared += 1;
+            }
+        }
+        cleared
     }
 
     /// Output buses point at a surviving group or return. Nesting is
@@ -741,6 +763,7 @@ struct RepairCounts {
     orphan_param_lanes: usize,
     truncated_mod_targets: usize,
     invalid_output_buses: usize,
+    invalid_hardware_outputs: usize,
     missing_send_targets: usize,
 }
 
@@ -751,6 +774,7 @@ impl RepairCounts {
             orphan_param_lanes,
             truncated_mod_targets,
             invalid_output_buses,
+            invalid_hardware_outputs,
             missing_send_targets,
         } = self;
         if *id_repairs > 0 {
@@ -771,6 +795,11 @@ impl RepairCounts {
         if *invalid_output_buses > 0 {
             notes.push(format!(
                 "cleared {invalid_output_buses} invalid output bus assignment(s)"
+            ));
+        }
+        if *invalid_hardware_outputs > 0 {
+            notes.push(format!(
+                "cleared {invalid_hardware_outputs} invalid or conflicting hardware output assignment(s)"
             ));
         }
         if *missing_send_targets > 0 {
@@ -845,6 +874,7 @@ fn fallback_instrument_track(id: u64) -> Track {
         legacy_clap_effect: None,
         kind: TrackKind::Instrument,
         output_bus: None,
+        hardware_output: None,
         sends: Vec::new(),
         send_automation: Vec::new(),
         color: Some(0),

@@ -9,7 +9,7 @@ impl TimelineView {
         grid: Grid<'_>,
         tempo: &daw_core::TempoMap,
         audio_cache: &AudioBufferCache,
-        recording_preview: Option<(u64, u64, u64)>,
+        recording_preview: Option<&crate::recording::RecordSession>,
         canvas_width: f32,
         lane_height: f32,
     ) {
@@ -846,11 +846,11 @@ impl TimelineView {
                     );
                 }
             }
-            // Live recording preview block on armed track.
-            if let Some((rec_track, rec_start, rec_end)) = recording_preview
-                && rec_track == track_id
+            // Draw every destination in the pass, with its own captured peaks.
+            if let Some(session) = recording_preview
+                && let Some(rec_start) = session.preview_start(track_id)
             {
-                let rec_len = rec_end.saturating_sub(rec_start).max(ticks_per_beat);
+                let rec_len = playhead_tick.saturating_sub(rec_start).max(ticks_per_beat);
                 let rec_rect = clip_rect(lane_rect, rec_start, rec_len, px_per_tick);
                 lp.rect_filled(rec_rect, 4.0, egui::Color32::from_rgb(150, 38, 46));
                 lp.rect_stroke(
@@ -859,11 +859,11 @@ impl TimelineView {
                     egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 118, 118)),
                     egui::StrokeKind::Inside,
                 );
-                if !self.recording_peaks.is_empty() {
+                if let Some((peaks, rate)) = session.waveform(track_id) {
                     let wave = lp.with_clip_rect(rec_rect.shrink(2.0));
                     let mid = rec_rect.center().y + 6.0;
                     let half = (rec_rect.height() - 20.0).max(4.0) * 0.5;
-                    let rate = self.recording_sample_rate.max(1);
+                    let rate = rate.max(1);
                     let start_sample = tempo.tick_to_sample(rec_start, rate);
                     let bucket_frames = crate::recording::RECORDING_PEAK_FRAMES as u64;
                     let step_ticks = tempo.sample_to_tick_f64(start_sample + bucket_frames, rate)
@@ -871,7 +871,7 @@ impl TimelineView {
                     let step_px = step_ticks as f32 * px_per_tick;
                     // Merge peaks so each drawn column is at least a pixel wide.
                     let per_px = (1.0 / step_px.max(1e-3)).ceil().max(1.0) as usize;
-                    for (column, chunk) in self.recording_peaks.chunks(per_px).enumerate() {
+                    for (column, chunk) in peaks.chunks(per_px).enumerate() {
                         let peak = chunk.iter().fold(0.0_f32, |a, &b| a.max(b)).min(1.0);
                         let sample =
                             start_sample.saturating_add((column * per_px) as u64 * bucket_frames);

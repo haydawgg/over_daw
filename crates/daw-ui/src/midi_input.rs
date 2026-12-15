@@ -8,17 +8,17 @@ use rtrb::Producer;
 /// Port bitmask for `port_name` from the backend's actual slot indices
 /// (`connected_ports`): slots are first-free and disconnect leaves holes,
 /// so a port's position in the enabled list is not its slot. `None` (all
-/// ports) and unknown names yield `0xFF` (omni).
+/// ports) yields omni. A disconnected named port must not capture
+/// another performer's events.
 pub(crate) fn in_port_mask(connected_ports: &[(u8, String)], port_name: Option<&str>) -> u8 {
-    port_name
-        .and_then(|name| {
-            connected_ports
-                .iter()
-                .find(|(_, connected)| connected == name)
-                .map(|(slot, _)| *slot)
-        })
-        .and_then(|slot| 1_u8.checked_shl(u32::from(slot)))
-        .unwrap_or(0xFF)
+    let Some(name) = port_name else {
+        return 0xff;
+    };
+    connected_ports
+        .iter()
+        .find(|(_, connected)| connected == name)
+        .and_then(|(slot, _)| 1_u8.checked_shl(u32::from(*slot)))
+        .unwrap_or(0)
 }
 
 /// Output slot index for `port_name` from the backend's actual slots.
@@ -132,7 +132,7 @@ mod tests {
         assert_eq!(in_port_mask(&enabled, None), 0xFF);
         assert_eq!(in_port_mask(&enabled, Some("Alpha")), 0b01);
         assert_eq!(in_port_mask(&enabled, Some("Beta")), 0b10);
-        assert_eq!(in_port_mask(&enabled, Some("Missing")), 0xFF);
+        assert_eq!(in_port_mask(&enabled, Some("Missing")), 0);
         assert_eq!(out_port_index(&enabled, Some("Beta")), Some(1));
         assert_eq!(out_port_index(&enabled, Some("Missing")), None);
         assert_eq!(out_port_index(&enabled, None), None);
@@ -146,7 +146,7 @@ mod tests {
         let connected = vec![(1_u8, "Beta".to_owned()), (3, "Delta".to_owned())];
         assert_eq!(in_port_mask(&connected, Some("Beta")), 0b10);
         assert_eq!(in_port_mask(&connected, Some("Delta")), 0b1000);
-        assert_eq!(in_port_mask(&connected, Some("Alpha")), 0xFF);
+        assert_eq!(in_port_mask(&connected, Some("Alpha")), 0);
         assert_eq!(out_port_index(&connected, Some("Beta")), Some(1));
         assert_eq!(out_port_index(&connected, Some("Delta")), Some(3));
     }

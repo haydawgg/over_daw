@@ -4,7 +4,7 @@ use super::*;
 
 impl DawApp {
     /// Opens the shared audio input if it isn't open, and hands its monitor feed to the
-    /// engine when the input and output run at the same rate. `false` (with a status
+    /// engine. Returns `false` (with a status
     /// message) when the device can't be opened.
     pub(super) fn open_live_input(&mut self, ui_time: f64) -> bool {
         if self.recording.live_input.is_some() {
@@ -35,7 +35,7 @@ impl DawApp {
                         });
                     }
                 }
-                self.recording.monitor_sent_track = u64::MAX;
+                self.recording.monitor_routes.clear();
                 self.recording.live_input = Some(input);
                 self.recording.input_failure = None;
                 true
@@ -65,26 +65,17 @@ impl DawApp {
             ch.clap_cmd_tx
                 .send(ClapTrackCommand::SetMonitorTrack { track_id: 0 });
         }
-        self.recording.monitor_sent_track = 0;
+        self.recording.monitor_routes.clear();
     }
 
-    /// Opens the input while recording audio, monitoring, or testing needs it, closes it
-    /// otherwise, and keeps the engine monitoring the armed track.
+    /// Open one shared stream. Per-track monitor switches never affect capture.
     pub(super) fn update_live_input(&mut self, ui_time: f64) {
-        let recording_audio = self.is_recording_audio();
-        let monitor_track = if self.recording.record_audio
-            && self.recording.monitor_audio
-            && self.audio.host.is_some()
-        {
-            self.project
-                .tracks
-                .iter()
-                .find(|t| t.armed && t.accepts_clips())
-                .map_or(0, |t| t.id)
+        let mut routes = if self.recording.monitor_audio && self.audio.host.is_some() {
+            monitor_routes(&self.project)
         } else {
-            0
+            Vec::new()
         };
-        if !(self.recording.input_testing || recording_audio || monitor_track != 0) {
+        if routes.is_empty() && !self.recording.input_testing && !self.is_recording_audio() {
             self.close_live_input();
             return;
         }
@@ -105,13 +96,36 @@ impl DawApp {
             self.recording.monitor_audio = false;
             return;
         }
-        if monitor_track != self.recording.monitor_sent_track
+        if let Some(input) = &self.recording.live_input {
+            routes.retain(|(_, map)| map.available_on(input.capture_channels()));
+            let meter = self
+                .recording
+                .session
+                .as_ref()
+                .and_then(|s| s.audio.as_ref())
+                .map(|take| take.map)
+                .or_else(|| routes.first().map(|(_, map)| *map))
+                .unwrap_or(self.recording.input_channel_map);
+            input.set_channel_map(meter);
+        }
+        if routes != self.recording.monitor_routes
             && let Some(ch) = &mut self.audio.engine
         {
-            ch.clap_cmd_tx.send(ClapTrackCommand::SetMonitorTrack {
-                track_id: monitor_track,
-            });
-            self.recording.monitor_sent_track = monitor_track;
+            for &(track_id, _) in &self.recording.monitor_routes {
+                if !routes.iter().any(|&(id, _)| id == track_id) {
+                    ch.clap_cmd_tx.send(ClapTrackCommand::SetMonitorRoute {
+                        track_id,
+                        map: None,
+                    });
+                }
+            }
+            for &(track_id, map) in &routes {
+                ch.clap_cmd_tx.send(ClapTrackCommand::SetMonitorRoute {
+                    track_id,
+                    map: Some(map),
+                });
+            }
+            self.recording.monitor_routes = routes;
         }
     }
 
@@ -122,40 +136,25 @@ impl DawApp {
         let now_ns = monotonic_ns();
         let tempo = self.project.tempo_map();
         let clock = self.latest_telemetry.as_ref().filter(|t| t.playing);
-        let primary_map = self
-            .recording
-            .session
-            .as_ref()
-            .map(|session| self.input_map_for_track(session.track_id))
-            .unwrap_or_default();
-        let extra_maps: Vec<(usize, daw_engine::InputChannelMap)> = self
-            .recording
-            .extra_audio
-            .iter()
-            .enumerate()
-            .map(|(index, (track_id, _))| (index, self.input_map_for_track(*track_id)))
-            .collect();
         let RecordingState {
             live_input,
             session,
-            extra_audio,
             input_level,
             ..
         } = &mut self.recording;
         let Some(input) = live_input else {
             *input_level = 0.0;
-            self.timeline.recording_peaks.clear();
             return;
         };
         *input_level = input.take_peak().max(*input_level * 0.85);
         let Some(RecordSession {
             audio: Some(take),
+            extra_audio,
             phase,
             ..
         }) = session
         else {
             input.discard();
-            self.timeline.recording_peaks.clear();
             return;
         };
         let mut journal_errors: Vec<String> = Vec::new();
@@ -170,44 +169,21 @@ impl DawApp {
                 let dropped = input.dropped_frames();
                 let mut raw = Vec::new();
                 let raw_channels = input.drain_raw_into(&mut raw);
-                let mut apply = |take: &mut AudioTake, map: daw_engine::InputChannelMap| {
-                    let mut fresh = Vec::new();
-                    daw_engine::demux_interleaved(&raw, raw_channels, map, &mut fresh);
-                    if take.started {
-                        take.append_interleaved(&fresh);
-                        // Silence-pad frames dropped since the last drain so
-                        // the take stays timeline-aligned (drained audio
-                        // first, gap after it).
-                        take.pad_dropped(dropped);
-                    } else {
-                        let elapsed = capture_elapsed_frames(
-                            clock,
-                            now_ns,
-                            &tempo,
-                            start_tick,
-                            take.sample_rate,
-                        );
-                        take.append_first_drain(&fresh, elapsed);
-                        // Drops before the trimmed start are irrelevant.
-                        take.dropped_seen = dropped;
-                    }
-                    // Every take mirrors every drain; each failure is
-                    // reported (once) rather than only the first.
-                    journal_errors.extend(take.sync_journal());
-                };
-                apply(take, primary_map);
-                for (index, map) in &extra_maps {
-                    if let Some((_, extra)) = extra_audio.get_mut(*index) {
-                        apply(extra, *map);
-                    }
+                let elapsed =
+                    capture_elapsed_frames(clock, now_ns, &tempo, start_tick, take.sample_rate);
+                for destination in
+                    std::iter::once(take).chain(extra_audio.iter_mut().map(|(_, take)| take))
+                {
+                    journal_errors.extend(apply_drained_raw(
+                        destination,
+                        &raw,
+                        raw_channels,
+                        dropped,
+                        elapsed,
+                    ));
                 }
             }
         }
-        // Live waveform buckets completed by this drain (computed
-        // incrementally in `append_interleaved`).
-        let done_peaks = take.take_peaks();
-        self.timeline.recording_peaks.extend(done_peaks);
-        self.timeline.recording_sample_rate = take.sample_rate;
         for error in journal_errors {
             self.set_status(
                 format!("{error} — this take is no longer crash-protected"),
@@ -249,20 +225,13 @@ impl DawApp {
             );
         }
     }
+}
 
-    pub(super) fn input_map_for_track(&self, track_id: u64) -> daw_engine::InputChannelMap {
-        self.project
-            .track(track_id)
-            .map_or(self.recording.input_channel_map, |track| {
-                match track.input_source {
-                    daw_core::TrackInputSource::AudioMono(channel) => {
-                        daw_engine::InputChannelMap::Mono(channel)
-                    }
-                    daw_core::TrackInputSource::AudioStereo(channel) => {
-                        daw_engine::InputChannelMap::StereoPair(channel)
-                    }
-                    daw_core::TrackInputSource::Midi => self.recording.input_channel_map,
-                }
-            })
-    }
+pub(super) fn monitor_routes(project: &Project) -> Vec<(u64, daw_engine::InputChannelMap)> {
+    project
+        .tracks
+        .iter()
+        .filter(|t| t.armed && t.monitor_input && t.accepts_clips())
+        .filter_map(|t| audio_map(t.input_source).map(|map| (t.id, map)))
+        .collect()
 }

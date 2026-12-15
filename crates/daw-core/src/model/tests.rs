@@ -600,6 +600,75 @@ fn groups_output_buses_and_sidechain_refs_sanitize() {
         project.track(member).unwrap().clap_effects[0].sidechain_track_id,
         None
     );
+}
+
+#[test]
+fn hardware_output_routing_is_exclusive_persistent_and_sanitized() {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    let group = project.add_group_track("Bus").unwrap();
+    assert!(project.set_output_bus(track, Some(group)));
+    assert!(project.set_hardware_output(track, Some(1)));
+    let routed = project.track(track).unwrap();
+    assert_eq!(routed.output_bus, None);
+    assert_eq!(routed.hardware_output, Some(1));
+    let (_, output_bus, hardware_output, _) = routed.routing();
+    assert_eq!(output_bus, None);
+    assert_eq!(hardware_output, Some(1));
+    assert!(!project.set_hardware_output(track, Some(MAX_OUTPUT_PAIRS as u8)));
+
+    let reloaded = Project::from_json(&project.to_json_pretty().unwrap()).unwrap();
+    assert_eq!(reloaded.track(track).unwrap().hardware_output, Some(1));
+
+    // Selecting Master or a bus clears the direct hardware pair.
+    assert!(project.set_output_bus(track, Some(group)));
+    assert_eq!(project.track(track).unwrap().hardware_output, None);
+    assert!(project.set_hardware_output(track, Some(MAX_OUTPUT_PAIRS as u8 - 1)));
+    assert!(project.set_output_bus(track, None));
+    assert_eq!(project.track(track).unwrap().hardware_output, None);
+
+    // Out-of-range pairs are dropped with a report; a valid pair wins over a
+    // hand-edited conflicting bus assignment.
+    let mut bad = project.clone();
+    bad.track_mut(track).unwrap().hardware_output = Some(MAX_OUTPUT_PAIRS as u8);
+    bad.track_mut(track).unwrap().output_bus = Some(group);
+    let (clean, notes) = bad.sanitized_with_report();
+    assert_eq!(clean.track(track).unwrap().hardware_output, None);
+    assert_eq!(clean.track(track).unwrap().output_bus, Some(group));
+    assert!(
+        notes.iter().any(|note| note.contains("hardware output")),
+        "{notes:?}"
+    );
+    let mut conflict = project;
+    conflict.track_mut(track).unwrap().hardware_output = Some(2);
+    conflict.track_mut(track).unwrap().output_bus = Some(group);
+    let (clean, notes) = conflict.sanitized_with_report();
+    assert_eq!(clean.track(track).unwrap().hardware_output, Some(2));
+    assert_eq!(clean.track(track).unwrap().output_bus, None);
+    assert!(
+        notes.iter().any(|note| note.contains("hardware output")),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn deleted_send_targets_and_sidechains_are_cleared_from_members() {
+    let mut project = Project::demo_4bar();
+    let member = project.tracks[0].id;
+    let other = project.add_track("Other").unwrap();
+    let group = project.add_group_track("Bus").unwrap();
+    assert!(project.set_output_bus(member, Some(group)));
+    project.tracks[0].clap_effects = vec![ClapPluginConfig {
+        bundle_path: "comp.clap".to_owned(),
+        plugin_id: "org.overdaw.compressor".to_owned(),
+        sidechain_track_id: Some(other),
+        ..Default::default()
+    }];
+    project.delete_track(other);
+    assert_eq!(
+        project.track(member).unwrap().clap_effects[0].sidechain_track_id,
+        None
+    );
 
     // Sanitizing also repairs dangling references from hand-edited JSON.
     let mut wild = Project::demo_4bar();
@@ -1840,6 +1909,7 @@ fn compile_sequence_enforces_clip_bounds_and_tags_ids() {
         legacy_clap_effect: None,
         kind: TrackKind::Instrument,
         output_bus: None,
+        hardware_output: None,
         sends: Vec::new(),
         send_automation: Vec::new(),
         color: Some(0),

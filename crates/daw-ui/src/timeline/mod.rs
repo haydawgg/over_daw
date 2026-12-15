@@ -175,10 +175,6 @@ pub struct TimelineView {
     pub(crate) expanded_takes: HashSet<u64>,
     /// Contextual hint for the status bar, set while hovering a clip.
     pub(crate) hover_hint: Option<&'static str>,
-    /// Peaks of the audio take being recorded (drawn in the recording box).
-    pub(crate) recording_peaks: Vec<f32>,
-    /// Sample rate of the audio take being recorded.
-    pub(crate) recording_sample_rate: u32,
     pub(crate) tempo_lane: TempoLane,
     auto_drag: Option<AutoDrag>,
     /// Automation right-click target: `(track_id, lane param, point index)`.
@@ -255,8 +251,6 @@ impl Default for TimelineView {
             collapsed_groups: HashSet::new(),
             expanded_takes: HashSet::new(),
             hover_hint: None,
-            recording_peaks: Vec::new(),
-            recording_sample_rate: 0,
             tempo_lane: TempoLane::default(),
             auto_drag: None,
             auto_menu: None,

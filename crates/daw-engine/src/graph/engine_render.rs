@@ -268,8 +268,22 @@ impl AudioEngine {
                 self.mixer.scope_scratch[..chunk_frames.min(scope_len)].fill(0.0);
             }
 
+            let direct_active = !self.mixer.stem_taps_active()
+                && self
+                    .mixer
+                    .channels
+                    .iter()
+                    .any(|slot| slot.in_use && slot.hardware_output.is_some());
+            let direct_l = &self.mixer.direct_l;
+            let direct_r = &self.mixer.direct_r;
             for i in 0..chunk_frames {
-                let (l, r) = (self.scratch_left[i], self.scratch_right[i]);
+                let (master_l, master_r) = (self.scratch_left[i], self.scratch_right[i]);
+                let (d0_l, d0_r) = (direct_l[0][i], direct_r[0][i]);
+                let (l, r) = (master_l + d0_l, master_r + d0_r);
+                if direct_active {
+                    peak_left = peak_left.max(d0_l.abs());
+                    peak_right = peak_right.max(d0_r.abs());
+                }
                 let (l, r) = if self.output_soft_clip && !self.mixer.stem_taps_active() {
                     (soft_clip(l), soft_clip(r))
                 } else {
@@ -299,8 +313,32 @@ impl AudioEngine {
                     monitor_peak = monitor_peak.max(l.abs()).max(r.abs());
                     out_slice[base] = convert(l);
                     out_slice[base + 1] = convert(r);
-                    for extra in 2..channels {
-                        out_slice[base + extra] = convert(0.0);
+                    if direct_active {
+                        for pair in 1..MAX_OUTPUT_PAIRS {
+                            let channel = pair * 2;
+                            if channel >= channels {
+                                break;
+                            }
+                            let mut dl = direct_l[pair][i];
+                            let mut dr = direct_r[pair][i];
+                            if self.output_soft_clip {
+                                dl = soft_clip(dl);
+                                dr = soft_clip(dr);
+                            }
+                            out_slice[base + channel] = convert(dl);
+                            monitor_peak = monitor_peak.max(dl.abs());
+                            if channel + 1 < channels {
+                                out_slice[base + channel + 1] = convert(dr);
+                                monitor_peak = monitor_peak.max(dr.abs());
+                            }
+                        }
+                        for extra in (MAX_OUTPUT_PAIRS * 2)..channels {
+                            out_slice[base + extra] = convert(0.0);
+                        }
+                    } else {
+                        for extra in 2..channels {
+                            out_slice[base + extra] = convert(0.0);
+                        }
                     }
                 }
             }

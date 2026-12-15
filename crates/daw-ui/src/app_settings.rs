@@ -43,8 +43,6 @@ pub(crate) struct AppSettings {
     pub inspector_width: f32,
     pub keyboard_open: bool,
     pub mixer_tab: bool,
-    /// Record button captures the audio input instead of MIDI.
-    pub record_audio: bool,
     /// MIDI recording merges into an existing overlapping clip instead of replacing it.
     #[serde(default)]
     pub midi_overdub: bool,
@@ -102,7 +100,6 @@ impl Default for AppSettings {
             inspector_width: 300.0,
             keyboard_open: false,
             mixer_tab: false,
-            record_audio: false,
             midi_overdub: false,
             midi_input_ports: Vec::new(),
             midi_output_ports: Vec::new(),
@@ -219,7 +216,6 @@ mod tests {
             inspector_open: false,
             inspector_width: 360.0,
             keyboard_open: true,
-            record_audio: true,
             midi_overdub: true,
             midi_input_ports: vec!["Keys".to_owned()],
             midi_output_ports: vec!["Synth".to_owned()],

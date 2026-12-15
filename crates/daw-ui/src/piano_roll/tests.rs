@@ -1530,7 +1530,6 @@ fn editing_during_playback() {
         app.project.duplicate_track(backing).unwrap();
     }
     let mut engine = crate::edit::tests::attach_engine(&mut app);
-    app.recording.record_audio = false;
     app.recording.count_in_bars = 0;
     app.recording.midi_overdub = true;
     app.start_recording(0.0);

@@ -63,11 +63,20 @@ pub(super) fn finalize_take(
     }
     let frames =
         (total_frames_before as i64 - offset_frames.max(0) + (-offset_frames).max(0)) as usize;
+    let limit = settings.max_frames.unwrap_or(usize::MAX);
+    let trim_end = frames > limit;
+    let frames = frames.min(limit);
     let mut take_offsets = Vec::new();
     if settings.loop_span.is_some() {
         let rate = f64::from(sample_rate.max(1));
         take_offsets.push(0.0);
         for frame in pass_frames {
+            // The pass stamp is on the transport clock. Do not turn a
+            // punch exactly at the wrap into a short extra take when
+            // a positive input offset shifts the stored sample index.
+            if frame >= limit {
+                break;
+            }
             let frame = (frame as i64 - offset_frames).max(0) as usize;
             let seconds = frame as f64 / rate;
             if frame < frames
@@ -79,24 +88,29 @@ pub(super) fn finalize_take(
             }
         }
     }
+    if recovery.is_none() {
+        apply_record_offset(&mut samples, offset_ms, sample_rate);
+        samples.truncate(frames.saturating_mul(2));
+    }
     let mut media = None;
     if let Some(destination) = destination.filter(|_| publish) {
         let published = match &recovery {
             // Journaled takes publish from disk (move or splice), never
             // from a whole-take RAM buffer. An incomplete journal parks
             // as its durable prefix file below instead of publishing.
-            Some(journal) if complete.is_some() => {
-                publish_journal_take(&destination, journal, sample_rate, offset_frames)
-            }
+            Some(journal) if complete.is_some() => publish_journal_take(
+                &destination,
+                journal,
+                sample_rate,
+                offset_frames,
+                trim_end.then_some(limit),
+            ),
             Some(_) => Err("Recording journal is incomplete; the take was parked \
                  (see Recovered Takes after restarting)"
                 .to_owned()),
             // No journal (tests / no data dir): the pending tail is the
             // whole take, published the original in-memory way.
-            None => {
-                apply_record_offset(&mut samples, offset_ms, sample_rate);
-                publish_take(&destination, None, false, None, sample_rate, &samples)
-            }
+            None => publish_take(&destination, None, false, None, sample_rate, &samples),
         };
         match published {
             Ok((published, cleanup_warning)) => {
@@ -154,6 +168,7 @@ pub(super) fn finalize_take(
     };
     Some(FinalizedTake {
         take: UnsavedTake {
+            max_frames: settings.max_frames,
             track_id,
             start_tick: settings.start_tick,
             source,
@@ -180,6 +195,7 @@ fn publish_journal_take(
     journal: &FinishedJournal,
     sample_rate: u32,
     offset_frames: i64,
+    max_frames: Option<usize>,
 ) -> Result<(PublishedTake, Option<String>), String> {
     let make_media = |path: PathBuf| -> Result<PublishedTake, String> {
         let decoded = daw_engine::decode_audio_file(&path).map_err(|err| err.to_string())?;
@@ -190,6 +206,7 @@ fn publish_journal_take(
         })
     };
     if offset_frames == 0
+        && max_frames.is_none()
         && journal.parts.len() == 1
         && let Ok(published) = daw_core::file_io::move_file_unique(
             &journal.parts[0],
@@ -208,7 +225,14 @@ fn publish_journal_take(
     // Move failed (e.g. cross-device): fall through to the splice.
     let skip = offset_frames.max(0) as usize;
     let prepend = (-offset_frames).max(0) as usize;
-    let (path, _) = splice_journal_parts(&journal.parts, destination, sample_rate, skip, prepend)?;
+    let (path, _) = splice_journal_parts(
+        &journal.parts,
+        destination,
+        sample_rate,
+        skip,
+        prepend,
+        max_frames.unwrap_or(usize::MAX),
+    )?;
     Ok((make_media(path)?, None))
 }
 
@@ -220,6 +244,7 @@ fn splice_journal_parts(
     sample_rate: u32,
     skip_frames: usize,
     prepend_frames: usize,
+    max_frames: usize,
 ) -> Result<(PathBuf, usize), String> {
     std::fs::create_dir_all(&destination.dir)
         .map_err(|err| format!("Could not create {}: {err}", destination.dir.display()))?;
@@ -241,7 +266,7 @@ fn splice_journal_parts(
             let mut writer = hound::WavWriter::new(std::io::BufWriter::new(out_file), spec)
                 .map_err(|err| err.to_string())?;
             let mut frames = 0_usize;
-            let mut silence_left = prepend_frames;
+            let mut silence_left = prepend_frames.min(max_frames);
             while silence_left > 0 {
                 let n = silence_left.min(8192);
                 for _ in 0..n * 2 {
@@ -254,6 +279,9 @@ fn splice_journal_parts(
             }
             let mut to_skip = skip_frames;
             for part in parts {
+                if frames >= max_frames {
+                    break;
+                }
                 let mut reader = hound::WavReader::open(part).map_err(|err| err.to_string())?;
                 let part_spec = reader.spec();
                 if part_spec.channels != 2
@@ -266,11 +294,11 @@ fn splice_journal_parts(
                     ));
                 }
                 let mut samples = reader.samples::<f32>();
-                loop {
+                while frames < max_frames {
                     let want = if to_skip > 0 {
                         (to_skip * 2).min(16384)
                     } else {
-                        16384
+                        (max_frames - frames).min(8192) * 2
                     };
                     let chunk: Vec<f32> = samples
                         .by_ref()

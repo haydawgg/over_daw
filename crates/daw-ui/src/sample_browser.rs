@@ -280,7 +280,7 @@ impl DawApp {
                                     theme::Button::new("Scan")
                                         .small()
                                         .kind(theme::Kind::Ghost)
-                                        .tooltip("Rescan CLAP plugin folders"),
+                                        .tooltip("Rescan plug-in folders"),
                                 )
                                 .clicked()
                             {
@@ -475,10 +475,10 @@ BrowserTab::Instruments | BrowserTab::Effects => {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if plugins.is_empty() {
-                ui.weak("No matching plug-ins. Click Scan to search CLAP folders.");
+                ui.weak("No matching plug-ins. Click Scan to search plug-in folders.");
                 return;
             }
-            for (group_title, is_builtin) in [("OverDAW Built-in", true), ("Third-Party CLAP", false)] {
+            for (group_title, is_builtin) in [("OverDAW Built-in", true), ("Third-Party", false)] {
                 let items: Vec<&daw_engine::DiscoveredClapPlugin> = plugins
                     .iter()
                     .filter(|p| daw_engine::clap_host::is_builtin_bundle(&p.path) == is_builtin)
@@ -492,7 +492,7 @@ BrowserTab::Instruments | BrowserTab::Effects => {
                     ui.horizontal(|ui| {
                         let resp = ui
                             .add(
-                                egui::Button::new(&plugin.name)
+                                egui::Button::new(if is_builtin {plugin.name.clone()} else {format!("{}  [{}]",plugin.name,plugin.format_name())})
                                     .min_size(egui::vec2((ui.available_width() - 32.0).max(80.0), 22.0)),
                             )
                             .on_hover_text(
@@ -529,6 +529,7 @@ BrowserTab::Instruments | BrowserTab::Effects => {
     if let Some(plugin) = add_on_new_track {
         if self.project.tracks.len() < daw_core::MAX_TRACKS {
             let cfg = daw_core::ClapPluginConfig {
+                isolated: plugin.default_isolation(),
                 bundle_path: plugin.path.to_string_lossy().into_owned(),
                 plugin_id: plugin.id.clone(),
                 plugin_name: plugin.name.clone(),
@@ -552,6 +553,7 @@ BrowserTab::Instruments | BrowserTab::Effects => {
         && let Some(tid) = self.active_track_id()
     {
         let cfg = daw_core::ClapPluginConfig {
+            isolated: plugin.default_isolation(),
             bundle_path: plugin.path.to_string_lossy().into_owned(),
             plugin_id: plugin.id.clone(),
             plugin_name: plugin.name.clone(),

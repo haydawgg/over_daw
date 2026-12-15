@@ -836,6 +836,7 @@ impl DawApp {
                 let before = self.project.clone();
                 if self.project.master_effects.len() < MAX_TRACK_EFFECTS {
                     self.project.master_effects.push(ClapPluginConfig {
+                        isolated: plugin.default_isolation(),
                         bundle_path: plugin.path.to_string_lossy().into_owned(),
                         plugin_id: plugin.id,
                         plugin_name: plugin.name,
@@ -1608,20 +1609,16 @@ impl DawApp {
                     {
                         *request = Some(ChainRequest::ToggleBypass(slot.map(|(i, _)| i)));
                     }
-                    if crate::clap_ui::builtin_kind(&cfg.plugin_id)
-                        == crate::clap_ui::BuiltinKind::Other
-                        && ui
-                            .add(
+                    let bundle=std::path::Path::new(&cfg.bundle_path);
+                    if daw_engine::clap_host::requires_plugin_bridge(bundle) {
+                        ui.weak("Isolated").on_hover_text("This format always runs in a separate process.");
+                    } else if !daw_engine::clap_host::is_builtin_bundle(bundle)
+                        && ui.add(
                                 Button::new("Isolated")
                                     .small()
                                     .toggled(cfg.isolated, role::ACCENT, OnStyle::Solid)
-                                    .tooltip(
-                                        "Run audio in a separate process. This adds 512 frames of \
-                                         latency and uses the Parameters panel in place of the \
-                                         native editor. Experimental.",
-                                    ),
-                            )
-                            .clicked()
+                                    .tooltip("Run in a separate process for crash protection. Adds buffering during live playback."),
+                            ).clicked()
                     {
                         *request = Some(ChainRequest::ToggleIsolated(slot.map(|(i, _)| i)));
                     }
@@ -3062,6 +3059,7 @@ impl DawApp {
                     && track.clap_effects.len() < MAX_TRACK_EFFECTS
                 {
                     track.clap_effects.push(ClapPluginConfig {
+                        isolated: plugin.default_isolation(),
                         bundle_path: plugin.path.to_string_lossy().into_owned(),
                         plugin_id: plugin.id,
                         plugin_name: plugin.name,

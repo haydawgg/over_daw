@@ -150,11 +150,12 @@ impl DawApp {
             .tracks
             .iter()
             .map(|t| {
-                let (kind, output_bus, sends) = t.routing();
+                let (kind, output_bus, hardware_output, sends) = t.routing();
                 Command::SetTrackRouting {
                     track_id: t.id,
                     kind,
                     output_bus,
+                    hardware_output,
                     sends: Box::new(sends),
                 }
             })

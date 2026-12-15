@@ -1124,14 +1124,13 @@ fn render_to_wav_inner(
                 return Err(plugin_error(ClapHostError::State(warnings.join("; "))));
             }
             let state_opt = (!expanded.is_empty()).then_some(expanded.as_ref());
-            let (loaded, mut node) = LoadedClapPlugin::load_from_path(
-                Path::new(&cfg.bundle_path),
-                &cfg.plugin_id,
-                &cfg.plugin_name,
+            let (loaded, mut node) = LoadedClapPlugin::load_configured(
+                cfg,
                 role,
                 sample_rate,
                 MAX_BLOCK_FRAMES,
                 state_opt,
+                None,
             )
             .map_err(plugin_error)?;
             // Offline renders address the instrument on the track's MIDI
@@ -1193,14 +1192,13 @@ fn render_to_wav_inner(
                 return Err(plugin_error(ClapHostError::State(warnings.join("; "))));
             }
             let state_opt = (!expanded.is_empty()).then_some(expanded.as_ref());
-            let (loaded, node) = LoadedClapPlugin::load_from_path(
-                Path::new(&cfg.bundle_path),
-                &cfg.plugin_id,
-                &cfg.plugin_name,
+            let (loaded, node) = LoadedClapPlugin::load_configured(
+                cfg,
                 role,
                 sample_rate,
                 MAX_BLOCK_FRAMES,
                 state_opt,
+                None,
             )
             .map_err(plugin_error)?;
             let mut loaded = loaded;
@@ -2433,6 +2431,48 @@ mod tests {
         .unwrap();
         assert_eq!(stem.frames_written, 384_000);
         let _ = std::fs::remove_file(&stem_path);
+    }
+
+    #[test]
+    fn hardware_direct_tracks_are_excluded_from_main_mix_but_render_as_tracks() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        assert!(project.set_hardware_output(track, Some(1)));
+        project.transport.loop_region =
+            daw_core::LoopRegion::bars(0, 1, project.transport.time_signature, true);
+        let config = ExportConfig {
+            sample_rate: 48_000,
+            format: WavFormat::Float32,
+            range: ExportRange::LoopRegion,
+            tail_secs: 0.0,
+            dither: false,
+            normalize_target_lufs: None,
+            normalize_peak_ceiling_db: None,
+            container: None,
+            auto_plugin_tail: false,
+        };
+        let options = ExportOptions {
+            overwrite: true,
+            ..ExportOptions::default()
+        };
+        let main_path = temp_wav_path("hardware_main");
+        let main =
+            export_project_to_wav_with_options(&project, &main_path, config, options).unwrap();
+        assert!(
+            main.peak_amplitude < 1e-4,
+            "main stereo export must not fold hardware-direct pairs into Master: {}",
+            main.peak_amplitude
+        );
+        let _ = std::fs::remove_file(&main_path);
+
+        let track_path = temp_wav_path("hardware_track");
+        let stem = export_tracks_to_wav(&project, &track_path, config, options, &[track]).unwrap();
+        assert!(
+            stem.peak_amplitude > 0.01,
+            "track render must tap the hardware-direct track: {}",
+            stem.peak_amplitude
+        );
+        let _ = std::fs::remove_file(&track_path);
     }
 
     #[test]

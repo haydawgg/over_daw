@@ -45,6 +45,8 @@ impl TrackMixer {
             audio_clips: AudioClips::Prepared(Box::default()),
             scratch_l: vec![0.0; MAX_BLOCK_FRAMES],
             scratch_r: vec![0.0; MAX_BLOCK_FRAMES],
+            direct_l: std::array::from_fn(|_| vec![0.0; MAX_BLOCK_FRAMES]),
+            direct_r: std::array::from_fn(|_| vec![0.0; MAX_BLOCK_FRAMES]),
             stem_taps: [0; MAX_TRACKS],
             stem_tap_count: 0,
             tap_l: vec![0.0; MAX_BLOCK_FRAMES],
@@ -60,7 +62,6 @@ impl TrackMixer {
                 (MAX_TRACKS + 1) * daw_core::MAX_PARAM_LANES
             ],
             monitor: None,
-            monitor_track: 0,
             pending_fx: Box::new([(0, FxOut::new()); MAX_TRACKS]),
             pending_fx_count: 0,
             pending_mods: [(
@@ -114,6 +115,10 @@ impl TrackMixer {
             slot.master_sc_l[..frames].fill(0.0);
             slot.master_sc_r[..frames].fill(0.0);
         }
+        for pair in 0..MAX_OUTPUT_PAIRS {
+            self.direct_l[pair][..frames].fill(0.0);
+            self.direct_r[pair][..frames].fill(0.0);
+        }
         self.master_sc_frames = 0;
     }
 
@@ -145,33 +150,35 @@ impl TrackMixer {
     /// 2. upward from that set through `output_bus` and active sends to the
     ///    ancestor buses/returns that must render it.
     ///
-    /// Allocation-free (the set is a `u64` bitmask over channel slots and
-    /// `MAX_TRACKS` is 64), so this can run on the audio control path.
-    pub(super) fn solo_mask(&self) -> u64 {
-        const { assert!(MAX_TRACKS <= u64::BITS as usize) };
+    /// Allocation-free bit set over channel slots, so this can run on the
+    /// audio control path.
+    pub(super) fn solo_mask(&self) -> SlotMask {
+        const {
+            assert!(MAX_TRACKS <= SlotMask::EMPTY.0.len() * u64::BITS as usize);
+        }
         let slot_of = |track_id: u64| {
             self.channels
                 .iter()
                 .position(|c| c.in_use && c.track_id == track_id)
         };
-        let mut audible: u64 = 0;
-        for (index, channel) in self.channels.iter().enumerate().take(64) {
+        let mut audible = SlotMask::EMPTY;
+        for (index, channel) in self.channels.iter().enumerate().take(MAX_TRACKS) {
             if channel.in_use && channel.solo && !channel.is_return {
-                audible |= 1_u64 << index;
+                audible.insert(index);
             }
         }
-        if audible == 0 {
-            return 0;
+        if audible.is_empty() {
+            return audible;
         }
         // Pass 1: a soloed bus brings all of its descendants with it.
         loop {
             let before = audible;
-            for (index, channel) in self.channels.iter().enumerate().take(64) {
-                if !channel.in_use || (audible >> index) & 1 == 1 || channel.output_bus == 0 {
+            for (index, channel) in self.channels.iter().enumerate().take(MAX_TRACKS) {
+                if !channel.in_use || audible.contains(index) || channel.output_bus == 0 {
                     continue;
                 }
-                if slot_of(channel.output_bus).is_some_and(|parent| (audible >> parent) & 1 == 1) {
-                    audible |= 1_u64 << index;
+                if slot_of(channel.output_bus).is_some_and(|parent| audible.contains(parent)) {
+                    audible.insert(index);
                 }
             }
             if audible == before {
@@ -182,28 +189,38 @@ impl TrackMixer {
         // but opening it must not pull its other children in (pass 1 is over).
         loop {
             let before = audible;
-            for (index, channel) in self.channels.iter().enumerate().take(64) {
-                if !channel.in_use || (audible >> index) & 1 == 1 {
+            for (index, channel) in self.channels.iter().enumerate().take(MAX_TRACKS) {
+                if !channel.in_use || audible.contains(index) {
                     continue;
                 }
                 let ancestor_of_audible =
-                    self.channels.iter().enumerate().take(64).any(|(i, other)| {
-                        other.in_use
-                            && (audible >> i) & 1 == 1
-                            && other.output_bus == channel.track_id
-                    });
-                let fed_by_audible = self.channels.iter().enumerate().take(64).any(|(i, other)| {
-                    other.in_use
-                        && (audible >> i) & 1 == 1
-                        && other.sends.iter().enumerate().any(
-                            |(send_index, &(return_id, level, _))| {
-                                return_id == channel.track_id
-                                    && (level > 0.0 || other.auto_sends[send_index].is_some())
-                            },
-                        )
-                });
+                    self.channels
+                        .iter()
+                        .enumerate()
+                        .take(MAX_TRACKS)
+                        .any(|(i, other)| {
+                            other.in_use
+                                && audible.contains(i)
+                                && other.output_bus == channel.track_id
+                        });
+                let fed_by_audible =
+                    self.channels
+                        .iter()
+                        .enumerate()
+                        .take(MAX_TRACKS)
+                        .any(|(i, other)| {
+                            other.in_use
+                                && audible.contains(i)
+                                && other.sends.iter().enumerate().any(
+                                    |(send_index, &(return_id, level, _))| {
+                                        return_id == channel.track_id
+                                            && (level > 0.0
+                                                || other.auto_sends[send_index].is_some())
+                                    },
+                                )
+                        });
                 if ancestor_of_audible || fed_by_audible {
-                    audible |= 1_u64 << index;
+                    audible.insert(index);
                 }
             }
             if audible == before {
@@ -218,6 +235,7 @@ impl TrackMixer {
         track_id: u64,
         kind: daw_core::TrackKind,
         output_bus: Option<u64>,
+        hardware_output: Option<u8>,
         sends: [(u64, f32, bool); MAX_RETURNS],
     ) {
         if let Some(slot) = self.find_slot_mut(track_id) {
@@ -228,7 +246,13 @@ impl TrackMixer {
             }
             slot.is_return = is_return;
             slot.is_group = is_group;
-            slot.output_bus = output_bus.unwrap_or(0);
+            slot.hardware_output =
+                hardware_output.filter(|&pair| usize::from(pair) < MAX_OUTPUT_PAIRS);
+            slot.output_bus = if slot.hardware_output.is_some() {
+                0
+            } else {
+                output_bus.unwrap_or(0)
+            };
             for (index, (current, (id, level, pre_fader))) in
                 slot.sends.iter_mut().zip(sends).enumerate()
             {
@@ -270,6 +294,15 @@ impl TrackMixer {
             line.reset();
         }
         self.master_sc_sources = [0; daw_core::MAX_TRACK_EFFECTS];
+        if self.stem_tap_count > 0 {
+            // Offline stem renders need the bus/direct alignment line; grow it
+            // here (off the render path) rather than inside the first callback.
+            for slot in &mut self.channels {
+                if slot.in_use && slot.inline_growth {
+                    slot.return_alignment = CompensationDelay::new(DELAY_LINE_MAX[2]);
+                }
+            }
+        }
     }
 
     pub(super) fn stem_taps_active(&self) -> bool {
@@ -372,10 +405,10 @@ impl TrackMixer {
 
     pub(super) fn snap_all_gains(&mut self) {
         let solo_mask = self.solo_mask();
-        let any_solo = solo_mask != 0;
+        let any_solo = !solo_mask.is_empty();
         for index in 0..self.channels.len() {
             if self.channels[index].in_use {
-                let audible = solo_mask & (1_u64 << index) != 0;
+                let audible = solo_mask.contains(index);
                 let (gl, gr) = self.channels[index].target_gains(any_solo, audible);
                 let gate = self.channels[index].target_gate(any_solo, audible);
                 let slot = &mut self.channels[index];

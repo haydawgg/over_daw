@@ -35,7 +35,7 @@ impl AudioEngine {
     /// Live-playback engine from `project`: its plug-in delay compensation
     /// lines start empty and grow on demand (answer
     /// [`EngineChannels::delay_grow_rx`]), instead of preallocating the
-    /// worst case for every one of the 64 channels (~100 MiB).
+    /// worst case for all 128 channels.
     #[must_use]
     pub fn from_project_live(sample_rate: u32, project: &Project) -> (Self, EngineChannels) {
         Self::build_from_project(sample_rate, project, AudioClipSchedule::default(), true)
@@ -70,7 +70,12 @@ impl AudioEngine {
         let initial_armed = project
             .tracks
             .iter()
-            .find(|t| t.armed && t.monitor_input && t.accepts_clips())
+            .find(|t| {
+                t.armed
+                    && t.monitor_input
+                    && t.input_source == daw_core::TrackInputSource::Midi
+                    && t.accepts_clips()
+            })
             .map_or(0, |t| t.id);
         engine
             .armed_track_id
@@ -95,8 +100,10 @@ impl AudioEngine {
                 solo: track.solo,
                 filter: track.filter,
             });
-            let (kind, output_bus, sends) = track.routing();
-            engine.mixer.set_routing(track.id, kind, output_bus, sends);
+            let (kind, output_bus, hardware_output, sends) = track.routing();
+            engine
+                .mixer
+                .set_routing(track.id, kind, output_bus, hardware_output, sends);
             engine.mixer.set_utility(
                 track.id,
                 track.input_trim_db,
@@ -113,7 +120,10 @@ impl AudioEngine {
                 // and armed live track as the live one.
                 slot.midi_in_channel = track.midi_input_channel.map(|c| c.min(15));
                 slot.midi_out_channel = track.midi_output_channel.min(15);
-                slot.midi_armed = track.armed && track.monitor_input && track.accepts_clips();
+                slot.midi_armed = track.armed
+                    && track.monitor_input
+                    && track.input_source == daw_core::TrackInputSource::Midi
+                    && track.accepts_clips();
             }
         }
         // Activation creates fresh note-FX clocks. Tick-zero notes schedule
@@ -209,8 +219,8 @@ impl AudioEngine {
             consumed_midi_ccs: [[0; 2]; 16],
             armed_track_id: Arc::clone(&armed_track_id),
             explicit_midi_arming: false,
-            midi_held: vec![[0; MIDI_SOURCES]; 128].into_boxed_slice(),
-            live_damper: [0; MIDI_SOURCES],
+            midi_held: vec![[SlotMask::EMPTY; MIDI_SOURCES]; 128].into_boxed_slice(),
+            live_damper: [SlotMask::EMPTY; MIDI_SOURCES],
             telemetry: Arc::clone(&telemetry),
             garbage_tx,
             garbage_overflow: std::array::from_fn(|_| None),

@@ -4726,7 +4726,7 @@ fn live_engine_grows_compensation_lines_on_demand() {
 }
 
 #[test]
-fn live_engine_starts_with_empty_compensation_buffers() {
+fn engines_start_with_empty_compensation_buffers() {
     let project = Project::demo_4bar();
     let (live, _channels) = AudioEngine::from_project_live(48_000, &project);
     assert!(
@@ -4738,13 +4738,19 @@ fn live_engine_starts_with_empty_compensation_buffers() {
     );
     drop(live);
 
-    // Offline renders preallocate the dry, output-edge and stem lines
-    // so compensation is exact from the first sample; send lines are
-    // sized on first use (offline only, see `grow_inline`).
+    // Offline engines preallocate the dry/output lines for the project's
+    // active channels so rendering stays allocation-free, while idle slots
+    // stay empty instead of reserving 128 worst-case channels up front.
     let (offline, _channels) = AudioEngine::from_project(48_000, &project);
     assert!(
-        offline.mixer.channels[0].delay_capacity() >= MAX_PLUGIN_LATENCY + 2 * MAX_PATH_LATENCY,
-        "offline engines preallocate the path lines"
+        offline.mixer.channels[0].delay_capacity() >= DELAY_LINE_MAX[0] + DELAY_LINE_MAX[1],
+        "the active project channel reserves its dry and output lines"
+    );
+    assert!(
+        offline.mixer.channels[1..]
+            .iter()
+            .all(|channel| channel.delay_capacity() == 0),
+        "idle slots must not reserve delay memory"
     );
 }
 
@@ -5235,8 +5241,8 @@ fn live_path_latencies_match_the_routing_plan_compiler() {
 }
 
 /// Cost guard for the per-chunk path computation at the track limit
-/// (64 nodes, every send used). Prints the measurement; asserts a loose
-/// bound so a pathological regression fails in CI.
+/// (`MAX_TRACKS` nodes, every send used). Prints the measurement; asserts a
+/// loose bound so a pathological regression fails in CI.
 #[test]
 fn path_latency_computation_is_cheap_at_the_track_limit() {
     let mut project = Project::demo_4bar();
@@ -5265,7 +5271,10 @@ fn path_latency_computation_is_cheap_at_the_track_limit() {
         master += std::hint::black_box(engine.mixer.path_latencies()).master;
     }
     let per_call = started.elapsed() / runs;
-    println!("path_latencies at 64 nodes: {per_call:?} per call (master {master})");
+    println!(
+        "path_latencies at {} nodes: {per_call:?} per call (master {master})",
+        project.tracks.len()
+    );
     // Debug build; a 128-frame block at 48 kHz is 2.67 ms.
     assert!(
         per_call < std::time::Duration::from_millis(1),
@@ -6137,4 +6146,259 @@ fn plugin_swaps_are_spread_across_callbacks_in_order() {
     drain(&mut retired, &mut channels);
     // All six landed, in queue order: the first five were each replaced.
     assert_eq!(retired, ids[..5]);
+}
+
+#[test]
+fn monitor_routes_share_one_clock_and_can_switch_independently() {
+    use crate::InputChannelMap::{Mono, StereoPair};
+    let mut project = Project::default();
+    let first = project.tracks[0].id;
+    let second = project.add_track("Stereo").unwrap();
+    let third = project.add_track("Duplicate mic").unwrap();
+    let (mut engine, mut io) = AudioEngine::from_project(48_000, &project);
+    let (mut writer, reader) = rtrb::RingBuffer::new(8192);
+    let mut feed = MonitorFeed::with_channels(reader, 44_100, 4);
+    feed.set_output_rate(48_000);
+    for _ in 0..384 {
+        for sample in [0.0, 0.25, 0.0, 0.5] {
+            writer.push(sample).unwrap();
+        }
+    }
+    io.clap_cmd_tx
+        .push(ClapTrackCommand::SetMonitor {
+            feed: Some(Box::new(feed)),
+        })
+        .unwrap();
+    for (track_id, map) in [(first, Mono(1)), (second, StereoPair(2)), (third, Mono(1))] {
+        io.clap_cmd_tx
+            .push(ClapTrackCommand::SetMonitorRoute {
+                track_id,
+                map: Some(map),
+            })
+            .unwrap();
+    }
+    let mut out = [0.0; 512];
+    assert_no_alloc(|| engine.render_interleaved_f32(&mut out, 2));
+    let snap = io.telemetry.read_and_reset_peaks();
+    let (l, r) = snap.track_peak(first);
+    assert!(l > 0.05 && (l - r).abs() < 1e-6);
+    assert_eq!(snap.track_peak(third), (l, r));
+    let (l, r) = snap.track_peak(second);
+    assert!(l < 1e-6 && r > 0.1);
+    // Only one block was consumed despite three tracks listening.
+    let remaining = (8192 - writer.slots()) / 4;
+    assert!((140..155).contains(&remaining), "{remaining}");
+    io.clap_cmd_tx
+        .push(ClapTrackCommand::SetMonitorRoute {
+            track_id: first,
+            map: None,
+        })
+        .unwrap();
+    io.clap_cmd_tx
+        .push(ClapTrackCommand::SetMonitorRoute {
+            track_id: second,
+            map: Some(Mono(1)),
+        })
+        .unwrap();
+    assert_no_alloc(|| engine.render_interleaved_f32(&mut out[..128], 2));
+    let snap = io.telemetry.read_and_reset_peaks();
+    assert_eq!(snap.track_peak(first), (0.0, 0.0));
+    assert!(snap.track_peak(second).0 > 0.05);
+    assert_eq!(snap.track_peak(second), snap.track_peak(third));
+}
+
+#[test]
+fn direct_hardware_outputs_hit_their_pair_and_bypass_master() {
+    for (pair, channels) in [(0_u8, 2_usize), (1, 4), (3, 8)] {
+        let mut project = Project::demo_4bar();
+        project.transport.loop_region.enabled = false;
+        project.master_volume = 0.0;
+        let track = project.tracks[0].id;
+        project.track_mut(track).unwrap().volume = 1.0;
+        assert!(project.set_hardware_output(track, Some(pair)));
+        let (mut engine, mut io) = AudioEngine::from_project(48_000, &project);
+        io.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut output = vec![0.0_f32; 4096 * channels];
+        for block in output.chunks_mut(128 * channels) {
+            engine.render_interleaved_f32(block, channels);
+        }
+        let mut peaks = [0.0_f32; MAX_OUTPUT_PAIRS];
+        for frame in output.chunks_exact(channels) {
+            for (index, peak) in peaks.iter_mut().enumerate().take(channels / 2) {
+                *peak = peak
+                    .max(frame[index * 2].abs())
+                    .max(frame[index * 2 + 1].abs());
+            }
+        }
+        assert!(
+            peaks[usize::from(pair)] > 0.001,
+            "pair {pair} must carry the direct track: {peaks:?}"
+        );
+        for (index, &peak) in peaks.iter().enumerate() {
+            if index != usize::from(pair) {
+                assert!(
+                    peak < 1e-6,
+                    "only pair {pair} should be audible, pair {index} had {peak}"
+                );
+            }
+        }
+    }
+}
+
+/// Builds an audio-clip schedule with one impulse at frame 256 on each source.
+fn impulse_schedule(sources: &[u64]) -> AudioClipSchedule {
+    use daw_core::{DecodedAudio, ScheduledAudioClip};
+    use std::sync::Arc;
+    let mut samples = vec![0.0_f32; 512];
+    samples[256] = 0.5;
+    let buffer = Arc::new(DecodedAudio::from_channels(
+        48_000,
+        samples.clone(),
+        samples,
+        Vec::new(),
+    ));
+    AudioClipSchedule {
+        clips: sources
+            .iter()
+            .map(|&track_id| ScheduledAudioClip {
+                track_id,
+                clip_id: track_id,
+                start_tick: 0,
+                end_tick: 960,
+                offset_secs: 0.0,
+                gain: 1.0,
+                fade_in_ticks: 0,
+                fade_out_ticks: 0,
+                fade_in_curve: daw_core::FadeCurve::EqualPower,
+                fade_out_curve: daw_core::FadeCurve::EqualPower,
+                playback_rate: 1.0,
+                buffer: Arc::clone(&buffer),
+            })
+            .collect(),
+    }
+}
+
+/// Renders 1024 frames across `channels` interleaved hardware outputs, with an
+/// optional 37-frame test plug-in on the Master insert rack, and reports the
+/// frames carrying signal on each stereo pair plus the engine's latency.
+fn impulse_hardware_pairs(
+    project: &Project,
+    sources: &[u64],
+    master_latent: bool,
+    channels: usize,
+) -> (Vec<Vec<usize>>, usize) {
+    use crate::clap_host::LoadedClapPlugin;
+    let schedule = impulse_schedule(sources);
+    let entry = crate::clap_host::tests::load_latency_entry();
+    let (mut engine, mut io) = AudioEngine::from_project_with_audio(48_000, project, schedule);
+    let mut loaded = Vec::new();
+    if master_latent {
+        let (plugin, node) = LoadedClapPlugin::load_from_entry(
+            &entry,
+            "/virtual/latency.clap",
+            "org.overdaw.test.latency",
+            "Test Delay",
+            ClapPluginRole::Effect(0),
+            48_000,
+            MAX_BLOCK_FRAMES,
+            None,
+        )
+        .unwrap();
+        io.clap_cmd_tx
+            .push(ClapTrackCommand::SetNode {
+                track_id: daw_core::MASTER_BUS_ID,
+                role: ClapPluginRole::Effect(0),
+                node: Some(node),
+            })
+            .unwrap();
+        loaded.push(plugin);
+    }
+    io.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+    let mut output = vec![0.0_f32; 1024 * channels];
+    for block in output.chunks_mut(194 * channels) {
+        engine.render_interleaved_f32(block, channels);
+    }
+    let latency = engine.output_latency_frames();
+    let frames = (0..channels / 2)
+        .map(|pair| {
+            output
+                .chunks_exact(channels)
+                .enumerate()
+                .filter(|(_, frame)| {
+                    frame[pair * 2].abs() > 0.001 || frame[pair * 2 + 1].abs() > 0.001
+                })
+                .map(|(index, _)| index)
+                .collect()
+        })
+        .collect();
+    drop(engine);
+    drop(loaded);
+    (frames, latency)
+}
+
+#[test]
+fn return_routed_to_hardware_is_an_independent_cue_mix() {
+    let (mut project, dry) = unity_project();
+    let cue = project.add_return_track("Cue").unwrap();
+    project.track_mut(dry).unwrap().volume = 1.0;
+    project.track_mut(dry).unwrap().pan = 0.0;
+    project.track_mut(cue).unwrap().volume = 1.0;
+    project.track_mut(cue).unwrap().pan = 0.0;
+    assert!(project.set_send_level(dry, cue, 1.0));
+    assert!(project.set_hardware_output(cue, Some(1)));
+    let (pairs, latency) = impulse_hardware_pairs(&project, &[dry], false, 4);
+    assert_eq!(latency, 0);
+    assert_eq!(pairs[0], vec![256], "main mix keeps the dry track");
+    assert_eq!(
+        pairs[1],
+        vec![256],
+        "hardware pair 2 carries the cue return only"
+    );
+}
+
+#[test]
+fn hardware_outputs_align_with_master_insert_latency() {
+    let (mut project, dry) = unity_project();
+    let direct = project.add_track("Direct").unwrap();
+    project.track_mut(direct).unwrap().volume = 1.0;
+    assert!(project.set_hardware_output(direct, Some(1)));
+    let (pairs, latency) = impulse_hardware_pairs(&project, &[dry, direct], true, 4);
+    assert_eq!(latency, 37);
+    assert_eq!(
+        pairs[0],
+        vec![256 + 37],
+        "main mix through the master delay"
+    );
+    assert_eq!(
+        pairs[1],
+        vec![256 + 37],
+        "direct hardware output stays phase-aligned with the master chain"
+    );
+}
+
+#[test]
+fn hardware_direct_track_renders_into_stem_export() {
+    let (mut project, direct) = unity_project();
+    assert!(project.set_hardware_output(direct, Some(1)));
+    let schedule = impulse_schedule(&[direct]);
+    let (mut engine, mut io) = AudioEngine::from_project_with_audio(48_000, &project, schedule);
+    engine.set_stem_taps(&[direct]);
+    io.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+    let mut output = vec![0.0_f32; 1024 * 2];
+    for block in output.chunks_mut(194 * 2) {
+        engine.render_interleaved_f32(block, 2);
+    }
+    let frames: Vec<usize> = output
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .enumerate()
+        .filter(|(_, frame)| frame[0].abs() > 0.001 || frame[1].abs() > 0.001)
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(
+        frames,
+        vec![256],
+        "stem render taps the hardware-direct track"
+    );
 }

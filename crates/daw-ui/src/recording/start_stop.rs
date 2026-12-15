@@ -28,127 +28,6 @@ impl DawApp {
                 return;
             }
         };
-        if let Some(track) = self.project.track_mut(target_track)
-            && !track.armed
-        {
-            track.armed = true;
-        }
-        let track_id = target_track;
-        if self
-            .project
-            .track(track_id)
-            .is_some_and(daw_core::Track::is_return)
-        {
-            if let Some(track) = self.project.track_mut(track_id) {
-                track.armed = false;
-            }
-            self.set_status(
-                "Return tracks can't record: select or arm an instrument track",
-                true,
-                ui_time,
-            );
-            return;
-        }
-        if self
-            .project
-            .track(track_id)
-            .is_some_and(daw_core::Track::is_frozen)
-        {
-            if let Some(track) = self.project.track_mut(track_id) {
-                track.armed = false;
-            }
-            self.set_status("Unfreeze the track before recording", true, ui_time);
-            return;
-        }
-        let audio = if self.recording.record_audio {
-            if !self.open_live_input(ui_time) {
-                return;
-            }
-            let Some(input) = self.recording.live_input.as_mut() else {
-                return;
-            };
-            if let Some(track) = self.project.track(track_id) {
-                let map = match track.input_source {
-                    daw_core::TrackInputSource::AudioMono(channel) => {
-                        daw_engine::InputChannelMap::Mono(channel)
-                    }
-                    daw_core::TrackInputSource::AudioStereo(channel) => {
-                        daw_engine::InputChannelMap::StereoPair(channel)
-                    }
-                    daw_core::TrackInputSource::Midi => self.recording.input_channel_map,
-                };
-                input.set_channel_map(map);
-            }
-            input.discard();
-            let sample_rate = input.sample_rate;
-            let track_name = self
-                .project
-                .track(track_id)
-                .map_or("Take", |track| track.name.as_str());
-            let (journal, journal_error) = start_journal(track_name, sample_rate);
-            Some(AudioTake {
-                samples: Vec::new(),
-                started: false,
-                sample_rate,
-                dropped_at_start: input.dropped_frames(),
-                dropped_seen: input.dropped_frames(),
-                errors_at_start: input.error_count(),
-                pass_frames: Vec::new(),
-                journal,
-                journal_error,
-                ..Default::default()
-            })
-        } else {
-            None
-        };
-        self.recording.extra_audio.clear();
-        if let Some(input) = &self.recording.live_input {
-            let sample_rate = input.sample_rate;
-            let dropped_at_start = input.dropped_frames();
-            let errors_at_start = input.error_count();
-            self.recording.extra_audio = self
-                .project
-                .tracks
-                .iter()
-                .filter(|track| {
-                    track.id != track_id
-                        && track.armed
-                        && track.accepts_clips()
-                        && track.input_source != daw_core::TrackInputSource::Midi
-                })
-                .map(|track| {
-                    let (journal, journal_error) = start_journal(&track.name, sample_rate);
-                    (
-                        track.id,
-                        AudioTake {
-                            samples: Vec::new(),
-                            started: false,
-                            sample_rate,
-                            dropped_at_start,
-                            dropped_seen: dropped_at_start,
-                            errors_at_start,
-                            pass_frames: Vec::new(),
-                            journal,
-                            journal_error,
-                            ..Default::default()
-                        },
-                    )
-                })
-                .collect();
-        }
-        let source = if audio.is_some() { "audio" } else { "MIDI" };
-        self.sync_armed_track();
-        // Loop stays enabled in the engine so loop recordings capture one
-        // take per pass (finish_recording re-syncs the flag either way).
-        let loop_len_ticks = {
-            let region = self.project.transport.loop_region;
-            if region.enabled && region.is_valid() {
-                region.length_ticks()
-            } else {
-                0
-            }
-        };
-
         let meter = self.project.signature_map();
         let punch = self.project.transport.punch_region;
         if punch.punch_in && !punch.is_valid() {
@@ -159,6 +38,68 @@ impl DawApp {
             );
             return;
         }
+        let (midi, audio_tracks) = armed_inputs(&self.project, target_track);
+        let mut takes = Vec::new();
+        if !audio_tracks.is_empty() {
+            if !self.open_live_input(ui_time) {
+                return;
+            }
+            let Some(input) = self.recording.live_input.as_mut() else {
+                return;
+            };
+            // Refuse the entire pass before starting any journals. Falling back
+            // to the last available channel could silently record another mic.
+            if let Some((id, map)) = audio_tracks
+                .iter()
+                .find(|(_, map)| !map.available_on(input.capture_channels()))
+            {
+                let name = &self.project.track(*id).unwrap().name;
+                self.set_status(
+                    format!(
+                        "{} is unavailable for {name}. Check Rec Input.",
+                        map.label()
+                    ),
+                    true,
+                    ui_time,
+                );
+                return;
+            }
+            input.set_channel_map(audio_tracks[0].1);
+            input.discard();
+            let sample_rate = input.sample_rate;
+            let dropped = input.dropped_frames();
+            let errors = input.error_count();
+            for (id, map) in audio_tracks {
+                let (journal, journal_error) =
+                    start_journal(&self.project.track(id).unwrap().name, sample_rate);
+                takes.push((
+                    id,
+                    AudioTake {
+                        map,
+                        sample_rate,
+                        dropped_at_start: dropped,
+                        dropped_seen: dropped,
+                        errors_at_start: errors,
+                        journal,
+                        journal_error,
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+        set_track_armed(&mut self.project, target_track, true);
+        self.sync_armed_track();
+        let mut takes = takes.into_iter();
+        let (track_id, audio) = takes
+            .next()
+            .map_or((target_track, None), |(id, take)| (id, Some(take)));
+        let extra_audio = takes.collect();
+        let region = self.project.transport.loop_region;
+        let loop_len_ticks = if region.enabled && region.is_valid() {
+            region.length_ticks()
+        } else {
+            0
+        };
         let punch_in_tick = if punch.punch_in {
             punch.start_tick
         } else {
@@ -178,6 +119,7 @@ impl DawApp {
             self.transport.playhead_tick
         });
         let total_beats = u32::from(self.recording.count_in_bars) * u32::from(sig.numerator.max(1));
+        self.recording.timing_lock = Some(TimingLock::of(&self.project));
         if total_beats > 0 {
             let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
             if needs_pre_roll {
@@ -188,10 +130,11 @@ impl DawApp {
             self.transport
                 .set_playing(&mut self.project.transport, false, cmd_tx);
             self.send_command(Command::StartCountIn { beats: total_beats });
-            self.recording.timing_lock = Some(TimingLock::of(&self.project));
             self.recording.session = Some(RecordSession {
                 track_id,
                 audio,
+                extra_audio,
+                midi,
                 phase: RecordPhase::CountIn {
                     started_at: ui_time,
                     total_beats,
@@ -218,6 +161,8 @@ impl DawApp {
             self.recording.session = Some(RecordSession {
                 track_id,
                 audio,
+                extra_audio,
+                midi,
                 phase: RecordPhase::PreRoll {
                     punch_in_tick,
                     punch_out_tick,
@@ -229,15 +174,13 @@ impl DawApp {
             let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
             self.transport
                 .set_playing(&mut self.project.transport, true, cmd_tx);
-            self.recording.timing_lock = Some(TimingLock::of(&self.project));
             self.recording.session = Some(RecordSession {
                 track_id,
                 audio,
+                extra_audio,
+                midi,
                 phase: RecordPhase::Recording {
                     start_tick,
-                    active_notes: HashMap::new(),
-                    notes: Vec::new(),
-                    control_events: Vec::new(),
                     loop_len_ticks,
                     wrap_count: 0,
                     last_raw_tick: start_tick,
@@ -245,6 +188,7 @@ impl DawApp {
                     audio_pass_frames: Vec::new(),
                 },
             });
+            let source = self.recording.session.as_ref().unwrap().source();
             self.set_status(format!("Recording {source}…"), false, ui_time);
         }
     }
@@ -267,12 +211,11 @@ impl DawApp {
             track_id,
             phase,
             audio,
+            extra_audio,
+            midi,
         } = session;
         let RecordPhase::Recording {
             start_tick,
-            active_notes,
-            mut notes,
-            mut control_events,
             loop_len_ticks,
             audio_pass_frames,
             ..
@@ -285,17 +228,35 @@ impl DawApp {
         };
         if !commit {
             self.recording.timing_lock = None;
-            self.recording.extra_audio.clear();
             self.set_status("Recording cancelled", false, ui_time);
             return false;
         }
+        let punch_limit = punch_out.map(|end| end.saturating_sub(start_tick));
+        let rel_end = match punch_limit {
+            Some(limit) if reached_punch_out => limit,
+            Some(limit) => cum_rel_end.min(limit),
+            None => cum_rel_end,
+        };
+        let midi = StoppedMidi {
+            tracks: midi,
+            start_tick,
+            loop_len_ticks,
+            rel_end,
+            punch_limit,
+            overdub: self.recording.midi_overdub,
+        };
         if let Some(mut take) = audio {
-            let mut extras = std::mem::take(&mut self.recording.extra_audio);
+            let mut extras = extra_audio;
+            let tempo = self.project.tempo_map();
+            let max_frames = punch_out.map(|end| {
+                let start = tempo.tick_to_sample(start_tick, take.sample_rate);
+                let end = tempo.tick_to_sample(end, take.sample_rate);
+                usize::try_from(end.saturating_sub(start).max(1)).unwrap_or(usize::MAX)
+            });
             // Drain the residual ring (captured since the last poll) once,
             // demuxing it into the primary and every extra take by their
             // own channel maps, so extra tracks keep the final tail.
-            let input_counters =
-                self.drain_finish_residual(&mut take, &mut extras, track_id, start_tick);
+            let input_counters = self.drain_finish_residual(&mut take, &mut extras, start_tick);
             let stopped = std::iter::once((track_id, take, audio_pass_frames))
                 .chain(extras.into_iter().map(|(track, mut take)| {
                     let frames = std::mem::take(&mut take.pass_frames);
@@ -310,9 +271,11 @@ impl DawApp {
                 .collect();
             let region = self.project.transport.loop_region;
             let settings = FinalizeSettings {
+                max_frames,
                 start_tick,
                 offset_ms: self.recording.offset_ms,
                 loop_span: (loop_len_ticks > 0
+                    && punch_limit.is_none_or(|limit| limit >= loop_len_ticks)
                     && region.enabled
                     && region.is_valid()
                     && region.start_tick == start_tick
@@ -321,24 +284,56 @@ impl DawApp {
                 input_counters,
                 project_path: self.doc.path.clone(),
             };
-            self.start_recording_finalization(stopped, settings, ui_time);
+            let fallback = self.start_recording_finalization(stopped, settings, midi, ui_time);
             if !self.recording.is_finalizing() {
                 // The worker could not start and the take was parked; no
                 // later completion will release a timing lock.
                 self.recording.timing_lock = None;
             }
-            // Audio lands asynchronously with its own undo entry.
-            return false;
+            // The UI retains MIDI until the matching audio can land in the
+            // same undo step. A worker startup failure must not lose MIDI.
+            return fallback.is_some_and(|midi| self.land_midi(midi, ui_time));
         }
         self.recording.timing_lock = None;
-        self.recording.extra_audio.clear();
+        self.land_midi(midi, ui_time)
+    }
 
-        let punch_limit = punch_out.map(|end| end.saturating_sub(start_tick));
-        let rel_end = match punch_limit {
-            Some(limit) if reached_punch_out => limit,
-            Some(limit) => cum_rel_end.min(limit),
-            None => cum_rel_end,
-        };
+    pub(super) fn land_midi(&mut self, mut batch: StoppedMidi, ui_time: f64) -> bool {
+        if batch.tracks.is_empty() {
+            return false;
+        }
+        let mut landed = 0;
+        for take in std::mem::take(&mut batch.tracks) {
+            if self.land_midi_track(take, &batch, ui_time) {
+                landed += 1;
+            }
+        }
+        if landed > 0 {
+            self.sync_sequence_to_engine();
+            if landed > 1 {
+                self.set_status(format!("Recorded MIDI on {landed} tracks"), false, ui_time);
+            }
+        } else if self.recording.unsaved_takes.is_empty() {
+            self.set_status("Recording stopped (no MIDI notes captured)", false, ui_time);
+        }
+        landed > 0
+    }
+
+    fn land_midi_track(&mut self, take: MidiRecording, batch: &StoppedMidi, ui_time: f64) -> bool {
+        let MidiRecording {
+            track_id,
+            active_notes,
+            mut notes,
+            mut control_events,
+        } = take;
+        let StoppedMidi {
+            start_tick,
+            loop_len_ticks,
+            rel_end,
+            punch_limit,
+            overdub,
+            ..
+        } = *batch;
         for ((_, pitch), (note_start, velocity)) in active_notes {
             notes.push(MidiNote {
                 id: 0,
@@ -360,7 +355,6 @@ impl DawApp {
             control_events.retain(|point| point.tick < limit);
         }
         if notes.is_empty() && control_events.is_empty() {
-            self.set_status("Recording stopped (no MIDI notes captured)", false, ui_time);
             return false;
         }
 
@@ -470,7 +464,7 @@ impl DawApp {
             }
             self.selected_track_id = Some(track_id);
             self.selected_clip = Some(SelectedClip::Midi(clip_id));
-            self.sync_sequence_to_engine();
+
             self.set_status(
                 format!("Recorded {note_total} MIDI note(s) into clip"),
                 false,
@@ -498,7 +492,7 @@ impl DawApp {
         let note_count = notes.len();
         // Overdub: merge into the existing clip overlapping the take window
         // (committed at take end) instead of creating an overlapping duplicate.
-        if self.recording.midi_overdub {
+        if overdub {
             let take_end = clip_start.saturating_add(clip_len);
             // The bar-rounded take may overlap a clip that starts after
             // some of the performance. Keep the whole take in a new clip
@@ -562,7 +556,7 @@ impl DawApp {
                 }
                 self.selected_track_id = Some(track_id);
                 self.selected_clip = Some(SelectedClip::Midi(existing_id));
-                self.sync_sequence_to_engine();
+
                 self.set_status(
                     format!("Overdubbed {note_count} MIDI note(s) into clip"),
                     false,
@@ -596,7 +590,7 @@ impl DawApp {
             }
             self.selected_track_id = Some(track_id);
             self.selected_clip = Some(SelectedClip::Midi(clip_id));
-            self.sync_sequence_to_engine();
+
             self.set_status(
                 format!("Recorded {note_count} MIDI note(s) into clip"),
                 false,
@@ -611,4 +605,27 @@ impl DawApp {
         );
         false
     }
+}
+
+/// A pass has one transport clock, with independent destinations per armed track.
+pub(super) fn armed_inputs(
+    project: &Project,
+    target: u64,
+) -> (Vec<MidiRecording>, Vec<(u64, daw_engine::InputChannelMap)>) {
+    let mut midi = Vec::new();
+    let mut audio = Vec::new();
+    for track in &project.tracks {
+        if !(track.armed || track.id == target) || !track.accepts_clips() {
+            continue;
+        }
+        if let Some(map) = audio_map(track.input_source) {
+            audio.push((track.id, map));
+        } else {
+            midi.push(MidiRecording {
+                track_id: track.id,
+                ..Default::default()
+            });
+        }
+    }
+    (midi, audio)
 }

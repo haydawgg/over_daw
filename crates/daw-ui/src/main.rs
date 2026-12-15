@@ -143,6 +143,12 @@ struct ActiveEngine {
 }
 
 fn main() -> eframe::Result {
+    if let Some(status) = daw_engine::clap_host::initialize_plugin_host() {
+        if status != std::process::ExitCode::SUCCESS {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if let Some(result) = plugin_worker::run_requested() {
         if let Err(error) = result {
             eprintln!("{error}");

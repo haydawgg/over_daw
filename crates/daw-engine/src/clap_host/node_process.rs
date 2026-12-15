@@ -8,7 +8,12 @@ impl ClapAudioNode {
     /// `out_bufs`. Mirrored events ride along; the in-process processor
     /// never runs. Returns true when a backend exists (the client fills
     /// silence on a missed quantum, like a dead plug-in).
-    fn process_isolated(&mut self, frames: usize, sidechain_connected: bool) -> bool {
+    fn process_isolated(
+        &mut self,
+        frames: usize,
+        sidechain_connected: bool,
+        transport: Option<&TransportEvent>,
+    ) -> bool {
         let Some(out_main) = self.out_map.main else {
             self.iso_events.clear();
             return false;
@@ -71,6 +76,7 @@ impl ClapAudioNode {
                 &mut self.iso_scratch_l[..frames],
                 &mut self.iso_scratch_r[..frames],
                 events,
+                transport,
             );
             let param_output = backend.take_param_output();
             self.out_bufs[out_main][0][..frames].copy_from_slice(&self.iso_scratch_l[..frames]);
@@ -98,15 +104,18 @@ impl ClapAudioNode {
     }
 
     pub(super) fn flush_bypassed(&mut self) {
-        let requested = self
-            .processor
-            .access_shared_handler(OverDawSharedHandler::take_flush_requested);
+        let processor = match &mut self.processor {
+            AudioInstance::Local(p) => p,
+            #[cfg(plugin_bridge)]
+            AudioInstance::Remote(_) => return,
+        };
+        let requested = processor.access_shared_handler(OverDawSharedHandler::take_flush_requested);
         if let Some(params) = self.params
             && (requested || !self.input_events.is_empty())
         {
             let mut detector = ParamOutputDetector::default();
             params.flush_active(
-                &mut self.processor.plugin_handle(),
+                &mut processor.plugin_handle(),
                 &self.input_events.as_input(),
                 &mut OutputEvents::from_buffer(&mut detector),
             );
@@ -120,7 +129,11 @@ impl ClapAudioNode {
     pub fn reset(&mut self) {
         self.input_events.clear();
         self.held_seq_notes.fill(None);
-        self.processor.reset();
+        match &mut self.processor {
+            AudioInstance::Local(p) => p.reset(),
+            #[cfg(plugin_bridge)]
+            AudioInstance::Remote(remote) => remote.reset(),
+        }
         // Same lifecycle sync as bypass toggling: pending mirrored events
         // belong to the pre-reset world, and the child must reset too or
         // its held notes/stale events survive ours.
@@ -172,6 +185,28 @@ impl ClapAudioNode {
             return;
         }
 
+        #[cfg(plugin_bridge)]
+        if let AudioInstance::Remote(remote) = &mut self.processor {
+            self.input_events.sort();
+            let ok = remote.process(
+                &self.input_events,
+                transport,
+                in_l,
+                in_r,
+                sidechain,
+                &mut out_l[..frames],
+                &mut out_r[..frames],
+                self.bypassed,
+            );
+            self.input_events.clear();
+            self.param_pending = false;
+            if ok && !self.bypassed {
+                return;
+            }
+            self.start_failed |= !ok;
+            self.passthrough(in_l, in_r, out_l, out_r, frames);
+            return;
+        }
         if self.bypassed {
             if let Some(backend) = &mut self.isolated {
                 // Forward edits while bypassed, without running the shadow
@@ -184,6 +219,7 @@ impl ClapAudioNode {
                     &mut self.iso_scratch_l[..frames],
                     &mut self.iso_scratch_r[..frames],
                     self.iso_events.as_slice(),
+                    transport,
                 );
                 self.iso_events.clear();
                 self.acknowledge_params();
@@ -191,16 +227,7 @@ impl ClapAudioNode {
             } else {
                 self.flush_bypassed();
             }
-            if self.role.is_effect() {
-                let copy_n = frames.min(in_l.len()).min(in_r.len());
-                out_l[..copy_n].copy_from_slice(&in_l[..copy_n]);
-                out_r[..copy_n].copy_from_slice(&in_r[..copy_n]);
-                out_l[copy_n..frames].fill(0.0);
-                out_r[copy_n..frames].fill(0.0);
-            } else {
-                out_l[..frames].fill(0.0);
-                out_r[..frames].fill(0.0);
-            }
+            self.passthrough(in_l, in_r, out_l, out_r, frames);
             self.steady_time = self.steady_time.saturating_add(frames as u64);
             return;
         }
@@ -231,7 +258,7 @@ impl ClapAudioNode {
 
         let mut param_output = ParamOutputDetector::default();
         let status_ok = if self.isolated.is_some() {
-            self.process_isolated(frames, sidechain.is_some())
+            self.process_isolated(frames, sidechain.is_some(), transport)
         } else {
             let input_events = self.input_events.as_input();
             // Neither instrument nor insert slots route plugin-generated events downstream;
@@ -278,7 +305,12 @@ impl ClapAudioNode {
             // silence) and offline export happily wrote the result.
             let mut started = None;
             if !self.start_failed {
-                match self.processor.ensure_processing_started() {
+                let processor = match &mut self.processor {
+                    AudioInstance::Local(p) => p,
+                    #[cfg(plugin_bridge)]
+                    AudioInstance::Remote(_) => unreachable!(),
+                };
+                match processor.ensure_processing_started() {
                     Ok(processor) => started = Some(processor),
                     Err(_) => self.start_failed = true,
                 }
@@ -329,7 +361,20 @@ impl ClapAudioNode {
                     out_r[i] = sanitize_sample(main[1][i]);
                 }
             }
-        } else if self.role.is_effect() {
+        } else {
+            self.passthrough(in_l, in_r, out_l, out_r, frames);
+        }
+    }
+
+    fn passthrough(
+        &self,
+        in_l: &[f32],
+        in_r: &[f32],
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+        frames: usize,
+    ) {
+        if self.role.is_effect() {
             let copy_n = frames.min(in_l.len()).min(in_r.len());
             out_l[..copy_n].copy_from_slice(&in_l[..copy_n]);
             out_r[..copy_n].copy_from_slice(&in_r[..copy_n]);
@@ -343,17 +388,27 @@ impl ClapAudioNode {
 
     /// Stops audio processing. Call on the audio thread before retiring the node.
     pub fn stop_processing(&mut self) {
-        let _ = self.processor.stop_processing();
+        match &mut self.processor {
+            AudioInstance::Local(p) => {
+                let _ = p.stop_processing();
+            }
+            #[cfg(plugin_bridge)]
+            AudioInstance::Remote(_) => (),
+        }
     }
 
     /// Converts back to a [`StoppedPluginAudioProcessor`] so the main thread can pass it to
     /// [`PluginInstance::deactivate`]. The audio thread normally stopped it already; a node
     /// that never reached it (engine torn down first) is stopped here as a fallback.
     #[must_use]
-    pub fn into_stopped(self) -> StoppedPluginAudioProcessor<OverDawClapHost> {
+    pub fn into_stopped(self) -> Option<StoppedPluginAudioProcessor<OverDawClapHost>> {
         match self.processor {
-            PluginAudioProcessor::Started(started) => started.stop_processing(),
-            PluginAudioProcessor::Stopped(stopped) => stopped,
+            AudioInstance::Local(PluginAudioProcessor::Started(started)) => {
+                Some(started.stop_processing())
+            }
+            AudioInstance::Local(PluginAudioProcessor::Stopped(stopped)) => Some(stopped),
+            #[cfg(plugin_bridge)]
+            AudioInstance::Remote(_) => None,
         }
     }
 }

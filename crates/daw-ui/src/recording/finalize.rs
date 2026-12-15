@@ -16,15 +16,8 @@ impl DawApp {
         &mut self,
         primary: &mut AudioTake,
         extras: &mut [(u64, AudioTake)],
-        primary_track_id: u64,
         start_tick: u64,
     ) -> Option<(u64, u64)> {
-        let primary_map = self.input_map_for_track(primary_track_id);
-        let extra_maps: Vec<(usize, daw_engine::InputChannelMap)> = extras
-            .iter()
-            .enumerate()
-            .map(|(index, (track_id, _))| (index, self.input_map_for_track(*track_id)))
-            .collect();
         // Stop can precede the first UI drain. Use the same sample clock
         // as normal capture, even for a take shorter than a screen refresh.
         let now_ns = monotonic_ns();
@@ -45,30 +38,23 @@ impl DawApp {
         let errors = input.error_count();
         let mut raw = Vec::new();
         let raw_channels = input.drain_raw_into(&mut raw);
-        let primary_elapsed = elapsed_frames(primary.sample_rate);
-        apply_drained_raw(
-            primary,
-            &raw,
-            raw_channels,
-            primary_map,
-            dropped,
-            primary_elapsed,
-        );
-        for (index, map) in extra_maps {
-            let extra = &mut extras[index].1;
-            let elapsed = elapsed_frames(extra.sample_rate);
-            apply_drained_raw(extra, &raw, raw_channels, map, dropped, elapsed);
+        for take in std::iter::once(primary).chain(extras.iter_mut().map(|(_, take)| take)) {
+            let elapsed = elapsed_frames(take.sample_rate);
+            // Keep errors attached until the finalization worker can report them.
+            if let Some(error) = apply_drained_raw(take, &raw, raw_channels, dropped, elapsed) {
+                take.journal_error = Some(error);
+            }
         }
         Some((dropped, errors))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn start_recording_finalization(
         &mut self,
         stopped: Vec<StoppedTake>,
         settings: FinalizeSettings,
+        midi: StoppedMidi,
         ui_time: f64,
-    ) {
+    ) -> Option<StoppedMidi> {
         let (start, batches) = mpsc::sync_channel::<Vec<StoppedTake>>(1);
         let (complete, finished) = mpsc::channel();
         let worker_settings = settings.clone();
@@ -95,7 +81,7 @@ impl DawApp {
                 true,
                 ui_time,
             );
-            return;
+            return Some(midi);
         }
         // The worker's first action is to receive this batch. Capacity one
         // lets the UI hand it off whether the worker has been scheduled or not.
@@ -118,13 +104,15 @@ impl DawApp {
                 true,
                 ui_time,
             );
-            return;
+            return Some(midi);
         }
         self.recording.finalization = Some(RecordingFinalization {
             generation: self.doc.generation,
             finished,
+            midi,
         });
         self.set_status("Finalizing recording...", false, ui_time);
+        None
     }
 
     pub(crate) fn poll_recording_finalization(&mut self, ui_time: f64) {
@@ -135,21 +123,22 @@ impl DawApp {
             Err(mpsc::TryRecvError::Empty) => return,
             result => result,
         };
-        let generation = job.generation;
-        self.complete_recording_finalization(generation, result.ok(), ui_time);
+        let job = self.recording.finalization.take().unwrap();
+        self.complete_recording_finalization(job.generation, result.ok(), job.midi, ui_time);
     }
 
     pub(super) fn complete_recording_finalization(
         &mut self,
         generation: u64,
         result: Option<Vec<FinalizedTake>>,
+        midi: StoppedMidi,
         ui_time: f64,
     ) {
         self.recording.finalization = None;
         let save = self.recording.save_after_finalization.take();
         match result {
             Some(results) if generation == self.doc.generation => {
-                self.land_finalized_recordings(results, ui_time);
+                self.land_finalized_recordings(results, midi, ui_time);
                 if let Some(before_action) = save {
                     if self.recording.unsaved_takes.is_empty() {
                         self.finish_auto_write(ui_time);
@@ -168,6 +157,9 @@ impl DawApp {
                 self.park_finalized_recordings(results, ui_time);
             }
             None => {
+                if generation == self.doc.generation && !midi.tracks.is_empty() {
+                    self.land_finalized_recordings(Vec::new(), midi, ui_time);
+                }
                 self.files.pending_action = None;
                 self.set_status("Recording finalization exited unexpectedly; check Recovered Takes after restarting", true, ui_time);
             }
@@ -206,14 +198,19 @@ impl DawApp {
         }
     }
 
-    fn land_finalized_recordings(&mut self, results: Vec<FinalizedTake>, ui_time: f64) {
-        if results.is_empty() {
+    fn land_finalized_recordings(
+        &mut self,
+        results: Vec<FinalizedTake>,
+        midi: StoppedMidi,
+        ui_time: f64,
+    ) {
+        if results.is_empty() && midi.tracks.is_empty() {
             self.set_status("Recording stopped (no audio captured)", false, ui_time);
             return;
         }
         let before = self.project.clone();
         let mut warning = None;
-        let mut landed = false;
+        let mut landed = !midi.tracks.is_empty() && self.land_midi(midi, ui_time);
         // Landed takes keep their journal + manifest until the project
         // edit is persisted in a recovery snapshot (see below).
         let mut landed_takes: Vec<UnsavedTake> = Vec::new();

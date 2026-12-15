@@ -22,6 +22,34 @@ They pass every applicable [clap-validator](https://github.com/free-audio/clap-v
 To use them in another DAW, build `OverDAW.clap` with `scripts/build-overdaw-clap.ps1` (Windows)
 or `scripts/build-overdaw-clap.sh` (Linux).
 
+## Loading third-party plug-ins
+
+Open **Scan Plug-ins** and look under **Third-Party** in the browser. The format appears next to each name. Scanning uses standard CLAP directories and any extra directories in `CLAP_PATH`.
+
+On Windows x64, VST3 scanning includes `%COMMONPROGRAMFILES%\VST3` and `%LOCALAPPDATA%\Programs\Common\VST3`. On Apple Silicon, the user and system `Library/Audio/Plug-Ins` folders are searched for VST3 and Components bundles. Add extra VST3 directories with `VST3_PATH`. Single-file and directory VST3 bundles are supported. VST2 DLLs are skipped.
+
+On these platforms, new third-party instances run in a helper process. VST3 and Audio Unit bundles always use it. Existing CLAP projects keep their saved setting. For trusted CLAP plug-ins, turning off **Isolated** removes the extra live buffering and allows plug-in code to run inside the DAW. The helper adds two blocks of latency, with a minimum block size of 128 samples. The DAW compensates during playback. Offline rendering waits for each block. The main mono or stereo bus and one auxiliary input are supported. Native editors depend on the plug-in. Use **Parameters** when no editor is available.
+
+If a helper stops responding, open the plug-in and select **Reload last captured state**. Any changes made since that snapshot may be lost. Process isolation protects against crashes and does not restrict the plug-in's access to files.
+
+## Windows bridge tests
+
+Build the helper and two test bundles from the repository root. The gain example comes from the VST3 bindings already downloaded by Cargo. The variables below apply only to the current shell.
+
+```powershell
+cargo build -p daw-engine --bin overdaw-plugin-host
+cargo build -p overdaw-clap
+$fixtures = New-Item -ItemType Directory -Force target/plugin-tests
+$gain = (cargo metadata --format-version 1 | ConvertFrom-Json).packages |
+    Where-Object { $_.name -eq 'vst3' -and $_.version -eq '0.3.0' }
+cargo build --manifest-path $gain.manifest_path --example gain --target-dir target/plugin-tests/build
+Copy-Item target/plugin-tests/build/debug/examples/gain.dll target/plugin-tests/Gain.vst3
+Copy-Item target/debug/overdaw_clap.dll target/plugin-tests/OverDAW.clap
+$env:OVERDAW_TEST_BUNDLES = $fixtures.FullName
+$env:CLAP_PATH = $fixtures.FullName
+cargo test -p daw-engine --lib clap_host::bridge::tests -- --include-ignored --test-threads=1
+```
+
 ## Free third-party plug-ins
 
 [`free-clap-plugins.json`](free-clap-plugins.json) lists free CLAP plug-ins that work in OverDAW.

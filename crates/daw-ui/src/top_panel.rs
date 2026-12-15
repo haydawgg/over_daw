@@ -411,6 +411,7 @@ impl DawApp {
                         None => format!("{} tracks", self.project.tracks.len()),
                     }
                 };
+                let active_track = self.active_track_id();
                 let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
                 // The song overview never renders in the Mixer view.
                 self.transport.suppress_overview = self.bottom_tab == BottomTab::Mixer;
@@ -429,6 +430,19 @@ impl DawApp {
                     daw_core::MidiLearnTarget::TransportRecord,
                 ]
                 .map(|t| crate::midi_learn::mapping_badge_for(&self.project, &t));
+                // The shortcut edits the same source shown in the inspector.
+                let target_id = crate::recording::recording_target(&self.project, active_track).ok();
+                let target = target_id.and_then(|id| self.project.track(id));
+                let target_map = target.and_then(|t| crate::recording::audio_map(t.input_source));
+                let mut record_audio = target_map.is_some();
+                let armed_count = self.project.tracks.iter()
+                    .filter(|t| t.armed && t.accepts_clips())
+                    .count();
+                let armed_track_name = match armed_count {
+                    0 => None,
+                    1 => target.map(|t| t.name.clone()),
+                    n => Some(format!("{n} tracks")),
+                };
                 let transport_out = self.transport.ui(
                     ui,
                     &mut self.project.transport,
@@ -449,18 +463,15 @@ impl DawApp {
                         pre_roll_bars: &mut self.recording.pre_roll_bars,
                         punch_region: &mut punch_region,
                         loop_region,
-                        record_audio: &mut self.recording.record_audio,
+                        record_audio: &mut record_audio,
+                        target_id,
+                        source_locked: self.recording.session.is_some(),
                         midi_overdub: &mut self.recording.midi_overdub,
                         monitor_audio: &mut self.recording.monitor_audio,
                         metronome_enabled: &mut self.metronome.enabled,
                         metronome_gain: &mut self.metronome.gain,
                         count_in_flash,
-                        armed_track_name: self
-                            .project
-                            .tracks
-                            .iter()
-                            .find(|t| t.armed && t.accepts_clips())
-                            .map(|t| t.name.clone()),
+                        armed_track_name,
                         audio_input_name: Some(
                             self.recording
                                 .live_input
@@ -469,7 +480,7 @@ impl DawApp {
                                 .or_else(|| self.recording.input_device.clone())
                                 .unwrap_or_else(|| "System default".to_owned()),
                         ),
-                        audio_channel_label: Some(self.recording.input_channel_map.label()),
+                        audio_channel_label: Some(target_map.unwrap_or(self.recording.input_channel_map).label()),
                         capture_ready: self.retro.has_notes(),
                         midi_learn_mode: self.midi_learn.mode,
                         midi_learn_target: self.midi_learn.target.clone(),
@@ -493,6 +504,18 @@ impl DawApp {
                     },
                     cmd_tx,
                 );
+                if record_audio != target_map.is_some()
+                    && let Some(id) = target_id
+                    && let Some(track) = self.project.track_mut(id)
+                {
+                    track.input_source = if record_audio {
+                        crate::recording::audio_source(self.recording.input_channel_map)
+                    } else {
+                        daw_core::TrackInputSource::Midi
+                    };
+                    self.sync_armed_track();
+                    edits.discrete = true;
+                }
                 if transport_out.undo_clicked {
                     self.clear_toast();
                     self.perform_undo(ui_time);
@@ -737,5 +760,28 @@ mod tests {
         // The menu stays open for the follow option.
         header.click("Points follow clips");
         assert!(!header.app.timeline.auto_follow);
+    }
+
+    #[test]
+    fn recording_options_change_only_the_selected_armed_track() {
+        use daw_core::TrackInputSource::{AudioMono, Midi};
+        let mut header = Header::new(1440.0);
+        let first = header.app.project.tracks[0].id;
+        let second = header.app.project.add_track("Mic").unwrap();
+        header.app.project.track_mut(first).unwrap().armed = true;
+        header.app.project.track_mut(second).unwrap().armed = true;
+        header.app.selected_track_id = Some(second);
+        header.app.recording.input_channel_map = daw_engine::InputChannelMap::Mono(1);
+        header.frame(vec![]);
+        header.click("Recording options:");
+        header.click("Audio In");
+        assert_eq!(header.app.project.track(first).unwrap().input_source, Midi);
+        assert_eq!(
+            header.app.project.track(second).unwrap().input_source,
+            AudioMono(1)
+        );
+        assert!(header.labels().contains(&"Overdub"));
+        header.click("Monitor input");
+        assert!(header.app.recording.monitor_audio);
     }
 }

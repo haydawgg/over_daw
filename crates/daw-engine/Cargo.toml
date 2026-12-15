@@ -47,3 +47,7 @@ rustfft = { version = "6.4", optional = true }
 assert_no_alloc.workspace = true
 clack-extensions = { workspace = true, features = ["clack-plugin"] }
 clack-plugin.workspace = true
+
+[target.'cfg(any(all(target_os = "windows", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
+plughost = "=0.4.2"
+plughost-helper = "=0.4.2"

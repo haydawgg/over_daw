@@ -161,6 +161,7 @@ impl DawApp {
                     return;
                 };
                 let config = daw_core::ClapPluginConfig {
+                    isolated: plugin.default_isolation(),
                     bundle_path: plugin.path.to_string_lossy().into_owned(),
                     plugin_id: plugin.id.clone(),
                     plugin_name: plugin.name.clone(),

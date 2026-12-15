@@ -11,6 +11,8 @@
 //! claims a block that hasn't been returned. No shared payload references
 //! or custom unsafe code are needed for this in-process implementation.
 
+use clack_host::events::event_types::{TransportEvent, TransportFlags};
+use clack_host::utils::{BeatTime, SecondsTime};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -155,6 +157,7 @@ fn stereo(frames: usize) -> Stereo {
 }
 
 struct Block {
+    transport: Option<TransportEvent>,
     sequence: u64,
     input: Stereo,
     sidechain: Stereo,
@@ -165,6 +168,7 @@ struct Block {
 impl Block {
     fn new(quantum: usize) -> Self {
         Self {
+            transport: None,
             sequence: 0,
             input: stereo(quantum),
             sidechain: stereo(quantum),
@@ -194,6 +198,9 @@ impl Drop for HostExit<'_> {
 
 /// The processing side of a prototype node. Runs on the host thread.
 pub trait HostProcessor: Send + 'static {
+    /// Position at the first sample of the assembled quantum.
+    fn set_transport(&mut self, _transport: Option<TransportEvent>) {}
+
     /// Service control messages even while playback is stopped.
     fn idle(&mut self) {}
 
@@ -233,6 +240,7 @@ pub struct IsolatedClient {
     capture: Block,
     playback: Option<Block>,
     position: usize,
+    sample_rate: u32,
     sequence: u64,
     quantum: usize,
     primed: bool,
@@ -247,7 +255,7 @@ pub struct IsolatedClient {
 
 pub fn spawn_in_process_host<P: HostProcessor>(
     processor: P,
-    _sample_rate: u32,
+    sample_rate: u32,
     quantum: usize,
 ) -> std::io::Result<IsolatedClient> {
     let quantum = quantum.clamp(1, crate::MAX_BLOCK_FRAMES);
@@ -290,6 +298,7 @@ pub fn spawn_in_process_host<P: HostProcessor>(
         capture: Block::new(quantum),
         playback: None,
         position: 0,
+        sample_rate,
         sequence: 0,
         quantum,
         primed: false,
@@ -301,6 +310,26 @@ pub fn spawn_in_process_host<P: HostProcessor>(
         #[cfg(test)]
         progress,
     })
+}
+
+/// A single render slice can span several child blocks. Keep the
+/// first sample's timestamp when a block instead spans several slices.
+pub(crate) fn advance_transport(mut t: TransportEvent, frames: usize, rate: u32) -> TransportEvent {
+    if frames == 0 || !t.flags.contains(TransportFlags::IS_PLAYING) {
+        return t;
+    }
+    let delta = frames as f64 / f64::from(rate.max(1));
+    t.song_pos_seconds = SecondsTime::from_float(t.song_pos_seconds.to_float() + delta);
+    let beat = t.song_pos_beats.to_float() + delta * t.tempo / 60.;
+    t.song_pos_beats = BeatTime::from_float(beat);
+    let length =
+        4. * f64::from(t.time_signature_numerator) / f64::from(t.time_signature_denominator.max(1));
+    if length > 0. {
+        let bars = ((beat - t.bar_start.to_float()) / length).floor().max(0.);
+        t.bar_start = BeatTime::from_float(t.bar_start.to_float() + bars * length);
+        t.bar_number = t.bar_number.saturating_add(bars as i32);
+    }
+    t
 }
 
 impl IsolatedClient {
@@ -337,6 +366,22 @@ impl IsolatedClient {
         output_r: &mut [f32],
         events: &[IsolationEvent],
     ) -> bool {
+        self.process_with_transport(
+            input_l, input_r, sidechain, output_l, output_r, events, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn process_with_transport(
+        &mut self,
+        input_l: &[f32],
+        input_r: &[f32],
+        sidechain: Option<(&[f32], &[f32])>,
+        output_l: &mut [f32],
+        output_r: &mut [f32],
+        events: &[IsolationEvent],
+        transport: Option<&TransportEvent>,
+    ) -> bool {
         let frames = input_l.len();
         assert_eq!(input_r.len(), frames);
         assert_eq!(output_l.len(), frames);
@@ -352,6 +397,8 @@ impl IsolatedClient {
         while start < frames {
             if self.position == 0 {
                 self.begin_quantum();
+                self.capture.transport =
+                    transport.map(|t| advance_transport(*t, start, self.sample_rate));
             }
             let count = (frames - start).min(self.quantum - self.position);
             let end = start + count;
@@ -547,6 +594,7 @@ fn run_host<P: HostProcessor>(
         let [left, right] = &mut block.output;
         left.fill(0.0);
         right.fill(0.0);
+        processor.set_transport(block.transport);
         processor.process_sc(
             &block.input[0],
             &block.input[1],

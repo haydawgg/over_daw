@@ -387,7 +387,7 @@ impl TimelineView {
                                                     armed,
                                                     role::RECORD,
                                                     OnStyle::Solid,
-                                                    "Record arm: MIDI recording and live input go to this track",
+                                                    "Arm this track to record its selected MIDI or audio input",
                                                 ))
                                                 .clicked()
                                             {
@@ -409,7 +409,7 @@ impl TimelineView {
                                                     monitor,
                                                     role::MONITOR,
                                                     OnStyle::Tint,
-                                                    "Input monitoring: hear live MIDI through this track",
+                                                    "Hear this armed track. For audio, enable Monitor input in Recording options.",
                                                 ))
                                                 .clicked()
                                             {

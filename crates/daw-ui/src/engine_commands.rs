@@ -211,6 +211,7 @@ fn clap_coalesces(previous: &ClapTrackCommand, next: &ClapTrackCommand) -> bool 
             },
         ) => a == b && ra == rb,
         (SetMonitorTrack { .. }, SetMonitorTrack { .. }) => true,
+        (SetMonitorRoute { track_id: a, .. }, SetMonitorRoute { track_id: b, .. }) => a == b,
         _ => false,
     }
 }

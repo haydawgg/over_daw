@@ -2,12 +2,12 @@
 
 use super::*;
 
-/// Serializable reference and saved binary state for a CLAP plugin mounted on a track.
+/// Serializable reference and saved binary state for a hosted plug-in mounted on a track.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ClapPluginConfig {
-    /// Path to the `.clap` dynamic library / bundle.
+    /// Path to the installed bundle or the built-in bundle identifier.
     pub bundle_path: String,
-    /// Unique CLAP plugin identifier (e.g. `"com.u-he.diva"`).
+    /// CLAP identifier or a format-prefixed VST3 or Audio Unit class ID.
     pub plugin_id: String,
     /// Display name cached for UI when offline or before rescanning.
     #[serde(default)]
@@ -16,10 +16,10 @@ pub struct ClapPluginConfig {
     #[serde(default)]
     pub bypassed: bool,
     /// Run this plug-in's audio in a separate host process (crash/hang
-    /// isolation). Experimental; defaults off (in-process).
+    /// isolation). Older projects retain their saved CLAP hosting mode.
     #[serde(default)]
     pub isolated: bool,
-    /// Opaque CLAP `state` extension binary preset blob. Serializes as a
+    /// Opaque plug-in state or fallback parameter snapshot. Serializes as a
     /// base64 string; legacy integer-array JSON still deserializes.
     #[serde(default, with = "state_blob_serde")]
     pub state_blob: std::sync::Arc<[u8]>,
@@ -136,7 +136,16 @@ impl TrackKind {
 }
 
 /// Maximum number of group (submix) buses.
-pub const MAX_GROUPS: usize = 8;
+pub const MAX_GROUPS: usize = 16;
+
+/// A track's engine routing: kind, output bus, direct hardware pair, and
+/// sends `(return_id, level, pre_fader)` padded with zero slots.
+pub type TrackRouting = (
+    TrackKind,
+    Option<u64>,
+    Option<u8>,
+    [(u64, f32, bool); MAX_RETURNS],
+);
 
 /// A send from one track to a return track.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -391,6 +400,11 @@ pub struct Track {
     /// Group bus this track sums into (`None` = Master).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_bus: Option<u64>,
+    /// Direct stereo hardware output pair (`None` = route to `output_bus`/Master).
+    /// Pair `n` feeds hardware channels `2n+1` and `2n+2` and bypasses the Master fader,
+    /// inserts and mono check. Mutually exclusive with `output_bus`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_output: Option<u8>,
     /// Post-fader sends to return tracks.
     #[serde(default)]
     pub sends: Vec<TrackSend>,
@@ -469,6 +483,7 @@ impl Track {
             legacy_clap_effect: None,
             kind: TrackKind::Instrument,
             output_bus: None,
+            hardware_output: None,
             sends: Vec::new(),
             send_automation: Vec::new(),
             color: Some(color),
@@ -632,10 +647,10 @@ impl Track {
             .map_or(self.audio_clips.as_slice(), std::slice::from_ref)
     }
 
-    /// Engine routing: kind, output bus, and sends `(return_id, level, pre_fader)`
-    /// padded with zero slots.
+    /// Engine routing: kind, output bus, direct hardware pair, and sends
+    /// `(return_id, level, pre_fader)` padded with zero slots.
     #[must_use]
-    pub fn routing(&self) -> (TrackKind, Option<u64>, [(u64, f32, bool); MAX_RETURNS]) {
+    pub fn routing(&self) -> TrackRouting {
         let mut sends = [(0, 0.0, false); MAX_RETURNS];
         let mut count = 0;
         for send in &self.sends {
@@ -655,7 +670,7 @@ impl Track {
             sends[count] = (lane.return_id, 0.0, false);
             count += 1;
         }
-        (self.kind, self.output_bus, sends)
+        (self.kind, self.output_bus, self.hardware_output, sends)
     }
 
     /// Sets this track's send to `return_id` (removing it at 0) without checking that the

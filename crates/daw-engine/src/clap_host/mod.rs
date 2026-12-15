@@ -43,6 +43,8 @@ use daw_core::{MAX_TRACKS, PPQ, SignatureMap};
 
 use crate::sequencer::AudioRenderContext;
 
+#[cfg(plugin_bridge)]
+mod bridge;
 mod discovery;
 mod handlers;
 mod node;
@@ -51,6 +53,7 @@ mod node_process;
 mod plugin;
 mod ports;
 mod rack;
+
 mod slot;
 mod state;
 pub use discovery::*;
@@ -59,6 +62,33 @@ pub(crate) use ports::*;
 pub use state::*;
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// Call at application startup, before initializing graphics or audio. This
+/// lets a single-file installation also serve as its own plug-in helper.
+pub fn initialize_plugin_host() -> Option<std::process::ExitCode> {
+    #[cfg(plugin_bridge)]
+    {
+        if plughost_helper::started_as_helper() {
+            return Some(plughost_helper::run());
+        }
+        if let Ok(path) = std::env::current_exe() {
+            let _ = bridge::APPLICATION.set(path);
+        }
+    }
+    None
+}
+
+enum MainInstance {
+    Local(PluginInstance<OverDawClapHost>),
+    #[cfg(plugin_bridge)]
+    Remote(Box<bridge::Control>),
+}
+
+enum AudioInstance {
+    Local(PluginAudioProcessor<OverDawClapHost>),
+    #[cfg(plugin_bridge)]
+    Remote(Box<bridge::Audio>),
+}
 
 /// Input events per plug-in per block (preallocated; never grows on the RT thread).
 const CLAP_EVENT_CAPACITY: usize = 1024;
@@ -113,16 +143,16 @@ pub enum ClapHostError {
 impl fmt::Display for ClapHostError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidInput(msg) => write!(f, "invalid CLAP plugin input: {msg}"),
-            Self::EntryLoad(msg) => write!(f, "failed to load CLAP bundle: {msg}"),
+            Self::InvalidInput(msg) => write!(f, "invalid plug-in input: {msg}"),
+            Self::EntryLoad(msg) => write!(f, "failed to load plug-in bundle: {msg}"),
             Self::NoPluginFactory => write!(f, "CLAP bundle does not expose a plugin factory"),
             Self::PluginNotFound { path, plugin_id } => write!(
                 f,
                 "CLAP plugin '{plugin_id}' not found in {}",
                 path.display()
             ),
-            Self::Instance(msg) => write!(f, "CLAP plugin instantiation failed: {msg}"),
-            Self::ActivationFailed(msg) => write!(f, "CLAP plugin activation failed: {msg}"),
+            Self::Instance(msg) => write!(f, "Plug-in instantiation failed: {msg}"),
+            Self::ActivationFailed(msg) => write!(f, "Plug-in activation failed: {msg}"),
             Self::StartProcessingFailed(msg) => {
                 write!(f, "CLAP plugin failed to start processing: {msg}")
             }
@@ -133,9 +163,9 @@ impl fmt::Display for ClapHostError {
                 f,
                 "plug-in latency of {samples} samples exceeds the supported {MAX_PLUGIN_LATENCY}"
             ),
-            Self::State(msg) => write!(f, "CLAP state error: {msg}"),
+            Self::State(msg) => write!(f, "Plug-in state error: {msg}"),
             Self::TrackCapacityReached => write!(f, "CLAP plugin rack track capacity reached"),
-            Self::Editor(msg) => write!(f, "CLAP plug-in editor: {msg}"),
+            Self::Editor(msg) => write!(f, "Plug-in editor: {msg}"),
         }
     }
 }
@@ -187,7 +217,7 @@ pub struct LoadedClapPlugin {
     pub plugin_id: String,
     pub plugin_name: String,
     pub role: ClapPluginRole,
-    pub instance: PluginInstance<OverDawClapHost>,
+    instance: MainInstance,
     /// Whether the plug-in declared a second (sidechain) input port.
     has_sidechain: bool,
     /// Whether the plug-in's own floating editor window currently exists.
@@ -246,7 +276,7 @@ pub struct ClapAudioNode {
     max_frames: usize,
     /// Started lazily on the audio thread (CLAP's `start_processing` is an audio-thread call)
     /// and stopped there again before the node is handed back for deactivation.
-    processor: PluginAudioProcessor<OverDawClapHost>,
+    processor: AudioInstance,
     /// `start_processing` failed; the node outputs silence (or passes audio through).
     start_failed: bool,
     input_ports: AudioPorts,
@@ -349,6 +379,11 @@ pub enum ClapTrackCommand {
     },
     /// Which track hears the monitor feed (`0` = none; the input is discarded).
     SetMonitorTrack { track_id: u64 },
+    /// Route raw input channels to one mixer strip, or disable that strip.
+    SetMonitorRoute {
+        track_id: u64,
+        map: Option<crate::audio_input::InputChannelMap>,
+    },
 }
 
 /// Retired CLAP audio nodes pushed off the audio thread for main-thread deactivation and drop.

@@ -14,7 +14,7 @@ pub(super) struct ChunkContext<'a> {
     pub(super) frames: usize,
     pub(super) audio_ctx: Option<AudioRenderContext<'a>>,
     pub(super) transport: Option<TransportEvent>,
-    pub(super) solo_mask: u64,
+    pub(super) solo_mask: SlotMask,
     pub(super) any_solo: bool,
     /// Per-sample gain smoothing coefficient.
     pub(super) coeff: f32,
@@ -46,6 +46,9 @@ impl TrackMixer {
     /// Clears stem taps, renders the metronome and reference, resets chunk
     /// peaks and ticks modulators/Note FX for every control block started.
     pub(super) fn begin_chunk(&mut self, frames: usize, audio_ctx: Option<AudioRenderContext<'_>>) {
+        if let Some(feed) = &mut self.monitor {
+            feed.begin_chunk();
+        }
         if self.stem_taps_active() {
             self.tap_l[..frames].fill(0.0);
             self.tap_r[..frames].fill(0.0);
@@ -139,13 +142,13 @@ impl TrackMixer {
     /// Slot indices of `pass` in routing dependency order: sidechain sources
     /// before consumers, and a bus before the bus/master it feeds. Cycles are
     /// broken cleanly. Fixed stack arrays only. Slot count is bounded by
-    /// `MAX_TRACKS` (64); a larger rack falls back to index order.
-    pub(super) fn pass_render_order(&self, pass: u8) -> ([usize; 64], usize) {
-        let slot_count = self.channels.len().min(64);
-        let mut order = [0_usize; 64];
+    /// `MAX_TRACKS`; a larger rack falls back to index order.
+    pub(super) fn pass_render_order(&self, pass: u8) -> ([usize; MAX_TRACKS], usize) {
+        let slot_count = self.channels.len().min(MAX_TRACKS);
+        let mut order = [0_usize; MAX_TRACKS];
         let mut order_len = slot_count;
         if slot_count == self.channels.len() {
-            let mut eligible = [false; 64];
+            let mut eligible = [false; MAX_TRACKS];
             let mut eligible_count = 0_usize;
             for (idx, slot) in self.channels.iter().enumerate() {
                 let slot_pass = u8::from(slot.is_return || slot.is_group);
@@ -154,25 +157,31 @@ impl TrackMixer {
                     eligible_count += 1;
                 }
             }
-            let mut deps = [0_u64; 64];
+            let mut deps = [SlotMask::EMPTY; MAX_TRACKS];
             for idx in 0..slot_count {
                 if !eligible[idx] {
                     continue;
                 }
                 let track_id = self.channels[idx].track_id;
                 // A bus feeding another bus (or a send into a return)
-                // must render after its source.
+                // must render after its source. A hardware-direct node
+                // bypasses any bus edge.
+                let output_bus = if self.channels[idx].hardware_output.is_some() {
+                    0
+                } else {
+                    self.channels[idx].output_bus
+                };
                 for (target_idx, target) in self.channels.iter().enumerate() {
                     if !eligible[target_idx] {
                         continue;
                     }
-                    let fed_by_this = self.channels[idx].output_bus == target.track_id
+                    let fed_by_this = output_bus == target.track_id
                         || self.channels[idx]
                             .sends
                             .iter()
                             .any(|send| send.0 == target.track_id);
                     if fed_by_this {
-                        deps[target_idx] |= 1_u64 << idx;
+                        deps[target_idx].insert(idx);
                     }
                 }
                 for fx in 0..daw_core::MAX_TRACK_EFFECTS {
@@ -183,35 +192,35 @@ impl TrackMixer {
                             .iter()
                             .position(|c| c.in_use && c.track_id == source)
                         && src != idx
-                        && src < 64
+                        && src < MAX_TRACKS
                         && eligible[src]
                     {
-                        deps[idx] |= 1_u64 << src;
+                        deps[idx].insert(src);
                     }
                 }
             }
-            let mut visited = 0_u64;
+            let mut visited = SlotMask::EMPTY;
             order_len = 0;
             while order_len < eligible_count {
                 let mut progressed = false;
                 for idx in 0..slot_count {
-                    if !eligible[idx] || visited & (1_u64 << idx) != 0 {
+                    if !eligible[idx] || visited.contains(idx) {
                         continue;
                     }
-                    if deps[idx] & !visited == 0 {
+                    if deps[idx].and_not(visited).is_empty() {
                         order[order_len] = idx;
                         order_len += 1;
-                        visited |= 1_u64 << idx;
+                        visited.insert(idx);
                         progressed = true;
                     }
                 }
                 if !progressed {
                     // Cycle: break it by taking the first remaining slot.
                     for (idx, &is_eligible) in eligible.iter().enumerate().take(slot_count) {
-                        if is_eligible && visited & (1_u64 << idx) == 0 {
+                        if is_eligible && !visited.contains(idx) {
                             order[order_len] = idx;
                             order_len += 1;
-                            visited |= 1_u64 << idx;
+                            visited.insert(idx);
                             break;
                         }
                     }
@@ -274,7 +283,15 @@ impl TrackMixer {
         let has_pre_sends = send_targets
             .iter()
             .any(|&(index, _, pre)| index != usize::MAX && pre);
-        let output_bus = self.channels[slot_index].output_bus;
+        let hardware_output = self.channels[slot_index]
+            .hardware_output
+            .filter(|&pair| usize::from(pair) < MAX_OUTPUT_PAIRS);
+        // A direct hardware route replaces any output-bus edge.
+        let output_bus = if hardware_output.is_some() {
+            0
+        } else {
+            self.channels[slot_index].output_bus
+        };
         let (group_target, return_target) = if output_bus != 0 {
             (
                 self.groups
@@ -301,11 +318,12 @@ impl TrackMixer {
             sidechain_tapped,
         );
         let bus_bound = output_bus != 0 && (group_target.is_some() || return_target.is_some());
+        let direct_bound = hardware_output.is_some();
         let tapped =
             self.stem_tap_count > 0 && self.stem_taps[..self.stem_tap_count].contains(&track_id);
-        if bus_bound && tapped {
-            // An exported bus-bound node must land on the master
-            // timeline: re-time a copy from `out_time` to `master`.
+        if (bus_bound || direct_bound) && tapped {
+            // An exported bus-bound or hardware-direct node must land on the
+            // master timeline: re-time a copy from `out_time` to `master`.
             let slot = &mut self.channels[slot_index];
             let align = chunk.max_latency.saturating_sub(out_time);
             slot.out_l[..frames].copy_from_slice(&self.scratch_l[..frames]);
@@ -329,7 +347,13 @@ impl TrackMixer {
         } else {
             self.channels[slot_index].return_alignment.reset();
         }
-        // Output edge: delay to the target's arrival (bus or master).
+        // Output edge: delay to the target's arrival (bus, master, or a
+        // hardware pair aligned with the post-master main output).
+        if self.channels[slot_index].inline_growth {
+            self.channels[slot_index]
+                .track_compensation
+                .grow_inline(out_delay, DELAY_LINE_MAX[1]);
+        }
         self.channels[slot_index].track_compensation.process(
             out_delay,
             &mut self.scratch_l[..frames],
@@ -350,6 +374,25 @@ impl TrackMixer {
                 for i in 0..frames {
                     input.left[i] += self.scratch_l[i];
                     input.right[i] += self.scratch_r[i];
+                }
+            }
+            return monitored;
+        }
+        if let Some(pair) = hardware_output {
+            // Hardware-direct: append at this sub-slice's offset in the
+            // outer chunk. Stem renders tap the re-timed copy above and
+            // never write hardware-buffer audio into the stereo stem output.
+            if !self.channels[slot_index].dry_muted && !self.stem_taps_active() {
+                let offset = self.master_sc_frames;
+                let end = offset.saturating_add(frames).min(MAX_BLOCK_FRAMES);
+                if end > offset {
+                    let count = end - offset;
+                    let direct_l = &mut self.direct_l[usize::from(pair)][offset..end];
+                    let direct_r = &mut self.direct_r[usize::from(pair)][offset..end];
+                    for i in 0..count {
+                        direct_l[i] += self.scratch_l[i];
+                        direct_r[i] += self.scratch_r[i];
+                    }
                 }
             }
             return monitored;
@@ -389,7 +432,7 @@ impl TrackMixer {
         if u8::from(is_return || is_group) != pass {
             return None;
         }
-        let audible = chunk.solo_mask & (1_u64 << slot_index) != 0;
+        let audible = chunk.solo_mask.contains(slot_index);
         let (target_gl, target_gr) =
             self.channels[slot_index].target_gains(chunk.any_solo, audible);
         let target_gate = self.channels[slot_index].target_gate(chunk.any_solo, audible);
@@ -418,7 +461,7 @@ impl TrackMixer {
         let hears_input = pass == 0
             && !self.channels[slot_index].frozen
             && self.monitor.is_some()
-            && track_id == self.monitor_track;
+            && self.channels[slot_index].monitor_map.is_some();
         if pass == 0
             && !hears_input
             && chunk.max_latency == 0
@@ -506,11 +549,16 @@ impl TrackMixer {
             }
             if plan.hears_input
                 && let Some(feed) = &mut self.monitor
+                && let Some(map) = slot.monitor_map
             {
-                feed.add_into(&mut self.scratch_l, &mut self.scratch_r, frames);
+                feed.mix_route(map, &mut self.scratch_l, &mut self.scratch_r, frames);
                 monitored = true;
             }
             if !slot.frozen {
+                if slot.inline_growth {
+                    slot.dry_compensation
+                        .grow_inline(instrument_latency, DELAY_LINE_MAX[0]);
+                }
                 slot.dry_compensation.process(
                     instrument_latency,
                     &mut self.scratch_l[..frames],

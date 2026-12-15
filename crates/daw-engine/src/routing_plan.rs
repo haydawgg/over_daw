@@ -19,11 +19,13 @@ pub const MAX_COMPENSATION_DELAY: u32 = 65_536;
 pub const NO_DELAY_POOL_SLOT: u16 = u16::MAX;
 
 /// Sidechain sources tracked per node (instrument plus insert slots).
-pub const MAX_SIDECHAIN_SOURCES: usize = 9;
+pub const MAX_SIDECHAIN_SOURCES: usize = 1 + daw_core::MAX_TRACK_EFFECTS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanTarget {
     Master,
+    /// Direct stereo hardware output pair, aligned with the pre-master timeline.
+    Hardware(u8),
     TrackSlot(u16),
 }
 
@@ -86,6 +88,7 @@ pub struct TrackRoutingInput {
     pub track_slot: u16,
     pub kind: TrackKind,
     pub output_bus: Option<u64>,
+    pub hardware_output: Option<u8>,
     pub sends: [(u64, f32, bool); MAX_RETURNS],
     pub own_latency_frames: u32,
     pub sidechain_sources: [Option<u64>; MAX_SIDECHAIN_SOURCES],
@@ -105,6 +108,7 @@ impl TrackRoutingInput {
             track_slot,
             kind,
             output_bus,
+            hardware_output: None,
             sends: [(0, 0.0, false); MAX_RETURNS],
             own_latency_frames,
             sidechain_sources: [None; MAX_SIDECHAIN_SOURCES],
@@ -139,9 +143,10 @@ pub fn routing_inputs_from_project(
         let Some(track_slot) = slot_of(track.id) else {
             continue;
         };
-        let (kind, output_bus, sends) = track.routing();
+        let (kind, output_bus, hardware_output, sends) = track.routing();
         let mut input =
             TrackRoutingInput::new(track.id, track_slot, kind, output_bus, latency_of(track.id));
+        input.hardware_output = hardware_output;
         input.sends = sends;
         let mut sources = [None; MAX_SIDECHAIN_SOURCES];
         let mut count = 0_usize;
@@ -182,7 +187,8 @@ pub fn compile_routing_plan(nodes: &[TrackRoutingInput]) -> RoutingPlan {
     let mut hard_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut hard_in: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (u, node) in nodes[..n].iter().enumerate() {
-        if let Some(bus_id) = node.output_bus
+        if node.hardware_output.is_none()
+            && let Some(bus_id) = node.output_bus
             && let Some(v) = find_idx(bus_id)
             && v != u
         {
@@ -278,7 +284,7 @@ pub fn compile_routing_plan(nodes: &[TrackRoutingInput]) -> RoutingPlan {
     }
     let mut master_arrival = 0_u32;
     for &u in &order {
-        if nodes[u].output_bus.and_then(find_idx).is_none() {
+        if nodes[u].hardware_output.is_some() || nodes[u].output_bus.and_then(find_idx).is_none() {
             master_arrival = master_arrival.max(out_lat[u]);
         }
     }
@@ -294,16 +300,21 @@ pub fn compile_routing_plan(nodes: &[TrackRoutingInput]) -> RoutingPlan {
     let mut send_delays: Vec<SendDelayKey> = Vec::new();
     for &u in &order {
         let node = &nodes[u];
-        let (output_target, raw_out_delay) = match node.output_bus.and_then(find_idx) {
-            Some(v) => (
-                PlanTarget::TrackSlot(nodes[v].track_slot),
-                arrival[v].saturating_sub(out_lat[u]),
-            ),
-            None => (
-                PlanTarget::Master,
-                master_arrival.saturating_sub(out_lat[u]),
-            ),
-        };
+        let (output_target, raw_out_delay) =
+            match (node.hardware_output, node.output_bus.and_then(find_idx)) {
+                (Some(pair), _) => (
+                    PlanTarget::Hardware(pair),
+                    master_arrival.saturating_sub(out_lat[u]),
+                ),
+                (None, Some(v)) => (
+                    PlanTarget::TrackSlot(nodes[v].track_slot),
+                    arrival[v].saturating_sub(out_lat[u]),
+                ),
+                (None, None) => (
+                    PlanTarget::Master,
+                    master_arrival.saturating_sub(out_lat[u]),
+                ),
+            };
         let output_delay_frames = clamp_delay(raw_out_delay);
         let mut sends = [None; MAX_RETURNS];
         let mut send_count = 0_u8;
@@ -431,6 +442,17 @@ mod tests {
         assert!(source_pos < consumer_pos);
         assert_eq!(step(&plan, 1).arrival_latency_frames, 0);
         assert_eq!(plan.master_arrival_frames, 500);
+    }
+
+    #[test]
+    fn hardware_direct_node_is_a_root_target_aligned_with_master_arrival() {
+        let mut direct = node(1, 0, TrackKind::Instrument, None, 0);
+        direct.hardware_output = Some(3);
+        let latent = node(2, 1, TrackKind::Instrument, None, 1000);
+        let plan = compile_routing_plan(&[direct, latent]);
+        assert_eq!(plan.master_arrival_frames, 1000);
+        assert_eq!(step(&plan, 1).output_target, PlanTarget::Hardware(3));
+        assert_eq!(step(&plan, 1).output_delay_frames, 1000);
     }
 
     #[test]

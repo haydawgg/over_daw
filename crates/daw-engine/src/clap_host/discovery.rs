@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// Returns standard OS-specific CLAP search directories (plus `CLAP_PATH` overrides).
+/// Returns standard OS-specific plug-in search directories (plus `CLAP_PATH` overrides).
 #[must_use]
 pub fn default_clap_search_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
@@ -56,17 +56,65 @@ pub fn default_clap_search_paths() -> Vec<PathBuf> {
         push_unique(PathBuf::from("/usr/local/lib/clap"));
     }
 
+    #[cfg(plugin_bridge)]
+    {
+        if let Some(extra) = std::env::var_os("VST3_PATH") {
+            for path in std::env::split_paths(&extra) {
+                push_unique(path);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let common = std::env::var_os("COMMONPROGRAMFILES")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Common Files"));
+            push_unique(common.join("VST3"));
+            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                push_unique(PathBuf::from(local).join("Programs/Common/VST3"));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        for base in
+            std::iter::once(PathBuf::from("/")).chain(std::env::var_os("HOME").map(PathBuf::from))
+        {
+            push_unique(base.join("Library/Audio/Plug-Ins/VST3"));
+            push_unique(base.join("Library/Audio/Plug-Ins/Components"));
+        }
+    }
     paths
 }
 
-/// Scans [`default_clap_search_paths()`] for `.clap` bundles and returns discovered descriptors.
+/// These formats always run in the helper, even in imported projects.
+pub fn requires_plugin_bridge(path: &Path) -> bool {
+    cfg!(plugin_bridge)
+        && path.extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("vst3")
+                || (cfg!(target_os = "macos") && ext.eq_ignore_ascii_case("component"))
+        })
+}
+
+impl DiscoveredClapPlugin {
+    pub fn default_isolation(&self) -> bool {
+        cfg!(plugin_bridge) && !is_builtin_bundle(&self.path)
+    }
+
+    pub fn format_name(&self) -> &'static str {
+        match self.path.extension().and_then(|e| e.to_str()) {
+            Some(e) if e.eq_ignore_ascii_case("vst3") => "VST3",
+            Some(e) if e.eq_ignore_ascii_case("component") => "AU",
+            _ => "CLAP",
+        }
+    }
+}
+
+/// Scans [`default_clap_search_paths()`] for supported plug-in bundles and returns discovered descriptors.
 #[must_use]
 pub fn scan_clap_plugins() -> Vec<DiscoveredClapPlugin> {
     let paths = default_clap_search_paths();
     scan_clap_plugins_in(&paths)
 }
 
-/// Scans the provided `search_paths` directories for `.clap` bundles.
+/// Scans the provided `search_paths` directories for supported plug-in bundles.
 #[must_use]
 pub fn scan_clap_plugins_in(search_paths: &[PathBuf]) -> Vec<DiscoveredClapPlugin> {
     let bundle_paths = clap_bundle_paths(search_paths);
@@ -140,7 +188,7 @@ pub(super) fn builtin_entry() -> Result<PluginEntry, ClapHostError> {
 }
 
 /// Whether a saved `bundle_path` can load on this machine as-is: an
-/// existing `.clap` inside a configured CLAP directory (or a built-in).
+/// existing bundle inside a configured plug-in directory (or a built-in).
 #[must_use]
 pub fn bundle_path_loads_here(bundle_path: &str) -> bool {
     let path = Path::new(bundle_path);
@@ -149,9 +197,7 @@ pub fn bundle_path_loads_here(bundle_path: &str) -> bool {
     }
     lexically_normalized(path).is_some_and(|path| {
         path.exists()
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("clap"))
+            && is_plugin_bundle(&path)
             && is_inside_search_paths(&path, &default_clap_search_paths())
     })
 }
@@ -312,6 +358,11 @@ pub(super) fn scan_bundles(bundle_paths: Vec<PathBuf>) -> Vec<DiscoveredClapPlug
     let mut seen_plugins = HashSet::new();
 
     for bundle_path in bundle_paths {
+        #[cfg(plugin_bridge)]
+        if requires_plugin_bridge(&bundle_path) {
+            discovered.extend(bridge::scan(&bundle_path));
+            continue;
+        }
         // SAFETY: `PluginEntry::load` invokes external dynamic library entrypoints per CLAP spec.
         let Ok(entry) = (unsafe { PluginEntry::load(&bundle_path) }) else {
             continue;
@@ -410,6 +461,10 @@ pub(super) fn is_clap_bundle(path: &Path) -> bool {
         && (cfg!(target_os = "macos") || !path.is_dir())
 }
 
+pub(super) fn is_plugin_bundle(path: &Path) -> bool {
+    is_clap_bundle(path) || requires_plugin_bridge(path)
+}
+
 pub(super) fn collect_clap_bundles(
     dir: &Path,
     depth: usize,
@@ -419,7 +474,7 @@ pub(super) fn collect_clap_bundles(
     if depth > MAX_SCAN_DEPTH || !dir.exists() {
         return;
     }
-    if is_clap_bundle(dir) {
+    if is_plugin_bundle(dir) {
         if visited.insert(dir.to_path_buf()) {
             out.push(dir.to_path_buf());
         }
@@ -431,7 +486,7 @@ pub(super) fn collect_clap_bundles(
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if is_clap_bundle(&path) {
+        if is_plugin_bundle(&path) {
             if visited.insert(path.clone()) {
                 out.push(path);
             }

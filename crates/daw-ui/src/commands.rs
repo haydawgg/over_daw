@@ -49,7 +49,7 @@ macro_rules! commands {
 commands! {
     Play, General, "Play / Pause", plain(Key::Space);
     Stop, General, "Stop and rewind";
-    Record, General, "Record MIDI";
+    Record, General, "Record Armed Tracks";
     Capture, General, "Capture Recent MIDI";
     Metronome, General, "Toggle metronome";
     MasterReverb, General, "Add master reverb";
@@ -75,7 +75,7 @@ commands! {
     GhostNotes, General, "Toggle ghost notes";
     InstrumentParameters, General, "Open instrument parameters";
     EffectParameters, General, "Open effect parameters";
-    ScanPlugins, General, "Scan CLAP Plug-ins";
+    ScanPlugins, General, "Scan Plug-ins";
     OpenProject, General, "Open project", cmd(Key::O);
     Save, General, "Save project", cmd(Key::S);
     OpenDemo, General, "Open demo";
@@ -289,10 +289,8 @@ impl DawApp {
             VolumeAutomation => track().is_some_and(|t| !t.is_frozen()),
             DeleteTrack
                 if self
-                    .recording
-                    .session
-                    .as_ref()
-                    .is_some_and(|s| Some(s.track_id) == self.selected_track_id) =>
+                    .selected_track_id
+                    .is_some_and(|id| self.recording.protects_track(id)) =>
             {
                 false
             }
@@ -480,7 +478,7 @@ impl DawApp {
                     std::thread::spawn(move || {
                         let _ = tx.send(crate::plugin_worker::scan());
                     });
-                    self.set_status("Scanning CLAP plug-ins…", false, time);
+                    self.set_status("Scanning plug-ins…", false, time);
                 }
             }
             Metronome => {

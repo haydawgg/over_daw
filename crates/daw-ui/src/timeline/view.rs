@@ -13,7 +13,7 @@ impl TimelineView {
         editor_focus: &mut EditorFocus,
         playhead_tick: u64,
         total_display_bars: u32,
-        recording_preview: Option<(u64, u64, u64)>,
+        recording_preview: Option<&crate::recording::RecordSession>,
         command: Option<Id>,
     ) -> TimelineOutput {
         let mut out = TimelineOutput::default();

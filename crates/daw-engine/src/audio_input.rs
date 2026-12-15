@@ -34,6 +34,25 @@ impl Default for InputChannelMap {
 }
 
 impl InputChannelMap {
+    /// A mono device can also supply the default stereo pair by duplication.
+    pub fn available_on(self, channels: usize) -> bool {
+        match self {
+            Self::Mono(ch) => usize::from(ch) < channels,
+            Self::StereoPair(ch) => usize::from(ch) + 1 < channels || (ch == 0 && channels == 1),
+        }
+    }
+
+    fn indices(self, channels: usize) -> (usize, usize) {
+        let (Self::Mono(first) | Self::StereoPair(first)) = self;
+        let l = usize::from(first).min(channels - 1);
+        let r = if matches!(self, Self::StereoPair(_)) {
+            (l + 1).min(channels - 1)
+        } else {
+            l
+        };
+        (l, r)
+    }
+
     /// Atomic encoding for live switching from the UI thread: the top bit
     /// marks a stereo pair, the low bits carry the channel index.
     fn encode(self) -> u32 {
@@ -126,7 +145,8 @@ impl AudioInput {
             Arc::new(std::array::from_fn(|_| AtomicU32::new(0)));
         let errors = Arc::new(AtomicU64::new(0));
         let channel_map = Arc::new(AtomicU32::new(channel_map.encode()));
-        let (monitor_producer, monitor_consumer) = RingBuffer::new(MONITOR_CAPACITY_FRAMES * 2);
+        let (monitor_producer, monitor_consumer) =
+            RingBuffer::new(MONITOR_CAPACITY_FRAMES * capture_channels);
         let shared = Capture {
             producer,
             monitor: monitor_producer,
@@ -163,7 +183,11 @@ impl AudioInput {
             peak,
             channel_peaks,
             errors,
-            monitor_feed: Some(MonitorFeed::new(monitor_consumer, sample_rate)),
+            monitor_feed: Some(MonitorFeed::with_channels(
+                monitor_consumer,
+                sample_rate,
+                capture_channels,
+            )),
             channel_map,
         })
     }
@@ -273,8 +297,7 @@ struct Capture {
 }
 
 impl Capture {
-    /// Captures every hardware channel raw; the monitoring copy is folded to
-    /// stereo through the live channel map.
+    /// Both rings carry complete hardware frames. The map selects the input meter.
     fn push<T>(&mut self, data: &[T])
     where
         T: SizedSample,
@@ -287,28 +310,14 @@ impl Capture {
         let mut peak = 0.0_f32;
         let mut channel_peaks = [0.0_f32; MAX_CAPTURE_CHANNELS];
         for frame in data.chunks_exact(self.channels) {
-            let (left, right) = match map {
-                InputChannelMap::Mono(channel) => {
-                    let sample = sample_at(frame, (channel as usize).min(self.channels - 1));
-                    (sample, sample)
-                }
-                InputChannelMap::StereoPair(channel) => {
-                    let left_index = (channel as usize).min(self.channels - 1);
-                    let left = sample_at(frame, left_index);
-                    let right = frame
-                        .get(channel as usize + 1)
-                        .map_or(left, |&s| sanitize(<f32 as FromSample<T>>::from_sample_(s)));
-                    (left, right)
-                }
-            };
-            peak = peak.max(left.abs()).max(right.abs());
-            if self.monitor.slots() >= 2 {
-                let _ = self.monitor.push(left);
-                let _ = self.monitor.push(right);
-            }
-            if self.producer.slots() < self.capture_channels {
+            let (l, r) = map.indices(self.capture_channels);
+            peak = peak
+                .max(sample_at(frame, l).abs())
+                .max(sample_at(frame, r).abs());
+            let monitor = self.monitor.slots() >= self.capture_channels;
+            let record = self.producer.slots() >= self.capture_channels;
+            if !record {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
-                continue;
             }
             for (channel, peak) in channel_peaks
                 .iter_mut()
@@ -317,7 +326,12 @@ impl Capture {
             {
                 let sample = sample_at(frame, channel.min(self.channels - 1));
                 *peak = peak.max(sample.abs());
-                let _ = self.producer.push(sample);
+                if monitor {
+                    let _ = self.monitor.push(sample);
+                }
+                if record {
+                    let _ = self.producer.push(sample);
+                }
             }
         }
         let previous = f32::from_bits(self.peak.load(Ordering::Relaxed));
@@ -344,30 +358,9 @@ pub fn demux_interleaved(
     let channels = raw_channels.max(1);
     let frames = raw.len() / channels;
     dst_stereo.reserve(frames * 2);
-    for frame in 0..frames {
-        let samples = &raw[frame * channels..(frame + 1) * channels];
-        let (left, right) = match map {
-            InputChannelMap::Mono(channel) => {
-                let sample = samples
-                    .get(usize::from(channel))
-                    .copied()
-                    .or_else(|| samples.last().copied())
-                    .unwrap_or(0.0);
-                (sample, sample)
-            }
-            InputChannelMap::StereoPair(channel) => {
-                let index = usize::from(channel);
-                let left = samples
-                    .get(index)
-                    .copied()
-                    .or_else(|| samples.last().copied())
-                    .unwrap_or(0.0);
-                let right = samples.get(index + 1).copied().unwrap_or(left);
-                (left, right)
-            }
-        };
-        dst_stereo.push(left);
-        dst_stereo.push(right);
+    let (l, r) = map.indices(channels);
+    for frame in raw.chunks_exact(channels) {
+        dst_stereo.extend_from_slice(&[frame[l], frame[r]]);
     }
 }
 
@@ -414,12 +407,18 @@ const MONITOR_MAX_BACKLOG_FRAMES: usize = 1024;
 /// input and output clocks drift apart (0.1 %, under two cents).
 const MONITOR_DRIFT_CORRECTION: f64 = 0.001;
 
+type InputFrame = [f32; MAX_CAPTURE_CHANNELS];
+
 /// The audio thread's end of the input monitor: adds live input to a track's signal.
 ///
 /// Input is resampled to the output rate, so monitoring works when the two devices run
 /// at different rates, and the read speed is nudged to follow clock drift instead of
 /// dropping or repeating frames.
 pub struct MonitorFeed {
+    channels: usize,
+    // One resampled block shared by all tracks. Sized off the audio thread.
+    block: Vec<f32>,
+    ready: Option<usize>,
     consumer: Consumer<f32>,
     primed: bool,
     input_rate: u32,
@@ -427,8 +426,8 @@ pub struct MonitorFeed {
     step: f64,
     /// Position between `current` and `next`, `0.0..1.0`.
     phase: f64,
-    current: [f32; 2],
-    next: [f32; 2],
+    current: InputFrame,
+    next: InputFrame,
     /// Cascaded 4th-order Butterworth anti-aliasing biquads (two sections
     /// per channel), active only when downsampling (`step > 1.0`).
     /// Coefficients are precomputed in `set_output_rate`; state is
@@ -436,29 +435,37 @@ pub struct MonitorFeed {
     aa_active: bool,
     aa_coeffs: [[f32; 5]; 2],
     /// `[channel][section] = [x1, x2, y1, y2]`.
-    aa_state: [[[f32; 4]; 2]; 2],
+    aa_state: [[[f32; 4]; 2]; MAX_CAPTURE_CHANNELS],
 }
 
 impl MonitorFeed {
+    #[cfg(test)]
     pub(crate) fn new(consumer: Consumer<f32>, input_rate: u32) -> Self {
+        Self::with_channels(consumer, input_rate, 2)
+    }
+
+    pub(crate) fn with_channels(consumer: Consumer<f32>, input_rate: u32, channels: usize) -> Self {
         Self {
+            channels,
+            block: vec![0.0; crate::graph::MAX_BLOCK_FRAMES * channels],
+            ready: None,
             consumer,
             primed: false,
             input_rate: input_rate.max(1),
             step: 1.0,
             phase: 0.0,
-            current: [0.0; 2],
-            next: [0.0; 2],
+            current: [0.0; MAX_CAPTURE_CHANNELS],
+            next: [0.0; MAX_CAPTURE_CHANNELS],
             aa_active: false,
             aa_coeffs: [[1.0, 0.0, 0.0, 0.0, 0.0]; 2],
-            aa_state: [[[0.0; 4]; 2]; 2],
+            aa_state: [[[0.0; 4]; 2]; MAX_CAPTURE_CHANNELS],
         }
     }
 
     /// Sets the engine's output rate (call before handing the feed to the engine).
     pub fn set_output_rate(&mut self, output_rate: u32) {
         self.step = f64::from(self.input_rate) / f64::from(output_rate.max(1));
-        self.aa_state = [[[0.0; 4]; 2]; 2];
+        self.aa_state = [[[0.0; 4]; 2]; MAX_CAPTURE_CHANNELS];
         self.aa_active = self.step > 1.0;
         if self.aa_active {
             // 4th-order Butterworth as two biquad sections (Q values for
@@ -486,12 +493,12 @@ impl MonitorFeed {
 
     /// Runs one input frame through the anti-aliasing cascade (no-op
     /// unless downsampling). Denormals are flushed to zero.
-    fn aa_process(&mut self, frame: [f32; 2]) -> [f32; 2] {
+    fn aa_process(&mut self, frame: InputFrame) -> InputFrame {
         if !self.aa_active {
             return frame;
         }
-        let mut out = [0.0_f32; 2];
-        for channel in 0..2 {
+        let mut out = [0.0_f32; MAX_CAPTURE_CHANNELS];
+        for channel in 0..self.channels {
             let mut x = frame[channel];
             for section in 0..2 {
                 let [b0, b1, b2, a1, a2] = self.aa_coeffs[section];
@@ -520,22 +527,60 @@ impl MonitorFeed {
         )
     }
 
-    fn pop_frame(&mut self) -> Option<[f32; 2]> {
-        if self.consumer.slots() < 2 {
+    fn pop_frame(&mut self) -> Option<InputFrame> {
+        if self.consumer.slots() < self.channels {
             return None;
         }
-        let frame = [self.consumer.pop().ok()?, self.consumer.pop().ok()?];
+        let mut frame = [0.0; MAX_CAPTURE_CHANNELS];
+        for sample in &mut frame[..self.channels] {
+            *sample = self.consumer.pop().ok()?;
+        }
         Some(self.aa_process(frame))
     }
 
-    /// Adds up to `frames` frames of live input to `left` / `right` (allocation-free).
+    /// Start a new render slice. Only its first listener advances the input clock.
+    pub(crate) fn begin_chunk(&mut self) {
+        self.ready = None;
+    }
+
     pub fn add_into(&mut self, left: &mut [f32], right: &mut [f32], frames: usize) {
-        let frames = frames.min(left.len()).min(right.len());
+        self.begin_chunk();
+        self.mix_route(InputChannelMap::default(), left, right, frames);
+    }
+
+    pub(crate) fn mix_route(
+        &mut self,
+        map: InputChannelMap,
+        left: &mut [f32],
+        right: &mut [f32],
+        frames: usize,
+    ) {
+        let frames = frames
+            .min(left.len())
+            .min(right.len())
+            .min(crate::graph::MAX_BLOCK_FRAMES);
+        if self.ready.is_none() {
+            self.ready = Some(0);
+            self.prepare(frames);
+        }
+        let (l, r) = map.indices(self.channels);
+        for (i, frame) in self
+            .block
+            .chunks_exact(self.channels)
+            .take(self.ready.unwrap_or(0).min(frames))
+            .enumerate()
+        {
+            left[i] += frame[l];
+            right[i] += frame[r];
+        }
+    }
+
+    fn prepare(&mut self, frames: usize) {
         let (prime, max_backlog) = self.limits();
-        let mut available = self.consumer.slots() / 2;
+        let mut available = self.consumer.slots() / self.channels;
         if available > max_backlog {
             let skip = available - prime;
-            if let Ok(chunk) = self.consumer.read_chunk(skip * 2) {
+            if let Ok(chunk) = self.consumer.read_chunk(skip * self.channels) {
                 chunk.commit_all();
             }
             available = prime;
@@ -559,8 +604,11 @@ impl MonitorFeed {
                     .clamp(-MONITOR_DRIFT_CORRECTION, MONITOR_DRIFT_CORRECTION));
         for i in 0..frames {
             let t = self.phase as f32;
-            left[i] += self.current[0] + (self.next[0] - self.current[0]) * t;
-            right[i] += self.current[1] + (self.next[1] - self.current[1]) * t;
+            for ch in 0..self.channels {
+                self.block[i * self.channels + ch] =
+                    self.current[ch] + (self.next[ch] - self.current[ch]) * t;
+            }
+            self.ready = Some(i + 1);
             self.phase += step;
             while self.phase >= 1.0 {
                 let Some(frame) = self.pop_frame() else {
@@ -577,7 +625,7 @@ impl MonitorFeed {
 
     /// Drops queued input (while no track is listening).
     pub fn discard(&mut self) {
-        let available = self.consumer.slots() & !1;
+        let available = self.consumer.slots() / self.channels * self.channels;
         if let Ok(chunk) = self.consumer.read_chunk(available) {
             chunk.commit_all();
         }

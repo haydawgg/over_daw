@@ -1586,6 +1586,24 @@ fn transport_carries_quarter_note_tempo_loop_and_meter_while_paused() {
     assert_eq!(event.loop_end_seconds, SecondsTime::from_float(5.0));
     assert_eq!(event.bar_start, BeatTime::from_float(3.0));
     assert_eq!(event.bar_number, 1);
+    for t in [None, Some(event)] {
+        let mut bytes = Vec::new();
+        crate::child_host::write_transport(&mut bytes, t).unwrap();
+        assert_eq!(
+            crate::child_host::read_transport(&mut &bytes[..]).unwrap(),
+            t
+        );
+    }
+    assert_eq!(
+        crate::plugin_isolation::advance_transport(event, 96000, 48000),
+        event
+    );
+    let mut playing = event;
+    playing.flags.insert(TransportFlags::IS_PLAYING);
+    let next = crate::plugin_isolation::advance_transport(playing, 96000, 48000);
+    assert_eq!(next.bar_number, 2);
+    assert_eq!(next.song_pos_beats, BeatTime::from_float(6.0));
+    assert_eq!(next.song_pos_seconds, SecondsTime::from_float(5.0));
 }
 
 #[test]
@@ -1660,7 +1678,11 @@ fn plugin_editor_window_opens_closes_and_is_destroyed_with_the_plugin() {
     assert_eq!(take_log(), ["show"]);
 
     // The user closes the floating window: the host destroys the editor.
-    synth.instance.access_shared_handler(|h| h.closed(false));
+    match &synth.instance {
+        MainInstance::Local(instance) => instance.access_shared_handler(|h| h.closed(false)),
+        #[cfg(plugin_bridge)]
+        _ => unreachable!(),
+    }
     synth.poll_editor();
     assert!(!synth.editor_open());
     assert_eq!(take_log(), ["destroy"]);

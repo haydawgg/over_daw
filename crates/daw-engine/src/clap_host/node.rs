@@ -15,14 +15,6 @@ impl ClapAudioNode {
         let max_frames = max_frames.max(1);
         let (input_layout, output_layout, clap_notes, midi_notes) =
             inspect_plugin_capabilities(instance, role)?;
-        let in_map = PortMap::of(&input_layout, true);
-        let out_map = PortMap::of(&output_layout, false);
-        let inputs: Vec<usize> = input_layout.iter().map(|&(channels, _)| channels).collect();
-        let outputs: Vec<usize> = output_layout
-            .iter()
-            .map(|&(channels, _)| channels)
-            .collect();
-
         let config = PluginAudioConfiguration {
             sample_rate: f64::from(sample_rate.max(1)),
             min_frames_count: 1,
@@ -49,7 +41,47 @@ impl ClapAudioNode {
         let param_specs = collect_param_specs(instance);
         let tail_frames = query_tail_frames(instance, &mut stopped);
 
-        let processor = PluginAudioProcessor::Stopped(stopped);
+        let params = instance.access_shared_handler(|h| h.params.get().copied().flatten());
+        Ok(Self::new_processor(
+            AudioInstance::Local(PluginAudioProcessor::Stopped(stopped)),
+            role,
+            plugin_id,
+            plugin_name,
+            max_frames,
+            latency_samples,
+            tail_frames,
+            param_specs,
+            params,
+            clap_notes,
+            midi_notes,
+            &input_layout,
+            &output_layout,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_processor(
+        processor: AudioInstance,
+        role: ClapPluginRole,
+        plugin_id: String,
+        plugin_name: String,
+        max_frames: usize,
+        latency_samples: u32,
+        tail_frames: u32,
+        param_specs: Vec<(u32, f64, f64, f64, bool)>,
+        params: Option<PluginParams>,
+        clap_notes: bool,
+        midi_notes: bool,
+        input_layout: &[(usize, bool)],
+        output_layout: &[(usize, bool)],
+    ) -> Self {
+        let in_map = PortMap::of(input_layout, true);
+        let out_map = PortMap::of(output_layout, false);
+        let inputs: Vec<usize> = input_layout.iter().map(|&(channels, _)| channels).collect();
+        let outputs: Vec<usize> = output_layout
+            .iter()
+            .map(|&(channels, _)| channels)
+            .collect();
 
         let allocate = |ports: &[usize]| {
             ports
@@ -62,11 +94,9 @@ impl ClapAudioNode {
         let input_ports = AudioPorts::with_capacity(inputs.iter().sum::<usize>() + 1, inputs.len());
         let output_ports =
             AudioPorts::with_capacity(outputs.iter().sum::<usize>() + 1, outputs.len());
-        let params = instance.access_shared_handler(|h| h.params.get().copied().flatten());
-
         let instance_id = NEXT_CLAP_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
 
-        Ok(Self {
+        Self {
             instance_id,
             plugin_id,
             plugin_name,
@@ -99,7 +129,7 @@ impl ClapAudioNode {
             iso_scratch_l: vec![0.0; max_frames],
             iso_scratch_r: vec![0.0; max_frames],
             iso_silence: vec![0.0; max_frames],
-        })
+        }
     }
 
     #[must_use]
@@ -157,6 +187,10 @@ impl ClapAudioNode {
     /// Whether this node delegates audio to an out-of-process host.
     #[must_use]
     pub fn is_isolated(&self) -> bool {
+        #[cfg(plugin_bridge)]
+        if matches!(self.processor, AudioInstance::Remote(_)) {
+            return true;
+        }
         self.isolated.is_some()
     }
 
@@ -170,6 +204,11 @@ impl ClapAudioNode {
         sample_rate: u32,
         initial_state: Option<Vec<u8>>,
     ) -> Result<(), String> {
+        let processor = match &self.processor {
+            AudioInstance::Local(p) => p,
+            #[cfg(plugin_bridge)]
+            AudioInstance::Remote(_) => return Ok(()),
+        };
         if self.isolated.is_some() {
             return Ok(());
         }
@@ -184,8 +223,7 @@ impl ClapAudioNode {
             state: initial_state,
         };
         let backend = crate::child_host::spawn_isolated_node(&init, 256)?;
-        self.processor
-            .access_shared_handler(|h| h.set_child_state(backend.state.clone()));
+        processor.access_shared_handler(|h| h.set_child_state(backend.state.clone()));
         self.isolated = Some(backend);
         // The child starts unbypassed; sync an already-bypassed node so
         // its first forwarded block starts from the same state.
@@ -230,6 +268,10 @@ impl ClapAudioNode {
     /// (instruments) instead of processing.
     #[must_use]
     pub fn processing_failed(&self) -> bool {
+        #[cfg(plugin_bridge)]
+        if let AudioInstance::Remote(remote) = &self.processor {
+            return self.start_failed || remote.failed();
+        }
         self.start_failed
             || self.isolated.as_ref().is_some_and(|backend| {
                 backend.crashed() || backend.process_failed() || backend.stalled()
@@ -266,6 +308,10 @@ impl ClapAudioNode {
     }
 
     pub fn set_bypassed(&mut self, bypassed: bool) {
+        #[cfg(plugin_bridge)]
+        if self.bypassed != bypassed && matches!(self.processor, AudioInstance::Remote(_)) {
+            self.queue_all_notes_off();
+        }
         self.bypassed = bypassed;
         // Lifecycle sync for an isolated child: drop every mirrored event
         // queued so far (they describe the pre-toggle world) and tell the
@@ -289,6 +335,10 @@ impl ClapAudioNode {
         if self.push_param_event(param_id, value, true) {
             // A user edit: the UI re-saves the plug-in's state into the project.
             self.param_pending = true;
+            #[cfg(plugin_bridge)]
+            if let AudioInstance::Remote(remote) = &mut self.processor {
+                remote.edit();
+            }
         }
     }
 

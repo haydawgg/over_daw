@@ -97,7 +97,7 @@ impl DawApp {
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(arrange_rect), |ui| {
                     ui.set_clip_rect(arrange_rect.intersect(ui.clip_rect()));
-                    let rec_preview = self.recording_preview();
+                    let rec_preview = self.recording.session.as_ref();
                     self.timeline.track_levels = self
                         .project
                         .tracks
@@ -248,32 +248,18 @@ impl DawApp {
                 edits.discrete |= self.add_track_from_template(&path, ui_time);
             }
             if let Some(del_tid) = deleted_track_id
-                && self.recording.session.as_ref().is_some_and(|session| session.track_id == del_tid)
+                && self.recording.protects_track(del_tid)
             {
                 self.set_status("Finish recording before deleting this track", true, ui_time);
             } else if let Some(del_tid) = deleted_track_id
                 && self.project.delete_track(del_tid)
             {
                 let mut released = Vec::new();
-                self.keys.qwerty_held.retain(|_, &mut (tid, pitch)| {
-                    if tid == del_tid {
-                        released.push(Command::NoteOff {
-                            track_id: tid,
-                            pitch,
-                        });
-                        false
-                    } else {
-                        true
+                for (ids,pitch) in self.keys.qwerty_held.values_mut().chain(self.keys.mouse_held_note.iter_mut()) {
+                    if ids.contains(&del_tid) {
+                        ids.retain(|&id|id!=del_tid);
+                        released.push(Command::NoteOff {track_id:del_tid, pitch:*pitch});
                     }
-                });
-                if let Some((tid, pitch)) = self.keys.mouse_held_note
-                    && tid == del_tid
-                {
-                    self.keys.mouse_held_note = None;
-                    released.push(Command::NoteOff {
-                        track_id: tid,
-                        pitch,
-                    });
                 }
                 for cmd in released {
                     self.send_command(cmd);
@@ -547,6 +533,7 @@ impl DawApp {
                     self.mixer.playhead_tick = self.transport.playhead_tick;
                     self.mixer.midi_learn_mode = self.midi_learn.mode;
                     self.mixer.midi_learn_target = self.midi_learn.target.clone();
+                    self.mixer.available_output_pairs = self.available_output_pairs();
                     let m_out = self.mixer.ui(
                         ui,
                         &mut self.project,

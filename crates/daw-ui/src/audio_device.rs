@@ -3,6 +3,15 @@
 use super::*;
 
 impl DawApp {
+    /// Stereo hardware output pairs currently available to the mixer. The
+    /// first pair (main 1/2) is always offered so headless/offline sessions
+    /// can still route direct outputs.
+    pub(crate) fn available_output_pairs(&self) -> usize {
+        self.audio.host.as_ref().map_or(1, |host| {
+            usize::from(host.channels / 2).clamp(1, daw_core::MAX_OUTPUT_PAIRS)
+        })
+    }
+
     /// Publish the request only after the stream opens. A failed attempt
     /// restores the previous effective stream and leaves its preferences intact.
     pub(crate) fn start_audio_device(

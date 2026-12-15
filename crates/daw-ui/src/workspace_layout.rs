@@ -119,7 +119,6 @@ impl DawApp {
             inspector_width: self.layout.inspector_width,
             keyboard_open: self.layout.show_keyboard_panel,
             mixer_tab: self.bottom_tab == BottomTab::Mixer,
-            record_audio: self.recording.record_audio,
             midi_overdub: self.recording.midi_overdub,
             midi_input_ports: self.midi.enabled_ports.clone(),
             midi_output_ports: self.midi_out.enabled_ports.clone(),

@@ -5,7 +5,8 @@ use super::*;
 impl Project {
     /// Routes a track's output into a group or return bus (`None` = Master).
     /// Instrument tracks may target groups; groups and returns may nest into
-    /// either kind. Cycles are rejected.
+    /// either kind. Cycles are rejected. Selecting a bus or Master clears any
+    /// direct hardware output.
     pub fn set_output_bus(&mut self, track_id: u64, group_id: Option<u64>) -> bool {
         let Some(source) = self.track(track_id) else {
             return false;
@@ -31,10 +32,32 @@ impl Project {
         let Some(track) = self.track_mut(track_id) else {
             return false;
         };
-        if track.output_bus == group_id {
+        if track.output_bus == group_id && track.hardware_output.is_none() {
             return false;
         }
         track.output_bus = group_id;
+        track.hardware_output = None;
+        true
+    }
+
+    /// Routes a track's output directly to stereo hardware pair `pair`
+    /// (`0` = channels 1/2, `1` = 3/4, ...), bypassing the Master fader,
+    /// inserts, mono check and any output bus. `None` selects Master.
+    /// Returns `false` for an unknown track or an out-of-range pair.
+    pub fn set_hardware_output(&mut self, track_id: u64, pair: Option<u8>) -> bool {
+        if pair.is_some_and(|pair| usize::from(pair) >= MAX_OUTPUT_PAIRS) {
+            return false;
+        }
+        let Some(track) = self.track_mut(track_id) else {
+            return false;
+        };
+        // `None` explicitly returns the track to Master, so a previous bus
+        // assignment is cleared too; `Some` replaces a bus assignment.
+        if track.hardware_output == pair && track.output_bus.is_none() {
+            return false;
+        }
+        track.output_bus = None;
+        track.hardware_output = pair;
         true
     }
 

@@ -78,6 +78,7 @@ fn strip_for_template(track: &mut Track) {
     track.audio_clips.clear();
     track.frozen = None;
     track.output_bus = None;
+    track.hardware_output = None;
     track.sends.clear();
     track.send_automation.clear();
     track.volume_automation = AutomationLane::default();
@@ -213,6 +214,7 @@ mod tests {
             level: 0.5,
             pre_fader: false,
         }];
+        track.hardware_output = Some(1);
         track.armed = true;
         track.volume_automation.enabled = true;
         project.normalize_plugin_refs();
@@ -248,7 +250,9 @@ mod tests {
         assert_eq!(track.color, Some(3));
         assert_eq!(&*track.clap_effects[0].state_blob, &[1, 2, 3]);
         assert!(track.clips.is_empty() && track.audio_clips.is_empty());
-        assert!(track.sends.is_empty() && track.output_bus.is_none());
+        assert!(
+            track.sends.is_empty() && track.output_bus.is_none() && track.hardware_output.is_none()
+        );
         assert_eq!(track.clap_effects[0].sidechain_track_id, None);
         assert!(!track.armed && !track.volume_automation.enabled);
         assert_eq!(track.modulators[0].targets.len(), 1, "modulator kept");

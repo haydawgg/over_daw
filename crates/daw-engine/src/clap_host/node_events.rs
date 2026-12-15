@@ -275,8 +275,13 @@ impl ClapAudioNode {
         let host_sent = std::mem::take(&mut self.param_pending);
         let plugin_sent = std::mem::take(&mut self.plugin_param_output);
         if host_sent || plugin_sent {
-            self.processor
-                .access_shared_handler(|h| h.params_applied.store(true, Ordering::Release));
+            match &self.processor {
+                AudioInstance::Local(p) => {
+                    p.access_shared_handler(|h| h.params_applied.store(true, Ordering::Release))
+                }
+                #[cfg(plugin_bridge)]
+                AudioInstance::Remote(_) => (),
+            }
         }
     }
 }

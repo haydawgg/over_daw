@@ -1,5 +1,6 @@
-//! Multi-track audio routing, per-track synths & filters, smooth volume/pan/mute/solo
-//! mixing, master stereo delay, safety limiter, and lock-free IPC.
+//! Multi-track audio routing, direct stereo hardware outputs, per-track synths &
+//! filters, smooth volume/pan/mute/solo mixing, master stereo delay, safety
+//! limiter, and lock-free IPC.
 
 use core::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
@@ -7,10 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use daw_core::{
     AudioClipSchedule, Command, DecodedAudio, FilterParams, FixedTrackModulator, Garbage,
-    LiveMidiEvent, LoopRegion, MAX_MIDI_IN_PORTS, MAX_MOD_TARGETS, MAX_MODULATORS, MAX_RETURNS,
-    MAX_TRACKS, MidiOutPacket, ModSource, ModTarget, NoteFxConfig, PreparedAudioClips, Project,
-    SCOPE_SAMPLES, SequenceData, SharedTelemetry, SignatureMap, SynthPatch, TaggedMidiEvent,
-    TrackPeakSnapshot, monotonic_ns,
+    LiveMidiEvent, LoopRegion, MAX_MIDI_IN_PORTS, MAX_MOD_TARGETS, MAX_MODULATORS,
+    MAX_OUTPUT_PAIRS, MAX_RETURNS, MAX_TRACKS, MidiOutPacket, ModSource, ModTarget, NoteFxConfig,
+    PreparedAudioClips, Project, SCOPE_SAMPLES, SequenceData, SharedTelemetry, SignatureMap,
+    SynthPatch, TaggedMidiEvent, TrackPeakSnapshot, monotonic_ns,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -115,13 +116,12 @@ pub fn grow_delay_line(request: DelayGrowRequest) -> Command {
 
 /// Longest plug-in chain (instrument plus inserts, or a return's inserts) the mixer
 /// compensates for. Each plug-in may report up to [`MAX_PLUGIN_LATENCY`]; longer chains are
-/// clamped so the preallocated delay lines can never overrun.
+/// clamped so the delay lines can never overrun.
 ///
-/// Memory budget: capped at 32_768 frames (~680 ms at 48 kHz) so the five
-/// per-channel compensation delay lines cost 64 tracks × 5 × 32_768 × 8 B
-/// ≈ 84 MB worst-case pre-allocation at engine creation (UI thread) — less
-/// than the previous 16-track × 131k configuration (~75 MB), and far below
-/// the ~300 MB a naive 64-track × 131k raise would have cost.
+/// Memory budget: capped at 32_768 frames (~680 ms at 48 kHz). Live engines
+/// start every compensation line empty and grow only what an active path
+/// needs; offline engines reserve the dry/output lines for active channels
+/// at load time, so idle slots in a 128-track project cost no delay memory.
 pub(crate) const MAX_CHAIN_LATENCY: usize = 32_768;
 
 /// Fixed-size compiled modulator (no heap on the audio thread).
@@ -239,11 +239,14 @@ struct TrackChannel {
     is_group: bool,
     /// Group bus this track sums into (0 = Master).
     output_bus: u64,
+    /// Direct stereo hardware output pair (bypasses output bus and Master).
+    hardware_output: Option<u8>,
     /// Live MIDI routing: enabled port mask, optional channel filter, and
     /// whether this track receives live input.
     midi_in_port_mask: u8,
     midi_in_channel: Option<u8>,
     midi_armed: bool,
+    monitor_map: Option<crate::audio_input::InputChannelMap>,
     /// Hardware MIDI output port and channel (`None` = no output).
     midi_out_port: Option<u8>,
     midi_out_channel: u8,
@@ -299,12 +302,16 @@ pub(crate) const MAX_PATH_LATENCY: usize = 2 * MAX_CHAIN_LATENCY;
 
 /// Maximum capacity of each channel delay line: dry, output edge, stem
 /// alignment, one per send slot, then one per insert sidechain plus one
-/// sidechain main-path line per insert.
+/// sidechain main-path line per insert. Hardware-direct nodes include the
+/// Master insert latency on their output edge so every hardware pair stays
+/// aligned with the main mix.
+pub(crate) const MAX_OUTPUT_DELAY: usize = MAX_PATH_LATENCY + MAX_CHAIN_LATENCY;
 const DELAY_LINE_MAX: [usize;
     3 + MAX_RETURNS + daw_core::MAX_TRACK_EFFECTS + daw_core::MAX_TRACK_EFFECTS] = {
     let mut lines = [MAX_PATH_LATENCY;
         3 + MAX_RETURNS + daw_core::MAX_TRACK_EFFECTS + daw_core::MAX_TRACK_EFFECTS];
     lines[0] = MAX_PLUGIN_LATENCY;
+    lines[1] = MAX_OUTPUT_DELAY;
     lines
 };
 
@@ -368,6 +375,10 @@ struct TrackMixer {
     audio_clips: AudioClips,
     scratch_l: Vec<f32>,
     scratch_r: Vec<f32>,
+    /// Per-pair accumulators for tracks/buses routed directly to hardware
+    /// outputs. Cleared once per outer render chunk; sub-slices append.
+    direct_l: [Vec<f32>; MAX_OUTPUT_PAIRS],
+    direct_r: [Vec<f32>; MAX_OUTPUT_PAIRS],
     /// Offline stem renders: selected node ids whose post-fader,
     /// post-compensation output is summed instead of the master mix.
     stem_taps: [u64; MAX_TRACKS],
@@ -381,9 +392,8 @@ struct TrackMixer {
     /// Last value sent for each plug-in parameter lane, `(track, slot, param, value)`,
     /// so automation only sends events when the value moves.
     param_sent: Vec<(u64, u8, u32, f64)>,
-    /// Live audio input heard on `monitor_track` (`0` = nobody).
+    /// One raw stream, routed to individual channel strips.
     monitor: Option<Box<MonitorFeed>>,
-    monitor_track: u64,
     /// Fixed-size pending queues filled during `advance_modulation` and
     /// replayed after channel borrows end (no RT allocation).
     // Heap-allocated at construction: 64 × 128-note buffers inline would
@@ -421,29 +431,92 @@ impl AudioClips {
 const MIDI_CHANNELS: usize = 16;
 const MIDI_SOURCES: usize = MAX_MIDI_IN_PORTS * MIDI_CHANNELS;
 
+/// Allocation-free bit set over mixer slots, sized for [`MAX_TRACKS`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct SlotMask([u64; MAX_TRACKS.div_ceil(u64::BITS as usize)]);
+
+impl SlotMask {
+    const EMPTY: Self = Self([0; MAX_TRACKS.div_ceil(u64::BITS as usize)]);
+
+    fn insert(&mut self, index: usize) {
+        if index < MAX_TRACKS {
+            self.0[index / 64] |= 1_u64 << (index % 64);
+        }
+    }
+
+    fn remove(&mut self, index: usize) -> bool {
+        if index >= MAX_TRACKS {
+            return false;
+        }
+        let word = &mut self.0[index / 64];
+        let bit = 1_u64 << (index % 64);
+        let had = *word & bit != 0;
+        *word &= !bit;
+        had
+    }
+
+    fn contains(self, index: usize) -> bool {
+        index < MAX_TRACKS && (self.0[index / 64] >> (index % 64)) & 1 != 0
+    }
+
+    fn is_empty(self) -> bool {
+        self.0.iter().all(|word| *word == 0)
+    }
+
+    fn union(self, other: Self) -> Self {
+        let mut out = Self::EMPTY;
+        for (slot, (a, b)) in out.0.iter_mut().zip(self.0.into_iter().zip(other.0)) {
+            *slot = a | b;
+        }
+        out
+    }
+
+    /// Bits in `self` that are not in `other`.
+    fn and_not(self, other: Self) -> Self {
+        let mut out = Self::EMPTY;
+        for (slot, (a, b)) in out.0.iter_mut().zip(self.0.into_iter().zip(other.0)) {
+            *slot = a & !b;
+        }
+        out
+    }
+
+    fn take_first(&mut self) -> Option<usize> {
+        for (word_index, word) in self.0.iter_mut().enumerate() {
+            if *word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                *word &= *word - 1;
+                return Some(word_index * 64 + bit);
+            }
+        }
+        None
+    }
+}
+
 /// Each entry holds the mixer slots reached by one input port/channel.
 /// Live synth and CLAP keys are pitch-based on a track, so overlapping
 /// sources share a voice until the last owner releases it.
-type MidiOwners = [u64; MIDI_SOURCES];
+type MidiOwners = [SlotMask; MIDI_SOURCES];
 
 /// Returns the slots to release and trigger for this source. A repeated
 /// press by the sole owner still retriggers the key.
-fn change_midi_owners(owners: &mut MidiOwners, source: usize, targets: u64) -> (u64, u64) {
-    let previous = std::mem::take(&mut owners[source]);
-    let others = owners.iter().fold(0, |all, mask| all | mask);
+fn change_midi_owners(
+    owners: &mut MidiOwners,
+    source: usize,
+    targets: SlotMask,
+) -> (SlotMask, SlotMask) {
+    let previous = std::mem::replace(&mut owners[source], SlotMask::EMPTY);
+    let others = owners
+        .iter()
+        .fold(SlotMask::EMPTY, |all, mask| all.union(*mask));
     owners[source] = targets;
-    (previous & !targets & !others, targets & !others)
+    (
+        previous.and_not(targets).and_not(others),
+        targets.and_not(others),
+    )
 }
 
-fn midi_slots(mut mask: u64) -> impl Iterator<Item = usize> {
-    std::iter::from_fn(move || {
-        if mask == 0 {
-            return None;
-        }
-        let slot = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        Some(slot)
-    })
+fn midi_slots(mut mask: SlotMask) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || mask.take_first())
 }
 
 /// Real-time audio engine driving the sequencer, multi-track mixer, effects, and lock-free IPC.

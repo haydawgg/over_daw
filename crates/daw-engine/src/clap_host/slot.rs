@@ -51,6 +51,11 @@ impl fmt::Debug for ClapTrackCommand {
                 .debug_struct("SetMonitor")
                 .field("has_feed", &feed.is_some())
                 .finish(),
+            Self::SetMonitorRoute { track_id, map } => f
+                .debug_struct("SetMonitorRoute")
+                .field("track_id", track_id)
+                .field("map", map)
+                .finish(),
             Self::SetMonitorTrack { track_id } => f
                 .debug_struct("SetMonitorTrack")
                 .field("track_id", track_id)

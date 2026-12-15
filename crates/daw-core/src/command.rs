@@ -602,13 +602,15 @@ pub enum Command {
         filter: FilterParams,
     },
     /// Sets a track's kind/routing: return or group bus membership, its output
-    /// bus, and its sends (`(return_id, level, pre_fader)`, zero ids unused).
-    /// Fixed-size so the audio thread never allocates.
+    /// bus or direct hardware pair, and its sends (`(return_id, level, pre_fader)`,
+    /// zero ids unused). Fixed-size so the audio thread never allocates.
     SetTrackRouting {
         track_id: u64,
         kind: crate::model::TrackKind,
         output_bus: Option<u64>,
-        /// Boxed (128 bytes); retired through [`Garbage::Sends`].
+        /// Direct stereo hardware output pair (`None` = use `output_bus`/Master).
+        hardware_output: Option<u8>,
+        /// Boxed send table; retired through [`Garbage::Sends`].
         sends: Box<TrackSendTable>,
     },
     /// Remove a track DSP channel strip from the engine mixer.
