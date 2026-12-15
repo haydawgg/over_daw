@@ -210,6 +210,7 @@ impl AudioEngine {
             master_mono: false,
             master_mono_current: 0.0,
             output_soft_clip: true,
+            output_test: None,
             clap_swaps_per_callback: MAX_CLAP_SWAPS_PER_CALLBACK,
             gain_smooth_coeff: compute_gain_smooth_coeff(sample_rate),
             scratch_left: vec![0.0; MAX_BLOCK_FRAMES],

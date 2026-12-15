@@ -95,6 +95,35 @@ On startup the audio host prefers the widest supported output layout up to 16 ch
 
 Focused tests cover direct pairs 1/2, 3/4 and 7/8 bypassing a zeroed Master fader, a send-fed return as a separate hardware cue mix, phase alignment with a 37-frame Master insert, stereo stem tapping of a hardware-direct track, host layout ranking, model persistence/conflict repair, and selecting `Out 3/4` from the mixer menu.
 
+### Expressive MIDI, automation and long exports · 2026-12-15
+
+Recorded MIDI keeps each note's and controller's source channel through takes, saves, Standard MIDI File import/export, sequencer playback, hardware MIDI out and plug-in dispatch, including isolated plug-ins. Recorded notes keep their real length down to one tick (the earlier 60-tick floor is gone). Channel pressure and polyphonic key pressure are recorded (2-byte `0xDn` messages included), saved, exported, edited (piano-roll Aftertouch lane for channel pressure) and delivered as MIDI aftertouch, or as CLAP pressure note expressions to CLAP-note-only instruments. Poly pressure follows transposed notes and is not chased on seek. The helper protocol is now v3; a stale `overdaw-plugin-host` fails loudly instead of misreading events. The built-in synth ignores pressure for now. Full per-note MPE (member-channel zones, per-note bend ranges) is not implemented and still needs an MPE controller or a known MPE plug-in to validate against.
+
+Live automation writes one session per lane, so a fader ride, a pan move and hardware-controller parameters can be written together. Each lane keeps its own Touch release, Latch hold and loop-wrap split; the batch commits one undo step when its last lane finishes. Tracks and the master bus can override the toolbar write mode (Inspector, master level menu; a header badge shows overrides). Templates reset the override.
+
+Normalized exports spool the clean render to a temporary Float32 file beside the destination while measuring peak and BS.1770 loudness, then stream it through the gain, dither and quantizer. Memory stays bounded; disk use is about `seconds × rate × 2 × 4` bytes (≈230 MB for 10 minutes at 48 kHz), removed on success, error or cancel. FLAC reads the staged WAV block by block and writes each encoded frame straight to the destination, patching STREAMINFO at the end; the output is byte-identical to flacenc's whole-stream encoder.
+
+Audio & MIDI Settings has a per-pair test tone (`Out 1/2` … `Out 15/16`) on multi-output devices: two seconds of 440 Hz at −18 dBFS with 10 ms ramps, injected after the mix on that pair only. It stops on close, on transport start and when the engine restarts, and never reaches exports. Diagnostics reports the number of output pairs, direct routes per pair, routes to pairs the device lacks, and whether the driver fell back to a narrower layout (counts only, no device names).
+
+### Hardware validation matrix
+
+Automated tests cannot cover these; run them on real devices and record the results here.
+
+| Platform / backend | Interfaces | Checks |
+|---|---|---|
+| Windows WASAPI (shared and exclusive) | 2, 4, 8, 16 ch | Per-pair tone lands on the labelled outputs; cue return on `Out 3/4`; Diagnostics pair count matches the device; unplug falls back cleanly |
+| Windows ASIO | 8, 16 ch | Same as above; buffer changes keep direct pairs aligned with the main mix |
+| macOS CoreAudio | 2, 8 ch aggregate | Per-pair tone; aggregate device channel order; fallback note on a stereo-only device |
+| Linux ALSA / JACK / PipeWire | 2, 8 ch | Per-pair tone; JACK port naming; PipeWire layout fallback reported in Diagnostics |
+
+For each row:
+
+1. Route a track directly to `Out 3/4` with a Master insert reporting latency (for example a lookahead limiter). Loop `Out 1/2` and `Out 3/4` back into two inputs and record both: they must stay phase-aligned.
+2. Build a cue mix with a Return routed to a hardware pair and pre-fader sends; confirm moving track faders leaves the cue level unchanged.
+3. Start playback with a pair tone sounding: it must stop immediately without a click.
+4. Disconnect the interface while playing, then reconnect: Diagnostics shows the fallback or offline state, and saved routes to missing pairs stay marked unavailable.
+5. With a MIDI controller that sends channel or poly aftertouch, record a take into a VST3/CLAP instrument that responds to pressure; play it back and export it to MIDI and audio.
+
 ## 5. Plug-in compatibility and recovery
 
 Linux tests used OverDAW 0.1.0 built-ins in native and isolated modes. The child provides the state snapshot. Pending child edits delay background snapshots and prevent forced capture of stale state. A terminated child reports the affected slot, passes dry effects through or silences the instrument and offers reload from the last captured state. Reload can lose changes since that snapshot. The test duplicates and reopens a saved project, kills the test child, checks an unrelated instance, reloads and compares stereo output. Invalid preset bytes and mismatched plug-in IDs are rejected.

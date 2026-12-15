@@ -284,6 +284,9 @@ pub struct AudioHost {
     pub requested_buffer_size: Option<u32>,
     /// Why a requested rate/buffer fell back, when it did.
     pub fallback_note: Option<String>,
+    /// The driver rejected the widest multichannel layout and the stream
+    /// fell back to a narrower (usually stereo) one.
+    pub channel_fallback: bool,
 }
 
 impl AudioHost {
@@ -465,6 +468,7 @@ impl AudioHost {
                 Err(err) => last_error = Some(err),
             }
         }
+        let mut channel_fallback = false;
         if built.is_none() && chosen_channels > 2 {
             // Some drivers advertise a multichannel range they cannot open
             // in shared mode. Fall back to the narrowest stereo/default range
@@ -479,6 +483,7 @@ impl AudioHost {
                 effective_buffer_size = None;
                 chosen_rate = fallback_config.sample_rate;
                 chosen_channels = fallback_config.channels;
+                channel_fallback = true;
                 match build_once(fallback_config, fallback_format, chosen_rate) {
                     Ok(pair) => built = Some(pair),
                     Err(err) => last_error = Some(err),
@@ -503,6 +508,7 @@ impl AudioHost {
                 last_error: stream_last_error,
                 requested_buffer_size: effective_buffer_size,
                 fallback_note: (!fallback_notes.is_empty()).then(|| fallback_notes.join(" ")),
+                channel_fallback,
             },
             engine_channels,
         ))

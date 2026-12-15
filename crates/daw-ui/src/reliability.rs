@@ -94,6 +94,15 @@ struct Report {
     checking: usize,
     mounts_pending: bool,
     issues: Vec<PluginIssue>,
+    /// Stereo hardware output pairs the open device provides.
+    output_pairs: Option<usize>,
+    /// The driver refused the widest layout and fell back to a narrower one.
+    output_fallback: Option<bool>,
+    /// Tracks and buses routed directly to each hardware pair (index 0 =
+    /// Out 1/2), bypassing the master.
+    hardware_routes: Vec<usize>,
+    /// Direct hardware routes whose pair the open device does not have.
+    unavailable_routes: usize,
     tracks: usize,
     playback_blocked: bool,
     cache_bytes: usize,
@@ -101,6 +110,27 @@ struct Report {
     failed_media: usize,
     recovery: &'static str,
     unsaved: bool,
+}
+
+/// Per-pair counts of direct hardware routes, and how many of them target
+/// a pair beyond `pairs` (unavailable on the open device).
+fn output_routing(project: &daw_core::Project, pairs: usize) -> (Vec<usize>, usize) {
+    let mut routes = vec![0_usize; daw_core::MAX_OUTPUT_PAIRS];
+    let mut unavailable = 0;
+    for pair in project
+        .tracks
+        .iter()
+        .filter_map(|track| track.hardware_output)
+    {
+        let pair = usize::from(pair);
+        if let Some(count) = routes.get_mut(pair) {
+            *count += 1;
+        }
+        if pair >= pairs {
+            unavailable += 1;
+        }
+    }
+    (routes, unavailable)
 }
 
 fn timings(times: &[u32]) -> (Option<u32>, Option<u32>) {
@@ -186,6 +216,8 @@ impl DawApp {
             }
         }
         issues.sort_by_key(|i| (i.track_number, i.insert_number, i.failure));
+        let (hardware_routes, unavailable_routes) =
+            output_routing(&self.project, self.available_output_pairs());
         Report {
             version: env!("CARGO_PKG_VERSION"),
             os: std::env::consts::OS,
@@ -216,6 +248,10 @@ impl DawApp {
             checking,
             mounts_pending: self.clap.mount_backlog || self.clap.sync_pending,
             issues,
+            output_pairs: host.map(|_| self.available_output_pairs()),
+            output_fallback: host.map(|h| h.channel_fallback),
+            hardware_routes,
+            unavailable_routes,
             tracks: self.project.tracks.len(),
             playback_blocked: self.playback_over_budget.is_some(),
             cache_bytes: self.audio_cache.resident_bytes(),
@@ -552,6 +588,35 @@ impl Report {
             );
             row(ui, "Pending commands", self.pending_plugin_commands, false)
                 .on_hover_text("Plug-in commands waiting to reach the audio thread.");
+            let direct: usize = self.hardware_routes.iter().sum();
+            let outputs = match self.output_pairs {
+                Some(pairs) => format!(
+                    "{pairs} pair{} · {direct} direct{}{}",
+                    if pairs == 1 { "" } else { "s" },
+                    if self.unavailable_routes > 0 {
+                        format!(" · {} unavailable", self.unavailable_routes)
+                    } else {
+                        String::new()
+                    },
+                    if self.output_fallback == Some(true) {
+                        " · fallback layout"
+                    } else {
+                        ""
+                    },
+                ),
+                None => format!("offline · {direct} direct"),
+            };
+            row(
+                ui,
+                "Output routing",
+                outputs,
+                self.unavailable_routes > 0 || self.output_fallback == Some(true),
+            )
+            .on_hover_text(
+                "Hardware output pairs on the open device, tracks routed straight to a \
+                 pair, routes to pairs this device lacks, and whether the driver refused \
+                 the widest channel layout.",
+            );
         });
     }
 
@@ -653,6 +718,31 @@ mod tests {
         assert_eq!(report.issues[1].track_number, Some(1));
         assert_eq!(report.issues[1].insert_number, Some(3));
         assert_eq!(report.failed_media, 1);
+    }
+
+    #[test]
+    fn output_routing_counts_direct_routes_per_layout() {
+        let mut project = daw_core::Project::demo_4bar();
+        let ids: Vec<u64> = (0..3)
+            .map(|n| project.add_track(format!("Direct {n}")).unwrap())
+            .collect();
+        assert!(project.set_hardware_output(ids[0], Some(1)));
+        assert!(project.set_hardware_output(ids[1], Some(3)));
+        assert!(project.set_hardware_output(ids[2], Some(7)));
+        // 2-channel (1 pair), 8-channel (4 pairs), 16-channel (8 pairs).
+        for (pairs, unavailable) in [(1, 3), (4, 1), (8, 0)] {
+            let (routes, missing) = output_routing(&project, pairs);
+            assert_eq!(routes, vec![0, 1, 0, 1, 0, 0, 0, 1]);
+            assert_eq!(missing, unavailable, "{pairs} pairs");
+        }
+        let mut app = DawApp::new();
+        app.project = project;
+        let report = app.reliability_report();
+        assert_eq!(report.output_pairs, None, "no device open in tests");
+        assert_eq!(report.output_fallback, None);
+        assert_eq!(report.unavailable_routes, 3);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["hardware_routes"][7], 1);
     }
 
     #[test]

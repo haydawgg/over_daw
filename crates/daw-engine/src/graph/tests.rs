@@ -6245,6 +6245,69 @@ fn direct_hardware_outputs_hit_their_pair_and_bypass_master() {
     }
 }
 
+#[test]
+fn output_test_tone_sounds_only_on_its_pair_and_ramps_click_free() {
+    let channels = 8_usize;
+    let project = Project::demo_4bar(); // stopped: the mix is silent
+    let (mut engine, mut io) = AudioEngine::from_project(48_000, &project);
+    let render = |engine: &mut AudioEngine, frames: usize| {
+        let mut output = vec![0.0_f32; frames * channels];
+        for block in output.chunks_mut(128 * channels) {
+            engine.render_interleaved_f32(block, channels);
+        }
+        output
+    };
+    let pair_peaks = |output: &[f32]| {
+        let mut peaks = [0.0_f32; 4];
+        for frame in output.chunks_exact(channels) {
+            for (index, peak) in peaks.iter_mut().enumerate() {
+                *peak = peak
+                    .max(frame[index * 2].abs())
+                    .max(frame[index * 2 + 1].abs());
+            }
+        }
+        peaks
+    };
+    io.cmd_tx.push(Command::SetOutputTestTone(Some(2))).unwrap();
+    let output = render(&mut engine, 4_096);
+    let peaks = pair_peaks(&output);
+    assert!(peaks[2] > 0.1, "Out 5/6 carries the tone: {peaks:?}");
+    for (pair, &peak) in peaks.iter().enumerate() {
+        if pair != 2 {
+            assert_eq!(peak, 0.0, "pair {pair} must stay silent: {peaks:?}");
+        }
+    }
+    // Click-free start: the first samples ramp up from silence.
+    assert!(output[4].abs() < 0.001 && output[5].abs() < 0.001);
+    let max_step = output
+        .chunks_exact(channels)
+        .map(|frame| frame[4])
+        .collect::<Vec<_>>()
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(max_step < 0.01, "no discontinuity: {max_step}");
+
+    // Stopping fades out and then goes fully silent.
+    io.cmd_tx.push(Command::SetOutputTestTone(None)).unwrap();
+    let fade = render(&mut engine, 1_024);
+    assert!(fade[4].abs() > 0.0 || fade[(1 << 6) * channels + 4].abs() > 0.0);
+    let after = render(&mut engine, 2_048);
+    assert_eq!(pair_peaks(&after), [0.0; 4], "silent after the fade");
+
+    // Starting playback stops a sounding tone.
+    io.cmd_tx.push(Command::SetOutputTestTone(Some(1))).unwrap();
+    assert!(pair_peaks(&render(&mut engine, 2_048))[1] > 0.1);
+    io.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+    render(&mut engine, 2_048);
+    io.cmd_tx.push(Command::SetPlaying(false)).unwrap();
+    let after_play = render(&mut engine, 4_096);
+    assert!(
+        pair_peaks(&after_play)[1] < 1e-6,
+        "transport start stops the tone"
+    );
+}
+
 /// Builds an audio-clip schedule with one impulse at frame 256 on each source.
 fn impulse_schedule(sources: &[u64]) -> AudioClipSchedule {
     use daw_core::{DecodedAudio, ScheduledAudioClip};

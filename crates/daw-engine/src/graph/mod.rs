@@ -37,6 +37,7 @@ mod latency;
 mod live_midi;
 mod mixer;
 mod modulation;
+mod output_test;
 mod render;
 pub use clip_render::*;
 #[cfg(test)]
@@ -533,6 +534,8 @@ pub struct AudioEngine {
     master_mono: bool,
     master_mono_current: f32,
     output_soft_clip: bool,
+    /// Hardware output pair test tone (Audio settings), if sounding.
+    output_test: Option<output_test::OutputTestTone>,
     /// Plug-in node swaps applied per callback (see `drain_clap_commands`).
     clap_swaps_per_callback: usize,
     gain_smooth_coeff: f32,

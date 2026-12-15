@@ -714,6 +714,9 @@ pub enum Command {
     },
     /// Enable or disable the master mono compatibility check.
     SetMasterMono(bool),
+    /// Start a test tone on one hardware output pair (`Some(0)` = Out 1/2),
+    /// or fade it out (`None`). Starting playback also stops it.
+    SetOutputTestTone(Option<u8>),
     /// Replace a track's host modulators. Fixed-size `Copy` payload so the
     /// audio thread never allocates or deallocates handling it.
     SetTrackModulators {

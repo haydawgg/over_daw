@@ -757,6 +757,70 @@ fn render_encoded(
     Ok(summary)
 }
 
+/// FLAC encoder input that reads a staged 16/24-bit stereo WAV one block at
+/// a time (bounded memory, unlike `flacenc::source::MemSource`).
+struct WavFlacSource<'a, R: std::io::Read> {
+    reader: &'a mut hound::WavReader<R>,
+    bits: usize,
+    sample_rate: usize,
+    /// Reused interleaved block buffer.
+    block: Vec<i32>,
+    /// The first WAV read error (flacenc's error type cannot carry it).
+    read_error: Option<hound::Error>,
+    cancel: Option<&'a AtomicBool>,
+}
+
+impl<R: std::io::Read> flacenc::source::Source for WavFlacSource<'_, R> {
+    fn channels(&self) -> usize {
+        2
+    }
+
+    fn bits_per_sample(&self) -> usize {
+        self.bits
+    }
+
+    fn sample_rate(&self) -> usize {
+        self.sample_rate
+    }
+
+    fn read_samples<F: flacenc::source::Fill>(
+        &mut self,
+        block_size: usize,
+        dest: &mut F,
+    ) -> Result<usize, flacenc::error::SourceError> {
+        if self.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(flacenc::error::SourceError::from_unknown());
+        }
+        self.block.clear();
+        let wanted = block_size * 2;
+        let result = if self.bits == 16 {
+            self.reader
+                .samples::<i16>()
+                .take(wanted)
+                .try_for_each(|sample| sample.map(|s| self.block.push(i32::from(s))))
+        } else {
+            self.reader
+                .samples::<i32>()
+                .take(wanted)
+                .try_for_each(|sample| sample.map(|s| self.block.push(s)))
+        };
+        if let Err(err) = result {
+            self.read_error = Some(err);
+            return Err(flacenc::error::SourceError::from_unknown());
+        }
+        if !self.block.len().is_multiple_of(2) {
+            self.read_error = Some(hound::Error::FormatError("truncated stereo frame"));
+            return Err(flacenc::error::SourceError::from_unknown());
+        }
+        dest.fill_interleaved(&self.block)?;
+        Ok(self.block.len() / 2)
+    }
+
+    fn len_hint(&self) -> Option<usize> {
+        Some(self.reader.duration() as usize)
+    }
+}
+
 /// Encodes the intermediate WAV as FLAC. The WAV bit depth must match `bits`.
 fn encode_flac_file(
     wav_path: &Path,
@@ -777,54 +841,105 @@ fn encode_flac_file(
             "FLAC export expects a stereo intermediate WAV".to_owned(),
         ));
     }
-    let samples: Vec<i32> = match bits {
-        16 => reader
-            .samples::<i16>()
-            .map(|sample| sample.map(i32::from))
-            .collect::<Result<_, _>>()
-            .map_err(|err| ExportError::Encode(format!("could not read 16-bit samples: {err}")))?,
-        24 => reader
-            .samples::<i32>()
-            .collect::<Result<_, _>>()
-            .map_err(|err| ExportError::Encode(format!("could not read 24-bit samples: {err}")))?,
-        _ => {
-            return Err(ExportError::Encode(format!(
-                "unsupported FLAC bit depth {bits}"
-            )));
-        }
-    };
+    if !matches!(bits, 16 | 24) || usize::from(spec.bits_per_sample) != bits {
+        return Err(ExportError::Encode(format!(
+            "unsupported FLAC bit depth {bits}"
+        )));
+    }
     let encoder = flacenc::config::Encoder::default()
         .into_verified()
         .map_err(|(_, err)| ExportError::Encode(format!("invalid FLAC config: {err:?}")))?;
-    let source =
-        flacenc::source::MemSource::from_samples(&samples, 2, bits, spec.sample_rate as usize);
-    let mut stream = flacenc::encode_with_fixed_block_size(&encoder, source, encoder.block_size)
-        .map_err(|err| ExportError::Encode(format!("FLAC encoding failed: {err:?}")))?;
-    // `encode_with_fixed_block_size` stamps the shorter final frame into the
-    // STREAMINFO minimum block size. Strict decoders (Symphonia) then infer
-    // a variable-block stream while the frames still carry frame numbers,
-    // and reject the first frame. Fixed-block files must advertise equal
-    // min/max block sizes.
-    stream
-        .stream_info_mut()
-        .set_block_sizes(encoder.block_size, encoder.block_size)
-        .map_err(|err| ExportError::Encode(format!("invalid FLAC block sizes: {err:?}")))?;
-    let mut sink = flacenc::bitsink::ByteSink::new();
-    stream
-        .write(&mut sink)
-        .map_err(|err| ExportError::Encode(format!("FLAC stream write failed: {err:?}")))?;
+    // Stream the staged WAV block by block instead of loading the whole
+    // song's samples (the uncompressed source was the largest allocation).
+    let mut source = WavFlacSource {
+        reader: &mut reader,
+        bits,
+        sample_rate: spec.sample_rate as usize,
+        block: Vec::new(),
+        read_error: None,
+        cancel,
+    };
+    // Frames are encoded one block at a time and written straight to the
+    // destination; STREAMINFO (which needs the MD5 and frame-size stats of
+    // the whole stream) is written as a placeholder and patched at the end.
+    // Memory stays bounded by one block, not the song's compressed size.
+    use flacenc::source::Source as _;
+    use std::io::Seek;
+    let block_size = encoder.block_size;
+    let flac_err =
+        |what: &str, err: &dyn fmt::Debug| ExportError::Encode(format!("{what}: {err:?}"));
+    let mut info = flacenc::component::StreamInfo::new(spec.sample_rate as usize, 2, bits)
+        .map_err(|err| flac_err("invalid FLAC stream", &err))?;
+    let mut framebuf = (
+        flacenc::source::FrameBuf::with_size(2, block_size)
+            .map_err(|err| flac_err("invalid FLAC block", &err))?,
+        flacenc::source::Context::new(bits, 2),
+    );
+    let file = output.file_mut();
+    let stream_start = file.stream_position().map_err(ExportError::Io)?;
+    let mut out = std::io::BufWriter::with_capacity(1 << 16, file);
+    // "fLaC", then the last-metadata-block flag + STREAMINFO type (0) and
+    // its 24-bit length (34 bytes), then the placeholder body.
+    out.write_all(b"fLaC\x80\x00\x00\x22")
+        .and_then(|()| out.write_all(&[0_u8; 34]))
+        .map_err(ExportError::Io)?;
+    let mut frame_sink = flacenc::bitsink::ByteSink::new();
+    let encode_result = (|| -> Result<(), ExportError> {
+        loop {
+            let read = source
+                .read_samples(block_size, &mut framebuf)
+                .map_err(|err| flac_err("FLAC encoding failed", &err))?;
+            if read == 0 {
+                return Ok(());
+            }
+            let frame_number = framebuf.1.current_frame_number().unwrap_or(0);
+            let frame =
+                flacenc::encode_fixed_size_frame(&encoder, &framebuf.0, frame_number, &info)
+                    .map_err(|err| flac_err("FLAC encoding failed", &err))?;
+            info.update_frame_info(&frame);
+            frame_sink.clear();
+            frame
+                .write(&mut frame_sink)
+                .map_err(|err| flac_err("FLAC frame write failed", &err))?;
+            out.write_all(frame_sink.as_slice())
+                .map_err(ExportError::Io)?;
+        }
+    })();
     if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
         return Err(ExportError::Cancelled);
     }
-    let bytes = sink.as_slice();
-    if bytes.is_empty() {
-        return Err(ExportError::Encode(
-            "FLAC encoder produced no data".to_owned(),
-        ));
+    if let Some(err) = source.read_error.take() {
+        return Err(ExportError::Encode(format!(
+            "could not read {bits}-bit samples: {err}"
+        )));
     }
-    output
-        .file_mut()
-        .write_all(bytes)
+    encode_result?;
+    let total_frames = source
+        .len_hint()
+        .unwrap_or_else(|| framebuf.1.total_samples());
+    info.set_md5_digest(&framebuf.1.md5_digest());
+    info.set_total_samples(total_frames);
+    // A shorter final frame would otherwise lower the advertised minimum
+    // block size. Strict decoders (Symphonia) then infer a variable-block
+    // stream while the frames still carry frame numbers, and reject the
+    // first frame. Fixed-block files must advertise equal min/max sizes.
+    info.set_block_sizes(block_size, block_size)
+        .map_err(|err| flac_err("invalid FLAC block sizes", &err))?;
+    let mut header = flacenc::bitsink::ByteSink::new();
+    info.write(&mut header)
+        .map_err(|err| flac_err("FLAC header write failed", &err))?;
+    if header.as_slice().len() != 34 {
+        return Err(ExportError::Encode(format!(
+            "unexpected FLAC STREAMINFO size {}",
+            header.as_slice().len()
+        )));
+    }
+    let file = out
+        .into_inner()
+        .map_err(|err| ExportError::Io(err.into_error()))?;
+    file.seek(std::io::SeekFrom::Start(stream_start + 8))
+        .and_then(|_| file.write_all(header.as_slice()))
+        .and_then(|()| file.seek(std::io::SeekFrom::End(0)).map(|_| ()))
         .map_err(ExportError::Io)?;
     Ok(())
 }
@@ -1236,12 +1351,18 @@ fn render_to_wav_inner(
         return Err(ExportError::RangeTooLarge);
     }
 
-    // Normalization renders once into memory, measures loudness/peak, then
-    // writes with the computed gain (single deterministic pass).
+    // Normalization renders once into a temporary Float32 stage next to the
+    // destination while measuring loudness/peak, then streams the stage
+    // through the computed gain (single deterministic render; RAM stays
+    // bounded however long the song is).
     let normalize =
         config.normalize_target_lufs.is_some() || config.normalize_peak_ceiling_db.is_some();
     let mut output = AtomicFile::create(path)?;
-    let mut collected: Vec<f32> = Vec::new();
+    let mut stage = if normalize {
+        Some(NormalizeStage::create(path, sample_rate, config)?)
+    } else {
+        None
+    };
     let mut dither = TpdfDither::default();
     let mut peak_amplitude = 0.0_f32;
     let mut frames_written = 0_u64;
@@ -1326,11 +1447,7 @@ fn render_to_wav_inner(
                         Ok(())
                     },
                     writer.as_mut(),
-                    if normalize {
-                        Some(&mut collected)
-                    } else {
-                        None
-                    },
+                    stage.as_mut(),
                     &mut buffer,
                     frames,
                     wav_format,
@@ -1351,18 +1468,20 @@ fn render_to_wav_inner(
             }
         }
 
-        if normalize {
-            let gain = normalization_gain(&collected, sample_rate, config);
+        if let Some(stage) = stage.take() {
+            let (gain, mut samples) = stage.finish(config)?;
             let mut peak = 0.0_f32;
             let mut w = hound::WavWriter::new(std::io::BufWriter::new(output.file_mut()), spec)?;
-            for (index, &clean) in collected.iter().enumerate() {
-                if index % 65_536 == 0
+            let mut index = 0_usize;
+            while let Some(clean) = samples.next_sample()? {
+                if index.is_multiple_of(65_536)
                     && options
                         .cancel
                         .is_some_and(|flag| flag.load(Ordering::Relaxed))
                 {
                     return Err(ExportError::Cancelled);
                 }
+                index += 1;
                 let gained = clean * gain;
                 peak = peak.max(gained.abs());
                 match wav_format {
@@ -1567,17 +1686,117 @@ fn validate_destination(
 }
 
 /// Linear gain for LUFS/peak normalization of a collected interleaved render.
+#[cfg(test)]
 fn normalization_gain(collected: &[f32], sample_rate: u32, config: ExportConfig) -> f32 {
     let peak = collected
         .iter()
         .fold(0.0_f32, |acc, &sample| acc.max(sample.abs()));
-    let mut gain = 1.0_f32;
-    if let Some(target) = config.normalize_target_lufs {
+    let integrated = config.normalize_target_lufs.map(|_| {
         let mut meter = crate::loudness::LoudnessMeter::new(sample_rate);
         for pair in collected.as_chunks::<2>().0 {
             meter.push_frame(pair[0], pair[1]);
         }
-        let integrated = meter.integrated_lufs();
+        meter.integrated_lufs()
+    });
+    normalization_gain_from(peak, integrated, config)
+}
+
+/// Streaming normalization stage: clean (pre-gain) interleaved stereo
+/// samples are measured (peak, and BS.1770 loudness when a LUFS target is
+/// set) and spooled to a temporary raw-`f32` file beside the destination,
+/// so memory stays bounded for arbitrarily long renders. The temp file is
+/// removed when the stage (or its reader) drops, including on errors and
+/// cancellation.
+struct NormalizeStage {
+    file: std::io::BufWriter<tempfile::NamedTempFile>,
+    meter: Option<crate::loudness::LoudnessMeter>,
+    pending_left: Option<f32>,
+    peak: f32,
+}
+
+impl NormalizeStage {
+    fn create(
+        destination: &Path,
+        sample_rate: u32,
+        config: ExportConfig,
+    ) -> Result<Self, ExportError> {
+        let dir = destination
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file = tempfile::Builder::new()
+            .prefix(".overdaw-normalize-")
+            .suffix(".f32")
+            .tempfile_in(dir)
+            .map_err(ExportError::Io)?;
+        Ok(Self {
+            file: std::io::BufWriter::with_capacity(1 << 20, file),
+            meter: config
+                .normalize_target_lufs
+                .map(|_| crate::loudness::LoudnessMeter::new(sample_rate)),
+            pending_left: None,
+            peak: 0.0,
+        })
+    }
+
+    fn push(&mut self, clean: f32) -> Result<(), ExportError> {
+        use std::io::Write;
+        self.peak = self.peak.max(clean.abs());
+        if let Some(meter) = &mut self.meter {
+            match self.pending_left.take() {
+                Some(left) => meter.push_frame(left, clean),
+                None => self.pending_left = Some(clean),
+            }
+        }
+        self.file
+            .write_all(&clean.to_le_bytes())
+            .map_err(ExportError::Io)
+    }
+
+    /// Computes the normalization gain and rewinds the stage for reading.
+    fn finish(self, config: ExportConfig) -> Result<(f32, StagedSamples), ExportError> {
+        use std::io::Seek;
+        let integrated = self.meter.as_ref().map(|meter| meter.integrated_lufs());
+        let gain = normalization_gain_from(self.peak, integrated, config);
+        let mut file = self
+            .file
+            .into_inner()
+            .map_err(|err| ExportError::Io(err.into_error()))?;
+        file.as_file_mut()
+            .seek(std::io::SeekFrom::Start(0))
+            .map_err(ExportError::Io)?;
+        Ok((
+            gain,
+            StagedSamples {
+                reader: std::io::BufReader::with_capacity(1 << 20, file),
+            },
+        ))
+    }
+}
+
+/// Reads a [`NormalizeStage`] back, one sample at a time.
+struct StagedSamples {
+    reader: std::io::BufReader<tempfile::NamedTempFile>,
+}
+
+impl StagedSamples {
+    fn next_sample(&mut self) -> Result<Option<f32>, ExportError> {
+        use std::io::Read;
+        let mut bytes = [0_u8; 4];
+        match self.reader.read_exact(&mut bytes) {
+            Ok(()) => Ok(Some(f32::from_le_bytes(bytes))),
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(err) => Err(ExportError::Io(err)),
+        }
+    }
+}
+
+/// Normalization gain from a render's sample `peak` and, when a LUFS target
+/// is set, its `integrated` loudness.
+fn normalization_gain_from(peak: f32, integrated: Option<f32>, config: ExportConfig) -> f32 {
+    let mut gain = 1.0_f32;
+    if let Some(target) = config.normalize_target_lufs {
+        let integrated = integrated.unwrap_or(f32::NEG_INFINITY);
         if integrated.is_finite() {
             let gain_db = (f64::from(target) - f64::from(integrated)).clamp(-24.0, 24.0);
             gain = 10f32.powf((gain_db / 20.0) as f32);
@@ -1612,7 +1831,7 @@ fn normalization_gain(collected: &[f32], sample_rate: u32, config: ExportConfig)
 fn render_frames_to_wav(
     mut render: impl FnMut(&mut [f32]) -> Result<(), ExportError>,
     mut writer: Option<&mut hound::WavWriter<impl std::io::Write + std::io::Seek>>,
-    mut collect: Option<&mut Vec<f32>>,
+    mut collect: Option<&mut NormalizeStage>,
     buffer: &mut [f32],
     total_frames: u64,
     format: WavFormat,
@@ -1646,8 +1865,8 @@ fn render_frames_to_wav(
                 0.0
             };
             *peak_amplitude = peak_amplitude.max((clean * gain).abs());
-            if let Some(collected) = collect.as_mut() {
-                (**collected).push(clean);
+            if let Some(stage) = collect.as_mut() {
+                stage.push(clean)?;
                 continue;
             }
             let Some(writer) = writer.as_mut() else {
@@ -3548,6 +3767,234 @@ mod tests {
             export_project_to_audio(&project, &path, config, ExportOptions::default()).unwrap_err();
         assert!(matches!(error, ExportError::DestinationExists));
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn normalized_exports_stream_through_a_temp_stage_and_clean_it_up() {
+        let mut project = Project::demo_4bar();
+        project.transport.loop_region =
+            daw_core::LoopRegion::bars(0, 2, TimeSignature::FOUR_FOUR, true);
+        let dir = tempfile::tempdir().unwrap();
+        for format in [WavFormat::Pcm16, WavFormat::Pcm24, WavFormat::Float32] {
+            let path = dir.path().join(format!("norm_{format:?}.wav"));
+            let cfg = ExportConfig {
+                format,
+                range: ExportRange::LoopRegion,
+                tail_secs: 0.0,
+                normalize_target_lufs: Some(-16.0),
+                ..ExportConfig::default()
+            };
+            let summary = export_project_to_wav(&project, &path, cfg).unwrap();
+            assert!(summary.frames_written > 0);
+            let audio = crate::decode_audio_file(&path).unwrap();
+            assert_eq!(audio.left_slice().len() as u64, summary.frames_written);
+            let mut meter = crate::loudness::LoudnessMeter::new(audio.sample_rate);
+            let mut peak = 0.0_f32;
+            for (l, r) in audio.left_slice().iter().zip(audio.right_slice()) {
+                meter.push_frame(*l, *r);
+                peak = peak.max(l.abs()).max(r.abs());
+            }
+            let integrated = meter.integrated_lufs();
+            assert!(
+                (integrated + 16.0).abs() <= 0.5,
+                "{format:?}: {integrated} LUFS, want -16 ±0.5"
+            );
+            assert!(
+                (peak - summary.peak_amplitude).abs() < 1e-3,
+                "{format:?}: reported peak {} vs file {peak}",
+                summary.peak_amplitude
+            );
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.starts_with("norm_"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp stage left behind: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn cancelled_normalized_export_leaves_no_destination_or_stage() {
+        let mut project = Project::demo_4bar();
+        project.transport.loop_region =
+            daw_core::LoopRegion::bars(0, 4, TimeSignature::FOUR_FOUR, true);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cancelled.wav");
+        let cancel = AtomicBool::new(false);
+        let done = AtomicU64::new(0);
+        // Cancel once rendering has visibly started.
+        let cfg = ExportConfig {
+            range: ExportRange::LoopRegion,
+            tail_secs: 0.0,
+            normalize_peak_ceiling_db: Some(-1.0),
+            ..ExportConfig::default()
+        };
+        let finished = AtomicBool::new(false);
+        let err = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while done.load(Ordering::Relaxed) == 0 && !finished.load(Ordering::Relaxed) {
+                    std::thread::yield_now();
+                }
+                cancel.store(true, Ordering::Relaxed);
+            });
+            let result = export_project_to_wav_with_options(
+                &project,
+                &path,
+                cfg,
+                ExportOptions {
+                    cancel: Some(&cancel),
+                    progress_done: Some(&done),
+                    ..ExportOptions::default()
+                },
+            );
+            finished.store(true, Ordering::Relaxed);
+            result
+        });
+        // Either the cancel landed mid-render, or the render finished first
+        // (fast machines); with a cancel the directory must be empty.
+        if matches!(err, Err(ExportError::Cancelled)) {
+            let entries: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name())
+                .collect();
+            assert!(entries.is_empty(), "left behind: {entries:?}");
+        } else {
+            assert!(err.is_ok(), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn flac_wav_source_reads_matching_blocks_without_loading_the_song() {
+        struct Capture(Vec<i32>);
+        impl flacenc::source::Fill for Capture {
+            fn fill_interleaved(
+                &mut self,
+                interleaved: &[i32],
+            ) -> Result<(), flacenc::error::SourceError> {
+                self.0.extend_from_slice(interleaved);
+                Ok(())
+            }
+            fn fill_le_bytes(
+                &mut self,
+                _: &[u8],
+                _: usize,
+            ) -> Result<(), flacenc::error::SourceError> {
+                unreachable!("the WAV source fills interleaved samples")
+            }
+        }
+        use flacenc::source::Source;
+        let dir = tempfile::tempdir().unwrap();
+        for bits in [16_u16, 24] {
+            let path = dir.path().join(format!("src{bits}.wav"));
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: 44_100,
+                bits_per_sample: bits,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let frames = 10_000_usize; // not a multiple of the block size
+            let expected: Vec<i32> = (0..frames * 2)
+                .map(|i| ((i as i32 * 37) % 30_000) - 15_000)
+                .collect();
+            let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+            for &sample in &expected {
+                if bits == 16 {
+                    writer.write_sample(sample as i16).unwrap();
+                } else {
+                    writer.write_sample(sample * 100).unwrap();
+                }
+            }
+            writer.finalize().unwrap();
+            let mut reader = hound::WavReader::open(&path).unwrap();
+            let mut source = WavFlacSource {
+                reader: &mut reader,
+                bits: usize::from(bits),
+                sample_rate: 44_100,
+                block: Vec::new(),
+                read_error: None,
+                cancel: None,
+            };
+            assert_eq!(source.len_hint(), Some(frames));
+            let mut capture = Capture(Vec::new());
+            let mut reads = Vec::new();
+            loop {
+                let read = source.read_samples(4_096, &mut capture).unwrap();
+                reads.push(read);
+                if read == 0 {
+                    break;
+                }
+            }
+            assert_eq!(reads, vec![4_096, 4_096, 1_808, 0]);
+            assert!(
+                source.block.capacity() <= 4_096 * 2 + 64,
+                "one block buffered"
+            );
+            let want: Vec<i32> = if bits == 16 {
+                expected
+            } else {
+                expected.iter().map(|s| s * 100).collect()
+            };
+            assert_eq!(capture.0, want, "{bits}-bit samples");
+        }
+    }
+
+    #[test]
+    fn streamed_flac_is_byte_identical_to_the_whole_stream_encoder() {
+        use flacenc::component::BitRepr;
+        use flacenc::error::Verify;
+        let dir = tempfile::tempdir().unwrap();
+        for bits in [16_u16, 24] {
+            let wav = dir.path().join(format!("in{bits}.wav"));
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: 48_000,
+                bits_per_sample: bits,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let frames = 9_000_usize;
+            let samples: Vec<i32> = (0..frames * 2)
+                .map(|i| {
+                    let t = i as f32 / 96.0;
+                    let scale = if bits == 16 { 20_000.0 } else { 5_000_000.0 };
+                    (t.sin() * scale) as i32
+                })
+                .collect();
+            let mut writer = hound::WavWriter::create(&wav, spec).unwrap();
+            for &sample in &samples {
+                if bits == 16 {
+                    writer.write_sample(sample as i16).unwrap();
+                } else {
+                    writer.write_sample(sample).unwrap();
+                }
+            }
+            writer.finalize().unwrap();
+
+            let out = dir.path().join(format!("out{bits}.flac"));
+            let mut file = AtomicFile::create(&out).unwrap();
+            encode_flac_file(&wav, usize::from(bits), &mut file, None).unwrap();
+            file.commit(true).unwrap();
+            let streamed = std::fs::read(&out).unwrap();
+
+            let encoder = flacenc::config::Encoder::default().into_verified().unwrap();
+            let source =
+                flacenc::source::MemSource::from_samples(&samples, 2, usize::from(bits), 48_000);
+            let mut stream =
+                flacenc::encode_with_fixed_block_size(&encoder, source, encoder.block_size)
+                    .unwrap();
+            stream
+                .stream_info_mut()
+                .set_block_sizes(encoder.block_size, encoder.block_size)
+                .unwrap();
+            let mut sink = flacenc::bitsink::ByteSink::new();
+            stream.write(&mut sink).unwrap();
+            assert_eq!(streamed.len(), sink.as_slice().len(), "{bits}-bit length");
+            assert!(streamed == sink.as_slice(), "{bits}-bit bytes differ");
+        }
     }
 
     #[test]

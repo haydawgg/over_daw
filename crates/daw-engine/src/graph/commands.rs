@@ -24,6 +24,9 @@ impl AudioEngine {
                     self.mixer.all_notes_off();
                 }
                 Command::SetPlaying(playing) => {
+                    if playing && let Some(tone) = &mut self.output_test {
+                        tone.stop();
+                    }
                     self.mixer.metronome.cancel_count_in();
                     self.sequencer.set_playing(playing, &mut self.mixer);
                     // Start automation/modulation on the play/seek frame, not
@@ -34,6 +37,9 @@ impl AudioEngine {
                     playing,
                     generation,
                 } => {
+                    if playing && let Some(tone) = &mut self.output_test {
+                        tone.stop();
+                    }
                     self.mixer.metronome.cancel_count_in();
                     self.sequencer.set_playing(playing, &mut self.mixer);
                     self.sequencer.acknowledge_transport(generation);
@@ -239,6 +245,22 @@ impl AudioEngine {
                 Command::SetMasterMono(mono) => {
                     self.master_mono = mono;
                 }
+                Command::SetOutputTestTone(pair) => match (pair, &mut self.output_test) {
+                    (Some(pair), Some(tone))
+                        if tone.pair == usize::from(pair) && !tone.finished() =>
+                    {
+                        *tone = output_test::OutputTestTone::new(tone.pair, self.sample_rate);
+                    }
+                    (Some(pair), _) if usize::from(pair) < MAX_OUTPUT_PAIRS => {
+                        self.output_test = Some(output_test::OutputTestTone::new(
+                            usize::from(pair),
+                            self.sample_rate,
+                        ));
+                    }
+                    (Some(_), _) => {}
+                    (None, Some(tone)) => tone.stop(),
+                    (None, None) => {}
+                },
                 Command::SetTrackModulators {
                     track_id,
                     modulators,
