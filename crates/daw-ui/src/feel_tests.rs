@@ -261,6 +261,102 @@ fn key_stroke(key: egui::Key) -> Vec<egui::Event> {
 }
 
 #[test]
+fn palette_keeps_the_keyboard_target_visible_after_resize_and_runs_it_once() {
+    let mut window = Window::new(1280., 800.);
+    let original = window.app.project.tracks.len();
+    window.app.palette.open();
+    window.settle();
+    for _ in 0..crate::CommandId::ALL.len() {
+        if window
+            .nodes
+            .iter()
+            .any(|(name, _, _)| name == "Run Add Track")
+        {
+            break;
+        }
+        window.step(key_stroke(egui::Key::ArrowDown));
+    }
+    let shortcut = crate::CommandId::AddTrack.shortcut(&window.ctx);
+    for (w, h) in [(480., 270.), (320., 180.)] {
+        window.screen.set_width(w);
+        window.screen.set_height(h);
+        window.settle();
+        let row = window.find(&format!("Add Track ({shortcut})"));
+        let run = window.find("Run Add Track");
+        assert!(
+            window.screen.contains_rect(row) && window.screen.contains_rect(run),
+            "{w}×{h}: {row:?}, {run:?}"
+        );
+        assert!(row.bottom() <= run.top());
+    }
+    window.step(key_stroke(egui::Key::Enter));
+    window.step(vec![]);
+    assert!(!window.app.palette.is_open());
+    assert_eq!(window.app.project.tracks.len(), original + 1);
+}
+
+#[test]
+fn palette_keyboard_filters_and_pointer_run_target_the_same_track() {
+    let mut window = Window::new(480., 270.);
+    let target = &window.app.project.tracks[1];
+    let (id, name) = (target.id, target.name.clone());
+    window.app.palette.open();
+    window.settle();
+    window.step(key_stroke(egui::Key::Tab)); // Commands
+    window.step(key_stroke(egui::Key::Tab)); // Tracks
+    window.step(key_stroke(egui::Key::ArrowDown));
+    window.settle();
+    assert!(
+        window
+            .screen
+            .contains_rect(window.find(&format!("Track: {name}")))
+    );
+    let run = window.find(&format!("Run Track: {name}"));
+    window.click_at(run.center());
+    assert!(!window.app.palette.is_open());
+    assert_eq!(window.app.selected_track_id, Some(id));
+}
+
+#[test]
+fn palette_wont_promote_delete_track_when_delete_selection_is_blocked() {
+    let mut window = Window::new(480., 270.);
+    window.app.focus.editor = crate::EditorFocus::Timeline;
+    window.app.selected_clip = None;
+    window.app.bottom_tab = BottomTab::Devices;
+    let original = window.app.project.tracks.len();
+    window.app.palette.open();
+    window.settle();
+    window.step(vec![egui::Event::Text("delete".into())]);
+    window.settle();
+    window.find("Delete Selection: Select a clip in Arrange");
+    window.find("Delete Track");
+    window.step(key_stroke(egui::Key::Enter));
+    assert!(window.app.palette.is_open());
+    assert_eq!(window.app.project.tracks.len(), original);
+}
+
+#[test]
+fn palette_recovers_from_an_empty_search_and_finds_a_shortcut() {
+    let mut window = Window::new(480., 270.);
+    window.app.palette.open();
+    window.settle();
+    window.step(vec![egui::Event::Text("xyzzy-no-result".into())]);
+    window.settle();
+    let reset = window.find("Reset search");
+    window.click_at(reset.center());
+    window.settle();
+    let shortcut = crate::CommandId::AddTrack.shortcut(&window.ctx);
+    window.step(vec![egui::Event::Text(shortcut.clone())]);
+    window.settle();
+    let add = window.find(&format!("Add Track ({shortcut})"));
+    window.find("Run Add Track");
+    let original = window.app.project.tracks.len();
+    window.click_at(add.center());
+    assert!(!window.app.palette.is_open());
+    assert_eq!(window.app.project.tracks.len(), original + 1);
+}
+
+#[test]
 fn opening_a_clip_from_devices_shows_the_clip_editor() {
     let mut window = Window::new(1440.0, 900.0);
     let (track, clip) = window
