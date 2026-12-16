@@ -149,8 +149,9 @@ impl ModalStack {
                 ),
                 (
                     Window::Tempo,
-                    app.bottom_tab == crate::BottomTab::PianoRoll
-                        && app.timeline.tempo_lane.editing(),
+                    // The tempo lane rides the arrangement, which Devices
+                    // shows as well as the clip editor; only Mixer hides it.
+                    app.bottom_tab != crate::BottomTab::Mixer && app.timeline.tempo_lane.editing(),
                 ),
                 (Window::Reliability, app.reliability.open),
                 (Window::Studio, app.studio.open),

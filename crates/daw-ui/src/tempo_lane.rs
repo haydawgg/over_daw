@@ -321,4 +321,39 @@ mod tests {
         assert!(!app.timeline.tempo_lane.editing());
         assert!(app.project.tempo_points.is_empty());
     }
+
+    #[test]
+    fn escape_closes_the_tempo_editor_on_the_devices_tab_too() {
+        let mut app = crate::DawApp::new();
+        let ctx = egui::Context::default();
+        app.bottom_tab = crate::BottomTab::Devices;
+        app.timeline.tempo_lane.visible = true;
+        app.timeline.tempo_lane.editor = Some(TempoEdit {
+            previous_tick: None,
+            point: TempoPoint {
+                tick: 480,
+                bpm: 90.,
+            },
+        });
+        let raw = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                pressed: true,
+                physical_key: None,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        ctx.run_ui(raw, |ui| {
+            app.handle_keyboard_input(ui.ctx(), 0.);
+            assert!(!crate::modal_focus::shortcuts_allowed(ui.ctx()));
+        })
+        .textures_delta
+        .clear();
+        assert!(
+            !app.timeline.tempo_lane.editing(),
+            "Escape must close the tempo window, not release notes behind it"
+        );
+    }
 }

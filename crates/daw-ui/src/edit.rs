@@ -198,6 +198,36 @@ impl DawApp {
         true
     }
 
+    /// Records this frame's widget edits (piano roll, arrangement, mixer) as
+    /// one undo step, or extends or ends the gesture they belong to.
+    /// Returns the frame's pre-edit snapshot.
+    pub(crate) fn commit_frame_edits(&mut self, gesture: bool, discrete: bool) -> Option<Project> {
+        let frame_before = self.undo.frame_before.take();
+        if let Some(before) = &frame_before {
+            self.guard_frame_edits(before);
+            // A note or clip edit while Latch is still writing splits the
+            // write around it, the same as an explicit edit does.
+            if discrete
+                && !gesture
+                && !self.undo.gesture_in_progress
+                && crate::projects_differ_ignoring_runtime(before, &self.project)
+            {
+                self.checkpoint_auto_write(before);
+            }
+        }
+        if crate::commit_frame_undo(
+            &mut self.undo.history,
+            &mut self.undo.gesture_in_progress,
+            &self.project,
+            frame_before.as_ref(),
+            gesture,
+            discrete,
+        ) {
+            self.update_dirty_state();
+        }
+        frame_before
+    }
+
     /// An explicit edit made while live automation is still being written
     /// (Latch holds until playback stops): the points written so far become
     /// their own undo step before this edit's, and the write continues as a

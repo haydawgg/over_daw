@@ -301,7 +301,8 @@ impl PianoRollView {
         }
         let pure_vel_click = vel_resp.clicked() && !self.handled_vel_press_as_drag;
         if (pure_vel_click
-            || (vel_resp.dragged() && matches!(self.drag, PianoDrag::EditingVelocity)))
+            || ((vel_resp.dragged() || vel_resp.drag_stopped())
+                && matches!(self.drag, PianoDrag::EditingVelocity)))
             && let Some(pos) = vel_resp.interact_pointer_pos()
         {
             focus_piano_roll(ui, editor_focus);
@@ -610,7 +611,7 @@ impl PianoRollView {
             out.discrete_edited = true;
         }
         if matches!(self.drag, PianoDrag::EditingController { .. })
-            && lane_resp.dragged()
+            && (lane_resp.dragged() || lane_resp.drag_stopped())
             && let Some(pos) = lane_resp.interact_pointer_pos()
             && let PianoDrag::EditingController { point_id } = self.drag
             && project.move_control_point(track_id, clip_id, point_id, tick_at(pos), value_at(pos))

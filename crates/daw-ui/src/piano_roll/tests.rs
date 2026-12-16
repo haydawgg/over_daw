@@ -1702,3 +1702,79 @@ fn compact_chord_and_notes_have_distinct_click_targets() {
             .any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="Major"))
     );
 }
+
+/// Press at `from_tick`, move to the middle, then move to `to_tick` and
+/// release in the same frame, as a quick flick does.
+fn flick(app: &mut DawApp, ctx: &egui::Context, track: u64, clip: u64, from: f32, to: f32) {
+    // The Kick row in the drum view; a row near the top in the piano view.
+    let at = |app: &DawApp, tick: f32| {
+        let mut pos = kick_pos(app, tick);
+        if app.piano_roll.pitch_view_mode == PitchViewMode::Piano {
+            let (rect, _) = app.piano_roll.last_viewport.unwrap();
+            pos.y = rect.top() + 3.5 * app.piano_roll.row_height;
+        }
+        pos
+    };
+    let start = at(app, from);
+    let mid = at(app, (from + to) / 2.0);
+    let end = at(app, to);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    drum_frame(
+        app,
+        ctx,
+        track,
+        clip,
+        vec![egui::Event::PointerMoved(start)],
+    );
+    drum_frame(app, ctx, track, clip, vec![button(start, true)]);
+    drum_frame(app, ctx, track, clip, vec![egui::Event::PointerMoved(mid)]);
+    let out = drum_frame(
+        app,
+        ctx,
+        track,
+        clip,
+        vec![egui::Event::PointerMoved(end), button(end, false)],
+    );
+    assert!(!out.gesture_active, "the drag ends on release");
+    assert!(matches!(app.piano_roll.drag, PianoDrag::None));
+}
+
+#[test]
+fn drawing_a_note_keeps_the_length_from_the_release_frame() {
+    let (mut app, ctx, track, clip) = drum_paint_app();
+    app.piano_roll.pitch_view_mode = PitchViewMode::Piano;
+    for _ in 0..2 {
+        drum_frame(&mut app, &ctx, track, clip, vec![]);
+    }
+    flick(&mut app, &ctx, track, clip, 480.0, 1_440.0);
+    let notes = clip_notes(&app, track, clip);
+    assert_eq!(notes.len(), 1);
+    assert_eq!(
+        (notes[0].start_tick, notes[0].duration_ticks),
+        (480, 960),
+        "the length follows the pointer where the button came up"
+    );
+    app.perform_undo(1.0);
+    assert!(clip_notes(&app, track, clip).is_empty());
+}
+
+#[test]
+fn drum_paint_reaches_the_cell_under_the_release() {
+    let (mut app, ctx, track, clip) = drum_paint_app();
+    for _ in 0..2 {
+        drum_frame(&mut app, &ctx, track, clip, vec![]);
+    }
+    flick(&mut app, &ctx, track, clip, 480.0, 1_440.0);
+    let starts: Vec<u64> = clip_notes(&app, track, clip)
+        .iter()
+        .map(|note| note.start_tick)
+        .collect();
+    assert_eq!(starts, vec![480, 720, 960, 1_200, 1_440]);
+    app.perform_undo(1.0);
+    assert!(clip_notes(&app, track, clip).is_empty(), "one undo step");
+}
