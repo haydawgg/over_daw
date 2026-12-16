@@ -20,8 +20,9 @@ impl TrackMixer {
             slot.auto_sends = [None; MAX_RETURNS];
         }
         let paths = self.path_latencies();
+        let mut routing_changed = false;
         let mut sent_index = 0;
-        for lane in lanes {
+        'lanes: for lane in lanes {
             // The fader and both send taps act on the node's output at its
             // `out_time`; its inserts are fed at `arrival` plus the chain in
             // front of them (see `path_latencies`).
@@ -57,6 +58,7 @@ impl TrackMixer {
                         .or_else(|| {
                             let index = slot.sends.iter().position(|send| send.0 == 0)?;
                             slot.sends[index] = (send_auto.return_id, 0.0, false);
+                            routing_changed = true;
                             Some(index)
                         });
                     let Some(send_index) = send_index else {
@@ -72,7 +74,7 @@ impl TrackMixer {
             }
             for param in &lane.params {
                 let Some(sent) = self.param_sent.get_mut(sent_index) else {
-                    return;
+                    break 'lanes;
                 };
                 sent_index += 1;
                 let stage_delay = match param.slot {
@@ -119,6 +121,10 @@ impl TrackMixer {
                     (u64::MAX, 0, 0, f64::NAN)
                 };
             }
+        }
+        if routing_changed {
+            // A send edge appeared: the cached routing plan is out of date.
+            self.plan.invalidate();
         }
     }
 

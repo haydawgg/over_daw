@@ -436,6 +436,15 @@ pub struct ClapTrackSlot {
     pub sidechain_sources: [u64; MAX_TRACK_EFFECTS],
 }
 
+/// A rack slot resolved once by [`ClapPluginRack::resolve_slot`]. Only valid
+/// until the rack's slots change (the next command drain), so callers use it
+/// within one block and never store it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RackSlotRef {
+    Master,
+    Track(usize),
+}
+
 /// Pre-allocated, RT-safe rack of per-track CLAP instrument and insert effect nodes.
 #[derive(Debug)]
 pub struct ClapPluginRack {

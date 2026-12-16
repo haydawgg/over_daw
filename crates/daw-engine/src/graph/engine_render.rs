@@ -11,13 +11,26 @@ impl AudioEngine {
         &mut self,
         output: &mut [T],
         channels: usize,
-        mut convert: impl FnMut(f32) -> T,
+        convert: impl FnMut(f32) -> T,
     ) {
         let started_ns = monotonic_ns();
         self.flush_garbage_overflow();
         self.drain_commands();
         self.drain_clap_commands();
         self.drain_midi_events();
+        // Routing is settled for this callback: cache the plan until it ends.
+        self.mixer.plan.begin();
+        self.render_drained(output, channels, convert, started_ns);
+        self.mixer.plan.end();
+    }
+
+    fn render_drained<T: Copy>(
+        &mut self,
+        output: &mut [T],
+        channels: usize,
+        mut convert: impl FnMut(f32) -> T,
+        started_ns: u64,
+    ) {
         self.mixer.reset_block_peaks();
 
         // A fresh play resets the integrated loudness measurement.
@@ -128,7 +141,8 @@ impl AudioEngine {
                 // to this insert's input (the compensated master arrival plus
                 // every earlier master insert) with one line per master slot,
                 // so a compressor's detector hears the same audio it ducks.
-                let master_paths = self.mixer.path_latencies();
+                // Only a master insert with a sidechain needs the path plan.
+                let mut master_paths: Option<PathLatencies> = None;
                 for fx_index in 0..daw_core::MAX_TRACK_EFFECTS {
                     let source_id = self
                         .mixer
@@ -142,6 +156,8 @@ impl AudioEngine {
                     });
                     match src_index.flatten() {
                         Some(src_index) => {
+                            let master_paths =
+                                master_paths.get_or_insert_with(|| self.mixer.path_latencies());
                             let source_delay = master_paths
                                 .master
                                 .saturating_sub(master_paths.out_time[src_index])
@@ -394,15 +410,18 @@ impl AudioEngine {
     /// Asks the host for larger buffers for delay lines that had to clamp
     /// their delay this block (growable engines; allocation-free here).
     fn request_delay_growth(&mut self) -> bool {
+        // The queue only fills through the pushes below (its consumer only
+        // drains it), so check it once up front and after each push rather
+        // than with an atomic load per delay line.
+        if self.delay_grow_tx.is_full() {
+            return true;
+        }
         let mut growing = false;
         for (slot, channel) in self.mixer.channels.iter_mut().enumerate() {
             if !channel.in_use {
                 continue;
             }
             for (line, max) in DELAY_LINE_MAX.iter().enumerate() {
-                if self.delay_grow_tx.is_full() {
-                    return true;
-                }
                 let Some(delay) = channel.delay_line_mut(line as u8) else {
                     continue;
                 };
@@ -415,6 +434,9 @@ impl AudioEngine {
                         line: line as u8,
                         frames: frames as u32,
                     });
+                    if self.delay_grow_tx.is_full() {
+                        return true;
+                    }
                 }
             }
         }
@@ -435,7 +457,9 @@ impl AudioEngine {
             let (id, mask) = if channel.in_use {
                 (
                     channel.track_id,
-                    self.mixer.clap_rack.failed_mask(channel.track_id),
+                    self.mixer
+                        .clap_rack
+                        .failed_mask_hinted(channel.track_id, slot),
                 )
             } else {
                 (0, 0)

@@ -184,8 +184,10 @@ impl TrackMixer {
                         deps[target_idx].insert(idx);
                     }
                 }
+                let rack_slot = self.clap_rack.resolve_slot(track_id, idx);
                 for fx in 0..daw_core::MAX_TRACK_EFFECTS {
-                    let source = self.clap_rack.sidechain_source(track_id, fx);
+                    let source =
+                        rack_slot.map_or(0, |slot| self.clap_rack.sidechain_source_in(slot, fx));
                     if source != 0
                         && let Some(src) = self
                             .channels
@@ -491,6 +493,38 @@ impl TrackMixer {
                 return None;
             }
         }
+        if pass == 0
+            && !hears_input
+            && chunk.max_latency == 0
+            && !chunk.audio_ctx.is_some_and(|ctx| ctx.playing)
+            && !self.stem_taps_active()
+            && !self.clap_rack.has_any_plugin(track_id)
+        {
+            let send_targets = self.send_targets(slot_index, false);
+            let frames = chunk.frames;
+            let slot = &mut self.channels[slot_index];
+            // Stopped, with no plug-ins, no input, no voices and a silent
+            // filter, the track can only render zeros: settle its smoothers
+            // where rendering would have taken them and skip the work.
+            if slot.synth.active_voice_count() == 0 && slot.filter.is_silent() {
+                // Advances the idle synth's sustain smoother; writes nothing.
+                slot.synth
+                    .render_add(&mut self.scratch_l, &mut self.scratch_r, frames);
+                slot.filter.settle();
+                slot.current_gain_l = target_gl;
+                slot.current_gain_r = target_gr;
+                slot.current_gate = target_gate;
+                slot.util_trim_current = slot.util_trim_target;
+                slot.util_phase_current = slot.util_phase_target;
+                slot.util_width_current = slot.util_width_target;
+                for (current, &(index, level, _)) in slot.send_current.iter_mut().zip(&send_targets)
+                {
+                    *current = if index == usize::MAX { 0.0 } else { level };
+                }
+                slot.reset_delays();
+                return None;
+            }
+        }
 
         Some(SlotPlan {
             track_id,
@@ -521,7 +555,7 @@ impl TrackMixer {
         let (instrument_latency, _effect_latency) = if plan.frozen {
             (0, 0)
         } else {
-            self.clap_rack.track_latencies(track_id)
+            self.clap_rack.track_latencies_hinted(track_id, slot_index)
         };
         if let Some(index) = plan.return_index {
             self.scratch_l[..frames].copy_from_slice(&self.returns[index].left[..frames]);
@@ -586,9 +620,14 @@ impl TrackMixer {
             &mut self.scratch_r,
             frames,
         );
+        // Resolve the rack slot once for the whole chain; an empty chain
+        // with no sidechain state left to clear does no per-insert work.
+        let rack_slot = self.clap_rack.resolve_slot(track_id, slot_index);
+        let mounted = rack_slot.map_or(0, |slot| self.clap_rack.effect_mask_in(slot));
         let mut applied_main_delay = 0_u32;
         for fx_index in 0..daw_core::MAX_TRACK_EFFECTS {
-            let source_id = self.clap_rack.sidechain_source(track_id, fx_index);
+            let source_id =
+                rack_slot.map_or(0, |slot| self.clap_rack.sidechain_source_in(slot, fx_index));
             // Main-path delay for early sidechains: apply only
             // the increment since the previous insert.
             let want_main = if slot_index < MAX_TRACKS {
@@ -596,6 +635,13 @@ impl TrackMixer {
             } else {
                 0
             };
+            if mounted & (1 << fx_index) == 0
+                && source_id == 0
+                && want_main <= applied_main_delay
+                && self.channels[slot_index].sc_sources[fx_index] == 0
+            {
+                continue;
+            }
             if want_main > applied_main_delay {
                 let delta = (want_main - applied_main_delay) as usize;
                 let slot = &mut self.channels[slot_index];
@@ -620,8 +666,11 @@ impl TrackMixer {
             } else {
                 None
             };
-            self.clap_rack.process_effect_at(
-                track_id,
+            let Some(rack_slot) = rack_slot else {
+                continue;
+            };
+            self.clap_rack.process_effect_in(
+                rack_slot,
                 fx_index,
                 &mut self.scratch_l,
                 &mut self.scratch_r,
@@ -724,12 +773,12 @@ impl TrackMixer {
         sidechain_tapped: bool,
     ) {
         let slot = &mut self.channels[slot_index];
-        if slot.util_trim_current != slot.util_trim_target
-            || slot.util_phase_current != slot.util_phase_target
-            || slot.util_width_current != slot.util_width_target
-            || slot.util_trim_current != 1.0
-            || slot.util_phase_current != 1.0
-            || slot.util_width_current != 1.0
+        // Settled at unity (one more smoothing step changes nothing): the
+        // stage is an exact pass-through.
+        let unity = |current: f32, target: f32| current == 1.0 && settled(current, target, coeff);
+        if !(unity(slot.util_trim_current, slot.util_trim_target)
+            && unity(slot.util_phase_current, slot.util_phase_target)
+            && unity(slot.util_width_current, slot.util_width_target))
         {
             for i in 0..frames {
                 slot.util_trim_current += (slot.util_trim_target - slot.util_trim_current) * coeff;
@@ -775,6 +824,99 @@ impl TrackMixer {
         let (target_gl, target_gr, target_gate) =
             (plan.target_gl, plan.target_gr, plan.target_gate);
         let slot = &mut self.channels[slot_index];
+        // Once a smoother sits at its fixed point (one more step leaves it
+        // unchanged), every step this chunk would too: apply the constant
+        // gains in a loop the compiler can vectorize. Bit-identical.
+        if settled(slot.current_gain_l, target_gl, coeff)
+            && settled(slot.current_gain_r, target_gr, coeff)
+            && settled(slot.current_gate, target_gate, coeff)
+        {
+            let (gate, gain_l, gain_r) =
+                (slot.current_gate, slot.current_gain_l, slot.current_gain_r);
+            let (pre_l, pre_r) = (&mut self.scratch_l[..frames], &mut self.scratch_r[..frames]);
+            for (l, r) in pre_l.iter_mut().zip(pre_r.iter_mut()) {
+                *l *= gate;
+                *r *= gate;
+            }
+            if has_pre_sends {
+                slot.out_l[..frames].copy_from_slice(pre_l);
+                slot.out_r[..frames].copy_from_slice(pre_r);
+            }
+            for (l, r) in pre_l.iter_mut().zip(pre_r.iter_mut()) {
+                *l *= gain_l;
+                *r *= gain_r;
+            }
+            if sidechain_tapped {
+                let (tap_gain_l, tap_gain_r) = (gate * gain_l, gate * gain_r);
+                for (l, r) in slot.sc_tap_l[..frames]
+                    .iter_mut()
+                    .zip(slot.sc_tap_r[..frames].iter_mut())
+                {
+                    *l *= tap_gain_l;
+                    *r *= tap_gain_r;
+                }
+            }
+        } else {
+            self.ramp_fader(slot_index, plan, chunk, has_pre_sends, sidechain_tapped);
+        }
+        let slot = &mut self.channels[slot_index];
+        for (send, &(index, level, pre_fader)) in send_targets.iter().enumerate() {
+            let line = &mut slot.send_delays[send];
+            if index == usize::MAX {
+                // Stale content must not replay if the send returns.
+                line.reset();
+                continue;
+            }
+            let current = &mut slot.send_current[send];
+            let (src_l, src_r) = if pre_fader {
+                (&slot.out_l[..frames], &slot.out_r[..frames])
+            } else {
+                (&self.scratch_l[..frames], &self.scratch_r[..frames])
+            };
+            if settled(*current, level, coeff) {
+                let gain = *current;
+                for i in 0..frames {
+                    self.send_scratch_l[i] = src_l[i] * gain;
+                    self.send_scratch_r[i] = src_r[i] * gain;
+                }
+            } else {
+                for i in 0..frames {
+                    *current += (level - *current) * coeff;
+                    self.send_scratch_l[i] = src_l[i] * *current;
+                    self.send_scratch_r[i] = src_r[i] * *current;
+                }
+            }
+            let delay = send_delay[send] as usize;
+            if slot.inline_growth {
+                line.grow_inline(delay, DELAY_LINE_MAX[3 + send]);
+            }
+            line.process(
+                delay,
+                &mut self.send_scratch_l[..frames],
+                &mut self.send_scratch_r[..frames],
+            );
+            if let Some(input) = self.returns.get_mut(index) {
+                for i in 0..frames {
+                    input.left[i] += self.send_scratch_l[i];
+                    input.right[i] += self.send_scratch_r[i];
+                }
+            }
+        }
+    }
+
+    /// The per-sample fader and gate ramp of [`Self::apply_fader_and_sends`].
+    fn ramp_fader(
+        &mut self,
+        slot_index: usize,
+        plan: &SlotPlan,
+        chunk: &ChunkContext<'_>,
+        has_pre_sends: bool,
+        sidechain_tapped: bool,
+    ) {
+        let (frames, coeff) = (chunk.frames, chunk.coeff);
+        let (target_gl, target_gr, target_gate) =
+            (plan.target_gl, plan.target_gr, plan.target_gate);
+        let slot = &mut self.channels[slot_index];
         for i in 0..frames {
             slot.current_gain_l += (target_gl - slot.current_gain_l) * coeff;
             slot.current_gain_r += (target_gr - slot.current_gain_r) * coeff;
@@ -795,40 +937,6 @@ impl TrackMixer {
             if sidechain_tapped {
                 slot.sc_tap_l[i] *= slot.current_gate * slot.current_gain_l;
                 slot.sc_tap_r[i] *= slot.current_gate * slot.current_gain_r;
-            }
-        }
-        for (send, &(index, level, pre_fader)) in send_targets.iter().enumerate() {
-            let line = &mut slot.send_delays[send];
-            if index == usize::MAX {
-                // Stale content must not replay if the send returns.
-                line.reset();
-                continue;
-            }
-            let current = &mut slot.send_current[send];
-            for i in 0..frames {
-                *current += (level - *current) * coeff;
-                let (sl, sr) = if pre_fader {
-                    (slot.out_l[i], slot.out_r[i])
-                } else {
-                    (self.scratch_l[i], self.scratch_r[i])
-                };
-                self.send_scratch_l[i] = sl * *current;
-                self.send_scratch_r[i] = sr * *current;
-            }
-            let delay = send_delay[send] as usize;
-            if slot.inline_growth {
-                line.grow_inline(delay, DELAY_LINE_MAX[3 + send]);
-            }
-            line.process(
-                delay,
-                &mut self.send_scratch_l[..frames],
-                &mut self.send_scratch_r[..frames],
-            );
-            if let Some(input) = self.returns.get_mut(index) {
-                for i in 0..frames {
-                    input.left[i] += self.send_scratch_l[i];
-                    input.right[i] += self.send_scratch_r[i];
-                }
             }
         }
     }
@@ -921,4 +1029,11 @@ impl TrackMixer {
         }
         self.last_render_frames = frames;
     }
+}
+
+/// Whether one more one-pole smoothing step leaves `current` unchanged, so
+/// every later step in the chunk would too.
+#[inline]
+fn settled(current: f32, target: f32, coeff: f32) -> bool {
+    current + (target - current) * coeff == current
 }

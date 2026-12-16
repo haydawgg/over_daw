@@ -136,6 +136,14 @@ impl Smoothed {
     pub fn reset(&mut self) {
         self.value = f32::NAN;
     }
+
+    /// Whether [`Self::next`] with `target` would return the current value
+    /// unchanged (the smoother sits at its fixed point), so a whole block
+    /// can use that value without stepping per sample.
+    #[inline]
+    pub fn is_settled(&self, target: f32) -> bool {
+        !self.value.is_nan() && self.value + (target - self.value) * self.coefficient == self.value
+    }
 }
 
 /// Stereo Direct-Form-II-transposed biquad with f64 state (low-frequency

@@ -332,7 +332,7 @@ impl NoteSink for TrackMixer {
         self.begin_chunk(frames, audio_ctx);
 
         let solo_mask = self.solo_mask();
-        let paths = self.path_latencies();
+        let paths = self.chunk_path_latencies();
         let chunk = ChunkContext {
             frames,
             audio_ctx,
@@ -350,8 +350,9 @@ impl NoteSink for TrackMixer {
         // and returns in routing order (feed their target bus or master).
         for pass in 0..2_u8 {
             self.clear_pass_outputs(pass, frames);
-            let (order, order_len) = self.pass_render_order(pass);
-            for &slot_index in &order[..order_len] {
+            let order_len = self.refresh_render_order(pass);
+            for position in 0..order_len {
+                let slot_index = self.render_order_at(pass, position);
                 monitored |= self.render_slot(slot_index, pass, &chunk, left, right);
             }
         }

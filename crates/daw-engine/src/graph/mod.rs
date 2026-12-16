@@ -38,6 +38,7 @@ mod live_midi;
 mod mixer;
 mod modulation;
 mod output_test;
+mod plan_cache;
 mod render;
 pub use clip_render::*;
 #[cfg(test)]
@@ -366,6 +367,8 @@ struct TrackMixer {
     /// consumer sidechaining from a group/return hears that sub-slice's
     /// tap, stale by exactly this many frames (see `path_latencies`).
     last_render_frames: usize,
+    /// Routing plan (path latencies, render order) cached for one callback.
+    plan: plan_cache::PlanCache,
     /// One re-timing line per master insert. A master sidechain tap is
     /// captured at the source's output time; these lines delay it to the
     /// insert's input (master arrival plus every earlier master insert's

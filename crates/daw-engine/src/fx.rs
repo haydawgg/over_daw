@@ -248,6 +248,26 @@ impl StereoSvfFilter {
         self.ic2_r = 0.0;
     }
 
+    /// Whether the filter's state is below -180 dBFS, so silence in gives
+    /// silence out.
+    pub(crate) fn is_silent(&self) -> bool {
+        const QUIET: f64 = 1e-9;
+        self.ic1_l.abs() < QUIET
+            && self.ic2_l.abs() < QUIET
+            && self.ic1_r.abs() < QUIET
+            && self.ic2_r.abs() < QUIET
+    }
+
+    /// Jumps parameter smoothing to its targets and clears the state, for a
+    /// track that skips rendering while it is silent: rendering silence
+    /// would only have moved these toward the same values.
+    pub(crate) fn settle(&mut self) {
+        self.current_cutoff = self.params.cutoff_hz;
+        self.current_resonance = self.params.resonance;
+        self.current_wet = if self.params.enabled { 1.0 } else { 0.0 };
+        self.reset();
+    }
+
     /// Processes `frames` stereo samples in-place with zero allocations.
     pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32], frames: usize) {
         let frames = frames.min(left.len()).min(right.len());
