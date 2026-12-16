@@ -18,8 +18,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # Keep in step with rust-toolchain.toml.
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100"
           components: rustfmt, clippy
       - name: Install Linux audio and windowing headers
         if: runner.os == 'Linux'

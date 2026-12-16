@@ -3,6 +3,7 @@ name = "overdaw-clap"
 description = "Packages OverDAW's built-in plugins as a standalone OverDAW.clap bundle for other hosts"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 

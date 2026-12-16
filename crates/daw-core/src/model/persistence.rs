@@ -53,13 +53,24 @@ impl Project {
     /// `format_version` newer than [`CURRENT_FORMAT_VERSION`] are
     /// rejected so they cannot be silently downgraded on re-save.
     pub fn from_json_with_report(json: &str) -> Result<(Self, Vec<String>), serde_json::Error> {
-        let parsed: Self = serde_json::from_str(json)?;
-        if parsed.format_version > CURRENT_FORMAT_VERSION {
+        // Check the version before parsing the whole project: a file from a
+        // newer OverDAW may have a schema this build cannot read, and the
+        // user should see why instead of a raw field-level serde error.
+        #[derive(serde::Deserialize)]
+        struct VersionProbe {
+            #[serde(default)]
+            format_version: u32,
+        }
+        if let Ok(probe) = serde_json::from_str::<VersionProbe>(json)
+            && probe.format_version > CURRENT_FORMAT_VERSION
+        {
             return Err(<serde_json::Error as serde::de::Error>::custom(format!(
-                "project file requires a newer version of OverDAW                  (format_version {}, current {})",
-                parsed.format_version, CURRENT_FORMAT_VERSION
+                "project file requires a newer version of OverDAW \
+                 (format_version {}, current {CURRENT_FORMAT_VERSION})",
+                probe.format_version
             )));
         }
+        let parsed: Self = serde_json::from_str(json)?;
         let (sanitized, notes) = parsed.sanitized_with_report();
         // Playback budgets are deliberately NOT enforced here: an
         // over-budget project must load so it can be repaired (safe-mode
