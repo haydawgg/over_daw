@@ -48,6 +48,8 @@ const ROW_HEIGHTS: [f32; 3] = [40.0, TRACK_ROW_HEIGHT, 88.0];
 #[derive(Debug, Default)]
 pub struct TimelineOutput {
     pub new_pattern: bool,
+    /// "Add > Drum Track": a new Drums track with a step pattern.
+    pub new_drum_track: bool,
     pub sequence_dirty: bool,
     pub audio_clips_dirty: bool,
     pub open_audio_import_modal: bool,

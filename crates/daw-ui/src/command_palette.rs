@@ -59,6 +59,15 @@ impl DawApp {
                 }
                 let selected = &mut self.palette.selected;
                 *selected = (*selected).min(matches.len() - 1);
+                // Never rest on a row Enter cannot run: move to the nearest
+                // enabled one (the first, after typing).
+                if !matches[*selected].enabled
+                    && let Some(enabled) = (*selected..matches.len())
+                        .chain((0..*selected).rev())
+                        .find(|&i| matches[i].enabled)
+                {
+                    *selected = enabled;
+                }
                 let previous = *selected;
                 if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
                     && let Some(next) = (*selected + 1..matches.len()).find(|&i| matches[i].enabled)

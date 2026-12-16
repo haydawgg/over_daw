@@ -122,6 +122,7 @@ commands! {
     WorkspaceFocus, General, "Layout: Focus", plain(Key::F6);
     NewProject, General, "New Project", cmd(Key::N);
     SaveAs, General, "Save As…";
+    Quit, General, "Quit", cmd(Key::Q);
     ClearRecent, General, "Clear Recent Projects";
     MissingMedia, General, "Missing Media…";
     FindCommand, General, "Find a Command…", cmd(Key::K);
@@ -193,6 +194,7 @@ impl CommandId {
             ImportMidi => "Import MIDI…",
             ImportAudio => "Import Audio…",
             ImportYouTube => "Import YouTube Audio…",
+            AudioSettings => "Audio & MIDI Settings…",
             ExportMidi => "Export MIDI…",
             ExportAudio => "Export Audio…",
             ExportStems => "Export Stems…",
@@ -218,7 +220,7 @@ impl CommandId {
         crate::shortcuts::Keymap::get(ctx)
             .keys(self)
             .first()
-            .map(|k| ctx.format_shortcut(k))
+            .map(|k| crate::shortcuts::display(ctx, k))
             .unwrap_or_default()
     }
 
@@ -332,6 +334,23 @@ impl DawApp {
                         .is_some()
             }
             AddMarker => true,
+            // Track commands act on the selected track, not on whichever
+            // editor has focus: keep them available (and routed to the
+            // arrangement) while the piano roll or step editor is focused.
+            _ if is_track_command(id)
+                && self.bottom_tab != BottomTab::Mixer
+                && !self.undo.gesture_in_progress
+                && self.timeline_visible(crate::modal_focus::compact(ctx)) =>
+            {
+                self.timeline.command_enabled(
+                    id,
+                    ctx,
+                    &self.project,
+                    self.selected_track_id,
+                    self.selected_clip,
+                    self.transport.playhead_tick,
+                )
+            }
             // The loop button is locked while recording; so is its key.
             ToggleLoop => !self.is_recording(),
             _ => match id.spec().group {
@@ -381,6 +400,8 @@ impl DawApp {
         let track = self.active_track_id();
         match id {
             FindCommand => self.palette.open(),
+            // Goes through the same unsaved-changes guard as closing the window.
+            Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             NewProject => self.request_project_action(ProjectAction::New, time),
             ClearRecent => self.doc.recent.clear(),
             SaveAs => {
@@ -467,7 +488,14 @@ impl DawApp {
             | ClearClip
             | EditTool
             | DrawTool
-            | EraseTool => self.palette.edit = Some((self.focus.editor, id)),
+            | EraseTool => {
+                let owner = if is_track_command(id) {
+                    EditorFocus::Timeline
+                } else {
+                    self.focus.editor
+                };
+                self.palette.edit = Some((owner, id));
+            }
             Play => self.toggle_play_or_finish_recording(time),
             Stop => {
                 self.finish_recording_as_edit(time);
@@ -561,11 +589,13 @@ impl DawApp {
                 if let Some(tid) = track {
                     self.edit(edit::Sync::SEQUENCE, |app| {
                         let start = app.transport.playhead_tick;
-                        let length = app
-                            .project
-                            .signature_map()
-                            .shift_bars(start, 1)
-                            .saturating_sub(start);
+                        let length = app.project.new_clip_length(
+                            start,
+                            app.project
+                                .signature_map()
+                                .shift_bars(start, 1)
+                                .saturating_sub(start),
+                        );
                         if let Some(clip) = app.project.add_clip(
                             tid,
                             "MIDI clip",
@@ -734,6 +764,19 @@ impl DawApp {
             self.undo.rebase_frame(&self.project);
         }
     }
+}
+
+/// Commands that act on the selected track whichever editor has focus.
+fn is_track_command(id: CommandId) -> bool {
+    matches!(
+        id,
+        CommandId::RenameTrack
+            | CommandId::DeleteTrack
+            | CommandId::SaveTrackTemplate
+            | CommandId::MoveTrackUp
+            | CommandId::MoveTrackDown
+            | CommandId::HideAutomation
+    )
 }
 
 #[cfg(test)]

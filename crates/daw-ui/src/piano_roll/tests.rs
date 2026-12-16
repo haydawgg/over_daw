@@ -531,19 +531,23 @@ fn velocity_ramp_interpolates_across_notes_and_prefers_the_selection() {
 }
 
 #[test]
-fn click_inside_clip_marks_edit_and_click_outside_creates_no_note() {
+fn edit_tool_click_adds_a_note_unless_it_has_a_selection_to_clear() {
     let mut editor = Editor::new();
     editor.frame(vec![]);
-    // Edit tool: a plain click inside the clip only deselects/draws nothing.
+    // Edit tool, nothing selected: a plain click inside the clip draws a
+    // note and leaves it unselected, so the next click draws another.
     let response = editor.click(egui::pos2(112.0, 160.0));
-    assert!(!response.sequence_dirty && !response.discrete_edited);
-    assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 0);
-    // A double-click inside draws the note. (With the frozen test clock
-    // the pair's first click already counts as the second click, so
-    // creation is asserted via the note count, not the last output.)
-    editor.double_click(egui::pos2(112.0, 160.0));
+    assert!(response.sequence_dirty && response.discrete_edited);
     assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 1);
-    editor.view.selected_notes.clear();
+    assert!(editor.view.selected_notes.is_empty());
+    // With a selection, a plain click on empty grid only deselects.
+    let id = editor.project.tracks[0].clips[0].notes[0].id;
+    editor.view.selected_notes = vec![id];
+    let response = editor.click(egui::pos2(200.0, 200.0));
+    assert!(!response.sequence_dirty && !response.discrete_edited);
+    assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 1);
+    assert!(editor.view.selected_notes.is_empty());
+    // Outside the clip nothing is drawn, even by a double-click.
     let response = editor.double_click(egui::pos2(435.0, 160.0));
     assert!(!response.sequence_dirty && !response.discrete_edited);
     assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 1);

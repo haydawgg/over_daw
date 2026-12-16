@@ -363,7 +363,17 @@ impl DawApp {
                             });
                         });
                     });
-                    track_edit_options(ui,track,input_locked,&mut synth_gesture,&mut synth_discrete,&mut midi_routing_changed,&mut pending_cmds);
+                    // Folder, edit group and MPE are for larger sessions: keep
+                    // them one row tall until used, so Volume and Pan come first.
+                    let custom_options = !track.folder.is_empty()
+                        || track.edit_group != 0
+                        || track.patch.mpe.members > 0;
+                    egui::CollapsingHeader::new("Track options")
+                        .id_salt(("inspector_track_options", tid))
+                        .default_open(custom_options)
+                        .show(ui, |ui| {
+                            track_edit_options(ui,track,input_locked,&mut synth_gesture,&mut synth_discrete,&mut midi_routing_changed,&mut pending_cmds);
+                        });
                     if track.is_return() {
                         ui.weak("Return track: other tracks feed it through their sends, and its insert effects process the mix.");
                     } else if track.is_group() {

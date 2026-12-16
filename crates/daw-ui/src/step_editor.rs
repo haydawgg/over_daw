@@ -39,7 +39,17 @@ impl DawApp {
     }
 
     pub(super) fn new_pattern(&mut self) {
-        let existing = self.drum_track();
+        self.add_pattern_on_drums(self.drum_track());
+    }
+
+    /// Adds a new Drums track with a step pattern, even when the project
+    /// already has one (Add > Drum Track).
+    pub(super) fn new_drum_track(&mut self) {
+        self.add_pattern_on_drums(None);
+    }
+
+    /// A step pattern on `existing`, or on a new Drums track when `None`.
+    fn add_pattern_on_drums(&mut self, existing: Option<u64>) {
         let sync = if existing.is_some() {
             edit::Sync::SEQUENCE
         } else {
@@ -67,6 +77,16 @@ impl DawApp {
                 .signature_map()
                 .floor(app.transport.playhead_tick, app.timeline.snap);
             if let Some(cid) = app.project.add_pattern(tid, start) {
+                // A pattern started at the loop start repeats to fill the
+                // loop, so a fresh beat plays all the way round.
+                let cycle = app
+                    .project
+                    .clip(tid, cid)
+                    .map_or(0, |clip| clip.length_ticks);
+                let fill = app.project.new_clip_length(start, cycle);
+                if fill > cycle && app.project.set_clip_looped(tid, cid, true) {
+                    app.project.resize_clip(tid, cid, fill);
+                }
                 app.selected_track_id = Some(tid);
                 app.selected_clip = Some(SelectedClip::Midi(cid));
                 app.bottom_tab = BottomTab::PianoRoll;
@@ -551,6 +571,47 @@ impl StepEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn add_drum_track_always_makes_a_new_drums_track_with_a_pattern() {
+        let mut app = DawApp::new();
+        app.new_drum_track();
+        app.new_drum_track();
+        let drums: Vec<_> = app
+            .project
+            .tracks
+            .iter()
+            .filter(|t| {
+                t.clap_instrument
+                    .as_ref()
+                    .is_some_and(|c| c.plugin_id == daw_plugins::DRUMS_ID)
+            })
+            .collect();
+        assert_eq!(drums.len(), 2, "a second Drum Track is a new track");
+        assert!(
+            drums
+                .iter()
+                .all(|t| t.clips.iter().any(|c| c.pattern.is_some()))
+        );
+        let (tid, _) = app.pattern_target().expect("the new pattern is selected");
+        assert_eq!(Some(tid), drums.last().map(|t| t.id));
+        assert!(app.undo.history.can_undo());
+    }
+
+    #[test]
+    fn a_new_pattern_at_the_loop_start_repeats_through_the_loop() {
+        let mut app = DawApp::new();
+        let ctx = egui::Context::default();
+        app.project.transport.loop_region =
+            daw_core::LoopRegion::bars(0, 4, daw_core::TimeSignature::FOUR_FOUR, true);
+        app.run_command(CommandId::NewPattern, &ctx, 0.);
+        let (tid, cid) = app.pattern_target().expect("pattern selected");
+        let clip = app.project.clip(tid, cid).unwrap();
+        let bar = app.project.signature_map().shift_bars(0, 1);
+        assert!(clip.looped);
+        assert_eq!(clip.loop_cycle_ticks(), bar, "one-bar cycle");
+        assert_eq!(clip.length_ticks, 4 * bar, "fills the four-bar loop");
+    }
 
     #[test]
     fn creating_and_converting_patterns_preserves_existing_tracks_and_is_undoable() {

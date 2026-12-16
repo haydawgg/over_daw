@@ -118,6 +118,22 @@ pub(crate) fn journal_parts_for(first: &Path) -> Vec<PathBuf> {
     parts
 }
 
+/// Marks the writer failed: it writes nothing more and salvages instead.
+fn fail(shared: &Shared) {
+    shared
+        .failed
+        .store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Keeps samples the writer could not put in the file, for the owner.
+fn salvage(shared: &Shared, samples: &[f32]) {
+    shared
+        .salvage
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .extend_from_slice(samples);
+}
+
 /// State shared between a journal and its writer thread.
 #[derive(Default)]
 struct Shared {
@@ -137,6 +153,17 @@ struct Shared {
     /// the finished journal so a part rolled after a timeout detach stays
     /// locked against another session's recovery until the owner lets go.
     leases: Arc<std::sync::Mutex<Vec<Arc<JournalLease>>>>,
+    /// The writer hit an I/O failure and stopped writing. From then on the
+    /// file holds exactly `patched` samples and every later sample is kept
+    /// in `salvage`, so the owner can take the take back into memory.
+    failed: std::sync::atomic::AtomicBool,
+    /// Samples the writer received but could not make part of the file
+    /// (the failed append and every append after it), in order.
+    salvage: std::sync::Mutex<Vec<f32>>,
+    /// Test fault injection: when non-zero, a write fails once `written`
+    /// reaches this value minus one.
+    #[cfg(test)]
+    fail_at: AtomicU64,
 }
 
 /// The on-disk WAV left by [`TakeJournal::finish_keep`]. `error` is set when
@@ -151,6 +178,10 @@ pub(crate) struct FinishedJournal {
     pub(crate) durable_samples: u64,
     /// Every captured sample is covered by a flushed header and file sync.
     pub(crate) complete: bool,
+    /// After a writer I/O failure: the journal file holds exactly this many
+    /// leading samples and the caller's tail holds every sample after them,
+    /// so the whole take can still be rebuilt. `None` otherwise.
+    pub(crate) file_prefix_samples: Option<u64>,
     pub(crate) error: Option<String>,
     /// Leases for every part (shared with the writer): dropping this
     /// finished journal is what unlocks the parts for recovery.
@@ -254,6 +285,9 @@ pub(crate) struct TakeJournal {
     captured: usize,
     /// The writer thread is gone (I/O failure or panic): stop sending.
     dead: bool,
+    /// The writer's salvage was taken back into the owner's tail: the file
+    /// holds the first `sent` samples and the tail holds the rest.
+    reclaimed: bool,
     /// Test-shim state for the whole-take `sync` API (see its docs).
     #[cfg(test)]
     test_pending: Vec<f32>,
@@ -416,6 +450,7 @@ impl TakeJournal {
                             if wav.is_some()
                                 && let Err(err) = sync_journal_file(&file, &writer_path, &shared)
                             {
+                                fail(&shared);
                                 let _ =
                                     err_tx.send(format!("recording journal sync failed: {err}"));
                                 wav = None;
@@ -431,8 +466,21 @@ impl TakeJournal {
                     }
                     if let Some(writer) = &mut wav {
                         let mut failure: Option<String> = None;
+                        // Until this append's header patch succeeds, none of
+                        // it is part of the readable file.
+                        let mut flushed = false;
                         let mut written = 0;
                         for sample in &samples {
+                            #[cfg(test)]
+                            {
+                                let at = shared.fail_at.load(Ordering::Relaxed);
+                                if at != 0
+                                    && shared.written.load(Ordering::Relaxed) + written + 1 >= at
+                                {
+                                    failure = Some("injected write failure".to_owned());
+                                    break;
+                                }
+                            }
                             if let Err(err) = writer.write_sample(*sample) {
                                 failure = Some(err.to_string());
                                 break;
@@ -445,10 +493,13 @@ impl TakeJournal {
                             // Patch the header on every append: it bounds
                             // crash loss to the append in flight.
                             match writer.flush() {
-                                Ok(()) => shared.patched.store(
-                                    shared.written.load(Ordering::Acquire),
-                                    Ordering::Release,
-                                ),
+                                Ok(()) => {
+                                    shared.patched.store(
+                                        shared.written.load(Ordering::Acquire),
+                                        Ordering::Release,
+                                    );
+                                    flushed = true;
+                                }
                                 Err(err) => failure = Some(err.to_string()),
                             }
                         }
@@ -459,16 +510,25 @@ impl TakeJournal {
                             next_sync = Instant::now() + SYNC_INTERVAL;
                         }
                         if let Some(message) = failure {
-                            // Disk full / I/O error: stop journaling but
-                            // keep what was written; surface it.
+                            // Disk full / I/O error: stop journaling. The
+                            // file keeps its patched prefix; this append
+                            // (unless its patch landed) and every later one
+                            // go to `salvage` so the owner keeps them.
+                            if !flushed {
+                                salvage(&shared, &samples);
+                            }
+                            fail(&shared);
                             let _ = err_tx.send(format!("recording journal stopped: {message}"));
                             wav = None;
                         }
+                    } else if shared.failed.load(Ordering::Acquire) {
+                        salvage(&shared, &samples);
                     }
                     // Roll to a new part before this one approaches the
                     // RIFF size limit; the take continues seamlessly.
                     if wav.is_some() && part_samples / 2 >= JOURNAL_PART_MAX_FRAMES {
                         if let Err(err) = sync_journal_file(&file, &writer_path, &shared) {
+                            fail(&shared);
                             let _ = err_tx.send(format!("recording journal sync failed: {err}"));
                             wav = None;
                         } else if let Some(finished) = wav.take() {
@@ -521,6 +581,7 @@ impl TakeJournal {
                                     writer_path = next_path;
                                 }
                                 Err(err) => {
+                                    fail(&shared);
                                     let _ =
                                         err_tx.send(format!("recording journal stopped: {err}"));
                                     wav = None;
@@ -573,6 +634,7 @@ impl TakeJournal {
             sent: 0,
             captured: 0,
             dead: false,
+            reclaimed: false,
             #[cfg(test)]
             test_pending: Vec::new(),
             #[cfg(test)]
@@ -588,7 +650,14 @@ impl TakeJournal {
     /// away, so the caller can stop claiming the take is protected.
     pub(crate) fn append_pending(&mut self, pending: &mut Vec<f32>) -> Option<String> {
         use std::sync::atomic::Ordering;
+        if self.shared.failed.load(Ordering::Acquire) {
+            // The writer stopped on an I/O error: send nothing more, and
+            // take its salvage back once every queued append reached it.
+            self.dead = true;
+            self.reclaim(pending);
+        }
         if self.dead {
+            self.captured = self.sent + pending.len();
             return None;
         }
         let tx = self.tx.as_ref()?;
@@ -616,6 +685,30 @@ impl TakeJournal {
         None
     }
 
+    /// After a writer I/O failure, moves the samples it could not write back
+    /// in front of the owner's tail, once nothing is still queued (so the
+    /// salvage is complete and precedes `pending`). Afterwards the file
+    /// holds exactly the first `sent` samples and `pending` the rest.
+    fn reclaim(&mut self, pending: &mut Vec<f32>) {
+        if self.reclaimed
+            || !self.shared.failed.load(Ordering::Acquire)
+            || self.shared.in_flight.load(Ordering::Acquire) != 0
+        {
+            return;
+        }
+        let salvage = std::mem::take(
+            &mut *self
+                .shared
+                .salvage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        pending.splice(0..0, salvage);
+        self.sent = self.shared.patched.load(Ordering::Acquire) as usize;
+        self.reclaimed = true;
+        self.captured = self.sent + pending.len();
+    }
+
     /// Test shim keeping the old whole-take `sync(&samples)` semantics:
     /// feeds the not-yet-seen tail of `samples` through
     /// [`Self::append_pending`], retaining any backpressured remainder.
@@ -628,6 +721,13 @@ impl TakeJournal {
         let result = self.append_pending(&mut pending);
         self.test_pending = pending;
         result
+    }
+
+    /// Test fault injection: the writer fails once `samples` interleaved
+    /// samples would have been written.
+    #[cfg(test)]
+    pub(crate) fn fail_writes_at(&self, samples: u64) {
+        self.shared.fail_at.store(samples + 1, Ordering::Relaxed);
     }
 
     /// Interleaved samples the queue has accepted so far.
@@ -711,6 +811,11 @@ impl TakeJournal {
     ) -> FinishedJournal {
         use std::sync::atomic::Ordering;
         self.captured = self.captured.max(self.sent + pending.len());
+        if self.shared.failed.load(Ordering::Acquire) {
+            // Nothing more goes to a writer that stopped on an I/O error;
+            // its salvage is taken back once it has drained (below).
+            self.dead = true;
+        }
         let mut error = self.err_rx.try_recv().ok();
         if self.dead {
             error.get_or_insert_with(|| {
@@ -795,6 +900,7 @@ impl TakeJournal {
                 parts: self.parts_snapshot(),
                 durable_samples: self.shared.durable.load(Ordering::Acquire),
                 complete: false,
+                file_prefix_samples: None,
                 error,
                 _leases: Arc::clone(&self.shared.leases),
             };
@@ -821,6 +927,7 @@ impl TakeJournal {
                     parts: self.parts_snapshot(),
                     durable_samples: self.shared.durable.load(Ordering::Acquire),
                     complete: false,
+                    file_prefix_samples: None,
                     error,
                     _leases: Arc::clone(&self.shared.leases),
                 };
@@ -829,6 +936,9 @@ impl TakeJournal {
                 error.get_or_insert_with(|| "recording journal writer panicked".to_owned());
             }
         }
+        // The writer has finished, so nothing is queued: a failed writer's
+        // salvage is complete and goes back in front of the tail.
+        self.reclaim(pending);
         // The writer reports the first I/O failure it hit (if any).
         if let Ok(message) = self.err_rx.try_recv() {
             error.get_or_insert(message);
@@ -842,6 +952,7 @@ impl TakeJournal {
             parts: self.parts_snapshot(),
             durable_samples: self.shared.durable.load(Ordering::Acquire),
             complete,
+            file_prefix_samples: self.reclaimed.then_some(self.sent as u64),
             error,
             _leases: Arc::clone(&self.shared.leases),
         }
@@ -858,6 +969,7 @@ impl TakeJournal {
             parts: self.parts_snapshot(),
             durable_samples: self.shared.durable.load(Ordering::Acquire),
             complete: false,
+            file_prefix_samples: None,
             error: self.err_rx.try_recv().ok(),
             _leases: Arc::clone(&self.shared.leases),
         }
@@ -909,6 +1021,61 @@ impl Drop for TakeJournal {
 /// `Ok(0)` means the file genuinely holds no audio. Any I/O or format
 /// problem is an `Err`: the caller must then leave the file alone rather
 /// than treat "could not read" as "empty" and delete a recording.
+/// Reads the first `samples` interleaved f32 samples of a journal spread
+/// over `parts`, trusting only each part's chunk layout, never its data
+/// length: after a writer I/O failure the last part's header can claim a
+/// length that ends mid-frame, while the prefix the writer patched is
+/// known exactly.
+pub(crate) fn read_journal_prefix(parts: &[PathBuf], samples: usize) -> std::io::Result<Vec<f32>> {
+    let invalid =
+        |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, what.to_owned());
+    let mut out = Vec::with_capacity(samples);
+    for part in parts {
+        if out.len() >= samples {
+            break;
+        }
+        let mut file = std::fs::File::open(part)?;
+        let file_len = file.metadata()?.len();
+        let mut riff = [0_u8; 12];
+        file.read_exact(&mut riff)?;
+        if &riff[..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
+            return Err(invalid("not a RIFF/WAVE file"));
+        }
+        let mut pos = 12_u64;
+        let data = loop {
+            if pos + 8 > file_len {
+                return Err(invalid("no data chunk"));
+            }
+            let mut header = [0_u8; 8];
+            file.seek(SeekFrom::Start(pos))?;
+            file.read_exact(&mut header)?;
+            if &header[..4] == b"data" {
+                break pos + 8;
+            }
+            let size = u64::from(u32::from_le_bytes(
+                header[4..8].try_into().expect("4 bytes"),
+            ));
+            pos += 8 + size + (size & 1);
+        };
+        let available = ((file_len - data) / 4) as usize;
+        let take = available.min(samples - out.len());
+        let mut bytes = vec![0_u8; take * 4];
+        file.seek(SeekFrom::Start(data))?;
+        file.read_exact(&mut bytes)?;
+        out.extend(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b)),
+        );
+    }
+    if out.len() < samples {
+        return Err(invalid("journal is shorter than its patched prefix"));
+    }
+    Ok(out)
+}
+
 fn repair_wav_header_from_file_len(path: &Path) -> std::io::Result<u64> {
     let invalid =
         |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, what.to_owned());
@@ -1173,6 +1340,45 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(read(&files[0]), take);
         assert!(!path.with_extension("lock").exists());
+    }
+
+    /// A mid-take write failure (disk full) must not lose anything: the file
+    /// keeps its readable prefix and every later sample, including those
+    /// handed to the writer after the failure, comes back to the owner.
+    #[test]
+    fn write_failure_mid_take_keeps_every_captured_sample() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = TakeJournal::start(dir.path(), "Full disk", 8_000).unwrap();
+        // Fail partway through the third chunk.
+        journal
+            .shared
+            .fail_at
+            .store((2 * CHUNK_SAMPLES + 100) as u64, Ordering::Relaxed);
+        let take: Vec<f32> = (0..9 * CHUNK_SAMPLES + 6)
+            .map(|i| (i % 1000) as f32 * 0.001)
+            .collect();
+        let mut pending = Vec::new();
+        // Feed it live, a chunk at a time, polling like the UI does.
+        for chunk in take.chunks(CHUNK_SAMPLES / 2) {
+            pending.extend_from_slice(chunk);
+            journal.append_pending(&mut pending);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let finished = journal.finish_keep_timeout(&mut pending, Duration::from_secs(10));
+        assert!(!finished.complete);
+        assert!(finished.error.is_some());
+        let prefix = finished
+            .file_prefix_samples
+            .expect("a failed writer hands its tail back") as usize;
+        assert_eq!(
+            prefix,
+            2 * CHUNK_SAMPLES,
+            "only whole patched appends count"
+        );
+        let mut rebuilt = read_journal_prefix(&finished.parts, prefix).unwrap();
+        rebuilt.extend_from_slice(&pending);
+        assert_eq!(rebuilt, take, "prefix + reclaimed tail is the whole take");
     }
 
     #[test]
@@ -1647,6 +1853,7 @@ mod tests {
             sent: 0,
             captured: 0,
             dead: false,
+            reclaimed: false,
             test_pending: Vec::new(),
             test_cursor: 0,
         };

@@ -685,8 +685,15 @@ impl DawApp {
                 let changed = d.choices != applied;
                 ui.horizontal_wrapped(|ui| {
                     let can_apply = !locked && (first || changed || self.audio.host.is_none());
+                    // First launch with a working device: the main action is to
+                    // accept what was found, not to "apply" an unchanged form.
+                    let apply_label = if first && !changed && self.audio.host.is_some() {
+                        "Use These Settings"
+                    } else {
+                        "Apply"
+                    };
                     if ui
-                        .add_enabled(can_apply, theme::Button::primary("Apply"))
+                        .add_enabled(can_apply, theme::Button::primary(apply_label))
                         .clicked()
                     {
                         apply = true;
@@ -886,8 +893,12 @@ impl DawApp {
                 std::iter::once((None, "Driver default".into())).chain(sizes),
                 buffer.as_deref(),
             );
-            ui.checkbox(&mut output.safe_mode, "Safe mode");
-            ui.weak("Skip third-party plug-ins during live playback.");
+            // One line, so the explanation is never clipped below the panel.
+            ui.checkbox(
+                &mut output.safe_mode,
+                "Safe mode (skip third-party plug-ins)",
+            )
+            .on_hover_text("Skip third-party plug-ins during live playback.");
         });
     }
 
@@ -1544,7 +1555,7 @@ mod tests {
                 );
             }
         };
-        click(&mut app, "Safe mode");
+        click(&mut app, "Safe mode (skip third-party plug-ins)");
         assert_ne!(
             app.audio.draft.as_ref().unwrap().choices.output.safe_mode,
             before.audio_safe_mode

@@ -5632,3 +5632,18 @@ fn pressure_points_persist_clamp_and_follow_transposed_notes() {
     assert!(kinds.contains(&MidiControlKind::PolyPressure(50)));
     assert!(kinds.contains(&MidiControlKind::PolyPressure(52)));
 }
+
+#[test]
+fn new_clips_fill_the_loop_only_when_they_start_at_its_start() {
+    let mut project = Project::demo_4bar();
+    let bar = project.signature_map().shift_bars(0, 1);
+    project.transport.loop_region = LoopRegion::bars(0, 4, TimeSignature::FOUR_FOUR, true);
+    assert_eq!(project.new_clip_length(0, 2 * bar), 4 * bar);
+    assert_eq!(
+        project.new_clip_length(bar, 2 * bar),
+        2 * bar,
+        "mid-loop keeps the default"
+    );
+    project.transport.loop_region.enabled = false;
+    assert_eq!(project.new_clip_length(0, 2 * bar), 2 * bar);
+}

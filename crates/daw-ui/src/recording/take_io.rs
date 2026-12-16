@@ -93,6 +93,31 @@ pub(super) fn finalize_take(
         apply_record_offset(&mut samples, offset_ms, sample_rate);
         samples.truncate(frames.saturating_mul(2));
     }
+    // A journal that stopped on an I/O error (disk full) still holds its
+    // prefix, and the writer handed every later sample back to `samples`:
+    // rebuild the whole take in memory instead of losing the tail.
+    let rebuilt = recovery
+        .as_ref()
+        .filter(|journal| !journal.complete)
+        .and_then(|journal| {
+            let prefix = usize::try_from(journal.file_prefix_samples?).ok()?;
+            let parts = if journal.parts.is_empty() {
+                std::slice::from_ref(&journal.path)
+            } else {
+                journal.parts.as_slice()
+            };
+            let mut all = crate::recording_journal::read_journal_prefix(parts, prefix).ok()?;
+            all.append(&mut samples);
+            apply_record_offset(&mut all, offset_ms, sample_rate);
+            all.truncate(frames.saturating_mul(2));
+            Some(all)
+        });
+    if rebuilt.is_some() {
+        warning = Some(match warning {
+            Some(warning) => format!("{warning}. The whole take was kept in memory"),
+            None => "The recording journal stopped. The whole take was kept in memory".to_owned(),
+        });
+    }
     let mut media = None;
     if let Some(destination) = destination.filter(|_| publish) {
         let published = match &recovery {
@@ -105,6 +130,17 @@ pub(super) fn finalize_take(
                 sample_rate,
                 offset_frames,
                 trim_end.then_some(limit),
+            ),
+            // The journal failed but the take was rebuilt in memory: publish
+            // it the in-memory way (the project folder may be on another
+            // drive than the journal).
+            Some(_) if rebuilt.is_some() => publish_take(
+                &destination,
+                None,
+                false,
+                None,
+                sample_rate,
+                rebuilt.as_deref().unwrap_or_default(),
             ),
             Some(_) => Err("Recording journal is incomplete; the take was parked \
                  (see Recovered Takes after restarting)"
@@ -152,6 +188,8 @@ pub(super) fn finalize_take(
     }
     let source = if media.is_some() {
         ParkedSamples::Memory(Vec::new())
+    } else if let Some(rebuilt) = rebuilt {
+        ParkedSamples::Memory(rebuilt)
     } else if let Some(journal) = &recovery {
         // Parked as the journal file (durable prefix; on a stalled-disk
         // timeout the unsent tail beyond the writer queue is the part

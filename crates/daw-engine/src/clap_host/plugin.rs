@@ -214,7 +214,7 @@ impl LoadedClapPlugin {
         let local = match &self.instance {
             MainInstance::Local(local) => local,
             #[cfg(plugin_bridge)]
-            MainInstance::Remote(remote) => return remote.failed(),
+            MainInstance::Remote(remote) => return remote.failed_now(),
         };
         local.access_shared_handler(|h| {
             h.child_state()

@@ -1403,7 +1403,12 @@ impl MixerView {
                                                                 out.discrete_edited = true;
                                                             }
                                                             let mut trim = track.input_trim_db;
-                                                            ui.spacing_mut().slider_width = 52.0;
+                                                            ui.label(
+                                                                egui::RichText::new("Trim")
+                                                                    .size(10.0)
+                                                                    .color(theme::palette::TEXT_MUTED),
+                                                            );
+                                                            ui.spacing_mut().slider_width = 44.0;
                                                             let resp = ui
                                                                 .add(
                                                                     theme::Slider::bipolar(
@@ -2616,10 +2621,10 @@ fn paint_fader(
             egui::Rect::from_min_max(egui::pos2(x - 2.0, y), egui::pos2(x + 2.0, travel.max));
         painter.rect_filled(fill, 2.0, role::ACCENT.gamma_multiply(0.75));
     }
-    // Scale: ticks on the left of the trough, labels on the right. A tick
-    // stub right before a label read as a second minus sign ("- -6").
-    let tick_x0 = x - 10.0;
-    let tick_x1 = x - 6.0;
+    // Scale: notches across the trough, labels clear of them on the right.
+    // A free-standing stub beside a label read as a second minus ("- -6").
+    let tick_x0 = x - 5.0;
+    let tick_x1 = x + 5.0;
     let mut last_label_y = f32::NEG_INFINITY;
     for db in [0.0_f32, -6.0, -12.0, -24.0, -48.0] {
         let ty = egui::lerp(travel, level_position(db));
@@ -2630,7 +2635,7 @@ fn paint_fader(
         if ty - last_label_y >= 13.0 {
             last_label_y = ty;
             painter.text(
-                egui::pos2(x + 9.0, ty),
+                egui::pos2(x + 12.0, ty),
                 egui::Align2::LEFT_CENTER,
                 format!("{}", db as i32),
                 egui::FontId::monospace(10.0),
