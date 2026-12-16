@@ -9,7 +9,6 @@ use eframe::egui;
 
 use crate::theme::{self, Button, Icon, OnStyle, palette, role};
 
-const PEAK_HOLD_SECS: f32 = 1.2;
 const CLIP_THRESHOLD: f32 = 0.999;
 
 /// User-facing label for a direct stereo hardware output pair.
@@ -95,48 +94,41 @@ struct StereoMeterState {
     peak_r: f32,
     hold_l: f32,
     hold_r: f32,
-    hold_timer_l: f32,
-    hold_timer_r: f32,
+    holds: [crate::ballistics::PeakHold; 2],
     clipped: bool,
 }
 
 impl StereoMeterState {
+    /// Lets the bars and hold ticks fall for `dt_secs` (shared ballistics).
     fn decay(&mut self, dt_secs: f32) {
-        let peak_decay = (-dt_secs / 0.12).exp();
-        self.peak_l *= peak_decay;
-        self.peak_r *= peak_decay;
-
-        let hold_decay = (-dt_secs / 0.45).exp();
-        if self.hold_timer_l > 0.0 {
-            self.hold_timer_l = (self.hold_timer_l - dt_secs).max(0.0);
-        } else {
-            self.hold_l = (self.hold_l * hold_decay).max(self.peak_l);
-        }
-        if self.hold_timer_r > 0.0 {
-            self.hold_timer_r = (self.hold_timer_r - dt_secs).max(0.0);
-        } else {
-            self.hold_r = (self.hold_r * hold_decay).max(self.peak_r);
-        }
+        use crate::ballistics::fall;
+        self.peak_l = fall(self.peak_l, 0.0, dt_secs);
+        self.peak_r = fall(self.peak_r, 0.0, dt_secs);
+        self.holds[0].update(0.0, dt_secs);
+        self.holds[1].update(0.0, dt_secs);
+        self.sync_holds();
     }
 
+    /// Takes this frame's peaks: bars jump up, hold ticks latch new peaks.
     fn push(&mut self, left: f32, right: f32) {
-        if left >= self.peak_l {
-            self.peak_l = left;
-        }
-        if right >= self.peak_r {
-            self.peak_r = right;
-        }
-        if left >= self.hold_l {
-            self.hold_l = left;
-            self.hold_timer_l = PEAK_HOLD_SECS;
-        }
-        if right >= self.hold_r {
-            self.hold_r = right;
-            self.hold_timer_r = PEAK_HOLD_SECS;
-        }
+        self.peak_l = self.peak_l.max(left);
+        self.peak_r = self.peak_r.max(right);
+        self.holds[0].latch(left);
+        self.holds[1].latch(right);
+        self.sync_holds();
         if left >= CLIP_THRESHOLD || right >= CLIP_THRESHOLD {
             self.clipped = true;
         }
+    }
+
+    fn sync_holds(&mut self) {
+        self.hold_l = self.holds[0].level;
+        self.hold_r = self.holds[1].level;
+    }
+
+    /// A bar or hold tick is still moving.
+    fn moving(&self) -> bool {
+        self.peak_l > 0.0 || self.peak_r > 0.0 || self.holds.iter().any(|h| h.active())
     }
 }
 
@@ -191,6 +183,12 @@ impl MixerView {
     }
 
     /// Updates decayed per-track and master stereo peak meters, peak hold, and clip latches.
+    /// A track or master meter bar or hold tick is still moving, so the UI
+    /// must keep repainting until it settles.
+    pub(crate) fn meters_moving(&self) -> bool {
+        self.master_meter.moving() || self.track_meters.values().any(StereoMeterState::moving)
+    }
+
     /// The track's current meter level (linear peak of both channels).
     pub fn track_level(&self, track_id: u64) -> f32 {
         self.track_meters

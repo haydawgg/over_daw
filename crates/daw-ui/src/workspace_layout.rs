@@ -136,6 +136,7 @@ impl DawApp {
             sample_folders: self.samples.folders.clone(),
             sample_browser_open: self.samples.open,
             favorite_samples: self.samples.favorites.clone(),
+            reduce_motion: self.layout.reduce_motion,
         }
     }
 
@@ -158,6 +159,8 @@ impl DawApp {
         let saved = self.layout.persisted_settings.clone();
         ctx.set_zoom_factor(saved.ui_zoom);
         self.layout.ui_zoom = saved.ui_zoom;
+        self.layout.reduce_motion = saved.reduce_motion;
+        crate::theme::set_reduced_motion(ctx, saved.reduce_motion);
         self.layout.show_synth_panel = saved.inspector_open;
         self.layout.show_keyboard_panel = saved.keyboard_open;
         self.layout.inspector_width = saved.inspector_width;

@@ -125,6 +125,17 @@ pub(crate) const AUTO_LANE_HEIGHT: f32 = 44.0;
 /// Height of one vertical take sub-lane row.
 const TAKE_LANE_HEIGHT: f32 = 34.0;
 
+/// A Ctrl+wheel zoom easing toward `target` pixels per beat while `anchor_tick`
+/// stays under the pointer at `local_x` points from the lanes' left edge.
+#[derive(Debug, Clone, Copy)]
+struct ZoomGlide {
+    target: f32,
+    anchor_tick: f32,
+    local_x: f32,
+    /// The zoom this glide last set; anything else changing it cancels the glide.
+    applied: f32,
+}
+
 /// An automation point or segment being dragged.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct AutoDrag {
@@ -215,6 +226,10 @@ pub struct TimelineView {
     /// Lanes + ruler viewport, its left edge, and horizontal scroll from the previous
     /// frame, used to keep the tick under the mouse fixed while Ctrl+wheel zooming.
     zoom_anchor: Option<(egui::Rect, f32, f32)>,
+    /// Follow-playhead page turn in flight: from and to (left-edge tick) and start time.
+    follow_scroll: Option<(f64, f64, f64)>,
+    /// Ctrl+wheel zoom easing toward its target, keeping one tick under the mouse.
+    zoom_glide: Option<ZoomGlide>,
     /// First track header's rect from the last frame (test positioning).
     #[cfg(test)]
     pub(crate) last_track_header_rect: Option<egui::Rect>,
@@ -271,6 +286,8 @@ impl Default for TimelineView {
             touch_return_ms: 0.0,
             pending_scroll_tick: None,
             zoom_anchor: None,
+            follow_scroll: None,
+            zoom_glide: None,
             #[cfg(test)]
             last_track_header_rect: None,
             #[cfg(test)]

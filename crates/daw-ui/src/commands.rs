@@ -128,6 +128,7 @@ commands! {
     ActualSize, General, "Actual Size", zoom::ZOOM_RESET;
     Overview, General, "Song overview";
     Tips, General, "Tips Strip";
+    ReduceMotion, General, "Reduce Motion";
     Rename, Arrangement, "Rename clip or track", plain(Key::F2);
     EditClip, Arrangement, "Edit Clip", plain(Key::Enter);
     LoopSelection, Arrangement, "Loop selection", cmd(Key::L);
@@ -385,6 +386,11 @@ impl DawApp {
             Overview => self.transport.show_overview = !self.transport.show_overview,
             Tips => {
                 self.layout.tips_dismissed = !self.layout.tips_dismissed;
+                self.save_settings();
+            }
+            ReduceMotion => {
+                self.layout.reduce_motion = !self.layout.reduce_motion;
+                theme::set_reduced_motion(ctx, self.layout.reduce_motion);
                 self.save_settings();
             }
             ZoomIn => egui::gui_zoom::zoom_in(ctx),

@@ -620,7 +620,7 @@ impl AudioClipEditor {
             draw_waveform(
                 &wp,
                 wave_inner,
-                &buf.peaks,
+                buf,
                 clip.gain,
                 egui::Color32::from_rgb(138, 246, 222),
                 |u| {

@@ -315,7 +315,21 @@ fn apply_style(style: &mut egui::Style) {
     s.window_margin = Margin::same(16);
     s.slider_rail_height = 4.0;
     style.drag_value_text_style = egui::TextStyle::Monospace;
-    style.animation_time = 0.12;
+    style.animation_time = ANIMATION_TIME;
+}
+
+/// Seconds for egui's eased transitions and the app's own glides.
+const ANIMATION_TIME: f32 = 0.12;
+
+/// Reduce Motion: zero animation time turns off egui's eased transitions, the
+/// timeline's zoom and follow glides, and the pulsing record indicators.
+pub fn set_reduced_motion(ctx: &egui::Context, reduced: bool) {
+    let time = if reduced { 0.0 } else { ANIMATION_TIME };
+    ctx.style_mut_of(egui::Theme::Dark, |style| style.animation_time = time);
+}
+
+fn reduced_motion(ctx: &egui::Context) -> bool {
+    ctx.style_of(egui::Theme::Dark).animation_time <= 0.0
 }
 
 /// Control heights on the 20 / 24 / 32 scale.
@@ -2681,7 +2695,11 @@ pub fn paint_icon(painter: &egui::Painter, icon: Icon, center: Pos2, size: f32, 
 }
 
 /// 0..=1 brightness of a once-per-second pulse (for "recording").
+/// Holds steady at full brightness when motion is reduced.
 pub fn pulse(ctx: &egui::Context, hz: f64) -> f32 {
+    if reduced_motion(ctx) {
+        return 1.0;
+    }
     ctx.request_repaint_after(std::time::Duration::from_millis(33));
     let t = ctx.input(|i| i.time) * hz;
     (0.5 + 0.5 * (t * std::f64::consts::TAU).cos()) as f32

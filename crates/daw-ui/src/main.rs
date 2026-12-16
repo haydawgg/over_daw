@@ -13,6 +13,7 @@ mod audio_device;
 mod audio_settings;
 mod audio_to_midi;
 mod auto_write;
+mod ballistics;
 mod capture;
 mod chord_detect;
 mod clap_matcher;
@@ -397,6 +398,7 @@ impl DawApp {
                 inspector_width: settings.inspector_width,
                 arrange_height: None,
                 tips_dismissed: settings.tips_dismissed,
+                reduce_motion: settings.reduce_motion,
                 tip_index: 0,
                 window_title: "OverDAW — Untitled".to_owned(),
                 show_shortcuts: false,
@@ -526,7 +528,9 @@ struct FrameEdits {
 
 impl eframe::App for DawApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let dt = ctx.input(|i| i.unstable_dt).clamp(0.0, 0.1);
+        // Meters fall by real elapsed time; a larger cap lets the first frame after
+        // an idle gap catch up instead of replaying it in slow motion.
+        let dt = ctx.input(|i| i.unstable_dt).clamp(0.0, 0.25);
         let ui_time = ctx.input(|i| i.time);
         self.last_ui_time = ui_time;
         self.drain_engine_queues(dt);
@@ -606,11 +610,16 @@ impl eframe::App for DawApp {
             .midi
             .last_activity_time
             .is_some_and(|t| (ui_time - t) < 0.25);
-        if self.project.transport.playing
+        let animating = self.project.transport.playing
             || active_voices > 0
             || self.meters.still_falling()
-            || export_running
-            || midi_recent
+            || self.mixer.meters_moving()
+            || midi_recent;
+        if animating {
+            // Paced by vsync: a fixed 16 ms timer lands on alternating 2 and 3
+            // refreshes on 120/144 Hz screens, which makes the playhead judder.
+            ctx.request_repaint();
+        } else if export_running
             || self
                 .clap
                 .instances

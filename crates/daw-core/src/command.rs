@@ -339,7 +339,39 @@ pub struct DecodedAudio {
     right: Vec<f32>,
     /// Precomputed min/max waveform peak bins across the clip (`-1.0..=1.0`).
     pub peaks: Vec<(f32, f32)>,
+    /// Coarser copies of `peaks`, each [`PEAK_LEVEL_FACTOR`] times smaller, so a
+    /// zoomed-out waveform scans a few bins per pixel instead of thousands.
+    peak_levels: Vec<Vec<(f32, f32)>>,
     mapped: Option<std::sync::Arc<dyn MappedChannels>>,
+}
+
+/// Each coarser waveform level merges this many bins of the level below.
+const PEAK_LEVEL_FACTOR: usize = 8;
+/// No coarser level is built below this many bins.
+const MIN_PEAK_LEVEL_BINS: usize = 256;
+
+fn build_peak_levels(peaks: &[(f32, f32)]) -> Vec<Vec<(f32, f32)>> {
+    let merge = |below: &[(f32, f32)]| -> Vec<(f32, f32)> {
+        below
+            .chunks(PEAK_LEVEL_FACTOR)
+            .map(|chunk| {
+                chunk
+                    .iter()
+                    .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &(a, b)| {
+                        (lo.min(a), hi.max(b))
+                    })
+            })
+            .collect()
+    };
+    let mut levels: Vec<Vec<(f32, f32)>> = Vec::new();
+    loop {
+        let below = levels.last().map_or(peaks, Vec::as_slice);
+        if below.len() / PEAK_LEVEL_FACTOR < MIN_PEAK_LEVEL_BINS {
+            return levels;
+        }
+        let next = merge(below);
+        levels.push(next);
+    }
 }
 
 impl std::fmt::Debug for DecodedAudio {
@@ -374,6 +406,7 @@ impl DecodedAudio {
             sample_rate,
             left,
             right,
+            peak_levels: build_peak_levels(&peaks),
             peaks,
             mapped: None,
         }
@@ -389,9 +422,21 @@ impl DecodedAudio {
             sample_rate,
             left: Vec::new(),
             right: Vec::new(),
+            peak_levels: build_peak_levels(&peaks),
             peaks,
             mapped: Some(channels),
         }
+    }
+
+    /// The coarsest waveform peak level that still has at least `min_bins` bins
+    /// across the whole buffer (`peaks` itself when none is coarse enough).
+    #[must_use]
+    pub fn peaks_with_at_least(&self, min_bins: usize) -> &[(f32, f32)] {
+        self.peak_levels
+            .iter()
+            .rev()
+            .find(|level| level.len() >= min_bins)
+            .map_or(self.peaks.as_slice(), Vec::as_slice)
     }
 
     /// Whether the PCM is memory-mapped rather than heap-owned.
@@ -446,7 +491,8 @@ impl DecodedAudio {
                     + self.right.capacity() * std::mem::size_of::<f32>()
             }
         };
-        pcm + self.peaks.capacity() * std::mem::size_of::<(f32, f32)>()
+        let levels: usize = self.peak_levels.iter().map(Vec::capacity).sum();
+        pcm + (self.peaks.capacity() + levels) * std::mem::size_of::<(f32, f32)>()
     }
 }
 
@@ -1435,6 +1481,32 @@ pub enum Garbage {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn coarse_peak_levels_cover_the_same_range() {
+        let peaks: Vec<(f32, f32)> = (0..4096)
+            .map(|i| {
+                let v = (i as f32 / 4096.0) - 0.5;
+                (v - 0.1, v + 0.1)
+            })
+            .collect();
+        let audio = DecodedAudio::from_channels(48_000, vec![0.0; 8], vec![0.0; 8], peaks.clone());
+        assert_eq!(audio.peaks_with_at_least(4096).len(), 4096);
+        assert_eq!(
+            audio.peaks_with_at_least(5000).len(),
+            4096,
+            "finest level as fallback"
+        );
+        let coarse = audio.peaks_with_at_least(300);
+        assert_eq!(coarse.len(), 512);
+        assert_eq!(coarse[0], (peaks[0].0, peaks[7].1));
+        let lo = coarse.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+        let hi = coarse.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+        assert_eq!((lo, hi), (peaks[0].0, peaks[4095].1));
+        let short =
+            DecodedAudio::from_channels(48_000, Vec::new(), Vec::new(), vec![(0.0, 0.0); 64]);
+        assert_eq!(short.peaks_with_at_least(1).len(), 64);
+    }
+
     #[test]
     fn chase_index_matches_a_brute_force_scan() {
         let mut state = 12_345_u32;

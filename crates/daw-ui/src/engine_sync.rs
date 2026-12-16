@@ -280,6 +280,11 @@ impl DawApp {
         self.status_bar.update_engine_load(&snap, dt_secs);
         self.transport
             .sync_from_telemetry(&snap, &mut self.project.transport);
+        let project = &self.project;
+        self.transport
+            .update_display_clock(&project.transport, self.last_ui_time, || {
+                project.tempo_map()
+            });
         let newly_capped = snap.latency_capped
             && !self
                 .latest_telemetry

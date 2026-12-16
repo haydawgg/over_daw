@@ -197,10 +197,159 @@ impl TimelineView {
         }
         let local_x = pointer.x - left;
         let tick_at = |ppb: f32, px: f32| px / (ppb / ticks_per_beat as f32);
-        let anchor_tick = tick_at(self.pixels_per_beat, scroll_x + local_x);
-        self.pixels_per_beat = (self.pixels_per_beat * zoom).clamp(0.01, 160.0);
-        let left_tick = anchor_tick - tick_at(self.pixels_per_beat, local_x);
+        // Wheel notches stack onto the glide's target so fast scrolling still zooms
+        // as far as before; the view eases there over a few frames.
+        let (from, anchor_tick) = match self.zoom_glide {
+            Some(glide) if glide.applied == self.pixels_per_beat => {
+                (glide.target, glide.anchor_tick)
+            }
+            _ => (
+                self.pixels_per_beat,
+                tick_at(self.pixels_per_beat, scroll_x + local_x),
+            ),
+        };
+        let target = (from * zoom).clamp(0.01, 160.0);
+        self.zoom_glide = Some(ZoomGlide {
+            target,
+            anchor_tick,
+            local_x,
+            applied: self.pixels_per_beat,
+        });
+        if ui.style().animation_time <= 0.0 {
+            self.step_zoom_glide(ui, ticks_per_beat);
+        }
+    }
+
+    /// Moves an in-flight wheel zoom one frame toward its target (instantly when
+    /// motion is reduced), keeping the anchored tick under the pointer.
+    pub(super) fn step_zoom_glide(&mut self, ui: &egui::Ui, ticks_per_beat: u64) {
+        let Some(mut glide) = self.zoom_glide else {
+            return;
+        };
+        if glide.applied != self.pixels_per_beat {
+            // A zoom button or shortcut changed the zoom meanwhile.
+            self.zoom_glide = None;
+            return;
+        }
+        let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.1);
+        let instant = ui.style().animation_time <= 0.0;
+        // Ease in log space so zooming in and out feel the same; ~60 ms time constant.
+        let blend = if instant {
+            1.0
+        } else {
+            1.0 - (-dt / 0.06).exp()
+        };
+        let (from, to) = (self.pixels_per_beat.ln(), glide.target.ln());
+        let mut ppb = (from + (to - from) * blend).exp();
+        let done = (ppb / glide.target - 1.0).abs() < 0.002;
+        if done {
+            ppb = glide.target;
+        }
+        self.pixels_per_beat = ppb;
+        let left_tick = glide.anchor_tick - glide.local_x / (ppb / ticks_per_beat as f32);
         self.pending_scroll_tick = Some(left_tick.max(0.0).round() as u64);
+        if done {
+            self.zoom_glide = None;
+        } else {
+            glide.applied = ppb;
+            self.zoom_glide = Some(glide);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// Follow-playhead: once the playhead leaves the view, turns the page so it
+    /// sits at the left edge, easing over a short glide instead of jumping (instant
+    /// when motion is reduced). Returns this frame's left-edge tick, if any.
+    pub(super) fn follow_scroll_offset(
+        &mut self,
+        ui: &egui::Ui,
+        project: &Project,
+        playhead_tick: u64,
+    ) -> Option<f64> {
+        let following = self.follow_playhead && project.transport.playing;
+        if !following {
+            self.follow_scroll = None;
+            return None;
+        }
+        let now = ui.input(|i| i.time);
+        let duration = f64::from(ui.style().animation_time) * 1.5;
+        if self.follow_scroll.is_none()
+            && let Some((start, end)) = self.viewport_ticks
+            && (playhead_tick < start || playhead_tick >= end)
+        {
+            if duration <= 0.0 || playhead_tick < start {
+                // Reduced motion, or a jump back (loop wrap, seek): no glide.
+                return Some(playhead_tick as f64);
+            }
+            self.follow_scroll = Some((start as f64, playhead_tick as f64, now));
+        }
+        let (from, to, started) = self.follow_scroll?;
+        let t = ((now - started) / duration).clamp(0.0, 1.0);
+        if t >= 1.0 {
+            self.follow_scroll = None;
+        } else {
+            ui.ctx().request_repaint();
+        }
+        // Ease-out cubic: fast start so the playhead never runs off the page.
+        let eased = 1.0 - (1.0 - t).powi(3);
+        Some(from + (to - from) * eased)
+    }
+
+    /// While a clip move, trim, fade, loop or marquee drag sits near the lanes'
+    /// left or right edge, scrolls the timeline so the drag can carry on past
+    /// the visible bars. The marquee's screen-space origin is shifted by the same
+    /// amount so the band stays anchored to the content it started on.
+    pub(super) fn apply_drag_autoscroll(
+        &mut self,
+        ui: &egui::Ui,
+        viewport: egui::Rect,
+        scroll_x: f32,
+        content_width: f32,
+        px_per_tick: f32,
+    ) {
+        let dragging = matches!(
+            self.drag,
+            TimelineDrag::Moving { .. }
+                | TimelineDrag::Trimming { .. }
+                | TimelineDrag::Fade { .. }
+                | TimelineDrag::Marquee { .. }
+                | TimelineDrag::LoopEdge { .. }
+                | TimelineDrag::LoopNew { .. }
+        );
+        if !dragging
+            || !viewport.is_positive()
+            || px_per_tick <= 0.0
+            || self.pending_scroll_tick.is_some()
+            || !ui.input(|i| i.pointer.primary_down())
+        {
+            return;
+        }
+        let Some(pointer) = ui.input(|i| i.pointer.interact_pos()) else {
+            return;
+        };
+        const EDGE: f32 = 28.0;
+        const SPEED: f32 = 900.0; // points per second at (and beyond) the edge
+        let push = if pointer.x < viewport.left() + EDGE {
+            -((viewport.left() + EDGE - pointer.x) / EDGE).min(2.0)
+        } else if pointer.x > viewport.right() - EDGE {
+            ((pointer.x - (viewport.right() - EDGE)) / EDGE).min(2.0)
+        } else {
+            return;
+        };
+        let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.05);
+        let max_scroll = (content_width - viewport.width()).max(0.0);
+        let target = (scroll_x + push * SPEED * dt).clamp(0.0, max_scroll);
+        let tick = (target / px_per_tick).round().max(0.0) as u64;
+        let applied = (tick as f32 * px_per_tick).min(max_scroll);
+        let dx = applied - scroll_x;
+        if dx.abs() < 0.5 {
+            return;
+        }
+        self.pending_scroll_tick = Some(tick);
+        if let TimelineDrag::Marquee { origin, .. } = &mut self.drag {
+            origin.x -= dx;
+        }
+        ui.ctx().request_repaint();
     }
 
     pub(crate) fn scroll_to(&mut self, tick: u64) {
