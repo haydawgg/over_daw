@@ -4,6 +4,8 @@
 //!
 //! cargo run --release -p daw-engine --example perf_probe -- <scenario> <tracks> <block> [engine_rate] [clip_rate] [seconds]
 //! scenarios: dry | wet | fx | midi | human | audio | stopped
+
+#![allow(clippy::unwrap_used)]
 use daw_core::{Command, Project};
 use daw_engine::clap_host::{
     BUILTIN_BUNDLE_PATH, ClapPluginRole, ClapTrackCommand, LoadedClapPlugin,
