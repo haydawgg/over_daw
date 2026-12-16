@@ -18,6 +18,8 @@
 //! For a real performance, set OVERDAW_AUDIO and OVERDAW_MIDI and select
 //! `paired_recording -- --ignored --nocapture` with or without ONNX.
 
+#![allow(clippy::unwrap_used)]
+
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 

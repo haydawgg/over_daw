@@ -1,5 +1,7 @@
 //! Silent, output-only driver smoke test under a live synth and insert load.
 //! No input device, test tone, project file or saved settings are used.
+
+#![allow(clippy::unwrap_used)]
 use daw_core::{Command, Project};
 use daw_engine::clap_host::{
     BUILTIN_BUNDLE_PATH, ClapPluginRole, ClapTrackCommand, LoadedClapPlugin,

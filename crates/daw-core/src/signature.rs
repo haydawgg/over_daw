@@ -56,7 +56,7 @@ impl SignatureMap {
             beat: 0,
         }];
         for point in points {
-            let prev = segments.last().unwrap();
+            let prev = segments.last().expect("segments start with one entry");
             let span = point.tick - prev.point.tick;
             segments.push(Segment {
                 point,

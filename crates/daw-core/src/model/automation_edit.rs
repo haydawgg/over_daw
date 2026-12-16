@@ -468,7 +468,13 @@ impl Project {
                                 return_id: *return_id,
                                 lane: AutomationLane::default(),
                             });
-                            Some(&mut track.send_automation.last_mut().unwrap().lane)
+                            Some(
+                                &mut track
+                                    .send_automation
+                                    .last_mut()
+                                    .expect("lane just pushed")
+                                    .lane,
+                            )
                         }
                     }
                 }
@@ -494,7 +500,13 @@ impl Project {
                             lane_template.plugin_uid = 0;
                             lane_template.lane = AutomationLane::default();
                             track.param_automation.push(lane_template);
-                            Some(&mut track.param_automation.last_mut().unwrap().lane)
+                            Some(
+                                &mut track
+                                    .param_automation
+                                    .last_mut()
+                                    .expect("lane just pushed")
+                                    .lane,
+                            )
                         }
                     }
                 }
