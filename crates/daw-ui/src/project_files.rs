@@ -160,6 +160,10 @@ pub(crate) struct ExportDialog {
     pub open: bool,
     config: ExportConfig,
     pub(crate) destination: Option<PathBuf>,
+    /// Refresh on path changes and completion, not every frame: a mix
+    /// destination may be on a network drive. Recheck when starting a job.
+    existing_mix: bool,
+    /// Native or explicit overwrite consent for this exact path, one job only.
     overwrite_mix: bool,
     /// One job only. Track order affects filenames, so remember the exact
     /// numbered destinations, not just the folder or a collision count.
@@ -184,7 +188,7 @@ pub(crate) struct ExportDialog {
     /// so re-opening refreshes it (probing PATH every frame is wasteful).
     ffmpeg_available: Option<bool>,
     /// Export was pressed before a destination existed: start as soon as the
-    /// save/folder picker returns one. Cleared if the picker is cancelled.
+    /// save/folder picker returns one. Consumed on every terminal result.
     start_after_pick: bool,
 }
 
@@ -204,44 +208,305 @@ pub(crate) enum ExportPreset {
 }
 
 impl ExportDialog {
-    fn draw_presets(&mut self, ui: &mut egui::Ui) -> (ExportFormat, bool) {
+    fn picker(&self) -> FilePicker {
+        match self.mode {
+            ExportMode::MasterMix => FilePicker::ExportWav(self.config.effective_format()),
+            ExportMode::Stems => FilePicker::ExportStemsFolder,
+        }
+    }
+
+    fn matches_picker(&self, request: &FilePicker) -> bool {
+        match (self.picker(), request) {
+            (FilePicker::ExportWav(format), FilePicker::ExportWav(picked)) => format == *picked,
+            (FilePicker::ExportStemsFolder, FilePicker::ExportStemsFolder) => true,
+            _ => false,
+        }
+    }
+
+    fn take_mix_approval(&mut self, path: &Path) -> bool {
+        self.existing_mix = path.exists();
+        std::mem::take(&mut self.overwrite_mix) && self.existing_mix
+    }
+
+    /// A depth/bitrate tweak preserves consent. A different suffix is a
+    /// different file, even if the previous path was approved in the picker.
+    fn refresh_extension(&mut self, previous: &str) {
+        let next = self.config.effective_format().extension();
+        if previous == next {
+            return;
+        }
+        if self.mode == ExportMode::MasterMix
+            && let Some(path) = &mut self.destination
+        {
+            path.set_extension(next);
+            self.existing_mix = path.exists();
+        }
+        self.overwrite_mix = false;
+        self.approved_stems = None;
+    }
+
+    fn draw_presets(&mut self, ui: &mut egui::Ui) {
+        use crate::theme::{Button, OnStyle, role};
+        let format = self.config.effective_format();
+        let stems = self.mode == ExportMode::Stems;
         ui.horizontal_wrapped(|ui| {
-            for (preset, label) in [
-                (ExportPreset::Mp3, "Share MP3"),
-                (ExportPreset::Wav, "High-quality WAV"),
-                (ExportPreset::Stems, "Separate tracks"),
+            crate::theme::caption_fixed(ui, "Preset");
+            for (preset, label, on) in [
+                (
+                    ExportPreset::Wav,
+                    "High-quality WAV",
+                    !stems && format == ExportFormat::Wav(WavFormat::Pcm24),
+                ),
+                (
+                    ExportPreset::Mp3,
+                    "Share MP3",
+                    !stems && format == ExportFormat::Mp3 { bitrate_kbps: 320 },
+                ),
+                (ExportPreset::Stems, "Separate tracks", stems),
             ] {
-                if ui.button(label).clicked() {
+                if ui
+                    .add(Button::new(label).toggled(on, role::ACCENT, OnStyle::Tint))
+                    .clicked()
+                {
                     self.choose_preset(preset);
                 }
             }
         });
-        let format = self.config.effective_format();
-        ui.weak(format!(
-            "{} · {} Hz · {}",
-            if self.mode == ExportMode::Stems {
-                "Stems"
-            } else {
-                "Master mix"
-            },
-            self.config.sample_rate,
-            match format {
-                ExportFormat::Mp3 { bitrate_kbps } => format!("MP3 {bitrate_kbps} kbps"),
-                ExportFormat::Wav(bits) => format!("WAV {}", bits.label()),
-                _ => format.label().to_owned(),
-            }
-        ));
-        let encoder_ready = !format.requires_ffmpeg()
-            || *self
-                .ffmpeg_available
-                .get_or_insert_with(daw_engine::ffmpeg_available);
-        if !encoder_ready {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                "Install ffmpeg for MP3/OGG or choose WAV.",
-            );
+    }
+
+    fn stem_name(&self, number: usize, track: &str) -> String {
+        let extension = self.config.effective_format().extension();
+        format!("{number:02} - {}.{extension}", stem_filename(track))
+    }
+
+    fn draw_tracks(&mut self, ui: &mut egui::Ui, project: &Project) -> bool {
+        if !self.stem_selection_initialized {
+            self.stem_selection = project
+                .tracks
+                .iter()
+                .filter(|t| !t.is_return())
+                .map(|t| t.id)
+                .collect();
+            self.stem_selection_initialized = true;
         }
-        (format, encoder_ready)
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .checkbox(&mut self.include_returns, "Include return tracks")
+                .changed()
+            {
+                changed = true;
+                if !self.include_returns {
+                    for track in project.tracks.iter().filter(|t| t.is_return()) {
+                        self.stem_selection.remove(&track.id);
+                    }
+                }
+            }
+            if ui
+                .add(crate::theme::Button::new("Select all").small())
+                .clicked()
+            {
+                self.stem_selection = project
+                    .tracks
+                    .iter()
+                    .filter(|t| !t.is_return() || self.include_returns)
+                    .map(|t| t.id)
+                    .collect();
+                changed = true;
+            }
+            if ui.add(crate::theme::Button::new("Clear").small()).clicked() {
+                self.stem_selection.clear();
+                changed = true;
+            }
+        });
+        let mut selected = 0;
+        for track in &project.tracks {
+            let mut checked = self.stem_selection.contains(&track.id);
+            ui.horizontal(|ui| {
+                let enabled = !track.is_return() || self.include_returns;
+                let width = ui.available_width() * 0.48;
+                ui.allocate_ui(egui::vec2(width, 24.), |ui| {
+                    ui.set_width(width);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    if ui
+                        .add_enabled(enabled, egui::Checkbox::new(&mut checked, &track.name))
+                        .changed()
+                    {
+                        if checked {
+                            self.stem_selection.insert(track.id);
+                        } else {
+                            self.stem_selection.remove(&track.id);
+                        }
+                        changed = true;
+                    }
+                });
+                if checked {
+                    selected += 1;
+                    let name = self.stem_name(selected, &track.name);
+                    ui.add(egui::Label::new(egui::RichText::new(&name).weak()).truncate())
+                        .on_hover_text(name);
+                }
+            });
+        }
+        changed
+    }
+
+    fn draw_summary(&self, ui: &mut egui::Ui, project: &Project, count: usize) {
+        use crate::theme;
+        let mode = match self.mode {
+            ExportMode::MasterMix => "Master mix".to_owned(),
+            ExportMode::Stems if count == 1 => "1 stem".to_owned(),
+            ExportMode::Stems => format!("{count} stems"),
+        };
+        let format = match self.config.effective_format() {
+            ExportFormat::Wav(bits) => format!("WAV {}", bits.label()),
+            ExportFormat::Flac16 => "FLAC 16-bit".to_owned(),
+            ExportFormat::Flac24 => "FLAC 24-bit".to_owned(),
+            ExportFormat::Mp3 { bitrate_kbps } => format!("MP3 {bitrate_kbps} kbps"),
+            ExportFormat::OggVorbis { quality } => format!("OGG Vorbis Q{quality}"),
+        };
+        let (start, end) = self.config.range.bounds(project);
+        let meter = project.signature_map();
+        let tempo = project.tempo_map();
+        let rate = self.config.sample_rate;
+        let frames = tempo
+            .tick_to_sample(end, rate)
+            .saturating_sub(tempo.tick_to_sample(start, rate));
+        let minimum = if self.config.auto_plugin_tail {
+            "at least "
+        } else {
+            ""
+        };
+        let duration = frames as f64 / f64::from(rate) + f64::from(self.config.tail_secs);
+        theme::card_with_margin(ui, egui::Margin::symmetric(12, 9), |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.;
+            ui.horizontal(|ui| {
+                ui.colored_label(theme::role::ACCENT, egui::RichText::new(mode).strong());
+                ui.label(format!("{format}  ·  {} kHz", rate as f64 / 1000.0));
+            });
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!(
+                        "{}  ·  {} to {}  ·  {minimum}{duration:.2} s including tail",
+                        self.config.range.label(),
+                        meter.position(start),
+                        meter.position(end)
+                    ))
+                    .size(12.),
+                )
+                .truncate(),
+            );
+            if let Some(path) = &self.destination {
+                let full = path.display().to_string();
+                ui.horizontal(|ui| {
+                    theme::caption(
+                        ui,
+                        if self.mode == ExportMode::Stems {
+                            "Folder"
+                        } else {
+                            "File"
+                        },
+                    );
+                    ui.add(egui::Label::new(egui::RichText::new(&full).monospace()).truncate())
+                        .on_hover_text(full);
+                });
+            } else {
+                theme::caption(
+                    ui,
+                    if self.mode == ExportMode::Stems {
+                        "Export… will ask for a folder."
+                    } else {
+                        "Export… will ask for a filename."
+                    },
+                );
+            }
+        });
+    }
+
+    /// Keep consent beside the file and the primary action, not at the
+    /// bottom of a potentially very long track list. Return true if blocked.
+    fn draw_collisions(&mut self, ui: &mut egui::Ui, items: Vec<(u64, PathBuf)>) -> bool {
+        let Some(path) = &self.destination else {
+            return false;
+        };
+        let warn = ui.visuals().warn_fg_color;
+        let complete = matches!(self.state, ExportState::Finished(Ok(_)));
+        if self.mode == ExportMode::MasterMix {
+            if !self.existing_mix {
+                return false;
+            }
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.overwrite_mix, "Replace existing file");
+                if complete {
+                    return;
+                }
+                let note = format!("{} already exists", media_name(path));
+                ui.add(egui::Label::new(egui::RichText::new(&note).color(warn)).truncate())
+                    .on_hover_text(path.display().to_string());
+            });
+            return !self.overwrite_mix;
+        }
+        let collisions = items.iter().filter(|(_, path)| path.exists()).count();
+        if collisions == 0 || self.approved_stems.as_ref() != Some(&items) {
+            self.approved_stems = None;
+        }
+        if collisions == 0 {
+            return false;
+        }
+        let mut approved = self.approved_stems.is_some();
+        ui.horizontal(|ui| {
+            if ui
+                .checkbox(&mut approved, "Replace existing stems")
+                .changed()
+            {
+                self.approved_stems = approved.then_some(items);
+            }
+            if complete {
+                return;
+            }
+            ui.colored_label(
+                warn,
+                if collisions == 1 {
+                    "1 file already exists".to_owned()
+                } else {
+                    format!("{collisions} files already exist")
+                },
+            );
+        });
+        !approved
+    }
+
+    fn draw_progress(&self, ui: &mut egui::Ui) {
+        use std::sync::atomic::Ordering;
+        let stopping = self.cancel.load(Ordering::Relaxed);
+        let total = self.progress_total.load(Ordering::Relaxed);
+        let done = self.progress_done.load(Ordering::Relaxed);
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(if stopping {
+                "Cancelling…"
+            } else {
+                "Rendering audio…"
+            });
+            if total > 0 {
+                ui.label(format!(
+                    "{:.0}%",
+                    100.0 * done.min(total) as f64 / total as f64
+                ));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(!stopping, crate::theme::Button::new("Cancel").large())
+                    .clicked()
+                {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+            });
+        });
+        if total > 0 {
+            crate::theme::linear_progress(ui, done as f32 / total as f32);
+        }
     }
 
     pub(crate) fn choose_preset(&mut self, preset: ExportPreset) {
@@ -260,6 +525,7 @@ impl ExportDialog {
         };
         if self.mode != mode || self.config.effective_format().extension() != format.extension() {
             self.destination = None;
+            self.existing_mix = false;
         }
         self.state = ExportState::Idle;
         self.start_after_pick = false;
@@ -277,17 +543,15 @@ impl ExportDialog {
     /// Before a folder is picked, show just the numbered filenames.
     fn stem_items(&self, project: &Project) -> Vec<(u64, PathBuf)> {
         let folder = self.destination.as_deref().unwrap_or_else(|| Path::new(""));
-        let ext = self.config.effective_format().extension();
         project
             .tracks
             .iter()
             .filter(|track| self.stem_selection.contains(&track.id))
             .enumerate()
             .map(|(index, track)| {
-                let name = stem_filename(&track.name);
                 (
                     track.id,
-                    folder.join(format!("{:02} - {name}.{ext}", index + 1)),
+                    folder.join(self.stem_name(index + 1, &track.name)),
                 )
             })
             .collect()
@@ -1087,6 +1351,14 @@ impl DawApp {
                     let missing_media = matches!(result, Err(ExportError::MissingMedia(_)));
                     let latency_capped = matches!(&result, Ok(summary) if summary.latency_capped);
                     let stale_origin = self.files.export.bound_generation != self.doc.generation;
+                    if self.files.export.mode == ExportMode::MasterMix {
+                        self.files.export.existing_mix = self
+                            .files
+                            .export
+                            .destination
+                            .as_ref()
+                            .is_some_and(|path| result.is_ok() || path.exists());
+                    }
                     self.files.export.state = ExportState::Finished(result);
                     if let ExportState::Finished(Ok(_)) = self.files.export.state
                         && let Some(path_text) = self
@@ -1099,8 +1371,6 @@ impl DawApp {
                         if stale_origin {
                             self.files.export.destination = None;
                             self.files.export.overwrite_mix = false;
-                        } else if self.files.export.mode == ExportMode::MasterMix {
-                            self.files.export.overwrite_mix = true;
                         }
                         if latency_capped {
                             self.set_status(
@@ -1875,15 +2145,13 @@ impl DawApp {
             return;
         };
         let request = self.files.active_picker.take().unwrap().request;
+        // Take the one-shot intent before any early return. A cancelled picker,
+        // suffix collision or stale request must never arm a later selection.
+        let start_export = matches!(request, ExportWav(_) | ExportStemsFolder)
+            && std::mem::take(&mut self.files.export.start_after_pick);
         let Some(mut path) = picked.map(|handle| handle.path().to_owned()) else {
             if matches!(request, OpenFromStart) {
                 self.layout.show_start = true;
-            }
-            if matches!(
-                request,
-                FilePicker::ExportWav(_) | FilePicker::ExportStemsFolder
-            ) {
-                self.files.export.start_after_pick = false;
             }
             return;
         };
@@ -1896,7 +2164,7 @@ impl DawApp {
                 | FilePicker::SaveTakeAs
         );
 
-        let overwrite = path.exists();
+        let mut overwrite = path.exists();
         if save_name {
             let (suffix, accepted): (&str, &[&str]) = match request {
                 SaveProject { .. } => (".overdaw.json", &["json"]),
@@ -1915,8 +2183,12 @@ impl DawApp {
                 let mut name = path.file_name().unwrap_or_default().to_os_string();
                 name.push(suffix);
                 path.set_file_name(name);
-                // The save dialog only confirmed the name without the extension.
-                if path.exists() {
+                // Native overwrite consent applies only to the exact name the
+                // user picked, never to another path created by adding a suffix.
+                // Audio exports can resolve that collision in their own dialog.
+                if matches!(request, ExportWav(_)) {
+                    overwrite = false;
+                } else if path.exists() {
                     self.set_status(
                         format!(
                             "{} already exists. Choose it in the save dialog to replace it.",
@@ -1975,11 +2247,20 @@ impl DawApp {
                 self.audio_to_midi.set_file_path(path);
             }
             RelinkAudio(previous) => self.relink_audio(previous, path),
-            ExportWav(_) => {
-                self.files.export.destination = Some(path);
-                self.files.export.overwrite_mix = overwrite;
-                self.files.export.approved_stems = None;
-                self.files.export.state = ExportState::Idle;
+            ExportWav(_) | ExportStemsFolder => {
+                let export = &mut self.files.export;
+                if export.is_running() || !export.open || !export.matches_picker(&request) {
+                    return;
+                }
+                export.existing_mix = export.mode == ExportMode::MasterMix && path.exists();
+                export.overwrite_mix = export.existing_mix && overwrite;
+                export.destination = Some(path);
+                export.approved_stems = None;
+                export.state = ExportState::Idle;
+                if start_export && (!export.existing_mix || export.overwrite_mix) {
+                    self.start_wav_export(false, ctx.clone());
+                }
+                ctx.request_repaint();
             }
             SaveTakeAs => {
                 match check_destination(&self.project, &path, self.doc.path.as_deref()) {
@@ -2010,14 +2291,6 @@ impl DawApp {
                     false,
                     ui_time,
                 );
-            }
-            ExportStemsFolder => {
-                self.files.export.destination = Some(path);
-                // Safe default: never overwrite existing stems unless the
-                // user confirms after seeing the collision count.
-                self.files.export.overwrite_mix = false;
-                self.files.export.approved_stems = None;
-                self.files.export.state = ExportState::Idle;
             }
         }
     }
@@ -2056,6 +2329,8 @@ impl DawApp {
     }
 
     fn draw_export_dialog(&mut self, ctx: &egui::Context) {
+        use crate::theme::{self, Button, OnStyle, role};
+        let picker_open = self.files.active_picker.is_some() || self.files.picker.is_some();
         let export = &mut self.files.export;
         if !export.open {
             return;
@@ -2064,71 +2339,49 @@ impl DawApp {
         let mut start = None;
         let mut show_folder = false;
         let running = export.is_running();
+        let waiting = picker_open || export.start_after_pick;
+        let height = (ctx.content_rect().height() - 28.).clamp(210., 620.);
         egui::Window::new("Export Audio")
             .id(crate::modal_focus::Window::Export.id())
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
             .open(&mut open)
             .collapsible(false)
-            .default_width(410.0)
-            .default_height(610.0)
-            .min_height(340.0)
-            .max_height((ctx.content_rect().height() - 80.0).max(320.0))
+            .default_width(508.)
+            .min_width(424.)
+            .default_height(height)
+            .min_height(height.min(300.))
+            .max_height(height)
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.;
                 let mut settings_changed = false;
-                ui.add_enabled_ui(!running, |ui| {
-                    let (format,encoder_ready)=export.draw_presets(ui);
-                    ui.horizontal(|ui| {
-                        let stems_mode = export.mode == ExportMode::Stems;
-                        // Secondary: the footer's Export button is the one primary
-                        // action and asks for a destination itself when needed.
-                        let choose = crate::theme::Button::new(
-                            match (stems_mode, export.destination.is_some()) {
-                                (true, true) => "Change folder…",
-                                (true, false) => "Choose folder…",
-                                (false, true) => "Change destination…",
-                                (false, false) => "Choose destination…",
-                            },
-                        );
-                        if ui.add(choose).clicked() {
-                            export.start_after_pick = false;
-                            self.files.picker = Some(if stems_mode {
-                                FilePicker::ExportStemsFolder
-                            } else {
-                                FilePicker::ExportWav(export.config.effective_format())
-                            });
-                        }
-                    });
-                    if let Some(path) = &export.destination {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(path.display().to_string()).size(12.0),
-                            )
-                            .truncate(),
-                        ).on_hover_text(path.display().to_string());
-                    }
-
-                    // Keep the destination, duration and action visible as settings grow.
-                    let reserve = match &export.state {
-                        ExportState::Idle => 80.0,
-                        ExportState::Finished(Err(_)) => 200.0,
-                        _ => 144.0,
-                    };
+                let missing_audio = matches!(export.state, ExportState::Finished(Err(ExportError::MissingMedia(_))));
+                // Only the editable details scroll. Even in a short window the
+                // file, summary, error recovery, and primary action stay together.
+                let details_height = (ui.available_height() - 196.).max(48.);
+                ui.add_enabled_ui(!running && !waiting, |ui| {
                     egui::ScrollArea::vertical()
-                        .id_salt("export_settings")
-                        .max_height((ui.available_height() - reserve).max(100.0))
+                        .id_salt(("export_settings", missing_audio))
+                        .min_scrolled_height(48.)
+                        .max_height(details_height)
                         .show(ui, |ui| {
-                            let mut stems_changed = false;
-                            let mut row =
-                                |ui: &mut egui::Ui,
-                                 label: &str,
-                                 add: &mut dyn FnMut(&mut egui::Ui) -> bool| {
+                            if let ExportState::Finished(Err(ExportError::MissingMedia(missing))) = &export.state {
+                                for item in missing {
+                                    let path = Path::new(&item.path);
                                     ui.horizontal(|ui| {
-                                        crate::theme::caption_fixed(ui, label);
-                                        settings_changed |= add(ui);
+                                        if ui.add(Button::new("Locate File…").small()).clicked() {
+                                            self.files.picker = Some(FilePicker::RelinkAudio(path.to_owned()));
+                                        }
+                                        ui.add(egui::Label::new(media_name(path)).truncate()).on_hover_text(item.to_string());
                                     });
-                                };
-                            row(ui, "Range", &mut |ui| {
-                                crate::theme::segmented(
+                                }
+                                ui.separator();
+                            }
+                            export.draw_presets(ui);
+                            let advanced = ui.make_persistent_id("export_advanced");
+                            let mut expanded = ui.data(|d| d.get_temp::<bool>(advanced).unwrap_or_default());
+                            ui.horizontal_wrapped(|ui| {
+                                theme::caption_fixed(ui, "Range");
+                                settings_changed |= theme::segmented(
                                     ui,
                                     "export_range",
                                     &mut export.config.range,
@@ -2136,86 +2389,30 @@ impl DawApp {
                                         (ExportRange::FullSong, ExportRange::FullSong.label()),
                                         (ExportRange::LoopRegion, ExportRange::LoopRegion.label()),
                                     ],
-                                    crate::theme::Size::Small,
-                                )
+                                    theme::Size::Small,
+                                );
+                                let icon = if expanded { theme::Icon::ChevronUp } else { theme::Icon::ChevronDown };
+                                if ui.add(Button::new("Advanced settings").with_icon(icon)
+                                    .toggled(expanded, role::ACCENT, OnStyle::Tint).small()).clicked() {
+                                    expanded = !expanded;
+                                    ui.data_mut(|d| d.insert_temp(advanced, expanded));
+                                }
                             });
                             if export.mode == ExportMode::Stems {
-                                if !export.stem_selection_initialized {
-                                    export.stem_selection = self
-                                        .project
-                                        .tracks
-                                        .iter()
-                                        .filter(|t| !t.is_return())
-                                        .map(|t| t.id)
-                                        .collect();
-                                    export.stem_selection_initialized = true;
-                                }
-                                if ui
-                                    .checkbox(&mut export.include_returns, "Include return tracks")
-                                    .changed()
-                                    && !export.include_returns
-                                {
-                                    // Unchecking drops any selected returns
-                                    // from the stem list immediately.
-                                    let return_ids: std::collections::HashSet<u64> = self
-                                        .project
-                                        .tracks
-                                        .iter()
-                                        .filter(|t| t.is_return())
-                                        .map(|t| t.id)
-                                        .collect();
-                                    export.stem_selection.retain(|id| !return_ids.contains(id));
-                                }
-                                for track in &self.project.tracks {
-                                    let enabled = !track.is_return() || export.include_returns;
-                                    let mut checked = export.stem_selection.contains(&track.id);
-                                    let resp = ui.add_enabled(
-                                        enabled,
-                                        egui::Checkbox::new(&mut checked, &track.name),
-                                    );
-                                    if resp.changed() {
-                                        if checked {
-                                            export.stem_selection.insert(track.id);
-                                        } else {
-                                            export.stem_selection.remove(&track.id);
-                                        }
-                                        stems_changed = true;
-                                    }
-                                }
-                                let items = export.stem_items(&self.project);
-                                for (_, path) in items.iter().take(6) {
-                                    ui.weak(media_name(path));
-                                }
-                                if items.len() > 6 {
-                                    ui.weak(format!("… and {} more", items.len() - 6));
-                                }
-                                let collisions = if export.destination.is_some() {
-                                    items.iter().filter(|(_, path)| path.exists()).count()
-                                } else {
-                                    0
-                                };
-                                if collisions == 0 || export.approved_stems.as_ref() != Some(&items) {
-                                    export.approved_stems = None;
-                                }
-                                if collisions > 0 {
-                                    ui.label(format!(
-                                        "{collisions} of {} stem file(s) already exist",
-                                        items.len()
-                                    ));
-                                    let mut approved = export.approved_stems.is_some();
-                                    if ui.checkbox(&mut approved, "Overwrite existing stem files").changed() {
-                                        export.approved_stems = approved.then_some(items);
-                                    }
-                                }
+                                settings_changed |= export.draw_tracks(ui, &self.project);
                             }
-                            let advanced = ui.make_persistent_id("export_advanced");
-                            let mut expanded = ui.data(|d| d.get_temp::<bool>(advanced).unwrap_or_default());
-                            ui.toggle_value(&mut expanded, "Advanced settings");
-                            ui.data_mut(|d| d.insert_temp(advanced, expanded));
                             if !expanded {
-                                settings_changed |= stems_changed;
                                 return;
                             }
+                            let mut row =
+                                |ui: &mut egui::Ui,
+                                 label: &str,
+                                 add: &mut dyn FnMut(&mut egui::Ui) -> bool| {
+                                    ui.horizontal(|ui| {
+                                        theme::caption_fixed(ui, label);
+                                        settings_changed |= add(ui);
+                                    });
+                                };
                             row(ui, "Sample rate", &mut |ui| {
                                 crate::theme::segmented(
                                     ui,
@@ -2346,20 +2543,7 @@ impl DawApp {
                                     changed
                                 }
                             });
-                            // Only an actual extension change renames the
-                            // destination and resets overwrite consent (in
-                            // both modes); bit-depth/bitrate tweaks that keep
-                            // the extension must not silently drop consent.
-                            let next_ext = export.config.effective_format().extension();
-                            if prev_ext != next_ext {
-                                if export.mode == ExportMode::MasterMix
-                                    && let Some(path) = &mut export.destination
-                                {
-                                    path.set_extension(next_ext);
-                                }
-                                export.overwrite_mix = false;
-                                export.approved_stems = None;
-                            }
+                            export.refresh_extension(prev_ext);
                             let effective = export.config.effective_format();
                             row(ui, "Dither", &mut |ui| {
                                 let dither_applies = matches!(
@@ -2437,7 +2621,6 @@ impl DawApp {
                                     "Stem exports are not normalized per stem, so the stem sum keeps the mix balance",
                                 );
                             }
-                            settings_changed |= stems_changed;
                             ui.horizontal(|ui| {
                                 crate::theme::caption_fixed(ui, "Tail");
                                 let slider_resp = ui.add(
@@ -2479,157 +2662,129 @@ impl DawApp {
                                     .changed();
                             });
                         });
-                    let (start_tick, end_tick) = export.config.range.bounds(&self.project);
-                    let meter = self.project.signature_map();
-                    let rate = export.config.sample_rate;
-                    let tempo = self.project.tempo_map();
-                    let frames = tempo
-                        .tick_to_sample(end_tick, rate)
-                        .saturating_sub(tempo.tick_to_sample(start_tick, rate));
-                    let minimum = if export.config.auto_plugin_tail { "at least " } else { "" };
-                    ui.label(format!(
-                        "{} to {} · {minimum}{:.2} s including tail",
-                        meter.position(start_tick),
-                        meter.position(end_tick),
-                        frames as f64 / f64::from(rate)
-                            + f64::from(export.config.tail_secs)
-                    ));
-                    ui.add_space(8.0);
-                    crate::theme::footer(ui, |ui| {
-                        let has_tracks = export.mode == ExportMode::MasterMix
-                            || !export.stem_selection.is_empty();
-                        let needs_destination = export.destination.is_none();
-                        let waiting = export.start_after_pick && needs_destination;
-                        let label = if needs_destination { "Export…" } else { "Export" };
-                        if ui
-                            .add_enabled(
-                                has_tracks && !waiting && encoder_ready && format == export.config.effective_format(),
-                                crate::theme::Button::primary(label)
-                                    .large()
-                                    .min_width(110.0)
-                                    .tooltip(if needs_destination {
-                                        "Choose where to save, then export"
-                                    } else {
-                                        "Render with these settings"
-                                    }),
-                            )
-                            .on_disabled_hover_text(if waiting {
-                                "Waiting for a destination…"
-                            } else {
-                                "Select at least one track to export"
-                            })
-                            .clicked()
-                        {
-                            if needs_destination {
-                                export.start_after_pick = true;
-                                self.files.picker = Some(if export.mode == ExportMode::Stems {
-                                    FilePicker::ExportStemsFolder
-                                } else {
-                                    FilePicker::ExportWav(export.config.effective_format())
+                });
+                if settings_changed && !running {
+                    export.state = ExportState::Idle;
+                }
+                let stems = export.mode == ExportMode::Stems;
+                let items = if stems { export.stem_items(&self.project) } else { Vec::new() };
+                let empty = stems && items.is_empty();
+                export.draw_summary(ui, &self.project, items.len());
+                if running {
+                    export.draw_progress(ui);
+                    return;
+                }
+
+                ui.add_enabled_ui(!waiting, |ui| {
+                    let format = export.config.effective_format();
+                    let needs_encoder = format.requires_ffmpeg() && !*export.ffmpeg_available.get_or_insert_with(daw_engine::ffmpeg_available);
+                    let protected = matches!(export.state, ExportState::Finished(Err(ExportError::ProtectedDestination)));
+                    let collision = !protected && export.draw_collisions(ui, items);
+                    let retry = matches!(export.state, ExportState::Finished(Err(_)));
+                    let warn = ui.visuals().warn_fg_color;
+                    if needs_encoder {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(warn, format!("{} requires FFmpeg.", format.label()));
+                            if ui.add(Button::new("Use WAV").small()).clicked() {
+                                export.config.container = Some(ExportFormat::Wav(export.config.format));
+                                export.refresh_extension(format.extension());
+                                export.state = ExportState::Idle;
+                            }
+                            if ui.add(Button::new("Check again").small()).clicked() {
+                                export.ffmpeg_available = None;
+                            }
+                        });
+                    } else if empty {
+                        ui.colored_label(warn, "Select at least one track to export.");
+                    } else {
+                        match &export.state {
+                            ExportState::Finished(Ok(summary)) => {
+                                let suffix = if stems { " total across stems" } else { "" };
+                                ui.horizontal(|ui| {
+                                    ui.colored_label(role::PLAY, format!("Exported {:.2} s{suffix}", summary.duration_secs));
+                                    if export.destination.is_some() {
+                                        show_folder = ui.add(Button::new("Show in Folder").small()).clicked();
+                                    }
                                 });
+                            }
+                            ExportState::Finished(Err(ExportError::MissingMedia(missing))) => {
+                                ui.colored_label(warn, format!("Missing audio: {}. Locate files above or leave gaps silent.", missing.len()));
+                            }
+                            ExportState::Finished(Err(ExportError::DestinationExists)) if collision || export.overwrite_mix || export.approved_stems.is_some() => {}
+                            ExportState::Finished(Err(error)) => {
+                                let reason = error.to_string();
+                                ui.add(egui::Label::new(egui::RichText::new(&reason).color(ui.visuals().error_fg_color)).truncate()).on_hover_text(reason);
+                            }
+                            _ => {}
+                        }
+                    }
+                    theme::footer(ui, |ui| {
+                        // If overwrite was not approved, the primary action
+                        // always offers a safe path out, never an implicit replace.
+                        let choose_again = collision || protected;
+                        let needs_destination = export.destination.is_none();
+                        let replacing = export.overwrite_mix || export.approved_stems.is_some();
+                        let label = if choose_again {
+                            if stems { "Choose another folder…" } else { "Choose another file…" }
+                        } else if needs_destination {
+                            "Export…"
+                        } else if replacing {
+                            "Replace & export"
+                        } else if retry {
+                            "Retry"
+                        } else {
+                            "Export"
+                        };
+                        let disabled = if waiting {
+                            Some("Waiting for a destination…")
+                        } else if choose_again {
+                            None
+                        } else if needs_encoder {
+                            Some("Install FFmpeg or use WAV")
+                        } else if empty {
+                            Some("Select at least one track to export")
+                        } else {
+                            None
+                        };
+                        if ui.add_enabled(disabled.is_none(), Button::primary(label).large().min_width(110.))
+                            .on_disabled_hover_text(disabled.unwrap_or_default())
+                            .clicked() {
+                            if choose_again || needs_destination {
+                                export.start_after_pick = !choose_again;
+                                self.files.picker = Some(export.picker());
                             } else {
                                 start = Some(false);
                             }
                         }
+                        if !choose_again {
+                            if matches!(export.state, ExportState::Finished(Err(ExportError::MissingMedia(_)))) && !needs_destination
+                                && ui.add_enabled(disabled.is_none(), Button::new("Export with silence")
+                                    .tooltip("Missing audio will be silent in the rendered file")).clicked()
+                            {
+                                start = Some(true);
+                            }
+                            let choose = match (stems, needs_destination) {
+                                (true, false) => "Change folder…",
+                                (true, true) => "Choose folder…",
+                                (false, false) => "Change destination…",
+                                (false, true) => "Choose destination…",
+                            };
+                            if ui.add(Button::new(choose)).clicked() {
+                                export.start_after_pick = false;
+                                self.files.picker = Some(export.picker());
+                            }
+                        }
                     });
                 });
-                if settings_changed {
-                    export.state = ExportState::Idle;
-                }
-                if export.start_after_pick && export.destination.is_some() && !running {
-                    export.start_after_pick = false;
-                    start = Some(false);
-                }
-                match &export.state {
-                    ExportState::Idle => {}
-                    ExportState::Rendering(_) => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("Rendering audio…");
-                            if ui
-                                .add(
-                                    crate::theme::Button::new("Cancel")
-                                        .small()
-                                        .tooltip("Stop the export; nothing is written"),
-                                )
-                                .clicked()
-                            {
-                                export
-                                    .cancel
-                                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        });
-                        let total = export
-                            .progress_total
-                            .load(std::sync::atomic::Ordering::Relaxed);
-                        if total > 0 {
-                            let done = export
-                                .progress_done
-                                .load(std::sync::atomic::Ordering::Relaxed);
-                            crate::theme::linear_progress(ui, done as f32 / total as f32);
-                        }
-                    }
-                    ExportState::Finished(Ok(summary)) => {
-                        let suffix = if export.mode == ExportMode::Stems { " total across stems" } else { "" };
-                        ui.label(format!("Exported {:.2} s{suffix}", summary.duration_secs));
-                        if export.destination.is_some() {
-                            show_folder = ui
-                                .add(crate::theme::Button::new("Show in Folder").small())
-                                .clicked();
-                        }
-                    }
-                    ExportState::Finished(Err(ExportError::MissingMedia(missing))) => {
-                        ui.colored_label(
-                            ui.visuals().error_fg_color,
-                            "Some source audio is missing",
-                        );
-                        egui::ScrollArea::vertical()
-                            .max_height((ui.available_height() - 50.0).clamp(48.0, 160.0))
-                            .show(ui, |ui| {
-                                for item in missing {
-                                    ui.horizontal_wrapped(|ui| {
-                                        if ui
-                                            .add(
-                                                crate::theme::Button::new("Locate File…")
-                                                    .small(),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.files.picker =
-                                                Some(FilePicker::RelinkAudio(
-                                                    PathBuf::from(&item.path),
-                                                ));
-                                        }
-                                        ui.label(media_name(Path::new(&item.path)))
-                                            .on_hover_text(item.to_string());
-                                    });
-                                }
-                            });
-                        if ui
-                            .add(
-                                crate::theme::Button::new(
-                                    "Export Anyway (Missing Audio Silent)",
-                                )
-                                .small(),
-                            )
-                            .clicked()
-                        {
-                            start = Some(true);
-                        }
-                    }
-                    ExportState::Finished(Err(err)) => {
-                        ui.colored_label(ui.visuals().error_fg_color, err.to_string());
-                    }
-                }
             });
         export.open = open;
         if !open {
             export.ffmpeg_available = None;
             export.start_after_pick = false;
             export.approved_stems = None;
+            export.overwrite_mix = false;
         }
         if show_folder {
-            // Stems mode: destination IS the folder; Master Mix: its parent.
             self.show_export_folder(ctx.input(|input| input.time));
         }
         if let Some(allow_missing_media) = start {
@@ -2717,6 +2872,8 @@ impl DawApp {
         // silently truncate loops. The engine export entry points
         // enforce the same budget as a backstop.
         if let Err(err) = self.project.validate_loop_budgets() {
+            self.files.export.state =
+                ExportState::Finished(Err(ExportError::LoopBudgetExceeded(err.to_string())));
             let ui_time = ctx.input(|i| i.time);
             self.set_status(
                 format!(
@@ -2730,6 +2887,17 @@ impl DawApp {
         }
         let export = &mut self.files.export;
         let stems_mode = export.mode == ExportMode::Stems;
+        if !stems_mode
+            && let Err(error) = daw_engine::export::validate_export_destination(
+                &self.project,
+                &path,
+                self.doc.path.as_deref(),
+            )
+        {
+            export.overwrite_mix = false;
+            export.state = ExportState::Finished(Err(error));
+            return;
+        }
         let mut stems = Vec::new();
         let overwrite = if stems_mode {
             stems = export.stem_items(&self.project);
@@ -2746,7 +2914,12 @@ impl DawApp {
             }
             approved
         } else {
-            export.overwrite_mix
+            let overwrite = export.take_mix_approval(&path);
+            if export.existing_mix && !overwrite {
+                export.state = ExportState::Finished(Err(ExportError::DestinationExists));
+                return;
+            }
+            overwrite
         };
         let failures = self.snapshot_all_clap_states_into_project();
         if let Some(message) = crate::clap_sync::snapshot_abort_message(&failures) {
@@ -3560,6 +3733,235 @@ mod tests {
         assert_eq!(e.mode, ExportMode::Stems);
         assert_eq!(e.config.range, ExportRange::LoopRegion);
     }
+    fn export_picker_result(app: &mut DawApp, ctx: &egui::Context, path: Option<PathBuf>) {
+        app.files.active_picker = Some(ActivePicker {
+            request: app
+                .files
+                .picker
+                .take()
+                .unwrap_or_else(|| app.files.export.picker()),
+            future: Box::pin(std::future::ready(path.map(Into::into))),
+        });
+        app.run_file_picker(ctx, &eframe::Frame::_new_kittest(), 0.);
+        assert!(!app.files.export.start_after_pick);
+        assert!(!app.files.modal_open());
+    }
+
+    // Use the actual painted button location; a node below the viewport
+    // must not pass this check merely because it is in the accessibility tree.
+    fn export_control(app: &mut DawApp, ctx: &egui::Context, text: &str, click: bool) {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(768., 432.));
+        let mut draw = |events| {
+            let mut frame = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |_| app.draw_export_dialog(ctx),
+            );
+            frame.textures_delta.clear();
+            frame.shapes
+        };
+        for _ in 0..3 {
+            draw(vec![]);
+        }
+        let at = draw(vec![])
+            .iter()
+            .find_map(|shape| {
+                let egui::Shape::Text(t) = &shape.shape else {
+                    return None;
+                };
+                let bounds = t.visual_bounding_rect();
+                ((t.galley.text() == text || (!click && t.galley.text().contains(text)))
+                    && screen.intersect(shape.clip_rect).contains_rect(bounds))
+                .then(|| bounds.center())
+            })
+            .unwrap_or_else(|| panic!("not visible: {text}"));
+        if click {
+            draw(vec![egui::Event::PointerMoved(at)]);
+            for pressed in [true, false] {
+                draw(vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        }
+    }
+
+    #[test]
+    fn export_suffix_collision_can_choose_another_file_or_approve_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mix = dir.path().join("mix.wav");
+        std::fs::write(&mix, b"original").unwrap();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut app = DawApp::new();
+        app.files.export.open = true;
+        app.files.export.choose_preset(ExportPreset::Wav);
+        app.files.export.config.range = ExportRange::LoopRegion;
+        export_control(&mut app, &ctx, "Export…", true);
+        assert!(app.files.export.start_after_pick);
+        export_picker_result(&mut app, &ctx, Some(dir.path().join("mix")));
+        assert_eq!(app.files.export.destination.as_ref(), Some(&mix));
+        assert!(!app.files.export.is_running() && !app.files.export.overwrite_mix);
+        export_control(&mut app, &ctx, "mix.wav already exists", false);
+        export_control(&mut app, &ctx, "Choose another file…", true);
+        assert!(matches!(app.files.picker, Some(FilePicker::ExportWav(_))));
+        export_picker_result(&mut app, &ctx, None);
+        export_control(&mut app, &ctx, "Replace existing file", true);
+        export_control(&mut app, &ctx, "Replace & export", false);
+        let export = &mut app.files.export;
+        assert!(export.take_mix_approval(&mix));
+        assert!(!export.take_mix_approval(&mix));
+        assert_eq!(export.config.range, ExportRange::LoopRegion);
+        assert_eq!(
+            export.config.effective_format(),
+            ExportFormat::Wav(WavFormat::Pcm24)
+        );
+
+        export_control(&mut app, &ctx, "Choose another file…", true);
+        // A native confirmation for "take.2" cannot authorize "take.2.wav".
+        let other = dir.path().join("take.2");
+        std::fs::write(&other, b"some other file").unwrap();
+        export_picker_result(&mut app, &ctx, Some(other.clone()));
+        let suffixed = dir.path().join("take.2.wav");
+        assert_eq!(app.files.export.destination.as_ref(), Some(&suffixed));
+        assert!(!app.files.export.is_running() && !app.files.export.overwrite_mix);
+        // Late arrival after the picker also requires explicit approval.
+        std::fs::write(&suffixed, b"late").unwrap();
+        app.start_wav_export(false, ctx.clone());
+        assert!(!app.files.export.is_running());
+        export_control(&mut app, &ctx, "Choose another file…", false);
+        assert_eq!(std::fs::read(mix).unwrap(), b"original");
+        assert_eq!(std::fs::read(other).unwrap(), b"some other file");
+        assert_eq!(std::fs::read(suffixed).unwrap(), b"late");
+    }
+
+    #[test]
+    fn export_picker_cancel_exact_path_and_format_changes_keep_consent_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mix.WAV");
+        std::fs::write(&path, b"original").unwrap();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut app = DawApp::new();
+        app.files.export.open = true;
+        app.files.export.start_after_pick = true;
+        export_picker_result(&mut app, &ctx, None);
+        export_control(&mut app, &ctx, "Choose destination…", true);
+        export_picker_result(&mut app, &ctx, Some(path.clone()));
+        let export = &mut app.files.export;
+        assert!(!export.is_running() && export.overwrite_mix);
+        assert_eq!(export.destination.as_ref(), Some(&path));
+        export.config.container = Some(ExportFormat::Wav(WavFormat::Float32));
+        export.refresh_extension("wav");
+        assert!(export.overwrite_mix);
+        export.config.container = Some(ExportFormat::Flac24);
+        export.refresh_extension("wav");
+        assert!(!export.overwrite_mix);
+        assert_eq!(export.destination, Some(dir.path().join("mix.flac")));
+        assert_eq!(std::fs::read(path).unwrap(), b"original");
+    }
+
+    #[test]
+    fn export_from_picker_rejects_project_file_even_after_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.wav");
+        std::fs::write(&path, b"source").unwrap();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut app = DawApp::new();
+        app.doc.path = Some(path.clone());
+        app.files.export.open = true;
+        app.files.export.start_after_pick = true;
+        export_picker_result(&mut app, &ctx, Some(path.clone()));
+        assert!(matches!(
+            app.files.export.state,
+            ExportState::Finished(Err(ExportError::ProtectedDestination))
+        ));
+        assert!(!app.files.export.overwrite_mix);
+        export_control(&mut app, &ctx, "Choose another file…", false);
+        assert_eq!(std::fs::read(path).unwrap(), b"source");
+    }
+
+    #[test]
+    fn export_recovery_progress_and_stem_controls_fit_a_compact_window() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut app = DawApp::new();
+        app.files.export.open = true;
+        app.files.export.choose_preset(ExportPreset::Mp3);
+        app.files.export.ffmpeg_available = Some(false);
+        export_control(&mut app, &ctx, "MP3 requires FFmpeg", false);
+        export_control(&mut app, &ctx, "Use WAV", true);
+        assert!(matches!(
+            app.files.export.config.effective_format(),
+            ExportFormat::Wav(_)
+        ));
+        app.files.export.choose_preset(ExportPreset::Stems);
+        for _ in 0..15 {
+            app.project.add_track("Backing vocal").unwrap();
+        }
+        export_control(&mut app, &ctx, "Clear", true);
+        export_control(&mut app, &ctx, "Select at least one track", false);
+        export_control(&mut app, &ctx, "Select all", true);
+        assert_eq!(
+            app.files.export.stem_selection.len(),
+            app.project.tracks.len()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        app.files.export.start_after_pick = true;
+        let first = dir
+            .path()
+            .join(app.files.export.stem_items(&app.project)[0].1.clone());
+        std::fs::write(&first, b"original").unwrap();
+        export_picker_result(&mut app, &ctx, Some(dir.path().to_owned()));
+        export_control(&mut app, &ctx, "Choose another folder…", false);
+        export_control(&mut app, &ctx, "Replace existing stems", true);
+        assert!(app.files.export.approved_stems.is_some());
+        assert_eq!(std::fs::read(first).unwrap(), b"original");
+
+        app.files.export.choose_preset(ExportPreset::Wav);
+        app.files.export.destination = Some(dir.path().join("mix.wav"));
+        app.files.export.state = ExportState::Finished(Err(ExportError::MissingMedia(
+            (0..20)
+                .map(|i| daw_engine::MissingMedia {
+                    path: format!("take-{i}.wav"),
+                    reason: "unavailable".into(),
+                })
+                .collect(),
+        )));
+        for text in [
+            "Locate File…",
+            "Missing audio:",
+            "Retry",
+            "Export with silence",
+            "Change destination…",
+        ] {
+            export_control(&mut app, &ctx, text, false);
+        }
+        app.files.export.state = ExportState::Finished(Err(ExportError::Io(
+            std::io::Error::other("storage unavailable ".repeat(80)),
+        )));
+        export_control(&mut app, &ctx, "Retry", false);
+        let (_tx, rx) = mpsc::channel();
+        app.files.export.state = ExportState::Rendering(rx);
+        app.files
+            .export
+            .progress_total
+            .store(100, std::sync::atomic::Ordering::Relaxed);
+        export_control(&mut app, &ctx, "Cancel", true);
+        assert!(
+            app.files
+                .export
+                .cancel
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
+
     #[test]
     fn export_controls_and_tail_estimate_stay_visible_with_many_stems() {
         let mut app = DawApp::new();
