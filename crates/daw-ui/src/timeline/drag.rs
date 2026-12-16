@@ -36,13 +36,21 @@ pub(super) enum TimelineDrag {
         track_id: u64,
         clip_id: u64,
         start_x: f32,
-        start_offset_secs: f64,
     },
     /// Rubber-band selection across lanes (screen-space origin/current).
     Marquee {
         origin: egui::Pos2,
         current: egui::Pos2,
     },
+}
+
+/// One clip a slip drag moves, as it was when the drag started.
+#[derive(Clone, Debug)]
+pub(super) struct SlipMember {
+    pub(super) track_id: u64,
+    pub(super) clip_id: u64,
+    pub(super) start_offset_secs: f64,
+    pub(super) warp_markers: Vec<daw_core::WarpMarker>,
 }
 
 impl TimelineView {
@@ -404,35 +412,25 @@ impl TimelineView {
                 track_id,
                 clip_id,
                 start_x,
-                start_offset_secs,
             } => {
-                let source_path = project
+                let clip_start = project
                     .audio_clip(track_id, clip_id)
-                    .map(|ac| (ac.file_path.clone(), ac.start_tick));
+                    .map(|ac| ac.start_tick);
                 if let Some(pos) = pointer
-                    && let Some((path, clip_start)) = source_path
-                    && let Some(buf) = audio_cache.get_cached(std::path::Path::new(&path))
+                    && let Some(clip_start) = clip_start
                 {
-                    let full_secs = buf.duration_secs();
-                    if let Some(ac) = project.audio_clip_mut(track_id, clip_id) {
-                        let window_secs = ac.source_duration_secs(tempo);
-                        let max_offset = (full_secs - window_secs).max(0.0);
-                        let dtick = ((pos.x - start_x) / px_per_tick.max(1e-4)).round() as i64;
-                        let delta_secs = tempo
-                            .tick_to_seconds(clip_start.saturating_add_signed(dtick))
-                            - tempo.tick_to_seconds(clip_start);
-                        let new_offset = (start_offset_secs - delta_secs).clamp(0.0, max_offset);
-                        if (ac.offset_secs - new_offset).abs() > f64::EPSILON {
-                            ac.offset_secs = new_offset;
-                            ac.warp_markers = daw_core::shifted_warp_markers(
-                                &self.slip_start_warp_markers,
-                                new_offset - start_offset_secs,
-                            );
-                            out.audio_clips_dirty = true;
-                        }
+                    let dtick = ((pos.x - start_x) / px_per_tick.max(1e-4)).round() as i64;
+                    let wanted = tempo.tick_to_seconds(clip_start.saturating_add_signed(dtick))
+                        - tempo.tick_to_seconds(clip_start);
+                    if let Some(changed) =
+                        slip_linked(project, &self.slip_members, wanted, tempo, audio_cache)
+                    {
+                        out.audio_clips_dirty |= changed;
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                         if release {
-                            mark_clip_edit(out, SelectedClip::Audio(clip_id));
+                            for member in &self.slip_members {
+                                mark_clip_edit(out, SelectedClip::Audio(member.clip_id));
+                            }
                         } else {
                             out.gesture_active = true;
                         }

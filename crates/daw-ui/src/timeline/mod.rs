@@ -156,10 +156,11 @@ pub struct TimelineView {
     pub pixels_per_beat: f32,
     pub snap: GridDivision,
     drag: TimelineDrag,
-    /// Warp markers snapshot at slip-drag start; each frame's markers are
-    /// recomputed from it (see `daw_core::shifted_warp_markers`), so drag
-    /// reversals stay lossless.
-    slip_start_warp_markers: Vec<daw_core::WarpMarker>,
+    /// Every clip a slip drag moves (the grabbed clip first, then its linked
+    /// Edit-group partners) with its source offset and warp markers at drag
+    /// start. Each frame is recomputed from these, so drag reversals stay
+    /// lossless and linked takes slip together.
+    slip_members: Vec<SlipMember>,
     last_ruler_seek: Option<u64>,
     revealed_track: Option<(u64, f32)>,
     menu_clip: Option<(u64, SelectedClip)>,
@@ -257,7 +258,7 @@ impl Default for TimelineView {
             pixels_per_beat: 48.0,
             snap: GridDivision::Beat,
             drag: TimelineDrag::None,
-            slip_start_warp_markers: Vec::new(),
+            slip_members: Vec::new(),
             last_ruler_seek: None,
             revealed_track: None,
             menu_clip: None,

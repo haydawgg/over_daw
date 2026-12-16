@@ -33,7 +33,17 @@ impl TimelineView {
         out: &mut TimelineOutput,
     ) {
         let meter = project.signature_map();
-        let group = self.selection.clone();
+        let mut group = self.selection.clone();
+        // Edits that change clips reach every linked take in an Edit group,
+        // like a drag; a group that no longer lines up edits only what is
+        // selected and says why.
+        if matches!(
+            action,
+            ClipAction::Cut | ClipAction::Delete | ClipAction::Duplicate
+        ) && !link_selection(project, &mut group)
+        {
+            out.status = Some(LINK_WARNING.into());
+        }
         match action {
             ClipAction::AudioCommand(id, track, clip) => {
                 out.audio_command = Some((id, track, clip));
@@ -60,7 +70,7 @@ impl TimelineView {
                     clipboard::delete_clips(project, &group, self.auto_follow);
                     self.selection.clear();
                     *selected_clip = None;
-                    out.status = Some(format!("Cut {label}"));
+                    out.status.get_or_insert(format!("Cut {label}"));
                 } else {
                     out.status = Some(format!("Copied {label}"));
                 }
@@ -71,7 +81,7 @@ impl TimelineView {
                 clipboard::delete_clips(project, &group, self.auto_follow);
                 self.selection.clear();
                 *selected_clip = None;
-                out.status = Some(format!("Deleted {label}"));
+                out.status.get_or_insert(format!("Deleted {label}"));
             }
             ClipAction::Paste { track, tick, item } => {
                 if project.track(track).is_some_and(daw_core::Track::is_frozen) {
@@ -108,7 +118,7 @@ impl TimelineView {
             }
             ClipAction::Duplicate => {
                 let copies = clipboard::duplicate_clips(project, &group, self.auto_follow);
-                out.status = Some(format!(
+                out.status.get_or_insert(format!(
                     "Duplicated {}",
                     clipboard::clips_label(project, &copies)
                 ));
@@ -116,11 +126,13 @@ impl TimelineView {
             }
             ClipAction::Split => {
                 if let (Some(track), Some(clip)) = (*selected_track, *selected_clip)
-                    && let Some(right) = linked_split(project, track, clip, playhead, out)
+                    && let Some((right, pieces)) = linked_split(project, track, clip, playhead, out)
                 {
                     mark_clip_edit(out, clip);
                     *selected_clip = Some(right);
-                    self.selection = vec![(track, right)];
+                    // Select every right-hand piece, so the next edit (often
+                    // Delete) keeps the linked takes together.
+                    self.selection = pieces;
                 } else {
                     out.status.get_or_insert_with(|| {
                         "Move the playhead inside the clip to split it".to_owned()

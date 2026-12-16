@@ -143,30 +143,79 @@ pub(super) fn linked_trim(
     true
 }
 
+/// Splits `c` at `tick`, with its linked takes. Returns the grabbed clip's
+/// right-hand piece and every right-hand piece (that one first).
 pub(super) fn linked_split(
     p: &mut Project,
     t: u64,
     c: SelectedClip,
     tick: u64,
     out: &mut TimelineOutput,
-) -> Option<SelectedClip> {
+) -> Option<(SelectedClip, Vec<ClipRef>)> {
     let SelectedClip::Audio(id) = c else {
-        return c.split(p, t, tick);
+        let right = c.split(p, t, tick)?;
+        return Some((right, vec![(t, right)]));
     };
     let Some(ids) = members(p, t, id) else {
         out.status = Some(LINK_WARNING.into());
         return None;
     };
     let mut trial = p.clone();
-    let mut selected = None;
+    let mut pieces = Vec::with_capacity(ids.len());
     for (track, clip) in ids {
         let right = SelectedClip::Audio(clip).split(&mut trial, track, tick)?;
-        if t == track {
-            selected = Some(right)
-        }
+        pieces.push((track, right));
     }
     *p = trial;
-    selected
+    // `members` lists the grabbed clip first.
+    Some((pieces.first()?.1, pieces))
+}
+
+/// Slips every clip in `members` by `wanted` seconds of source (positive
+/// moves the audio later), each from its drag-start offset. The shift is
+/// clamped to the largest one every member's source allows, so linked takes
+/// never drift apart. Returns whether any offset changed, or `None` while a
+/// member is missing or its audio is not decoded yet.
+pub(super) fn slip_linked(
+    p: &mut Project,
+    members: &[SlipMember],
+    wanted: f64,
+    tempo: &daw_core::TempoMap,
+    audio_cache: &AudioBufferCache,
+) -> Option<bool> {
+    if members.is_empty() {
+        return None;
+    }
+    let (mut lowest, mut highest) = (f64::NEG_INFINITY, f64::INFINITY);
+    for member in members {
+        let ac = p.audio_clip(member.track_id, member.clip_id)?;
+        let buf = audio_cache.get_cached(Path::new(&ac.file_path))?;
+        let max_offset = (buf.duration_secs() - ac.source_duration_secs(tempo)).max(0.0);
+        // The new offset is `start - delta`, within `0..=max_offset`.
+        lowest = lowest.max(member.start_offset_secs - max_offset);
+        highest = highest.min(member.start_offset_secs);
+    }
+    let delta = if lowest <= highest {
+        wanted.clamp(lowest, highest)
+    } else {
+        0.0
+    };
+    let mut changed = false;
+    for member in members {
+        let Some(ac) = p.audio_clip_mut(member.track_id, member.clip_id) else {
+            continue;
+        };
+        let offset = (member.start_offset_secs - delta).max(0.0);
+        if (ac.offset_secs - offset).abs() > f64::EPSILON {
+            ac.offset_secs = offset;
+            ac.warp_markers = daw_core::shifted_warp_markers(
+                &member.warp_markers,
+                offset - member.start_offset_secs,
+            );
+            changed = true;
+        }
+    }
+    Some(changed)
 }
 
 #[cfg(test)]
@@ -238,5 +287,199 @@ mod tests {
         .unwrap();
         assert_eq!(shape(&p, tracks[0]), shape(&p, tracks[1]));
         assert_eq!(p.tracks[0].audio_clips.len(), 4);
+    }
+
+    /// Two tracks in Edit group 1, each holding one aligned audio clip.
+    fn linked_pair() -> (Project, [u64; 2], [u64; 2]) {
+        let mut p = Project::demo_4bar();
+        let tracks = [p.tracks[0].id, p.add_track("Room").unwrap()];
+        let ids = tracks.map(|t| {
+            p.track_mut(t).unwrap().edit_group = 1;
+            p.add_audio_clip(t, "drums", format!("{t}.wav"), 960, 3_840)
+                .unwrap()
+        });
+        (p, tracks, ids)
+    }
+
+    fn run_action(
+        view: &mut TimelineView,
+        p: &mut Project,
+        action: ClipAction,
+        track: u64,
+        clip: SelectedClip,
+        playhead: u64,
+    ) -> TimelineOutput {
+        let ctx = egui::Context::default();
+        let mut out = TimelineOutput::default();
+        let (mut selected_track, mut selected_clip) = (Some(track), Some(clip));
+        let mut action = Some(action);
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let Some(action) = action.take() else {
+                return;
+            };
+            view.apply_clip_action(
+                ui,
+                p,
+                action,
+                &mut selected_track,
+                &mut selected_clip,
+                playhead,
+                &mut out,
+            );
+        });
+        frame.textures_delta.clear();
+        out
+    }
+
+    fn audio_spans(p: &Project, t: u64) -> Vec<(u64, u64)> {
+        p.track(t)
+            .unwrap()
+            .audio_clips
+            .iter()
+            .map(|c| (c.start_tick, c.length_ticks))
+            .collect()
+    }
+
+    #[test]
+    fn delete_cut_and_duplicate_reach_every_linked_take() {
+        for (name, action) in [("Delete", ClipAction::Delete), ("Cut", ClipAction::Cut)] {
+            let (mut p, tracks, ids) = linked_pair();
+            let mut view = TimelineView::default();
+            let clip = SelectedClip::Audio(ids[0]);
+            view.selection = vec![(tracks[0], clip)];
+            run_action(&mut view, &mut p, action, tracks[0], clip, 0);
+            for t in tracks {
+                assert!(audio_spans(&p, t).is_empty(), "{name} left a take on {t}");
+            }
+        }
+
+        let (mut p, tracks, ids) = linked_pair();
+        let mut view = TimelineView::default();
+        let clip = SelectedClip::Audio(ids[0]);
+        view.selection = vec![(tracks[0], clip)];
+        run_action(&mut view, &mut p, ClipAction::Duplicate, tracks[0], clip, 0);
+        assert_eq!(audio_spans(&p, tracks[0]), audio_spans(&p, tracks[1]));
+        assert_eq!(audio_spans(&p, tracks[1]).len(), 2);
+    }
+
+    #[test]
+    fn split_selects_every_right_piece_so_delete_keeps_takes_aligned() {
+        let (mut p, tracks, ids) = linked_pair();
+        let mut view = TimelineView::default();
+        let clip = SelectedClip::Audio(ids[0]);
+        view.selection = vec![(tracks[0], clip)];
+        run_action(&mut view, &mut p, ClipAction::Split, tracks[0], clip, 1_920);
+        assert_eq!(view.selection.len(), 2, "both right pieces are selected");
+        let right = view.selection[0].1;
+        run_action(&mut view, &mut p, ClipAction::Delete, tracks[0], right, 0);
+        assert_eq!(audio_spans(&p, tracks[0]), vec![(960, 960)]);
+        assert_eq!(audio_spans(&p, tracks[0]), audio_spans(&p, tracks[1]));
+    }
+
+    #[test]
+    fn alt_arrow_nudges_linked_takes_together() {
+        let (mut p, tracks, ids) = linked_pair();
+        let mut view = TimelineView::default();
+        let clip = SelectedClip::Audio(ids[0]);
+        view.selection = vec![(tracks[0], clip)];
+        let (mut selected_track, mut selected_clip) = (Some(tracks[0]), Some(clip));
+        let mut out = TimelineOutput::default();
+        let meter = p.signature_map();
+        let ctx = egui::Context::default();
+        let press = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::ALT,
+        };
+        let mut frame = ctx.run_ui(
+            egui::RawInput {
+                events: vec![
+                    egui::Event::ModifiersChanged(egui::Modifiers::ALT),
+                    press(egui::Key::ArrowRight),
+                ],
+                focused: true,
+                ..Default::default()
+            },
+            |ui| {
+                view.navigate_clips(
+                    ui,
+                    &mut p,
+                    &mut selected_track,
+                    &mut selected_clip,
+                    0,
+                    &meter,
+                    &mut out,
+                );
+            },
+        );
+        frame.textures_delta.clear();
+        let moved = audio_spans(&p, tracks[0]);
+        assert_ne!(moved, vec![(960, 3_840)], "the clip moved");
+        assert_eq!(
+            moved,
+            audio_spans(&p, tracks[1]),
+            "its linked take moved too"
+        );
+    }
+
+    #[test]
+    fn slip_moves_linked_takes_by_the_same_shift_and_stops_at_the_shortest_source() {
+        let (mut p, tracks, ids) = linked_pair();
+        let mut cache = AudioBufferCache::default();
+        let tempo = p.tempo_map();
+        // 3840 ticks at 120 BPM is 2 s: the first source has 4 s, the
+        // second only 3 s, so offsets can grow by 2 s and 1 s.
+        for (t, secs) in [(tracks[0], 4), (tracks[1], 3)] {
+            let frames = 1_000 * secs;
+            cache.insert(
+                format!("{t}.wav"),
+                std::sync::Arc::new(daw_core::DecodedAudio::from_channels(
+                    1_000,
+                    vec![0.0; frames],
+                    vec![0.0; frames],
+                    Vec::new(),
+                )),
+            );
+        }
+        p.audio_clip_mut(tracks[0], ids[0]).unwrap().offset_secs = 1.0;
+        p.audio_clip_mut(tracks[1], ids[1]).unwrap().offset_secs = 0.5;
+        let members: Vec<SlipMember> = tracks
+            .iter()
+            .zip(ids)
+            .map(|(&track_id, clip_id)| SlipMember {
+                track_id,
+                clip_id,
+                start_offset_secs: p.audio_clip(track_id, clip_id).unwrap().offset_secs,
+                warp_markers: Vec::new(),
+            })
+            .collect();
+        let offsets = |p: &Project| {
+            tracks
+                .iter()
+                .zip(ids)
+                .map(|(&t, c)| p.audio_clip(t, c).unwrap().offset_secs)
+                .collect::<Vec<_>>()
+        };
+
+        // Earlier audio: both offsets drop by the same 0.25 s.
+        assert_eq!(
+            slip_linked(&mut p, &members, 0.25, &tempo, &cache),
+            Some(true)
+        );
+        assert_eq!(offsets(&p), vec![0.75, 0.25]);
+        // Later audio: the second take has only 0.5 s of room, so both stop there.
+        assert_eq!(
+            slip_linked(&mut p, &members, -5.0, &tempo, &cache),
+            Some(true)
+        );
+        assert_eq!(offsets(&p), vec![1.5, 1.0]);
+        // Before the start of the second take's source: both stop at 0.5 s earlier.
+        assert_eq!(
+            slip_linked(&mut p, &members, 5.0, &tempo, &cache),
+            Some(true)
+        );
+        assert_eq!(offsets(&p), vec![0.5, 0.0]);
     }
 }
