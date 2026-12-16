@@ -9,6 +9,18 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  audit:
+    name: security advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Fails when a dependency in Cargo.lock has a published RustSec
+      # advisory. Fix it with `cargo update -p <crate>`, or record a
+      # reviewed exception in deny.toml.
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories
+
   check:
     name: fmt, clippy, test (${{ matrix.os }})
     strategy:
