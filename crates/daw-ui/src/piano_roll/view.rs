@@ -175,6 +175,7 @@ impl PianoRollView {
 
         // On narrow editors (small windows, large display scaling) drop the captions so the
         // toolbar stays on one row and the grid keeps its height.
+        let compact = ui.available_width() < 940.;
         let narrow = ui.available_width() < 1150.0;
         // Groups: tools · grid · zoom · harmony, then the Notes menu and view options
         // at the far end (the same shape as the Arrangement toolbar).
@@ -187,9 +188,9 @@ impl PianoRollView {
                 ui.add_space(8.0);
             }
         };
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if theme::editor_heading(ui, &clip_name, *editor_focus == EditorFocus::PianoRoll)
+if !compact {            if theme::editor_heading(ui, &clip_name, *editor_focus == EditorFocus::PianoRoll)
                 .on_hover_text(format!("{track_name} / {clip_name}"))
                 .clicked()
             {
@@ -203,6 +204,7 @@ impl PianoRollView {
                 theme::badge(ui, &chord, role::ACCENT);
                 ui.add_space(6.0);
             }
+}
             if theme::segmented_with_tips(
                 ui,
                 "piano_roll_tool",
@@ -250,7 +252,7 @@ impl PianoRollView {
                         }
                     }
                 });
-            theme::Dropdown::new("piano_roll_pitch_view", self.pitch_view_mode.label())
+let mut extra = |ui: &mut egui::Ui| {            theme::Dropdown::new("piano_roll_pitch_view", self.pitch_view_mode.label())
                 .small()
                 .width(92.0)
                 .tooltip("Pitch rows: full piano, folded to scale/used notes, or the GM drum kit")
@@ -424,7 +426,9 @@ impl PianoRollView {
             {
                 self.drum_step_mode = !self.drum_step_mode;
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+};
+ if compact {theme::menu_button(ui,Button::new("More").small(), |ui| {ui.set_min_width(180.);extra(ui);});} else {extra(ui);}
+             ui.horizontal(|ui| {
                 let options = ui.add(
                     Button::icon(Icon::MoreVert)
                         .small()
@@ -570,10 +574,16 @@ impl PianoRollView {
                         egui::vec2(canvas_width, canvas_height),
                         egui::Sense::click_and_drag(),
                     );
+                    let cue = match self.tool {
+                        NoteTool::Draw => "Click or drag to draw notes",
+                        NoteTool::Erase => "Click a note to erase it",
+                        NoteTool::Edit if self.selected_notes.is_empty() => {
+                            "Click to add a note · Drag to move · Edges resize"
+                        }
+                        NoteTool::Edit => "Click empty space to clear selection",
+                    };
                     if grid_resp.hovered() {
-                        self.hover_hint = Some(
-                            "Click: draw · Drag: move · Edges: resize · Right-click: delete · Notes menu: Chop",
-                        );
+                        self.hover_hint = Some(cue);
                     }
 
                     self.handle_grid_interactions(
@@ -604,6 +614,18 @@ impl PianoRollView {
                         playhead_tick,
                         &meter,
                     );
+                    if !_has_notes && !self.drum_step_mode {
+                        let area = grid_rect.intersect(ui.clip_rect());
+                        if area.width() > 280. && area.height() > 32. {
+                            ui.painter().with_clip_rect(area).text(
+                                area.center(),
+                                egui::Align2::CENTER_CENTER,
+                                cue,
+                                egui::FontId::proportional(12.),
+                                theme::palette::TEXT,
+                            );
+                        }
+                    }
                     if note_has_focus {
                         *editor_focus = EditorFocus::PianoRoll;
                     }

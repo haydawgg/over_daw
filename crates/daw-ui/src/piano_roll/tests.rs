@@ -1647,3 +1647,28 @@ fn playback_edits_use_the_release_position_between_frames() {
     app.perform_undo(2.);
     assert_eq!(clip_notes(&app, track, clip)[0].start_tick, 480);
 }
+#[test]
+fn targeting_uses_whole_folded_row_without_crossing_pitch_boundary() {
+    let grid = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200., 100.));
+    let notes = [64, 60].map(|pitch| daw_core::MidiNote {
+        id: pitch as u64,
+        pitch,
+        velocity: 100,
+        start_tick: 0,
+        duration_ticks: 120,
+        channel: None,
+    });
+    for h in [7., 16., 32.] {
+        for drum in [false, true] {
+            for (y, pitch) in [(0., 64), (h - 0.01, 64), (h, 60), (2. * h - 0.01, 60)] {
+                assert_eq!(
+                    find_note_hit(&notes, grid, 0.1, h, &[64, 60], drum, egui::pos2(2., y))
+                        .unwrap()
+                        .0
+                        .pitch,
+                    pitch
+                );
+            }
+        }
+    }
+}
