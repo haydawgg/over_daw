@@ -1,6 +1,106 @@
 use super::*;
 
 impl DawApp {
+    fn draw_record_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: u64,
+        map: daw_engine::InputChannelMap,
+        ui_time: f64,
+    ) {
+        let track = self.project.track(id).unwrap();
+        let last = track.audio_clips.last().map(|c| c.start_tick);
+        let ready = track.armed && track.accepts_clips();
+        let monitoring = self.recording.monitor_routes.contains(&(id, map));
+        let checking = ui.scope_id().with(("check_input", id, map.label()));
+        let mut check = ui.data(|d| d.get_temp::<bool>(checking).unwrap_or_default());
+        let active = self.is_recording();
+        let busy = self.recording.is_finalizing();
+        let invalid = self
+            .recording
+            .live_input
+            .as_ref()
+            .is_some_and(|input| !map.available_on(input.capture_channels()));
+        ui.label(theme::heading(&format!(
+            "{} · {} · {}",
+            track.name,
+            self.recording
+                .input_device
+                .as_deref()
+                .unwrap_or("Default input"),
+            map.label()
+        )));
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    !active && !busy,
+                    egui::Button::new(if check { "Stop check" } else { "Check input" }),
+                )
+                .clicked()
+            {
+                check = !check;
+                self.recording.input_failure = None;
+            }
+            if self.recording.input_failure.is_some() || active || self.layout.show_audio_settings {
+                check = false;
+            }
+            ui.data_mut(|d| d.insert_temp(checking, check));
+            if check {
+                self.recording.panel_meter = Some(map);
+            }
+            if check || monitoring || active {
+                ui.add(
+                    egui::ProgressBar::new(self.recording.input_level.clamp(0., 1.))
+                        .desired_width(120.),
+                );
+            }
+            ui.label(if monitoring {
+                "Monitoring on"
+            } else {
+                "Monitoring off"
+            });
+            if ui.button("Input settings").clicked() {
+                self.layout.show_audio_settings = true;
+            }
+        });
+        if busy {
+            ui.label("Finalizing recording…");
+        } else if !ready {
+            ui.label("Arm this track to record.");
+        } else if invalid || self.recording.input_failure.is_some() {
+            ui.label("Input unavailable. Check the device and channel in Input settings.");
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    active || (ready && !busy && !invalid),
+                    theme::Button::primary(if active {
+                        "Stop recording"
+                    } else {
+                        "Record (R)"
+                    }),
+                )
+                .clicked()
+            {
+                self.run_command(CommandId::Record, ui.ctx(), ui_time);
+            }
+            if let Some(tick) = last
+                && !active
+                && !busy
+                && ui.button("Play last take").clicked()
+            {
+                self.transport.issue_seek_tick(
+                    tick,
+                    &mut self.project.transport,
+                    self.audio.engine.as_mut().map(|ch| &mut ch.cmd_tx),
+                );
+                if !self.project.transport.playing {
+                    self.run_command(CommandId::Play, ui.ctx(), ui_time);
+                }
+            }
+        });
+    }
+
     /// Tabs for the pane under the arrangement: the clip editor or the selected
     /// track's devices, with the track or clip they show beside them.
     fn draw_pane_tabs(&mut self, ui: &mut egui::Ui) {
@@ -405,6 +505,8 @@ impl DawApp {
                         if audio_clips_dirty {
                             self.undo.queue_sync(edit::Sync::AUDIO);
                         }
+                    } else if self.selected_clip.is_none() && let Some(track)= self.selected_track_id.and_then(|id|self.project.track(id)) && let Some(map)=crate::recording::audio_map(track.input_source) {
+self.draw_record_panel(ui,track.id,map,ui_time);
                     } else if self.selected_clip.is_none() {
                         ui.vertical_centered(|ui| {
                             ui.add_space(12.0);

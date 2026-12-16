@@ -172,6 +172,8 @@ impl DawApp {
                 });
             });
             ui.add_space(18.0);
+egui::ScrollArea::vertical().max_height((screen.height()-165.).max(100.)).show(ui, |ui|{
+let width=ui.available_width().min(width);
             let side = if width >= 820.0 { 280.0 } else { 0.0 };
             let gap = 14.0;
             let grid_w = width - side - if side > 0.0 { 24.0 } else { 0.0 };
@@ -272,8 +274,9 @@ impl DawApp {
                     });
                 }
             });
+});
             ui.separator();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new("New here?").color(palette::TEXT_MUTED));
                 if ui.link("Open the demo song").clicked() {
                     choice = Some(Choice::Demo);

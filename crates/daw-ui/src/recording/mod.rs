@@ -576,7 +576,8 @@ pub(crate) struct RecordingState {
     pub(crate) input_testing: bool,
     /// Hear the input through the armed track (not saved: it can feed back on speakers).
     pub(crate) monitor_audio: bool,
-    monitor_routes: Vec<(u64, daw_engine::InputChannelMap)>,
+    pub(crate) panel_meter: Option<daw_engine::InputChannelMap>,
+    pub(crate) monitor_routes: Vec<(u64, daw_engine::InputChannelMap)>,
     /// Smoothed input peak for the status-bar meter.
     pub(crate) input_level: f32,
     pub(crate) available_inputs: Vec<daw_engine::OutputDeviceInfo>,
@@ -627,6 +628,7 @@ impl RecordingState {
             live_input: None,
             input_testing: false,
             monitor_audio: false,
+            panel_meter: None,
             monitor_routes: Vec::new(),
             input_level: 0.0,
             available_inputs: Vec::new(),

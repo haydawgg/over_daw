@@ -419,7 +419,15 @@ impl DawApp {
                 self.set_status("Opened the OverDAW demo", false, ui_time);
             }
             ProjectAction::Starter(starter) => {
-                self.replace_project(starter.project(), None, false, ui_time);
+                let mut project = starter.project();
+                if matches!(starter, crate::demo::Starter::Record)
+                    && let Some(track) = project.tracks.iter_mut().find(|t| t.armed)
+                {
+                    track.input_source =
+                        crate::recording::audio_source(self.recording.input_channel_map);
+                    track.monitor_input = false;
+                }
+                self.replace_project(project, None, false, ui_time);
                 self.set_status(format!("Started: {}", starter.title()), false, ui_time);
             }
             ProjectAction::Open(path) => match Project::load_from_file_with_report(&path) {
@@ -2949,6 +2957,15 @@ pub(crate) fn check_destination(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn record_starter_respects_tested_input() {
+        let mut app = DawApp::new();
+        app.recording.input_channel_map = daw_engine::InputChannelMap::Mono(1);
+        app.apply_project_action(ProjectAction::Starter(crate::demo::Starter::Record), 0.);
+        let t = app.project.tracks.iter().find(|t| t.armed).unwrap();
+        assert_eq!(t.input_source, daw_core::TrackInputSource::AudioMono(1));
+        assert!(!t.monitor_input);
+    }
     use super::*;
 
     #[test]
