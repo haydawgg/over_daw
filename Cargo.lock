@@ -1203,21 +1203,16 @@ dependencies = [
  "cpal",
  "daw-core",
  "daw-plugins",
- "directories",
  "flacenc",
  "hound",
  "memmap2",
  "midir",
- "ort",
  "plughost",
  "plughost-helper",
  "rtrb",
- "rustfft",
  "serde",
- "sha2",
  "symphonia",
  "tempfile",
- "ureq 2.12.1",
 ]
 
 [[package]]
@@ -1232,12 +1227,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "daw-transcribe"
+version = "0.1.0"
+dependencies = [
+ "daw-core",
+ "daw-engine",
+ "daw-plugins",
+ "directories",
+ "hound",
+ "memmap2",
+ "ort",
+ "rustfft",
+ "sha2",
+ "symphonia",
+ "tempfile",
+ "ureq 2.12.1",
+]
+
+[[package]]
 name = "daw-ui"
 version = "0.1.0"
 dependencies = [
  "daw-core",
  "daw-engine",
  "daw-plugins",
+ "daw-transcribe",
  "eframe",
  "egui",
  "hound",

@@ -628,7 +628,8 @@ fn sanitize_sample(sample: f32) -> f32 {
     }
 }
 
-pub(crate) fn compute_waveform_peaks(left: &[f32], right: &[f32]) -> Vec<(f32, f32)> {
+/// Min/max waveform overview peaks for a decoded stereo buffer.
+pub fn compute_waveform_peaks(left: &[f32], right: &[f32]) -> Vec<(f32, f32)> {
     let total_frames = left.len().min(right.len());
     if total_frames == 0 {
         return Vec::new();

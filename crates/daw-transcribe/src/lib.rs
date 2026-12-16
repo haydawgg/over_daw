@@ -1,3 +1,8 @@
+//! Audio-to-MIDI for OverDAW: decoding and downloading sources, stem
+//! separation, melodic and drum transcription, and importing the result into
+//! a project. Split out of `daw-engine` so the real-time engine builds
+//! without the ML, download and hashing dependencies.
+
 pub mod drum_kit;
 mod expression;
 pub mod ingest;
@@ -19,7 +24,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use daw_core::{ClapPluginConfig, LoopRegion, MidiControlKind, Project, clamp_bpm};
 
 pub use drum_kit::{ExtractedDrumKit, extract_song_drum_kit};
-pub use ingest::{AudioSource, DownloadedAudio};
+pub use ingest::{
+    AudioSource, DownloadedAudio, decode_local_file, prepare_for_separation,
+    prepare_for_transcription,
+};
 pub use musical::{KeyEstimate, cleanup_melodic_notes, detect_key, extract_tempo_points};
 pub use profile::{InstrumentRole, StemProfile, configure_track_for_role};
 pub use soundfont::{
@@ -794,7 +802,7 @@ pub fn adopt_import_media(
             let blob = &kit.plugin_config.state_blob;
             let id = kit.plugin_config.plugin_id.clone();
             let mut mapping: Vec<(String, String)> = Vec::new();
-            for staged in crate::sample_refs::sample_ref_paths(&id, blob) {
+            for staged in daw_engine::sample_refs::sample_ref_paths(&id, blob) {
                 if mapping.iter().any(|(from, _)| *from == staged) {
                     continue;
                 }
@@ -817,7 +825,7 @@ pub fn adopt_import_media(
             }
             if !mapping.is_empty()
                 && let Some(remapped) =
-                    crate::sample_refs::remap_sample_ref_paths(&id, blob, |path| {
+                    daw_engine::sample_refs::remap_sample_ref_paths(&id, blob, |path| {
                         mapping
                             .iter()
                             .find(|(from, _)| from == path)
@@ -1216,15 +1224,15 @@ mod tests {
         let pad = kit_dir.join("01-Kick.wav");
         std::fs::write(&pad, b"kick").unwrap();
         let blob = daw_plugins::preset_state(daw_plugins::DRUM_RACK_ID, &[]).unwrap();
-        let blob = crate::sample_refs::set_pad_sample_ref(
+        let blob = daw_engine::sample_refs::set_pad_sample_ref(
             &blob,
             0,
             &daw_plugins::DrumPadMeta::default(),
-            crate::sample_refs::SampleRef::whole(pad.to_string_lossy()),
+            daw_engine::sample_refs::SampleRef::whole(pad.to_string_lossy()),
         );
         result.stems[0].extracted_drum_kit = Some(ExtractedDrumKit {
             plugin_config: daw_core::ClapPluginConfig {
-                bundle_path: crate::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+                bundle_path: daw_engine::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
                 plugin_id: daw_plugins::DRUM_RACK_ID.to_owned(),
                 plugin_name: "Sampled Kit (1 pads)".to_owned(),
                 state_blob: blob.into(),
@@ -1268,7 +1276,7 @@ mod tests {
         assert!(kept.starts_with(&media));
         // The kit's samples are project media too.
         let kit = adopted.stems[0].extracted_drum_kit.as_ref().unwrap();
-        let pads = crate::sample_refs::sample_ref_paths(
+        let pads = daw_engine::sample_refs::sample_ref_paths(
             daw_plugins::DRUM_RACK_ID,
             &kit.plugin_config.state_blob,
         );

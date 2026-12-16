@@ -686,7 +686,7 @@ impl DawApp {
             SplitIntoStems | ExtractGuitar | SliceToDrumRack => self.start_clip_tracks(id, time),
             ConsolidateClip => self.consolidate_clip(time),
             TranscribeClip | TranscribeDrums => {
-                use daw_engine::audio_to_midi::StemKind;
+                use daw_transcribe::StemKind;
                 self.transcribe_clip(
                     if id == TranscribeDrums {
                         StemKind::Drums

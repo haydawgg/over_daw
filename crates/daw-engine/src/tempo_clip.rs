@@ -27,7 +27,7 @@ pub struct TempoClipRender {
 }
 
 /// Direct schedule rate when a cycle needs no offline render.
-pub(crate) fn direct_rate(
+pub fn direct_rate(
     clip: &AudioClip,
     tempo: &TempoMap,
     start_tick: u64,
@@ -70,7 +70,7 @@ impl TempoClipRender {
     /// `[iter_start_tick, iter_end_tick)`, stretched against the tempo map
     /// spans inside that exact window. Returns `None` when the window
     /// plays at natural rate (no stretch needed).
-    pub(crate) fn for_cycle(
+    pub fn for_cycle(
         clip: &AudioClip,
         tempo: &TempoMap,
         source: &Arc<DecodedAudio>,

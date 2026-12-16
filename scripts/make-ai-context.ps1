@@ -251,18 +251,18 @@ $Groups = @(
     @{
         Group = 'B5'
         Base  = 'B5-DAW-ENGINE-AUDIO-TO-MIDI'
-        Title = 'daw-engine: stem separation and transcription'
+        Title = 'daw-transcribe: stem separation and transcription'
         Files = @(
-            'crates/daw-engine/src/audio_to_midi/mod.rs'
-            'crates/daw-engine/src/audio_to_midi/ingest.rs'
-            'crates/daw-engine/src/audio_to_midi/worker.rs'
-            'crates/daw-engine/src/audio_to_midi/stems.rs'
-            'crates/daw-engine/src/audio_to_midi/transcribe.rs'
-            'crates/daw-engine/src/audio_to_midi/multi_instrument.rs'
-            'crates/daw-engine/src/audio_to_midi/drum_kit.rs'
-            'crates/daw-engine/src/audio_to_midi/musical.rs'
-            'crates/daw-engine/src/audio_to_midi/profile.rs'
-            'crates/daw-engine/src/audio_to_midi/soundfont.rs'
+            'crates/daw-transcribe/src/lib.rs'
+            'crates/daw-transcribe/src/ingest.rs'
+            'crates/daw-transcribe/src/worker.rs'
+            'crates/daw-transcribe/src/stems.rs'
+            'crates/daw-transcribe/src/transcribe.rs'
+            'crates/daw-transcribe/src/multi_instrument.rs'
+            'crates/daw-transcribe/src/drum_kit.rs'
+            'crates/daw-transcribe/src/musical.rs'
+            'crates/daw-transcribe/src/profile.rs'
+            'crates/daw-transcribe/src/soundfont.rs'
         )
     }
     @{

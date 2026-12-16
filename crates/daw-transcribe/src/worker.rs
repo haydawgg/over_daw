@@ -206,7 +206,7 @@ fn save_stem_audio(
         interleaved.push(l);
         interleaved.push(r);
     }
-    crate::audio_input::write_recording_wav(&path, audio.sample_rate, &interleaved)
+    daw_engine::audio_input::write_recording_wav(&path, audio.sample_rate, &interleaved)
         .map_err(|err| format!("could not write {}: {err}", path.display()))?;
     Ok(Some(path))
 }
@@ -898,9 +898,9 @@ pub fn apply_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio_to_midi::ingest::decode_local_file;
-    use crate::audio_to_midi::stems::{Stem, StemSeparator};
-    use crate::audio_to_midi::transcribe::SpectralMelodicTranscriber;
+    use crate::ingest::decode_local_file;
+    use crate::stems::{Stem, StemSeparator};
+    use crate::transcribe::SpectralMelodicTranscriber;
     use std::f32::consts::TAU;
     use std::path::PathBuf;
 
@@ -912,7 +912,7 @@ mod tests {
         }
         fn separate(
             &self,
-            audio: &crate::audio_to_midi::AudioBuffer,
+            audio: &crate::AudioBuffer,
             enabled: &[StemKind],
             _cancel: &AtomicBool,
             progress: &dyn Fn(f32),
@@ -935,7 +935,7 @@ mod tests {
         }
         fn separate(
             &self,
-            _audio: &crate::audio_to_midi::AudioBuffer,
+            _audio: &crate::AudioBuffer,
             _enabled: &[StemKind],
             _cancel: &AtomicBool,
             _progress: &dyn Fn(f32),
@@ -997,7 +997,7 @@ mod tests {
 
     #[test]
     fn only_separated_imports_check_sustain_fragments_against_the_mix() {
-        use crate::audio_to_midi::TranscribedNote;
+        use crate::TranscribedNote;
 
         struct Fragmented;
         impl MelodicTranscriber for Fragmented {
@@ -1206,7 +1206,7 @@ mod tests {
         );
         // And applying it builds tracks/clips at bar 1.
         let mut project = daw_core::Project::demo_4bar();
-        let tracks = crate::audio_to_midi::apply_import_result(&mut project, &result, true, false);
+        let tracks = crate::apply_import_result(&mut project, &result, true, false);
         assert_eq!(tracks.len(), result.stems.len());
         for track_id in &tracks {
             let track = project.track(*track_id).unwrap();
@@ -1286,10 +1286,7 @@ mod tests {
             &tx,
         )
         .unwrap_err();
-        assert!(matches!(
-            err,
-            crate::audio_to_midi::AudioToMidiError::Cancelled
-        ));
+        assert!(matches!(err, crate::AudioToMidiError::Cancelled));
 
         // Separator failure surfaces as that error, not a panic/empty result.
         let cancel = AtomicBool::new(false);
@@ -1340,7 +1337,7 @@ mod tests {
         }
         let result = ready.expect("worker reported Ready");
         assert_eq!(result.stems[0].kind, StemKind::Other);
-        let _: &crate::audio_to_midi::transcribe::TranscribedNote = result.stems[0]
+        let _: &crate::transcribe::TranscribedNote = result.stems[0]
             .notes
             .first()
             .expect("at least one transcribed note");

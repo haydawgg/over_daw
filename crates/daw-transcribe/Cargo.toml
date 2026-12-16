@@ -1,0 +1,37 @@
+[package]
+name = "daw-transcribe"
+description = "Audio-to-MIDI for OverDAW: stem separation, transcription and import."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# The pure-Rust DSP fallbacks (stem split, spectral transcription, drum
+# detection) always work; `onnx` additionally enables ONNX Runtime inference
+# (HTDemucs stems + Spotify Basic Pitch) with on-first-use model downloads
+# into the user cache directory.
+onnx = ["dep:ort", "dep:rustfft"]
+cuda = ["onnx", "ort/cuda"]
+directml = ["onnx", "ort/directml"]
+coreml = ["onnx", "ort/coreml"]
+rocm = ["onnx", "ort/rocm"]
+migraphx = ["onnx", "ort/migraphx"]
+
+[dependencies]
+daw-core.workspace = true
+daw-engine.workspace = true
+daw-plugins.workspace = true
+directories.workspace = true
+hound.workspace = true
+memmap2.workspace = true
+sha2.workspace = true
+symphonia.workspace = true
+tempfile.workspace = true
+ureq.workspace = true
+ort = { version = "2.0.0-rc.15", optional = true }
+rustfft = { version = "6.4", optional = true }
+
+[lints.clippy]
+unwrap_used = "warn"

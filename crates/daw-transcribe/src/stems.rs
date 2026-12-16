@@ -790,8 +790,7 @@ pub(super) mod onnx_impl {
     /// The process-wide ONNX Runtime environment. ONNX Runtime permits only
     /// one environment per process, so sessions for HTDemucs and Basic Pitch
     /// must share it; creating a second one makes every later session fail.
-    pub(in crate::audio_to_midi) fn ort_environment()
-    -> Result<&'static ort::environment::Environment> {
+    pub(crate) fn ort_environment() -> Result<&'static ort::environment::Environment> {
         static ENV: OnceLock<std::result::Result<ort::environment::Environment, String>> =
             OnceLock::new();
         ENV.get_or_init(|| {
@@ -1611,16 +1610,16 @@ mod tests {
         // Audit #8: these three downloads were unverified.
         let cases = [
             (
-                crate::audio_to_midi::transcribe::OAF_DRUMS_MODEL_FILE,
-                crate::audio_to_midi::transcribe::OAF_DRUMS_MODEL_SHA256,
+                crate::transcribe::OAF_DRUMS_MODEL_FILE,
+                crate::transcribe::OAF_DRUMS_MODEL_SHA256,
             ),
             (
-                crate::audio_to_midi::multi_instrument::MUSCRIPTOR_COND_FILE,
-                crate::audio_to_midi::multi_instrument::MUSCRIPTOR_COND_SHA256,
+                crate::multi_instrument::MUSCRIPTOR_COND_FILE,
+                crate::multi_instrument::MUSCRIPTOR_COND_SHA256,
             ),
             (
-                crate::audio_to_midi::multi_instrument::MUSCRIPTOR_LM_FILE,
-                crate::audio_to_midi::multi_instrument::MUSCRIPTOR_LM_SHA256,
+                crate::multi_instrument::MUSCRIPTOR_LM_FILE,
+                crate::multi_instrument::MUSCRIPTOR_LM_SHA256,
             ),
         ];
         for (file, sha) in cases {

@@ -2,12 +2,12 @@ use std::sync::atomic::AtomicBool;
 
 use daw_core::{MidiControlKind, PPQ, clamp_bpm, snap_tick};
 
-use crate::fft::fft_magnitudes;
+use daw_engine::fft::fft_magnitudes;
 
 use super::{AudioBuffer, Result, StemKind, check_cancelled, msg};
 
 #[cfg(feature = "onnx")]
-use crate::audio_to_midi::stems::ensure_model;
+use crate::stems::ensure_model;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TranscribedNote {

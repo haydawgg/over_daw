@@ -3,12 +3,12 @@
 use super::*;
 use crate::{CommandId, SelectedClip, edit::Sync, recording::reserve_render_path};
 use daw_core::{AudioClip, DecodedAudio, TempoMap};
-use daw_engine::audio_to_midi::{
+use daw_engine::sample_refs::{SampleRef, set_pad_sample_ref};
+use daw_transcribe::{
     check_cancelled, ingest,
     review::{clip_audio, into_decoded_stereo},
     stems::{LocalOnnxSeparator, StemSeparator},
 };
-use daw_engine::sample_refs::{SampleRef, set_pad_sample_ref};
 use std::sync::mpsc::{self, TryRecvError};
 use tempfile::TempPath;
 
@@ -89,7 +89,7 @@ impl Target {
             return Err("Guitar extraction requires an ONNX build".into());
             #[cfg(feature = "onnx")]
             {
-                let guitar = daw_engine::audio_to_midi::stems_guitar::extract_guitar(&mix, cancel)
+                let guitar = daw_transcribe::stems_guitar::extract_guitar(&mix, cancel)
                     .map_err(|e| e.to_string())?;
                 drop(mix);
                 check_cancelled(cancel).map_err(|e| e.to_string())?;

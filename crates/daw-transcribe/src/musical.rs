@@ -772,7 +772,7 @@ pub fn extract_tempo_points(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio_to_midi::profile::{InstrumentRole, StemProfile};
+    use crate::profile::{InstrumentRole, StemProfile};
 
     fn note(pitch: u8, velocity: u8, start: f64, end: f64) -> TranscribedNote {
         TranscribedNote {

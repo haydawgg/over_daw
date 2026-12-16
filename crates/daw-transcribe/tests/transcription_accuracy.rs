@@ -23,11 +23,11 @@
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use daw_engine::audio_to_midi::transcribe::{
+use daw_transcribe::transcribe::{
     SpectralMelodicTranscriber, TranscriptionConfig, estimate_tempo_and_phase,
     local_melodic_transcriber_box, transcribe_drums, transcribe_stem_detailed,
 };
-use daw_engine::audio_to_midi::{AudioBuffer, StemKind, TranscribedNote};
+use daw_transcribe::{AudioBuffer, StemKind, TranscribedNote};
 
 const SR: u32 = 22_050;
 const ONSET_TOL: f64 = 0.05;
@@ -236,7 +236,7 @@ fn report(name: &str, s: &Score, secs: f64, audio_secs: f64) {
 
 fn melodic(kind: StemKind, notes: &[RefNote], seconds: f64, harmonics: usize) -> (Score, f64) {
     let audio = render_tonal(notes, seconds, harmonics);
-    let audio = daw_engine::audio_to_midi::ingest::prepare_for_transcription(&audio).unwrap();
+    let audio = daw_transcribe::ingest::prepare_for_transcription(&audio).unwrap();
     let started = Instant::now();
     let output = transcribe_stem_detailed(
         kind,
@@ -350,7 +350,7 @@ fn register_strum_and_close_intervals() {
 #[test]
 #[cfg(not(feature = "onnx"))]
 fn mixed_song_import_preserves_isolated_review_sources() {
-    use daw_engine::{AudioSource, TranscriptionMode};
+    use daw_transcribe::{AudioSource, TranscriptionMode};
     let dir = tempfile::tempdir().unwrap();
     let notes = melody(64, 8);
     let mut song = render_tonal(&notes, 4.5, 4);
@@ -400,7 +400,7 @@ fn drum_isolation_and_simultaneous_hits() {
             })
             .collect();
         let input = render_drums(&hits, 4.5);
-        let mix = daw_engine::audio_to_midi::ingest::prepare_for_separation(&input).unwrap();
+        let mix = daw_transcribe::ingest::prepare_for_separation(&input).unwrap();
         for audio in [&input, &mix] {
             let notes =
                 transcribe_drums(audio, &Default::default(), &AtomicBool::new(false), &|_| {})
@@ -510,7 +510,7 @@ fn drum_pattern_and_tempo() {
 #[test]
 #[ignore = "requires a local paired recording"]
 fn paired_recording() {
-    use daw_engine::audio_to_midi::{AudioSource, TranscriptionMode, ingest};
+    use daw_transcribe::{AudioSource, TranscriptionMode, ingest};
     let cancel = AtomicBool::new(false);
     let source = AudioSource::File(std::env::var_os("OVERDAW_AUDIO").unwrap().into());
     let audio = ingest::load_audio(&source, &cancel, &|_| {}).unwrap();
@@ -562,7 +562,7 @@ fn paired_recording() {
         started.elapsed().as_secs_f64(),
         audio.duration_secs(),
     );
-    use daw_engine::audio_to_midi::{
+    use daw_transcribe::{
         PipelineConfig, SeparatorBackend,
         worker::{PipelineProgress, Quality, spawn_pipeline_with_quality},
     };
@@ -671,10 +671,10 @@ fn sustain_extend(notes: &mut [RefNote], mut pedal: Vec<(f64, bool)>, limit: f64
 }
 
 fn import_file(
-    source: daw_engine::AudioSource,
-    mode: daw_engine::TranscriptionMode,
-) -> daw_engine::ImportResult {
-    use daw_engine::audio_to_midi::{
+    source: daw_transcribe::AudioSource,
+    mode: daw_transcribe::TranscriptionMode,
+) -> daw_transcribe::ImportResult {
+    use daw_transcribe::{
         PipelineConfig, SeparatorBackend, stems::LocalOnnxSeparator, worker::run_pipeline,
     };
     let config = PipelineConfig {
@@ -741,7 +741,7 @@ fn write_wav(path: &std::path::Path, audio: &AudioBuffer) {
 #[test]
 #[cfg_attr(feature = "onnx", ignore = "requires Basic Pitch weights")]
 fn isolated_file_import() {
-    use daw_engine::{AudioSource, TranscriptionMode};
+    use daw_transcribe::{AudioSource, TranscriptionMode};
     let dir = tempfile::tempdir().unwrap();
     for (kind, refs, seconds, harmonics) in [
         (StemKind::Other, melody(64, 14), 7.5, 4),
@@ -776,7 +776,7 @@ fn isolated_file_import() {
 #[test]
 #[ignore = "requires HTDemucs, Basic Pitch and OaF weights"]
 fn neural_import() {
-    use daw_engine::{AudioSource, TranscriptionMode};
+    use daw_transcribe::{AudioSource, TranscriptionMode};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("lead.wav");
     let refs = melody(64, 14);
@@ -965,7 +965,7 @@ fn read_reference(path: &std::path::Path, limit: f64) -> Reference {
 #[test]
 #[ignore = "requires a local labelled recording"]
 fn labelled_recording() {
-    use daw_engine::audio_to_midi::{AudioSource, TranscriptionMode, ingest};
+    use daw_transcribe::{AudioSource, TranscriptionMode, ingest};
     let audio_path: std::path::PathBuf = std::env::var_os("OVERDAW_AUDIO").unwrap().into();
     let source = AudioSource::File(audio_path.clone());
     let audio = ingest::load_audio(&source, &AtomicBool::new(false), &|_| {}).unwrap();
@@ -999,7 +999,7 @@ fn labelled_recording() {
     let started = Instant::now();
     let result = import_file(source.clone(), mode);
     if std::env::var_os("OVERDAW_COMPARE").is_some() {
-        use daw_engine::audio_to_midi::{
+        use daw_transcribe::{
             PipelineConfig, SeparatorBackend,
             worker::{PipelineProgress, Quality, spawn_pipeline_with_quality},
         };
@@ -1212,13 +1212,10 @@ fn labelled_recording() {
 #[test]
 #[ignore = "Long-running file pipeline stress test"]
 fn long_performance() {
-    use daw_engine::{
-        AudioSource, TranscriptionMode,
-        audio_to_midi::{
-            PipelineConfig, SeparatorBackend,
-            review::Samples,
-            worker::{PipelineProgress, Quality, spawn_pipeline_with_quality},
-        },
+    use daw_transcribe::{
+        AudioSource, PipelineConfig, SeparatorBackend, TranscriptionMode,
+        review::Samples,
+        worker::{PipelineProgress, Quality, spawn_pipeline_with_quality},
     };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("long.wav");

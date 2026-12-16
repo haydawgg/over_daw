@@ -48,7 +48,7 @@ jobs:
       # at runtime, never by the build, and no ONNX test runs.
       - name: Check the ONNX audio-to-MIDI backends
         run: |
-          cargo clippy -p daw-engine --features onnx --all-targets -- -D warnings
+          cargo clippy -p daw-transcribe --features onnx --all-targets -- -D warnings
           cargo check -p daw-ui --features onnx
       # NOTE: no `cargo check --workspace --all-features` here: it would
       # also enable `realtime-dbus` (system dbus headers not installed

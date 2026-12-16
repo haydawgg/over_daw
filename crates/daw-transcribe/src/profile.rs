@@ -1,9 +1,9 @@
 use daw_core::{AdsrParams, ClapPluginConfig, FilterParams, SynthPatch, Track, Waveform};
 use daw_plugins::Kernel as _;
 
-use crate::clap_host::BUILTIN_BUNDLE_PATH;
-use crate::fft::fft_magnitudes;
-use crate::loudness::LoudnessMeter;
+use daw_engine::clap_host::BUILTIN_BUNDLE_PATH;
+use daw_engine::fft::fft_magnitudes;
+use daw_engine::loudness::LoudnessMeter;
 
 use super::{AudioBuffer, StemKind, TranscribedNote};
 

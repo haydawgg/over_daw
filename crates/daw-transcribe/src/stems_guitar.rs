@@ -148,7 +148,7 @@ mod tests {
         assert!(extract_guitar(&empty, &AtomicBool::new(false)).is_err());
         assert!(matches!(
             extract_guitar(&empty, &AtomicBool::new(true)),
-            Err(crate::audio_to_midi::AudioToMidiError::Cancelled)
+            Err(crate::AudioToMidiError::Cancelled)
         ));
     }
 
