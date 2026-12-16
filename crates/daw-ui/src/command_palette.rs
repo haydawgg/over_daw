@@ -412,37 +412,46 @@ fn palette_row(
     response
 }
 
-/// Match tier for `query` against `label` (lower is better, `None` no match):
-/// 0 = label prefix, 1 = word prefix, 2 = subsequence (or empty query).
-fn palette_score(label: &str, query: &str) -> Option<u32> {
-    let label = label.to_lowercase();
-    let query = query.trim().to_lowercase();
+/// Exact commands and aliases outrank prefixes, words and fuzzy matches.
+fn palette_score(entry: &PaletteEntry, query: &str) -> Option<u32> {
     if query.is_empty() {
-        return Some(2);
-    }
-    if label.starts_with(&query) {
         return Some(0);
     }
-    if label
-        .split_whitespace()
-        .any(|word| word.starts_with(&query))
-    {
+    let label = entry.label.to_lowercase();
+    let aliases = match entry.action {
+        PaletteAction::Command(id) => id.aliases(),
+        _ => &[],
+    };
+    if label == query {
+        return Some(0);
+    }
+    if aliases.contains(&query) {
         return Some(1);
     }
-    let mut chars = label.chars();
-    if query.chars().all(|wanted| chars.any(|c| c == wanted)) {
+    if label.starts_with(query) || aliases.iter().any(|a| a.starts_with(query)) {
         return Some(2);
     }
-    None
+    if label.split_whitespace().any(|word| word.starts_with(query)) {
+        return Some(3);
+    }
+    if label.contains(query) {
+        return Some(4);
+    }
+    let mut chars = label.chars();
+    query
+        .chars()
+        .all(|wanted| chars.any(|c| c == wanted))
+        .then_some(5)
 }
 
 /// Entries matching `query`, best tier first, stable within a tier.
 fn rank_palette_entries<'a>(entries: &'a [PaletteEntry], query: &str) -> Vec<&'a PaletteEntry> {
+    let query = query.trim().to_lowercase();
     let mut scored: Vec<(u32, usize, &PaletteEntry)> = entries
         .iter()
         .enumerate()
         .filter_map(|(index, entry)| {
-            palette_score(&entry.label, query).map(|score| (score, index, entry))
+            palette_score(entry, &query).map(|score| (score, index, entry))
         })
         .collect();
     scored.sort_by_key(|(score, index, _)| (*score, *index));
@@ -572,6 +581,30 @@ mod tests {
             shortcut: String::new(),
             enabled: true,
             action: PaletteAction::Command(CommandId::Play),
+        }
+    }
+
+    #[test]
+    fn studio_terms_find_the_first_enabled_action() {
+        let app = DawApp::new();
+        let entries = app.palette_entries(&egui::Context::default());
+        use CommandId::*;
+        for (query, id) in [
+            ("mic", AudioSettings),
+            ("microphone", AudioSettings),
+            ("library", SampleBrowser),
+            ("BPM", SetTempo),
+            ("mp3", ShareMp3),
+            ("render", ExportAudio),
+            ("effects", ShowDevices),
+            ("drums", DrumTrack),
+            ("piano", OpenPiano),
+        ] {
+            let first = rank_palette_entries(&entries, query)
+                .into_iter()
+                .find(|e| e.enabled)
+                .unwrap();
+            assert_eq!(first.action, PaletteAction::Command(id), "{query}");
         }
     }
 

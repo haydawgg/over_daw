@@ -35,6 +35,20 @@ macro_rules! commands {
         pub(crate) enum CommandId { $($id,)+ }
 
         impl CommandId {
+pub(crate) fn aliases(self)->&'static [&'static str]{
+match self {
+Self::AudioSettings=>&["mic","microphone","input","audio setup"],
+Self::SampleBrowser=>&["library","samples"],
+Self::SetTempo=>&["bpm","tempo"],
+Self::ShareMp3=>&["mp3","share mp3"],
+Self::ExportAudio=>&["render","wav","mixdown"],
+Self::ExportStems=>&["separate tracks"],
+Self::DrumTrack=>&["drums"],
+Self::OpenPiano=>&["piano"],
+Self::ShowDevices=>&["effects","fx"],
+_=>&[]
+}
+}
             pub const ALL: &'static [Self] = &[$(Self::$id,)+];
             pub fn code(self) -> &'static str { match self { $(Self::$id => stringify!($id),)+ } }
             pub fn spec(self) -> CommandSpec {
@@ -96,6 +110,11 @@ commands! {
     ClearReference, General, "Clear Reference Audio";
     Studio, General, "Studio · Sections, Folders, Takes and Mix";
     Reliability, General, "Session Reliability";
+    SetTempo, General, "Set Tempo";
+    ShareMp3, General, "Export MP3";
+    OpenPiano, General, "Open Piano Roll";
+    ShowDevices, General, "Show Devices";
+    DrumTrack, General, "Add Drum Track";
     AudioSettings, General, "Audio Settings";
     Shortcuts, General, "Keyboard Shortcuts", plain(Key::F1);
     SampleBrowser, General, "Toggle Sample Browser";
@@ -266,6 +285,8 @@ impl DawApp {
             Redo => self.undo.history.can_redo(),
             ClearRecent => !self.doc.recent.is_empty(),
             ActualSize => (ctx.zoom_factor() - 1.0).abs() > 0.001,
+            SetTempo => !self.is_recording(),
+            DrumTrack => !self.undo.gesture_in_progress && !self.is_recording() && room,
             ScanPlugins => self.clap.scan_rx.is_none(),
             AddTrack | GroupBus => room && !self.undo.gesture_in_progress,
             DuplicateTrack => {
@@ -672,6 +693,19 @@ impl DawApp {
             ClearReference => self.clear_reference(),
             Studio => self.studio.open = !self.studio.open,
             Reliability => self.reliability.open = true,
+            SetTempo => self.transport.focus_tempo = true,
+            OpenPiano => {
+                self.bottom_tab = BottomTab::PianoRoll;
+                self.focus.editor = EditorFocus::PianoRoll;
+            }
+            ShowDevices => self.bottom_tab = BottomTab::Devices,
+            DrumTrack => self.new_drum_track(),
+            ShareMp3 => {
+                self.files
+                    .export
+                    .choose_preset(crate::project_files::ExportPreset::Mp3);
+                self.files.export.open = true;
+            }
             AudioSettings => self.layout.show_audio_settings = true,
             Shortcuts => self.layout.show_shortcuts = !self.layout.show_shortcuts,
             SampleBrowser => {
