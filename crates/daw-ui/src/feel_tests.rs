@@ -14,6 +14,7 @@ struct Window {
     frame: eframe::Frame,
     screen: egui::Rect,
     time: f64,
+    focused_label: Option<String>,
     nodes: Vec<(String, Role, egui::Rect)>,
 }
 
@@ -31,6 +32,7 @@ impl Window {
             app,
             screen: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height)),
             time: 0.0,
+            focused_label: None,
             nodes: Vec::new(),
         };
         for _ in 0..4 {
@@ -54,6 +56,19 @@ impl Window {
             |ui| eframe::App::ui(app, ui, frame),
         );
         output.textures_delta.clear();
+        self.focused_label = output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .and_then(|update| {
+                update
+                    .nodes
+                    .iter()
+                    .find(|(id, _)| *id == update.focus)?
+                    .1
+                    .label()
+                    .map(str::to_owned)
+            });
         self.nodes = output
             .platform_output
             .accesskit_update
@@ -291,4 +306,75 @@ fn a_command_that_opens_the_piano_roll_from_the_mixer_keeps_its_focus() {
     window.view(false);
     window.settle();
     assert_eq!(window.app.focus.editor, crate::EditorFocus::Timeline);
+}
+
+#[test]
+fn zoomed_start_keeps_open_and_recent_reachable_without_moving_targets() {
+    // 960 x 540 minimum viewport at 100%, 125%, 150% and 200% interface scale.
+    for (w, h) in [(960., 540.), (768., 432.), (640., 360.), (480., 270.)] {
+        let mut window = Window::new(w, h);
+        window.app.layout.show_start = true;
+        window.app.doc.dirty = true;
+        let path = std::path::PathBuf::from("Sessions/B/Lanterns.overdaw.json");
+        window.app.doc.recent = vec![path.clone(), "Sessions/A/Lanterns.overdaw.json".into()];
+        window.settle();
+        let open = window.find("Open…");
+        assert!(window.screen.contains_rect(open));
+        if w < 900. {
+            let recent = window
+                .nodes
+                .iter()
+                .find(|(text, role, _)| *role == Role::RadioButton && text == "Recent")
+                .expect("Recent tab")
+                .2;
+            assert!(window.screen.contains_rect(recent));
+            window.click_at(recent.center());
+            window.settle();
+            assert_eq!(open, window.find("Open…"), "{w}: Open moved");
+        }
+        let row = window.find("Open Lanterns · Sessions/B/Lanterns.overdaw.json");
+        assert!(window.screen.contains_rect(row));
+        assert!(row.width() >= 250.0);
+        // Clicking the folder line, not the title, still opens the right file
+        // and must never bypass the unsaved-work guard.
+        window.click_at(row.right_bottom() - egui::vec2(24.0, 12.0));
+        assert!(!window.app.layout.show_start);
+        assert!(
+            matches!(&window.app.files.pending_action, Some(crate::project_files::ProjectAction::Open(p)) if p == &path)
+        );
+    }
+}
+
+#[test]
+fn recent_projects_can_be_opened_by_keyboard_at_high_zoom() {
+    let mut window = Window::new(480.0, 270.0);
+    window.app.layout.show_start = true;
+    window.app.doc.dirty = true;
+    window.app.doc.recent = (1..=6)
+        .map(|n| format!("Take{n}.overdaw.json").into())
+        .collect();
+    window.settle();
+    for label in ["Recent", "Open Take6 · Take6.overdaw.json"] {
+        let mut reached = false;
+        for _ in 0..16 {
+            window.step(key_stroke(egui::Key::Tab));
+            window.step(vec![]);
+            if window.focused_label.as_deref() == Some(label) {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "Tab did not reach {label}");
+        window.settle();
+        if label.starts_with("Open") {
+            assert!(
+                window.screen.contains_rect(window.find(label)),
+                "Tab must scroll the bottom row into view"
+            );
+        }
+        window.step(key_stroke(egui::Key::Enter));
+        window.step(vec![]);
+    }
+    assert!(matches!(&window.app.files.pending_action,
+        Some(crate::project_files::ProjectAction::Open(p)) if p == std::path::Path::new("Take6.overdaw.json")));
 }
