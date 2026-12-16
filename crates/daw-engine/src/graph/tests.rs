@@ -1545,6 +1545,70 @@ fn stopping_playback_releases_hardware_midi_out() {
 }
 
 #[test]
+fn sequence_edit_releases_only_removed_hardware_notes_without_allocating() {
+    for prepared in [true, false] {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.tracks[0].clips.clear();
+        let clip = project.add_clip(track, "Drone", 0, 15_360).unwrap();
+        let removed = project
+            .add_note_with_channel(track, clip, 48, 110, 0, 3_840, Some(5))
+            .unwrap();
+        // Same pitch, different channel, plus a live voice.
+        project.add_note(track, clip, 48, 120, 0, 3_840).unwrap();
+        let (mut engine, mut channels) = AudioEngine::from_project_live(48_000, &project);
+        for command in [
+            Command::SetTrackMidiOutput {
+                track_id: track,
+                port_index: Some(3),
+                channel: 2,
+            },
+            Command::SetPlaying(true),
+            Command::NoteOn {
+                track_id: track,
+                pitch: 72,
+                velocity: 100,
+            },
+        ] {
+            channels.cmd_tx.push(command).unwrap();
+        }
+        let mut buffer = [0.0_f32; 512 * 2];
+        engine.render_interleaved_f32(&mut buffer, 2);
+        let on = drain_midi_out_packets(&mut channels);
+        assert!(on.contains(&(3, [0x95, 48, 110], 3)));
+        assert!(on.contains(&(3, [0x92, 48, 120], 3)));
+        assert!(on.contains(&(3, [0x92, 72, 100], 3)));
+        assert_eq!(project.delete_notes(track, clip, &[removed]), 1);
+        for expected in [vec![(3, [0x85, 48, 0], 3)], vec![]] {
+            let seq = project.compile_sequence();
+            let cmd = if prepared {
+                Command::SwapPreparedSequence(Box::new(daw_core::PreparedSequence::new(seq)))
+            } else {
+                Command::SwapSequence(Box::new(seq))
+            };
+            channels.cmd_tx.push(cmd).unwrap();
+            assert_no_alloc(|| engine.render_interleaved_f32(&mut buffer, 2));
+            assert_eq!(drain_midi_out_packets(&mut channels), expected);
+        }
+        // Re-routing must release the remaining sequenced voice on its
+        // previous port. Do not send its note-off to the new instrument.
+        channels
+            .cmd_tx
+            .push(Command::SetTrackMidiOutput {
+                track_id: track,
+                port_index: Some(1),
+                channel: 4,
+            })
+            .unwrap();
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut buffer, 2));
+        assert_eq!(
+            drain_midi_out_packets(&mut channels),
+            vec![(3, [0x82, 48, 0], 3)]
+        );
+    }
+}
+
+#[test]
 fn seeking_releases_sequenced_hardware_notes_but_not_held_live_keys() {
     let mut project = Project::demo_4bar();
     let track = project.tracks[0].id;

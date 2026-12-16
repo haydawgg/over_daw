@@ -90,7 +90,13 @@ impl NoteSink for TrackMixer {
             slot.synth
                 .note_on_channel(pitch, velocity, source, note_id, channel);
         }
-        self.queue_source_midi_out(track_id, channel, 0x90, pitch, velocity.max(1), source);
+        self.queue_tracked_midi_out(
+            track_id,
+            channel,
+            [0x90, pitch, velocity.max(1)],
+            source,
+            note_id,
+        );
     }
 
     fn note_off(
@@ -303,6 +309,7 @@ impl NoteSink for TrackMixer {
             }
         }
         self.clap_rack.release_sequencer_notes_except(&mut keep);
+        self.release_edited_hardware_notes(keep);
     }
 
     fn render_chunk(

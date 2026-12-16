@@ -107,6 +107,7 @@ impl TrackChannel {
             midi_out_port: None,
             midi_out_channel: 0,
             hardware_sequenced: HardwareSequenced::default(),
+            hardware_note_ids: vec![[0; 128]; 16].into_boxed_slice(),
             sends: [(0, 0.0, false); MAX_RETURNS],
             send_current: [0.0; MAX_RETURNS],
             out_l: vec![0.0; MAX_BLOCK_FRAMES],

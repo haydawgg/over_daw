@@ -600,6 +600,9 @@ pub(crate) struct RecordingState {
     /// recording); parked until retried or discarded. Every failed take
     /// gets its own slot so a disk-full stop never drops sibling tracks.
     pub(crate) unsaved_takes: Vec<UnsavedTake>,
+    /// Leases for published takes whose immediate recovery write failed.
+    /// Retire these only once the saved project actually references the take.
+    awaiting_save: Vec<(PathBuf, FinishedJournal)>,
     /// The banner's Discard was clicked: ask before deleting the parked
     /// takes, which are the only copies of those performances.
     pub(crate) confirm_discard: bool,
@@ -651,6 +654,7 @@ impl RecordingState {
             save_after_finalization: None,
             save_as_after_finalization: None,
             unsaved_takes: Vec::new(),
+            awaiting_save: Vec::new(),
             confirm_discard: false,
             input_failure: None,
             timing_lock: None,

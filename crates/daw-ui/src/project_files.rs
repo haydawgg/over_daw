@@ -873,6 +873,9 @@ impl DawApp {
             before_action,
         } = pending;
         let result = writer.join();
+        if result.is_ok() {
+            self.recording.release_saved_journals(&snapshot);
+        }
         // The old write may finish after opening or creating another project.
         // The file belongs to the old project, not the current document.
         if generation != self.doc.generation {

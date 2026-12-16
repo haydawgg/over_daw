@@ -333,6 +333,46 @@ fn journal_write_failure_mid_take_still_lands_the_whole_take() {
 }
 
 #[test]
+fn normal_save_retires_a_take_after_a_missing_recovery_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal_dir = dir.path().join("journal");
+    let project_path = dir.path().join("Song.overdaw.json");
+    let (mut app, id) = midi_test_app();
+    app.files.recovery = None;
+    app.doc.path = Some(project_path.clone());
+    let mut audio = AudioTake {
+        journal: Some(TakeJournal::start(&journal_dir, "Vocal", 48_000).unwrap()),
+        started: true,
+        sample_rate: 48_000,
+        samples: vec![0.25; 9_600],
+        ..Default::default()
+    };
+    assert_eq!(audio.sync_journal(), None);
+    app.recording.session.as_mut().unwrap().audio = Some(audio);
+    assert!(!app.finish_recording(0.0, true));
+    wait_for_recording(&mut app);
+    let published = PathBuf::from(&app.project.track(id).unwrap().audio_clips[0].file_path);
+    assert_eq!(app.recording.awaiting_save.len(), 1);
+    let manifest = manifest_path_for(&app.recording.awaiting_save[0].1.path);
+    assert!(manifest.exists());
+    // A stale save, or one from before placement, must not retire this take.
+    app.recording.release_saved_journals(&Project::demo_4bar());
+    assert!(manifest.exists());
+    app.finish_save(project_path.clone(), false, false, 0.1);
+    assert!(project_path.is_file());
+    assert!(app.recording.awaiting_save.is_empty());
+    assert!(!manifest.exists());
+    drop(app);
+    let recovered =
+        crate::recording_journal::recover_orphans(&journal_dir, &dir.path().join("Recovered"));
+    assert!(recovered.is_empty());
+    let saved = Project::load_from_file(&project_path).unwrap();
+    let file = &saved.track(id).unwrap().audio_clips[0].file_path;
+    assert_eq!(dir.path().join(file), published);
+    assert!(published.is_file());
+}
+
+#[test]
 fn project_switch_during_finalization_parks_the_finished_take() {
     let mut app = DawApp::new();
     let track_id = app.project.tracks[0].id;

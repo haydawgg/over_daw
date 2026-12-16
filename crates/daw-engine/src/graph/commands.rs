@@ -202,15 +202,23 @@ impl AudioEngine {
                     port_index,
                     channel,
                 } => {
-                    if let Some(slot) = self.mixer.find_slot_mut(track_id) {
-                        slot.midi_out_port = port_index.filter(|port| *port < 8);
-                        slot.midi_out_channel = channel.min(15);
+                    let port = port_index.filter(|port| *port < 8);
+                    let channel = channel.min(15);
+                    if let Some(index) = self.mixer.channels.iter().position(|slot| {
+                        slot.in_use
+                            && slot.track_id == track_id
+                            && (slot.midi_out_port != port || slot.midi_out_channel != channel)
+                    }) {
+                        // The old device owns the sounding notes, not the new route.
+                        self.mixer.release_hardware_slot(index);
+                        self.mixer.channels[index].midi_out_port = port;
+                        self.mixer.channels[index].midi_out_channel = channel;
                     }
                     // The track's MIDI channel also addresses its CLAP
                     // instrument (multi-timbral plug-ins listen per channel).
                     self.mixer
                         .clap_rack
-                        .set_instrument_midi_channel(track_id, channel.min(15));
+                        .set_instrument_midi_channel(track_id, channel);
                 }
                 Command::SetTrackMidiArmed { track_id, armed } => {
                     self.explicit_midi_arming = true;

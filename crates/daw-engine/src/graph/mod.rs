@@ -162,6 +162,8 @@ struct ModRuntime {
 #[derive(Clone, Copy, Default)]
 struct HardwareSequenced {
     notes: [u128; 16],
+    /// Subset of notes with a direct (pre-NoteFX) sequence identity.
+    direct: [u128; 16],
     damper: u16,
     bent: u16,
 }
@@ -172,8 +174,14 @@ impl HardwareSequenced {
         let bit = 1_u16 << channel;
         let key = 1_u128 << (data1 & 0x7F);
         match status & 0xF0 {
-            0x90 if data2 > 0 => self.notes[channel] |= key,
-            0x80 | 0x90 => self.notes[channel] &= !key,
+            0x90 if data2 > 0 => {
+                self.notes[channel] |= key;
+                self.direct[channel] &= !key;
+            }
+            0x80 | 0x90 => {
+                self.notes[channel] &= !key;
+                self.direct[channel] &= !key;
+            }
             0xB0 if data1 == 64 && data2 >= 64 => self.damper |= bit,
             0xB0 if data1 == 64 => self.damper &= !bit,
             // Centre is 0x2000: LSB 0, MSB 0x40.
@@ -282,6 +290,9 @@ struct TrackChannel {
     midi_out_channel: u8,
     /// What the sequencer left sounding on that hardware output.
     hardware_sequenced: HardwareSequenced,
+    /// Original sequence ID for each direct hardware key. Allocated once
+    /// off the audio thread; only keys set in `direct` have a valid entry.
+    hardware_note_ids: Box<[[u64; 128]]>,
     /// Post-fader (or pre-fader) sends `(return_id, target level, pre_fader)`; id 0 is unused.
     sends: [(u64, f32, bool); MAX_RETURNS],
     send_current: [f32; MAX_RETURNS],
