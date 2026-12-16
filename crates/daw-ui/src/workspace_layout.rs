@@ -1,4 +1,4 @@
-//! Workspace layout presets (F2–F5, Feature 5): one-key arrangements of
+//! Workspace layout presets (F3–F6, Feature 5): one-key arrangements of
 //! inspector / sample browser / keyboard visibility, bottom tab, and
 //! arrangement height.
 
@@ -20,9 +20,9 @@ impl WorkspacePreset {
     #[must_use]
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::Arrange => "Arrange",
-            Self::Edit => "Edit",
-            Self::Mix => "Mix",
+            Self::Arrange => "Tracking",
+            Self::Edit => "Editing",
+            Self::Mix => "Mixing",
             Self::Focus => "Focus",
         }
     }
@@ -74,7 +74,7 @@ impl DawApp {
             }
         }
         self.save_settings();
-        self.set_status(format!("Workspace: {}", preset.label()), false, ui_time);
+        self.set_status(format!("Layout: {}", preset.label()), false, ui_time);
     }
 
     pub(crate) fn handle_workspace_hotkeys(
@@ -92,15 +92,9 @@ impl DawApp {
         if !crate::modal_focus::shortcuts_allowed(ctx) {
             return None;
         }
-        // F2 is the timeline's rename key while the Timeline owns shortcuts;
-        // workspace Arrange takes it only when focus is elsewhere.
-        let timeline_focused = self.focus.editor == EditorFocus::Timeline;
-        let map = crate::shortcuts::Keymap::get(ctx);
-        let shared = map.keys(CommandId::Rename) == map.keys(CommandId::WorkspaceArrange);
-        WorkspacePreset::ALL.into_iter().find(|&preset| {
-            !(shared && timeline_focused && preset == WorkspacePreset::Arrange)
-                && preset.command().consume(ctx)
-        })
+        WorkspacePreset::ALL
+            .into_iter()
+            .find(|&preset| preset.command().consume(ctx))
     }
 }
 

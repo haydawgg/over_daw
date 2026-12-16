@@ -359,8 +359,8 @@ mod tests {
     }
 
     #[test]
-    fn hidden_timeline_routes_track_shortcuts_once_in_devices_and_expanded_steps() {
-        for tab in [BottomTab::Devices, BottomTab::PianoRoll] {
+    fn hidden_timeline_routes_track_shortcuts_once_in_expanded_steps() {
+        for tab in [BottomTab::PianoRoll] {
             for (key, modifiers) in [
                 (Key::T, Modifiers::COMMAND),
                 (Key::D, Modifiers::COMMAND.plus(Modifiers::SHIFT)),
@@ -441,6 +441,7 @@ mod tests {
                     Key::F3,
                     Key::F4,
                     Key::F5,
+                    Key::F6,
                     Key::Delete,
                     Key::Backspace,
                     Key::Enter,
@@ -529,13 +530,34 @@ mod tests {
     }
 
     #[test]
+    fn transport_keys_toggle_metronome_and_loop() {
+        let mut app = DawApp::new();
+        let ctx = context();
+        let metronome = app.metronome.enabled;
+        let looping = app.project.transport.loop_region.enabled;
+        pass(
+            &ctx,
+            input(vec![
+                key(Key::C, Modifiers::NONE),
+                key(Key::Slash, Modifiers::NONE),
+            ]),
+            |ui| app.handle_keyboard_input(ui.ctx(), 0.),
+        );
+        assert_ne!(app.metronome.enabled, metronome);
+        assert_ne!(app.project.transport.loop_region.enabled, looping);
+        // The loop change is one undoable edit.
+        app.perform_undo(0.);
+        assert_eq!(app.project.transport.loop_region.enabled, looping);
+    }
+
+    #[test]
     fn workspace_keys_respect_timeline_rename_and_exclusive_focus() {
         let mut app = DawApp::new();
         for (k, preset) in [
-            (Key::F2, WorkspacePreset::Arrange),
-            (Key::F3, WorkspacePreset::Edit),
-            (Key::F4, WorkspacePreset::Mix),
-            (Key::F5, WorkspacePreset::Focus),
+            (Key::F3, WorkspacePreset::Arrange),
+            (Key::F4, WorkspacePreset::Edit),
+            (Key::F5, WorkspacePreset::Mix),
+            (Key::F6, WorkspacePreset::Focus),
         ] {
             for editor in [
                 EditorFocus::Timeline,
@@ -546,9 +568,8 @@ mod tests {
                 let ctx = context();
                 pass(&ctx, input(vec![key(k, Modifiers::NONE)]), |ui| {
                     app.handle_keyboard_input(ui.ctx(), 0.);
-                    let rename = editor == EditorFocus::Timeline && k == Key::F2;
-                    assert_eq!(app.workspace_hotkey(ui.ctx()), (!rename).then_some(preset));
-                    assert_eq!(ui.input(|i| i.key_pressed(k)), rename);
+                    assert_eq!(app.workspace_hotkey(ui.ctx()), Some(preset));
+                    assert!(!ui.input(|i| i.key_pressed(k)));
                     for target in [
                         EditorFocus::Timeline,
                         EditorFocus::Mixer,

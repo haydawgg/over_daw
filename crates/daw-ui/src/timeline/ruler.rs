@@ -335,26 +335,18 @@ impl TimelineView {
             if loop_region.enabled && loop_region.is_valid() {
                 let lx0 = ruler_origin_x + (loop_region.start_tick as f32) * px_per_tick;
                 let lx1 = ruler_origin_x + (loop_region.end_tick as f32) * px_per_tick;
-                let bracket = egui::Rect::from_min_max(
+                // A thin band along the top with short end brackets, so bar
+                // numbers and the playhead stay readable inside the loop.
+                let band = egui::Rect::from_min_max(
                     egui::pos2(lx0, ruler_viewport_rect.top()),
-                    egui::pos2(lx1, ruler_viewport_rect.bottom()),
+                    egui::pos2(lx1, ruler_viewport_rect.top() + theme::LOOP_BAND_H),
                 );
-                rp.rect_filled(
-                    bracket,
-                    0.0,
-                    egui::Color32::from_rgba_unmultiplied(250, 194, 72, 42),
-                );
-                rp.line_segment(
-                    [
-                        egui::pos2(lx0, ruler_viewport_rect.top() + 1.0),
-                        egui::pos2(lx1, ruler_viewport_rect.top() + 1.0),
-                    ],
-                    egui::Stroke::new(3.0, egui::Color32::from_rgb(250, 194, 72)),
-                );
+                rp.rect_filled(band, 0.0, theme::role::LOOP.gamma_multiply(0.85));
                 for x in [lx0, lx1] {
                     rp.vline(
                         x,
-                        ruler_viewport_rect.y_range(),
+                        ruler_viewport_rect.top()
+                            ..=ruler_viewport_rect.top() + theme::LOOP_BRACKET_H,
                         egui::Stroke::new(2.0, theme::role::LOOP),
                     );
                 }

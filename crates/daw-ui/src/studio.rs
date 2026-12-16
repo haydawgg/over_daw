@@ -68,7 +68,7 @@ impl DawApp {
             .vscroll(true)
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    for (i, title) in ["Arrange", "Takes", "Mix", "Library", "Plug-ins"]
+                    for (i, title) in ["Sections", "Takes", "Snapshots", "Library", "Plug-ins"]
                         .iter()
                         .enumerate()
                     {

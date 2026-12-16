@@ -101,7 +101,7 @@ fn loudness_readout(ui: &mut egui::Ui, short_term: Option<f32>, integrated: Opti
             );
             ui.label(
                 egui::RichText::new("LUFS S")
-                    .size(9.0)
+                    .size(10.0)
                     .color(palette::TEXT_FAINT),
             );
         },
@@ -933,7 +933,7 @@ impl TransportBar {
                             ui.spacing_mut().item_spacing.y = 1.0;
                             ui.label(
                                 egui::RichText::new("POSITION")
-                                    .size(9.0)
+                                    .size(10.0)
                                     .color(palette::TEXT_FAINT),
                             );
                             ui.allocate_ui_with_layout(
@@ -993,7 +993,7 @@ impl TransportBar {
                             ui.spacing_mut().item_spacing.y = 1.0;
                             ui.label(
                                 egui::RichText::new("TEMPO")
-                                    .size(9.0)
+                                    .size(10.0)
                                     .color(palette::TEXT_FAINT),
                             );
                             ui.horizontal(|ui| {
@@ -1049,7 +1049,7 @@ impl TransportBar {
                             ui.spacing_mut().item_spacing.y = 1.0;
                             ui.label(
                                 egui::RichText::new("METER")
-                                    .size(9.0)
+                                    .size(10.0)
                                     .color(palette::TEXT_FAINT),
                             );
                             theme::Dropdown::new(
@@ -1084,7 +1084,7 @@ impl TransportBar {
                             ui.spacing_mut().item_spacing.y = 1.0;
                             ui.label(
                                 egui::RichText::new("LOOP")
-                                    .size(9.0)
+                                    .size(10.0)
                                     .color(palette::TEXT_FAINT),
                             );
                             ui.horizontal_centered(|ui| {
@@ -1241,10 +1241,10 @@ impl TransportBar {
         });
 
         // Interactive bar progress & click-to-seek strip.
-        ui.add_space(4.0);
         if !self.show_overview || self.suppress_overview {
             return out;
         }
+        ui.add_space(4.0);
         out.overview_tick = self.draw_bar_progress(
             ui,
             transport,
@@ -1531,7 +1531,7 @@ fn draw_master_meter(
     );
     if scaled {
         for db in [-48.0_f32, -24.0, -12.0, -6.0, 0.0] {
-            let x = bars.left() + bars.width() * (db + 60.0) / 60.0;
+            let x = bars.left() + bars.width() * crate::mixer::level_position(db);
             painter.vline(
                 x,
                 egui::Rangef::new(bars.bottom() + 1.0, bars.bottom() + 3.0),
@@ -1545,7 +1545,7 @@ fn draw_master_meter(
                     egui::Align2::CENTER_BOTTOM
                 },
                 format!("{}", db.abs()),
-                egui::FontId::monospace(8.5),
+                egui::FontId::monospace(10.0),
                 palette::TEXT_FAINT,
             );
         }
@@ -1561,12 +1561,7 @@ fn draw_master_meter(
         );
         crate::mixer::paint_zoned_level(&painter, row, amp, false);
         // 2 px peak-hold tick at the decaying hold level.
-        let hold_db = if hold > 1e-5 {
-            20.0 * hold.log10()
-        } else {
-            -60.0
-        };
-        let hold_norm = ((hold_db + 60.0) / 60.0).clamp(0.0, 1.0);
+        let hold_norm = crate::mixer::gain_to_fader(hold);
         if hold_norm > 0.01 {
             let x =
                 (row.left() + row.width() * hold_norm).clamp(row.left() + 1.0, row.right() - 1.0);

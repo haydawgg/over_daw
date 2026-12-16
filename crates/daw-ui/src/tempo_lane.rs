@@ -269,7 +269,7 @@ pub(crate) fn ruler_marks(
                 egui::pos2(x + 3.0, y),
                 egui::Align2::LEFT_TOP,
                 format!("{:.1} BPM", point.bpm),
-                egui::FontId::proportional(9.0),
+                egui::FontId::proportional(10.0),
                 role::ACCENT,
             );
             next_label = x + 58.0;

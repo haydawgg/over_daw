@@ -9,6 +9,11 @@ use crate::{
     track_slider_undo,
 };
 
+/// Width a slider row loses beyond `slider_width` (its thumb and live
+/// marker overhang the rail). Leaving it out let the inspector grow a few
+/// pixels wider every frame until it hit its maximum width.
+const SLIDER_OVERHANG: f32 = 6.0;
+
 #[derive(Clone, Copy)]
 enum InspectorOutputChoice {
     Master,
@@ -192,6 +197,9 @@ impl DawApp {
         }
         egui::ScrollArea::vertical()
             .id_salt("synth_panel_scroll")
+            // Fill the panel's width exactly; a shrink-to-content scroll area let
+            // the panel creep wider every frame until it hit its maximum.
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 let mut pending_cmds = Vec::new();
                 let mut auto_write_local: Option<(u64, crate::auto_write::AutoLaneKind, f32)> =
@@ -618,7 +626,7 @@ impl DawApp {
                         theme::caption_fixed(ui, if vol_auto { "Vol (Auto)" } else { "Volume" });
                         let value_w = theme::VALUE_WIDTH;
                         ui.spacing_mut().slider_width =
-                            (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x).max(48.0);
+                            (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x - SLIDER_OVERHANG).max(48.0);
                         let mut position = mixer::gain_to_fader(track.volume);
                         let slider = mixer::volume_slider_live(ui, &mut position, false, live_vol_pos)
                             .on_hover_text(if vol_auto {
@@ -698,7 +706,7 @@ impl DawApp {
                         theme::caption_fixed(ui, if pan_auto { "Pan (Auto)" } else { "Pan" });
                         let value_w = theme::VALUE_WIDTH;
                         ui.spacing_mut().slider_width =
-                            (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x).max(48.0);
+                            (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x - SLIDER_OVERHANG).max(48.0);
                         let slider = mixer::pan_slider_live(ui, &mut track.pan, live_pan)
                             .on_hover_text(if pan_auto {
                                 "Pan is automated (Read) — switch the track's Pan lane to Off to control it here"
@@ -773,7 +781,7 @@ impl DawApp {
                         theme::caption_fixed(ui, "Trim");
                         let value_w = theme::VALUE_WIDTH;
                         ui.spacing_mut().slider_width =
-                            (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x).max(48.0);
+                            (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x - SLIDER_OVERHANG).max(48.0);
                         let mut trim = track.input_trim_db;
                         // `theme::Slider` (not plain egui) so a focused
                         // slider consumes Arrow keys instead of also moving
@@ -808,7 +816,7 @@ impl DawApp {
                         theme::caption_fixed(ui, "Width");
                         let value_w = theme::VALUE_WIDTH;
                         ui.spacing_mut().slider_width =
-                            (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x).max(48.0);
+                            (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x - SLIDER_OVERHANG).max(48.0);
                         let mut width = track.stereo_width;
                         let slider = ui
                             .add(
@@ -1360,7 +1368,7 @@ fn track_edit_options(
         let path = ui
             .add(
                 egui::TextEdit::singleline(&mut track.folder)
-                    .hint_text("Drums / Room")
+                    .hint_text("Optional, e.g. Drums / Room")
                     .char_limit(96)
                     .desired_width(ui.available_width()),
             )
@@ -1450,5 +1458,49 @@ fn track_edit_options(
             });
             *synth_discrete = true;
         }
+    }
+}
+#[cfg(test)]
+mod width_tests {
+    use crate::DawApp;
+    use eframe::egui;
+
+    #[test]
+    fn inspector_keeps_its_width_from_frame_to_frame() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.enable_accesskit();
+        let mut app = DawApp::new();
+        let mut widths = Vec::new();
+        for _ in 0..4 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let (mut gesture, mut discrete) = (false, false);
+                    app.show_track_inspector(ui, 0.0, false, &mut gesture, &mut discrete);
+                },
+            );
+            out.textures_delta.clear();
+            let right = out
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .into_iter()
+                .filter_map(|(_, node)| node.bounds().map(|b| b.x1))
+                .fold(0.0_f64, f64::max);
+            widths.push(right);
+        }
+        assert!(
+            widths.windows(2).all(|w| (w[0] - w[1]).abs() < 0.5),
+            "{widths:?}"
+        );
+        assert!(widths[0] < 330.0, "{widths:?}");
     }
 }

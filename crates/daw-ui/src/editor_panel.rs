@@ -1,7 +1,55 @@
 use super::*;
 
 impl DawApp {
+    /// Tabs for the pane under the arrangement: the clip editor or the selected
+    /// track's devices, with the track or clip they show beside them.
+    fn draw_pane_tabs(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let ctx = ui.ctx().clone();
+            let mut tab = self.bottom_tab;
+            if theme::segmented_with_tips(
+                ui,
+                "editor_pane_tab",
+                &mut tab,
+                &[
+                    (BottomTab::PianoRoll, "Clip"),
+                    (BottomTab::Devices, "Devices"),
+                ],
+                &[
+                    &CommandId::ToggleDevices.hint(&ctx, "Edit the selected clip"),
+                    &CommandId::ToggleDevices
+                        .hint(&ctx, "Instrument and effects of the selected track"),
+                ],
+                theme::Size::Small,
+            ) {
+                self.bottom_tab = tab;
+            }
+            if self.bottom_tab == BottomTab::Devices {
+                let name = if self.selected_track_id == Some(daw_core::MASTER_BUS_ID) {
+                    Some("Master".to_owned())
+                } else {
+                    self.active_track_id()
+                        .and_then(|id| self.project.track(id))
+                        .map(|t| t.name.clone())
+                };
+                if let Some(name) = name {
+                    ui.label(
+                        egui::RichText::new(name)
+                            .font(theme::typography::label())
+                            .color(theme::palette::TEXT_MUTED),
+                    );
+                }
+            }
+        });
+        ui.add_space(2.0);
+    }
+
     pub(super) fn timeline_visible(&self, compact: bool) -> bool {
+        // Devices sits under the arrangement like the clip editor does; only the
+        // mixer and an expanded step editor take the whole main area.
+        if self.bottom_tab == BottomTab::Devices {
+            return true;
+        }
         self.bottom_tab == BottomTab::PianoRoll
             && (self.recording.session.is_some()
                 || !self.pattern_target().is_some_and(|target| {
@@ -44,7 +92,8 @@ impl DawApp {
             // The arrangement fits its tracks (up to 8, then it scrolls) unless the user has
             // dragged the divider; double-clicking the divider returns to fit-to-tracks.
             let rows = self.project.tracks.len().clamp(1, 8) as f32;
-            let min_editor = if compact { 136.0 } else { 240.0 };
+            // Keep room for a usable clip editor (about a dozen piano-roll rows).
+            let min_editor = if compact { 136.0 } else { 280.0 };
             let max_timeline_h = (avail_h - min_editor).max(92.0);
             let sublane_h: f32 = self
                 .project
@@ -72,7 +121,13 @@ impl DawApp {
                 + if self.project.tempo_points.is_empty() { 0.0 } else { 12.0 };
             let timeline_h = self
                 .layout.arrange_height
-                .unwrap_or(if compact { fit_h.min(180.0) } else { fit_h })
+                // Fit-to-tracks stops at a little over half the height, so a
+                // busy song doesn't squeeze the editor below to a few rows.
+                .unwrap_or(if compact {
+                    fit_h.min(180.0)
+                } else {
+                    fit_h.min((avail_h * 0.55).max(220.0))
+                })
                 .clamp(92.0, max_timeline_h);
 
             let mut new_pattern = false;
@@ -283,6 +338,8 @@ impl DawApp {
 
             if self.bottom_tab == BottomTab::Mixer {
                 ui.separator();
+            } else {
+                self.draw_pane_tabs(ui);
             }
 
             match self.bottom_tab {

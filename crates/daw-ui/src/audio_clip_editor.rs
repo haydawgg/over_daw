@@ -779,7 +779,7 @@ impl AudioClipEditor {
                             egui::pos2(x + 3.0, wave_rect.top() + 7.0),
                             egui::Align2::LEFT_CENTER,
                             format!("{}", bar + 1),
-                            egui::FontId::monospace(9.0),
+                            egui::FontId::monospace(10.0),
                             egui::Color32::from_white_alpha(150),
                         );
                     }

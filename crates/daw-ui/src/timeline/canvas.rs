@@ -1173,7 +1173,7 @@ impl TimelineView {
                 ui.allocate_exact_size(egui::vec2(canvas_width, lane_height), egui::Sense::hover());
             lanes_bottom = header_rect.bottom();
             let lp = ui.painter_at(header_rect);
-            lp.rect_filled(header_rect, 0.0, egui::Color32::from_rgb(28, 33, 42));
+            lp.rect_filled(header_rect, 0.0, crate::theme::palette::WELL_RAISED);
             lp.text(
                 header_rect.left_center() + egui::vec2(8.0, 0.0),
                 egui::Align2::LEFT_CENTER,

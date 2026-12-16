@@ -367,14 +367,7 @@ impl DawApp {
             ui.label("Select a track to view its device chain.");
             return (false, false);
         };
-        let track_name = self
-            .project
-            .track(track_id)
-            .map(|t| t.name.clone())
-            .unwrap_or_default();
-        // The header view switcher returns to Arrange; no local back button.
-        ui.label(theme::heading(format!("Devices — {track_name}")));
-        ui.add_space(4.0);
+        // The pane tabs above name the track.
 
         let mut request: Option<ChainRequest> = None;
         let mut edited_params: Vec<(ClapPluginRole, u32, f64)> = Vec::new();
@@ -600,9 +593,6 @@ impl DawApp {
     /// to `project.master_effects` (see [`Self::apply_master_chain_request`]).
     fn draw_master_device_chain(&mut self, ui: &mut egui::Ui, ui_time: f64) -> (bool, bool) {
         let track_id = daw_core::MASTER_BUS_ID;
-        // The header view switcher returns to Arrange; no local back button.
-        ui.label(theme::heading("Devices — Master"));
-        ui.add_space(4.0);
 
         let mut request: Option<ChainRequest> = None;
         let mut edited_params: Vec<(ClapPluginRole, u32, f64)> = Vec::new();
@@ -1343,7 +1333,7 @@ impl DawApp {
     fn paint_telemetry_scope(&self, ui: &mut egui::Ui) {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(190.0, 36.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(18, 22, 28));
+        painter.rect_filled(rect, 3.0, crate::theme::palette::WELL);
         painter.rect_stroke(
             rect,
             3.0,
@@ -1424,7 +1414,7 @@ impl DawApp {
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(190.0, 52.0), egui::Sense::hover());
                 let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(18, 22, 28));
+                painter.rect_filled(rect, 3.0, crate::theme::palette::WELL);
                 let points = daw_plugins::host_api::envelope::adsr_curve_points(
                     adsr.attack_secs,
                     adsr.decay_secs,
@@ -1477,7 +1467,7 @@ impl DawApp {
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(190.0, 40.0), egui::Sense::hover());
                 let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(18, 22, 28));
+                painter.rect_filled(rect, 3.0, crate::theme::palette::WELL);
                 painter.hline(
                     rect.x_range(),
                     rect.center().y,
@@ -1773,8 +1763,17 @@ impl DawApp {
                             });
                         } else if failed {
                             ui.weak("Couldn't load this plug-in (see the status bar)");
+                        } else if self.audio.engine.is_none() {
+                            // Plug-ins load into the audio engine; with no device
+                            // there is nothing to load them into yet.
+                            ui.weak("Loads when audio is on");
+                            if ui.button("Audio settings").clicked() {
+                                self.layout.show_audio_settings = true;
+                            }
+                        } else if self.project.track(track_id).is_some_and(|t| t.is_frozen()) {
+                            ui.weak("Frozen: unfreeze the track to load it");
                         } else {
-                            ui.weak("Not mounted (frozen track?)");
+                            ui.weak("Not loaded yet");
                         }
                     }
                 }
@@ -1943,7 +1942,7 @@ impl DawApp {
         };
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(18, 22, 28));
+        painter.rect_filled(rect, 3.0, crate::theme::palette::WELL);
         // Live spectrum of this track (the engine analyzes the selected
         // track; the inspector shows the selected track's chain).
         if let Some(channels) = &self.audio.engine {
@@ -2175,7 +2174,7 @@ impl DawApp {
         };
         let (rect, _) = ui.allocate_exact_size(egui::vec2(210.0, 80.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(18, 22, 28));
+        painter.rect_filled(rect, 3.0, crate::theme::palette::WELL);
         let mut line_points: Vec<egui::Pos2> = Vec::with_capacity(33);
         for i in 0..=32 {
             let in_db = -60.0 + (i as f32) * (60.0 / 32.0);
@@ -2296,7 +2295,7 @@ impl DawApp {
         let peaks = self.sampler_peaks_for(instance_id, cfg);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(210.0, 64.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(18, 22, 28));
+        painter.rect_filled(rect, 3.0, crate::theme::palette::WELL);
         if peaks.is_empty() {
             ui.weak("No sample loaded");
             return;
@@ -2519,7 +2518,7 @@ impl DawApp {
                                 rect.left_bottom() + egui::vec2(4.0, -3.0),
                                 egui::Align2::LEFT_BOTTOM,
                                 drum_pad_key_label(pad),
-                                egui::FontId::monospace(9.0),
+                                egui::FontId::monospace(10.0),
                                 theme::palette::TEXT_FAINT,
                             );
                             if meta.muted || meta.solo {
@@ -2527,7 +2526,7 @@ impl DawApp {
                                     rect.right_top() + egui::vec2(-4.0, 3.0),
                                     egui::Align2::RIGHT_TOP,
                                     if meta.muted { "M" } else { "S" },
-                                    egui::FontId::proportional(9.0),
+                                    egui::FontId::proportional(10.0),
                                     if meta.muted {
                                         theme::role::MUTE
                                     } else {
@@ -2603,7 +2602,7 @@ impl DawApp {
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(220.0, 48.0), egui::Sense::hover());
                 let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(18, 22, 28));
+                painter.rect_filled(rect, 3.0, crate::theme::palette::WELL);
                 if peaks.is_empty() {
                     ui.weak("Drop a sample on a pad, or Load Sample…");
                 } else {

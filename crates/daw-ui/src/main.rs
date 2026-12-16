@@ -223,6 +223,9 @@ struct DawApp {
     selected_clip: Option<SelectedClip>,
     focus: FocusManager,
     bottom_tab: BottomTab,
+    /// The pane under the arrangement (clip editor or devices) to return to
+    /// from the mixer.
+    last_pane_tab: BottomTab,
 
     midi: MidiInput,
 
@@ -351,6 +354,7 @@ impl DawApp {
                 EditorFocus::Timeline
             }),
             bottom_tab: BottomTab::PianoRoll,
+            last_pane_tab: BottomTab::PianoRoll,
 
             midi: {
                 let mut midi = MidiInput::new(available_midi_ports);
@@ -632,6 +636,9 @@ impl eframe::App for DawApp {
         self.sync_selection_bounds();
         // The tab can change in the command palette or the menu bar before the editors draw.
         let previous_tab = self.bottom_tab;
+        if self.bottom_tab != BottomTab::Mixer {
+            self.last_pane_tab = self.bottom_tab;
+        }
         self.handle_keyboard_input(&ctx, ui_time);
         let content_height = ctx.input(|i| i.content_rect().height());
         self.handle_workspace_hotkeys(&ctx, content_height, ui_time);

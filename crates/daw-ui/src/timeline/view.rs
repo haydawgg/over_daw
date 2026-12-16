@@ -403,7 +403,7 @@ impl TimelineView {
                 egui::pos2(spacer_rect.left() + 8.0, spacer_rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 "TRACKS",
-                egui::FontId::proportional(9.5),
+                egui::FontId::proportional(10.0),
                 theme::palette::TEXT_FAINT,
             );
             let master_button = egui::Rect::from_center_size(

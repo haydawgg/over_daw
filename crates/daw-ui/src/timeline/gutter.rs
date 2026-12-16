@@ -200,7 +200,7 @@ impl TimelineView {
             let bg = if is_selected {
                 egui::Color32::from_rgb(40, 48, 62)
             } else {
-                egui::Color32::from_rgb(28, 33, 42)
+                crate::theme::palette::WELL_RAISED
             };
             ui.painter().rect_filled(row_rect, 2.0, bg);
             // Members of a group indent 10 px with the group's accent bar.
@@ -237,7 +237,7 @@ impl TimelineView {
                     if is_selected {
                         accent
                     } else {
-                        egui::Color32::from_rgb(44, 50, 62)
+                        crate::theme::palette::STRIP_BORDER
                     },
                 ),
                 egui::StrokeKind::Inside,
@@ -808,7 +808,7 @@ impl TimelineView {
             let hovered = resp.hovered();
             let painter = ui.painter();
             if hovered {
-                painter.rect_filled(rect, 2.0, egui::Color32::from_rgb(28, 33, 42));
+                painter.rect_filled(rect, 2.0, crate::theme::palette::WELL_RAISED);
             }
             painter.rect_stroke(
                 rect,

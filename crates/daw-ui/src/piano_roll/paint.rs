@@ -531,22 +531,16 @@ pub(super) fn paint_piano_ruler(
     if let Some((start, end)) = loop_band {
         let x0 = ruler.left() + start * px_per_tick - scroll_x;
         let x1 = ruler.left() + end * px_per_tick - scroll_x;
+        // Same thin band as the arrangement ruler (see `theme::LOOP_BAND_H`).
         painter.rect_filled(
-            egui::Rect::from_x_y_ranges(x0..=x1, ruler.y_range()),
+            egui::Rect::from_x_y_ranges(x0..=x1, ruler.top()..=ruler.top() + theme::LOOP_BAND_H),
             0.0,
-            egui::Color32::from_rgba_unmultiplied(250, 194, 72, 42),
-        );
-        painter.line_segment(
-            [
-                egui::pos2(x0, ruler.top() + 1.0),
-                egui::pos2(x1, ruler.top() + 1.0),
-            ],
-            egui::Stroke::new(3.0, egui::Color32::from_rgb(250, 194, 72)),
+            theme::role::LOOP.gamma_multiply(0.85),
         );
         for x in [x0, x1] {
             painter.vline(
                 x,
-                ruler.y_range(),
+                ruler.top()..=ruler.top() + theme::LOOP_BRACKET_H,
                 egui::Stroke::new(2.0, theme::role::LOOP),
             );
         }

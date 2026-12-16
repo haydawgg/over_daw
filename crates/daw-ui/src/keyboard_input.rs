@@ -42,6 +42,12 @@ impl DawApp {
         if Id::ToggleDevices.consume(ctx) && self.bottom_tab != BottomTab::Mixer {
             self.run_command(Id::ToggleDevices, ctx, ui_time);
         }
+        // Transport keys work in every view, like Space.
+        for id in [Id::Stop, Id::Record, Id::Metronome, Id::ToggleLoop] {
+            if id.consume(ctx) {
+                self.run_command(id, ctx, ui_time);
+            }
+        }
 
         ctx.input_mut(|input| {
             // More specific chords must be consumed before their unshifted variants.
@@ -163,62 +169,7 @@ impl DawApp {
             .filter(|&n| is_black_key(n))
             .collect();
 
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(crate::theme::micro_heading("Keyboard"));
-            if ui
-                .add_enabled(
-                    self.keys.base_octave > 1,
-                    crate::theme::Button::new("Oct −")
-                        .small()
-                        .tooltip(Id::OctaveDown.hint(ui.ctx(), "Shift down one octave")),
-                )
-                .clicked()
-            {
-                self.keys.base_octave = (self.keys.base_octave - 1).clamp(1, 7);
-            }
-            ui.label(
-                egui::RichText::new(format!(
-                    "C{}–C{}",
-                    self.keys.base_octave,
-                    (self.keys.base_octave + 2).min(9)
-                ))
-                .small()
-                .monospace()
-                .color(crate::theme::palette::TEXT_MUTED),
-            );
-            if ui
-                .add_enabled(
-                    self.keys.base_octave < 7,
-                    crate::theme::Button::new("Oct +")
-                        .small()
-                        .tooltip(Id::OctaveUp.hint(ui.ctx(), "Shift up one octave")),
-                )
-                .clicked()
-            {
-                self.keys.base_octave = (self.keys.base_octave + 1).clamp(1, 7);
-            }
-            ui.separator();
-            if ui
-        .add(
-            crate::theme::Button::new("QWERTY Input")
-                .small()
-                .toggled(
-                    self.keys.computer_keyboard_enabled,
-                    crate::theme::role::ACCENT,
-                    crate::theme::OnStyle::Tint,
-                )
-                .tooltip("Play notes with your computer keyboard (A–L white keys, W–P black keys)"),
-        )
-        .clicked()
-    {
-        self.keys.computer_keyboard_enabled = !self.keys.computer_keyboard_enabled;
-        if !self.keys.computer_keyboard_enabled {
-            self.release_all_live_inputs();
-        }
-    }
-        });
-        ui.add_space(2.0);
+        // The panel header above owns Computer Keys and the octave controls.
         let available = ui.available_size();
         let kb_size = egui::vec2(available.x.max(240.0), available.y.clamp(48.0, 138.0));
         let (rect, response) = ui.allocate_exact_size(kb_size, egui::Sense::click_and_drag());
@@ -465,7 +416,15 @@ impl DawApp {
                     {
                         self.keys.base_octave = (self.keys.base_octave - 1).clamp(1, 7);
                     }
-                    theme::readout(ui, &format!("C{}", self.keys.base_octave), 40.0);
+                    theme::readout(
+                        ui,
+                        &format!(
+                            "C{}–C{}",
+                            self.keys.base_octave,
+                            (self.keys.base_octave + 2).min(9)
+                        ),
+                        64.0,
+                    );
                     if ui
                         .add_enabled(
                             self.keys.base_octave < 7,

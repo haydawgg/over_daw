@@ -175,7 +175,7 @@ pub(crate) fn paint_learn_overlay(
     if let Some(tag) = tag {
         let galley = painter.layout_no_wrap(
             tag.to_owned(),
-            egui::FontId::monospace(9.0),
+            egui::FontId::monospace(10.0),
             egui::Color32::WHITE,
         );
         let badge_rect = egui::Rect::from_min_size(

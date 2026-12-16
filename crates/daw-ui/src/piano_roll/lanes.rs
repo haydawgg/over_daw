@@ -255,7 +255,7 @@ impl PianoRollView {
         out: &mut PianoRollOutput,
     ) {
         let vp = ui.painter_at(vel_rect);
-        vp.rect_filled(vel_rect, 2.0, egui::Color32::from_rgb(18, 22, 28));
+        vp.rect_filled(vel_rect, 2.0, crate::theme::palette::WELL);
         vp.rect_stroke(
             vel_rect,
             2.0,
@@ -437,7 +437,7 @@ impl PianoRollView {
             }
         }
         let vp = ui.painter_at(lane_rect);
-        vp.rect_filled(lane_rect, 2.0, egui::Color32::from_rgb(18, 22, 28));
+        vp.rect_filled(lane_rect, 2.0, crate::theme::palette::WELL);
         vp.rect_stroke(
             lane_rect,
             2.0,

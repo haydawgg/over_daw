@@ -34,7 +34,12 @@ impl DawApp {
         egui::Panel::top("transport_panel")
             .frame(
                 egui::Frame::side_top_panel(ui.style())
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
+                    .inner_margin(egui::Margin {
+                        left: 12,
+                        right: 12,
+                        top: 6,
+                        bottom: 4,
+                    }),
             )
             .show(ui, |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
@@ -73,7 +78,7 @@ impl DawApp {
                     });
                     ui.menu_button("Edit", |ui| {
                         ui.set_min_width(220.0);
-                        for id in [Id::FindCommand, Id::Undo, Id::Redo] {
+                        for id in [Id::Undo, Id::Redo] {
                             self.command_item(ui, id, ui_time);
                         }
                         let history_jump = ui
@@ -86,10 +91,16 @@ impl DawApp {
                             self.undo.rebase_frame(&self.project);
                         }
                         ui.separator();
-                        self.command_item(ui, Id::NewPattern, ui_time);
-                        self.command_item(ui, Id::ConvertPattern, ui_time);
+                        // These act on whichever editor has focus, like their keys.
+                        for id in [Id::Cut, Id::Copy, Id::Paste, Id::Duplicate, Id::Delete, Id::SelectAll] {
+                            self.command_item(ui, id, ui_time);
+                        }
                         ui.separator();
-                        self.command_item(ui, Id::ReleaseNotes, ui_time);
+                        for id in [Id::Split, Id::Join, Id::Rename] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        ui.separator();
+                        self.command_item(ui, Id::FindCommand, ui_time);
                     });
                     ui.menu_button("View", |ui| {
                         ui.set_min_width(240.0);
@@ -117,16 +128,74 @@ impl DawApp {
                             self.command_item(ui, id, ui_time);
                         }
                     });
+                    ui.menu_button("Track", |ui| {
+                        ui.set_min_width(220.0);
+                        for id in [Id::AddTrack, Id::DuplicateTrack, Id::RenameTrack, Id::DeleteTrack] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        ui.separator();
+                        for id in [Id::MoveTrackUp, Id::MoveTrackDown] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        ui.separator();
+                        for id in [Id::ReverbReturn, Id::DelayReturn, Id::GroupBus] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        ui.separator();
+                        for id in [Id::Freeze, Id::Bounce, Id::BounceInPlace, Id::SaveTrackTemplate] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                    });
+                    ui.menu_button("Clip", |ui| {
+                        ui.set_min_width(220.0);
+                        for id in [Id::CreateClip, Id::NewPattern, Id::ConvertPattern] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        ui.separator();
+                        for id in [Id::EditClip, Id::LoopClip, Id::MuteClip, Id::Quantize] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        ui.separator();
+                        for id in [Id::ReverseAudio, Id::NormalizeAudio, Id::ConsolidateClip] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        ui.separator();
+                        for id in [Id::TranscribeClip, Id::TranscribeDrums, Id::SplitIntoStems] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                    });
+                    ui.menu_button("Transport", |ui| {
+                        ui.set_min_width(220.0);
+                        for id in [Id::Play, Id::Stop, Id::Record, Id::Capture] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        ui.separator();
+                        self.command_toggle(ui, Id::Metronome, self.metronome.enabled, ui_time);
+                        self.command_toggle(
+                            ui,
+                            Id::ToggleLoop,
+                            self.project.transport.loop_region.enabled,
+                            ui_time,
+                        );
+                        self.command_item(ui, Id::LoopSelection, ui_time);
+                        ui.separator();
+                        for id in [Id::AddMarker, Id::PreviousMarker, Id::NextMarker] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        ui.separator();
+                        // A/B reference monitoring is a playback setting, so it
+                        // lives here rather than as its own top-level menu.
+                        self.reference_controls(ui);
+                        self.command_item(ui, Id::ReleaseNotes, ui_time);
+                    });
                     ui.menu_button("Help", |ui| {
                         ui.set_min_width(220.0);
-                        self.command_item(ui, Id::Reliability, ui_time);
                         self.command_item(ui, Id::Shortcuts, ui_time);
-                        self.command_item(ui, Id::FindCommand, ui_time);
+                        self.command_item(ui, Id::Reliability, ui_time);
                         if self.layout.tips_dismissed {
                             self.command_item(ui, Id::Tips, ui_time);
                         }
                     });
-                    self.reference_controls(ui);
                     ui.add_space(8.0);
                     theme::divider_v(ui, 16.0);
                     ui.add_space(4.0);
@@ -254,14 +323,21 @@ impl DawApp {
                     let narrow = ui.max_rect().width() < 1180.0;
                     let row = ui.max_rect();
                     let left_end = ui.cursor().left();
-                    let view_labels = ["Arrange", "Devices", "Mixer"];
+                    let view_labels = ["Arrange", "Mixer"];
                     let view_w = theme::segmented_width(ui, &view_labels, theme::Size::Medium);
                     let show_panel_icons = row.width() > 1000.;
-                    // Right group: status/actions, panel toggles, then search.
+                    // Right group: status/actions, panel toggles, then search. Widths
+                    // follow the window only, so the view switch never shifts when the
+                    // project name changes length.
                     let actions_w = if narrow { 236. } else { 300. };
                     let icons_w = if show_panel_icons { 116. } else { 0. };
-                    let room = row.right() - left_end - actions_w - icons_w - view_w - 40.0;
-                    let search_w = if room >= 360.0 { 220.0 } else if room >= 60.0 { 24.0 } else { 0.0 };
+                    let search_w = if row.width() >= 1400.0 {
+                        220.0
+                    } else if row.width() >= 960.0 {
+                        24.0
+                    } else {
+                        0.0
+                    };
                     let right_start = row.right() - actions_w - icons_w - search_w - 12.0;
                     let ideal = row.center().x - view_w / 2.0;
                     let view_left = if ideal >= left_end + 12.0 && ideal + view_w <= right_start - 12.0 {
@@ -270,25 +346,25 @@ impl DawApp {
                         ((left_end + right_start - view_w) / 2.0).max(left_end + 8.0)
                     };
                     ui.add_space((view_left - left_end).max(8.0));
-                    let options = [
-                        (BottomTab::PianoRoll, view_labels[0]),
-                        (BottomTab::Devices, view_labels[1]),
-                        (BottomTab::Mixer, view_labels[2]),
-                    ];
-                    let mut tab = self.bottom_tab;
+                    // Arrange shows the arrangement with the clip editor or devices
+                    // below it (tabs in that pane); Mixer takes the whole area.
+                    let options = [(false, view_labels[0]), (true, view_labels[1])];
+                    let mut mixer = self.bottom_tab == BottomTab::Mixer;
                     if theme::segmented_with_tips(
                         ui,
                         "workspace_view",
-                        &mut tab,
+                        &mut mixer,
                         &options,
                         &[
-                            &Id::Arrangement.hint(&ctx, "Arrangement and clip editors"),
-                            &Id::ToggleDevices.hint(&ctx, "Device chain of the selected track"),
+                            &Id::Arrangement.hint(&ctx, "Arrangement with the clip editor or devices below"),
                             &Id::Mixer.hint(&ctx, "Mixing console"),
                         ],
                         theme::Size::Medium,
                     ) {
-                        self.bottom_tab = tab;
+                        if self.bottom_tab != BottomTab::Mixer {
+                            self.last_pane_tab = self.bottom_tab;
+                        }
+                        self.bottom_tab = if mixer { BottomTab::Mixer } else { self.last_pane_tab };
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -699,7 +775,7 @@ mod tests {
             views.sort_by(|a, b| a.2.left().total_cmp(&b.2.left()));
             let labels: Vec<&str> = views.iter().map(|(label, ..)| label.as_str()).collect();
             // Layout presets live in View › Layouts, not in a second switcher.
-            assert_eq!(labels, ["Arrange", "Devices", "Mixer"], "{width}");
+            assert_eq!(labels, ["Arrange", "Mixer"], "{width}");
             let switcher = views
                 .iter()
                 .map(|(_, _, rect)| *rect)
@@ -724,14 +800,29 @@ mod tests {
     }
 
     #[test]
+    fn menu_bar_has_track_clip_and_transport_menus() {
+        let header = Header::new(1440.0);
+        let labels = header.labels();
+        for menu in ["File", "Edit", "View", "Track", "Clip", "Transport", "Help"] {
+            assert!(labels.contains(&menu), "{menu}: {labels:?}");
+        }
+        // Reference monitoring moved into Transport.
+        assert!(!labels.iter().any(|l| l.starts_with("Ref")), "{labels:?}");
+    }
+
+    #[test]
     fn view_switcher_selects_the_main_view() {
         let mut header = Header::new(1920.0);
         header.click("Mixer");
         assert_eq!(header.app.bottom_tab, BottomTab::Mixer);
-        header.click("Devices");
-        assert_eq!(header.app.bottom_tab, BottomTab::Devices);
         header.click("Arrange");
         assert_eq!(header.app.bottom_tab, BottomTab::PianoRoll);
+        // Arrange returns to whichever pane was open below the tracks.
+        header.app.bottom_tab = BottomTab::Devices;
+        header.frame(vec![]);
+        header.click("Mixer");
+        header.click("Arrange");
+        assert_eq!(header.app.bottom_tab, BottomTab::Devices);
     }
 
     #[test]

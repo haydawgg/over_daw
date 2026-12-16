@@ -65,6 +65,12 @@ pub mod palette {
     pub const TEXT: Color32 = Color32::from_rgb(228, 233, 241);
     /// Secondary text and labels (≥ 7:1 on BG1).
     pub const TEXT_MUTED: Color32 = Color32::from_rgb(166, 176, 194);
+    /// Recessed display wells: device graphs, meter bodies, velocity lanes.
+    pub const WELL: Color32 = Color32::from_rgb(18, 22, 28);
+    /// Unlit meter columns and lane headers, one step above a well.
+    pub const WELL_RAISED: Color32 = Color32::from_rgb(28, 33, 42);
+    /// Hairline around mixer strips and track headers when not selected.
+    pub const STRIP_BORDER: Color32 = Color32::from_rgb(44, 50, 62);
     /// Hints and disabled text (≥ 4.5:1 on BG0 through BG3).
     pub const TEXT_FAINT: Color32 = Color32::from_rgb(146, 156, 176);
     /// Text on light fills (amber, gold, teal).
@@ -72,6 +78,11 @@ pub mod palette {
 }
 
 /// One color per meaning (Material 3 Dark semantic tokens).
+/// Height of the loop band along the top of the arrangement and clip rulers.
+pub const LOOP_BAND_H: f32 = 4.0;
+/// Height of that band's end brackets.
+pub const LOOP_BRACKET_H: f32 = 10.0;
+
 pub mod role {
     use eframe::egui::Color32;
 
@@ -314,6 +325,11 @@ fn apply_style(style: &mut egui::Style) {
     s.menu_margin = Margin::same(8);
     s.window_margin = Margin::same(16);
     s.slider_rail_height = 4.0;
+    // Floating scroll bars drew their thumb in near-white text ink at up to full
+    // opacity, the brightest thing on screen. Keep them a quiet grey that only
+    // brightens while hovered or dragged.
+    s.scroll.active_handle_opacity = 0.35;
+    s.scroll.interact_handle_opacity = 0.6;
     style.drag_value_text_style = egui::TextStyle::Monospace;
     style.animation_time = 0.12;
 }
