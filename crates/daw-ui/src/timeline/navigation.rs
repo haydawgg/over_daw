@@ -211,7 +211,17 @@ impl TimelineView {
         // as far as before; the view eases there over a few frames.
         let (from, anchor_tick) = match self.zoom_glide {
             Some(glide) if glide.applied == self.pixels_per_beat => {
-                (glide.target, glide.anchor_tick)
+                // Same spot: keep the exact anchor so fast scrolling can't drift.
+                // Moved: anchor on the beat shown under the pointer right now, from
+                // the scale and scroll this glide last displayed.
+                let anchor = if (local_x - glide.local_x).abs() < 0.5 {
+                    glide.anchor_tick
+                } else {
+                    let shown_left =
+                        (glide.anchor_tick - tick_at(glide.applied, glide.local_x)).max(0.0);
+                    shown_left + tick_at(glide.applied, local_x)
+                };
+                (glide.target, anchor)
             }
             _ => (
                 self.pixels_per_beat,
