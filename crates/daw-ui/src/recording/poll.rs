@@ -142,7 +142,32 @@ impl DawApp {
             self.set_status(format!("Recording {source}…"), false, ui_time);
         }
         self.capture_audio_input();
+        self.stop_if_pending_audio_exceeds(super::MAX_PENDING_TAKE_BYTES, ui_time);
         self.process_recording_batch(&mut hw_events, ui_time);
+    }
+
+    /// Stops the recording, keeping its takes, once the audio not yet on
+    /// disk passes `limit` bytes across all of its takes.
+    pub(super) fn stop_if_pending_audio_exceeds(&mut self, limit: usize, ui_time: f64) {
+        let Some(session) = &self.recording.session else {
+            return;
+        };
+        let pending: usize = session
+            .audio
+            .iter()
+            .chain(session.extra_audio.iter().map(|(_, take)| take))
+            .map(|take| take.samples.len() * size_of::<f32>())
+            .sum();
+        if pending <= limit {
+            return;
+        }
+        self.finish_recording_as_edit(ui_time);
+        self.set_status(
+            "Recording stopped: the take couldn't be written to disk fast enough and \
+             filled the memory set aside for it. Everything recorded so far was kept.",
+            true,
+            ui_time,
+        );
     }
 
     /// Each port drains into its own run. Process in time order, including

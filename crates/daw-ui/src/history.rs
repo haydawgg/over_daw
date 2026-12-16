@@ -28,9 +28,10 @@ impl DawApp {
         // A MIDI sweep in flight folds into one undo step first, so Undo
         // pops the whole sweep instead of abandoning it mid-gesture.
         self.flush_midi_learn_gesture();
-        // A live-write session's `before` snapshot belongs to the pre-undo
-        // project; abandon it instead of finishing against the undone one.
-        self.auto_write.discard();
+        // A live write in progress is an open edit: commit it as its own
+        // step first, so Undo takes back exactly what was written (it used
+        // to be dropped, leaving the points with no step to undo them).
+        self.finish_auto_write(ui_time);
         // A param drag in flight belongs to the pre-undo state too: abandon
         // it so the next dragged frame records a fresh snapshot instead of
         // folding into the undone gesture (which would lose its undo step).
@@ -56,7 +57,8 @@ impl DawApp {
             return;
         }
         self.flush_midi_learn_gesture();
-        self.auto_write.discard();
+        // Committing an open live write is a new edit, which ends redo.
+        self.finish_auto_write(ui_time);
         self.undo.param_gesture = None;
         if let Some(next) = self.undo.history.redo(&self.project) {
             let label = daw_core::describe_change(&self.project, &next);
@@ -82,7 +84,7 @@ impl DawApp {
             return;
         }
         self.flush_midi_learn_gesture();
-        self.auto_write.discard();
+        self.finish_auto_write(ui_time);
         self.undo.param_gesture = None;
         if steps < 0 {
             self.snapshot_clap_states_into_project();

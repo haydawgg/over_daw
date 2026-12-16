@@ -181,6 +181,9 @@ impl DawApp {
             // precedes this edit; recording here would split the step.
             // An earlier same-frame widget edit is not yet in history: record
             // its snapshot before this edit's, or rebasing below would drop it.
+            if flush_frame_before {
+                self.checkpoint_auto_write(before);
+            }
             if flush_frame_before
                 && let Some(frame_before) = self.undo.frame_before.as_ref()
                 && crate::projects_differ_ignoring_runtime(frame_before, before)
@@ -193,6 +196,23 @@ impl DawApp {
         self.update_dirty_state();
         self.apply_sync(sync);
         true
+    }
+
+    /// An explicit edit made while live automation is still being written
+    /// (Latch holds until playback stops): the points written so far become
+    /// their own undo step before this edit's, and the write continues as a
+    /// new step after it. Otherwise the write's pre-session snapshot would
+    /// land on the stack after this edit, and one Undo would skip back past
+    /// both.
+    fn checkpoint_auto_write(&mut self, edit_before: &Project) {
+        let Some(batch_before) = self.auto_write.batch_before.as_ref() else {
+            return;
+        };
+        if crate::projects_differ_ignoring_runtime(batch_before, edit_before) {
+            self.undo.history.record_snapshot(batch_before);
+        }
+        self.auto_write.batch_before = Some(self.project.clone());
+        self.auto_write.batch_changed = false;
     }
 
     /// Applies resyncs queued with [`UndoState::queue_sync`](crate::app_state::UndoState::queue_sync).

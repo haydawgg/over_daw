@@ -842,7 +842,9 @@ fn insert_time_splits_straddlers_and_shifts_everything_after() {
         .iter()
         .map(|p| p.tick)
         .collect();
-    assert_eq!(auto_ticks, vec![0, 2_880, 8_640]);
+    // The ramp 0 → 1920 is pinned at 1919 so the gap holds its value; the
+    // breakpoint at 1920 itself just shifts.
+    assert_eq!(auto_ticks, vec![0, 1_919, 2_880, 8_640]);
 }
 
 #[test]
@@ -917,7 +919,9 @@ fn delete_time_ripples_and_removes_inside_content() {
         .iter()
         .map(|p| p.tick)
         .collect();
-    assert_eq!(auto_ticks, vec![0, 5_760]);
+    // Both sides of the cut are pinned: 959 keeps the 0 → 1920 ramp's value,
+    // 960 resumes at what tick 2880 played.
+    assert_eq!(auto_ticks, vec![0, 959, 960, 5_760]);
 }
 
 #[test]
@@ -5042,34 +5046,31 @@ fn time_edits_shift_send_and_master_automation() {
         lane: active_lane(vec![point(0, 0.0), point(960, 1.0)]),
     });
 
+    let original = project.clone();
+    let lanes = |p: &Project| {
+        let view = p.track(track).unwrap();
+        [
+            view.send_automation[0].lane.clone(),
+            p.master_volume_automation.clone(),
+            p.master_param_automation[0].lane.clone(),
+        ]
+    };
     project.insert_time(480, 480);
-    {
-        let view = project.track(track).unwrap();
-        assert_eq!(view.send_automation[0].lane.points[0].tick, 0);
-        assert_eq!(view.send_automation[0].lane.points[1].tick, 1_440);
+    for lane in lanes(&project) {
+        assert_eq!(lane.points.first().unwrap().tick, 0);
+        assert_eq!(lane.points.last().unwrap().tick, 1_440, "{lane:?}");
+        // The ramp holds its value across the inserted gap.
+        let held = lane.value_at(479).unwrap();
+        assert!((lane.value_at(720).unwrap() - held).abs() < 1e-3);
     }
-    assert_eq!(project.master_volume_automation.points[1].tick, 1_440);
-    assert_eq!(
-        project.master_param_automation[0].lane.points[1].tick,
-        1_440
-    );
 
     project.delete_time(480, 960);
-    {
-        let view = project.track(track).unwrap();
-        assert_eq!(
-            view.send_automation[0].lane.points,
-            vec![point(0, 0.0), point(960, 1.0)]
-        );
+    for (now, before) in lanes(&project).iter().zip(lanes(&original).iter()) {
+        for tick in (0..=1_200).step_by(40) {
+            let (a, b) = (now.value_at(tick).unwrap(), before.value_at(tick).unwrap());
+            assert!((a - b).abs() < 1e-2, "tick {tick}: {a} vs {b}");
+        }
     }
-    assert_eq!(
-        project.master_volume_automation.points,
-        vec![point(0, 1.0), point(960, 0.5)]
-    );
-    assert_eq!(
-        project.master_param_automation[0].lane.points,
-        vec![point(0, 0.0), point(960, 1.0)]
-    );
 
     project.duplicate_time(0, 960);
     let track = project.track(track).unwrap();
@@ -5646,4 +5647,165 @@ fn new_clips_fill_the_loop_only_when_they_start_at_its_start() {
     );
     project.transport.loop_region.enabled = false;
     assert_eq!(project.new_clip_length(0, 2 * bar), 2 * bar);
+}
+
+/// A project whose first track's volume ramps 0 → 1 over ticks 0..1920.
+fn ramp_project() -> (Project, u64) {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    project.track_mut(track).unwrap().volume_automation =
+        active_lane(vec![point(0, 0.0), point(1_920, 1.0)]);
+    (project, track)
+}
+
+fn volume_at(project: &Project, track: u64, tick: u64) -> f32 {
+    project
+        .track(track)
+        .unwrap()
+        .volume_automation
+        .value_at(tick)
+        .unwrap()
+}
+
+fn assert_near(actual: f32, expected: f32, what: &str) {
+    assert!(
+        (actual - expected).abs() < 2e-3,
+        "{what}: {actual} != {expected}"
+    );
+}
+
+#[test]
+fn insert_time_holds_a_crossing_ramp_across_the_gap() {
+    let (mut project, track) = ramp_project();
+    assert!(project.insert_time(960, 960));
+    assert_near(volume_at(&project, track, 480), 0.25, "before the gap");
+    assert_near(
+        volume_at(&project, track, 959),
+        959.0 / 1_920.0,
+        "gap start",
+    );
+    assert_near(volume_at(&project, track, 1_440), 0.5, "inside the gap");
+    assert_near(volume_at(&project, track, 1_920), 0.5, "music resumes");
+    assert_near(volume_at(&project, track, 2_400), 0.75, "shifted ramp");
+    assert_near(volume_at(&project, track, 2_880), 1.0, "shifted end");
+}
+
+#[test]
+fn delete_time_keeps_automation_on_both_sides_of_the_cut() {
+    let (mut project, track) = ramp_project();
+    assert!(project.delete_time(960, 1_920));
+    assert_near(volume_at(&project, track, 480), 0.25, "left of the cut");
+    assert_near(volume_at(&project, track, 959), 959.0 / 1_920.0, "cut edge");
+    assert_near(volume_at(&project, track, 960), 1.0, "right of the cut");
+
+    // A cut that removes a lane's only breakpoints before the music after it
+    // keeps the value the earlier music played.
+    let (mut project, track) = ramp_project();
+    project.track_mut(track).unwrap().volume_automation =
+        active_lane(vec![point(960, 0.2), point(1_440, 0.6), point(3_840, 1.0)]);
+    assert!(project.delete_time(480, 1_920));
+    assert_near(volume_at(&project, track, 0), 0.2, "held before the cut");
+    assert_near(volume_at(&project, track, 479), 0.2, "cut edge");
+    let after = 0.6 + 0.4 * (480.0 / 2_400.0);
+    assert_near(volume_at(&project, track, 480), after, "after the cut");
+}
+
+#[test]
+fn duplicate_time_copies_exactly_what_the_section_plays() {
+    let (mut project, track) = ramp_project();
+    let original = project.clone();
+    assert!(project.duplicate_time(960, 1_920));
+    for offset in (0..960).step_by(60) {
+        assert_near(
+            volume_at(&project, track, 960 + offset),
+            volume_at(&original, track, 960 + offset),
+            "original section",
+        );
+        assert_near(
+            volume_at(&project, track, 1_920 + offset),
+            volume_at(&original, track, 960 + offset),
+            "copy",
+        );
+    }
+    assert_near(volume_at(&project, track, 2_880), 1.0, "after the copy");
+}
+
+#[test]
+fn section_edits_keep_automation_ramps_that_cross_them() {
+    let mut project = Project::demo_4bar();
+    let bar = project.signature_map().shift_bars(0, 1);
+    project.markers.clear();
+    project.add_section(0, "Intro");
+    project.add_section(2 * bar, "Verse");
+    let track = project.tracks[0].id;
+    // A swell from the middle of the intro to the middle of the verse.
+    project.track_mut(track).unwrap().volume_automation =
+        active_lane(vec![point(bar, 0.0), point(3 * bar, 1.0)]);
+    let original = project.clone();
+
+    let verse = project.sections()[1].marker_id;
+    assert!(project.duplicate_section(verse));
+    for tick in (0..4 * bar).step_by(240) {
+        assert_near(
+            volume_at(&project, track, tick),
+            volume_at(&original, track, tick),
+            "intro and verse",
+        );
+    }
+    for offset in (0..2 * bar).step_by(240) {
+        assert_near(
+            volume_at(&project, track, 4 * bar + offset),
+            volume_at(&original, track, 2 * bar + offset),
+            "copied verse",
+        );
+    }
+
+    let mut project = original.clone();
+    let intro = project.sections()[0].marker_id;
+    assert!(project.delete_section(intro));
+    for offset in (0..2 * bar).step_by(240) {
+        assert_near(
+            volume_at(&project, track, offset),
+            volume_at(&original, track, 2 * bar + offset),
+            "verse after the intro is gone",
+        );
+    }
+}
+
+#[test]
+fn anchors_keep_curved_segments_close_to_their_shape() {
+    let mut lane = active_lane(vec![
+        AutomationPoint {
+            tick: 0,
+            value: 0.0,
+            curve: 0.6,
+        },
+        point(1_000, 1.0),
+    ]);
+    let before = lane.clone();
+    lane.anchor_at(&[300, 700]);
+    assert_eq!(lane.points.len(), 4);
+    for tick in (0..=1_000).step_by(25) {
+        let (a, b) = (lane.value_at(tick).unwrap(), before.value_at(tick).unwrap());
+        // Left of the first anchor is exact; later parts are fitted.
+        let tolerance = if tick <= 300 { 1e-5 } else { 0.02 };
+        assert!((a - b).abs() <= tolerance, "tick {tick}: {a} vs {b}");
+    }
+}
+
+#[test]
+fn time_edits_leave_lanes_they_cannot_reshape_alone() {
+    let (mut project, track) = ramp_project();
+    // Entirely before the edits below, and a constant lane across them.
+    project.track_mut(track).unwrap().pan_automation =
+        active_lane(vec![point(0, 0.3), point(9_600, 0.3)]);
+    assert!(project.insert_time(3_840, 960));
+    assert!(project.delete_time(3_840, 4_800));
+    assert!(project.duplicate_time(3_840, 4_800));
+    let view = project.track(track).unwrap();
+    assert_eq!(
+        view.volume_automation.points,
+        vec![point(0, 0.0), point(1_920, 1.0)]
+    );
+    assert_eq!(view.pan_automation.points.len(), 2);
 }

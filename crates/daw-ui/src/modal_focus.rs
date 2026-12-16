@@ -129,7 +129,7 @@ struct ModalStack {
 impl ModalStack {
     fn read(app: &DawApp, ctx: &Context) -> Self {
         Self {
-            foreground: if app.files.modal_open() {
+            foreground: if app.files.modal_open() || app.recording.confirm_discard {
                 Some(Modal::Files)
             } else if app.audio_to_midi.open {
                 Some(Modal::AudioImport)

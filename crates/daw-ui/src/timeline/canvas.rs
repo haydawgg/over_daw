@@ -175,11 +175,10 @@ impl TimelineView {
                         {
                             project
                                 .audio_clip(track_id, cid)
-                                .map(|ac| TimelineDrag::Slip {
+                                .map(|_| TimelineDrag::Slip {
                                     track_id,
                                     clip_id: cid,
                                     start_x: pos.x,
-                                    start_offset_secs: ac.offset_secs,
                                 })
                         }
                         _ => None,
@@ -202,9 +201,24 @@ impl TimelineView {
                         ..
                     } = self.drag
                     {
-                        self.slip_start_warp_markers = project
-                            .audio_clip(slip_track, slip_clip)
-                            .map_or_default(|ac| ac.warp_markers.clone());
+                        // Linked takes slip together; a group that no longer
+                        // lines up slips only the grabbed clip, with a warning.
+                        let ids = members(project, slip_track, slip_clip).unwrap_or_else(|| {
+                            out.status = Some(LINK_WARNING.into());
+                            vec![(slip_track, slip_clip)]
+                        });
+                        self.slip_members = ids
+                            .into_iter()
+                            .filter_map(|(track_id, clip_id)| {
+                                let ac = project.audio_clip(track_id, clip_id)?;
+                                Some(SlipMember {
+                                    track_id,
+                                    clip_id,
+                                    start_offset_secs: ac.offset_secs,
+                                    warp_markers: ac.warp_markers.clone(),
+                                })
+                            })
+                            .collect();
                     }
                 } else {
                     // Empty-lane drag: rubber-band (marquee)

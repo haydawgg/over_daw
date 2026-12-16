@@ -712,7 +712,32 @@ impl DawApp {
         }
     }
 
-    fn finish_save(&mut self, path: PathBuf, overwrite: bool, before_action: bool, ui_time: f64) {
+    /// Saves to a destination chosen in the Save picker. While a stopped
+    /// take is finalizing the save waits for it: writing now would store
+    /// the project without the recording, report it saved and drop its
+    /// recovery snapshot.
+    pub(crate) fn save_project_as(
+        &mut self,
+        path: PathBuf,
+        overwrite: bool,
+        before_action: bool,
+        ui_time: f64,
+    ) {
+        if self.recording.is_finalizing() {
+            self.recording.save_as_after_finalization = Some((path, overwrite, before_action));
+            self.set_status("Finalizing recording before saving…", false, ui_time);
+            return;
+        }
+        self.finish_save(path, overwrite, before_action, ui_time);
+    }
+
+    pub(crate) fn finish_save(
+        &mut self,
+        path: PathBuf,
+        overwrite: bool,
+        before_action: bool,
+        ui_time: f64,
+    ) {
         // One save at a time: let an earlier write land (and report) first.
         self.poll_pending_save(true, ui_time);
         self.flush_midi_learn_gesture();
@@ -1295,6 +1320,7 @@ impl DawApp {
                     if ui.button("Cancel project action").clicked() {
                         self.files.pending_action = None;
                         self.recording.save_after_finalization = None;
+                        self.recording.save_as_after_finalization = None;
                     }
                 },
             );
@@ -1828,7 +1854,7 @@ impl DawApp {
         match request {
             OpenProject => self.request_project_action(ProjectAction::Open(path), ui_time),
             SaveProject { before_action } => {
-                self.finish_save(path, overwrite, before_action, ui_time)
+                self.save_project_as(path, overwrite, before_action, ui_time)
             }
             ImportMidi => self.import_midi(&path, ui_time),
             Diagnostics(bytes) => {

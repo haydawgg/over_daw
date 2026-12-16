@@ -66,14 +66,24 @@ impl TimelineView {
         });
         let left = meter.floor(current.saturating_sub(1), self.snap);
         let right = meter.next(current, self.snap);
-        if alt_down && self.selection.len() > 1 {
+        // Alt+arrows move the selection with its linked Edit-group takes.
+        let mut group = if self.selection.len() > 1 {
+            self.selection.clone()
+        } else {
+            selected_clip
+                .map(|clip| vec![(track, clip)])
+                .unwrap_or_default()
+        };
+        if alt_down && !link_selection(project, &mut group) {
+            out.status = Some(LINK_WARNING.into());
+        }
+        if alt_down && group.len() > 1 {
             let ticks = match key {
                 egui::Key::ArrowLeft => -((current - left) as i64),
                 egui::Key::ArrowRight => (right - current) as i64,
                 _ => 0,
             };
             let tracks = target as i64 - index as i64;
-            let group = self.selection.clone();
             if let Some(moved) =
                 clipboard::move_clips(project, &group, ticks, tracks, self.auto_follow)
             {
