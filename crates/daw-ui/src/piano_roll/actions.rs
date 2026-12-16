@@ -302,6 +302,25 @@ impl PianoRollView {
         verb: &str,
         out: &mut PianoRollOutput,
     ) {
+        // Growing a looped clip only adds playback copies, not editable
+        // source space. Refuse the whole phrase before allocating any IDs,
+        // rather than reporting a successful edit with silent notes.
+        if let Some(clip) = project.clip(track_id, clip_id)
+            && clip.looped
+        {
+            let limit = editable_clip_ticks(clip);
+            if notes.iter().any(|note| {
+                tick.saturating_add(note.start_tick)
+                    .saturating_add(note.duration_ticks.max(1))
+                    > limit
+            }) {
+                out.status = Some(
+                    "Notes won’t fit in one loop cycle. Shorten the phrase or turn off looping."
+                        .to_owned(),
+                );
+                return;
+            }
+        }
         let pasted = clipboard::paste_notes(project, track_id, clip_id, tick, notes);
         if pasted.ids.is_empty() {
             return;

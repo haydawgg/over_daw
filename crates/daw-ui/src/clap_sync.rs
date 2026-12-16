@@ -181,6 +181,7 @@ impl DawApp {
                             self.clap
                                 .failed_mounts
                                 .insert(slot, (bundle_path, plugin_id));
+                            let msg = format!("{msg}; plug-in not mounted");
                             self.clap.error = Some(msg.clone());
                             restart_error.get_or_insert(msg);
                             self.clap.mounted.remove(&slot);
@@ -520,6 +521,26 @@ impl DawApp {
         ui_time: Option<f64>,
         continuation: bool,
     ) {
+        self.sync_clap_plugins_at_rate_with(
+            sample_rate,
+            ui_time,
+            continuation,
+            &mut daw_engine::clap_host::ClapAudioNode::isolate,
+        );
+    }
+
+    fn sync_clap_plugins_at_rate_with(
+        &mut self,
+        sample_rate: u32,
+        ui_time: Option<f64>,
+        continuation: bool,
+        isolate_fn: &mut impl FnMut(
+            &mut daw_engine::clap_host::ClapAudioNode,
+            &Path,
+            u32,
+            Option<Vec<u8>>,
+        ) -> Result<(), String>,
+    ) {
         let mut budget = MountBudget::start(std::time::Instant::now());
         self.drain_clap_garbage();
         self.clap.sync_pending = false;
@@ -604,14 +625,32 @@ impl DawApp {
         let mut first_err: Option<String> = None;
         let mut foreign_path_failed = false;
         let mut state_loaded = false;
+        let requests = std::mem::take(&mut self.device_chain.pending_isolation);
+        let mut enabled = Vec::new();
         for key in order {
             let (track_id, role) = key;
             let cfg = desired[&key];
+            // Only a user-initiated switch of this exact live instance is
+            // provisional. A project that already requests isolation must
+            // still fail closed, including on undo and session restore.
+            let switching = requests.get(&key).copied().filter(|&(generation, id)| {
+                generation == self.doc.generation
+                    && !cfg.isolated
+                    && self.clap.mounted.get(&key).is_some_and(|rec| {
+                        rec.instance_id == id
+                            && !rec.config.isolated
+                            && rec.config.uid == cfg.uid
+                            && rec.config.plugin_id == cfg.plugin_id
+                            && rec.config.bundle_path == cfg.bundle_path
+                    })
+                    && self.clap.instances.contains_key(&id)
+            });
             if let Some(rec) = self.clap.mounted.get_mut(&key)
                 && rec.config.bundle_path == cfg.bundle_path
                 && rec.config.plugin_id == cfg.plugin_id
                 && rec.config.isolated == cfg.isolated
-                && (rec.config.state_blob == cfg.state_blob || {
+            {
+                let state_current = rec.config.state_blob == cfg.state_blob || {
                     if cfg.state_blob.is_empty() && !rec.config.state_blob.is_empty() {
                         // Undo restored "no state" (e.g. a sampler back to
                         // no sample): a clean reload below drops any stale
@@ -642,25 +681,36 @@ impl DawApp {
                         state_loaded |= loaded;
                         loaded
                     }
-                })
-            {
-                // Identical plug-ins may have traded slots.
-                rec.config.uid = cfg.uid;
-                rec.config.state_blob = cfg.state_blob.clone();
-                // Keep the mounted record's sidechain routing in sync too —
-                // the send loop below routes from rec.config, so live edits
-                // to the sidechain source otherwise never reach the engine.
-                rec.config.sidechain_track_id = cfg.sidechain_track_id;
-                if rec.config.bypassed != cfg.bypassed {
-                    send(ClapTrackCommand::SetBypassed {
-                        track_id,
-                        role,
-                        bypassed: cfg.bypassed,
-                    });
-                    rec.config.bypassed = cfg.bypassed;
+                };
+                if state_current {
+                    // Identical plug-ins may have traded slots.
+                    rec.config.uid = cfg.uid;
+                    rec.config.state_blob = cfg.state_blob.clone();
                 }
-                continue;
+                if state_current || switching.is_some() {
+                    // A provisional switch can keep this node running even if
+                    // it needs a state reload. Apply live controls to it while
+                    // the proposed isolated replacement is checked or loaded.
+                    rec.config.sidechain_track_id = cfg.sidechain_track_id;
+                    if rec.config.bypassed != cfg.bypassed {
+                        send(ClapTrackCommand::SetBypassed {
+                            track_id,
+                            role,
+                            bypassed: cfg.bypassed,
+                        });
+                        rec.config.bypassed = cfg.bypassed;
+                    }
+                }
+                if state_current && switching.is_none() {
+                    continue;
+                }
             }
+            let proposal = switching.map(|_| {
+                let mut target = cfg.clone();
+                target.isolated = true;
+                target
+            });
+            let cfg = proposal.as_ref().unwrap_or(cfg);
 
             // A fresh load: skip slots that already failed with this exact
             // plug-in during this backlog, and stop for this frame once the
@@ -697,6 +747,9 @@ impl DawApp {
                             },
                         );
                         self.clap.probe_held.insert(key, (probe_key, None));
+                        if let Some(request) = switching {
+                            self.device_chain.pending_isolation.insert(key, request);
+                        }
                         continue;
                     }
                     Gate::Blocked(message) => {
@@ -705,6 +758,14 @@ impl DawApp {
                         } else {
                             &cfg.plugin_name
                         };
+                        if switching.is_some() {
+                            first_err.get_or_insert_with(|| {
+                                format!(
+                                    "{name} {message}; isolation not enabled, existing plug-in kept"
+                                )
+                            });
+                            continue;
+                        }
                         first_err.get_or_insert_with(|| format!("{name} {message}"));
                         self.clap.probe_held.insert(key, (probe_key, Some(message)));
                         if self.clap.mounted.remove(&key).is_some() {
@@ -720,6 +781,9 @@ impl DawApp {
             }
             if !budget.allow(std::time::Instant::now()) {
                 self.clap.mount_backlog = true;
+                if let Some(request) = switching {
+                    self.device_chain.pending_isolation.insert(key, request);
+                }
                 continue;
             }
             let expanded = match daw_engine::sample_refs::expand_for_plugin_reporting(
@@ -769,20 +833,26 @@ impl DawApp {
                             // Pass the very same expanded bytes used to instantiate
                             // the shadow, even when the plug-in rejects state.save.
                             state_opt.map(<[u8]>::to_vec),
-                            &mut daw_engine::clap_host::ClapAudioNode::isolate,
+                            isolate_fn,
                         )
                     {
+                        loaded.deactivate_node(node);
+                        if switching.is_some() {
+                            first_err.get_or_insert_with(|| {
+                                format!("{msg}; isolation not enabled, existing plug-in kept")
+                            });
+                            continue;
+                        }
                         // Isolation was explicitly requested for this
                         // plug-in: fail closed. Silently running it
                         // in-process would put untrusted native code
                         // back on the audio thread — the exact crash
                         // isolation exists to prevent — so record the
                         // failure like a load failure and mount nothing.
-                        loaded.deactivate_node(node);
                         self.clap
                             .failed_mounts
                             .insert(key, (cfg.bundle_path.clone(), cfg.plugin_id.clone()));
-                        first_err.get_or_insert(msg);
+                        first_err.get_or_insert_with(|| format!("{msg}; plug-in not mounted"));
                         if self.clap.mounted.remove(&key).is_some() {
                             send(ClapTrackCommand::SetNode {
                                 track_id,
@@ -811,6 +881,9 @@ impl DawApp {
                         node: Some(node),
                     });
                     self.clap.instances.insert(instance_id, loaded);
+                    if switching.is_some() {
+                        enabled.push(key);
+                    }
                     self.clap.mounted.insert(
                         key,
                         MountedClapRecord {
@@ -821,6 +894,15 @@ impl DawApp {
                     );
                 }
                 Err(err) => {
+                    if switching.is_some() {
+                        first_err.get_or_insert_with(|| {
+                            format!(
+                                "{}: isolation not enabled ({err}); existing plug-in kept",
+                                cfg.plugin_id
+                            )
+                        });
+                        continue;
+                    }
                     self.clap
                         .failed_mounts
                         .insert(key, (cfg.bundle_path.clone(), cfg.plugin_id.clone()));
@@ -851,6 +933,19 @@ impl DawApp {
             }
         }
 
+        if !enabled.is_empty() {
+            let before = self.project.clone();
+            for (track_id, role) in enabled {
+                if let Some(cfg) =
+                    crate::clap_ui::project_plugin_slot_mut(&mut self.project, track_id, role)
+                {
+                    cfg.isolated = true;
+                }
+            }
+            // The replacement is already queued. Do not trigger a second mount.
+            self.commit_edit(&before, crate::edit::Sync::SEQUENCE);
+            state_loaded = true;
+        }
         if state_loaded {
             self.clap.param_cache = None;
             self.device_chain.param_cache.clear();
@@ -894,7 +989,7 @@ fn isolate_node_with(
     ) -> Result<(), String>,
 ) -> Result<(), String> {
     isolate_fn(node, Path::new(bundle_path), sample_rate, initial_state)
-        .map_err(|err| format!("{plugin_name}: isolation unavailable ({err}); plug-in not mounted"))
+        .map_err(|err| format!("{plugin_name}: isolation unavailable ({err})"))
 }
 
 /// Per-frame time budget for instantiating/activating plug-ins. The first
@@ -1119,7 +1214,7 @@ mod tests {
         engine.render_interleaved_f32(&mut buf, 2);
     }
 
-    fn setup_isolated_restart_app() -> (DawApp, daw_engine::AudioEngine, ClapSlot) {
+    fn setup_delay_app(isolated: bool) -> (DawApp, daw_engine::AudioEngine, ClapSlot) {
         let mut app = DawApp::new();
         app.project = daw_core::Project::demo_4bar();
         let track_id = app.project.tracks[0].id;
@@ -1131,7 +1226,7 @@ mod tests {
                 bundle_path: daw_core::BUILTIN_CLAP_BUNDLE.to_owned(),
                 plugin_id: daw_core::BUILTIN_DELAY_ID.to_owned(),
                 plugin_name: "OverDAW Delay".to_owned(),
-                isolated: true,
+                isolated,
                 ..Default::default()
             });
         app.project.normalize_plugin_refs();
@@ -1139,7 +1234,141 @@ mod tests {
         app.sync_clap_plugins_at_rate(48_000, None, false);
         pump_engine(&mut engine);
         let slot = (track_id, ClapPluginRole::Effect(0));
+        assert_eq!(engine.is_clap_node_isolated(slot.0, slot.1), isolated);
+        (app, engine, slot)
+    }
+
+    #[test]
+    fn live_isolation_switch_keeps_original_on_failure_and_commits_only_on_success() {
+        let (mut app, mut engine, slot) = setup_delay_app(false);
+        let original = app.clap.mounted[&slot].instance_id;
+        app.toggle_isolation(slot.0, Some(0), 0.);
+        assert!(!app.project.tracks[0].clap_effects[0].isolated);
+        assert!(app.device_chain.pending_isolation.contains_key(&slot));
+        app.sync_clap_plugins_at_rate_with(48_000, None, false, &mut |_, _, _, _| {
+            Err("host unavailable".to_owned())
+        });
+        pump_engine(&mut engine);
+        app.drain_clap_garbage();
+        assert_eq!(app.clap.mounted[&slot].instance_id, original);
+        assert!(app.clap.instances.contains_key(&original));
+        assert!(!app.project.tracks[0].clap_effects[0].isolated);
+        assert!(!app.undo.history.can_undo());
+        assert!(app.device_chain.pending_isolation.is_empty());
+        assert!(!app.clap.failed_mounts.contains_key(&slot));
+        assert!(
+            app.clap
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("host unavailable")
+        );
+
+        app.toggle_isolation(slot.0, Some(0), 0.1);
+        app.sync_clap_plugins_at_rate(48_000, None, false);
+        pump_engine(&mut engine);
+        app.drain_clap_garbage();
+        assert!(app.project.tracks[0].clap_effects[0].isolated);
+        assert!(app.undo.history.can_undo());
         assert!(engine.is_clap_node_isolated(slot.0, slot.1));
+        assert!(!app.clap.instances.contains_key(&original));
+    }
+
+    #[test]
+    fn live_controls_follow_edits_during_a_failed_or_cancelled_isolation_probe() {
+        use crate::plugin_probe::{PluginProbes, probe_key};
+        use crate::plugin_worker::ProbeOutcome;
+
+        for cancel in [false, true] {
+            let (mut app, _engine, slot) = setup_delay_app(false);
+            let original = app.clap.mounted[&slot].instance_id;
+            let sidechain = app.project.add_track("Sidechain source").unwrap();
+            // Keep the real in-process instance but gate its isolated
+            // replacement as a third-party bundle, with no worker or timing.
+            let bundle = tempfile::NamedTempFile::new().unwrap();
+            let path = bundle.path().to_str().unwrap();
+            let cfg =
+                crate::clap_ui::project_plugin_slot_mut(&mut app.project, slot.0, slot.1).unwrap();
+            cfg.bundle_path = path.to_owned();
+            let probe = format!("{}|isolated=true", probe_key(path, &cfg.plugin_id).unwrap());
+            app.clap.mounted.get_mut(&slot).unwrap().config.bundle_path = path.to_owned();
+            app.clap.probes = PluginProbes::default();
+            let finish = app.clap.probes.begin_test_probe(probe);
+
+            // Observe what the audio thread would receive, not just the UI's
+            // config. Neither the pending nor the blocked check can swap nodes.
+            let (tx, mut rx) = rtrb::RingBuffer::new(16);
+            app.audio.engine.as_mut().unwrap().clap_cmd_tx =
+                crate::engine_commands::ClapCommands::new(tx);
+            let mut edit_and_sync = |app: &mut DawApp, bypassed, source| {
+                let cfg = crate::clap_ui::project_plugin_slot_mut(&mut app.project, slot.0, slot.1)
+                    .unwrap();
+                cfg.bypassed = bypassed;
+                cfg.sidechain_track_id = source;
+                app.sync_clap_plugins_at_rate_with(48_000, None, false, &mut |_, _, _, _| {
+                    panic!("the safety check never passed")
+                });
+                assert!(
+                    matches!(rx.pop(), Ok(ClapTrackCommand::SetBypassed {
+                        track_id, role, bypassed: value
+                    }) if (track_id, role) == slot && value == bypassed),
+                    "the retained node must receive the bypass edit"
+                );
+                assert!(
+                    matches!(rx.pop(), Ok(ClapTrackCommand::SetSidechain {
+                        track_id, role, source_track_id
+                    }) if (track_id, role) == slot && source_track_id == source),
+                    "the retained node must receive the sidechain edit"
+                );
+                assert!(rx.is_empty(), "no replacement should be queued");
+                assert_eq!(app.clap.mounted[&slot].instance_id, original);
+                assert!(!app.project.tracks[0].clap_effects[0].isolated);
+            };
+
+            app.toggle_isolation(slot.0, Some(0), 0.);
+            edit_and_sync(&mut app, true, Some(sidechain));
+            assert!(app.device_chain.pending_isolation.contains_key(&slot));
+            if cancel {
+                app.toggle_isolation(slot.0, Some(0), 0.1);
+            }
+            finish
+                .send(ProbeOutcome::Failed("test failure".to_owned()))
+                .unwrap();
+            assert_eq!(app.clap.probes.poll().0, 1);
+            edit_and_sync(&mut app, false, None);
+            assert!(app.device_chain.pending_isolation.is_empty());
+            assert_eq!(app.clap.error.is_some(), !cancel);
+        }
+    }
+
+    #[test]
+    fn live_isolation_switch_cannot_cross_documents_or_replace_explicit_isolation() {
+        let (mut app, mut engine, slot) = setup_delay_app(false);
+        let original = app.clap.mounted[&slot].instance_id;
+        app.toggle_isolation(slot.0, Some(0), 0.);
+        app.doc.generation += 1;
+        app.sync_clap_plugins_at_rate_with(48_000, None, false, &mut |_, _, _, _| {
+            panic!("request from previous project must expire")
+        });
+        assert!(app.device_chain.pending_isolation.is_empty());
+        assert_eq!(app.clap.mounted[&slot].instance_id, original);
+
+        // A session requesting isolation can't fall back to a local node.
+        app.toggle_isolation(slot.0, Some(0), 0.1);
+        app.project.tracks[0].clap_effects[0].isolated = true;
+        app.sync_clap_plugins_at_rate_with(48_000, None, false, &mut |_, _, _, _| {
+            Err("host unavailable".to_owned())
+        });
+        pump_engine(&mut engine);
+        app.drain_clap_garbage();
+        assert!(app.project.tracks[0].clap_effects[0].isolated);
+        assert!(app.clap.failed_mounts.contains_key(&slot));
+        assert!(!app.clap.mounted.contains_key(&slot));
+        assert!(!app.clap.instances.contains_key(&original));
+    }
+
+    fn setup_isolated_restart_app() -> (DawApp, daw_engine::AudioEngine, ClapSlot) {
+        let (mut app, mut engine, slot) = setup_delay_app(true);
 
         // Simulate the plug-in requesting a live restart (e.g. latency/ports change).
         let id = app.clap.mounted[&slot].instance_id;

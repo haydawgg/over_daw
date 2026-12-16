@@ -217,6 +217,26 @@ impl DawApp {
             );
             return false;
         }
+        // Parked audio is not part of the project yet. Replacing its
+        // source would let successful adoption delete the new WAV during
+        // cleanup, or overwrite another pending take before its turn.
+        let in_use = self.recording.unsaved_takes.iter().any(|take| {
+            let matches = |source: &Path| {
+                daw_core::file_io::paths_refer_to_same_file(path, source).unwrap_or(true)
+            };
+            matches!(&take.source, ParkedSamples::File { path: source, .. } if matches(source))
+                || take.recovery.as_ref().is_some_and(|journal| {
+                    matches(&journal.path) || journal.parts.iter().any(|part| matches(part))
+                })
+        });
+        if in_use {
+            self.set_status(
+                "Choose a different file: this WAV is reserved for a parked recording",
+                true,
+                ui_time,
+            );
+            return false;
+        }
         self.commit_unsaved_take(Some(path), overwrite, ui_time)
     }
 
