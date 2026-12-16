@@ -39,6 +39,25 @@ Optional features, passed to `daw-ui`:
 - `onnx`: neural stem separation and transcription through ONNX Runtime.
   `cuda`, `directml`, `coreml`, `rocm` and `migraphx` add GPU providers.
 
+## Arranging a song
+
+Choose **Sketch a song** to try the Sections lane with an Intro, Verse and
+Chorus. Each marker starts a section. The last section runs to the end of
+the music, rounded up to a bar, and lasts at least one bar.
+
+- Click **+** beside Sections to start one at the playhead. If a section
+  already starts there, **+** appends one at the end.
+- Click a block to jump to its start or double-click to rename it. Drag
+  the small ruler flag to adjust the boundary without moving any music.
+- Drag a block to another boundary to move the music across all tracks.
+  Hold **Alt** when dropping to insert a copy. Press **Esc** to cancel.
+- Right-click to loop, duplicate or move a section. **Remove Section Label**
+  keeps the music. **Delete Section and Its Bars** closes the gap.
+
+Click the song overview in the transport to seek or drag the outlined
+window to scroll without changing playback. Use the View menu for the
+full-width overview when space is tight.
+
 ## Testing
 
 CI runs the same steps on Linux, Windows and macOS:

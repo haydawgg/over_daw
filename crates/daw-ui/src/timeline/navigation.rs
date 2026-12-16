@@ -307,15 +307,16 @@ impl TimelineView {
         content_width: f32,
         px_per_tick: f32,
     ) {
-        let dragging = matches!(
-            self.drag,
-            TimelineDrag::Moving { .. }
-                | TimelineDrag::Trimming { .. }
-                | TimelineDrag::Fade { .. }
-                | TimelineDrag::Marquee { .. }
-                | TimelineDrag::LoopEdge { .. }
-                | TimelineDrag::LoopNew { .. }
-        );
+        let dragging = self.section_drag.is_some()
+            || matches!(
+                self.drag,
+                TimelineDrag::Moving { .. }
+                    | TimelineDrag::Trimming { .. }
+                    | TimelineDrag::Fade { .. }
+                    | TimelineDrag::Marquee { .. }
+                    | TimelineDrag::LoopEdge { .. }
+                    | TimelineDrag::LoopNew { .. }
+            );
         if !dragging
             || !viewport.is_positive()
             || px_per_tick <= 0.0

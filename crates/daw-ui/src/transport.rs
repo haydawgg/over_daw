@@ -235,8 +235,8 @@ pub struct TransportBar {
     taps: Vec<f64>,
     /// Show the position as minutes:seconds instead of bar:beat:tick.
     show_clock: bool,
-    /// Marker positions to draw on the overview (set by the app each frame).
-    pub marker_ticks: Vec<u64>,
+    /// Section spans to draw on the overview (set by the app each frame).
+    pub sections: Vec<daw_core::SongSection>,
     pub show_overview: bool,
     /// Hide the overview regardless of `show_overview` (e.g. in the Mixer view).
     pub suppress_overview: bool,
@@ -272,7 +272,7 @@ impl Default for TransportBar {
             last_seek_tick: None,
             taps: Vec::new(),
             show_clock: false,
-            marker_ticks: Vec::new(),
+            sections: Vec::new(),
             show_overview: false,
             suppress_overview: false,
             overview_grab: None,
@@ -517,7 +517,9 @@ impl TransportBar {
         let meter = SignatureMap::new(transport.time_signature, points);
         let sig = meter.at(self.playhead_tick);
         let max_bars = total_display_bars.max(4);
-        let compact = ui.available_width() < 1220.;
+        let width = ui.available_width();
+        let inline = !self.show_overview && !self.suppress_overview;
+        let compact = width < if inline { 1360.0 } else { 1220.0 };
         let recording = record.recording || record.count_in_beats_left.is_some();
 
         ui.horizontal_wrapped(|ui| {
@@ -914,7 +916,7 @@ impl TransportBar {
                     });
                 });
 
-            if let Some(armed) = &record.armed_track_name {
+            if width >= 1000.0 && let Some(armed) = &record.armed_track_name {
                 let label = if compact && armed.chars().count() > 10 {
                     format!("→ {}…", armed.chars().take(9).collect::<String>())
                 } else {
@@ -976,7 +978,9 @@ impl TransportBar {
                 }
             }
 
-            if !audio_ready
+            // The Audio Offline button above also opens setup. Avoid duplicating
+            // it when it would crowd the overview or wrap the readout.
+            if !audio_ready && width >= 1440.0
                 && ui
                     .add(Button::primary("Set Up Audio…").large())
                     .on_hover_text("Choose an audio output device to enable playback")
@@ -1269,7 +1273,17 @@ impl TransportBar {
             // Keep the fader accessible without wrapping the transport.
             const MASTER_WIDTH: f32 = 285.0;
             let room = ui.max_rect().right() - ui.cursor().left();
-            if room < MASTER_WIDTH {
+            let can_seek = !(recording || out.stopped);
+            if room < MASTER_WIDTH || (inline && room < 450.0) {
+                // In a narrow header leave the fader in its popup and use the gap for navigation.
+                if inline && room >= 208.0 {
+                    out.overview_tick = ui.allocate_ui_with_layout(
+                        egui::vec2(room - 88.0, 28.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| self.draw_bar_progress(ui, transport, tracks, &meter, max_bars,
+                            viewport, can_seek, cmd_tx.as_deref_mut()),
+                    ).inner;
+                }
                 let response = ui.add(
                     Button::new("Master").small().menu()
                         .toggled(*master.clipped, role::RECORD, OnStyle::Solid)
@@ -1284,9 +1298,7 @@ impl TransportBar {
             } else {
                 // A wide header fills the card with a scaled meter, loudness, and
                 // (unless the full-width overview row is on) the song overview.
-                let wide = room >= 600.0;
-                let card_overview = room >= 820.0 && !(self.show_overview && !self.suppress_overview);
-                let can_seek = !(recording || out.stopped);
+                let wide = room >= 660.0;
                 let mut card_out = TransportOutput::default();
                 let overview_tick = master_controls(
                     ui,
@@ -1295,7 +1307,7 @@ impl TransportBar {
                     &mut card_out,
                     wide,
                     |ui, cmd_tx| {
-                        card_overview.then(|| {
+                        (inline && ui.available_width() >= 120.0).then(|| {
                             self.draw_bar_progress(
                                 ui,
                                 transport,
@@ -1303,7 +1315,7 @@ impl TransportBar {
                                 &meter,
                                 max_bars,
                                 viewport,
-                                cmd_tx.filter(|_| can_seek),
+                                can_seek, cmd_tx,
                             )
                         })
                     },
@@ -1327,11 +1339,8 @@ impl TransportBar {
             &meter,
             max_bars,
             viewport,
-            if recording || out.stopped {
-                None
-            } else {
-                cmd_tx
-            },
+            !(recording || out.stopped),
+            cmd_tx,
         );
         out
     }
@@ -1345,6 +1354,7 @@ impl TransportBar {
         meter: &SignatureMap,
         total_display_bars: u32,
         viewport: Option<(u64, u64)>,
+        can_seek: bool,
         cmd_tx: Option<&mut EngineCommands>,
     ) -> Option<u64> {
         let total_ticks = meter.bar_tick(u64::from(total_display_bars.max(4)));
@@ -1363,13 +1373,19 @@ impl TransportBar {
             && let Some(pointer_pos) = resp.interact_pointer_pos()
             && crate::modal_focus::editors_enabled(ui.ctx())
         {
-            let frac = ((pointer_pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
-            let seek_tick = (f64::from(frac) * (total_ticks as f64)).round() as u64;
+            let tick_at = |pos: egui::Pos2| {
+                let frac = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                (f64::from(frac) * total_ticks as f64).round() as u64
+            };
+            let seek_tick = tick_at(pointer_pos);
             // Grab the visible window where it was pressed (or by its middle when the press
             // lands outside it) so dragging pans smoothly instead of jumping.
             if resp.drag_started() {
+                let press = ui
+                    .input(|i| i.pointer.press_origin())
+                    .map_or(seek_tick, tick_at);
                 self.overview_grab = Some(match viewport {
-                    Some((start, end)) if (start..=end).contains(&seek_tick) => seek_tick - start,
+                    Some((start, end)) if (start..=end).contains(&press) => press - start,
                     Some((start, end)) => (end - start) / 2,
                     None => 0,
                 });
@@ -1379,8 +1395,13 @@ impl TransportBar {
                 self.last_seek_tick = Some(target);
                 navigate_to = resp.dragged().then_some(target);
                 // A plain click seeks. Dragging the overview pans the arranger.
-                if resp.clicked() {
+                if resp.clicked() && can_seek {
                     self.issue_seek_tick(seek_tick, transport, cmd_tx);
+                    if let Some((start, end)) = viewport
+                        && !(start..end).contains(&seek_tick)
+                    {
+                        navigate_to = Some(seek_tick.saturating_sub((end - start) / 2));
+                    }
                 }
             }
         } else if !resp.dragged() {
@@ -1450,7 +1471,11 @@ impl TransportBar {
                 [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
                 egui::Stroke::new(if is_bar { 1.5 } else { 1.0 }, color),
             );
-            if is_bar && tick < total_ticks && bar.is_multiple_of(bar_step) {
+            if self.sections.is_empty()
+                && is_bar
+                && tick < total_ticks
+                && bar.is_multiple_of(bar_step)
+            {
                 let bar_num = bar + 1;
                 painter.text(
                     egui::pos2(x + 4.0, rect.top() + 8.0),
@@ -1462,9 +1487,32 @@ impl TransportBar {
             }
         }
 
-        let lane_height = (rect.height() - 15.0) / tracks.len().max(1) as f32;
+        // Keep the lower half for clip activity. Names only appear when they fit.
+        let x = |tick: u64| rect.left() + rect.width() * (tick.min(total_ticks) as f32 / total_f);
+        for section in &self.sections {
+            let span = egui::Rect::from_min_max(
+                egui::pos2(x(section.start_tick), rect.top() + 2.0),
+                egui::pos2(x(section.end_tick) - 1.0, rect.top() + 14.0),
+            );
+            if !span.is_positive() {
+                continue;
+            }
+            let color = crate::timeline::section_color(&section.name);
+            painter.rect_filled(span, 2.0, theme::mix(palette::BG1, color, 0.38));
+            painter.vline(span.left(), span.y_range(), egui::Stroke::new(1.5, color));
+            let label = painter.layout_no_wrap(
+                section.name.clone(),
+                egui::FontId::new(10.0, theme::semibold()),
+                palette::TEXT,
+            );
+            if label.size().x + 6.0 <= span.width() {
+                painter.galley(span.center() - label.size() * 0.5, label, palette::TEXT);
+            }
+        }
+
+        let lane_height = (rect.height() - 16.0) / tracks.len().max(1) as f32;
         for (index, track) in tracks.iter().enumerate() {
-            let y = rect.top() + 13.0 + index as f32 * lane_height;
+            let y = rect.top() + 15.0 + index as f32 * lane_height;
             let color = crate::track_accent_color(track);
             let intervals = track
                 .clips
@@ -1472,14 +1520,11 @@ impl TransportBar {
                 .map(|clip| (clip.start_tick, clip.length_ticks))
                 .chain(
                     track
-                        .audio_clips
+                        .playback_audio_clips()
                         .iter()
                         .map(|clip| (clip.start_tick, clip.length_ticks)),
                 );
             for (start, length) in intervals {
-                let x = |tick: u64| {
-                    rect.left() + rect.width() * (tick.min(total_ticks) as f32 / total_f)
-                };
                 let region = egui::Rect::from_min_max(
                     egui::pos2(x(start), y),
                     egui::pos2(
@@ -1502,8 +1547,6 @@ impl TransportBar {
         };
         let playhead_x = rect.left() + rect.width() * ((needle_tick as f32) / total_f);
         if let Some((start, end)) = viewport {
-            let x =
-                |tick: u64| rect.left() + rect.width() * (tick.min(total_ticks) as f32 / total_f);
             let visible = egui::Rect::from_min_max(
                 egui::pos2(x(start), rect.top()),
                 egui::pos2(x(end).max(x(start) + 1.0).min(rect.right()), rect.bottom()),
@@ -1517,14 +1560,6 @@ impl TransportBar {
                     egui::StrokeKind::Inside,
                 );
             }
-        }
-        for &tick in &self.marker_ticks {
-            let x = rect.left() + rect.width() * (tick.min(total_ticks) as f32 / total_f);
-            painter.vline(
-                x,
-                rect.y_range(),
-                egui::Stroke::new(1.0, theme::role::MARKER.gamma_multiply(0.8)),
-            );
         }
         let needle_color = if past_end {
             theme::role::LOOP

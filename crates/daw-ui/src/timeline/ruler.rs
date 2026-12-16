@@ -93,27 +93,16 @@ impl TimelineView {
                     .min(canvas_ticks)
             };
             // Marker flags along the ruler's bottom edge.
-            let marker_font = egui::FontId::proportional(10.5);
             let marker_flags: Vec<(u64, egui::Rect)> = project
                 .markers
                 .iter()
                 .map(|m| {
                     let x = ruler_origin_x + m.tick as f32 * px_per_tick;
-                    let w = ui
-                        .painter()
-                        .layout_no_wrap(
-                            m.name.clone(),
-                            marker_font.clone(),
-                            theme::palette::HIGHLIGHT,
-                        )
-                        .size()
-                        .x
-                        + 10.0;
                     (
                         m.id,
                         egui::Rect::from_min_size(
-                            egui::pos2(x, ruler_viewport_rect.bottom() - 13.0),
-                            egui::vec2(w.min(160.0), 12.0),
+                            egui::pos2(x, ruler_viewport_rect.bottom() - 7.0),
+                            egui::vec2(10.0, 7.0),
                         ),
                     )
                 })
@@ -423,11 +412,7 @@ impl TimelineView {
                 }
             }
 
-            let mut marker_rename_rect = None;
-            for (id, flag) in &marker_flags {
-                let Some(marker) = project.markers.iter().find(|m| m.id == *id) else {
-                    continue;
-                };
+            for (_, flag) in &marker_flags {
                 let x = flag.left();
                 rp.vline(
                     x,
@@ -444,23 +429,12 @@ impl TimelineView {
                     },
                     MARKER_COLOR,
                 );
-                rp.with_clip_rect(flag.intersect(ruler_viewport_rect)).text(
-                    egui::pos2(x + 4.0, flag.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    &marker.name,
-                    marker_font.clone(),
-                    theme::palette::TEXT_ON_MARKER,
-                );
                 ui.painter().with_clip_rect(lanes_viewport).vline(
                     x,
                     lanes_viewport.y_range(),
                     egui::Stroke::new(1.0, MARKER_COLOR.gamma_multiply(0.35)),
                 );
-                if self.marker_renaming.as_ref().is_some_and(|r| r.0 == *id) {
-                    marker_rename_rect = Some(*flag);
-                }
             }
-            self.show_marker_rename(ui, project, marker_rename_rect, out);
 
             tempo_lane::ruler_marks(
                 &rp,

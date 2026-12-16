@@ -28,6 +28,8 @@ mod menus;
 mod navigation;
 mod paint;
 mod ruler;
+mod sections;
+pub(crate) use sections::{SECTIONS_HEIGHT, section_color};
 #[cfg(test)]
 mod tests;
 mod view;
@@ -205,6 +207,10 @@ pub struct TimelineView {
     track_drag: Option<u64>,
     /// Inline marker rename: `(marker_id, draft, focus already requested)`.
     marker_renaming: Option<(u64, String, bool)>,
+    // All three refer to the marker that starts the section.
+    selected_section: Option<u64>,
+    section_drag: Option<u64>,
+    section_menu: Option<u64>,
     /// Ruler right-click target: `(marker under the pointer, snapped tick)`.
     ruler_menu: (Option<u64>, u64),
     pub(crate) file_drop_target: Option<(u64, u64)>,
@@ -277,6 +283,9 @@ impl Default for TimelineView {
             row_height_index: 1,
             track_drag: None,
             marker_renaming: None,
+            selected_section: None,
+            section_drag: None,
+            section_menu: None,
             ruler_menu: (None, 0),
             file_drop_target: None,
             browser_file_dragging: false,
@@ -372,6 +381,9 @@ impl TimelineView {
         self.renaming = None;
         self.clip_renaming = None;
         self.marker_renaming = None;
+        self.selected_section = None;
+        self.section_drag = None;
+        self.section_menu = None;
         self.track_drag = None;
         self.tempo_lane = TempoLane::default();
     }

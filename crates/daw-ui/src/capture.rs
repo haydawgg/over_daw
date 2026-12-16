@@ -23,6 +23,8 @@ pub(crate) enum Scenario {
     Start,
     /// The starter demo in Arrange & Edit.
     Demo,
+    /// The song starter with named sections.
+    Sections,
     /// The demo with extra tracks and a multi-clip selection.
     Tracks,
     /// The demo in the Mixer tab.
@@ -69,6 +71,7 @@ impl Capture {
         let scenario = match std::env::var("OVERDAW_CAPTURE_SCENARIO").as_deref() {
             Ok("empty") => Scenario::Empty,
             Ok("start") => Scenario::Start,
+            Ok("sections") => Scenario::Sections,
             Ok("tracks") => Scenario::Tracks,
             Ok("mixer") => Scenario::Mixer,
             Ok("palette") => Scenario::Palette,
@@ -165,8 +168,14 @@ impl DawApp {
             self.layout.show_start = true;
             return;
         }
+        if scenario == Scenario::Sections {
+            self.request_project_action(ProjectAction::Starter(crate::demo::Starter::Song), 0.0);
+            self.timeline.pixels_per_beat = 10.0;
+            return;
+        }
         self.request_project_action(ProjectAction::Demo, 0.0);
         match scenario {
+            Scenario::Sections => unreachable!(),
             Scenario::Mixer => {
                 self.bottom_tab = BottomTab::Mixer;
                 self.add_return(false, 0.0);

@@ -498,10 +498,7 @@ impl DawApp {
                 let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
                 // The song overview never renders in the Mixer view.
                 self.transport.suppress_overview = self.bottom_tab == BottomTab::Mixer;
-                self.transport.marker_ticks.clear();
-                self.transport
-                    .marker_ticks
-                    .extend(self.project.markers.iter().map(|m| m.tick));
+                self.transport.sections = self.project.sections();
                 let previous_tempo = self.project.tempo_map();
                 let mut punch_region = self.project.transport.punch_region;
                 let loop_region = self.project.transport.loop_region;
@@ -802,6 +799,35 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn song_overview_seeks_at_normal_widths_and_only_appears_once() {
+        for width in [1280.0, 1340.0, 1600.0, 1920.0] {
+            let mut header = Header::new(width);
+            header.app.project.add_section(0, "Intro");
+            header.frame(vec![]);
+            let count = |header: &Header| {
+                header
+                    .labels()
+                    .iter()
+                    .filter(|&&label| label == "Song overview")
+                    .count()
+            };
+            assert_eq!(count(&header), 1, "{width}");
+            header.click("Song overview");
+            assert_eq!(
+                header.app.transport.playhead_tick,
+                header.app.project.signature_map().bar_tick(4),
+                "{width}"
+            );
+            header.app.transport.show_overview = true;
+            header.frame(vec![]);
+            assert_eq!(count(&header), 1);
+            header.app.bottom_tab = BottomTab::Mixer;
+            header.frame(vec![]);
+            assert_eq!(count(&header), 0);
         }
     }
 
