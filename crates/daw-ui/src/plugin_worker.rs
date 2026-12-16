@@ -4,7 +4,7 @@ use daw_engine::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
     process::Command,
@@ -25,6 +25,10 @@ struct Render {
     /// Stem mode: render each `(track_id, destination)` to its own file.
     #[serde(default)]
     stems: Option<Vec<(u64, PathBuf)>>,
+    /// Only these stems existed when the user approved replacement. Never
+    /// treat the master-mix overwrite flag as permission for an entire batch.
+    #[serde(default)]
+    approved_stems: BTreeSet<PathBuf>,
     #[serde(default)]
     metadata: ExportMetadata,
     /// File whose appearance requests cooperative cancellation inside the
@@ -333,11 +337,10 @@ pub fn run_requested() -> Option<io::Result<()>> {
                 // Pre-flight collision check: without overwrite consent, fail
                 // before rendering any stem rather than clobbering (or
                 // half-writing) the set.
-                let mut failure: Option<ExportError> = (!job.overwrite
-                    && stems
-                        .iter()
-                        .any(|(_, path)| path.try_exists().unwrap_or(false)))
-                .then_some(ExportError::DestinationExists);
+                let mut failure: Option<ExportError> = stems
+                    .iter()
+                    .any(|(_, path)| !job.approved_stems.contains(path) && path.exists())
+                    .then_some(ExportError::DestinationExists);
                 // Preflight EVERY destination (protected media/project/
                 // bundles) before rendering stem 1, so a late protected
                 // destination cannot leave earlier stems committed.
@@ -459,7 +462,7 @@ pub fn run_requested() -> Option<io::Result<()>> {
                 // Commit staged stems together (two-phase, with rollback),
                 // or clean them all up.
                 if failure.is_none() {
-                    failure = commit_staged_stems(&staged_paths, &stems, job.overwrite).err();
+                    failure = commit_staged_stems(&staged_paths, &stems, &job.approved_stems).err();
                 }
                 if failure.is_some() {
                     cleanup_staged(&staged_paths);
@@ -523,6 +526,7 @@ pub fn export(
             allow_missing_media,
             track_id: None,
             stems: None,
+            approved_stems: BTreeSet::new(),
             metadata,
             cancel_path: None,
         },
@@ -549,6 +553,7 @@ pub fn render_track(
             allow_missing_media: false,
             track_id: Some(track_id),
             stems: None,
+            approved_stems: BTreeSet::new(),
             metadata: ExportMetadata::default(),
             cancel_path: None,
         },
@@ -557,61 +562,21 @@ pub fn render_track(
     )
 }
 
-/// Two-phase commit of staged stem files (Windows-safe: rename-over an
-/// existing destination is not atomic there, so it is never assumed).
-///
-/// Phase 1 moves every existing destination aside to a `.bak` sibling in
-/// the same directory; phase 2 renames each staged file into place. On
-/// any failure, newly placed destinations are removed, every `.bak` is
-/// restored to its original destination, and staged leftovers are
-/// cleaned up — the destination set is left exactly as it was. `.bak`
-/// files are deleted only after every stem succeeds.
+/// Move aside only the approved collisions, then publish every stem with
+/// no-replace semantics. An unapproved file may arrive at any point in a
+/// long render, even when *other* stems in this job may be overwritten.
 fn commit_staged_stems(
     staged_paths: &[PathBuf],
     stems: &[(u64, PathBuf)],
-    overwrite: bool,
+    approved_stems: &BTreeSet<PathBuf>,
 ) -> Result<(), ExportError> {
-    if !overwrite {
-        // The render preflight is only an optimization. Publish each file
-        // exclusively, keeping its identity in case a later stem fails.
-        let mut placed = Vec::new();
-        for (staged, (_, destination)) in staged_paths.iter().zip(stems) {
-            let publish = || -> io::Result<same_file::Handle> {
-                let identity = same_file::Handle::from_path(staged)?;
-                tempfile::TempPath::try_from_path(staged)?
-                    .persist_noclobber(destination)
-                    .map_err(|err| err.error)?;
-                Ok(identity)
-            };
-            match publish() {
-                Ok(identity) => placed.push((destination, identity)),
-                Err(err) => {
-                    for (path, identity) in placed {
-                        if same_file::Handle::from_path(path)
-                            .is_ok_and(|current| current == identity)
-                        {
-                            let _ = fs::remove_file(path);
-                        }
-                    }
-                    cleanup_staged_files(staged_paths);
-                    return Err(if err.kind() == io::ErrorKind::AlreadyExists {
-                        ExportError::DestinationExists
-                    } else {
-                        ExportError::Io(err)
-                    });
-                }
-            }
-        }
-        return Ok(());
-    }
-    // Phase 1: move existing destinations aside.
     let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
     for (index, (_, destination)) in stems.iter().enumerate() {
-        if !destination.try_exists().unwrap_or(false) {
+        if !approved_stems.contains(destination) || !destination.exists() {
             continue;
         }
         if destination.is_dir() {
-            rollback_stem_commit(&backups, &[]);
+            restore_stem_backups(&backups);
             cleanup_staged_files(staged_paths);
             return Err(ExportError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -622,21 +587,36 @@ fn commit_staged_stems(
         match fs::rename(destination, &bak) {
             Ok(()) => backups.push((destination.clone(), bak)),
             Err(err) => {
-                rollback_stem_commit(&backups, &[]);
+                restore_stem_backups(&backups);
                 cleanup_staged_files(staged_paths);
                 return Err(ExportError::Io(err));
             }
         }
     }
-    // Phase 2: rename staged files into place.
-    let mut placed: Vec<PathBuf> = Vec::new();
+    let mut placed = Vec::new();
     for (staged, (_, destination)) in staged_paths.iter().zip(stems) {
-        match fs::rename(staged, destination) {
-            Ok(()) => placed.push(destination.clone()),
+        let publish = || -> io::Result<same_file::Handle> {
+            let identity = same_file::Handle::from_path(staged)?;
+            tempfile::TempPath::try_from_path(staged)?
+                .persist_noclobber(destination)
+                .map_err(|err| err.error)?;
+            Ok(identity)
+        };
+        match publish() {
+            Ok(identity) => placed.push((destination, identity)),
             Err(err) => {
-                rollback_stem_commit(&backups, &placed);
+                for (path, identity) in placed {
+                    if same_file::Handle::from_path(path).is_ok_and(|current| current == identity) {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+                restore_stem_backups(&backups);
                 cleanup_staged_files(staged_paths);
-                return Err(ExportError::Io(err));
+                return Err(if err.kind() == io::ErrorKind::AlreadyExists {
+                    ExportError::DestinationExists
+                } else {
+                    ExportError::Io(err)
+                });
             }
         }
     }
@@ -646,13 +626,14 @@ fn commit_staged_stems(
     Ok(())
 }
 
-/// Removes newly placed destinations and restores every `.bak` backup.
-fn rollback_stem_commit(backups: &[(PathBuf, PathBuf)], placed: &[PathBuf]) {
-    for destination in placed {
-        let _ = fs::remove_file(destination);
-    }
+fn restore_stem_backups(backups: &[(PathBuf, PathBuf)]) {
     for (destination, bak) in backups {
-        let _ = fs::rename(bak, destination);
+        // If another writer filled the slot, preserve both its file and
+        // the original backup rather than replacing either during rollback.
+        if let Ok(mut backup) = tempfile::TempPath::try_from_path(bak) {
+            backup.disable_cleanup(true);
+            let _ = backup.persist_noclobber(destination);
+        }
     }
 }
 
@@ -694,7 +675,7 @@ pub fn export_stems(
     stems: Vec<(u64, PathBuf)>,
     origin: Option<PathBuf>,
     config: ExportConfig,
-    overwrite: bool,
+    approved_stems: BTreeSet<PathBuf>,
     allow_missing_media: bool,
     metadata: ExportMetadata,
     cancel: &AtomicBool,
@@ -710,7 +691,8 @@ pub fn export_stems(
             path: first_path,
             origin,
             config,
-            overwrite,
+            overwrite: false,
+            approved_stems,
             allow_missing_media,
             track_id: None,
             stems: Some(stems),
@@ -1039,7 +1021,12 @@ mod tests {
         let staged = vec![staged_a.clone(), staged_b.clone()];
 
         assert!(
-            commit_staged_stems(&staged, &stems, true).is_err(),
+            commit_staged_stems(
+                &staged,
+                &stems,
+                &BTreeSet::from([dest_a.clone(), dest_b.clone()])
+            )
+            .is_err(),
             "stem B cannot be placed"
         );
         assert_eq!(
@@ -1078,7 +1065,14 @@ mod tests {
         let stems = vec![(1, dest_a.clone()), (2, dest_b.clone())];
         let staged = vec![staged_a.clone(), staged_b.clone()];
 
-        assert!(commit_staged_stems(&staged, &stems, true).is_err());
+        assert!(
+            commit_staged_stems(
+                &staged,
+                &stems,
+                &BTreeSet::from([dest_a.clone(), dest_b.clone()])
+            )
+            .is_err()
+        );
         assert_eq!(std::fs::read(&dest_a).unwrap(), b"OLD1");
         assert!(dest_b.is_dir(), "directory destination untouched");
         assert!(!staged_a.exists() && !staged_b.exists());
@@ -1097,7 +1091,7 @@ mod tests {
         std::fs::write(&staged, b"NEW-A").unwrap();
         let stems = vec![(1, dest.clone())];
 
-        let result = commit_staged_stems(std::slice::from_ref(&staged), &stems, false);
+        let result = commit_staged_stems(std::slice::from_ref(&staged), &stems, &BTreeSet::new());
         assert!(
             matches!(result, Err(ExportError::DestinationExists)),
             "no-overwrite commit must refuse a destination that appeared during rendering, got: {result:?}"
@@ -1111,6 +1105,50 @@ mod tests {
     }
 
     #[test]
+    fn mixed_stem_approval_preserves_late_arrivals_and_restores_approved_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let stems = [(1, dir.path().join("a.wav")), (2, dir.path().join("b.wav"))];
+        let staged = [dir.path().join("a.tmp"), dir.path().join("b.tmp")];
+        fs::write(&stems[0].1, b"original").unwrap();
+        let approved = BTreeSet::from([stems[0].1.clone()]);
+        for path in &staged {
+            fs::write(path, b"render").unwrap();
+        }
+        // A was approved, B arrived while the batch was rendering.
+        fs::write(&stems[1].1, b"late arrival").unwrap();
+        assert!(matches!(
+            commit_staged_stems(&staged, &stems, &approved),
+            Err(ExportError::DestinationExists)
+        ));
+        assert_eq!(fs::read(&stems[0].1).unwrap(), b"original");
+        assert_eq!(fs::read(&stems[1].1).unwrap(), b"late arrival");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+
+        // A mixed job with no new collision must still publish both files.
+        fs::remove_file(&stems[1].1).unwrap();
+        for path in &staged {
+            fs::write(path, b"render").unwrap();
+        }
+        commit_staged_stems(&staged, &stems, &approved).unwrap();
+        for (_, path) in &stems {
+            assert_eq!(fs::read(path).unwrap(), b"render");
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn stem_rollback_does_not_clobber_a_competing_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        let backup = dir.path().join("a.bak");
+        fs::write(&backup, b"original").unwrap();
+        fs::write(&path, b"other").unwrap();
+        restore_stem_backups(&[(path.clone(), backup.clone())]);
+        assert_eq!(fs::read(&path).unwrap(), b"other");
+        assert_eq!(fs::read(&backup).unwrap(), b"original");
+    }
+
+    #[test]
     fn no_replace_collision_rolls_back_only_this_jobs_stems() {
         let dir = tempfile::tempdir().unwrap();
         let stems = [(1, dir.path().join("a.wav")), (2, dir.path().join("b.wav"))];
@@ -1120,7 +1158,7 @@ mod tests {
         }
         fs::write(&stems[1].1, b"theirs").unwrap();
         assert!(matches!(
-            commit_staged_stems(&staged, &stems, false),
+            commit_staged_stems(&staged, &stems, &BTreeSet::new()),
             Err(ExportError::DestinationExists)
         ));
         assert!(!stems[0].1.exists());
@@ -1142,7 +1180,7 @@ mod tests {
                     fs::write(file, [tag]).unwrap();
                 }
                 start.wait();
-                match commit_staged_stems(&staged, &stems, false) {
+                match commit_staged_stems(&staged, &stems, &BTreeSet::new()) {
                     Ok(()) => Some(tag),
                     Err(ExportError::DestinationExists) => None,
                     Err(err) => panic!("{err}"),
@@ -1171,7 +1209,12 @@ mod tests {
         let stems = vec![(1, dest_a.clone()), (2, dest_b.clone())];
         let staged = vec![staged_a.clone(), staged_b.clone()];
 
-        commit_staged_stems(&staged, &stems, true).expect("both stems commit");
+        commit_staged_stems(
+            &staged,
+            &stems,
+            &BTreeSet::from([dest_a.clone(), dest_b.clone()]),
+        )
+        .expect("both stems commit");
         assert_eq!(std::fs::read(&dest_a).unwrap(), b"NEW-A");
         assert_eq!(std::fs::read(&dest_b).unwrap(), b"NEW-B");
         assert!(!staged_a.exists() && !staged_b.exists());

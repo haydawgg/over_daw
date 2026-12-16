@@ -622,6 +622,41 @@ fn host_executable_name() -> &'static str {
     }
 }
 
+// The final spawn/handshake is still authoritative: do not mistake a
+// directory or a stale, non-executable override for an installed host.
+fn usable_host(path: &Path) -> bool {
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn host_override() -> Option<PathBuf> {
+    std::env::var_os("OVERDAW_PLUGIN_HOST_PATH")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
+fn resolve_override(path: &Path) -> Option<PathBuf> {
+    if path.components().count() == 1 && path.is_relative() {
+        // Preserve Command::new's support for a bare command on PATH.
+        return std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|dir| dir.join(path))
+            .find(|candidate| usable_host(candidate));
+    }
+    usable_host(path).then(|| path.to_owned())
+}
+
 fn resolve_host_executable_from(exe: &Path) -> Option<PathBuf> {
     let name = host_executable_name();
     // Side-by-side in packaged builds (`<dir>/overdaw-plugin-host`), or
@@ -629,7 +664,7 @@ fn resolve_host_executable_from(exe: &Path) -> Option<PathBuf> {
     // or `target/<profile>/build/<pkg>/<hash>/out/`) to `target/<profile>/`.
     for dir in exe.ancestors().skip(1).take(6) {
         let candidate = dir.join(name);
-        if candidate.is_file() {
+        if usable_host(&candidate) {
             return Some(candidate);
         }
         if dir.file_name().is_some_and(|segment| segment == "target") {
@@ -644,6 +679,10 @@ fn resolve_host_executable_from(exe: &Path) -> Option<PathBuf> {
 /// the standalone helper or a configured override. This does not spawn it.
 #[must_use]
 pub fn isolation_host_configured() -> bool {
+    if let Some(path) = host_override() {
+        // The bridge also gives an explicit override priority over self-hosting.
+        return resolve_override(&path).is_some();
+    }
     cfg!(plugin_bridge) || resolve_host_executable().is_some()
 }
 
@@ -651,10 +690,8 @@ pub fn isolation_host_configured() -> bool {
 /// override, else next to the current executable or in an enclosing Cargo
 /// profile directory (`target/<profile>/`).
 pub(crate) fn resolve_host_executable() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("OVERDAW_PLUGIN_HOST_PATH")
-        && !path.is_empty()
-    {
-        return Some(PathBuf::from(path));
+    if let Some(path) = host_override() {
+        return resolve_override(&path);
     }
     let exe = std::env::current_exe().ok()?;
     resolve_host_executable_from(&exe)
@@ -1197,6 +1234,35 @@ mod tests {
         assert!(!node.is_bypassed());
     }
 
+    fn write_test_host(path: &Path) {
+        std::fs::write(path, b"test helper").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn host_override_rejects_missing_directory_and_unexecutable_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = dir.path().join(host_executable_name());
+        let app = dir.path().join("overdaw");
+        assert_eq!(resolve_override(&host), None);
+        assert_eq!(resolve_override(dir.path()), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&host, b"not executable").unwrap();
+            std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(resolve_override(&host), None);
+            assert_eq!(resolve_host_executable_from(&app), None);
+        }
+        write_test_host(&host);
+        assert_eq!(resolve_override(&host), Some(host.clone()));
+        assert_eq!(resolve_host_executable_from(&app), Some(host));
+    }
+
     #[test]
     fn resolve_host_executable_finds_side_by_side_and_cargo_test_layouts() {
         let dir = tempfile::tempdir().unwrap();
@@ -1205,7 +1271,7 @@ mod tests {
         let debug_dir = target_dir.join("debug");
         std::fs::create_dir_all(&debug_dir).unwrap();
         let host_bin = debug_dir.join(name);
-        std::fs::write(&host_bin, b"").unwrap();
+        write_test_host(&host_bin);
 
         let side_by_side = debug_dir.join("overdaw.exe");
         let deps_bin = debug_dir.join("deps").join("daw_engine-abc.exe");
@@ -1228,7 +1294,7 @@ mod tests {
             .join("debug")
             .join(name);
         std::fs::create_dir_all(triple_host.parent().unwrap()).unwrap();
-        std::fs::write(&triple_host, b"").unwrap();
+        write_test_host(&triple_host);
 
         assert_eq!(
             resolve_host_executable_from(&side_by_side),
@@ -1246,7 +1312,7 @@ mod tests {
 
         // Do not climb above `target/` into unrelated parent folders.
         let decoy = dir.path().join(name);
-        std::fs::write(&decoy, b"").unwrap();
+        write_test_host(&decoy);
         let isolated_root = target_dir.join("release").join("deps").join("daw_engine");
         assert_eq!(resolve_host_executable_from(&isolated_root), None);
 
@@ -1257,7 +1323,7 @@ mod tests {
         assert_eq!(resolve_host_executable_from(&app), None);
         std::fs::create_dir_all(&release).unwrap();
         let release_host = release.join(name);
-        std::fs::write(&release_host, b"").unwrap();
+        write_test_host(&release_host);
         assert_eq!(resolve_host_executable_from(&app), Some(release_host));
     }
 

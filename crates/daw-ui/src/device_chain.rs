@@ -18,6 +18,9 @@ use crate::theme::{self, Button, Icon, Kind, OnStyle, role};
 #[derive(Default)]
 pub(crate) struct DeviceChainState {
     pub(crate) reveal: Option<(u64, u64)>,
+    /// An explicit live isolation switch is provisional until its replacement
+    /// is ready. Bind each request to the original (document, instance).
+    pub(crate) pending_isolation: HashMap<crate::ClapSlot, (u64, u64)>,
     pub(crate) insert_notice: Option<(u64, u64, f64)>,
     /// `(instance_id, fetched_at, params)` throttled parameter listings.
     pub(crate) param_cache: HashMap<u64, (f64, Vec<ClapParamInfo>)>,
@@ -191,6 +194,68 @@ enum ChainRequest {
 }
 
 impl DawApp {
+    pub(crate) fn toggle_isolation(&mut self, track_id: u64, index: Option<usize>, ui_time: f64) {
+        let role = match index {
+            Some(index) => ClapPluginRole::Effect(index as u8),
+            None => ClapPluginRole::Instrument,
+        };
+        let key = (track_id, role);
+        if self.device_chain.pending_isolation.remove(&key).is_some() {
+            self.set_status("Isolation switch cancelled", false, ui_time);
+            return;
+        }
+        let failures = self.snapshot_clap_states_into_project();
+        if self.poll_snapshot_failed(&failures) {
+            return;
+        }
+        let before = self.project.clone();
+        let Some(cfg) = crate::clap_ui::project_plugin_slot_mut(&mut self.project, track_id, role)
+        else {
+            return;
+        };
+        if !cfg.isolated {
+            if !daw_engine::child_host::isolation_host_configured() {
+                self.set_status(
+                    "Isolation unavailable: check OVERDAW_PLUGIN_HOST_PATH or install overdaw-plugin-host beside the DAW",
+                    true,
+                    ui_time,
+                );
+                return;
+            }
+            if let Some(rec) = self.clap.mounted.get(&key)
+                && !rec.config.isolated
+                && rec.config.uid == cfg.uid
+                && rec.config.plugin_id == cfg.plugin_id
+                && rec.config.bundle_path == cfg.bundle_path
+                && self.clap.instances.contains_key(&rec.instance_id)
+            {
+                // Recheck a failed proposal only on a new explicit click.
+                if let Some(probe) =
+                    crate::plugin_probe::probe_key(&cfg.bundle_path, &cfg.plugin_id)
+                {
+                    let probe = format!("{probe}|isolated=true");
+                    if matches!(
+                        self.clap.probes.gate(&probe),
+                        crate::plugin_probe::Gate::Blocked(_)
+                    ) {
+                        self.clap.probes.forget(&probe);
+                    }
+                }
+                self.device_chain
+                    .pending_isolation
+                    .insert(key, (self.doc.generation, rec.instance_id));
+                self.sync_clap_plugins_to_engine(Some(ui_time));
+                return;
+            }
+        }
+        // No active node to preserve, or explicitly disabling isolation.
+        cfg.isolated = !cfg.isolated;
+        self.commit_edit(
+            &before,
+            crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
+        );
+    }
+
     fn compare_device(
         &mut self,
         track_id: u64,
@@ -781,16 +846,9 @@ impl DawApp {
                 );
             }
             ChainRequest::ToggleIsolated(slot) => {
-                let Some(idx) = slot else { return };
-                self.snapshot_clap_states_into_project();
-                let before = self.project.clone();
-                if let Some(cfg) = self.project.master_effects.get_mut(idx) {
-                    cfg.isolated = !cfg.isolated;
+                if slot.is_some() {
+                    self.toggle_isolation(MASTER, slot, ui_time);
                 }
-                self.commit_edit(
-                    &before,
-                    crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
-                );
             }
             ChainRequest::RemoveEffect(index) => {
                 self.snapshot_clap_states_into_project();
@@ -1638,23 +1696,17 @@ impl DawApp {
                         ui.weak("Isolated").on_hover_text("This format always runs in a separate process.");
                     } else if !daw_engine::clap_host::is_builtin_bundle(bundle)
                         && ui.add(
-                                Button::new("Isolated")
+                                Button::new(if self.device_chain.pending_isolation.contains_key(&(track_id, role_slot)) {
+                                        "Cancel isolation"
+                                    } else {
+                                        "Isolated"
+                                    })
                                     .small()
                                     .toggled(cfg.isolated, role::ACCENT, OnStyle::Solid)
                                     .tooltip("Run in a separate process for crash protection. Adds buffering during live playback."),
                             ).clicked()
                     {
-                        // Check only on click, before replacing a working node.
-                        // Turning isolation off must still work without a helper.
-                        if cfg.isolated || daw_engine::child_host::isolation_host_configured() {
-                            *request = Some(ChainRequest::ToggleIsolated(slot.map(|(i, _)| i)));
-                        } else {
-                            self.set_status(
-                                "Isolation unavailable: install overdaw-plugin-host beside the DAW",
-                                true,
-                                ui_time,
-                            );
-                        }
+                        *request = Some(ChainRequest::ToggleIsolated(slot.map(|(i, _)| i)));
                     }
                 });
             });
@@ -3022,26 +3074,7 @@ impl DawApp {
                 );
             }
             ChainRequest::ToggleIsolated(slot) => {
-                self.snapshot_clap_states_into_project();
-                let before = self.project.clone();
-                if let Some(track) = self.project.track_mut(track_id) {
-                    match slot {
-                        Some(idx) => {
-                            if let Some(cfg) = track.clap_effects.get_mut(idx) {
-                                cfg.isolated = !cfg.isolated;
-                            }
-                        }
-                        None => {
-                            if let Some(cfg) = track.clap_instrument.as_mut() {
-                                cfg.isolated = !cfg.isolated;
-                            }
-                        }
-                    }
-                }
-                self.commit_edit(
-                    &before,
-                    crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
-                );
+                self.toggle_isolation(track_id, slot, ui_time);
             }
             ChainRequest::RemoveEffect(index) => {
                 // Capture live plug-in state before the chain mutates, so

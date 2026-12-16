@@ -51,6 +51,10 @@ impl AudioEngine {
             return;
         }
 
+        if let Some(feed) = &mut self.mixer.monitor {
+            feed.begin_output_callback(total_frames);
+        }
+
         let mut peak_left = 0.0_f32;
         let mut peak_right = 0.0_f32;
         let mut monitor_peak = 0.0_f32;

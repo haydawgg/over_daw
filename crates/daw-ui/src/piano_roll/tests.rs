@@ -861,6 +861,67 @@ fn select_all_copy_paste_and_duplicate_shortcuts() {
 }
 
 #[test]
+fn looped_duplicate_and_paste_never_create_silent_notes() {
+    let mut editor = Editor::new();
+    let (track, clip) = (editor.track, editor.clip);
+    assert!(editor.project.set_clip_looped(track, clip, true));
+    assert!(editor.project.resize_clip(track, clip, 7_680));
+    let id = editor
+        .project
+        .add_note(track, clip, 60, 100, 3_600, 240)
+        .unwrap();
+    editor.frame(vec![]);
+    editor.view.selected_notes = vec![id];
+    let before = editor.project.clone();
+
+    let (out, _) = editor.frame(vec![key(egui::Key::D)]);
+    assert!(out.status.as_deref().unwrap().contains("loop cycle"));
+    assert!(!out.sequence_dirty && !out.discrete_edited);
+    assert_eq!(editor.view.selected_notes, vec![id]);
+    assert_eq!(editor.project, before);
+
+    // Pasting a phrase must be atomic: the first note would fit, the
+    // second starts at the exclusive end of the editable cycle.
+    let first = before.clip(track, clip).unwrap().notes[0];
+    let note_at = |start_tick| daw_core::MidiNote {
+        start_tick,
+        ..first
+    };
+    let paste = |last| NoteAction::Paste(ClipboardItem::Notes(vec![note_at(0), note_at(last)]));
+    let mut out = PianoRollOutput::default();
+    editor.view.apply_note_action(
+        &editor.ctx,
+        &mut editor.project,
+        track,
+        clip,
+        paste(240),
+        3_600,
+        240,
+        &mut out,
+    );
+    assert!(!out.sequence_dirty && !out.discrete_edited);
+    assert_eq!(editor.project, before);
+    assert_eq!(editor.view.selected_notes, vec![id]);
+
+    // A note ENDING at the cycle boundary is valid on both repetitions.
+    let mut out = PianoRollOutput::default();
+    editor.view.apply_note_action(
+        &editor.ctx,
+        &mut editor.project,
+        track,
+        clip,
+        paste(240),
+        3_360,
+        240,
+        &mut out,
+    );
+    assert!(out.sequence_dirty && out.discrete_edited);
+    let result = editor.project.clip(track, clip).unwrap();
+    assert_eq!(result.effective_note_occurrences().len(), 6);
+    assert_eq!(result.loop_cycle_ticks(), 3_840);
+}
+
+#[test]
 fn ctrl_wheel_zooms_time_around_the_pointer() {
     let mut editor = Editor::new();
     editor.frame(vec![]);
@@ -1338,6 +1399,50 @@ fn clip_notes(app: &DawApp, track: u64, clip: u64) -> Vec<daw_core::MidiNote> {
     app.project
         .clip(track, clip)
         .map_or_else(Vec::new, |clip| clip.notes.clone())
+}
+
+#[test]
+fn unsnapped_drum_paint_keeps_the_onset_without_flooding_the_row() {
+    for (start, end, expected) in [
+        (504., 1_496., [504, 744, 984, 1_224, 1_464]),
+        (1_464., 472., [1_464, 1_224, 984, 744, 504]),
+    ] {
+        let (mut app, ctx, track, clip) = drum_paint_app();
+        app.piano_roll.snap = GridDivision::Off;
+        app.piano_roll.pixels_per_beat = 120.0;
+        for _ in 0..2 {
+            drum_frame(&mut app, &ctx, track, clip, vec![]);
+        }
+        paint_drag(&mut app, &ctx, track, clip, start, end);
+        let hits = clip_notes(&app, track, clip);
+        assert_eq!(hits.len(), expected.len());
+        assert_eq!(
+            hits.iter().map(|n| n.start_tick).collect::<Vec<_>>(),
+            expected
+        );
+        app.perform_undo(1.);
+        assert!(clip_notes(&app, track, clip).is_empty());
+    }
+}
+
+#[test]
+fn unsnapped_drum_erase_sweeps_only_hits_inside_the_row_and_range() {
+    let (mut app, ctx, track, clip) = drum_paint_app();
+    app.piano_roll.snap = GridDivision::Off;
+    app.piano_roll.pixels_per_beat = 120.0;
+    for (pitch, start) in [(36, 504), (36, 823), (36, 1_432), (36, 1_800), (38, 840)] {
+        app.project
+            .add_note(track, clip, pitch, 100, start, 120)
+            .unwrap();
+    }
+    for _ in 0..2 {
+        drum_frame(&mut app, &ctx, track, clip, vec![]);
+    }
+    let original = clip_notes(&app, track, clip);
+    paint_drag(&mut app, &ctx, track, clip, 504., 1_496.);
+    assert_eq!(clip_notes(&app, track, clip), &original[3..]);
+    app.perform_undo(1.);
+    assert_eq!(clip_notes(&app, track, clip), original);
 }
 
 #[test]

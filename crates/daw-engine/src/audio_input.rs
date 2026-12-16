@@ -427,6 +427,8 @@ pub struct MonitorFeed {
     primed: bool,
     /// Most recent hardware input callback length, in input frames.
     burst_frames: Arc<AtomicUsize>,
+    /// Input frames needed by the entire output callback, before render slicing.
+    output_demand: usize,
     input_rate: u32,
     /// Input frames per output frame.
     step: f64,
@@ -458,6 +460,7 @@ impl MonitorFeed {
             consumer,
             primed: false,
             burst_frames: Arc::new(AtomicUsize::new(0)),
+            output_demand: 0,
             input_rate: input_rate.max(1),
             step: 1.0,
             phase: 0.0,
@@ -525,15 +528,22 @@ impl MonitorFeed {
         out
     }
 
+    /// Input and output devices choose their callback sizes independently.
+    /// Several input bursts may be fresh when one output callback begins.
+    pub(crate) fn begin_output_callback(&mut self, frames: usize) {
+        self.output_demand = (frames as f64 * self.step).ceil() as usize;
+    }
+
     /// Cushion and backlog limits in input frames, scaled for faster inputs.
     fn limits(&self) -> (usize, usize) {
         let scale = self.step.max(1.0);
         // Allow a callback plus a cushion for clock drift and scheduling
-        // jitter. Derive this from the producer, not the queue depth, so a
-        // stalled listener still discards old input when it resumes.
+        // jitter. Use both callback sizes, not queue depth: a stalled
+        // listener must still discard old input when it resumes.
         let burst = self
             .burst_frames
             .load(Ordering::Relaxed)
+            .max(self.output_demand)
             .min(MONITOR_CAPACITY_FRAMES);
         let prime = ((MONITOR_PRIME_FRAMES as f64 * scale) as usize).max(burst);
         let max_backlog = ((MONITOR_MAX_BACKLOG_FRAMES as f64 * scale) as usize)
@@ -560,6 +570,12 @@ impl MonitorFeed {
     }
 
     pub fn add_into(&mut self, left: &mut [f32], right: &mut [f32], frames: usize) {
+        self.begin_output_callback(
+            frames
+                .min(left.len())
+                .min(right.len())
+                .min(crate::graph::MAX_BLOCK_FRAMES),
+        );
         self.begin_chunk();
         self.mix_route(InputChannelMap::default(), left, right, frames);
     }
@@ -941,6 +957,75 @@ mod tests {
             assert_eq!(left, [0.75; CONTROL_BLOCK_FRAMES]);
             assert_eq!(right, [0.75; CONTROL_BLOCK_FRAMES]);
         }
+    }
+
+    #[test]
+    fn monitor_keeps_small_input_bursts_for_the_whole_output_callback() {
+        use crate::clap_host::ClapTrackCommand;
+        use crate::graph::CONTROL_BLOCK_FRAMES;
+
+        // The device's 2,048-frame callback is split into 128-frame slices.
+        // Eight smaller input callbacks may all be fresh when rendering starts.
+        const OUTPUT: usize = 2_048;
+        const INPUT: usize = 256;
+        let project = daw_core::Project::default();
+        let (mut engine, mut io) = crate::AudioEngine::from_project(48_000, &project);
+        let (feed, mut writer) = MonitorFeed::for_test(0, 0.0);
+        feed.burst_frames.store(INPUT, Ordering::Relaxed);
+        io.clap_cmd_tx
+            .push(ClapTrackCommand::SetMonitor {
+                feed: Some(Box::new(feed)),
+            })
+            .unwrap();
+        io.clap_cmd_tx
+            .push(ClapTrackCommand::SetMonitorTrack {
+                track_id: project.tracks[0].id,
+            })
+            .unwrap();
+
+        let mut out = [0.0_f32; OUTPUT * 2];
+        for block in 0..4 {
+            if block == 2 {
+                // A stalled listener left two full output buffers of stale
+                // input. Skip them, but keep the fresh buffer that follows.
+                for _ in 0..2 * OUTPUT * 2 {
+                    writer.push(-0.25).unwrap();
+                }
+            }
+            for _ in 0..OUTPUT / INPUT {
+                for _ in 0..INPUT * 2 {
+                    writer.push(0.25).unwrap();
+                }
+            }
+            assert_no_alloc::assert_no_alloc(|| engine.render_interleaved_f32(&mut out, 2));
+            for (index, slice) in out
+                .as_chunks::<{ CONTROL_BLOCK_FRAMES * 2 }>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                assert!(
+                    slice.iter().all(|&sample| sample > 0.01),
+                    "missing or stale input at output callback {block}, slice {index}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn monitor_callback_demand_uses_input_clock_and_adapts_to_buffer_changes() {
+        let (mut feed, _writer) = MonitorFeed::for_test(0, 0.0);
+        feed.set_output_rate(24_000);
+        feed.begin_output_callback(2_048);
+        assert_eq!(feed.limits().0, 4_096);
+        feed.set_output_rate(96_000);
+        feed.begin_output_callback(2_049);
+        assert_eq!(feed.limits().0, 1_025);
+        feed.begin_output_callback(128);
+        assert_eq!(
+            feed.limits(),
+            (MONITOR_PRIME_FRAMES, MONITOR_MAX_BACKLOG_FRAMES)
+        );
     }
 
     #[test]

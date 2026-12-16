@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -153,6 +154,21 @@ pub(crate) enum ExportMode {
     Stems,
 }
 
+/// Approval covers this ordered export plan and only files already present
+/// when the user checked the overwrite box.
+struct StemApproval {
+    items: Vec<(u64, PathBuf)>,
+    existing: BTreeSet<PathBuf>,
+}
+
+fn existing_stems(items: &[(u64, PathBuf)]) -> BTreeSet<PathBuf> {
+    items
+        .iter()
+        .filter(|(_, path)| path.exists())
+        .map(|(_, path)| path.clone())
+        .collect()
+}
+
 #[derive(Default)]
 pub(crate) struct ExportDialog {
     pub open: bool,
@@ -161,7 +177,7 @@ pub(crate) struct ExportDialog {
     overwrite_mix: bool,
     /// One job only. Track order affects filenames, so remember the exact
     /// numbered destinations, not just the folder or a collision count.
-    approved_stems: Option<Vec<(u64, PathBuf)>>,
+    approved_stems: Option<StemApproval>,
     pub(crate) state: ExportState,
     /// Set to stop the render worker (e.g. a plug-in hangs).
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -291,8 +307,19 @@ impl ExportDialog {
             .collect()
     }
 
-    fn take_stem_approval(&mut self, items: &[(u64, PathBuf)]) -> bool {
-        self.approved_stems.take().as_deref() == Some(items)
+    fn take_stem_approval(
+        &mut self,
+        items: &[(u64, PathBuf)],
+    ) -> Result<BTreeSet<PathBuf>, ExportError> {
+        let approval = self.approved_stems.take();
+        let existing = existing_stems(items);
+        if existing.is_empty()
+            || approval.is_some_and(|a| a.items == items && a.existing == existing)
+        {
+            Ok(existing)
+        } else {
+            Err(ExportError::DestinationExists)
+        }
     }
 
     pub fn is_running(&self) -> bool {
@@ -2182,12 +2209,13 @@ impl DawApp {
                                 if items.len() > 6 {
                                     ui.weak(format!("… and {} more", items.len() - 6));
                                 }
-                                let collisions = if export.destination.is_some() {
-                                    items.iter().filter(|(_, path)| path.exists()).count()
+                                let existing = if export.destination.is_some() {
+                                    existing_stems(&items)
                                 } else {
-                                    0
+                                    BTreeSet::new()
                                 };
-                                if collisions == 0 || export.approved_stems.as_ref() != Some(&items) {
+                                let collisions = existing.len();
+                                if collisions == 0 || export.approved_stems.as_ref().is_some_and(|a| a.items != items || a.existing != existing) {
                                     export.approved_stems = None;
                                 }
                                 if collisions > 0 {
@@ -2197,7 +2225,7 @@ impl DawApp {
                                     ));
                                     let mut approved = export.approved_stems.is_some();
                                     if ui.checkbox(&mut approved, "Overwrite existing stem files").changed() {
-                                        export.approved_stems = approved.then_some(items);
+                                        export.approved_stems = approved.then_some(StemApproval { items, existing });
                                     }
                                 }
                             }
@@ -2724,23 +2752,24 @@ impl DawApp {
         let export = &mut self.files.export;
         let stems_mode = export.mode == ExportMode::Stems;
         let mut stems = Vec::new();
-        let overwrite = if stems_mode {
+        let mut approved_stems = BTreeSet::new();
+        if stems_mode {
             stems = export.stem_items(&self.project);
-            let approved = export.take_stem_approval(&stems);
+            // Includes auto-start after folder selection and retries. Send only
+            // the approved collisions; late arrivals must still be protected.
+            approved_stems = match export.take_stem_approval(&stems) {
+                Ok(approved) => approved,
+                Err(error) => {
+                    export.state = ExportState::Finished(Err(error));
+                    return;
+                }
+            };
             if stems.is_empty() {
                 export.state = ExportState::Idle;
                 return;
             }
-            // Includes auto-start after folder selection and retries. The
-            // worker still checks for files created after this preflight.
-            if !approved && stems.iter().any(|(_, path)| path.exists()) {
-                export.state = ExportState::Finished(Err(ExportError::DestinationExists));
-                return;
-            }
-            approved
-        } else {
-            export.overwrite_mix
-        };
+        }
+        let overwrite = export.overwrite_mix;
         let failures = self.snapshot_all_clap_states_into_project();
         if let Some(message) = crate::clap_sync::snapshot_abort_message(&failures) {
             let ui_time = ctx.input(|i| i.time);
@@ -2773,7 +2802,7 @@ impl DawApp {
                     stems,
                     origin,
                     config,
-                    overwrite,
+                    approved_stems,
                     allow_missing_media,
                     metadata,
                     &cancel,
@@ -3430,18 +3459,53 @@ mod tests {
         let track = app.project.tracks[0].id;
         let export = &mut app.files.export;
         export.choose_preset(ExportPreset::Stems);
-        export.destination = Some(PathBuf::from("stems"));
+        let dir = tempfile::tempdir().unwrap();
+        export.destination = Some(dir.path().to_owned());
         export.stem_selection.insert(track);
         let first = export.stem_items(&app.project);
-        export.approved_stems = Some(first.clone());
-        assert!(export.take_stem_approval(&first));
-        assert!(!export.take_stem_approval(&first));
+        std::fs::write(&first[0].1, b"mix").unwrap();
+        let approve = || StemApproval {
+            items: first.clone(),
+            existing: existing_stems(&first),
+        };
+        export.approved_stems = Some(approve());
+        assert_eq!(
+            export.take_stem_approval(&first).unwrap(),
+            existing_stems(&first)
+        );
+        assert!(export.take_stem_approval(&first).is_err());
 
-        export.approved_stems = Some(first.clone());
+        export.approved_stems = Some(approve());
         app.project.track_mut(track).unwrap().name = "Renamed".to_owned();
         let renamed = export.stem_items(&app.project);
-        assert!(!export.take_stem_approval(&renamed));
-        assert!(!export.take_stem_approval(&first));
+        std::fs::write(&renamed[0].1, b"other mix").unwrap();
+        assert!(export.take_stem_approval(&renamed).is_err());
+        assert!(export.take_stem_approval(&first).is_err());
+    }
+
+    #[test]
+    fn stem_approval_excludes_new_collisions_in_the_same_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut export = ExportDialog::default();
+        let items = vec![(1, dir.path().join("A.wav")), (2, dir.path().join("B.wav"))];
+        std::fs::write(&items[0].1, b"old A").unwrap();
+        let approve = || StemApproval {
+            items: items.clone(),
+            existing: existing_stems(&items),
+        };
+        export.approved_stems = Some(approve());
+        assert_eq!(
+            export.take_stem_approval(&items).unwrap(),
+            BTreeSet::from([items[0].1.clone()])
+        );
+
+        export.approved_stems = Some(approve());
+        std::fs::write(&items[1].1, b"new B").unwrap();
+        assert!(matches!(
+            export.take_stem_approval(&items),
+            Err(ExportError::DestinationExists)
+        ));
+        assert!(export.approved_stems.is_none());
     }
 
     #[test]
