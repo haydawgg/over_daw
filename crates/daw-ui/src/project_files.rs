@@ -849,7 +849,8 @@ impl DawApp {
     /// `last_written` already matched the live project and its file is
     /// still there. A merely-started (async) or skipped write returns
     /// `false` — callers releasing recording journals rely on this instead
-    /// of guessing from the mere existence of some snapshot file.
+    /// of guessing from the mere existence of some snapshot file. A poll
+    /// without `wait` that isn't due returns `false` without touching disk.
     fn write_recovery(&mut self, ui_time: f64, wait: bool) -> bool {
         self.reap_recovery_writer(false, ui_time);
         // A writer may still be running with an older capture. Joined
@@ -873,11 +874,13 @@ impl DawApp {
         let Some(recovery) = self.files.recovery.as_mut() else {
             return false;
         };
+        // The per-frame poll (`wait == false`) ignores the answer, so it
+        // skips the file stat and the project comparison behind it.
         if recovery.previous.is_some() || (!wait && ui_time < recovery.next_save) {
-            return self.recovery_snapshot_matches_current();
+            return wait && self.recovery_snapshot_matches_current();
         }
         if !self.doc.dirty {
-            return self.recovery_snapshot_matches_current();
+            return wait && self.recovery_snapshot_matches_current();
         }
         recovery.next_save = ui_time + 10.0;
         let path = recovery.path.clone();
