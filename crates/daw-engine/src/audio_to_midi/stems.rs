@@ -611,7 +611,7 @@ where
         return Err(msg(format!("downloaded model {file_name} is empty")));
     }
 
-    if let Some(expected) = expected_sha256 {
+    if let Some(expected) = expected_sha256.map(normalize_sha256) {
         let actual = file_sha256(&partial)?;
         if actual != expected {
             return Err(msg(format!(
@@ -644,12 +644,19 @@ fn model_is_valid(path: &Path, expected_sha256: Option<&str>) -> bool {
     let Some(expected) = expected_sha256 else {
         return true;
     };
-    let expected = expected
-        .trim()
-        .strip_prefix("sha256:")
-        .unwrap_or(expected.trim())
-        .to_ascii_lowercase();
+    let expected = normalize_sha256(expected);
     file_sha256(path).is_ok_and(|actual| actual == expected)
+}
+
+/// A published digest in the form [`file_sha256`] returns: trimmed,
+/// without a `sha256:` prefix, lowercase hex. The cache check and the
+/// fresh-download check must agree, or a valid download is rejected.
+fn normalize_sha256(digest: &str) -> String {
+    let digest = digest.trim();
+    digest
+        .strip_prefix("sha256:")
+        .unwrap_or(digest)
+        .to_ascii_lowercase()
 }
 
 /// Downloads `url` to `dest` with `ureq`, streaming so cancellation stays
@@ -1405,6 +1412,28 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(stub.contains("not implemented"), "{stub}");
+    }
+
+    #[test]
+    fn a_prefixed_uppercase_digest_accepts_a_matching_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        let payload = b"fake-model-bytes".to_vec();
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(&payload);
+        let digest = format!(" sha256:{} ", hex(&hasher.finalize()).to_ascii_uppercase());
+
+        let dest = ensure_model_cached(
+            dir.path(),
+            "model.onnx",
+            "https://example.test/model.onnx",
+            Some(&digest),
+            &cancel,
+            &|_| {},
+            |dest, _cancel, _progress| Ok(std::fs::write(dest, &payload)?),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
     }
 
     #[test]

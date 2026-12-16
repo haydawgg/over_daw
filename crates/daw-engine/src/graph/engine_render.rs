@@ -488,6 +488,7 @@ impl AudioEngine {
         }
         let step = f64::from(buffer.sample_rate.max(1)) / f64::from(self.sample_rate.max(1));
         let mut finished = false;
+        let (left, right) = (buffer.left_slice(), buffer.right_slice());
         for i in 0..frames {
             let index = self.preview_pos.floor() as usize;
             if index + 1 >= total {
@@ -495,10 +496,8 @@ impl AudioEngine {
                 break;
             }
             let frac = (self.preview_pos - index as f64) as f32;
-            let l =
-                buffer.left_slice()[index] * (1.0 - frac) + buffer.left_slice()[index + 1] * frac;
-            let r =
-                buffer.right_slice()[index] * (1.0 - frac) + buffer.right_slice()[index + 1] * frac;
+            let l = left[index] * (1.0 - frac) + left[index + 1] * frac;
+            let r = right[index] * (1.0 - frac) + right[index + 1] * frac;
             self.scratch_left[i] += l * self.preview_gain;
             self.scratch_right[i] += r * self.preview_gain;
             self.preview_pos += step;

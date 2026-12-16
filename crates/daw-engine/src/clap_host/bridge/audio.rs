@@ -39,7 +39,11 @@ impl Audio {
         self.release = true;
         self.output.iter_mut().for_each(|b| b.fill(0.));
         if let Endpoint::Offline(chain) = &self.endpoint
-            && chain.lock().unwrap().reset().is_err()
+            && chain
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reset()
+                .is_err()
         {
             self.shared.failed.store(true, Ordering::Release);
         }
@@ -153,7 +157,7 @@ impl Audio {
             }
             Endpoint::Offline(chain) => chain
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .process_audio_f32(
                     &context,
                     input,

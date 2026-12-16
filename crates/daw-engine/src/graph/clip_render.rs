@@ -119,6 +119,9 @@ pub(super) fn render_track_audio_clips(
 
         let start_idx = (overlap_start - sub_start) as usize;
         let count = (overlap_end - overlap_start) as usize;
+        // Resolve the channel slices once per clip: for mapped audio each
+        // lookup is a dynamic call, which adds up at every sample.
+        let (left, right) = (clip.buffer.left_slice(), clip.buffer.right_slice());
 
         for k in 0..count {
             let i = start_idx + k;
@@ -136,17 +139,9 @@ pub(super) fn render_track_audio_clips(
             // path, folding ultrasonic energy into the audible band;
             // use a windowed sinc there (Hermite stays for step <= 1).
             let (interp_l, interp_r) = if ratio > 1.0 {
-                sinc_at_stereo(
-                    clip.buffer.left_slice(),
-                    clip.buffer.right_slice(),
-                    src_pos,
-                    ratio,
-                )
+                sinc_at_stereo(left, right, src_pos, ratio)
             } else {
-                (
-                    hermite_at(clip.buffer.left_slice(), idx0, frac),
-                    hermite_at(clip.buffer.right_slice(), idx0, frac),
-                )
+                (hermite_at(left, idx0, frac), hermite_at(right, idx0, frac))
             };
 
             // ~2 ms de-click envelope at clip boundaries and active loop edges.
