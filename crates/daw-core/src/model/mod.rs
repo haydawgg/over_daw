@@ -24,6 +24,8 @@ mod production;
 pub use production::*;
 mod routing;
 mod sanitize;
+mod sections;
+pub use sections::SongSection;
 mod split;
 mod time_edit;
 mod track;

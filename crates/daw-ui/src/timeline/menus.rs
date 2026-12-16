@@ -1,7 +1,7 @@
 use super::*;
 
 impl TimelineView {
-    /// Inline name field over a marker flag. Enter or clicking away keeps the name;
+    /// Inline name field over the section block. Enter or clicking away keeps the name;
     /// Escape cancels.
     pub(super) fn show_marker_rename(
         &mut self,
@@ -26,7 +26,7 @@ impl TimelineView {
             .show(ui.ctx(), |ui| {
                 ui.add(
                     egui::TextEdit::singleline(draft)
-                        .desired_width(rect.width().max(120.0))
+                        .desired_width(rect.width().clamp(120.0, 280.0))
                         .font(egui::TextStyle::Small)
                         .hint_text("Marker name"),
                 )

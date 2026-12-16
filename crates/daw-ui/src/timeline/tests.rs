@@ -16,7 +16,7 @@ fn run_timeline_frame(
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(960.0, 320.0),
+                egui::vec2(960.0, 320.0 + SECTIONS_HEIGHT + 6.0),
             )),
             focused: true,
             events,
@@ -726,7 +726,8 @@ fn ctrl_click_toggles_clips_in_the_selection() {
     );
     // Lane rects: find where the clips are drawn from the view's layout.
     let lane_x = |tick: u64| 190.0 + tick as f32 * (48.0 / 960.0) + 20.0;
-    let row_y = |row: usize| 85.0 + row as f32 * TRACK_ROW_HEIGHT;
+    let rows = view.last_lane_rects.clone();
+    let row_y = |row: usize| rows[row].1.center().y;
     click(
         &mut view,
         &mut selected_track,
@@ -767,7 +768,17 @@ fn clip_drag_released_below_the_lanes_lands_on_the_nearest_lane() {
     let mut selected_clip = None;
     let mut focus = EditorFocus::Timeline;
     let lane_x = |tick: u64| 190.0 + tick as f32 * (48.0 / 960.0) + 20.0;
-    let row_y = |row: usize| 85.0 + row as f32 * TRACK_ROW_HEIGHT;
+    run_timeline_frame(
+        &ctx,
+        &mut view,
+        &mut project,
+        &mut selected_track,
+        &mut selected_clip,
+        &mut focus,
+        vec![],
+    );
+    let rows = view.last_lane_rects.clone();
+    let row_y = |row: usize| rows[row].1.center().y;
     let start = egui::pos2(lane_x(0), row_y(0));
     // Well below the last lane, where the move used to be refused and dropped.
     let below = egui::pos2(lane_x(0), row_y(1) + TRACK_ROW_HEIGHT * 1.5);
@@ -895,7 +906,7 @@ fn right_click_on_empty_lane_offers_new_clip_and_paste() {
         .1
     };
     frame(&mut view, vec![]);
-    let pos = egui::pos2(600.0, 85.0);
+    let pos = egui::pos2(600.0, view.last_lane_rects[0].1.center().y);
     let button = |pressed| egui::Event::PointerButton {
         pos,
         pressed,
@@ -1659,7 +1670,7 @@ fn clip_tracks_context_menu_targets_right_clicked_audio() {
         .1
     };
     frame(&mut view, vec![]);
-    let pos = egui::pos2(240., 85.);
+    let pos = view.last_lane_rects[0].1.left_center() + egui::vec2(50., 0.);
     let button = |pressed| egui::Event::PointerButton {
         pos,
         pressed,
@@ -1802,4 +1813,152 @@ fn shrinking_the_arrangement_reveals_the_selected_track() {
         row.top() > 50. && row.bottom() <= 185.,
         "selected row {row:?}"
     );
+}
+
+#[test]
+fn sections_lane_seeks_and_only_reorders_on_a_new_boundary() {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    ctx.enable_accesskit();
+    let mut project = Project::demo_4bar();
+    let bar = project.signature_map().bar_tick(1);
+    project.markers.clear();
+    let intro = project.add_section(0, "Intro");
+    let verse = project.add_section(2 * bar, "Verse");
+    let mut view = TimelineView {
+        pixels_per_beat: 36.0,
+        ..Default::default()
+    };
+    let mut focus = EditorFocus::Timeline;
+    let mut frame = |view: &mut TimelineView, project: &mut Project, events| {
+        run_timeline_frame(
+            &ctx, view, project, &mut None, &mut None, &mut focus, events,
+        )
+    };
+    let (_, output) = frame(&mut view, &mut project, vec![]);
+    let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+    let lane = nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("Song sections"))
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    let at = |bars: f32| {
+        egui::pos2(
+            lane.x0 as f32 + bars * 144.0,
+            ((lane.y0 + lane.y1) / 2.0) as f32,
+        )
+    };
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let start = at(3.0);
+    frame(
+        &mut view,
+        &mut project,
+        vec![egui::Event::PointerMoved(start)],
+    );
+    let (seek, _) = frame(
+        &mut view,
+        &mut project,
+        vec![button(start, true), button(start, false)],
+    );
+    assert_eq!(seek.seek_tick, Some(2 * bar));
+    assert!(!seek.discrete_edited);
+    assert_eq!(view.selected_section, Some(verse));
+    for (target, moved) in [(at(2.7), false), (at(0.1), true)] {
+        frame(
+            &mut view,
+            &mut project,
+            vec![egui::Event::PointerMoved(start)],
+        );
+        frame(&mut view, &mut project, vec![button(start, true)]);
+        frame(
+            &mut view,
+            &mut project,
+            vec![egui::Event::PointerMoved(target)],
+        );
+        let (out, _) = frame(&mut view, &mut project, vec![button(target, false)]);
+        assert_eq!(out.discrete_edited, moved);
+        assert_eq!(out.full_engine_sync, moved);
+        assert_eq!(
+            project.sections()[0].marker_id,
+            if moved { verse } else { intro }
+        );
+    }
+    view.reset_project_state();
+    assert!(view.selected_section.is_none());
+}
+
+#[test]
+fn alt_drag_copies_a_song_section_in_one_undo_step() {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut app = crate::DawApp::new();
+    app.apply_capture_scenario(crate::capture::Scenario::Sections);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut draw = |app: &mut crate::DawApp, events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1340., 880.),
+                )),
+                ..Default::default()
+            },
+            |ui| eframe::App::ui(app, ui, &mut frame),
+        );
+        output.textures_delta.clear();
+        output.shapes
+    };
+    draw(&mut app, vec![]);
+    let shapes = draw(&mut app, vec![]);
+    let block = |label: &str| {
+        shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == label && t.pos.y > 100. => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let start = block("Intro");
+    let target = block("Chorus");
+    let before = app.project.clone();
+    let history = app.undo.history.undo_len();
+    let press = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::ALT,
+    };
+    for event in [
+        egui::Event::PointerMoved(start),
+        press(start, true),
+        egui::Event::PointerMoved(target),
+        press(target, false),
+    ] {
+        draw(
+            &mut app,
+            vec![egui::Event::ModifiersChanged(egui::Modifiers::ALT), event],
+        );
+    }
+    let names: Vec<_> = app
+        .project
+        .markers
+        .iter()
+        .map(|m| m.name.as_str())
+        .collect();
+    assert_eq!(names, ["Intro", "Verse", "Intro", "Chorus"]);
+    assert_eq!(app.undo.history.undo_len(), history + 1);
+    app.perform_undo(0.);
+    assert_eq!(app.project.markers, before.markers);
+    assert_eq!(app.project.tracks, before.tracks);
 }

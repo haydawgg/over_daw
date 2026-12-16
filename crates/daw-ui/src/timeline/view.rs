@@ -45,6 +45,7 @@ impl TimelineView {
         if !release && !ui.input(|i| i.pointer.primary_down()) {
             self.drag = TimelineDrag::None;
             self.auto_drag = None;
+            self.section_drag = None;
             self.last_ruler_seek = None;
         }
         self.file_drop_target = None;
@@ -385,16 +386,12 @@ impl TimelineView {
 
         ui.add_space(4.0);
 
-        // Markers get their own strip under the bar numbers.
-        let ruler_height = if project.markers.is_empty() {
-            24.0_f32
-        } else {
-            34.0
-        } + if project.tempo_points.is_empty() {
-            0.0
-        } else {
-            12.0
-        };
+        let ruler_height = 24.0
+            + if project.tempo_points.is_empty() {
+                0.0
+            } else {
+                12.0
+            };
         let lane_height = self.row_height();
         let gutter_width = (ui.available_width() * 0.22).clamp(144.0, 190.0);
 
@@ -476,6 +473,56 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
             ));
         });
 
+        let section_response = ui
+            .horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let (header, _) = ui.allocate_exact_size(
+                    egui::vec2(gutter_width, SECTIONS_HEIGHT),
+                    egui::Sense::hover(),
+                );
+                ui.painter()
+                    .rect_filled(header, 0.0, theme::palette::SPACER);
+                ui.painter().text(
+                    header.left_center() + egui::vec2(8.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    "SECTIONS",
+                    egui::FontId::proportional(10.0),
+                    theme::palette::TEXT_MUTED,
+                );
+                let plus = egui::Rect::from_center_size(
+                    header.right_center() - egui::vec2(16.0, 0.0),
+                    egui::vec2(24.0, 22.0),
+                );
+                let append = project.markers.iter().any(|m| m.tick == playhead_tick);
+                if ui
+                    .put(
+                        plus,
+                        Button::icon(Icon::Plus)
+                            .small()
+                            .accessible_label("Add section")
+                            .tooltip(if append {
+                                "Append a section after the last one"
+                            } else {
+                                "Start a section at the playhead"
+                            }),
+                    )
+                    .clicked()
+                {
+                    let tick = if append {
+                        project.next_section_start()
+                    } else {
+                        playhead_tick
+                    };
+                    self.add_song_section(project, tick, &mut out);
+                    *editor_focus = EditorFocus::Timeline;
+                }
+                ui.allocate_exact_size(
+                    egui::vec2(ruler_viewport_rect.width(), SECTIONS_HEIGHT),
+                    egui::Sense::click_and_drag(),
+                )
+                .1
+            })
+            .inner;
         let tempo_response = self.tempo_lane.visible.then(|| {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -609,6 +656,15 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
             lanes_viewport,
             canvas_ticks,
             meter_response,
+        );
+        self.draw_sections_lane(
+            ui,
+            &mut frame,
+            section_response,
+            ruler_viewport_rect.left() - h_scroll_x,
+            px_per_tick,
+            lanes_viewport,
+            playhead_tick,
         );
         let clip_has_focus = frame.clip_has_focus;
         let rename_rect = frame.rename_rect;

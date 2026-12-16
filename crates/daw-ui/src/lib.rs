@@ -842,22 +842,14 @@ fn first_selected_clip(project: &Project, track_id: Option<u64>) -> Option<Selec
 
 fn project_total_bars(project: &Project) -> u32 {
     let meter = project.signature_map();
-    let max_midi_end = project
-        .tracks
-        .iter()
-        .flat_map(|t| t.clips.iter())
-        .map(|c| c.start_tick.saturating_add(c.length_ticks))
-        .max()
-        .unwrap_or(0);
-    let max_audio_end = project
-        .tracks
-        .iter()
-        .flat_map(|t| t.playback_audio_clips())
-        .map(|c| c.start_tick.saturating_add(c.length_ticks))
-        .max()
-        .unwrap_or(0);
-    let max_tick = max_midi_end
-        .max(max_audio_end)
+    let max_tick = project
+        .content_end_tick()
+        .max(
+            project
+                .markers
+                .last()
+                .map_or(0, |marker| meter.shift_bars(marker.tick, 1)),
+        )
         .max(project.transport.loop_region.end_tick)
         .max(
             project
