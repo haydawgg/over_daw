@@ -32,6 +32,7 @@ pub fn render_clip_window(
         &mut right,
         frames,
         AudioRenderContext {
+            loop_wrapped: false,
             start_sample,
             sample_rate,
             playing: true,
@@ -88,9 +89,11 @@ pub(super) fn render_track_audio_clips(
 
         let clip_len = clip_end_sample - clip_start_sample;
         let eff_fade = fade_len.min((clip_len / 2).max(1));
+        // Playing into the loop start is continuous audio; only a wrap
+        // jumps there.
         let loop_start_fade = loop_samples
             .map(|(start, _)| start)
-            .filter(|&ls| ls > clip_start_sample && ls < clip_end_sample);
+            .filter(|&ls| ctx.loop_wrapped && ls > clip_start_sample && ls < clip_end_sample);
         let loop_end_fade = loop_samples
             .map(|(_, end)| end)
             .filter(|&le| le > clip_start_sample && le <= clip_end_sample);
@@ -147,11 +150,11 @@ pub(super) fn render_track_audio_clips(
             // ~2 ms de-click envelope at clip boundaries and active loop edges.
             let mut env = 1.0_f32;
             let from_start = s - clip_start_sample;
-            if from_start < eff_fade {
+            if from_start < eff_fade && !clip.joins_previous {
                 env = env.min((from_start as f32) / (eff_fade as f32));
             }
             let before_end = clip_end_sample - s;
-            if before_end <= eff_fade {
+            if before_end <= eff_fade && !clip.joins_next {
                 env = env.min(((before_end - 1) as f32) / (eff_fade as f32));
             }
             if let Some(ls) = loop_start_fade

@@ -514,6 +514,12 @@ pub struct ScheduledAudioClip {
     /// this to shift pitch and speed together without an offline render.
     pub playback_rate: f64,
     pub buffer: Arc<DecodedAudio>,
+    /// The previous cycle of the same looped clip ends exactly where this
+    /// one starts, so the seam is not a clip edge: no de-click fade-in.
+    pub joins_previous: bool,
+    /// The next cycle of the same looped clip starts exactly where this one
+    /// ends: no de-click fade-out.
+    pub joins_next: bool,
 }
 
 /// Immutable snapshot of all playable audio clips allocated on the UI thread.

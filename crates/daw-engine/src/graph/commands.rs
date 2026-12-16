@@ -28,7 +28,11 @@ impl AudioEngine {
                         tone.stop();
                     }
                     self.mixer.metronome.cancel_count_in();
+                    let stopping = !playing && self.sequencer.is_playing();
                     self.sequencer.set_playing(playing, &mut self.mixer);
+                    if stopping {
+                        self.mixer.reset_hardware_outputs();
+                    }
                     // Start automation/modulation on the play/seek frame, not
                     // at whatever remainder an idle host buffer left.
                     self.mixer.control_frames_left = 0;
@@ -41,7 +45,11 @@ impl AudioEngine {
                         tone.stop();
                     }
                     self.mixer.metronome.cancel_count_in();
+                    let stopping = !playing && self.sequencer.is_playing();
                     self.sequencer.set_playing(playing, &mut self.mixer);
+                    if stopping {
+                        self.mixer.reset_hardware_outputs();
+                    }
                     self.sequencer.acknowledge_transport(generation);
                     self.mixer.control_frames_left = 0;
                 }
@@ -65,7 +73,11 @@ impl AudioEngine {
                 }
                 Command::StopAndRewind { generation } => {
                     self.mixer.metronome.cancel_count_in();
+                    let stopping = self.sequencer.is_playing();
                     self.sequencer.stop_and_rewind(generation, &mut self.mixer);
+                    if stopping {
+                        self.mixer.reset_hardware_outputs();
+                    }
                     self.mixer.reset_compensation();
                     self.mixer.control_frames_left = 0;
                 }

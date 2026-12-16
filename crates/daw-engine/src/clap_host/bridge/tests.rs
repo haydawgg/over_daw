@@ -43,6 +43,7 @@ fn bridge_transport_preserves_time_signature_loop_and_pause() {
     use daw_core::{LoopRegion, TempoMap};
     let map = TempoMap::new(120., &[]);
     let ctx = AudioRenderContext {
+        loop_wrapped: false,
         start_sample: 48000,
         playing: false,
         loop_region: LoopRegion {

@@ -1342,6 +1342,8 @@ impl AudioBufferCache {
                                 }
                             };
                             clips.push(ScheduledAudioClip {
+                                joins_previous: false,
+                                joins_next: false,
                                 track_id: track.id,
                                 clip_id: clip.id,
                                 start_tick,
@@ -1395,6 +1397,16 @@ impl AudioBufferCache {
         // thread, so playback itself does no extra work). A longer explicit
         // fade keeps its own curve; an auto-extended fade uses EqualPower.
         clips.sort_by_key(|clip| (clip.track_id, clip.start_tick, clip.clip_id));
+        // Back-to-back cycles of one looped clip play as one continuous
+        // region: their shared edge gets no de-click dip to silence.
+        for index in 1..clips.len() {
+            let (before, after) = clips.split_at_mut(index);
+            let (a, b) = (&mut before[index - 1], &mut after[0]);
+            if a.track_id == b.track_id && a.clip_id == b.clip_id && a.end_tick == b.start_tick {
+                a.joins_next = true;
+                b.joins_previous = true;
+            }
+        }
         for index in 0..clips.len().saturating_sub(1) {
             let (a_end, b_start, b_end, same_track) = {
                 let a = &clips[index];
@@ -1697,6 +1709,15 @@ mod tests {
         assert_eq!(
             (entries[1].fade_in_ticks, entries[1].fade_out_ticks),
             (0, 240)
+        );
+        // The seam between cycles is continuous, not a pair of clip edges.
+        assert_eq!(
+            (entries[0].joins_previous, entries[0].joins_next),
+            (false, true)
+        );
+        assert_eq!(
+            (entries[1].joins_previous, entries[1].joins_next),
+            (true, false)
         );
     }
 

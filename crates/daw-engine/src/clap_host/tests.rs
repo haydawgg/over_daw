@@ -1551,6 +1551,7 @@ fn transport_carries_quarter_note_tempo_loop_and_meter_while_paused() {
         }],
     );
     let ctx = AudioRenderContext {
+        loop_wrapped: false,
         start_sample: 144_000,
         playing: false,
         loop_region: LoopRegion {
