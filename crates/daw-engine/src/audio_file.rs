@@ -19,7 +19,10 @@ use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptio
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
-const MAX_WAVEFORM_PEAKS: usize = 1024;
+/// Frames per finest waveform peak bin: fine enough that a zoomed-in clip keeps
+/// its detail (coarser levels for zoomed-out views live in `DecodedAudio`).
+const WAVEFORM_FRAMES_PER_PEAK: usize = 256;
+const MAX_WAVEFORM_PEAKS: usize = 1 << 20;
 const MIN_WAVEFORM_PEAKS: usize = 64;
 
 /// Errors raised while probing or decoding an audio sample file.
@@ -628,14 +631,15 @@ fn sanitize_sample(sample: f32) -> f32 {
     }
 }
 
-/// Min/max waveform overview peaks for a decoded stereo buffer.
+/// Min/max peak bins over both channels (`WAVEFORM_FRAMES_PER_PEAK` frames each),
+/// so out-of-phase stereo material still shows its real level.
 pub fn compute_waveform_peaks(left: &[f32], right: &[f32]) -> Vec<(f32, f32)> {
     let total_frames = left.len().min(right.len());
     if total_frames == 0 {
         return Vec::new();
     }
 
-    let target_bins = (total_frames / 128)
+    let target_bins = (total_frames / WAVEFORM_FRAMES_PER_PEAK)
         .clamp(MIN_WAVEFORM_PEAKS, MAX_WAVEFORM_PEAKS)
         .min(total_frames);
     let mut peaks = Vec::with_capacity(target_bins);
@@ -647,10 +651,9 @@ pub fn compute_waveform_peaks(left: &[f32], right: &[f32]) -> Vec<(f32, f32)> {
             .min(total_frames);
         let mut lo = f32::INFINITY;
         let mut hi = f32::NEG_INFINITY;
-        for i in start..end {
-            let mono = 0.5 * (left[i] + right[i]);
-            lo = lo.min(mono);
-            hi = hi.max(mono);
+        for (&l, &r) in left[start..end].iter().zip(&right[start..end]) {
+            lo = lo.min(l.min(r));
+            hi = hi.max(l.max(r));
         }
         peaks.push((lo, hi));
     }

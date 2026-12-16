@@ -22,6 +22,7 @@ impl TimelineView {
         let tempo = project.tempo_map();
         let ticks_per_beat = project.transport.time_signature.ticks_per_beat().max(1);
         self.apply_wheel_zoom(ui, ticks_per_beat);
+        self.step_zoom_glide(ui, ticks_per_beat);
         self.sync_selection(project, *selected_track_id, *selected_clip);
         self.automation_lanes.retain(|id, params| {
             let Some(track) = project.track(*id) else {
@@ -525,15 +526,13 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
         let mut horizontal_scroll = egui::ScrollArea::horizontal()
             .id_salt("timeline_horizontal_scroll")
             .auto_shrink([false, false]);
-        if let Some(tick) = self.pending_scroll_tick.take().or_else(|| {
-            let (start, end) = self.viewport_ticks?;
-            (self.follow_playhead
-                && project.transport.playing
-                && (playhead_tick < start || playhead_tick >= end))
-                .then_some(playhead_tick)
-        }) {
+        if let Some(tick) = self.pending_scroll_tick.take() {
+            self.follow_scroll = None;
             horizontal_scroll =
                 horizontal_scroll.horizontal_scroll_offset(tick as f32 * px_per_tick);
+        } else if let Some(offset) = self.follow_scroll_offset(ui, project, playhead_tick) {
+            horizontal_scroll =
+                horizontal_scroll.horizontal_scroll_offset(offset as f32 * px_per_tick);
         }
 
         let grid = Grid {
@@ -584,6 +583,7 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
                     lanes_viewport = h_out.inner_rect;
                 });
             });
+        self.apply_drag_autoscroll(ui, lanes_viewport, h_scroll_x, canvas_width, px_per_tick);
 
         self.draw_ruler(
             ui,

@@ -242,6 +242,23 @@ pub struct TransportBar {
     pub suppress_overview: bool,
     /// Overview drag: ticks between the visible window's left edge and the pointer.
     overview_grab: Option<u64>,
+    /// Smoothed playhead for drawing between audio callbacks.
+    display: DisplayClock,
+}
+
+/// The engine reports the playhead once per audio buffer (5 to 40 ms), which the
+/// UI samples at its own frame rate, so the raw position moves in uneven steps.
+/// This clock advances by elapsed time and eases toward the reported position.
+#[derive(Debug, Clone, Copy, Default)]
+struct DisplayClock {
+    /// Smoothed position in ticks, valid while `playing`.
+    tick: f64,
+    last_time: f64,
+    /// Engine tick and UI time when that tick was first seen.
+    anchor: Option<(u64, f64)>,
+    /// Ticks per second at the anchor.
+    rate: f64,
+    playing: bool,
 }
 
 impl Default for TransportBar {
@@ -259,6 +276,7 @@ impl Default for TransportBar {
             show_overview: false,
             suppress_overview: false,
             overview_grab: None,
+            display: DisplayClock::default(),
         }
     }
 }
@@ -313,11 +331,6 @@ pub(crate) fn beat_pulse_intensity(playhead_tick: u64, ticks_per_beat: u64) -> f
     }
 }
 
-/// One decay step of a meter peak-hold tick (never below the current level).
-pub(crate) fn peak_hold_decay(hold: f32, level: f32, dt_secs: f32) -> f32 {
-    (hold * (-dt_secs.max(0.0) / 1.2).exp()).max(level.max(0.0))
-}
-
 impl TransportBar {
     /// Updates engine-owned runtime playhead fields from atomic telemetry.
     ///
@@ -334,6 +347,65 @@ impl TransportBar {
             transport.playhead_tick = telemetry.playhead_tick;
             transport.playing = telemetry.playing;
             self.requested_playing = None;
+        }
+    }
+
+    /// Advances the smoothed playhead to UI time `now` (call once per frame, after
+    /// [`Self::sync_from_telemetry`]). `tempo` is only built when the engine's
+    /// position changed.
+    pub(crate) fn update_display_clock(
+        &mut self,
+        transport: &TransportState,
+        now: f64,
+        tempo: impl FnOnce() -> daw_core::TempoMap,
+    ) {
+        let clock = &mut self.display;
+        if !transport.playing {
+            *clock = DisplayClock::default();
+            return;
+        }
+        let engine_tick = self.playhead_tick;
+        if clock.anchor.is_none_or(|(tick, _)| tick != engine_tick) {
+            let tempo = tempo();
+            let rate = self.sample_rate.max(1);
+            let sample = tempo.tick_to_sample(engine_tick, rate);
+            clock.rate = (tempo.sample_to_tick_f64(sample + u64::from(rate), rate)
+                - tempo.sample_to_tick_f64(sample, rate))
+            .max(0.0);
+            clock.anchor = Some((engine_tick, now));
+        }
+        let (anchor_tick, anchor_time) = clock.anchor.unwrap_or((engine_tick, now));
+        // Never extrapolate far past the last report (a stalled stream stops).
+        let measured = anchor_tick as f64 + (now - anchor_time).clamp(0.0, 0.1) * clock.rate;
+        let predicted = clock.tick + (now - clock.last_time).clamp(0.0, 0.1) * clock.rate;
+        let error = measured - predicted;
+        clock.tick = if !clock.playing || error.abs() > clock.rate * 0.1 {
+            // Start, seek or loop wrap: jump straight to the engine.
+            measured
+        } else {
+            // Ease toward the engine without ever stepping backwards.
+            (predicted + error * 0.25).max(clock.tick)
+        };
+        if transport.loop_region.enabled
+            && engine_tick < transport.loop_region.end_tick
+            && engine_tick >= transport.loop_region.start_tick
+        {
+            // Hold at the loop end until the engine wraps.
+            clock.tick = clock
+                .tick
+                .min(transport.loop_region.end_tick.saturating_sub(1) as f64);
+        }
+        clock.last_time = now;
+        clock.playing = true;
+    }
+
+    /// The playhead to draw: smoothed while playing, the engine's position otherwise.
+    #[must_use]
+    pub(crate) fn display_tick(&self) -> u64 {
+        if self.display.playing {
+            self.display.tick.max(0.0).round() as u64
+        } else {
+            self.playhead_tick
         }
     }
 
@@ -1789,17 +1861,6 @@ mod tests {
         assert_eq!(beat_pulse_intensity(300, tpb), 0.0);
         assert_eq!(beat_pulse_intensity(tpb, tpb), 1.0);
         assert_eq!(beat_pulse_intensity(tpb * 3 + 300, tpb), 0.0);
-    }
-
-    #[test]
-    fn peak_hold_decays_toward_level_and_never_below_it() {
-        let mut hold = peak_hold_decay(0.0, 0.8, 0.016);
-        assert_eq!(hold, 0.8);
-        hold = peak_hold_decay(hold, 0.0, 0.016);
-        assert!(hold < 0.8 && hold > 0.7, "{hold}");
-        hold = peak_hold_decay(hold, 0.0, 10.0);
-        assert!(hold < 0.01, "{hold}");
-        assert_eq!(peak_hold_decay(0.1, 0.5, 0.016), 0.5);
     }
 
     #[test]

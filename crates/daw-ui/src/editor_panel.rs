@@ -167,7 +167,7 @@ impl DawApp {
                         &mut self.selected_track_id,
                         &mut self.selected_clip,
                         &mut self.focus.editor,
-                        self.transport.playhead_tick,
+                        self.transport.display_tick(),
                         total_display_bars,
                         rec_preview,
                         command_for(EditorFocus::Timeline),
@@ -361,7 +361,7 @@ impl DawApp {
                             tid,
                             ac_id,
                             &self.audio_cache,
-                            self.transport.playhead_tick,
+                            self.transport.display_tick(),
                         );
                         if let Some(id) = editor_out.transcribe {
                             self.run_command(id, ui.ctx(), ui_time);
@@ -468,7 +468,7 @@ impl DawApp {
                             self.selected_track_id,
                             midi_clip_id,
                             &mut self.focus.editor,
-                            self.transport.playhead_tick,
+                            self.transport.display_tick(),
                             command_for(EditorFocus::PianoRoll),
                         );
 

@@ -4,13 +4,13 @@ use super::*;
 pub fn draw_waveform_peaks(
     painter: &egui::Painter,
     rect: egui::Rect,
-    peaks: &[(f32, f32)],
+    audio: &daw_core::DecodedAudio,
     start_frac: f64,
     span_frac: f64,
     gain: f32,
     color: egui::Color32,
 ) {
-    draw_waveform(painter, rect, peaks, gain, color, |u| {
+    draw_waveform(painter, rect, audio, gain, color, |u| {
         start_frac + u * span_frac
     });
 }
@@ -47,7 +47,7 @@ pub(super) fn draw_arranged_waveform(
             draw_waveform_peaks(
                 painter,
                 sub,
-                &audio.peaks,
+                audio,
                 src_start / source_secs,
                 src_len / source_secs,
                 clip.gain,
@@ -65,7 +65,7 @@ pub(super) fn draw_arranged_waveform(
         draw_waveform_peaks(
             painter,
             rect,
-            &audio.peaks,
+            audio,
             clip.offset_secs / source_secs,
             duration / source_secs,
             clip.gain,
@@ -76,56 +76,82 @@ pub(super) fn draw_arranged_waveform(
         draw_waveform_peaks(
             painter,
             rect,
-            &audio.peaks,
+            audio,
             clip.offset_secs / source_secs,
             duration / source_secs,
             clip.gain,
             color,
         );
     } else {
-        draw_waveform(painter, rect, &audio.peaks, clip.gain, color, |u| {
+        draw_waveform(painter, rect, audio, clip.gain, color, |u| {
             let tick = clip.start_tick as f64 + u * clip.length_ticks as f64;
             (tempo.tick_to_seconds_f64(tick) - start + clip.offset_secs) / source_secs
         });
     }
 }
 
+/// Draws a min/max waveform as one mesh of 1-point columns, only over the part of
+/// `rect` the painter can show. Columns sit on a grid anchored to `rect`'s left
+/// edge, so scrolling never reshuffles them, and the peak level is picked so each
+/// column reads at least one bin: long clips keep detail when zoomed in and stay
+/// cheap when zoomed out.
 pub(crate) fn draw_waveform(
     painter: &egui::Painter,
     rect: egui::Rect,
-    peaks: &[(f32, f32)],
+    audio: &daw_core::DecodedAudio,
     gain: f32,
     color: egui::Color32,
     source_fraction: impl Fn(f64) -> f64,
 ) {
-    if peaks.is_empty() || rect.width() < 2.0 || rect.height() < 2.0 {
+    const COL_W: f32 = 1.0;
+    if audio.peaks.is_empty() || rect.width() < 2.0 || rect.height() < 2.0 {
+        return;
+    }
+    let visible = rect.intersect(painter.clip_rect());
+    if !visible.is_positive() {
         return;
     }
 
     let mid_y = rect.center().y;
     let half_h = (rect.height() * 0.48).max(1.0);
-    let cols = (rect.width() / 2.0).round().clamp(4.0, 512.0) as usize;
-    let dx = rect.width() / (cols as f32);
-    let n_bins = peaks.len();
     let gain_scale = gain.clamp(0.0, 2.0);
+    let width = f64::from(rect.width());
+    let u_at = |x: f32| (f64::from(x - rect.left()) / width).clamp(0.0, 1.0);
 
     painter.line_segment(
         [
-            egui::pos2(rect.left(), mid_y),
-            egui::pos2(rect.right(), mid_y),
+            egui::pos2(visible.left(), mid_y),
+            egui::pos2(visible.right(), mid_y),
         ],
         egui::Stroke::new(0.6, color.linear_multiply(0.35)),
     );
 
-    for col in 0..cols {
-        let u0 = (col as f64) / (cols as f64);
-        let u1 = ((col + 1) as f64) / (cols as f64);
-        let f0 = source_fraction(u0);
-        let f1 = source_fraction(u1);
-        if f0 >= 1.0 {
+    let first = ((visible.left() - rect.left()) / COL_W).floor().max(0.0) as usize;
+    let last = ((visible.right() - rect.left()) / COL_W).ceil() as usize;
+    let cols = last.saturating_sub(first).max(1);
+    let span = (source_fraction(u_at(visible.right())) - source_fraction(u_at(visible.left())))
+        .abs()
+        .max(1e-9);
+    let peaks = audio.peaks_with_at_least((cols as f64 / span).ceil().min(1e12) as usize);
+    let n_bins = peaks.len();
+
+    let mut mesh = egui::Mesh::default();
+    mesh.reserve_triangles(cols * 2);
+    mesh.reserve_vertices(cols * 4);
+    for col in first..last {
+        let x0 = rect.left() + col as f32 * COL_W;
+        let x1 = (x0 + COL_W).min(rect.right());
+        if x1 <= x0 {
+            break;
+        }
+        let (mut f0, mut f1) = (source_fraction(u_at(x0)), source_fraction(u_at(x1)));
+        if f1 < f0 {
+            std::mem::swap(&mut f0, &mut f1);
+        }
+        if f0 >= 1.0 || f1 < 0.0 {
             continue;
         }
-        let b0 = ((f0 * n_bins as f64).floor() as usize).min(n_bins - 1);
+        let b0 = ((f0.max(0.0) * n_bins as f64).floor() as usize).min(n_bins - 1);
         let b1 = ((f1.min(1.0) * n_bins as f64).ceil() as usize)
             .max(b0 + 1)
             .min(n_bins);
@@ -143,11 +169,16 @@ pub(crate) fn draw_waveform(
             (mid_y - (hi * gain_scale).clamp(-1.0, 1.0) * half_h).clamp(rect.top(), rect.bottom());
         let y_bot =
             (mid_y - (lo * gain_scale).clamp(-1.0, 1.0) * half_h).clamp(rect.top(), rect.bottom());
-        let x = rect.left() + (col as f32 + 0.5) * dx;
-        painter.line_segment(
-            [egui::pos2(x, y_top), egui::pos2(x, y_bot.max(y_top + 1.0))],
-            egui::Stroke::new(1.5, color),
+        mesh.add_colored_rect(
+            egui::Rect::from_min_max(
+                egui::pos2(x0, y_top),
+                egui::pos2(x1, y_bot.max(y_top + 1.0)),
+            ),
+            color,
         );
+    }
+    if !mesh.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
     }
 }
 

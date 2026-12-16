@@ -1956,12 +1956,17 @@ impl DawApp {
                 .spectrum
                 .update(&channels.telemetry, sample_rate, now);
         }
-        if let Some(levels) = self.device_chain.spectrum.levels_for(track_id) {
+        let spectrum = &self.device_chain.spectrum;
+        if let Some(levels) = spectrum.levels_for(track_id) {
             crate::spectrum::paint(&painter, rect, levels);
-            ui.ctx().request_repaint();
         }
-        if let Some(peaks) = self.device_chain.spectrum.peak_hold_for(track_id) {
+        if let Some(peaks) = spectrum.peak_hold_for(track_id) {
             crate::spectrum::paint_peak_hold(&painter, rect, peaks);
+        }
+        // Keep animating until the peak-hold line has fallen too, or it freezes
+        // mid-air once the live curve reaches the floor.
+        if spectrum.levels_for(track_id).is_some() || spectrum.peak_hold_for(track_id).is_some() {
+            ui.ctx().request_repaint();
         }
         if expanded {
             let guide = egui::Stroke::new(1., theme::alpha(theme::palette::HIGHLIGHT, 22));

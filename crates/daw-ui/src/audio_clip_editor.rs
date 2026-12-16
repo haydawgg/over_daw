@@ -620,7 +620,7 @@ impl AudioClipEditor {
             draw_waveform(
                 &wp,
                 wave_inner,
-                &buf.peaks,
+                buf,
                 clip.gain,
                 theme::role::WAVEFORM,
                 |u| {
