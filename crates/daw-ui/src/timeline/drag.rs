@@ -481,15 +481,11 @@ impl TimelineView {
                     let shown = band.intersect(lanes_area);
                     if shown.is_positive() {
                         let painter = ui.painter_at(shown);
-                        painter.rect_filled(
-                            shown,
-                            1.0,
-                            egui::Color32::from_rgba_unmultiplied(122, 224, 255, 28),
-                        );
+                        painter.rect_filled(shown, 1.0, theme::alpha(theme::grid::MARQUEE, 28));
                         painter.rect_stroke(
                             shown,
                             1.0,
-                            egui::Stroke::new(1.0, egui::Color32::from_rgb(122, 224, 255)),
+                            egui::Stroke::new(1.0, theme::grid::MARQUEE),
                             egui::StrokeKind::Inside,
                         );
                     }

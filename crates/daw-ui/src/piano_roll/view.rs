@@ -111,7 +111,7 @@ impl PianoRollView {
                     egui::RichText::new(
                         "Select or double-click a clip in the Arrangement view to edit MIDI notes.",
                     )
-                    .color(egui::Color32::from_rgb(155, 168, 185)),
+                    .color(theme::palette::TEXT_DIM),
                 );
             });
             return out;
@@ -692,7 +692,7 @@ impl PianoRollView {
                 egui::vec2(gutter_width, velocity_height),
             );
             let lp = ui.painter_at(label_rect);
-            lp.rect_filled(label_rect, 0.0, egui::Color32::from_rgb(24, 28, 35));
+            lp.rect_filled(label_rect, 0.0, theme::palette::SUNKEN);
             ui.allocate_ui_with_layout(
                 egui::vec2(gutter_width, velocity_height),
                 egui::Layout::left_to_right(egui::Align::Center),

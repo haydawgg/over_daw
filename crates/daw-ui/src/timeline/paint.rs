@@ -167,7 +167,7 @@ pub(super) fn paint_loop_dividers(
     if cycle_ticks == 0 || length_ticks <= cycle_ticks {
         return;
     }
-    let stroke = egui::Stroke::new(1.0, egui::Color32::from_white_alpha(80));
+    let stroke = egui::Stroke::new(1.0, theme::alpha(theme::palette::HIGHLIGHT, 80));
     let mut boundary = cycle_ticks;
     // Cap at the playback iteration budget: a crafted/huge length must
     // never turn painting into an unbounded loop.
@@ -219,7 +219,7 @@ pub(super) fn paint_fades(
             painter.rect_filled(
                 egui::Rect::from_x_y_ranges(x0.min(x1)..=x0.max(x1), top..=y_at((t0 + t1) / 2.0)),
                 0.0,
-                egui::Color32::from_black_alpha(90),
+                theme::alpha(theme::palette::SHADOW, 90),
             );
         }
         let curve: Vec<egui::Pos2> = (0..=24)
@@ -230,7 +230,7 @@ pub(super) fn paint_fades(
             .collect();
         painter.add(egui::Shape::line(
             curve,
-            egui::Stroke::new(1.5, egui::Color32::from_white_alpha(210)),
+            egui::Stroke::new(1.5, theme::alpha(theme::palette::HIGHLIGHT, 210)),
         ));
     }
 }
@@ -243,17 +243,13 @@ pub(super) fn paint_take_pill(
     active_take: usize,
 ) -> egui::Rect {
     let rect = take_pill_rect(cr);
-    painter.rect_filled(
-        rect,
-        3.0,
-        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 110),
-    );
+    painter.rect_filled(rect, 3.0, theme::alpha(theme::palette::SHADOW, 110));
     painter.text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         format!("Take {}/{} ▾", active_take + 1, take_count),
         egui::FontId::proportional(10.0),
-        egui::Color32::WHITE,
+        theme::palette::HIGHLIGHT,
     );
     rect
 }
@@ -263,7 +259,7 @@ pub(super) fn paint_clip_trim_handle(painter: &egui::Painter, clip: egui::Rect) 
     for x in [clip.left() + inset, clip.right() - inset] {
         let grip =
             egui::Rect::from_center_size(egui::pos2(x, clip.bottom() - 9.0), egui::vec2(2.0, 9.0));
-        painter.rect_filled(grip, 1.0, egui::Color32::from_white_alpha(190));
+        painter.rect_filled(grip, 1.0, theme::alpha(theme::palette::HIGHLIGHT, 190));
     }
 }
 
@@ -321,11 +317,7 @@ pub(super) fn paint_placement(ui: &egui::Ui, rect: egui::Rect, label: &str) {
         egui::Stroke::new(1.0, theme::role::ACCENT),
     );
     let painter = ui.painter_at(rect.intersect(ui.clip_rect()));
-    painter.rect_filled(
-        rect,
-        4.0,
-        egui::Color32::from_rgba_unmultiplied(90, 180, 214, 95),
-    );
+    painter.rect_filled(rect, 4.0, theme::alpha(theme::role::PLACEMENT, 95));
     painter.rect_stroke(
         rect,
         4.0,
@@ -337,7 +329,7 @@ pub(super) fn paint_placement(ui: &egui::Ui, rect: egui::Rect, label: &str) {
         egui::Align2::LEFT_TOP,
         label,
         egui::FontId::proportional(11.0),
-        egui::Color32::WHITE,
+        theme::palette::HIGHLIGHT,
     );
     // Floating drag badge pill, bottom-right of the placement rect.
     if !label.is_empty() && rect.is_positive() {
@@ -345,7 +337,7 @@ pub(super) fn paint_placement(ui: &egui::Ui, rect: egui::Rect, label: &str) {
         let galley = painter.layout_no_wrap(
             label.to_owned(),
             egui::FontId::proportional(11.0),
-            egui::Color32::WHITE,
+            theme::palette::HIGHLIGHT,
         );
         let badge_size = egui::vec2(galley.size().x + 16.0, 18.0);
         let badge = egui::Rect::from_min_size(
@@ -357,11 +349,7 @@ pub(super) fn paint_placement(ui: &egui::Ui, rect: egui::Rect, label: &str) {
         )
         .intersect(rect);
         if badge.is_positive() {
-            painter.rect_filled(
-                badge,
-                9.0,
-                egui::Color32::from_rgba_unmultiplied(10, 14, 20, 200),
-            );
+            painter.rect_filled(badge, 9.0, theme::alpha(theme::palette::SCRIM, 200));
             painter.rect_stroke(
                 badge,
                 9.0,
@@ -371,7 +359,7 @@ pub(super) fn paint_placement(ui: &egui::Ui, rect: egui::Rect, label: &str) {
             painter.galley(
                 badge.center() - galley.size() * 0.5,
                 galley,
-                egui::Color32::WHITE,
+                theme::palette::HIGHLIGHT,
             );
         }
     }

@@ -75,14 +75,171 @@ pub mod palette {
     pub const TEXT_FAINT: Color32 = Color32::from_rgb(146, 156, 176);
     /// Text on light fills (amber, gold, teal).
     pub const TEXT_ON_LIGHT: Color32 = Color32::from_rgb(16, 19, 25);
+    /// Brightest text: track names and active key labels.
+    pub const TEXT_BRIGHT: Color32 = Color32::from_rgb(224, 232, 242);
+    /// Placeholder text inside editors ("Audio unavailable").
+    pub const TEXT_DIM: Color32 = Color32::from_rgb(155, 168, 185);
+    /// Text on a marker's flag.
+    pub const TEXT_ON_MARKER: Color32 = Color32::from_rgb(28, 22, 20);
+    /// Pure white for selected handles, text on colored clips and light tints.
+    /// Use [`super::alpha`] for the translucent hairlines and glints.
+    pub const HIGHLIGHT: Color32 = Color32::WHITE;
+    /// Pure black for handle outlines and shading, usually through [`super::alpha`].
+    pub const SHADOW: Color32 = Color32::BLACK;
+    /// Near-black wash for out-of-range areas, fade masks and tick shadows.
+    pub const SCRIM: Color32 = Color32::from_rgb(8, 10, 14);
+    /// Outline of editor wells, velocity lanes and device meters.
+    pub const LINE: Color32 = Color32::from_rgb(42, 48, 60);
+    /// Center and guide lines inside device displays and lanes.
+    pub const LINE_SOFT: Color32 = Color32::from_rgb(64, 72, 86);
+    /// Line between arrangement lanes, and idle grips.
+    pub const LANE_DIVIDER: Color32 = Color32::from_rgb(40, 46, 58);
+    /// Sunken strips: rulers, the piano-roll key gutter, lane labels.
+    pub const SUNKEN: Color32 = Color32::from_rgb(24, 28, 36);
+    /// Section headers in the track list, and idle drum pads.
+    pub const HEADER: Color32 = Color32::from_rgb(30, 35, 44);
+    /// Automation lane headers in the track list.
+    pub const LANE_HEADER: Color32 = Color32::from_rgb(32, 38, 48);
+    /// The master bus's automation lane headers.
+    pub const MASTER_LANE_HEADER: Color32 = Color32::from_rgb(28, 38, 46);
+    /// Selected row in the track list.
+    pub const SELECTED_ROW: Color32 = Color32::from_rgb(40, 48, 62);
+    /// Filler below the last track.
+    pub const SPACER: Color32 = Color32::from_rgb(26, 30, 38);
+    /// Outline of the pinned master strip.
+    pub const MASTER_EDGE: Color32 = Color32::from_rgb(76, 118, 162);
+    /// Muted clips.
+    pub const MUTED_FILL: Color32 = Color32::from_rgb(66, 72, 82);
+    /// Notes and velocity bars past the clip's end.
+    pub const DISABLED: Color32 = Color32::from_rgb(76, 82, 92);
 }
 
-/// One color per meaning (Material 3 Dark semantic tokens).
+/// Editor grids: piano-roll rows, arrangement lanes and rulers.
+pub mod grid {
+    use eframe::egui::Color32;
+
+    /// Piano-roll row (white key).
+    pub const ROW: Color32 = Color32::from_rgb(20, 24, 31);
+    /// Piano-roll row for each C.
+    pub const ROW_C: Color32 = Color32::from_rgb(24, 29, 38);
+    /// Piano-roll row (black key).
+    pub const ROW_BLACK: Color32 = super::palette::BG0;
+    /// Rows in the chosen scale, the root and the rest.
+    pub const ROW_ROOT: Color32 = Color32::from_rgb(33, 42, 58);
+    pub const ROW_IN_SCALE: Color32 = Color32::from_rgb(23, 28, 37);
+    /// Rows outside the chosen scale.
+    pub const ROW_OFF_SCALE: Color32 = Color32::from_rgb(11, 13, 18);
+    /// Octave lines in the piano roll, bar lines in the arrangement.
+    pub const MAJOR_LINE: Color32 = Color32::from_rgb(48, 56, 70);
+    /// Row lines in the piano roll, beat lines in the arrangement.
+    pub const MINOR_LINE: Color32 = Color32::from_rgb(31, 36, 46);
+    /// Piano-roll vertical lines: bar, beat and subdivision.
+    pub const BAR_LINE: Color32 = Color32::from_rgb(84, 96, 118);
+    pub const BEAT_LINE: Color32 = Color32::from_rgb(52, 60, 74);
+    pub const SUB_LINE: Color32 = Color32::from_rgb(34, 40, 50);
+    /// Arrangement lane background.
+    pub const LANE: Color32 = Color32::from_rgb(15, 18, 25);
+    /// Lane of the selected track.
+    pub const LANE_SELECTED: Color32 = Color32::from_rgb(24, 29, 38);
+    /// Odd lanes (zebra striping).
+    pub const LANE_ALT: Color32 = Color32::from_rgb(19, 22, 30);
+    /// Odd take lanes.
+    pub const TAKE_ALT: Color32 = Color32::from_rgb(20, 24, 32);
+    /// The piano roll's ruler strip.
+    pub const RULER: Color32 = Color32::from_rgb(30, 38, 50);
+    /// Bar numbers on the rulers.
+    pub const RULER_TEXT: Color32 = Color32::from_rgb(192, 204, 220);
+    /// Ruler ticks for bars and beats.
+    pub const RULER_BAR: Color32 = Color32::from_rgb(108, 122, 144);
+    pub const RULER_BEAT: Color32 = Color32::from_rgb(56, 64, 78);
+    /// End of a MIDI clip and its loop repeats in the piano roll.
+    pub const CLIP_END: Color32 = Color32::from_rgb(200, 120, 80);
+    /// Rubber-band selection.
+    pub const MARQUEE: Color32 = Color32::from_rgb(122, 224, 255);
+    /// Note preview lines inside clips (used translucent).
+    pub const CLIP_LINE: Color32 = Color32::from_rgb(200, 205, 215);
+    /// Outline of unselected notes.
+    pub const NOTE_EDGE: Color32 = Color32::from_rgb(24, 58, 86);
+}
+
+/// Keys: the piano roll's keyboard and the on-screen typing keyboard.
+pub mod keys {
+    use eframe::egui::Color32;
+
+    /// Piano-roll white key and the lighter key used in other views.
+    pub const WHITE: Color32 = Color32::from_rgb(214, 220, 230);
+    pub const WHITE_ALT: Color32 = Color32::from_rgb(203, 210, 222);
+    /// Piano-roll black key and its top edge.
+    pub const BLACK: Color32 = Color32::from_rgb(26, 31, 40);
+    pub const BLACK_TOP: Color32 = Color32::from_rgb(58, 66, 80);
+    /// Divider between white keys.
+    pub const DIVIDER: Color32 = Color32::from_rgb(120, 128, 142);
+    /// Line under each key row.
+    pub const ROW_EDGE: Color32 = Color32::from_rgb(66, 74, 88);
+    /// On-screen typing keyboard: white and black keys, idle and held.
+    pub const TYPING_WHITE: Color32 = Color32::from_rgb(238, 241, 246);
+    pub const TYPING_WHITE_ACTIVE: Color32 = Color32::from_rgb(104, 212, 255);
+    pub const TYPING_BLACK: Color32 = Color32::from_rgb(28, 32, 40);
+    pub const TYPING_BLACK_ACTIVE: Color32 = Color32::from_rgb(66, 178, 238);
+    /// Typing keyboard outlines.
+    pub const TYPING_EDGE: Color32 = Color32::from_rgb(70, 78, 92);
+    pub const TYPING_BLACK_EDGE: Color32 = Color32::from_rgb(12, 15, 20);
+    /// Typing keyboard labels: octave names and key hints.
+    pub const TYPING_LABEL: Color32 = Color32::from_rgb(48, 56, 68);
+    pub const TYPING_HINT: Color32 = Color32::from_rgb(110, 120, 136);
+    pub const TYPING_BLACK_HINT: Color32 = Color32::from_rgb(200, 210, 224);
+    /// Drum-kit rows in the piano roll's key gutter.
+    pub const DRUM: Color32 = Color32::from_rgb(32, 38, 48);
+}
+
+/// Track identity colors. The hues stay clear of the role colors that sit
+/// beside them on track headers (record red, solo amber, loop gold, monitor
+/// teal, mute magenta), so a track color never reads as a button state.
+pub mod track {
+    use eframe::egui::Color32;
+
+    pub const SKY: Color32 = Color32::from_rgb(76, 178, 232);
+    pub const ROSE: Color32 = Color32::from_rgb(232, 128, 156);
+    pub const EMERALD: Color32 = Color32::from_rgb(92, 198, 124);
+    pub const VIOLET: Color32 = Color32::from_rgb(164, 134, 240);
+    pub const LIME: Color32 = Color32::from_rgb(174, 206, 92);
+    pub const PERIWINKLE: Color32 = Color32::from_rgb(118, 144, 244);
+    pub const SAGE: Color32 = Color32::from_rgb(148, 186, 140);
+    pub const STEEL: Color32 = Color32::from_rgb(150, 166, 192);
+}
+
+/// Level meters, peak holds and gain reduction.
+pub mod meter {
+    use eframe::egui::Color32;
+
+    /// Lit meter zones: up to -12 dB, up to -3 dB, and above.
+    pub const LOW: Color32 = Color32::from_rgb(88, 212, 130);
+    pub const MID: Color32 = Color32::from_rgb(245, 188, 66);
+    pub const HIGH: Color32 = Color32::from_rgb(235, 78, 78);
+    /// Clip light.
+    pub const CLIP: Color32 = Color32::from_rgb(238, 62, 62);
+    /// Peak-hold line, normally and near 0 dB.
+    pub const HOLD: Color32 = Color32::from_rgb(220, 238, 255);
+    pub const HOLD_HOT: Color32 = Color32::from_rgb(255, 110, 110);
+    /// Compressor gain reduction.
+    pub const REDUCTION: Color32 = Color32::from_rgb(245, 118, 102);
+    /// Spectrum analyzer fill, edge and peak hold (used translucent).
+    pub const SPECTRUM: Color32 = Color32::from_rgb(120, 170, 255);
+    pub const SPECTRUM_EDGE: Color32 = Color32::from_rgb(140, 185, 255);
+    pub const SPECTRUM_PEAK: Color32 = Color32::from_rgb(168, 210, 255);
+}
+
+/// `c` with alpha `a` (0 to 255), for the translucent forms of a token.
+pub fn alpha(c: Color32, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
 /// Height of the loop band along the top of the arrangement and clip rulers.
 pub const LOOP_BAND_H: f32 = 4.0;
 /// Height of that band's end brackets.
 pub const LOOP_BRACKET_H: f32 = 10.0;
 
+/// One color per meaning (Material 3 Dark semantic tokens).
 pub mod role {
     use eframe::egui::Color32;
 
@@ -134,6 +291,35 @@ pub mod role {
     pub const AUTO_VOLUME: Color32 = Color32::from_rgb(242, 192, 104);
     pub const AUTO_PAN: Color32 = Color32::from_rgb(128, 206, 246);
     pub const AUTO_PARAM: Color32 = Color32::from_rgb(192, 152, 246);
+    /// The playhead line across the editors and the overview needle.
+    pub const PLAYHEAD_LINE: Color32 = Color32::from_rgb(110, 232, 255);
+    /// A take being recorded: fill, outline and live waveform.
+    pub const REC_FILL: Color32 = Color32::from_rgb(150, 38, 46);
+    pub const REC_EDGE: Color32 = Color32::from_rgb(255, 118, 118);
+    pub const REC_WAVE: Color32 = Color32::from_rgb(255, 214, 214);
+    /// A clip whose audio file is missing: fill and outline.
+    pub const MISSING: Color32 = Color32::from_rgb(94, 44, 52);
+    pub const MISSING_EDGE: Color32 = Color32::from_rgb(220, 108, 108);
+    /// Dropouts found in recorded audio (used translucent).
+    pub const DROPOUT: Color32 = Color32::from_rgb(255, 76, 56);
+    /// MIDI Learn: armed glow, armed badge and the learn panel.
+    pub const LEARN: Color32 = Color32::from_rgb(168, 120, 255);
+    pub const LEARN_LINE: Color32 = Color32::from_rgb(196, 150, 255);
+    pub const LEARN_BADGE: Color32 = Color32::from_rgb(130, 82, 220);
+    pub const LEARN_PANEL: Color32 = Color32::from_rgb(88, 58, 170);
+    /// MIDI Learn: a mapped control's glow and badge.
+    pub const MAPPED: Color32 = Color32::from_rgb(92, 198, 255);
+    pub const MAPPED_BADGE: Color32 = Color32::from_rgb(28, 76, 112);
+    /// The visible window in the song overview.
+    pub const OVERVIEW_WINDOW: Color32 = Color32::from_rgb(136, 178, 205);
+    /// Drop preview when placing a file in the arrangement (used translucent).
+    pub const PLACEMENT: Color32 = Color32::from_rgb(90, 180, 214);
+    /// Audio clip editor: waveform, its well and its outline.
+    pub const WAVEFORM: Color32 = Color32::from_rgb(138, 246, 222);
+    pub const WAVE_WELL: Color32 = Color32::from_rgb(20, 26, 32);
+    pub const WAVE_EDGE: Color32 = Color32::from_rgb(56, 84, 92);
+    /// Warp markers.
+    pub const WARP: Color32 = Color32::from_rgb(255, 196, 96);
 }
 
 /// Soft shadow for popovers, menus, and snackbars.
@@ -2729,6 +2915,56 @@ fn stepped_nudge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Colors live in this file only: every other module names a token, so a
+    /// palette change is one edit here.
+    #[test]
+    fn colors_are_only_defined_in_the_theme() {
+        fn visit(dir: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    visit(&path, found);
+                } else if path.extension().is_some_and(|ext| ext == "rs")
+                    && path.file_name().is_some_and(|name| name != "theme.rs")
+                {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    for (n, line) in text.lines().enumerate() {
+                        let literal = [
+                            "Color32::from_rgb(",
+                            "Color32::from_rgba_unmultiplied(",
+                            "Color32::from_rgba_premultiplied(",
+                            "Color32::from_gray(",
+                            "Color32::from_white_alpha(",
+                            "Color32::from_black_alpha(",
+                            "Color32::WHITE",
+                            "Color32::BLACK",
+                        ]
+                        .iter()
+                        .any(|pat| {
+                            line.split(pat).skip(1).any(|rest| {
+                                // A blend of two colors computed at run time is fine.
+                                !pat.ends_with('(')
+                                    || rest.starts_with(|c: char| c.is_ascii_digit())
+                            })
+                        });
+                        if literal {
+                            found.push(format!("{}:{}", path.display(), n + 1));
+                        }
+                    }
+                }
+            }
+        }
+        let mut found = Vec::new();
+        visit(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        assert!(
+            found.is_empty(),
+            "hard-coded colors outside theme.rs: {found:?}"
+        );
+    }
 
     #[test]
     fn text_colors_meet_wcag_aa_on_the_surfaces_they_sit_on() {

@@ -398,7 +398,7 @@ impl TimelineView {
             let (spacer_rect, _) = ui
                 .allocate_exact_size(egui::vec2(gutter_width, ruler_height), egui::Sense::hover());
             ui.painter()
-                .rect_filled(spacer_rect, 0.0, egui::Color32::from_rgb(26, 30, 38));
+                .rect_filled(spacer_rect, 0.0, theme::palette::SPACER);
             ui.painter().text(
                 egui::pos2(spacer_rect.left() + 8.0, spacer_rect.center().y),
                 egui::Align2::LEFT_CENTER,

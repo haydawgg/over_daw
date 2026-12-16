@@ -424,7 +424,7 @@ impl MixerView {
                                             if selected {
                                                 accent
                                             } else {
-                                                crate::theme::palette::STRIP_BORDER
+                                                theme::palette::STRIP_BORDER
                                             },
                                         ))
                                         .corner_radius(4.0)
@@ -917,7 +917,7 @@ impl MixerView {
                                                         ui.painter().rect_stroke(
                                                             pan_value.rect,
                                                             2.0,
-                                                            egui::Stroke::new(1.0, egui::Color32::from_rgb(120, 214, 255)),
+                                                            egui::Stroke::new(1.0, theme::role::AUTO_PAN),
                                                             egui::StrokeKind::Outside,
                                                         );
                                                     }
@@ -1279,7 +1279,7 @@ impl MixerView {
                                                     ui.painter().rect_stroke(
                                                         db_value.rect,
                                                         2.0,
-                                                        egui::Stroke::new(1.0, egui::Color32::from_rgb(255, 196, 96)),
+                                                        egui::Stroke::new(1.0, theme::role::AUTO_VOLUME),
                                                         egui::StrokeKind::Outside,
                                                     );
                                                 }
@@ -1729,7 +1729,7 @@ impl MixerView {
                                             } else {
                                                 // Solid slate outline so the rail stays
                                                 // discoverable against the dark strips.
-                                                crate::theme::palette::STRIP_BORDER
+                                                theme::palette::STRIP_BORDER
                                             },
                                         ),
                                         egui::StrokeKind::Inside,
@@ -1879,7 +1879,7 @@ impl MixerView {
                 .fill(palette::BG2)
                 .stroke(egui::Stroke::new(
                     1.0,
-                    egui::Color32::from_rgb(76, 118, 162),
+                    theme::palette::MASTER_EDGE,
                 ))
                 .corner_radius(4.0)
                 .inner_margin(egui::Margin::symmetric(10, 6))
@@ -1911,7 +1911,7 @@ impl MixerView {
                                                 .small()
                                                 .monospace()
                                                 .color(if self.master_meter.clipped {
-                                                    egui::Color32::from_rgb(245, 96, 96)
+                                                    theme::meter::HIGH
                                                 } else {
                                                     theme::role::DISPLAY
                                                 }),
@@ -2053,7 +2053,7 @@ impl MixerView {
                                         2.0,
                                         egui::Stroke::new(
                                             1.0,
-                                            egui::Color32::from_rgb(255, 196, 96),
+                                            theme::role::AUTO_VOLUME,
                                         ),
                                         egui::StrokeKind::Outside,
                                     );
@@ -2658,7 +2658,7 @@ fn paint_fader(
         painter.rect_stroke(
             cap,
             3.0,
-            egui::Stroke::new(1.5, egui::Color32::from_rgb(255, 196, 96)),
+            egui::Stroke::new(1.5, theme::role::AUTO_VOLUME),
             egui::StrokeKind::Outside,
         );
     }
@@ -2699,7 +2699,7 @@ fn draw_vertical_stereo_meter(ui: &mut egui::Ui, meter: &mut StereoMeterState, s
     }
 
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 3.0, crate::theme::palette::WELL);
+    painter.rect_filled(rect, 3.0, theme::palette::WELL);
 
     // The columns share the fader's travel (7 px insets, same dB taper), so a
     // meter reading lines up with the fader position and scale beside it. The
@@ -2718,7 +2718,7 @@ fn draw_vertical_stereo_meter(ui: &mut egui::Ui, meter: &mut StereoMeterState, s
         if !col_rect.is_positive() {
             continue;
         }
-        painter.rect_filled(col_rect, 1.5, crate::theme::palette::WELL_RAISED);
+        painter.rect_filled(col_rect, 1.5, theme::palette::WELL_RAISED);
 
         paint_zoned_level(&painter, col_rect, amp, true);
 
@@ -2732,9 +2732,9 @@ fn draw_vertical_stereo_meter(ui: &mut egui::Ui, meter: &mut StereoMeterState, s
             let hold_y = (col_rect.bottom() - col_rect.height() * hold_norm)
                 .clamp(col_rect.top() + 1.0, col_rect.bottom() - 1.0);
             let hold_color = if hold >= 0.97 {
-                egui::Color32::from_rgb(255, 110, 110)
+                theme::meter::HOLD_HOT
             } else {
-                egui::Color32::from_rgb(220, 238, 255)
+                theme::meter::HOLD
             };
             painter.line_segment(
                 [
@@ -2755,9 +2755,9 @@ fn draw_vertical_stereo_meter(ui: &mut egui::Ui, meter: &mut StereoMeterState, s
         clip_rect,
         1.5,
         if meter.clipped {
-            egui::Color32::from_rgb(238, 62, 62)
+            theme::meter::CLIP
         } else {
-            crate::theme::palette::WELL_RAISED
+            theme::palette::WELL_RAISED
         },
     );
     if meter.clipped {
@@ -2766,7 +2766,7 @@ fn draw_vertical_stereo_meter(ui: &mut egui::Ui, meter: &mut StereoMeterState, s
             egui::Align2::CENTER_CENTER,
             "CLIP",
             egui::FontId::monospace(11.0),
-            egui::Color32::WHITE,
+            theme::palette::HIGHLIGHT,
         );
     }
 }
@@ -2874,7 +2874,7 @@ fn paint_meter_scale(ui: &egui::Ui, column: egui::Rect, meter_left: f32, x: f32)
         // which read as an extra minus sign ("--6").
         painter.line_segment(
             [egui::pos2(meter_left, y), egui::pos2(x, y)],
-            egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(8, 10, 14, 150)),
+            egui::Stroke::new(1.0, theme::alpha(theme::palette::SCRIM, 150)),
         );
         if y - last_label_y < 13.0 {
             continue;
@@ -2920,9 +2920,9 @@ fn format_lufs(value: Option<f32>) -> String {
 
 /// Meter zones on the fader's dB scale: (top of zone in dB, lit color).
 const METER_ZONES: [(f32, egui::Color32); 3] = [
-    (-12.0, egui::Color32::from_rgb(88, 212, 130)),
-    (-3.0, egui::Color32::from_rgb(245, 188, 66)),
-    (MAX_DB, egui::Color32::from_rgb(235, 78, 78)),
+    (-12.0, theme::meter::LOW),
+    (-3.0, theme::meter::MID),
+    (MAX_DB, theme::meter::HIGH),
 ];
 
 /// Where a level sits on every fader, meter and scale, from 0 (silence) to 1
@@ -2956,7 +2956,7 @@ fn plugin_slot(
         } else {
             palette::BG0
         },
-        egui::Stroke::new(1.0, crate::theme::palette::STRIP_BORDER),
+        egui::Stroke::new(1.0, theme::palette::STRIP_BORDER),
         egui::StrokeKind::Inside,
     );
     painter.text(

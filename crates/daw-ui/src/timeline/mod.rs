@@ -381,7 +381,7 @@ fn add_track(
 }
 
 /// Marker flags and their guide lines.
-const MARKER_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 150, 110);
+const MARKER_COLOR: egui::Color32 = theme::role::MARKER;
 
 /// Height of a clip's name strip (double-click it to rename).
 const CLIP_HEADER_HEIGHT: f32 = 15.0;
@@ -395,7 +395,7 @@ const CLIP_HEADER_RADIUS: egui::CornerRadius = egui::CornerRadius {
 };
 
 /// Unselected lane background (recessed below `palette::BG1`).
-const LANE_BG: egui::Color32 = egui::Color32::from_rgb(15, 18, 25);
+const LANE_BG: egui::Color32 = theme::grid::LANE;
 
 /// Clip bodies stay dark so their note previews and labels carry the contrast.
 fn clip_fill(accent: egui::Color32, selected: bool) -> egui::Color32 {
@@ -404,7 +404,7 @@ fn clip_fill(accent: egui::Color32, selected: bool) -> egui::Color32 {
 
 fn clip_outline(accent: egui::Color32, selected: bool) -> egui::Color32 {
     if selected {
-        lerp_color(accent, egui::Color32::WHITE, 0.6)
+        lerp_color(accent, theme::palette::HIGHLIGHT, 0.6)
     } else {
         accent
     }

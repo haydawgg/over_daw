@@ -358,10 +358,10 @@ impl TimelineView {
             let lp = ui.painter_at(lane_rect);
             // Lanes sit below the panel surface so clips, not chrome, stand out.
             let lane_bg = if is_track_selected {
-                egui::Color32::from_rgb(24, 29, 38)
+                theme::grid::LANE_SELECTED
             } else if track_idx % 2 == 1 {
                 // Subtle zebra striping on odd lanes.
-                egui::Color32::from_rgb(19, 22, 30)
+                theme::grid::LANE_ALT
             } else {
                 LANE_BG
             };
@@ -392,9 +392,9 @@ impl TimelineView {
                     egui::Stroke::new(
                         1.0,
                         if is_bar {
-                            egui::Color32::from_rgb(48, 56, 70)
+                            theme::grid::MAJOR_LINE
                         } else {
-                            egui::Color32::from_rgb(31, 36, 46)
+                            theme::grid::MINOR_LINE
                         },
                     ),
                 );
@@ -404,7 +404,7 @@ impl TimelineView {
                     egui::pos2(lane_rect.left(), lane_rect.bottom()),
                     egui::pos2(lane_rect.right(), lane_rect.bottom()),
                 ],
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(40, 46, 58)),
+                egui::Stroke::new(1.0, theme::palette::LANE_DIVIDER),
             );
 
             let track_accent = crate::track_accent_color(&project.tracks[track_idx]);
@@ -414,7 +414,7 @@ impl TimelineView {
                 let fill = if decoded.is_some() {
                     clip_fill(track_accent, is_track_selected)
                 } else {
-                    egui::Color32::from_rgb(94, 44, 52)
+                    theme::role::MISSING
                 };
                 lp.rect_filled(cr, 4.0, fill);
                 let label = if decoded.is_some() {
@@ -427,7 +427,7 @@ impl TimelineView {
                     egui::Align2::LEFT_TOP,
                     label,
                     egui::FontId::proportional(11.0),
-                    egui::Color32::WHITE,
+                    theme::palette::HIGHLIGHT,
                 );
                 if let Some(buffer) = decoded {
                     let mut waveform = cr.shrink(4.0);
@@ -489,7 +489,7 @@ impl TimelineView {
                 }
                 let clip_accent = crate::clip_accent_color(&project.tracks[track_idx], clip.color);
                 let fill = if track_muted || clip.muted {
-                    egui::Color32::from_rgb(66, 72, 82)
+                    theme::palette::MUTED_FILL
                 } else {
                     clip_fill(clip_accent, selected)
                 };
@@ -503,10 +503,7 @@ impl TimelineView {
                                 egui::pos2(x, cr.bottom() - 3.0),
                                 egui::pos2(x + 8.0, cr.top() + 3.0),
                             ],
-                            egui::Stroke::new(
-                                1.0,
-                                egui::Color32::from_rgba_unmultiplied(200, 205, 215, 70),
-                            ),
+                            egui::Stroke::new(1.0, theme::alpha(theme::grid::CLIP_LINE, 70)),
                         );
                         x += 14.0;
                     }
@@ -548,7 +545,7 @@ impl TimelineView {
                 lp.rect_filled(
                     header_rect,
                     CLIP_HEADER_RADIUS,
-                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 56),
+                    theme::alpha(theme::palette::SHADOW, 56),
                 );
                 if self
                     .clip_renaming
@@ -563,7 +560,7 @@ impl TimelineView {
                     // The note preview already says "MIDI"; the header is for the name.
                     format!("{}{}", if clip.muted { "[Muted] " } else { "" }, clip.name),
                     egui::FontId::proportional(11.0),
-                    egui::Color32::WHITE,
+                    theme::palette::HIGHLIGHT,
                 );
                 if clip.takes.len() > 1 {
                     let rect = paint_take_pill(&lp, cr, clip.takes.len(), clip.active_take);
@@ -594,7 +591,7 @@ impl TimelineView {
                             [egui::pos2(x0, y), egui::pos2(x1, y)],
                             egui::Stroke::new(
                                 2.0,
-                                lerp_color(track_accent, egui::Color32::WHITE, 0.72),
+                                lerp_color(track_accent, theme::palette::HIGHLIGHT, 0.72),
                             ),
                         );
                     };
@@ -672,9 +669,9 @@ impl TimelineView {
 
                 let clip_accent = crate::clip_accent_color(&project.tracks[track_idx], ac.color);
                 let fill = if missing {
-                    egui::Color32::from_rgb(94, 44, 52)
+                    theme::role::MISSING
                 } else if track_muted || ac.muted {
-                    egui::Color32::from_rgb(66, 72, 82)
+                    theme::palette::MUTED_FILL
                 } else {
                     clip_fill(clip_accent, selected)
                 };
@@ -687,10 +684,7 @@ impl TimelineView {
                                 egui::pos2(x, cr.bottom() - 3.0),
                                 egui::pos2(x + 8.0, cr.top() + 3.0),
                             ],
-                            egui::Stroke::new(
-                                1.0,
-                                egui::Color32::from_rgba_unmultiplied(200, 205, 215, 70),
-                            ),
+                            egui::Stroke::new(1.0, theme::alpha(theme::grid::CLIP_LINE, 70)),
                         );
                         x += 14.0;
                     }
@@ -717,7 +711,7 @@ impl TimelineView {
                         if focused {
                             theme::role::FOCUS
                         } else if missing {
-                            egui::Color32::from_rgb(220, 108, 108)
+                            theme::role::MISSING_EDGE
                         } else {
                             clip_outline(clip_accent, selected)
                         },
@@ -733,7 +727,7 @@ impl TimelineView {
                 lp.rect_filled(
                     header_rect,
                     CLIP_HEADER_RADIUS,
-                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 56),
+                    theme::alpha(theme::palette::SHADOW, 56),
                 );
                 if self
                     .clip_renaming
@@ -763,7 +757,7 @@ impl TimelineView {
                     egui::Align2::LEFT_TOP,
                     title_label,
                     egui::FontId::proportional(11.0),
-                    egui::Color32::WHITE,
+                    theme::palette::HIGHLIGHT,
                 );
                 if ac.takes.len() > 1 {
                     let rect = paint_take_pill(&lp, cr, ac.takes.len(), ac.active_take);
@@ -785,7 +779,7 @@ impl TimelineView {
                         buf,
                         ac,
                         tempo,
-                        lerp_color(clip_accent, egui::Color32::WHITE, 0.72),
+                        lerp_color(clip_accent, theme::palette::HIGHLIGHT, 0.72),
                     );
                 }
                 paint_fades(&lp, cr, ac, px_per_tick);
@@ -805,7 +799,7 @@ impl TimelineView {
                         lp.rect_filled(
                             gap.intersect(cr),
                             0.,
-                            egui::Color32::from_rgba_unmultiplied(255, 76, 56, 190),
+                            theme::alpha(theme::role::DROPOUT, 190),
                         );
                     }
                 }
@@ -821,8 +815,8 @@ impl TimelineView {
                             lp.circle(
                                 center,
                                 4.0,
-                                egui::Color32::WHITE,
-                                egui::Stroke::new(1.0, egui::Color32::from_black_alpha(160)),
+                                theme::palette::HIGHLIGHT,
+                                egui::Stroke::new(1.0, theme::alpha(theme::palette::SHADOW, 160)),
                             );
                         }
                     }
@@ -849,7 +843,8 @@ impl TimelineView {
                     if x1 <= x0 || !lp.clip_rect().intersects(zone) {
                         continue;
                     }
-                    let stroke = egui::Stroke::new(1.0, egui::Color32::from_white_alpha(90));
+                    let stroke =
+                        egui::Stroke::new(1.0, theme::alpha(theme::palette::HIGHLIGHT, 90));
                     lp.line_segment(
                         [
                             egui::pos2(x0, lane_rect.top()),
@@ -872,11 +867,11 @@ impl TimelineView {
             {
                 let rec_len = playhead_tick.saturating_sub(rec_start).max(ticks_per_beat);
                 let rec_rect = clip_rect(lane_rect, rec_start, rec_len, px_per_tick);
-                lp.rect_filled(rec_rect, 4.0, egui::Color32::from_rgb(150, 38, 46));
+                lp.rect_filled(rec_rect, 4.0, theme::role::REC_FILL);
                 lp.rect_stroke(
                     rec_rect,
                     4.0,
-                    egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 118, 118)),
+                    egui::Stroke::new(2.0, theme::role::REC_EDGE),
                     egui::StrokeKind::Inside,
                 );
                 if let Some((peaks, rate)) = session.waveform(track_id) {
@@ -905,7 +900,7 @@ impl TimelineView {
                         wave.vline(
                             x,
                             (mid - h)..=(mid + h),
-                            egui::Stroke::new(1.0, egui::Color32::from_rgb(255, 214, 214)),
+                            egui::Stroke::new(1.0, theme::role::REC_WAVE),
                         );
                     }
                 }
@@ -914,7 +909,7 @@ impl TimelineView {
                     egui::Align2::LEFT_TOP,
                     "● Recording…",
                     egui::FontId::proportional(11.0),
-                    egui::Color32::WHITE,
+                    theme::palette::HIGHLIGHT,
                 );
             }
             if !frozen {
@@ -981,9 +976,9 @@ impl TimelineView {
                                 sub_rect,
                                 2.0,
                                 if take_idx % 2 == 0 {
-                                    egui::Color32::from_rgb(24, 29, 38)
+                                    theme::grid::LANE_SELECTED
                                 } else {
-                                    egui::Color32::from_rgb(20, 24, 32)
+                                    theme::grid::TAKE_ALT
                                 },
                             );
                             // Mini previews per clip on this take row.
@@ -1173,7 +1168,7 @@ impl TimelineView {
                 ui.allocate_exact_size(egui::vec2(canvas_width, lane_height), egui::Sense::hover());
             lanes_bottom = header_rect.bottom();
             let lp = ui.painter_at(header_rect);
-            lp.rect_filled(header_rect, 0.0, crate::theme::palette::WELL_RAISED);
+            lp.rect_filled(header_rect, 0.0, theme::palette::WELL_RAISED);
             lp.text(
                 header_rect.left_center() + egui::vec2(8.0, 0.0),
                 egui::Align2::LEFT_CENTER,
@@ -1224,7 +1219,7 @@ impl TimelineView {
                             x,
                             top_y,
                             lanes_bottom,
-                            egui::Color32::from_rgb(250, 194, 72).gamma_multiply(0.7),
+                            theme::role::LOOP.gamma_multiply(0.7),
                         );
                     }
                 }
@@ -1244,7 +1239,7 @@ impl TimelineView {
                         egui::pos2(playhead_x, top_y),
                         egui::pos2(playhead_x, lanes_bottom),
                     ],
-                    egui::Stroke::new(1.8, egui::Color32::from_rgb(110, 232, 255)),
+                    egui::Stroke::new(1.8, theme::role::PLAYHEAD_LINE),
                 );
             }
         }

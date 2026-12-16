@@ -1333,17 +1333,17 @@ impl DawApp {
     fn paint_telemetry_scope(&self, ui: &mut egui::Ui) {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(190.0, 36.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 3.0, crate::theme::palette::WELL);
+        painter.rect_filled(rect, 3.0, theme::palette::WELL);
         painter.rect_stroke(
             rect,
             3.0,
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(42, 48, 60)),
+            egui::Stroke::new(1.0, theme::palette::LINE),
             egui::StrokeKind::Inside,
         );
         painter.hline(
             rect.x_range(),
             rect.center().y,
-            egui::Stroke::new(0.75, egui::Color32::from_rgb(64, 72, 86)),
+            egui::Stroke::new(0.75, theme::palette::LINE_SOFT),
         );
         let mut samples = [0.0_f32; daw_core::SCOPE_SAMPLES];
         let read = self
@@ -1414,7 +1414,7 @@ impl DawApp {
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(190.0, 52.0), egui::Sense::hover());
                 let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, 3.0, crate::theme::palette::WELL);
+                painter.rect_filled(rect, 3.0, theme::palette::WELL);
                 let points = daw_plugins::host_api::envelope::adsr_curve_points(
                     adsr.attack_secs,
                     adsr.decay_secs,
@@ -1467,11 +1467,11 @@ impl DawApp {
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(190.0, 40.0), egui::Sense::hover());
                 let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, 3.0, crate::theme::palette::WELL);
+                painter.rect_filled(rect, 3.0, theme::palette::WELL);
                 painter.hline(
                     rect.x_range(),
                     rect.center().y,
-                    egui::Stroke::new(0.75, egui::Color32::from_rgb(64, 72, 86)),
+                    egui::Stroke::new(0.75, theme::palette::LINE_SOFT),
                 );
                 let mut line: Vec<egui::Pos2> = Vec::with_capacity(49);
                 for i in 0..=48 {
@@ -1942,7 +1942,7 @@ impl DawApp {
         };
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 3.0, crate::theme::palette::WELL);
+        painter.rect_filled(rect, 3.0, theme::palette::WELL);
         // Live spectrum of this track (the engine analyzes the selected
         // track; the inspector shows the selected track's chain).
         if let Some(channels) = &self.audio.engine {
@@ -1964,7 +1964,7 @@ impl DawApp {
             crate::spectrum::paint_peak_hold(&painter, rect, peaks);
         }
         if expanded {
-            let guide = egui::Stroke::new(1., egui::Color32::from_white_alpha(22));
+            let guide = egui::Stroke::new(1., theme::alpha(theme::palette::HIGHLIGHT, 22));
             let font = egui::FontId::monospace(10.);
             for (hz, label) in [
                 (50., "50 Hz"),
@@ -2018,7 +2018,7 @@ impl DawApp {
         painter.hline(
             rect.x_range(),
             rect.center().y,
-            egui::Stroke::new(0.75, egui::Color32::from_rgb(64, 72, 86)),
+            egui::Stroke::new(0.75, theme::palette::LINE_SOFT),
         );
         // Draggable peaking handles (low-mid ids 4/5/6, high-mid ids 7/8/9);
         // mouse wheel over a handle adjusts its Q.
@@ -2121,18 +2121,18 @@ impl DawApp {
         history: &std::collections::VecDeque<f32>,
         max_db: f32,
     ) {
-        painter.rect_filled(rect, 4.0, crate::theme::palette::BG0);
+        painter.rect_filled(rect, 4.0, theme::palette::BG0);
         painter.rect_stroke(
             rect,
             4.0,
-            egui::Stroke::new(1.0, crate::theme::palette::BORDER),
+            egui::Stroke::new(1.0, theme::palette::BORDER),
             egui::StrokeKind::Inside,
         );
         if history.len() < 2 {
             return;
         }
-        let fill = egui::Color32::from_rgba_unmultiplied(232, 92, 92, 55);
-        let line = egui::Color32::from_rgb(245, 118, 102);
+        let fill = theme::alpha(theme::meter::REDUCTION, 55);
+        let line = theme::meter::REDUCTION;
         let n = (Self::GR_HISTORY_LEN - 1).max(1) as f32;
         let offset = Self::GR_HISTORY_LEN.saturating_sub(history.len());
         let mut outline = Vec::with_capacity(history.len());
@@ -2174,7 +2174,7 @@ impl DawApp {
         };
         let (rect, _) = ui.allocate_exact_size(egui::vec2(210.0, 80.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 3.0, crate::theme::palette::WELL);
+        painter.rect_filled(rect, 3.0, theme::palette::WELL);
         let mut line_points: Vec<egui::Pos2> = Vec::with_capacity(33);
         for i in 0..=32 {
             let in_db = -60.0 + (i as f32) * (60.0 / 32.0);
@@ -2205,7 +2205,7 @@ impl DawApp {
             egui::pos2(rect.left() + 4.0, rect.bottom() - 10.0),
             egui::vec2(rect.width() - 8.0, 5.0),
         );
-        painter.rect_filled(bar, 2.0, egui::Color32::from_rgb(42, 48, 60));
+        painter.rect_filled(bar, 2.0, theme::palette::LINE);
         if frac > 0.0 {
             painter.rect_filled(
                 egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * frac, bar.height())),
@@ -2295,7 +2295,7 @@ impl DawApp {
         let peaks = self.sampler_peaks_for(instance_id, cfg);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(210.0, 64.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 3.0, crate::theme::palette::WELL);
+        painter.rect_filled(rect, 3.0, theme::palette::WELL);
         if peaks.is_empty() {
             ui.weak("No sample loaded");
             return;
@@ -2477,14 +2477,14 @@ impl DawApp {
                                     theme::role::RECORD.gamma_multiply(0.55)
                                 } else if pad_flash > 0.0 {
                                     theme::mix(
-                                        egui::Color32::from_rgb(30, 35, 44),
+                                        theme::palette::HEADER,
                                         theme::role::ACCENT,
                                         pad_flash * 0.8,
                                     )
                                 } else if pad == selected {
                                     theme::role::ACCENT.gamma_multiply(0.28)
                                 } else {
-                                    egui::Color32::from_rgb(30, 35, 44)
+                                    theme::palette::HEADER
                                 },
                             );
                             let hovering_drop = self.samples.dragging
@@ -2602,7 +2602,7 @@ impl DawApp {
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(220.0, 48.0), egui::Sense::hover());
                 let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, 3.0, crate::theme::palette::WELL);
+                painter.rect_filled(rect, 3.0, theme::palette::WELL);
                 if peaks.is_empty() {
                     ui.weak("Drop a sample on a pad, or Load Sample…");
                 } else {
@@ -3222,7 +3222,7 @@ mod tests {
     #[test]
     fn rack_cards_share_the_tallest_cards_height() {
         let ctx = egui::Context::default();
-        crate::theme::install(&ctx);
+        theme::install(&ctx);
         let mut heights = Vec::new();
         for _ in 0..3 {
             heights.clear();

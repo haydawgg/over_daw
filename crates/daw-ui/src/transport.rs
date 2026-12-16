@@ -22,7 +22,10 @@ fn master_controls<R>(
 ) -> R {
     egui::Frame::new()
         .fill(palette::BG0)
-        .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(20)))
+        .stroke(egui::Stroke::new(
+            1.0,
+            theme::alpha(theme::palette::HIGHLIGHT, 20),
+        ))
         .corner_radius(egui::CornerRadius::same(10))
         .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
@@ -923,7 +926,7 @@ impl TransportBar {
             let mut chosen = None;
             let (start_resp, end_resp) = egui::Frame::new()
                 .fill(palette::BG0)
-                .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(20)))
+                .stroke(egui::Stroke::new(1.0, theme::alpha(theme::palette::HIGHLIGHT, 20)))
                 .corner_radius(egui::CornerRadius::same(10))
                 .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
@@ -1315,11 +1318,11 @@ impl TransportBar {
 
         let painter = ui.painter_at(rect);
         // A minimap, not a second ruler: quiet background, small labels, loop as a thin band.
-        painter.rect_filled(rect, 3.0, crate::theme::palette::BG1);
+        painter.rect_filled(rect, 3.0, theme::palette::BG1);
         painter.rect_stroke(
             rect,
             3.0,
-            egui::Stroke::new(1.0, crate::theme::palette::BORDER),
+            egui::Stroke::new(1.0, theme::palette::BORDER),
             egui::StrokeKind::Inside,
         );
 
@@ -1339,7 +1342,7 @@ impl TransportBar {
                     egui::pos2(loop_rect.right(), loop_rect.top() + 2.0),
                 ),
                 1.0,
-                crate::theme::role::LOOP.gamma_multiply(0.8),
+                theme::role::LOOP.gamma_multiply(0.8),
             );
         }
 
@@ -1367,9 +1370,9 @@ impl TransportBar {
             let x = rect.left() + rect.width() * (tick as f32 / total_f);
             let is_bar = meter.bar_tick(bar) == tick;
             let color = if is_bar {
-                crate::theme::palette::BORDER
+                theme::palette::BORDER
             } else {
-                crate::theme::palette::BG2
+                theme::palette::BG2
             };
             painter.line_segment(
                 [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
@@ -1382,7 +1385,7 @@ impl TransportBar {
                     egui::Align2::LEFT_CENTER,
                     bar_num.to_string(),
                     egui::FontId::proportional(10.0),
-                    crate::theme::palette::TEXT_FAINT,
+                    theme::palette::TEXT_FAINT,
                 );
             }
         }
@@ -1434,11 +1437,11 @@ impl TransportBar {
                 egui::pos2(x(end).max(x(start) + 1.0).min(rect.right()), rect.bottom()),
             );
             if visible.is_positive() {
-                painter.rect_filled(visible, 2.0, egui::Color32::from_white_alpha(10));
+                painter.rect_filled(visible, 2.0, theme::alpha(theme::palette::HIGHLIGHT, 10));
                 painter.rect_stroke(
                     visible,
                     2.0,
-                    egui::Stroke::new(1.0, egui::Color32::from_rgb(136, 178, 205)),
+                    egui::Stroke::new(1.0, theme::role::OVERVIEW_WINDOW),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -1448,16 +1451,13 @@ impl TransportBar {
             painter.vline(
                 x,
                 rect.y_range(),
-                egui::Stroke::new(
-                    1.0,
-                    egui::Color32::from_rgb(255, 150, 110).gamma_multiply(0.8),
-                ),
+                egui::Stroke::new(1.0, theme::role::MARKER.gamma_multiply(0.8)),
             );
         }
         let needle_color = if past_end {
-            egui::Color32::from_rgb(250, 194, 72)
+            theme::role::LOOP
         } else {
-            egui::Color32::from_rgb(110, 232, 255)
+            theme::role::PLAYHEAD_LINE
         };
         painter.line_segment(
             [
@@ -1574,7 +1574,7 @@ fn draw_master_meter(
                 if hold >= 0.97 {
                     role::DANGER
                 } else {
-                    egui::Color32::WHITE.gamma_multiply(0.85)
+                    theme::palette::HIGHLIGHT.gamma_multiply(0.85)
                 },
             );
         }

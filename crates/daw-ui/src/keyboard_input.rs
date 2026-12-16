@@ -251,11 +251,11 @@ impl DawApp {
         for &(midi, key_rect) in &white_rects {
             let active = is_pitch_active(midi);
             let fill = if active {
-                egui::Color32::from_rgb(104, 212, 255)
+                theme::keys::TYPING_WHITE_ACTIVE
             } else {
-                crate::theme::mix(
-                    egui::Color32::from_rgb(238, 241, 246),
-                    egui::Color32::from_rgb(104, 212, 255),
+                theme::mix(
+                    theme::keys::TYPING_WHITE,
+                    theme::keys::TYPING_WHITE_ACTIVE,
                     flash_of(midi) * 0.8,
                 )
             };
@@ -263,7 +263,7 @@ impl DawApp {
             painter.rect_stroke(
                 key_rect,
                 3.0,
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(70, 78, 92)),
+                egui::Stroke::new(1.0, theme::keys::TYPING_EDGE),
                 egui::StrokeKind::Inside,
             );
 
@@ -274,7 +274,7 @@ impl DawApp {
                     egui::Align2::CENTER_CENTER,
                     format!("C{oct}"),
                     egui::FontId::proportional(11.0),
-                    egui::Color32::from_rgb(48, 56, 68),
+                    theme::keys::TYPING_LABEL,
                 );
             }
             if let Some(hint) = qwerty_hint_for_offset(midi.saturating_sub(start_midi)) {
@@ -283,7 +283,7 @@ impl DawApp {
                     egui::Align2::CENTER_CENTER,
                     hint,
                     egui::FontId::monospace(11.0),
-                    egui::Color32::from_rgb(110, 120, 136),
+                    theme::keys::TYPING_HINT,
                 );
             }
         }
@@ -291,11 +291,11 @@ impl DawApp {
         for &(midi, key_rect) in &black_rects {
             let active = is_pitch_active(midi);
             let fill = if active {
-                egui::Color32::from_rgb(66, 178, 238)
+                theme::keys::TYPING_BLACK_ACTIVE
             } else {
-                crate::theme::mix(
-                    egui::Color32::from_rgb(28, 32, 40),
-                    egui::Color32::from_rgb(66, 178, 238),
+                theme::mix(
+                    theme::keys::TYPING_BLACK,
+                    theme::keys::TYPING_BLACK_ACTIVE,
                     flash_of(midi) * 0.8,
                 )
             };
@@ -303,7 +303,7 @@ impl DawApp {
             painter.rect_stroke(
                 key_rect,
                 3.0,
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(12, 15, 20)),
+                egui::Stroke::new(1.0, theme::keys::TYPING_BLACK_EDGE),
                 egui::StrokeKind::Inside,
             );
             if let Some(hint) = qwerty_hint_for_offset(midi.saturating_sub(start_midi)) {
@@ -312,7 +312,7 @@ impl DawApp {
                     egui::Align2::CENTER_CENTER,
                     hint,
                     egui::FontId::monospace(11.0),
-                    egui::Color32::from_rgb(200, 210, 224),
+                    theme::keys::TYPING_BLACK_HINT,
                 );
             }
         }
@@ -552,7 +552,7 @@ impl DawApp {
                         ui.columns(count, |cols| {
                             for (index, (title, rows)) in groups.iter().enumerate() {
                                 let ui = &mut cols[columns[index]];
-                                ui.label(crate::theme::heading(*title));
+                                ui.label(theme::heading(*title));
                                 egui::Grid::new(("shortcuts", index))
                                     .num_columns(2)
                                     .spacing(egui::vec2(12.0, 5.0))
@@ -565,7 +565,7 @@ impl DawApp {
                                                     egui::RichText::new(keys)
                                                         .monospace()
                                                         .size(12.0)
-                                                        .color(crate::theme::palette::TEXT),
+                                                        .color(theme::palette::TEXT),
                                                 )
                                                 .wrap(),
                                             );
@@ -573,7 +573,7 @@ impl DawApp {
                                                 egui::Label::new(
                                                     egui::RichText::new(*action)
                                                         .size(12.0)
-                                                        .color(crate::theme::palette::TEXT_MUTED),
+                                                        .color(theme::palette::TEXT_MUTED),
                                                 )
                                                 .wrap(),
                                             );

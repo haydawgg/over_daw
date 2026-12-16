@@ -101,7 +101,11 @@ impl TimelineView {
                     let x = ruler_origin_x + m.tick as f32 * px_per_tick;
                     let w = ui
                         .painter()
-                        .layout_no_wrap(m.name.clone(), marker_font.clone(), egui::Color32::WHITE)
+                        .layout_no_wrap(
+                            m.name.clone(),
+                            marker_font.clone(),
+                            theme::palette::HIGHLIGHT,
+                        )
                         .size()
                         .x
                         + 10.0;
@@ -317,11 +321,7 @@ impl TimelineView {
             }
 
             let rp = ui.painter_at(ruler_viewport_rect);
-            rp.rect_filled(
-                ruler_viewport_rect,
-                0.0,
-                egui::Color32::from_rgb(24, 28, 36),
-            );
+            rp.rect_filled(ruler_viewport_rect, 0.0, theme::palette::SUNKEN);
             if ruler_resp.has_focus() {
                 rp.rect_stroke(
                     ruler_viewport_rect,
@@ -372,11 +372,7 @@ impl TimelineView {
 
             if let Some((x0, x1)) = loop_new_preview {
                 let band = egui::Rect::from_x_y_ranges(x0..=x1, ruler_viewport_rect.y_range());
-                rp.rect_filled(
-                    band,
-                    0.0,
-                    egui::Color32::from_rgba_unmultiplied(250, 194, 72, 60),
-                );
+                rp.rect_filled(band, 0.0, theme::alpha(theme::role::LOOP, 60));
                 for x in [x0, x1] {
                     rp.vline(
                         x,
@@ -408,9 +404,9 @@ impl TimelineView {
                     egui::Stroke::new(
                         if is_bar { 1.5 } else { 1.0 },
                         if is_bar {
-                            egui::Color32::from_rgb(108, 122, 144)
+                            theme::grid::RULER_BAR
                         } else {
-                            egui::Color32::from_rgb(56, 64, 78)
+                            theme::grid::RULER_BEAT
                         },
                     ),
                 );
@@ -422,7 +418,7 @@ impl TimelineView {
                         egui::Align2::LEFT_TOP,
                         format!("{bar_num}"),
                         egui::FontId::monospace(11.0),
-                        egui::Color32::from_rgb(192, 204, 220),
+                        theme::grid::RULER_TEXT,
                     );
                 }
             }
@@ -453,7 +449,7 @@ impl TimelineView {
                     egui::Align2::LEFT_CENTER,
                     &marker.name,
                     marker_font.clone(),
-                    egui::Color32::from_rgb(28, 22, 20),
+                    theme::palette::TEXT_ON_MARKER,
                 );
                 ui.painter().with_clip_rect(lanes_viewport).vline(
                     x,
@@ -482,7 +478,7 @@ impl TimelineView {
                         egui::pos2(ruler_playhead_x, ruler_viewport_rect.top()),
                         egui::pos2(ruler_playhead_x, ruler_viewport_rect.bottom()),
                     ],
-                    egui::Stroke::new(2.0, egui::Color32::from_rgb(110, 232, 255)),
+                    egui::Stroke::new(2.0, theme::role::PLAYHEAD_LINE),
                 );
             }
         }

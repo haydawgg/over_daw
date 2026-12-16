@@ -670,7 +670,7 @@ impl DawApp {
                             ui.painter().rect_stroke(
                                 value.rect,
                                 2.0,
-                                egui::Stroke::new(1.0, egui::Color32::from_rgb(255, 196, 96)),
+                                egui::Stroke::new(1.0, crate::theme::role::AUTO_VOLUME),
                                 egui::StrokeKind::Outside,
                             );
                         }
@@ -746,7 +746,7 @@ impl DawApp {
                             ui.painter().rect_stroke(
                                 value.rect,
                                 2.0,
-                                egui::Stroke::new(1.0, egui::Color32::from_rgb(120, 214, 255)),
+                                egui::Stroke::new(1.0, crate::theme::role::AUTO_PAN),
                                 egui::StrokeKind::Outside,
                             );
                         }

@@ -180,8 +180,8 @@ pub(crate) fn levels_from_magnitudes(
 /// Paints `levels` as a soft filled area from the bottom of `rect`
 /// (`FLOOR_DB` at the bottom, 0 dBFS at the top).
 pub(crate) fn paint(painter: &egui::Painter, rect: egui::Rect, levels: &[f32; POINTS + 1]) {
-    let fill = egui::Color32::from_rgba_unmultiplied(120, 170, 255, 34);
-    let edge = egui::Color32::from_rgba_unmultiplied(140, 185, 255, 90);
+    let fill = crate::theme::alpha(crate::theme::meter::SPECTRUM, 34);
+    let edge = crate::theme::alpha(crate::theme::meter::SPECTRUM_EDGE, 90);
     let y_of = |db: f32| {
         let t = ((db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0);
         rect.bottom() - t * rect.height()
@@ -229,7 +229,7 @@ pub(crate) fn paint_peak_hold(
         pts,
         egui::Stroke::new(
             1.0,
-            egui::Color32::from_rgba_unmultiplied(168, 210, 255, 85),
+            crate::theme::alpha(crate::theme::meter::SPECTRUM_PEAK, 85),
         ),
     ));
 }
@@ -263,7 +263,10 @@ pub(crate) fn paint_eq_crosshair(
     if !rect.contains(pos) {
         return;
     }
-    let guide = egui::Stroke::new(1.0, egui::Color32::from_white_alpha(45));
+    let guide = egui::Stroke::new(
+        1.0,
+        crate::theme::alpha(crate::theme::palette::HIGHLIGHT, 45),
+    );
     painter.vline(pos.x, rect.y_range(), guide);
     painter.hline(rect.x_range(), pos.y, guide);
     let freq_text = if freq_hz >= 1_000.0 {
@@ -302,7 +305,7 @@ pub(crate) fn paint_eq_crosshair(
     painter.rect_filled(
         pill,
         4.0,
-        egui::Color32::from_rgba_unmultiplied(14, 17, 23, 215),
+        crate::theme::alpha(crate::theme::palette::BG0, 215),
     );
     painter.rect_stroke(
         pill,
