@@ -2574,6 +2574,157 @@ fn input_overflow_is_padded_with_silence_to_keep_the_take_aligned() {
 }
 
 #[test]
+fn section_edits_preserve_song_and_history_when_count_in_starts_mid_drag() {
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    ctx.enable_accesskit();
+    let mut app = DawApp::new();
+    app.apply_capture_scenario(crate::capture::Scenario::Sections);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut draw = |app: &mut DawApp, events| {
+        let mut result = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1300., 800.),
+                )),
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ui| eframe::App::ui(app, ui, &mut frame),
+        );
+        result.textures_delta.clear();
+        result.platform_output.accesskit_update.unwrap().nodes
+    };
+    draw(&mut app, vec![]);
+    let nodes = draw(&mut app, vec![]);
+    let at = |name: &str| {
+        let b = nodes
+            .iter()
+            .find(|(_, n)| {
+                n.label()
+                    .is_some_and(|s| s.starts_with(name) && s.ends_with(" bars"))
+            })
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        egui::pos2(b.x0 as f32 + 14., ((b.y0 + b.y1) / 2.) as f32)
+    };
+    let start = at("Intro");
+    let target = at("Chorus");
+    let click = |pos, button, pressed| egui::Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    app.project.transport.loop_region.enabled = true;
+    assert!(app.project.transport.loop_region.is_valid());
+    let before = app.project.clone();
+    let history = app.undo.history.undo_len();
+    draw(&mut app, vec![egui::Event::PointerMoved(start)]);
+    draw(
+        &mut app,
+        vec![click(start, egui::PointerButton::Primary, true)],
+    );
+    draw(&mut app, vec![egui::Event::PointerMoved(target)]);
+    let mut session = midi_recording_session(before.tracks[0].id);
+    session.phase = RecordPhase::CountIn {
+        started_at: 0.,
+        total_beats: 4,
+        start_tick: 0,
+        seen_stopped: false,
+    };
+    app.recording.session = Some(session);
+    draw(
+        &mut app,
+        vec![click(target, egui::PointerButton::Primary, false)],
+    );
+    assert_eq!(app.project.markers, before.markers);
+    assert_eq!(app.project.tracks, before.tracks);
+    assert_eq!(app.undo.history.undo_len(), history);
+
+    // Commands may have been queued before recording acquired the lock.
+    for command in [
+        crate::CommandId::InsertSilence,
+        crate::CommandId::DuplicateTime,
+        crate::CommandId::DeleteTime,
+        crate::CommandId::LoopSelection,
+    ] {
+        app.palette.edit = Some((crate::EditorFocus::Timeline, command));
+        draw(&mut app, vec![]);
+        assert!(app.palette.edit.is_none());
+        assert_eq!(app.project.tracks, before.tracks);
+        assert_eq!(app.project.markers, before.markers);
+        assert_eq!(
+            app.project.transport.loop_region,
+            before.transport.loop_region
+        );
+        assert_eq!(app.undo.history.undo_len(), history);
+    }
+
+    let pos = at("Verse");
+    draw(&mut app, vec![egui::Event::PointerMoved(pos)]);
+    draw(
+        &mut app,
+        vec![
+            click(pos, egui::PointerButton::Secondary, true),
+            click(pos, egui::PointerButton::Secondary, false),
+        ],
+    );
+    for phase in 0..4 {
+        let (_tx, finished) = mpsc::channel();
+        match phase {
+            1 => {
+                app.recording.session.as_mut().unwrap().phase = RecordPhase::PreRoll {
+                    punch_in_tick: 960,
+                    punch_out_tick: None,
+                }
+            }
+            2 => app.recording.session = Some(midi_recording_session(before.tracks[0].id)),
+            3 => {
+                app.recording.session = None;
+                app.recording.finalization = Some(RecordingFinalization {
+                    generation: 0,
+                    midi: StoppedMidi::default(),
+                    finished,
+                });
+            }
+            _ => {}
+        }
+        let menu = draw(&mut app, vec![]);
+        for label in [
+            "Jump to Start",
+            "Loop This Section",
+            "Duplicate Section",
+            "Move Earlier",
+            "Move Later",
+            "Delete Section and Its Bars",
+        ] {
+            let node = &menu
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .unwrap_or_else(|| panic!("missing {label}"))
+                .1;
+            assert!(node.is_disabled(), "{label} in phase {phase}");
+        }
+    }
+    app.recording.finalization = None;
+    let menu = draw(&mut app, vec![]);
+    assert!(
+        menu.iter()
+            .any(|(_, n)| n.label() == Some("Loop This Section") && !n.is_disabled())
+    );
+    assert_eq!(
+        app.project.transport.loop_region,
+        before.transport.loop_region
+    );
+    assert_eq!(app.undo.history.undo_len(), history);
+}
+
+#[test]
 fn loop_and_tempo_stay_locked_while_a_take_records() {
     let mut app = DawApp::new();
     app.project = Project::demo_4bar();

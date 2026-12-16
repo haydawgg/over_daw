@@ -13,10 +13,14 @@ impl TimelineView {
         editor_focus: &mut EditorFocus,
         playhead_tick: u64,
         total_display_bars: u32,
-        recording_preview: Option<&crate::recording::RecordSession>,
+        recording: Option<&crate::recording::RecordingState>,
         command: Option<Id>,
     ) -> TimelineOutput {
         let mut out = TimelineOutput::default();
+        let recording_preview = recording.and_then(|state| state.session.as_ref());
+        // A take owns its position from count-in/pre-roll until the last file lands.
+        let section_time_locked = recording_preview.is_some()
+            || recording.is_some_and(crate::recording::RecordingState::is_finalizing);
         let pane_top = ui.cursor().top();
         let meter = project.signature_map();
         let tempo = project.tempo_map();
@@ -373,9 +377,12 @@ impl TimelineView {
                     let mut section_action: Option<ClipAction> = None;
                     for (id, section) in section_commands() {
                         let label = id.menu_label();
-                        if ui
-                            .add_enabled(loop_ok, egui::Button::new(label))
-                            .on_disabled_hover_text("Enable and set a loop region first")
+                        if sections::menu_entry(ui, loop_ok && !section_time_locked, label, "")
+                            .on_disabled_hover_text(if section_time_locked {
+                                sections::LOCK_HINT
+                            } else {
+                                "Enable and set a loop region first"
+                            })
                             .clicked()
                         {
                             section_action = Some(section);
@@ -497,6 +504,15 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
                     egui::FontId::proportional(10.0),
                     theme::palette::TEXT_MUTED,
                 );
+                if section_time_locked {
+                    ui.painter().text(
+                        header.right_center() - egui::vec2(36.0, 0.0),
+                        egui::Align2::RIGHT_CENTER,
+                        "LOCKED",
+                        egui::FontId::new(10.0, theme::semibold()),
+                        role::SOLO,
+                    );
+                }
                 let plus = egui::Rect::from_center_size(
                     header.right_center() - egui::vec2(16.0, 0.0),
                     egui::vec2(24.0, 22.0),
@@ -526,7 +542,8 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
                 }
                 ui.allocate_exact_size(
                     egui::vec2(ruler_viewport_rect.width(), SECTIONS_HEIGHT),
-                    egui::Sense::click_and_drag(),
+                    // Keyboard targets belong to the sections, not this pointer surface.
+                    egui::Sense::CLICK | egui::Sense::DRAG,
                 )
                 .1
             })
@@ -620,6 +637,7 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
             actions: &mut actions,
             rename_rect: None,
             clip_has_focus: false,
+            section_time_locked,
         };
         egui::ScrollArea::vertical()
             .id_salt("timeline_vertical_scroll")
@@ -665,7 +683,7 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
             canvas_ticks,
             meter_response,
         );
-        self.draw_sections_lane(
+        let section_has_focus = self.draw_sections_lane(
             ui,
             &mut frame,
             section_response,
@@ -707,8 +725,8 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
             None => {}
         }
         // Delete selected MIDI or audio clip on Delete/Backspace when timeline has exclusive focus.
-        let owns_shortcuts =
-            editor_focus.owns_shortcuts(EditorFocus::Timeline, ui.ctx(), clip_has_focus);
+        let owns_shortcuts = !section_has_focus
+            && editor_focus.owns_shortcuts(EditorFocus::Timeline, ui.ctx(), clip_has_focus);
         if owns_shortcuts {
             if Id::DuplicateTrack.consume(ui.ctx())
                 && let Some(track) = *selected_track_id
@@ -769,6 +787,19 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
             }
         }
         for action in actions {
+            // Also covers commands queued from the palette, ruler and clip menu.
+            if section_time_locked
+                && matches!(
+                    action,
+                    ClipAction::InsertSilence
+                        | ClipAction::DeleteTime
+                        | ClipAction::DuplicateTime
+                        | ClipAction::LoopSelection
+                )
+            {
+                out.status = Some(sections::LOCK_HINT.to_owned());
+                continue;
+            }
             self.apply_clip_action(
                 ui,
                 project,
