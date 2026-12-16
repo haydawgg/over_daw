@@ -1,9 +1,9 @@
 //! Clip-local step sequencer. Only view state lives here. The pattern and the
 //! MIDI take it produces are committed together through the normal frame undo.
 use super::*;
+use crate::theme::{palette, role};
 use daw_core::steps::{Hit, MAX_CHAIN, PITCHES, Pattern, TICKS};
-use egui::{Color32, Rect, Sense, pos2, vec2};
-use theme::{palette, role};
+use egui::{Rect, Sense, pos2, vec2};
 
 const BANKS: [(u8, &str); 4] = [(0, "A"), (1, "B"), (2, "C"), (3, "D")];
 
@@ -518,7 +518,7 @@ impl StepEditor {
                         }
                     }
                     if h.accent {
-                        painter.circle_filled(pad.center(), 2.5, Color32::WHITE);
+                        painter.circle_filled(pad.center(), 2.5, theme::palette::HIGHLIGHT);
                     }
                 }
                 let selected = self.lane == lane && self.step == step;

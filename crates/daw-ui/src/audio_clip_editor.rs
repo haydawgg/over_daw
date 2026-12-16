@@ -558,11 +558,11 @@ impl AudioClipEditor {
             self.canvas_rect = Some(wave_rect);
         }
         let wp = ui.painter_at(wave_rect);
-        wp.rect_filled(wave_rect, 4.0, egui::Color32::from_rgb(20, 26, 32));
+        wp.rect_filled(wave_rect, 4.0, theme::role::WAVE_WELL);
         wp.rect_stroke(
             wave_rect,
             4.0,
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(56, 84, 92)),
+            egui::Stroke::new(1.0, theme::role::WAVE_EDGE),
             egui::StrokeKind::Inside,
         );
 
@@ -622,7 +622,7 @@ impl AudioClipEditor {
                 wave_inner,
                 &buf.peaks,
                 clip.gain,
-                egui::Color32::from_rgb(138, 246, 222),
+                theme::role::WAVEFORM,
                 |u| {
                     let x = wave_inner.left() + u as f32 * wave_inner.width();
                     let frac = ((x - wave_rect.left()) / wave_rect.width().max(1.0)) as f64;
@@ -637,7 +637,7 @@ impl AudioClipEditor {
                 egui::Align2::CENTER_CENTER,
                 "Audio unavailable",
                 egui::FontId::proportional(12.0),
-                egui::Color32::from_rgb(155, 168, 185),
+                theme::palette::TEXT_DIM,
             );
         }
 
@@ -665,10 +665,7 @@ impl AudioClipEditor {
                             egui::pos2(x, wave_rect.top() + 14.0),
                             egui::pos2(x, wave_rect.bottom() - 4.0),
                         ],
-                        egui::Stroke::new(
-                            1.0,
-                            egui::Color32::from_rgba_unmultiplied(138, 246, 222, 65),
-                        ),
+                        egui::Stroke::new(1.0, theme::alpha(theme::role::WAVEFORM, 65)),
                     );
                 }
             }
@@ -714,13 +711,13 @@ impl AudioClipEditor {
                 poly.push(egui::pos2(from_x, top));
                 wp.add(egui::Shape::convex_polygon(
                     poly,
-                    egui::Color32::from_rgba_unmultiplied(8, 10, 14, 110),
+                    theme::alpha(theme::palette::SCRIM, 110),
                     egui::Stroke::NONE,
                 ));
                 for pair in points.windows(2) {
                     wp.line_segment(
                         [pair[0], pair[1]],
-                        egui::Stroke::new(1.5, egui::Color32::from_white_alpha(200)),
+                        egui::Stroke::new(1.5, theme::alpha(theme::palette::HIGHLIGHT, 200)),
                     );
                 }
             };
@@ -733,12 +730,12 @@ impl AudioClipEditor {
                 wp.circle_filled(
                     egui::pos2(x, wave_rect.center().y),
                     4.5,
-                    egui::Color32::WHITE,
+                    theme::palette::HIGHLIGHT,
                 );
                 wp.circle_stroke(
                     egui::pos2(x, wave_rect.center().y),
                     4.5,
-                    egui::Stroke::new(1.0, egui::Color32::from_black_alpha(160)),
+                    egui::Stroke::new(1.0, theme::alpha(theme::palette::SHADOW, 160)),
                 );
             }
         }
@@ -771,7 +768,7 @@ impl AudioClipEditor {
                         ],
                         egui::Stroke::new(
                             if is_bar { 1.0 } else { 0.6 },
-                            egui::Color32::from_white_alpha(if is_bar { 110 } else { 50 }),
+                            theme::alpha(theme::palette::HIGHLIGHT, if is_bar { 110 } else { 50 }),
                         ),
                     );
                     if is_bar {
@@ -779,8 +776,8 @@ impl AudioClipEditor {
                             egui::pos2(x + 3.0, wave_rect.top() + 7.0),
                             egui::Align2::LEFT_CENTER,
                             format!("{}", bar + 1),
-                            egui::FontId::monospace(9.0),
-                            egui::Color32::from_white_alpha(150),
+                            egui::FontId::monospace(10.0),
+                            theme::alpha(theme::palette::HIGHLIGHT, 150),
                         );
                     }
                 }
@@ -802,7 +799,7 @@ impl AudioClipEditor {
                     egui::pos2(x, cy + 4.0),
                     egui::pos2(x - 4.0, cy),
                 ],
-                egui::Color32::from_rgb(255, 196, 96),
+                theme::role::WARP,
                 egui::Stroke::NONE,
             ));
             wp.line_segment(
@@ -810,10 +807,7 @@ impl AudioClipEditor {
                     egui::pos2(x, wave_rect.top() + 12.0),
                     egui::pos2(x, wave_rect.bottom()),
                 ],
-                egui::Stroke::new(
-                    1.0,
-                    egui::Color32::from_rgba_unmultiplied(255, 196, 96, 110),
-                ),
+                egui::Stroke::new(1.0, theme::alpha(theme::role::WARP, 110)),
             );
         }
 
@@ -827,7 +821,7 @@ impl AudioClipEditor {
                         egui::pos2(x, wave_rect.top()),
                         egui::pos2(x, wave_rect.bottom()),
                     ],
-                    egui::Stroke::new(1.8, egui::Color32::from_rgb(110, 232, 255)),
+                    egui::Stroke::new(1.8, theme::role::PLAYHEAD_LINE),
                 );
             }
         }
@@ -842,7 +836,7 @@ impl AudioClipEditor {
                 wp.rect_filled(
                     rect.intersect(wave_rect),
                     0.,
-                    egui::Color32::from_rgba_unmultiplied(255, 76, 56, 155),
+                    theme::alpha(theme::role::DROPOUT, 155),
                 );
             }
         }

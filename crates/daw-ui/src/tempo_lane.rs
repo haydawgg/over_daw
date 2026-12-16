@@ -156,7 +156,11 @@ impl TempoLane {
         painter.hline(prior.x..=rect.right().max(prior.x), prior.y, stroke);
         if let Some(drag) = self.drag {
             let at = pos(drag.point);
-            painter.circle_stroke(at, 5.0, egui::Stroke::new(2.0, egui::Color32::WHITE));
+            painter.circle_stroke(
+                at,
+                5.0,
+                egui::Stroke::new(2.0, crate::theme::palette::HIGHLIGHT),
+            );
             painter.text(
                 at + egui::vec2(7.0, 0.0),
                 egui::Align2::LEFT_CENTER,
@@ -269,7 +273,7 @@ pub(crate) fn ruler_marks(
                 egui::pos2(x + 3.0, y),
                 egui::Align2::LEFT_TOP,
                 format!("{:.1} BPM", point.bpm),
-                egui::FontId::proportional(9.0),
+                egui::FontId::proportional(10.0),
                 role::ACCENT,
             );
             next_label = x + 58.0;

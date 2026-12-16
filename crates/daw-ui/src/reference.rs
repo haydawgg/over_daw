@@ -115,11 +115,9 @@ impl DawApp {
         let mut changed = false;
         ui.menu_button(
             if self.reference.loading {
-                "Ref…"
-            } else if ui.max_rect().width() < 1000. {
-                "Ref"
+                "Reference (loading…)"
             } else {
-                "Reference"
+                "Reference A/B"
             },
             |ui| {
                 ui.set_min_width(240.0);

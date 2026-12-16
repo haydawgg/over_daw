@@ -198,9 +198,9 @@ impl TimelineView {
             });
 
             let bg = if is_selected {
-                egui::Color32::from_rgb(40, 48, 62)
+                theme::palette::SELECTED_ROW
             } else {
-                egui::Color32::from_rgb(28, 33, 42)
+                theme::palette::WELL_RAISED
             };
             ui.painter().rect_filled(row_rect, 2.0, bg);
             // Members of a group indent 10 px with the group's accent bar.
@@ -237,7 +237,7 @@ impl TimelineView {
                     if is_selected {
                         accent
                     } else {
-                        egui::Color32::from_rgb(44, 50, 62)
+                        theme::palette::STRIP_BORDER
                     },
                 ),
                 egui::StrokeKind::Inside,
@@ -337,7 +337,7 @@ impl TimelineView {
                             if muted || solo_silenced {
                                 theme::palette::TEXT_FAINT
                             } else {
-                                egui::Color32::from_rgb(224, 232, 242)
+                                theme::palette::TEXT_BRIGHT
                             },
                         ))
                         .selectable(false)
@@ -495,7 +495,7 @@ impl TimelineView {
                         egui::Sense::hover(),
                     );
                     ui.painter()
-                        .rect_filled(rect, 2.0, egui::Color32::from_rgb(32, 38, 48));
+                        .rect_filled(rect, 2.0, theme::palette::LANE_HEADER);
                     // Render inside the rect allocated above;
                     // allocating again would consume a second
                     // AUTO_LANE_HEIGHT and misalign every row.
@@ -626,7 +626,7 @@ impl TimelineView {
                             egui::Sense::hover(),
                         );
                         ui.painter()
-                            .rect_filled(rect, 2.0, egui::Color32::from_rgb(32, 38, 48));
+                            .rect_filled(rect, 2.0, theme::palette::LANE_HEADER);
                         let mut lane_ui = ui.new_child(
                             egui::UiBuilder::new()
                                 .max_rect(rect)
@@ -714,7 +714,7 @@ impl TimelineView {
             let (header_rect, _) =
                 ui.allocate_exact_size(egui::vec2(gutter_width, lane_height), egui::Sense::hover());
             ui.painter()
-                .rect_filled(header_rect, 0.0, egui::Color32::from_rgb(30, 35, 44));
+                .rect_filled(header_rect, 0.0, theme::palette::HEADER);
             ui.painter().text(
                 header_rect.left_center() + egui::vec2(8.0, 0.0),
                 egui::Align2::LEFT_CENTER,
@@ -730,7 +730,7 @@ impl TimelineView {
                     egui::Sense::hover(),
                 );
                 ui.painter()
-                    .rect_filled(rect, 2.0, egui::Color32::from_rgb(28, 38, 46));
+                    .rect_filled(rect, 2.0, theme::palette::MASTER_LANE_HEADER);
                 let mut lane_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(rect)
@@ -808,7 +808,7 @@ impl TimelineView {
             let hovered = resp.hovered();
             let painter = ui.painter();
             if hovered {
-                painter.rect_filled(rect, 2.0, egui::Color32::from_rgb(28, 33, 42));
+                painter.rect_filled(rect, 2.0, theme::palette::WELL_RAISED);
             }
             painter.rect_stroke(
                 rect,
@@ -818,7 +818,7 @@ impl TimelineView {
                     if hovered {
                         role::ACCENT.gamma_multiply(0.7)
                     } else {
-                        egui::Color32::from_rgb(40, 46, 58)
+                        theme::palette::LANE_DIVIDER
                     },
                 ),
                 egui::StrokeKind::Inside,

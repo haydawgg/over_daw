@@ -234,7 +234,7 @@ pub(super) fn lane_mut(
 }
 
 /// Plug-in parameter lanes draw in violet.
-const PLUGIN_LANE_COLOR: egui::Color32 = egui::Color32::from_rgb(196, 150, 255);
+const PLUGIN_LANE_COLOR: egui::Color32 = theme::role::AUTO_PARAM;
 
 impl AutoParam {
     /// Every lane the track can show, in menu / cycling order.
@@ -295,8 +295,8 @@ impl AutoParam {
 
     pub(super) fn color(self) -> egui::Color32 {
         match self {
-            Self::Volume => egui::Color32::from_rgb(255, 196, 96),
-            Self::Pan => egui::Color32::from_rgb(120, 214, 255),
+            Self::Volume => theme::role::AUTO_VOLUME,
+            Self::Pan => theme::role::AUTO_PAN,
             Self::Send { .. } => theme::role::MONITOR,
             Self::Plugin { .. } => PLUGIN_LANE_COLOR,
         }
@@ -841,7 +841,7 @@ impl TimelineView {
         } else {
             theme::palette::TEXT_FAINT
         };
-        painter.rect_filled(lane_rect, 0.0, egui::Color32::from_black_alpha(120));
+        painter.rect_filled(lane_rect, 0.0, theme::alpha(theme::palette::SHADOW, 120));
         let reference = match param {
             AutoParam::Volume => 1.0,
             AutoParam::Pan => 0.0,
@@ -851,7 +851,7 @@ impl TimelineView {
         painter.hline(
             visible.x_range(),
             y_of(reference),
-            egui::Stroke::new(1.0, egui::Color32::from_white_alpha(28)),
+            egui::Stroke::new(1.0, theme::alpha(theme::palette::HIGHLIGHT, 28)),
         );
         if lane.points.is_empty() {
             let y = y_of(lane_static_value(project, target, param));
@@ -923,7 +923,7 @@ impl TimelineView {
                     .collect();
                 painter.add(egui::Shape::line(
                     seg,
-                    egui::Stroke::new(3.0, egui::Color32::WHITE),
+                    egui::Stroke::new(3.0, theme::palette::HIGHLIGHT),
                 ));
             }
             let active = self
@@ -939,8 +939,12 @@ impl TimelineView {
                 painter.circle(
                     center,
                     if hot { 5.0 } else { 3.5 },
-                    if hot { egui::Color32::WHITE } else { color },
-                    egui::Stroke::new(1.0, egui::Color32::from_black_alpha(180)),
+                    if hot {
+                        theme::palette::HIGHLIGHT
+                    } else {
+                        color
+                    },
+                    egui::Stroke::new(1.0, theme::alpha(theme::palette::SHADOW, 180)),
                 );
             }
             if let Some(index) = hovered_point.filter(|_| self.auto_drag.is_none()) {
@@ -951,7 +955,7 @@ impl TimelineView {
                     egui::Align2::LEFT_BOTTOM,
                     param.format(point.value, range),
                     egui::FontId::monospace(10.5),
-                    egui::Color32::WHITE,
+                    theme::palette::HIGHLIGHT,
                 );
             }
         }

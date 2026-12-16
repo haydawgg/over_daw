@@ -151,14 +151,14 @@ pub(crate) fn paint_learn_overlay(
     let painter = ui.painter();
     let pulse = crate::theme::pulse(ui.ctx(), 2.0);
     let fill = if armed {
-        egui::Color32::from_rgba_unmultiplied(168, 120, 255, (55.0 + 45.0 * pulse) as u8)
+        crate::theme::alpha(crate::theme::role::LEARN, (55.0 + 45.0 * pulse) as u8)
     } else if mapped_badge.is_some() {
-        egui::Color32::from_rgba_unmultiplied(92, 198, 255, 42)
+        crate::theme::alpha(crate::theme::role::MAPPED, 42)
     } else {
-        egui::Color32::from_rgba_unmultiplied(138, 180, 248, 28)
+        crate::theme::alpha(crate::theme::role::ACCENT, 28)
     };
     let stroke_color = if armed {
-        egui::Color32::from_rgb(196, 150, 255)
+        crate::theme::role::LEARN_LINE
     } else if mapped_badge.is_some() {
         crate::theme::role::PLAYHEAD
     } else {
@@ -175,8 +175,8 @@ pub(crate) fn paint_learn_overlay(
     if let Some(tag) = tag {
         let galley = painter.layout_no_wrap(
             tag.to_owned(),
-            egui::FontId::monospace(9.0),
-            egui::Color32::WHITE,
+            egui::FontId::monospace(10.0),
+            crate::theme::palette::HIGHLIGHT,
         );
         let badge_rect = egui::Rect::from_min_size(
             rect.min + egui::vec2(2.0, 2.0),
@@ -186,15 +186,15 @@ pub(crate) fn paint_learn_overlay(
             badge_rect,
             3.0,
             if armed {
-                egui::Color32::from_rgb(130, 82, 220)
+                crate::theme::role::LEARN_BADGE
             } else {
-                egui::Color32::from_rgb(28, 76, 112)
+                crate::theme::role::MAPPED_BADGE
             },
         );
         painter.galley(
             badge_rect.min + egui::vec2(3.0, 1.0),
             galley,
-            egui::Color32::WHITE,
+            crate::theme::palette::HIGHLIGHT,
         );
     }
 }
@@ -207,7 +207,7 @@ impl DawApp {
             return;
         }
         egui::Frame::new()
-            .fill(egui::Color32::from_rgba_unmultiplied(88, 58, 170, 110))
+            .fill(crate::theme::alpha(crate::theme::role::LEARN_PANEL, 110))
             .corner_radius(8.0)
             .inner_margin(egui::Margin::symmetric(10, 6))
             .show(ui, |ui| {
@@ -217,7 +217,7 @@ impl DawApp {
                             "{} — Click any highlighted control, then turn a hardware knob or key",
                             crate::CommandId::MidiLearn.hint(ui.ctx(), "MIDI Learn Mode")
                         ))
-                        .color(egui::Color32::WHITE),
+                        .color(crate::theme::palette::HIGHLIGHT),
                     );
                     if let Some(target) = &self.midi_learn.target {
                         ui.label(
@@ -230,7 +230,7 @@ impl DawApp {
                     }
                     ui.label(
                         egui::RichText::new(format!("{} mapped", self.project.midi_mappings.len()))
-                            .color(egui::Color32::WHITE),
+                            .color(crate::theme::palette::HIGHLIGHT),
                     );
                     if ui
                         .add(crate::theme::Button::primary("Done").small())

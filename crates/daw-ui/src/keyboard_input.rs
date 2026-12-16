@@ -42,6 +42,12 @@ impl DawApp {
         if Id::ToggleDevices.consume(ctx) && self.bottom_tab != BottomTab::Mixer {
             self.run_command(Id::ToggleDevices, ctx, ui_time);
         }
+        // Transport keys work in every view, like Space.
+        for id in [Id::Stop, Id::Record, Id::Metronome, Id::ToggleLoop] {
+            if id.consume(ctx) {
+                self.run_command(id, ctx, ui_time);
+            }
+        }
 
         ctx.input_mut(|input| {
             // More specific chords must be consumed before their unshifted variants.
@@ -163,62 +169,7 @@ impl DawApp {
             .filter(|&n| is_black_key(n))
             .collect();
 
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(crate::theme::micro_heading("Keyboard"));
-            if ui
-                .add_enabled(
-                    self.keys.base_octave > 1,
-                    crate::theme::Button::new("Oct −")
-                        .small()
-                        .tooltip(Id::OctaveDown.hint(ui.ctx(), "Shift down one octave")),
-                )
-                .clicked()
-            {
-                self.keys.base_octave = (self.keys.base_octave - 1).clamp(1, 7);
-            }
-            ui.label(
-                egui::RichText::new(format!(
-                    "C{}–C{}",
-                    self.keys.base_octave,
-                    (self.keys.base_octave + 2).min(9)
-                ))
-                .small()
-                .monospace()
-                .color(crate::theme::palette::TEXT_MUTED),
-            );
-            if ui
-                .add_enabled(
-                    self.keys.base_octave < 7,
-                    crate::theme::Button::new("Oct +")
-                        .small()
-                        .tooltip(Id::OctaveUp.hint(ui.ctx(), "Shift up one octave")),
-                )
-                .clicked()
-            {
-                self.keys.base_octave = (self.keys.base_octave + 1).clamp(1, 7);
-            }
-            ui.separator();
-            if ui
-        .add(
-            crate::theme::Button::new("QWERTY Input")
-                .small()
-                .toggled(
-                    self.keys.computer_keyboard_enabled,
-                    crate::theme::role::ACCENT,
-                    crate::theme::OnStyle::Tint,
-                )
-                .tooltip("Play notes with your computer keyboard (A–L white keys, W–P black keys)"),
-        )
-        .clicked()
-    {
-        self.keys.computer_keyboard_enabled = !self.keys.computer_keyboard_enabled;
-        if !self.keys.computer_keyboard_enabled {
-            self.release_all_live_inputs();
-        }
-    }
-        });
-        ui.add_space(2.0);
+        // The panel header above owns Computer Keys and the octave controls.
         let available = ui.available_size();
         let kb_size = egui::vec2(available.x.max(240.0), available.y.clamp(48.0, 138.0));
         let (rect, response) = ui.allocate_exact_size(kb_size, egui::Sense::click_and_drag());
@@ -300,11 +251,11 @@ impl DawApp {
         for &(midi, key_rect) in &white_rects {
             let active = is_pitch_active(midi);
             let fill = if active {
-                egui::Color32::from_rgb(104, 212, 255)
+                theme::keys::TYPING_WHITE_ACTIVE
             } else {
-                crate::theme::mix(
-                    egui::Color32::from_rgb(238, 241, 246),
-                    egui::Color32::from_rgb(104, 212, 255),
+                theme::mix(
+                    theme::keys::TYPING_WHITE,
+                    theme::keys::TYPING_WHITE_ACTIVE,
                     flash_of(midi) * 0.8,
                 )
             };
@@ -312,7 +263,7 @@ impl DawApp {
             painter.rect_stroke(
                 key_rect,
                 3.0,
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(70, 78, 92)),
+                egui::Stroke::new(1.0, theme::keys::TYPING_EDGE),
                 egui::StrokeKind::Inside,
             );
 
@@ -323,7 +274,7 @@ impl DawApp {
                     egui::Align2::CENTER_CENTER,
                     format!("C{oct}"),
                     egui::FontId::proportional(11.0),
-                    egui::Color32::from_rgb(48, 56, 68),
+                    theme::keys::TYPING_LABEL,
                 );
             }
             if let Some(hint) = qwerty_hint_for_offset(midi.saturating_sub(start_midi)) {
@@ -332,7 +283,7 @@ impl DawApp {
                     egui::Align2::CENTER_CENTER,
                     hint,
                     egui::FontId::monospace(11.0),
-                    egui::Color32::from_rgb(110, 120, 136),
+                    theme::keys::TYPING_HINT,
                 );
             }
         }
@@ -340,11 +291,11 @@ impl DawApp {
         for &(midi, key_rect) in &black_rects {
             let active = is_pitch_active(midi);
             let fill = if active {
-                egui::Color32::from_rgb(66, 178, 238)
+                theme::keys::TYPING_BLACK_ACTIVE
             } else {
-                crate::theme::mix(
-                    egui::Color32::from_rgb(28, 32, 40),
-                    egui::Color32::from_rgb(66, 178, 238),
+                theme::mix(
+                    theme::keys::TYPING_BLACK,
+                    theme::keys::TYPING_BLACK_ACTIVE,
                     flash_of(midi) * 0.8,
                 )
             };
@@ -352,7 +303,7 @@ impl DawApp {
             painter.rect_stroke(
                 key_rect,
                 3.0,
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(12, 15, 20)),
+                egui::Stroke::new(1.0, theme::keys::TYPING_BLACK_EDGE),
                 egui::StrokeKind::Inside,
             );
             if let Some(hint) = qwerty_hint_for_offset(midi.saturating_sub(start_midi)) {
@@ -361,7 +312,7 @@ impl DawApp {
                     egui::Align2::CENTER_CENTER,
                     hint,
                     egui::FontId::monospace(11.0),
-                    egui::Color32::from_rgb(200, 210, 224),
+                    theme::keys::TYPING_BLACK_HINT,
                 );
             }
         }
@@ -465,7 +416,15 @@ impl DawApp {
                     {
                         self.keys.base_octave = (self.keys.base_octave - 1).clamp(1, 7);
                     }
-                    theme::readout(ui, &format!("C{}", self.keys.base_octave), 40.0);
+                    theme::readout(
+                        ui,
+                        &format!(
+                            "C{}–C{}",
+                            self.keys.base_octave,
+                            (self.keys.base_octave + 2).min(9)
+                        ),
+                        64.0,
+                    );
                     if ui
                         .add_enabled(
                             self.keys.base_octave < 7,
@@ -593,7 +552,7 @@ impl DawApp {
                         ui.columns(count, |cols| {
                             for (index, (title, rows)) in groups.iter().enumerate() {
                                 let ui = &mut cols[columns[index]];
-                                ui.label(crate::theme::heading(*title));
+                                ui.label(theme::heading(*title));
                                 egui::Grid::new(("shortcuts", index))
                                     .num_columns(2)
                                     .spacing(egui::vec2(12.0, 5.0))
@@ -606,7 +565,7 @@ impl DawApp {
                                                     egui::RichText::new(keys)
                                                         .monospace()
                                                         .size(12.0)
-                                                        .color(crate::theme::palette::TEXT),
+                                                        .color(theme::palette::TEXT),
                                                 )
                                                 .wrap(),
                                             );
@@ -614,7 +573,7 @@ impl DawApp {
                                                 egui::Label::new(
                                                     egui::RichText::new(*action)
                                                         .size(12.0)
-                                                        .color(crate::theme::palette::TEXT_MUTED),
+                                                        .color(theme::palette::TEXT_MUTED),
                                                 )
                                                 .wrap(),
                                             );

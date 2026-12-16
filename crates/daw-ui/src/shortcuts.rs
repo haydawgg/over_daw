@@ -54,13 +54,8 @@ impl Keymap {
     }
 
     pub fn reference_label(&self, id: Id) -> &'static str {
-        let shared = !self.keys(Id::Rename).is_empty()
-            && self.keys(Id::Rename) == self.keys(Id::WorkspaceArrange);
-        match id {
-            Id::Rename if shared => "Rename clip or track (timeline focused)",
-            Id::WorkspaceArrange if shared => "Arrange workspace (outside timeline)",
-            _ => id.spec().label,
-        }
+        // No two default commands share a key, so every row reads as its label.
+        id.spec().label
     }
 
     pub fn matches(&self, id: Id, key: Key, modifiers: Modifiers) -> bool {
@@ -107,12 +102,6 @@ impl Keymap {
         for &id in Id::ALL {
             for &key in map.keys(id) {
                 if let Some(other) = seen.insert(key, id) {
-                    if (other, id) == (Id::WorkspaceArrange, Id::Rename)
-                        && key.logical_key == Key::F2
-                        && key.modifiers.is_none()
-                    {
-                        continue;
-                    }
                     return Err(format!(
                         "{} and {} share the same shortcut.",
                         other.spec().label,
@@ -661,30 +650,9 @@ mod tests {
     }
 
     #[test]
-    fn reference_explains_shared_focus_only_until_remapped() {
-        let mut editor = Editor::default();
-        assert!(
-            editor
-                .map
-                .reference_label(Id::Rename)
-                .contains("timeline focused")
-        );
-        assert!(
-            editor
-                .map
-                .reference_label(Id::WorkspaceArrange)
-                .contains("outside timeline")
-        );
-        assign(&mut editor, Id::Rename, "F7");
-        for id in [Id::Rename, Id::WorkspaceArrange] {
-            assert_eq!(editor.map.reference_label(id), id.spec().label);
-        }
-    }
-
-    #[test]
     fn conflicts_are_atomic_and_include_secondary_bindings() {
         let mut editor = Editor::default();
-        assign(&mut editor, Id::Stop, "F7");
+        assign(&mut editor, Id::Capture, "F7");
         for key in [
             "cmd+S",
             "cmd+Y",
@@ -696,16 +664,18 @@ mod tests {
             "cmd+Equals",
         ] {
             assert!(
-                editor.change(Id::Stop, Change::Assign(key.into())).is_err(),
+                editor
+                    .change(Id::Capture, Change::Assign(key.into()))
+                    .is_err(),
                 "{key}"
             );
-            assert!(editor.map.matches(Id::Stop, Key::F7, Modifiers::NONE));
+            assert!(editor.map.matches(Id::Capture, Key::F7, Modifiers::NONE));
         }
         editor.change(Id::Delete, Change::Clear).unwrap();
         assert!(editor.map.keys(Id::Delete).is_empty());
-        assign(&mut editor, Id::Stop, "Backspace");
+        assign(&mut editor, Id::Capture, "Backspace");
         assert!(editor.change(Id::Delete, Change::Reset).is_err());
-        editor.change(Id::Stop, Change::Clear).unwrap();
+        editor.change(Id::Capture, Change::Clear).unwrap();
         editor.change(Id::Delete, Change::Reset).unwrap();
         assert_eq!(editor.map.keys(Id::Delete).len(), 2);
         assert!(editor.preferences.current.is_empty());
@@ -714,9 +684,9 @@ mod tests {
     #[test]
     fn named_presets_survive_settings_round_trip_and_keep_independent_copies() {
         let mut editor = Editor::default();
-        assign(&mut editor, Id::Stop, "cmd+shift+F7");
+        assign(&mut editor, Id::Capture, "cmd+shift+F7");
         editor.save_as("Studio").unwrap();
-        assign(&mut editor, Id::Stop, "F9");
+        assign(&mut editor, Id::Capture, "F9");
         assert!(editor.save_as(" studio ").is_err());
         editor.save_as("Stage").unwrap();
         let saved = crate::app_settings::AppSettings {
@@ -727,14 +697,14 @@ mod tests {
         let restored: crate::app_settings::AppSettings = serde_json::from_str(&json).unwrap();
         let mut editor = Editor::new(restored.shortcuts);
         assert_eq!(editor.preset_name(), "Stage");
-        assert!(editor.map.matches(Id::Stop, Key::F9, Modifiers::NONE));
+        assert!(editor.map.matches(Id::Capture, Key::F9, Modifiers::NONE));
         editor.load("Studio").unwrap();
         assert!(editor.map.matches(
-            Id::Stop,
+            Id::Capture,
             Key::F7,
             Modifiers::COMMAND | Modifiers::SHIFT | Modifiers::CTRL
         ));
-        assert!(!editor.map.matches(Id::Stop, Key::F7, Modifiers::COMMAND));
+        assert!(!editor.map.matches(Id::Capture, Key::F7, Modifiers::COMMAND));
     }
 
     fn input(key: Key, modifiers: Modifiers) -> egui::RawInput {
@@ -768,7 +738,7 @@ mod tests {
     fn recording_rejects_conflicts_and_escape_cancels_without_dispatch() {
         let ctx = Context::default();
         let mut editor = Editor {
-            recording: Some(Id::Stop),
+            recording: Some(Id::Capture),
             ..Default::default()
         };
         let record = |editor: &mut Editor, key, m| {
@@ -780,13 +750,13 @@ mod tests {
             .clear();
         };
         record(&mut editor, Key::S, Modifiers::COMMAND | Modifiers::CTRL);
-        assert!(editor.message.as_ref().unwrap().contains("Save project"));
+        assert!(editor.message.as_ref().unwrap().contains("Save Project"));
         record(&mut editor, Key::Escape, Modifiers::NONE);
         assert!(editor.recording.is_none());
-        assert!(editor.map.keys(Id::Stop).is_empty());
-        editor.recording = Some(Id::Stop);
+        assert!(editor.map.keys(Id::Capture).is_empty());
+        editor.recording = Some(Id::Capture);
         record(&mut editor, Key::F7, Modifiers::COMMAND | Modifiers::CTRL);
-        assert!(editor.map.matches(Id::Stop, Key::F7, Modifiers::COMMAND));
+        assert!(editor.map.matches(Id::Capture, Key::F7, Modifiers::COMMAND));
     }
 
     #[test]

@@ -326,6 +326,13 @@ impl MixerView {
             }))
         .clamp(64.0, 560.0);
         let mut measured_overhead: Option<f32> = None;
+        let head_id = egui::Id::unique(if show_fx {
+            "mixer_strip_head_fx"
+        } else {
+            "mixer_strip_head"
+        });
+        let head_h = ui.ctx().data(|d| d.get_temp::<f32>(head_id)).unwrap_or(0.0);
+        let mut measured_head = 0.0_f32;
         // Arming touches every track, so it is applied after the strip loop.
         let mut arm_request: Option<(u64, bool)> = None;
         let any_solo = project.tracks.iter().any(|t| t.solo && !t.is_return());
@@ -417,7 +424,7 @@ impl MixerView {
                                             if selected {
                                                 accent
                                             } else {
-                                                egui::Color32::from_rgb(44, 50, 62)
+                                                theme::palette::STRIP_BORDER
                                             },
                                         ))
                                         .corner_radius(4.0)
@@ -716,6 +723,122 @@ impl MixerView {
                                                     }
                                                 }
 
+                                                // Sends sit with the inserts, above the fader, the
+                                                // way signal flows; returns have none.
+                                                let mut sends_changed = false;
+                                                    if !track.is_return() {
+                                                        for (return_id, return_name) in &returns {
+                                                            let send_allowed = send_choices
+                                                                .iter()
+                                                                .find(|(id, _)| *id == track.id)
+                                                                .is_none_or(|(_, allowed)| {
+                                                                    allowed.contains(return_id)
+                                                                });
+                                                            if !send_allowed {
+                                                                continue;
+                                                            }
+                                                            let mut level = track.send_level(*return_id);
+                                                            // Compact single-row send bar with
+                                                            // an inline Pre/Post toggle (only
+                                                            // when a send entry already exists).
+                                                            let live_send = track
+                                                                .send_automation
+                                                                .iter()
+                                                                .find(|s| {
+                                                                    s.return_id == *return_id
+                                                                        && s.lane.is_active()
+                                                                })
+                                                                .and_then(|s| {
+                                                                    s.lane.value_at(
+                                                                        self.playhead_tick,
+                                                                    )
+                                                                });
+                                                            let pre_fader: Option<&mut bool> = track
+                                                                .sends
+                                                                .iter_mut()
+                                                                .find(|s| {
+                                                                    s.return_id == *return_id
+                                                                })
+                                                                .map(|s| &mut s.pre_fader);
+                                                            let (resp, pre_toggled) =
+                                                                compact_send_row(
+                                                                    ui,
+                                                                    return_name,
+                                                                    &mut level,
+                                                                    pre_fader,
+                                                                    (strip_w - 6.0).max(60.0),
+                                                                    live_send,
+                                                                );
+                                                            let resp = resp.on_hover_text(format!(
+                                                                "Send to “{return_name}”. Double-click to reset."
+                                                            ));
+                                                            if self.midi_learn_mode {
+                                                                let target = daw_core::MidiLearnTarget::TrackSend {
+                                                                    track_id: track.id,
+                                                                    return_id: *return_id,
+                                                                };
+                                                                crate::midi_learn::paint_learn_overlay(
+                                                                    ui,
+                                                                    resp.rect,
+                                                                    self.midi_learn_target.as_ref() == Some(&target),
+                                                                    badge_for(&target),
+                                                                );
+                                                                if resp.clicked() {
+                                                                    out.learn_target = Some(target);
+                                                                }
+                                                            }
+                                                            if resp.changed()
+                                                                || resp.dragged()
+                                                                || resp.double_clicked()
+                                                                || pre_toggled
+                                                            {
+                                                                track.set_send(*return_id, level);
+                                                                sends_changed = true;
+                                                            }
+                                                            if resp.double_clicked() || pre_toggled {
+                                                                out.discrete_edited = true;
+                                                            }
+                                                            if resp.dragged()
+                                                                || (resp.is_pointer_button_down_on()
+                                                                    && ui.input(|i| {
+                                                                        i.pointer.primary_down()
+                                                                    }))
+                                                            {
+                                                                out.auto_write = Some((
+                                                                    track.id,
+                                                                    crate::auto_write::AutoLaneKind::Send {
+                                                                        return_id: *return_id,
+                                                                    },
+                                                                    level,
+                                                                ));
+                                                            }
+                                                            track_continuous_undo(
+                                                                &resp,
+                                                                &mut out.gesture_active,
+                                                                &mut out.discrete_edited,
+                                                            );
+                                                        }
+                                                    }
+                                                if sends_changed {
+                                                    let (kind, output_bus, hardware_output, sends) =
+                                                        track.routing();
+                                                    out.commands.push(Command::SetTrackRouting {
+                                                        track_id: track.id,
+                                                        kind,
+                                                        output_bus,
+                                                        hardware_output,
+                                                        sends: Box::new(sends),
+                                                    });
+                                                }
+
+                                                // Pad every strip's plug-in and send area to the
+                                                // tallest one, so pans, buttons and faders line up
+                                                // across instrument, group and return strips.
+                                                let head_used = ui.cursor().top() - content_top;
+                                                measured_head = measured_head.max(head_used);
+                                                if head_h > head_used {
+                                                    ui.add_space(head_h - head_used);
+                                                }
                                                 ui.add_space(3.0);
 
                                                 // Pan slider (double-click resets to Center).
@@ -794,7 +917,7 @@ impl MixerView {
                                                         ui.painter().rect_stroke(
                                                             pan_value.rect,
                                                             2.0,
-                                                            egui::Stroke::new(1.0, egui::Color32::from_rgb(120, 214, 255)),
+                                                            egui::Stroke::new(1.0, theme::role::AUTO_PAN),
                                                             egui::StrokeKind::Outside,
                                                         );
                                                     }
@@ -1156,7 +1279,7 @@ impl MixerView {
                                                     ui.painter().rect_stroke(
                                                         db_value.rect,
                                                         2.0,
-                                                        egui::Stroke::new(1.0, egui::Color32::from_rgb(255, 196, 96)),
+                                                        egui::Stroke::new(1.0, theme::role::AUTO_VOLUME),
                                                         egui::StrokeKind::Outside,
                                                     );
                                                 }
@@ -1379,25 +1502,13 @@ impl MixerView {
                                                         .map(|(_, choices)| choices.as_slice())
                                                         .unwrap_or(&[]);
                                                     // Only draw the separator when the
-                                                    // routing section renders something:
-                                                    // an output picker (bus/hardware choices
-                                                    // or an assigned route) or at least one
-                                                    // allowed send. A lone Return/Group strip
-                                                    // on a stereo device has neither.
-                                                    let has_sends = !track.is_return()
-                                                        && returns.iter().any(|(return_id, _)| {
-                                                            send_choices
-                                                                .iter()
-                                                                .find(|(id, _)| *id == track.id)
-                                                                .is_none_or(|(_, allowed)| {
-                                                                    allowed.contains(return_id)
-                                                                })
-                                                        });
+                                                    // routing section shows an output picker
+                                                    // (bus/hardware choices or an assigned route).
                                                     let show_output = !track_outputs.is_empty()
                                                         || track.output_bus.is_some()
                                                         || track.hardware_output.is_some()
                                                         || output_pairs > 1;
-                                                    if show_output || has_sends {
+                                                    if show_output {
                                                         ui.separator();
                                                     }
                                                     if show_output {
@@ -1554,99 +1665,6 @@ impl MixerView {
                                                             }
                                                         }
                                                     }
-                                                    if !track.is_return() {
-                                                        for (return_id, return_name) in &returns {
-                                                            let send_allowed = send_choices
-                                                                .iter()
-                                                                .find(|(id, _)| *id == track.id)
-                                                                .is_none_or(|(_, allowed)| {
-                                                                    allowed.contains(return_id)
-                                                                });
-                                                            if !send_allowed {
-                                                                continue;
-                                                            }
-                                                            let mut level = track.send_level(*return_id);
-                                                            // Compact single-row send bar with
-                                                            // an inline Pre/Post toggle (only
-                                                            // when a send entry already exists).
-                                                            let live_send = track
-                                                                .send_automation
-                                                                .iter()
-                                                                .find(|s| {
-                                                                    s.return_id == *return_id
-                                                                        && s.lane.is_active()
-                                                                })
-                                                                .and_then(|s| {
-                                                                    s.lane.value_at(
-                                                                        self.playhead_tick,
-                                                                    )
-                                                                });
-                                                            let pre_fader: Option<&mut bool> = track
-                                                                .sends
-                                                                .iter_mut()
-                                                                .find(|s| {
-                                                                    s.return_id == *return_id
-                                                                })
-                                                                .map(|s| &mut s.pre_fader);
-                                                            let (resp, pre_toggled) =
-                                                                compact_send_row(
-                                                                    ui,
-                                                                    return_name,
-                                                                    &mut level,
-                                                                    pre_fader,
-                                                                    (strip_w - 6.0).max(60.0),
-                                                                    live_send,
-                                                                );
-                                                            let resp = resp.on_hover_text(format!(
-                                                                "Send to “{return_name}”. Double-click to reset."
-                                                            ));
-                                                            if self.midi_learn_mode {
-                                                                let target = daw_core::MidiLearnTarget::TrackSend {
-                                                                    track_id: track.id,
-                                                                    return_id: *return_id,
-                                                                };
-                                                                crate::midi_learn::paint_learn_overlay(
-                                                                    ui,
-                                                                    resp.rect,
-                                                                    self.midi_learn_target.as_ref() == Some(&target),
-                                                                    badge_for(&target),
-                                                                );
-                                                                if resp.clicked() {
-                                                                    out.learn_target = Some(target);
-                                                                }
-                                                            }
-                                                            if resp.changed()
-                                                                || resp.dragged()
-                                                                || resp.double_clicked()
-                                                                || pre_toggled
-                                                            {
-                                                                track.set_send(*return_id, level);
-                                                                routing_changed = true;
-                                                            }
-                                                            if resp.double_clicked() || pre_toggled {
-                                                                out.discrete_edited = true;
-                                                            }
-                                                            if resp.dragged()
-                                                                || (resp.is_pointer_button_down_on()
-                                                                    && ui.input(|i| {
-                                                                        i.pointer.primary_down()
-                                                                    }))
-                                                            {
-                                                                out.auto_write = Some((
-                                                                    track.id,
-                                                                    crate::auto_write::AutoLaneKind::Send {
-                                                                        return_id: *return_id,
-                                                                    },
-                                                                    level,
-                                                                ));
-                                                            }
-                                                            track_continuous_undo(
-                                                                &resp,
-                                                                &mut out.gesture_active,
-                                                                &mut out.discrete_edited,
-                                                            );
-                                                        }
-                                                    }
                                                     if routing_changed {
                                                         let (
                                                             kind,
@@ -1711,7 +1729,7 @@ impl MixerView {
                                             } else {
                                                 // Solid slate outline so the rail stays
                                                 // discoverable against the dark strips.
-                                                egui::Color32::from_rgb(44, 50, 62)
+                                                theme::palette::STRIP_BORDER
                                             },
                                         ),
                                         egui::StrokeKind::Inside,
@@ -1837,6 +1855,11 @@ impl MixerView {
             // snapshots live CLAP state before mutating (see main.rs).
             out.fx_remove_request = fx_remove_request;
             out.fx_drop_request = fx_drop_request;
+            if (measured_head - head_h).abs() > 0.5 {
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(head_id, measured_head));
+                ui.ctx().request_repaint();
+            }
             if let Some(overhead) = measured_overhead {
                 let slot = &mut self.strip_overhead[usize::from(show_fx)];
                 if slot.is_none_or(|old| (old - overhead).abs() > 0.5) {
@@ -1856,7 +1879,7 @@ impl MixerView {
                 .fill(palette::BG2)
                 .stroke(egui::Stroke::new(
                     1.0,
-                    egui::Color32::from_rgb(76, 118, 162),
+                    theme::palette::MASTER_EDGE,
                 ))
                 .corner_radius(4.0)
                 .inner_margin(egui::Margin::symmetric(10, 6))
@@ -1888,7 +1911,7 @@ impl MixerView {
                                                 .small()
                                                 .monospace()
                                                 .color(if self.master_meter.clipped {
-                                                    egui::Color32::from_rgb(245, 96, 96)
+                                                    theme::meter::HIGH
                                                 } else {
                                                     theme::role::DISPLAY
                                                 }),
@@ -2030,7 +2053,7 @@ impl MixerView {
                                         2.0,
                                         egui::Stroke::new(
                                             1.0,
-                                            egui::Color32::from_rgb(255, 196, 96),
+                                            theme::role::AUTO_VOLUME,
                                         ),
                                         egui::StrokeKind::Outside,
                                     );
@@ -2601,7 +2624,7 @@ fn paint_fader(
     let tick_x1 = x - 6.0;
     let mut last_label_y = f32::NEG_INFINITY;
     for db in [0.0_f32, -6.0, -12.0, -24.0, -48.0] {
-        let ty = egui::lerp(travel, gain_to_fader(db_to_gain(db)));
+        let ty = egui::lerp(travel, level_position(db));
         painter.line_segment(
             [egui::pos2(tick_x0, ty), egui::pos2(tick_x1, ty)],
             egui::Stroke::new(1.0, palette::TEXT_FAINT),
@@ -2635,7 +2658,7 @@ fn paint_fader(
         painter.rect_stroke(
             cap,
             3.0,
-            egui::Stroke::new(1.5, egui::Color32::from_rgb(255, 196, 96)),
+            egui::Stroke::new(1.5, theme::role::AUTO_VOLUME),
             egui::StrokeKind::Outside,
         );
     }
@@ -2676,8 +2699,52 @@ fn draw_vertical_stereo_meter(ui: &mut egui::Ui, meter: &mut StereoMeterState, s
     }
 
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(16, 20, 26));
+    painter.rect_filled(rect, 3.0, theme::palette::WELL);
 
+    // The columns share the fader's travel (7 px insets, same dB taper), so a
+    // meter reading lines up with the fader position and scale beside it. The
+    // clip light covers the last couple of dB above 0.
+    let meter_top = rect.top() + 7.0;
+    let col_w = ((rect.width() - 6.0) * 0.5).max(4.0);
+    for (idx, (amp, hold)) in [(meter.peak_l, meter.hold_l), (meter.peak_r, meter.hold_r)]
+        .into_iter()
+        .enumerate()
+    {
+        let x0 = rect.left() + 2.0 + (idx as f32) * (col_w + 2.0);
+        let col_rect = egui::Rect::from_min_max(
+            egui::pos2(x0, meter_top),
+            egui::pos2(x0 + col_w, rect.bottom() - 7.0),
+        );
+        if !col_rect.is_positive() {
+            continue;
+        }
+        painter.rect_filled(col_rect, 1.5, theme::palette::WELL_RAISED);
+
+        paint_zoned_level(&painter, col_rect, amp, true);
+
+        if idx == 1 {
+            paint_meter_scale(ui, col_rect, rect.left(), rect.right());
+        }
+
+        // Peak-hold horizontal tick.
+        let hold_norm = gain_to_fader(hold);
+        if hold_norm > 0.01 {
+            let hold_y = (col_rect.bottom() - col_rect.height() * hold_norm)
+                .clamp(col_rect.top() + 1.0, col_rect.bottom() - 1.0);
+            let hold_color = if hold >= 0.97 {
+                theme::meter::HOLD_HOT
+            } else {
+                theme::meter::HOLD
+            };
+            painter.line_segment(
+                [
+                    egui::pos2(col_rect.left(), hold_y),
+                    egui::pos2(col_rect.right(), hold_y),
+                ],
+                egui::Stroke::new(2.0, hold_color),
+            );
+        }
+    }
     // Top persistent clipping indicator bar.
     let clip_h = 15.0_f32;
     let clip_rect = egui::Rect::from_min_max(
@@ -2688,9 +2755,9 @@ fn draw_vertical_stereo_meter(ui: &mut egui::Ui, meter: &mut StereoMeterState, s
         clip_rect,
         1.5,
         if meter.clipped {
-            egui::Color32::from_rgb(238, 62, 62)
+            theme::meter::CLIP
         } else {
-            egui::Color32::from_rgb(32, 37, 46)
+            theme::palette::WELL_RAISED
         },
     );
     if meter.clipped {
@@ -2699,54 +2766,8 @@ fn draw_vertical_stereo_meter(ui: &mut egui::Ui, meter: &mut StereoMeterState, s
             egui::Align2::CENTER_CENTER,
             "CLIP",
             egui::FontId::monospace(11.0),
-            egui::Color32::WHITE,
+            theme::palette::HIGHLIGHT,
         );
-    }
-
-    let meter_top = clip_rect.bottom() + 2.0;
-    let col_w = ((rect.width() - 6.0) * 0.5).max(4.0);
-    for (idx, (amp, hold)) in [(meter.peak_l, meter.hold_l), (meter.peak_r, meter.hold_r)]
-        .into_iter()
-        .enumerate()
-    {
-        let x0 = rect.left() + 2.0 + (idx as f32) * (col_w + 2.0);
-        let col_rect = egui::Rect::from_min_max(
-            egui::pos2(x0, meter_top),
-            egui::pos2(x0 + col_w, rect.bottom() - 2.0),
-        );
-        if !col_rect.is_positive() {
-            continue;
-        }
-        painter.rect_filled(col_rect, 1.5, egui::Color32::from_rgb(28, 33, 42));
-
-        let amp_to_norm = |a: f32| {
-            let db = if a > 1e-5 { 20.0 * a.log10() } else { -60.0 };
-            ((db + 60.0) / 60.0).clamp(0.0, 1.0)
-        };
-        paint_zoned_level(&painter, col_rect, amp, true);
-
-        if idx == 1 {
-            paint_meter_scale(ui, col_rect, rect.left(), rect.right());
-        }
-
-        // Peak-hold horizontal tick.
-        let hold_norm = amp_to_norm(hold);
-        if hold_norm > 0.01 {
-            let hold_y = (col_rect.bottom() - col_rect.height() * hold_norm)
-                .clamp(col_rect.top() + 1.0, col_rect.bottom() - 1.0);
-            let hold_color = if hold >= 0.97 {
-                egui::Color32::from_rgb(255, 110, 110)
-            } else {
-                egui::Color32::from_rgb(220, 238, 255)
-            };
-            painter.line_segment(
-                [
-                    egui::pos2(col_rect.left(), hold_y),
-                    egui::pos2(col_rect.right(), hold_y),
-                ],
-                egui::Stroke::new(2.0, hold_color),
-            );
-        }
     }
 }
 
@@ -2843,17 +2864,17 @@ fn parse_pan(text: &str) -> Option<f64> {
     digits.trim().parse::<f64>().ok().map(|v| sign * v)
 }
 
-/// dB labels beside a meter column using the meter's `-60..0 dB` mapping.
+/// dB labels beside a meter column, on the fader's dB taper (see [`level_position`]).
 fn paint_meter_scale(ui: &egui::Ui, column: egui::Rect, meter_left: f32, x: f32) {
     let painter = ui.painter();
     let mut last_label_y = f32::NEG_INFINITY;
     for db in [0.0_f32, -6.0, -12.0, -24.0, -48.0] {
-        let y = column.bottom() - column.height() * ((db + 60.0) / 60.0);
+        let y = column.bottom() - column.height() * level_position(db);
         // Faint line across both meter columns rather than a stub beside the label,
         // which read as an extra minus sign ("--6").
         painter.line_segment(
             [egui::pos2(meter_left, y), egui::pos2(x, y)],
-            egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(8, 10, 14, 150)),
+            egui::Stroke::new(1.0, theme::alpha(theme::palette::SCRIM, 150)),
         );
         if y - last_label_y < 13.0 {
             continue;
@@ -2897,12 +2918,19 @@ fn format_lufs(value: Option<f32>) -> String {
     }
 }
 
-/// Meter zones on the `-60..0 dB` scale: (top of zone in dB, lit color).
+/// Meter zones on the fader's dB scale: (top of zone in dB, lit color).
 const METER_ZONES: [(f32, egui::Color32); 3] = [
-    (-12.0, egui::Color32::from_rgb(88, 212, 130)),
-    (-3.0, egui::Color32::from_rgb(245, 188, 66)),
-    (0.0, egui::Color32::from_rgb(235, 78, 78)),
+    (-12.0, theme::meter::LOW),
+    (-3.0, theme::meter::MID),
+    (MAX_DB, theme::meter::HIGH),
 ];
+
+/// Where a level sits on every fader, meter and scale, from 0 (silence) to 1
+/// (`MAX_DB`). One taper for all of them, so a meter at -12 dB lines up with a
+/// fader set to -12 dB and with the -12 mark of either scale.
+pub(crate) fn level_position(db: f32) -> f32 {
+    gain_to_fader(db_to_gain(db))
+}
 
 /// Paints a level meter whose fill keeps fixed green / amber / red zones (below -12 dB,
 /// -12 to -3 dB, above -3 dB), so headroom reads at a glance. Unlit zones show faintly.
@@ -2928,14 +2956,14 @@ fn plugin_slot(
         } else {
             palette::BG0
         },
-        egui::Stroke::new(1.0, egui::Color32::from_rgb(44, 50, 62)),
+        egui::Stroke::new(1.0, theme::palette::STRIP_BORDER),
         egui::StrokeKind::Inside,
     );
     painter.text(
         egui::pos2(rect.left() + 5.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         caption,
-        egui::FontId::proportional(9.0),
+        egui::FontId::proportional(10.0),
         palette::TEXT_FAINT,
     );
     // Ellipsize before the status dot at the right edge instead of cutting a
@@ -2979,12 +3007,7 @@ pub(crate) fn paint_zoned_level(
     amp: f32,
     vertical: bool,
 ) {
-    let db = if amp > 1e-5 {
-        20.0 * amp.log10()
-    } else {
-        -60.0
-    };
-    let level = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+    let level = gain_to_fader(amp);
     let span = |from: f32, to: f32| {
         if vertical {
             egui::Rect::from_min_max(
@@ -3000,7 +3023,7 @@ pub(crate) fn paint_zoned_level(
     };
     let mut from = 0.0_f32;
     for (top_db, color) in METER_ZONES {
-        let to = (top_db + 60.0) / 60.0;
+        let to = level_position(top_db);
         painter.rect_filled(span(from, to), 0.0, color.gamma_multiply(0.12));
         if level > from {
             painter.rect_filled(span(from, level.min(to)), 0.0, color);
@@ -3012,6 +3035,22 @@ pub(crate) fn paint_zoned_level(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meters_and_faders_share_one_db_scale() {
+        for db in [-48.0_f32, -24.0, -12.0, -6.0, 0.0, 3.0] {
+            assert!((level_position(db) - gain_to_fader(db_to_gain(db))).abs() < 1e-6);
+        }
+        assert_eq!(level_position(MIN_DB), 0.0);
+        assert!((level_position(MAX_DB) - 1.0).abs() < 1e-6);
+        // Zones climb in order and the last one reaches the top of the scale.
+        let tops: Vec<f32> = METER_ZONES
+            .iter()
+            .map(|(db, _)| level_position(*db))
+            .collect();
+        assert!(tops.windows(2).all(|w| w[0] < w[1]));
+        assert!((tops[2] - 1.0).abs() < 1e-6);
+    }
 
     #[test]
     fn strip_names_drop_only_the_shared_builtin_prefix() {

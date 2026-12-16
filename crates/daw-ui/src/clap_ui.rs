@@ -1080,7 +1080,7 @@ impl DawApp {
                                     if let Some(active) = lane {
                                         auto_btn = auto_btn.toggled(
                                             true,
-                                            egui::Color32::from_rgb(196, 150, 255),
+                                            theme::role::AUTO_PARAM,
                                             if active { theme::OnStyle::Solid } else { theme::OnStyle::Tint },
                                         );
                                     }

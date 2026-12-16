@@ -3,7 +3,7 @@
 use super::*;
 use crate::theme::{self, palette, role};
 use daw_transcribe::{TranscribedNote as Note, review::SourceAudio};
-use egui::{Color32, Rect, Sense, pos2, vec2};
+use egui::{Rect, Sense, pos2, vec2};
 
 type Span = (f64, f64);
 type Notes = Vec<Note>;
@@ -822,7 +822,12 @@ impl Editor {
                 painter.hline(pad.x_range(), pad.top(), (2., role::SOLO));
             }
             if Some(i) == self.selected {
-                painter.rect_stroke(pad, 2., (2., Color32::WHITE), egui::StrokeKind::Outside);
+                painter.rect_stroke(
+                    pad,
+                    2.,
+                    (2., theme::palette::HIGHLIGHT),
+                    egui::StrokeKind::Outside,
+                );
             }
             if let Some(pos) = pointer
                 && pad.contains(pos)

@@ -48,76 +48,77 @@ macro_rules! commands {
 
 commands! {
     Play, General, "Play / Pause", plain(Key::Space);
-    Stop, General, "Stop and rewind";
-    Record, General, "Record Armed Tracks";
+    Stop, General, "Stop and Rewind", plain(Key::Home);
+    Record, General, "Record Armed Tracks", plain(Key::R);
     Capture, General, "Capture Recent MIDI";
-    Metronome, General, "Toggle metronome";
-    MasterReverb, General, "Add master reverb";
-    MasterDelay, General, "Add master delay";
-    ReleaseNotes, General, "Release all notes", plain(Key::Escape);
-    AddTrack, Arrangement, "Add track", cmd(Key::T);
-    DuplicateTrack, Arrangement, "Duplicate track", shifted(Key::D);
+    Metronome, General, "Toggle Metronome", plain(Key::C);
+    ToggleLoop, General, "Toggle Loop", plain(Key::Slash);
+    MasterReverb, General, "Add Master Reverb";
+    MasterDelay, General, "Add Master Delay";
+    ReleaseNotes, General, "Release All Notes", plain(Key::Escape);
+    AddTrack, Arrangement, "Add Track", cmd(Key::T);
+    DuplicateTrack, Arrangement, "Duplicate Track", shifted(Key::D);
     RenameTrack, Arrangement, "Rename Track";
-    Delete, Editing, "Delete selection", plain(Key::Delete), plain(Key::Backspace);
+    Delete, Editing, "Delete Selection", plain(Key::Delete), plain(Key::Backspace);
     DeleteTrack, Arrangement, "Delete Track";
     SaveTrackTemplate, Arrangement, "Save as Track Template";
     MoveTrackUp, Arrangement, "Move Track Up";
     MoveTrackDown, Arrangement, "Move Track Down";
     HideAutomation, Arrangement, "Hide Track Automation";
-    ReverbReturn, General, "Add reverb return";
-    DelayReturn, General, "Add delay return";
-    GroupBus, General, "Add group bus";
-    NewPattern, General, "New step pattern";
-    ConvertPattern, General, "Convert step pattern to MIDI";
-    CreateClip, General, "Create MIDI clip";
-    AddMarker, Arrangement, "Add marker", plain(Key::M);
-    VolumeAutomation, General, "Toggle volume automation";
-    GhostNotes, General, "Toggle ghost notes";
-    InstrumentParameters, General, "Open instrument parameters";
-    EffectParameters, General, "Open effect parameters";
+    ReverbReturn, General, "Add Reverb Return";
+    DelayReturn, General, "Add Delay Return";
+    GroupBus, General, "Add Group Bus";
+    NewPattern, General, "New Step Pattern";
+    ConvertPattern, General, "Convert Step Pattern to MIDI";
+    CreateClip, General, "Create MIDI Clip";
+    AddMarker, Arrangement, "Add Marker", plain(Key::M);
+    VolumeAutomation, General, "Toggle Volume Automation";
+    GhostNotes, General, "Toggle Ghost Notes";
+    InstrumentParameters, General, "Open Instrument Parameters";
+    EffectParameters, General, "Open Effect Parameters";
     ScanPlugins, General, "Scan Plug-ins";
-    OpenProject, General, "Open project", cmd(Key::O);
-    Save, General, "Save project", cmd(Key::S);
-    OpenDemo, General, "Open demo";
-    ImportAudio, General, "Import audio";
+    OpenProject, General, "Open Project", cmd(Key::O);
+    Save, General, "Save Project", cmd(Key::S);
+    OpenDemo, General, "Open Demo";
+    ImportAudio, General, "Import Audio";
     ImportMidi, General, "Import MIDI";
     ExportAudio, General, "Export Audio";
-    ExportStems, General, "Export stems";
+    ExportStems, General, "Export Stems";
     ExportMidi, General, "Export MIDI";
     Undo, General, "Undo", cmd(Key::Z);
     Redo, General, "Redo", shifted(Key::Z), cmd(Key::Y);
-    Mixer, General, "Show mixer";
-    Arrangement, General, "Show arrangement";
-    ChooseReference, General, "Choose reference audio…";
-    ToggleReference, General, "Switch A/B reference monitoring";
-    ClearReference, General, "Clear reference audio";
-    Studio, General, "Studio · sections, folders, takes and mix";
-    Reliability, General, "Session reliability";
-    AudioSettings, General, "Audio settings";
-    Shortcuts, General, "Keyboard shortcuts", plain(Key::F1);
-    SampleBrowser, General, "Toggle sample browser";
-    CollectMedia, General, "Collect all media…";
+    Mixer, General, "Show Mixer";
+    Arrangement, General, "Show Arrangement";
+    ChooseReference, General, "Choose Reference Audio…";
+    ToggleReference, General, "Switch A/B Reference Monitoring";
+    ClearReference, General, "Clear Reference Audio";
+    Studio, General, "Studio · Sections, Folders, Takes and Mix";
+    Reliability, General, "Session Reliability";
+    AudioSettings, General, "Audio Settings";
+    Shortcuts, General, "Keyboard Shortcuts", plain(Key::F1);
+    SampleBrowser, General, "Toggle Sample Browser";
+    CollectMedia, General, "Collect All Media…";
     AudioToMidi, General, "Import Audio / YouTube to MIDI…";
-    Freeze, General, "Freeze / Unfreeze track";
-    Bounce, General, "Bounce track to audio on new track";
-    BounceInPlace, General, "Bounce track in place";
-    ToggleDevices, General, "Toggle devices / piano roll", Shortcut::new(Modifiers::SHIFT, Key::Tab);
-    Inspector, General, "Toggle track inspector";
-    TempoLane, General, "Toggle tempo lane";
-    Tuner, General, "Toggle chromatic tuner";
-    MidiLearn, General, "Toggle MIDI learn mode", cmd(Key::M);
-    KeyboardPanel, General, "Toggle piano keyboard";
+    Freeze, General, "Freeze / Unfreeze Track";
+    Bounce, General, "Bounce Track to Audio on New Track";
+    BounceInPlace, General, "Bounce Track in Place";
+    ToggleDevices, General, "Switch Clip Editor / Devices", Shortcut::new(Modifiers::SHIFT, Key::Tab);
+    Inspector, General, "Toggle Track Inspector";
+    TempoLane, General, "Toggle Tempo Lane";
+    Tuner, General, "Toggle Chromatic Tuner";
+    MidiLearn, General, "Toggle MIDI Learn Mode", cmd(Key::M);
+    KeyboardPanel, General, "Toggle Piano Keyboard";
     SplitIntoStems, General, "Split into Stems";
     ExtractGuitar, General, "Extract Guitar (noncommercial)";
     SliceToDrumRack, General, "Slice to Drum Rack";
     ConsolidateClip, General, "Consolidate";
-    TranscribeClip, General, "Transcribe clip to MIDI";
-    TranscribeDrums, General, "Transcribe clip as drums";
-    SliceSampler, General, "Slice audio clip to sampler";
-    WorkspaceArrange, General, "Workspace: Arrange", plain(Key::F2);
-    WorkspaceEdit, General, "Workspace: Edit", plain(Key::F3);
-    WorkspaceMix, General, "Workspace: Mix", plain(Key::F4);
-    WorkspaceFocus, General, "Workspace: Focus", plain(Key::F5);
+    TranscribeClip, General, "Transcribe Clip to MIDI";
+    TranscribeDrums, General, "Transcribe Clip as Drums";
+    SliceSampler, General, "Slice Audio Clip to Sampler";
+    WorkspaceArrange, General, "Layout: Tracking", plain(Key::F3);
+    WorkspaceEdit, General, "Layout: Editing", plain(Key::F4);
+    WorkspaceMix, General, "Layout: Mixing", plain(Key::F5);
+    WorkspaceFocus, General, "Layout: Focus", plain(Key::F6);
     NewProject, General, "New Project", cmd(Key::N);
     SaveAs, General, "Save As…";
     ClearRecent, General, "Clear Recent Projects";
@@ -126,25 +127,25 @@ commands! {
     ZoomIn, General, "Zoom In", zoom::ZOOM_IN_SECONDARY, zoom::ZOOM_IN;
     ZoomOut, General, "Zoom Out", zoom::ZOOM_OUT;
     ActualSize, General, "Actual Size", zoom::ZOOM_RESET;
-    Overview, General, "Song overview";
+    Overview, General, "Song Overview";
     Tips, General, "Tips Strip";
-    Rename, Arrangement, "Rename clip or track", plain(Key::F2);
+    Rename, Arrangement, "Rename Clip or Track", plain(Key::F2);
     EditClip, Arrangement, "Edit Clip", plain(Key::Enter);
-    LoopSelection, Arrangement, "Loop selection", cmd(Key::L);
-    Split, Arrangement, "Split at playhead", cmd(Key::E);
-    Join, Arrangement, "Join MIDI clips", cmd(Key::J);
-    MuteClip, Arrangement, "Mute / unmute clips", plain(Key::Num0);
-    PreviousMarker, Arrangement, "Previous marker", cmd(Key::ArrowLeft);
-    NextMarker, Arrangement, "Next marker", cmd(Key::ArrowRight);
+    LoopSelection, Arrangement, "Loop Selection", cmd(Key::L);
+    Split, Arrangement, "Split at Playhead", cmd(Key::E);
+    Join, Arrangement, "Join MIDI Clips", cmd(Key::J);
+    MuteClip, Arrangement, "Mute / Unmute Clips", plain(Key::Num0);
+    PreviousMarker, Arrangement, "Previous Marker", cmd(Key::ArrowLeft);
+    NextMarker, Arrangement, "Next Marker", cmd(Key::ArrowRight);
     InsertSilence, Arrangement, "Insert Loop Length as Silence";
     DeleteTime, Arrangement, "Delete Loop Time (Ripple)";
     DuplicateTime, Arrangement, "Duplicate Loop Section";
-    LoopClip, Arrangement, "Toggle clip looping";
+    LoopClip, Arrangement, "Toggle Clip Looping";
     ExpandTakes, Arrangement, "Expand Takes";
     FlattenTake, Arrangement, "Flatten Active Take";
     FollowTempo, Arrangement, "Toggle Follow Project Tempo";
-    ReverseAudio, Arrangement, "Reverse audio";
-    NormalizeAudio, Arrangement, "Normalize audio";
+    ReverseAudio, Arrangement, "Reverse Audio";
+    NormalizeAudio, Arrangement, "Normalize Audio";
     PitchUpOctave, Arrangement, "Pitch Up an Octave";
     PitchUp, Arrangement, "Pitch Up a Semitone";
     PitchDown, Arrangement, "Pitch Down a Semitone";
@@ -158,7 +159,7 @@ commands! {
     Cut, Editing, "Cut", cmd(Key::X);
     Paste, Editing, "Paste", cmd(Key::V);
     Duplicate, Editing, "Duplicate", cmd(Key::D);
-    Quantize, Notes, "Quantize notes", plain(Key::Q);
+    Quantize, Notes, "Quantize Notes", plain(Key::Q);
     Chop, Notes, "Chop Notes", cmd(Key::U);
     Legato, Notes, "Legato";
     Humanize, Notes, "Humanize";
@@ -173,11 +174,11 @@ commands! {
     TransposeClipDown, Notes, "Transpose Whole Clip Down 1 Semitone";
     TransposeClipUp, Notes, "Transpose Whole Clip Up 1 Semitone";
     ClearClip, Notes, "Clear Clip";
-    EditTool, Notes, "Edit tool", plain(Key::Num1);
-    DrawTool, Notes, "Draw tool", plain(Key::Num2);
-    EraseTool, Notes, "Erase tool", plain(Key::Num3);
-    OctaveDown, Computer, "Octave down", plain(Key::Z);
-    OctaveUp, Computer, "Octave up", plain(Key::X);
+    EditTool, Notes, "Edit Tool", plain(Key::Num1);
+    DrawTool, Notes, "Draw Tool", plain(Key::Num2);
+    EraseTool, Notes, "Erase Tool", plain(Key::Num3);
+    OctaveDown, Computer, "Octave Down", plain(Key::Z);
+    OctaveUp, Computer, "Octave Up", plain(Key::X);
 }
 
 impl CommandId {
@@ -328,12 +329,15 @@ impl DawApp {
                         .is_some()
             }
             AddMarker => true,
+            // The loop button is locked while recording; so is its key.
+            ToggleLoop => !self.is_recording(),
             _ => match id.spec().group {
                 Group::General | Group::Computer => true,
-                _ if self.bottom_tab != BottomTab::PianoRoll || self.undo.gesture_in_progress => {
-                    false
-                }
-                Group::Notes | Group::Editing if self.focus.editor == EditorFocus::PianoRoll => {
+                _ if self.bottom_tab == BottomTab::Mixer || self.undo.gesture_in_progress => false,
+                Group::Notes | Group::Editing
+                    if self.focus.editor == EditorFocus::PianoRoll
+                        && self.bottom_tab == BottomTab::PianoRoll =>
+                {
                     let (Some(t), Some(SelectedClip::Midi(c))) =
                         (self.selected_track_id, self.selected_clip)
                     else {
@@ -487,6 +491,13 @@ impl DawApp {
                 self.metronome.enabled = !self.metronome.enabled;
                 self.send_metronome_params();
             }
+            ToggleLoop => {
+                let enabled = !self.project.transport.loop_region.enabled;
+                self.edit(edit::Sync::NONE, |app| {
+                    app.project.transport.loop_region.enabled = enabled;
+                });
+                self.send_command(daw_core::Command::SetLoopEnabled(enabled));
+            }
             MasterReverb | MasterDelay => {
                 let reverb = id == MasterReverb;
                 let (plugin_id, name) = if reverb {
@@ -610,7 +621,11 @@ impl DawApp {
             Undo => self.perform_undo(time),
             Redo => self.perform_redo(time),
             Mixer => self.bottom_tab = BottomTab::Mixer,
-            Arrangement => self.bottom_tab = BottomTab::PianoRoll,
+            Arrangement => {
+                if self.bottom_tab == BottomTab::Mixer {
+                    self.bottom_tab = self.last_pane_tab;
+                }
+            }
             ChooseReference => self.choose_reference(),
             ToggleReference => self.toggle_reference(),
             ClearReference => self.clear_reference(),
@@ -725,10 +740,7 @@ mod tests {
             assert!(labels.insert(spec.label.to_lowercase()), "{id:?}");
             for key in spec.keys {
                 for &(other, previous) in &bindings {
-                    if key == previous {
-                        // Timeline rename has precedence over the workspace preset.
-                        assert_eq!((other, id), (WorkspaceArrange, Rename));
-                    }
+                    assert!(key != previous, "{other:?} and {id:?} share a key");
                 }
                 bindings.push((id, key));
             }

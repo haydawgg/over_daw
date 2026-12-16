@@ -392,8 +392,8 @@ fn input_meter(ui: &mut egui::Ui, peak: f32) {
         egui::vec2(62.0, 6.0),
     );
     painter.rect_filled(bar, 2.0, palette::BG3);
-    // −60..0 dBFS across the bar.
-    let fill = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+    // The same dB taper as the mixer's faders and meters.
+    let fill = crate::mixer::level_position(db);
     let color = if peak >= 0.99 {
         role::DANGER
     } else if db > -6.0 {
