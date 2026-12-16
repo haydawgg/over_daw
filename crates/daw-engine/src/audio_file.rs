@@ -144,6 +144,10 @@ impl MappedFileChannels {
                     map.len()
                 )));
             }
+            // Ask the kernel to read the whole mapping ahead now, on this
+            // decode thread, rather than fault it in from the audio thread.
+            #[cfg(unix)]
+            let _ = map.advise(memmap2::Advice::WillNeed);
             Ok(map)
         };
         Ok(Self {
@@ -176,6 +180,91 @@ impl Drop for MappedFileChannels {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.left_path);
         let _ = std::fs::remove_file(&self.right_path);
+    }
+}
+
+/// Keeps memory-mapped decodes resident while they are alive.
+///
+/// The audio thread reads mapped clips directly (`DecodedAudio::left_slice`).
+/// A page the OS has evicted would then be read from disk inside the
+/// output callback, which is an audible dropout. A background thread
+/// touches one byte in every page of every live mapping each
+/// [`WARM_INTERVAL`], so the pages stay recently used and the audio thread
+/// rarely faults. Under real memory pressure the OS can still evict; this
+/// narrows the window, it does not pin memory.
+mod residency {
+    use super::MappedFileChannels;
+    use daw_core::MappedChannels as _;
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+    use std::time::Duration;
+
+    pub(super) const WARM_INTERVAL: Duration = Duration::from_millis(500);
+    /// f32 samples per 4 KiB page: the smallest page size in use, so every
+    /// page is touched on 16 KiB-page systems too.
+    const PAGE_STRIDE: usize = 4096 / std::mem::size_of::<f32>();
+
+    fn registry() -> &'static Mutex<Vec<Weak<MappedFileChannels>>> {
+        static REGISTRY: OnceLock<Mutex<Vec<Weak<MappedFileChannels>>>> = OnceLock::new();
+        REGISTRY.get_or_init(|| {
+            // Best effort: without the thread mapped audio simply behaves
+            // as before (faulted in on demand).
+            let _ = std::thread::Builder::new()
+                .name("overdaw-mmap-warm".into())
+                .spawn(|| {
+                    loop {
+                        std::thread::sleep(WARM_INTERVAL);
+                        warm_once();
+                    }
+                });
+            Mutex::new(Vec::new())
+        })
+    }
+
+    /// Starts keeping `channels` resident until its last handle drops.
+    pub(super) fn register(channels: &Arc<MappedFileChannels>) {
+        registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::downgrade(channels));
+    }
+
+    /// Touches every page of every live mapping once and forgets dropped
+    /// ones. Returns how many mappings are still alive.
+    pub(super) fn warm_once() -> usize {
+        // Take strong handles under the lock and touch outside it, so a
+        // decode finishing elsewhere never waits for a warm pass.
+        let live: Vec<Arc<MappedFileChannels>> = {
+            let mut entries = registry().lock().unwrap_or_else(PoisonError::into_inner);
+            entries.retain(|weak| weak.strong_count() > 0);
+            entries.iter().filter_map(Weak::upgrade).collect()
+        };
+        for channels in &live {
+            touch(channels.left());
+            touch(channels.right());
+        }
+        // Any last handle dropped here unmaps and deletes its temp files on
+        // this background thread, never on the audio thread.
+        live.len()
+    }
+
+    /// Whether a live, registered mapping starts at `left_ptr`.
+    #[cfg(test)]
+    pub(super) fn tracks(left_ptr: usize) -> bool {
+        registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|channels| channels.left().as_ptr() as usize == left_ptr)
+    }
+
+    fn touch(samples: &[f32]) {
+        for index in (0..samples.len()).step_by(PAGE_STRIDE) {
+            std::hint::black_box(samples[index]);
+        }
+        if let Some(&last) = samples.last() {
+            std::hint::black_box(last);
+        }
     }
 }
 
@@ -518,12 +607,13 @@ fn decode_media_source(
             right_writer.flush()?;
             drop(left_writer);
             drop(right_writer);
-            let channels = MappedFileChannels::open(left_path, right_path, frames)?;
+            let channels = Arc::new(MappedFileChannels::open(left_path, right_path, frames)?);
             let peaks = compute_waveform_peaks(channels.left(), channels.right());
+            residency::register(&channels);
             Ok(Arc::new(DecodedAudio::from_mapped(
                 sample_rate,
                 peaks,
-                Arc::new(channels),
+                channels,
             )))
         }
     }
@@ -1697,6 +1787,10 @@ mod tests {
             );
         }
         assert!(!decoded.peaks.is_empty());
+        assert!(
+            residency::warm_once() >= 1,
+            "a live mapped decode is kept resident"
+        );
 
         // A second handle decoding the same long file gets its own temp
         // files: dropping the first must not unlink or truncate the
@@ -1712,8 +1806,16 @@ mod tests {
             (got - expected).abs() < 0.01,
             "surviving handle corrupted after the other dropped: got {got}, expected ~{expected}"
         );
+        let mapped_left = again.left_slice().as_ptr() as usize;
         drop(again);
         let _ = std::fs::remove_file(&path);
+        // The warmer forgets dropped decodes (other tests may hold their
+        // own mapped decodes, so only check that this one is gone).
+        residency::warm_once();
+        assert!(
+            !residency::tracks(mapped_left),
+            "a dropped decode is no longer kept resident"
+        );
 
         // Small files stay heap-owned.
         let small = decode_audio_bytes(make_test_wav_bytes(sr, 8_000), Some("wav")).unwrap();
