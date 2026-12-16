@@ -3064,3 +3064,182 @@ fn multitrack_capture_under_insert_load() {
         after.overruns - before.overruns
     );
 }
+
+#[test]
+fn parked_multi_part_journal_retry_keeps_every_part() {
+    let mut app = DawApp::new();
+    let dir = tempfile::tempdir().unwrap();
+    app.doc.path = Some(dir.path().join("Song.overdaw.json"));
+    let track_id = app.project.tracks[0].id;
+    // A journal that rolled over: `long.wav` then `long.part2.wav`.
+    let first = dir.path().join("long.wav");
+    let second = dir.path().join("long.part2.wav");
+    daw_engine::write_recording_wav(&first, 48_000, &vec![0.1_f32; 4_800 * 2]).unwrap();
+    daw_engine::write_recording_wav(&second, 48_000, &vec![0.3_f32; 2_400 * 2]).unwrap();
+    let take = UnsavedTake {
+        gaps: vec![],
+        stream_errors: 0,
+        max_frames: None,
+        track_id,
+        start_tick: 0,
+        source: ParkedSamples::File {
+            path: first.clone(),
+            offset_ms: 0.0,
+        },
+        recovery: None,
+        sample_rate: 48_000,
+        dropped: 0,
+        take_offsets: Vec::new(),
+        loop_span: None,
+    };
+    assert!(app.try_commit_parked_take(take, None, false, 0.0).is_ok());
+    let clip = &app.project.track(track_id).unwrap().audio_clips[0];
+    let mut reader = hound::WavReader::open(&clip.file_path).unwrap();
+    assert_eq!(reader.duration(), 4_800 + 2_400, "both parts landed");
+    let samples: Vec<f32> = reader.samples::<f32>().map(Result::unwrap).collect();
+    assert_eq!(samples[0], 0.1);
+    assert_eq!(
+        *samples.last().unwrap(),
+        0.3,
+        "the second part is in the clip"
+    );
+}
+
+fn parked_memory_take(app: &DawApp) -> UnsavedTake {
+    UnsavedTake {
+        gaps: vec![],
+        stream_errors: 0,
+        max_frames: None,
+        track_id: app.project.tracks[0].id,
+        start_tick: 0,
+        source: ParkedSamples::Memory(vec![0.1; 960]),
+        recovery: None,
+        sample_rate: 48_000,
+        dropped: 0,
+        take_offsets: Vec::new(),
+        loop_span: None,
+    }
+}
+
+#[test]
+fn banner_discard_deletes_parked_takes_only_after_confirmation() {
+    use crate::recording::takes::DiscardChoice;
+    let mut app = DawApp::new();
+    for _ in 0..2 {
+        let take = parked_memory_take(&app);
+        app.recording.unsaved_takes.push(take);
+    }
+    // Clicking Discard… only opens the question, which blocks the editors.
+    app.recording.confirm_discard = true;
+    app.apply_discard_takes_choice(DiscardChoice::Cancel, 0.0);
+    assert_eq!(app.recording.unsaved_takes.len(), 2, "Cancel keeps both");
+    assert!(!app.recording.confirm_discard);
+
+    app.recording.confirm_discard = true;
+    app.apply_discard_takes_choice(DiscardChoice::SaveAs, 0.0);
+    assert_eq!(app.recording.unsaved_takes.len(), 2);
+    assert!(matches!(
+        app.files.picker,
+        Some(crate::project_files::FilePicker::SaveTakeAs)
+    ));
+
+    app.recording.confirm_discard = true;
+    app.apply_discard_takes_choice(DiscardChoice::Delete, 0.0);
+    assert!(app.recording.unsaved_takes.is_empty());
+    assert!(!app.recording.confirm_discard);
+}
+
+#[test]
+fn save_as_while_finalizing_waits_for_the_take() {
+    let mut app = DawApp::new();
+    let track_id = app.project.tracks[0].id;
+    let dir = tempfile::tempdir().unwrap();
+    app.doc.path = Some(dir.path().join("Song.overdaw.json"));
+    app.recording.session = Some(RecordSession {
+        track_id,
+        extra_audio: Vec::new(),
+        midi: Vec::new(),
+        phase: RecordPhase::Recording {
+            start_tick: 0,
+            loop_len_ticks: 0,
+            wrap_count: 0,
+            last_raw_tick: 0,
+            prev_playhead_tick: 0,
+            audio_pass_frames: Vec::new(),
+        },
+        audio: Some(AudioTake {
+            samples: vec![0.25; 4_800 * 2],
+            started: true,
+            sample_rate: 48_000,
+            ..Default::default()
+        }),
+    });
+    assert!(!app.finish_recording(0.0, true));
+    assert!(app.recording.is_finalizing());
+
+    let destination = dir.path().join("Copy.overdaw.json");
+    app.save_project_as(destination.clone(), false, false, 0.0);
+    app.poll_pending_save(true, 0.0);
+    assert!(
+        !destination.exists(),
+        "nothing is written before the take lands"
+    );
+
+    wait_for_recording(&mut app);
+    app.poll_pending_save(true, 0.0);
+    assert!(destination.exists(), "the deferred Save As ran");
+    let saved: daw_core::Project =
+        serde_json::from_slice(&std::fs::read(&destination).unwrap()).unwrap();
+    assert_eq!(
+        saved.track(track_id).unwrap().audio_clips.len(),
+        1,
+        "the saved file has the take"
+    );
+    assert_eq!(app.doc.path.as_deref(), Some(destination.as_path()));
+    assert!(!app.doc.dirty);
+}
+
+#[test]
+fn recording_stops_and_keeps_the_take_when_unwritten_audio_passes_the_limit() {
+    let mut app = DawApp::new();
+    let track_id = app.project.tracks[0].id;
+    let dir = tempfile::tempdir().unwrap();
+    app.doc.path = Some(dir.path().join("Song.overdaw.json"));
+    app.recording.session = Some(RecordSession {
+        track_id,
+        extra_audio: Vec::new(),
+        midi: Vec::new(),
+        phase: RecordPhase::Recording {
+            start_tick: 0,
+            loop_len_ticks: 0,
+            wrap_count: 0,
+            last_raw_tick: 0,
+            prev_playhead_tick: 0,
+            audio_pass_frames: Vec::new(),
+        },
+        // No journal: everything captured is still in memory.
+        audio: Some(AudioTake {
+            samples: vec![0.25; 4_800 * 2],
+            started: true,
+            sample_rate: 48_000,
+            ..Default::default()
+        }),
+    });
+    let held = 4_800 * 2 * size_of::<f32>();
+    app.stop_if_pending_audio_exceeds(held, 0.0);
+    assert!(
+        app.recording.session.is_some(),
+        "at the limit it keeps going"
+    );
+
+    app.stop_if_pending_audio_exceeds(held - 1, 0.0);
+    assert!(app.recording.session.is_none(), "past it the take stops");
+    let messages = app.status_messages_for_test();
+    assert!(
+        messages.iter().any(|m| m.starts_with("Recording stopped")),
+        "{messages:?}"
+    );
+    wait_for_recording(&mut app);
+    let clips = &app.project.track(track_id).unwrap().audio_clips;
+    assert_eq!(clips.len(), 1, "the captured audio is kept");
+}

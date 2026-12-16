@@ -136,15 +136,31 @@ impl DawApp {
     ) {
         self.recording.finalization = None;
         let save = self.recording.save_after_finalization.take();
+        let save_as = self.recording.save_as_after_finalization.take();
         match result {
             Some(results) if generation == self.doc.generation => {
                 self.land_finalized_recordings(results, midi, ui_time);
-                if let Some(before_action) = save {
+                if save.is_some() || save_as.is_some() {
                     if self.recording.unsaved_takes.is_empty() {
                         self.finish_auto_write(ui_time);
-                        self.save_project_or_pick(before_action, ui_time);
+                        match (save_as, save) {
+                            (Some((path, overwrite, before_action)), _) => {
+                                self.finish_save(path, overwrite, before_action, ui_time);
+                            }
+                            (None, Some(before_action)) => {
+                                self.save_project_or_pick(before_action, ui_time);
+                            }
+                            (None, None) => {}
+                        }
                     } else {
                         self.files.pending_action = None;
+                        if save_as.is_some() {
+                            self.set_status(
+                                "Not saved: a recording couldn't be saved — Retry or Save Take As… first",
+                                true,
+                                ui_time,
+                            );
+                        }
                     }
                 }
             }

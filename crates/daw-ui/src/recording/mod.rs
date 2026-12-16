@@ -259,6 +259,12 @@ struct AudioTake {
     journal_error: Option<String>,
 }
 
+/// Most audio, in bytes, the takes of one recording may hold in memory while
+/// their journals lag behind, fail or could not start (about 1.5 hours of one
+/// stereo take at 48 kHz). Past it the recording stops and keeps everything
+/// captured so far, rather than growing until the app runs out of memory.
+pub(super) const MAX_PENDING_TAKE_BYTES: usize = 2 << 30;
+
 /// Longest gap (in seconds) one drain pads with silence; anything longer
 /// means the counter is not a real-time stall and is ignored.
 const MAX_DROP_PAD_SECS: u64 = 600;
@@ -586,10 +592,17 @@ pub(crate) struct RecordingState {
     pub(crate) session: Option<RecordSession>,
     finalization: Option<RecordingFinalization>,
     pub(crate) save_after_finalization: Option<bool>,
+    /// A Save As destination chosen while a take was finalizing: `(path,
+    /// overwrite, before_action)`. Written once the take has landed, so the
+    /// file never claims to be saved without the recording.
+    pub(crate) save_as_after_finalization: Option<(PathBuf, bool, bool)>,
     /// Finished takes that failed to save (one per track of a multi-track
     /// recording); parked until retried or discarded. Every failed take
     /// gets its own slot so a disk-full stop never drops sibling tracks.
     pub(crate) unsaved_takes: Vec<UnsavedTake>,
+    /// The banner's Discard was clicked: ask before deleting the parked
+    /// takes, which are the only copies of those performances.
+    pub(crate) confirm_discard: bool,
     /// `(device, host, output rate)` of the last failed input open. While the
     /// key still matches, `update_live_input` does not retry every frame;
     /// toggling monitoring/testing or changing device/backend clears it.
@@ -636,7 +649,9 @@ impl RecordingState {
             session: None,
             finalization: None,
             save_after_finalization: None,
+            save_as_after_finalization: None,
             unsaved_takes: Vec::new(),
+            confirm_discard: false,
             input_failure: None,
             timing_lock: None,
         }
