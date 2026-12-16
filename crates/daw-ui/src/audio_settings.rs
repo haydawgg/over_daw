@@ -571,6 +571,16 @@ impl DawApp {
         Ok(())
     }
 
+    pub(crate) fn open_input_settings(&mut self) {
+        let mut draft = self.audio.draft.take().unwrap_or_else(|| Draft::new(self));
+        if !self.recording.inputs_listed {
+            draft.rescan(self);
+        }
+        draft.midi_tab = false;
+        self.audio.draft = Some(draft);
+        self.layout.show_audio_settings = true;
+    }
+
     pub(crate) fn draw_audio_settings(&mut self, ctx: &egui::Context, now: f64) {
         let mut open = self.layout.show_audio_settings;
         if !open && self.audio.draft.is_none() {

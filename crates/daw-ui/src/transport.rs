@@ -233,6 +233,7 @@ pub struct TransportBar {
     last_seek_tick: Option<u64>,
     /// Recent tap-tempo presses (`ui` time, seconds).
     taps: Vec<f64>,
+    pub(crate) focus_tempo: bool,
     /// Show the position as minutes:seconds instead of bar:beat:tick.
     show_clock: bool,
     /// Section spans to draw on the overview (set by the app each frame).
@@ -271,6 +272,7 @@ impl Default for TransportBar {
             requested_playing: None,
             last_seek_tick: None,
             taps: Vec::new(),
+            focus_tempo: false,
             show_clock: false,
             sections: Vec::new(),
             show_overview: false,
@@ -1094,6 +1096,9 @@ impl TransportBar {
                                     .on_hover_text(
                                         "Drag or click to set the tempo at the start of the song",
                                     );
+                                if std::mem::take(&mut self.focus_tempo) && !recording {
+                                    bpm_resp.request_focus();
+                                }
                                 if bpm_resp.dragged() {
                                     out.gesture_active = true;
                                 } else if bpm_resp.changed() {

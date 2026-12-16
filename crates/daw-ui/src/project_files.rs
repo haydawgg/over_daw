@@ -191,7 +191,82 @@ pub(crate) enum ExportState {
     Finished(Result<ExportSummary, ExportError>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExportPreset {
+    Mp3,
+    Wav,
+    Stems,
+}
+
 impl ExportDialog {
+    fn draw_presets(&mut self, ui: &mut egui::Ui) -> (ExportFormat, bool) {
+        ui.horizontal_wrapped(|ui| {
+            for (preset, label) in [
+                (ExportPreset::Mp3, "Share MP3"),
+                (ExportPreset::Wav, "High-quality WAV"),
+                (ExportPreset::Stems, "Separate tracks"),
+            ] {
+                if ui.button(label).clicked() {
+                    self.choose_preset(preset);
+                }
+            }
+        });
+        let format = self.config.effective_format();
+        ui.weak(format!(
+            "{} · {} Hz · {}",
+            if self.mode == ExportMode::Stems {
+                "Stems"
+            } else {
+                "Master mix"
+            },
+            self.config.sample_rate,
+            match format {
+                ExportFormat::Mp3 { bitrate_kbps } => format!("MP3 {bitrate_kbps} kbps"),
+                ExportFormat::Wav(bits) => format!("WAV {}", bits.label()),
+                _ => format.label().to_owned(),
+            }
+        ));
+        let encoder_ready = !format.requires_ffmpeg()
+            || *self
+                .ffmpeg_available
+                .get_or_insert_with(daw_engine::ffmpeg_available);
+        if !encoder_ready {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "Install ffmpeg for MP3/OGG or choose WAV.",
+            );
+        }
+        (format, encoder_ready)
+    }
+
+    pub(crate) fn choose_preset(&mut self, preset: ExportPreset) {
+        if self.is_running() {
+            return;
+        }
+        let mode = if preset == ExportPreset::Stems {
+            ExportMode::Stems
+        } else {
+            ExportMode::MasterMix
+        };
+        let format = if preset == ExportPreset::Mp3 {
+            ExportFormat::Mp3 { bitrate_kbps: 320 }
+        } else {
+            ExportFormat::Wav(WavFormat::Pcm24)
+        };
+        if self.mode != mode || self.config.effective_format().extension() != format.extension() {
+            self.destination = None;
+        }
+        self.state = ExportState::Idle;
+        self.start_after_pick = false;
+        self.overwrite = false;
+        self.mode = mode;
+        self.config.format = WavFormat::Pcm24;
+        self.config.container = Some(format);
+        if preset == ExportPreset::Mp3 && self.config.sample_rate > 48000 {
+            self.config.sample_rate = 48000;
+        }
+    }
+
     pub fn is_running(&self) -> bool {
         matches!(self.state, ExportState::Rendering(_))
     }
@@ -1891,6 +1966,7 @@ impl DawApp {
             .show(ctx, |ui| {
                 let mut settings_changed = false;
                 ui.add_enabled_ui(!running, |ui| {
+                    let (format,encoder_ready)=export.draw_presets(ui);
                     ui.horizontal(|ui| {
                         let stems_mode = export.mode == ExportMode::Stems;
                         // Secondary: the footer's Export button is the one primary
@@ -1941,24 +2017,17 @@ impl DawApp {
                                         settings_changed |= add(ui);
                                     });
                                 };
-                            row(ui, "Target", &mut |ui| {
-                                let changed = crate::theme::segmented(
+                            row(ui, "Range", &mut |ui| {
+                                crate::theme::segmented(
                                     ui,
-                                    "export_mode",
-                                    &mut export.mode,
+                                    "export_range",
+                                    &mut export.config.range,
                                     &[
-                                        (ExportMode::MasterMix, "Master Mix"),
-                                        (ExportMode::Stems, "Stems"),
+                                        (ExportRange::FullSong, ExportRange::FullSong.label()),
+                                        (ExportRange::LoopRegion, ExportRange::LoopRegion.label()),
                                     ],
                                     crate::theme::Size::Small,
-                                );
-                                if changed {
-                                    // A destination picked for one mode (file
-                                    // vs folder) is stale for the other.
-                                    export.destination = None;
-                                    export.state = ExportState::Idle;
-                                }
-                                changed
+                                )
                             });
                             if export.mode == ExportMode::Stems {
                                 if !export.stem_selection_initialized {
@@ -2050,6 +2119,14 @@ impl DawApp {
                                         );
                                     }
                                 }
+                            }
+                            let advanced = ui.make_persistent_id("export_advanced");
+                            let mut expanded = ui.data(|d| d.get_temp::<bool>(advanced).unwrap_or_default());
+                            ui.toggle_value(&mut expanded, "Advanced settings");
+                            ui.data_mut(|d| d.insert_temp(advanced, expanded));
+                            if !expanded {
+                                settings_changed |= stems_changed;
+                                return;
                             }
                             row(ui, "Sample rate", &mut |ui| {
                                 crate::theme::segmented(
@@ -2195,15 +2272,6 @@ impl DawApp {
                                 export.overwrite = false;
                             }
                             let effective = export.config.effective_format();
-                            let ffmpeg_ok = *export
-                                .ffmpeg_available
-                                .get_or_insert_with(daw_engine::ffmpeg_available);
-                            if effective.requires_ffmpeg() && !ffmpeg_ok {
-                                ui.colored_label(
-                                    ui.visuals().warn_fg_color,
-                                    "ffmpeg was not found on PATH: MP3/OGG export is unavailable.",
-                                );
-                            }
                             row(ui, "Dither", &mut |ui| {
                                 let dither_applies = matches!(
                                     effective,
@@ -2280,18 +2348,6 @@ impl DawApp {
                                     "Stem exports are not normalized per stem, so the stem sum keeps the mix balance",
                                 );
                             }
-                            row(ui, "Range", &mut |ui| {
-                                crate::theme::segmented(
-                                    ui,
-                                    "export_range",
-                                    &mut export.config.range,
-                                    &[
-                                        (ExportRange::FullSong, ExportRange::FullSong.label()),
-                                        (ExportRange::LoopRegion, ExportRange::LoopRegion.label()),
-                                    ],
-                                    crate::theme::Size::Small,
-                                )
-                            });
                             settings_changed |= stems_changed;
                             ui.horizontal(|ui| {
                                 crate::theme::caption_fixed(ui, "Tail");
@@ -2358,7 +2414,7 @@ impl DawApp {
                         let label = if needs_destination { "Export…" } else { "Export" };
                         if ui
                             .add_enabled(
-                                has_tracks && !waiting,
+                                has_tracks && !waiting && encoder_ready && format == export.config.effective_format(),
                                 crate::theme::Button::primary(label)
                                     .large()
                                     .min_width(110.0)
@@ -3244,6 +3300,56 @@ mod tests {
         assert_eq!(items[1].0, second);
     }
 
+    #[test]
+    fn sharing_presets_render_decodable_stereo() {
+        let project = Project::demo_4bar();
+        let dir = tempfile::tempdir().unwrap();
+        for preset in [ExportPreset::Wav, ExportPreset::Mp3] {
+            if preset == ExportPreset::Mp3 && !daw_engine::ffmpeg_available() {
+                continue;
+            }
+            let mut e = ExportDialog::default();
+            e.choose_preset(preset);
+            let rate = e.config.sample_rate;
+            let path = dir
+                .path()
+                .join(format!("mix.{}", e.config.effective_format().extension()));
+            let summary = daw_engine::export_project_to_audio(
+                &project,
+                &path,
+                e.config,
+                daw_engine::ExportOptions::default(),
+            )
+            .unwrap();
+            let audio = daw_engine::decode_audio_file(&path).unwrap();
+            assert_eq!(audio.sample_rate, rate);
+            assert_eq!(audio.left_slice().len(), audio.right_slice().len());
+            assert!(audio.left_slice().iter().any(|s| s.abs() > 0.001));
+            let padding = if preset == ExportPreset::Mp3 { 2304 } else { 0 };
+            assert!((audio.frame_count() as u64).abs_diff(summary.frames_written) <= padding);
+        }
+    }
+    #[test]
+    fn presets_preserve_range_and_invalidate_incompatible_destinations() {
+        let mut e = ExportDialog::default();
+        e.config.range = ExportRange::LoopRegion;
+        e.choose_preset(ExportPreset::Wav);
+        assert_eq!(
+            e.config.effective_format(),
+            ExportFormat::Wav(WavFormat::Pcm24)
+        );
+        e.destination = Some("old.wav".into());
+        e.overwrite = true;
+        e.choose_preset(ExportPreset::Mp3);
+        assert_eq!(
+            e.config.effective_format(),
+            ExportFormat::Mp3 { bitrate_kbps: 320 }
+        );
+        assert!(e.destination.is_none() && !e.overwrite);
+        e.choose_preset(ExportPreset::Stems);
+        assert_eq!(e.mode, ExportMode::Stems);
+        assert_eq!(e.config.range, ExportRange::LoopRegion);
+    }
     #[test]
     fn export_controls_and_tail_estimate_stay_visible_with_many_stems() {
         let mut app = DawApp::new();
