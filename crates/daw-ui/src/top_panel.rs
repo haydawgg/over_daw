@@ -43,6 +43,11 @@ impl DawApp {
             )
             .show(ui, |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
+                    // Keep recovery and navigation on screen even at 200% zoom.
+                    // Collapse the *menus*, not the view switch or audio status.
+                    let width = ui.max_rect().width();
+                    let quick_learn = width >= 560.0;
+                    let mut menus = |ui: &mut egui::Ui| {
                     ui.menu_button("File", |ui| {
                         ui.set_min_width(220.0);
                         self.command_item(ui, Id::NewProject, ui_time);
@@ -202,11 +207,20 @@ impl DawApp {
                             self.command_item(ui, Id::Tips, ui_time);
                         }
                     });
+                    if !quick_learn {
+                        self.command_toggle(ui, Id::MidiLearn, self.midi_learn.mode, ui_time);
+                    }
+                    };
+                    if width < 890.0 {
+                        ui.menu_button("Menu", menus);
+                    } else {
+                        menus(ui);
+                    }
                     ui.add_space(8.0);
                     theme::divider_v(ui, 16.0);
                     ui.add_space(4.0);
 
-                    let tiny = ui.max_rect().width() < 930.;
+                    let tiny = width < 1000.;
                     if !tiny {
                     // Quick undo/redo with live step names, matching the editor shortcuts.
                     let undo_tip = self
@@ -256,7 +270,7 @@ impl DawApp {
                     if let Some(draft) = &mut self.doc.title_draft {
                         let edit = ui.add(
                             egui::TextEdit::singleline(draft)
-                                .desired_width(140.0)
+                                .desired_width(if !quick_learn { 60.0 } else if tiny { 78.0 } else { 140.0 })
                                 .font(theme::typography::body_medium()),
                         );
                         if !edit.has_focus() && !edit.lost_focus() {
@@ -274,7 +288,7 @@ impl DawApp {
                             self.doc.title_draft = None;
                         }
                     } else {
-                        let max_chars = if tiny { 8 } else if compact { 12 } else { 22 };
+                        let max_chars = if !quick_learn { 5 } else if tiny { 8 } else if compact || width < 1300.0 { 12 } else { 22 };
                         let title: String = if self.project.name.chars().count() > max_chars {
                             let short: String =
                                 self.project.name.chars().take(max_chars - 2).collect();
@@ -331,15 +345,16 @@ impl DawApp {
                     let left_end = ui.cursor().left();
                     let view_labels = ["Arrange", "Mixer"];
                     let view_w = theme::segmented_width(ui, &view_labels, theme::Size::Medium);
-                    let show_panel_icons = row.width() > 1000.;
+                    let show_panel_icons = row.width() > 1180.;
                     // Right group: status/actions, panel toggles, then search. Widths
                     // follow the window only, so the view switch never shifts when the
                     // project name changes length.
-                    let actions_w = if narrow { 236. } else { 300. };
+                    let quick_export = width >= 620.0;
+                    let actions_w = if !quick_learn { 116. } else if !quick_export { 182. } else if narrow { 255. } else { 300. };
                     let icons_w = if show_panel_icons { 116. } else { 0. };
                     let search_w = if row.width() >= 1400.0 {
                         220.0
-                    } else if row.width() >= 960.0 {
+                    } else if row.width() >= 1120.0 {
                         24.0
                     } else {
                         0.0
@@ -381,7 +396,7 @@ impl DawApp {
                             (true, false) => "Audio & MIDI",
                             (true, true) => "Audio",
                             (false, false) => "Audio Offline",
-                            (false, true) => "Offline",
+                            (false, true) => "Set up audio",
                         };
                         if ui
                             .add(
@@ -395,7 +410,7 @@ impl DawApp {
                         {
                             self.layout.show_audio_settings = !self.layout.show_audio_settings;
                         }
-                        if ui
+                        if quick_learn && ui
                             .add(
                                 Button::new(if narrow { "Learn" } else { "MIDI Learn" })
                                     .pill()
@@ -406,7 +421,7 @@ impl DawApp {
                         {
                             self.run_command(Id::MidiLearn, &ctx, ui_time);
                         }
-                        if ui
+                        if quick_export && ui
                             .add(
                                 Button::new("Export")
                                     .pill()
@@ -511,12 +526,22 @@ impl DawApp {
                 ]
                 .map(|t| crate::midi_learn::mapping_badge_for(&self.project, &t));
                 // The shortcut edits the same source shown in the inspector.
-                let target_id = crate::recording::recording_target(&self.project, active_track).ok();
+                // The armed set or selection may change while recording. Once
+                // capture starts, show the actual recipients of this take.
+                let session = self.recording.session.as_ref();
+                let destination = |t: &daw_core::Track| {
+                    session.map_or(t.armed && t.accepts_clips(), |s| s.includes(t.id))
+                };
+                let target_id = if let Some(session) = session {
+                    Some(session.track_id)
+                } else {
+                    crate::recording::recording_target(&self.project, active_track).ok()
+                };
                 let target = target_id.and_then(|id| self.project.track(id));
                 let target_map = target.and_then(|t| crate::recording::audio_map(t.input_source));
                 let mut record_audio = target_map.is_some();
                 let armed_count = self.project.tracks.iter()
-                    .filter(|t| t.armed && t.accepts_clips())
+                    .filter(|t| destination(t))
                     .count();
                 let armed_track_name = match armed_count {
                     0 => None,
@@ -545,7 +570,7 @@ impl DawApp {
                         loop_region,
                         record_audio: &mut record_audio,
                         target_id,
-                        source_locked: self.recording.session.is_some(),
+                        session,
                         midi_overdub: &mut self.recording.midi_overdub,
                         monitor_audio: &mut self.recording.monitor_audio,
                         metronome_enabled: &mut self.metronome.enabled,
@@ -725,7 +750,7 @@ mod tests {
                 .filter_map(|(_, node)| {
                     let bounds = node.bounds()?;
                     Some((
-                        node.label()?.to_owned(),
+                        node.label().or_else(|| node.value())?.to_owned(),
                         node.role(),
                         egui::Rect::from_min_max(
                             egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
@@ -736,16 +761,23 @@ mod tests {
                 .collect();
         }
 
-        /// Hover, press and release on separate frames, like a real click.
-        fn click(&mut self, label: &str) {
-            let at = self
-                .nodes
+        fn bounds(&self, label: &str) -> egui::Rect {
+            self.nodes
                 .iter()
                 // Menu rows read "Latch Write from the first move…": match the name.
-                .find(|(text, ..)| text == label || text.starts_with(&format!("{label} ")))
+                .find(|(text, ..)| text == label)
+                .or_else(|| {
+                    self.nodes
+                        .iter()
+                        .find(|(text, ..)| text.starts_with(&format!("{label} ")))
+                })
                 .unwrap_or_else(|| panic!("no {label:?} in {:?}", self.labels()))
                 .2
-                .center();
+        }
+
+        /// Hover, press and release on separate frames, like a real click.
+        fn click(&mut self, label: &str) {
+            let at = self.bounds(label).center();
             let press = |pressed| egui::Event::PointerButton {
                 pos: at,
                 button: egui::PointerButton::Primary,
@@ -822,6 +854,12 @@ mod tests {
                 header.app.project.signature_map().bar_tick(4),
                 "{width}"
             );
+            let meter = header.bounds("Master level meter");
+            header.click("Mixer");
+            assert_eq!(count(&header), 0, "{width} inline");
+            assert_eq!(header.bounds("Master level meter"), meter);
+            header.click("Arrange");
+            assert_eq!(count(&header), 1);
             header.app.transport.show_overview = true;
             header.frame(vec![]);
             assert_eq!(count(&header), 1);
@@ -829,6 +867,197 @@ mod tests {
             header.frame(vec![]);
             assert_eq!(count(&header), 0);
         }
+    }
+
+    #[test]
+    fn transport_fits_at_zoom_and_across_layout_breakpoints() {
+        let mut header = Header::new(480.0);
+        header.app.project.name = "W".repeat(60);
+        header.app.doc.dirty = true;
+        header.app.project.tracks[0].armed = true;
+        header.app.project.tracks[0].name = "Very long destination ".repeat(9);
+        header.app.timeline.auto_write_mode = crate::timeline::AutoWriteMode::Touch;
+        // Content width excludes the two 12-point panel margins.
+        for width in [
+            480, 540, 584, 633, 634, 644, 768, 833, 834, 914, 944, 960, 1024, 1144, 1205, 1280,
+            1324, 1384, 1424, 1600, 1920,
+        ] {
+            header.screen.max = egui::pos2(width as f32, width as f32 * 9.0 / 16.0);
+            header.frame(vec![]);
+            header.frame(vec![]);
+            let tempo = if width < 834 {
+                "Drag or click to set the tempo"
+            } else {
+                "BPM"
+            };
+            let controls = [
+                "Play",
+                "Stop",
+                "Record armed tracks",
+                "Recording options:",
+                tempo,
+                "Master level meter",
+            ];
+            let rects = controls.map(|label| header.bounds(label));
+            for pair in rects.windows(2) {
+                assert!(pair[0].right() <= pair[1].left(), "{width} {pair:?}");
+            }
+            assert!(
+                header.labels().contains(&"OFFLINE"),
+                "{:?}",
+                header.labels()
+            );
+            for (label, role, rect) in &header.nodes {
+                if matches!(role, Role::Button | Role::RadioButton | Role::Meter) {
+                    assert!(
+                        header.screen.contains_rect(*rect) && rect.bottom() <= 104.0,
+                        "{width}: {label:?} {rect:?}"
+                    );
+                }
+            }
+            let mixer = header.bounds("Mixer");
+            let setup = if width < 1204 {
+                "Set up audio"
+            } else {
+                "Audio Offline"
+            };
+            let first_action = if width >= 644 {
+                "Export"
+            } else if width >= 584 {
+                "Learn"
+            } else {
+                setup
+            };
+            assert!(
+                mixer.right() <= header.bounds(first_action).left(),
+                "{width}: {mixer:?} {:?}",
+                header.bounds(first_action)
+            );
+            header.app.bottom_tab = BottomTab::Mixer;
+            header.frame(vec![]);
+            header.frame(vec![]);
+            assert_eq!(rects, controls.map(|label| header.bounds(label)), "{width}");
+            assert!(!header.labels().contains(&"Song overview"));
+            header.app.bottom_tab = BottomTab::PianoRoll;
+        }
+    }
+
+    #[test]
+    fn zoomed_transport_keeps_recovery_timing_and_clip_reset_reachable() {
+        let mut header = Header::new(480.0);
+        header.screen.max.y = 270.0;
+        header.app.meters.master_clipped = true;
+        header.frame(vec![]);
+        header.click("Set up audio");
+        assert!(header.app.layout.show_audio_settings);
+        header.click("Master level meter");
+        assert!(!header.app.meters.master_clipped);
+        let was_looping = header.app.project.transport.loop_region.enabled;
+        header.click("More transport controls");
+        for label in ["Tap", "4/4", "Loop", "Volume", "Points follow clips"] {
+            assert!(
+                header.labels().contains(&label),
+                "{label}: {:?}",
+                header.labels()
+            );
+        }
+        header.click("Loop");
+        assert_ne!(
+            header.app.project.transport.loop_region.enabled,
+            was_looping
+        );
+        header.click("3/4");
+        assert_eq!(header.app.project.transport.time_signature.numerator, 3);
+    }
+
+    #[test]
+    fn pre_roll_keeps_timing_locked_and_can_be_cancelled() {
+        let mut header = Header::new(480.0);
+        header.screen.max.y = 270.0;
+        let _engine = crate::edit::tests::attach_engine(&mut header.app);
+        header.app.recording.count_in_bars = 0;
+        header.app.project.transport.punch_region = daw_core::PunchRegion {
+            punch_in: true,
+            punch_out: false,
+            start_tick: 3840,
+            end_tick: 7680,
+        };
+        let was_looping = header.app.project.transport.loop_region.enabled;
+        header.frame(vec![]);
+        header.click("Record armed tracks");
+        assert!(header.labels().contains(&"PRE-ROLL"));
+        header.click("More transport controls");
+        header.click("Loop");
+        header.click("3/4");
+        assert_eq!(header.app.project.transport.time_signature.numerator, 4);
+        assert_eq!(
+            header.app.project.transport.loop_region.enabled,
+            was_looping
+        );
+        header.click("More transport controls");
+        header.click("Cancel pre-roll");
+        assert!(header.app.recording.session.is_none());
+    }
+
+    #[test]
+    fn zoomed_transport_controls_real_playback_and_recording_sessions() {
+        let mut header = Header::new(480.0);
+        header.screen.max.y = 270.0;
+        let first = header.app.project.tracks[0].id;
+        let second = header.app.project.add_track("Keys").unwrap();
+        header.app.selected_track_id = Some(first);
+        header.app.project.track_mut(first).unwrap().armed = false;
+        header.app.project.track_mut(second).unwrap().armed = true;
+        let mut engine = crate::edit::tests::attach_engine(&mut header.app);
+        header.frame(vec![]);
+        assert!(header.labels().contains(&"Recording options: ARMED · Keys"));
+        let play = header.bounds("Play");
+        let record = header.bounds("Record armed tracks");
+        let options = header.bounds("Recording options:");
+        header.click("Play");
+        engine.render_interleaved_f32(&mut [0.0; 512], 2);
+        header.app.drain_engine_queues(0.01);
+        header.frame(vec![]);
+        assert!(header.app.project.transport.playing);
+        assert_eq!(play, header.bounds("Pause"));
+        assert!(
+            header.labels().contains(&"PLAYING"),
+            "{:?}",
+            header.labels()
+        );
+        header.click("Pause");
+        engine.render_interleaved_f32(&mut [0.0; 512], 2);
+        header.app.drain_engine_queues(0.01);
+        header.frame(vec![]);
+        assert!(!header.app.project.transport.playing);
+        assert!(header.labels().contains(&"PAUSED"));
+        header.click("Stop");
+        assert!(header.labels().contains(&"STOPPED"));
+        header.app.recording.count_in_bars = 1;
+        header.click("Record armed tracks");
+        assert_eq!(record, header.bounds("Cancel count-in,"));
+        assert!(header.labels().contains(&"COUNT IN"));
+        header.click("Cancel count-in,");
+        assert!(header.app.recording.session.is_none());
+        header.app.recording.count_in_bars = 0;
+        header.click("Record armed tracks");
+        assert!(header.app.is_recording());
+        header.app.project.track_mut(first).unwrap().armed = true;
+        header.click("Mixer");
+        assert!(
+            header
+                .labels()
+                .contains(&"Recording options: TAKE TO · Keys")
+        );
+        assert_eq!(record, header.bounds("Stop recording"));
+        assert_eq!(options, header.bounds("Recording options:"));
+        header.click("Stop");
+        assert!(header.app.recording.session.is_none());
+        assert!(
+            header
+                .labels()
+                .contains(&"Recording options: ARMED · 2 tracks")
+        );
     }
 
     #[test]
