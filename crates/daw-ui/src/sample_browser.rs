@@ -199,7 +199,290 @@ fn collect_audio_files(folder: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Render a short, independent factory patch without mounting it in the project.
+fn patch_preview<K: daw_plugins::Kernel>(
+    pitch: u8,
+    overrides: &[(u32, f64)],
+) -> daw_core::DecodedAudio {
+    let params = K::INFO
+        .params
+        .iter()
+        .map(|p| {
+            overrides
+                .iter()
+                .find(|v| v.0 == p.id)
+                .map_or(p.default, |v| v.1) as f32
+        })
+        .collect::<Vec<_>>();
+    let mut voice = K::new(48000., 256);
+    voice.sync_params(&params);
+    voice.note_on(pitch, 0.7);
+    let mut left = vec![0.; 48000];
+    let mut right = left.clone();
+    for (i, (l, r)) in left.chunks_mut(256).zip(right.chunks_mut(256)).enumerate() {
+        if i == 90 {
+            voice.note_off(pitch);
+        }
+        voice.render(&params, l, r);
+    }
+    for channel in [&mut left, &mut right] {
+        for (i, v) in channel.iter_mut().rev().take(960).enumerate() {
+            *v *= i as f32 / 960.;
+        }
+    }
+    daw_core::DecodedAudio::from_channels(48000, left, right, vec![])
+}
+
+#[test]
+fn factory_previews_sound_and_end_at_zero() {
+    for audio in [
+        patch_preview::<daw_plugins::FmKeys>(60, &[]),
+        patch_preview::<daw_plugins::Drums>(36, &[]),
+    ] {
+        assert!(audio.left_slice().iter().any(|s| s.abs() > 0.001));
+        assert_eq!(audio.left_slice().last(), Some(&0.));
+    }
+}
+
 impl DawApp {
+    fn draw_plugin_library(&mut self, ui: &mut egui::Ui, ui_time: f64) {
+        let want_inst = self.samples.tab == BrowserTab::Instruments;
+        let needle = self.samples.filter.trim().to_ascii_lowercase();
+        let plugins: Vec<daw_engine::DiscoveredClapPlugin> = self
+            .clap
+            .discovered
+            .iter()
+            .filter(|p| {
+                if want_inst {
+                    p.is_instrument
+                } else {
+                    p.is_effect
+                }
+            })
+            .filter(|p| {
+                needle.is_empty()
+                    || p.name.to_ascii_lowercase().contains(&needle)
+                    || p.vendor
+                        .as_deref()
+                        .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                    || p.features
+                        .iter()
+                        .any(|f| f.to_ascii_lowercase().contains(&needle))
+            })
+            .cloned()
+            .collect();
+
+        let mut preset_params = None;
+        let mut apply_to_selected: Option<daw_engine::DiscoveredClapPlugin> = None;
+        let mut add_on_new_track: Option<daw_engine::DiscoveredClapPlugin> = None;
+
+        egui::ScrollArea::vertical()
+            .id_salt(("library_plugins_scroll", want_inst))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if plugins.is_empty() {
+                    ui.weak("No matching plug-ins. Click Scan to search plug-in folders.");
+                    return;
+                }
+                for (group_title, is_builtin) in
+                    [("OverDAW Built-in", true), ("Third-Party", false)]
+                {
+                    let items: Vec<&daw_engine::DiscoveredClapPlugin> = plugins
+                        .iter()
+                        .filter(|p| daw_engine::clap_host::is_builtin_bundle(&p.path) == is_builtin)
+                        .collect();
+                    if items.is_empty() {
+                        continue;
+                    }
+                    ui.label(theme::micro_heading(group_title));
+                    ui.add_space(2.0);
+                    for plugin in items {
+                        if want_inst {
+                            ui.push_id((&plugin.path, &plugin.id), |ui| {
+                                ui.label(theme::heading(&plugin.name));
+                                let presets = if is_builtin {
+                                    daw_plugins::host_api::builtin_presets_for(&plugin.id)
+                                } else {
+                                    vec![]
+                                };
+                                let key = ui.scope_id().with("preset");
+                                let mut index = ui
+                                    .data(|d| d.get_temp::<usize>(key).unwrap_or(0))
+                                    .min(presets.len());
+                                if !presets.is_empty() {
+                                    egui::ComboBox::from_id_salt("preset_choice")
+                                        .selected_text(
+                                            index
+                                                .checked_sub(1)
+                                                .map_or("Default", |i| presets[i].name),
+                                        )
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut index, 0, "Default");
+                                            for (i, p) in presets.iter().enumerate() {
+                                                ui.selectable_value(&mut index, i + 1, p.name);
+                                            }
+                                        });
+                                    ui.data_mut(|d| d.insert_temp(key, index));
+                                }
+                                let params = index.checked_sub(1).map(|i| presets[i].params);
+                                ui.horizontal_wrapped(|ui| {
+                                    if is_builtin
+                                        && matches!(
+                                            plugin.id.as_str(),
+                                            "org.overdaw.fm-keys" | daw_plugins::DRUMS_ID
+                                        )
+                                        && ui.small_button("Preview").clicked()
+                                    {
+                                        let audio = if plugin.id == daw_plugins::DRUMS_ID {
+                                            patch_preview::<daw_plugins::Drums>(
+                                                36,
+                                                params.unwrap_or_default(),
+                                            )
+                                        } else {
+                                            patch_preview::<daw_plugins::FmKeys>(
+                                                60,
+                                                params.unwrap_or_default(),
+                                            )
+                                        };
+                                        self.stop_sample_preview();
+                                        self.send_command(Command::PreviewAudio(Some(Arc::new(
+                                            audio,
+                                        ))));
+                                    }
+                                    if let Some(t) =
+                                        self.active_track_id().and_then(|id| self.project.track(id))
+                                        && t.accepts_clips()
+                                        && ui
+                                            .small_button(format!("Replace on {}", t.name))
+                                            .clicked()
+                                    {
+                                        preset_params = params;
+                                        apply_to_selected = Some(plugin.clone());
+                                    }
+                                    if ui.small_button("New track").clicked() {
+                                        preset_params = params;
+                                        add_on_new_track = Some(plugin.clone());
+                                    }
+                                });
+                                ui.separator();
+                            });
+                            continue;
+                        }
+                        ui.horizontal(|ui| {
+                            let resp = ui
+                                .add(
+                                    egui::Button::new(if is_builtin {
+                                        plugin.name.clone()
+                                    } else {
+                                        format!("{}  [{}]", plugin.name, plugin.format_name())
+                                    })
+                                    .min_size(egui::vec2(
+                                        (ui.available_width() - 32.0).max(80.0),
+                                        22.0,
+                                    )),
+                                )
+                                .on_hover_text(
+                                    plugin
+                                        .description
+                                        .as_deref()
+                                        .unwrap_or("Click to insert on selected track"),
+                                );
+                            if resp.clicked() {
+                                apply_to_selected = Some(plugin.clone());
+                            }
+                        });
+                    }
+                    ui.add_space(6.0);
+                }
+            });
+
+        if let Some(plugin) = add_on_new_track {
+            if self.project.tracks.len() < daw_core::MAX_TRACKS {
+                let cfg = daw_core::ClapPluginConfig {
+                    state_blob: preset_params
+                        .and_then(|params| daw_plugins::preset_state(&plugin.id, params))
+                        .unwrap_or_default()
+                        .into(),
+                    isolated: plugin.default_isolation(),
+                    bundle_path: plugin.path.to_string_lossy().into_owned(),
+                    plugin_id: plugin.id.clone(),
+                    plugin_name: plugin.name.clone(),
+                    ..Default::default()
+                };
+                self.edit(crate::edit::Sync::TRACKS, |app| {
+                    if let Some(tid) = app.project.add_track(&plugin.name) {
+                        if let Some(t) = app.project.track_mut(tid) {
+                            t.clap_instrument = Some(cfg);
+                        }
+                        app.selected_track_id = Some(tid);
+                        app.selected_clip = None;
+                    }
+                });
+                self.bottom_tab = crate::BottomTab::Devices;
+                self.set_status(
+                    format!("Created track with {}", plugin.name),
+                    false,
+                    ui_time,
+                );
+            } else {
+                self.set_status("Maximum tracks reached", true, ui_time);
+            }
+        } else if let Some(plugin) = apply_to_selected
+            && let Some(tid) = self.active_track_id()
+        {
+            let cfg = daw_core::ClapPluginConfig {
+                state_blob: preset_params
+                    .and_then(|params| daw_plugins::preset_state(&plugin.id, params))
+                    .unwrap_or_default()
+                    .into(),
+                isolated: plugin.default_isolation(),
+                bundle_path: plugin.path.to_string_lossy().into_owned(),
+                plugin_id: plugin.id.clone(),
+                plugin_name: plugin.name.clone(),
+                ..Default::default()
+            };
+            let mut mounted = false;
+            self.edit(crate::edit::Sync::PLUGINS, |app| {
+                if let Some(track) = app.project.track_mut(tid) {
+                    if want_inst && track.accepts_clips() {
+                        track.clap_instrument = Some(cfg);
+                        mounted = true;
+                    } else if !want_inst
+                        && !track.is_frozen()
+                        && track.clap_effects.len() < daw_core::MAX_TRACK_EFFECTS
+                    {
+                        track.clap_effects.push(cfg);
+                        mounted = true;
+                    }
+                }
+            });
+            if mounted && !self.undo.last_edit_rejected {
+                self.bottom_tab = crate::BottomTab::Devices;
+                if !want_inst
+                    && let Some(t) = self.project.track(tid)
+                    && let Some(fx) = t.clap_effects.last()
+                {
+                    self.device_chain.reveal = Some((tid, fx.uid));
+                    self.device_chain.insert_notice = Some((tid, fx.uid, ui_time + 5.));
+                    self.set_status(
+                        format!(
+                            "{} on {} · Slot {}",
+                            plugin.name,
+                            t.name,
+                            t.clap_effects.len()
+                        ),
+                        false,
+                        ui_time,
+                    );
+                } else {
+                    self.set_status(format!("Loaded {}", plugin.name), false, ui_time);
+                }
+            } else {
+                self.set_status("Selected track cannot accept that plug-in", true, ui_time);
+            }
+        }
+    }
+
     /// Stops any browser audition (engine preview) and clears preview state.
     pub(crate) fn stop_sample_preview(&mut self) {
         if self.samples.previewing.is_some() || self.samples.preview_pending.is_some() {
@@ -447,140 +730,7 @@ ui.horizontal(|ui| {
                 }
                 match self.samples.tab {
 BrowserTab::Instruments | BrowserTab::Effects => {
-    let want_inst = self.samples.tab == BrowserTab::Instruments;
-    let needle = self.samples.filter.trim().to_ascii_lowercase();
-    let plugins: Vec<daw_engine::DiscoveredClapPlugin> = self
-        .clap
-        .discovered
-        .iter()
-        .filter(|p| if want_inst { p.is_instrument } else { p.is_effect })
-        .filter(|p| {
-            needle.is_empty()
-                || p.name.to_ascii_lowercase().contains(&needle)
-                || p.vendor
-                    .as_deref()
-                    .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
-                || p.features
-                    .iter()
-                    .any(|f| f.to_ascii_lowercase().contains(&needle))
-        })
-        .cloned()
-        .collect();
-
-    let mut apply_to_selected: Option<daw_engine::DiscoveredClapPlugin> = None;
-    let mut add_on_new_track: Option<daw_engine::DiscoveredClapPlugin> = None;
-
-    egui::ScrollArea::vertical()
-        .id_salt(("library_plugins_scroll", want_inst))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            if plugins.is_empty() {
-                ui.weak("No matching plug-ins. Click Scan to search plug-in folders.");
-                return;
-            }
-            for (group_title, is_builtin) in [("OverDAW Built-in", true), ("Third-Party", false)] {
-                let items: Vec<&daw_engine::DiscoveredClapPlugin> = plugins
-                    .iter()
-                    .filter(|p| daw_engine::clap_host::is_builtin_bundle(&p.path) == is_builtin)
-                    .collect();
-                if items.is_empty() {
-                    continue;
-                }
-                ui.label(theme::micro_heading(group_title));
-                ui.add_space(2.0);
-                for plugin in items {
-                    ui.horizontal(|ui| {
-                        let resp = ui
-                            .add(
-                                egui::Button::new(if is_builtin {plugin.name.clone()} else {format!("{}  [{}]",plugin.name,plugin.format_name())})
-                                    .min_size(egui::vec2((ui.available_width() - 32.0).max(80.0), 22.0)),
-                            )
-                            .on_hover_text(
-                                plugin
-                                    .description
-                                    .as_deref()
-                                    .unwrap_or(if want_inst {
-                                        "Click to load on selected track · + creates a new track"
-                                    } else {
-                                        "Click to insert on selected track"
-                                    }),
-                            );
-                        if resp.clicked() {
-                            apply_to_selected = Some(plugin.clone());
-                        }
-                        if want_inst
-                            && ui
-                                .add(
-                                    theme::Button::icon(theme::Icon::Plus)
-                                        .small()
-                                        .kind(theme::Kind::Ghost)
-                                        .tooltip("Create a new track with this instrument"),
-                                )
-                                .clicked()
-                        {
-                            add_on_new_track = Some(plugin.clone());
-                        }
-                    });
-                }
-                ui.add_space(6.0);
-            }
-        });
-
-    if let Some(plugin) = add_on_new_track {
-        if self.project.tracks.len() < daw_core::MAX_TRACKS {
-            let cfg = daw_core::ClapPluginConfig {
-                isolated: plugin.default_isolation(),
-                bundle_path: plugin.path.to_string_lossy().into_owned(),
-                plugin_id: plugin.id.clone(),
-                plugin_name: plugin.name.clone(),
-                ..Default::default()
-            };
-            self.edit(crate::edit::Sync::TRACKS, |app| {
-                if let Some(tid) = app.project.add_track(&plugin.name) {
-                    if let Some(t) = app.project.track_mut(tid) {
-                        t.clap_instrument = Some(cfg);
-                    }
-                    app.selected_track_id = Some(tid);
-                    app.selected_clip = None;
-                }
-            });
-            self.bottom_tab = crate::BottomTab::Devices;
-            self.set_status(format!("Created track with {}", plugin.name), false, ui_time);
-        } else {
-            self.set_status("Maximum tracks reached", true, ui_time);
-        }
-    } else if let Some(plugin) = apply_to_selected
-        && let Some(tid) = self.active_track_id()
-    {
-        let cfg = daw_core::ClapPluginConfig {
-            isolated: plugin.default_isolation(),
-            bundle_path: plugin.path.to_string_lossy().into_owned(),
-            plugin_id: plugin.id.clone(),
-            plugin_name: plugin.name.clone(),
-            ..Default::default()
-        };
-        let mut mounted = false;
-        self.edit(crate::edit::Sync::PLUGINS, |app| {
-            if let Some(track) = app.project.track_mut(tid) {
-                if want_inst && track.accepts_clips() {
-                    track.clap_instrument = Some(cfg);
-                    mounted = true;
-                } else if !want_inst
-                    && !track.is_frozen()
-                    && track.clap_effects.len() < daw_core::MAX_TRACK_EFFECTS
-                {
-                    track.clap_effects.push(cfg);
-                    mounted = true;
-                }
-            }
-        });
-        if mounted {
-            self.bottom_tab = crate::BottomTab::Devices;
-            self.set_status(format!("Loaded {}", plugin.name), false, ui_time);
-        } else {
-            self.set_status("Selected track cannot accept that plug-in", true, ui_time);
-        }
-    }
+self.draw_plugin_library(ui,ui_time);
 }
 BrowserTab::Templates => {
     ui.horizontal(|ui| {
