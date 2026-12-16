@@ -685,6 +685,25 @@ impl eframe::App for DawApp {
         let mut edits = FrameEdits::default();
         let total_display_bars = project_total_bars(&self.project);
         self.draw_top_panel(ui, ui_time, compact, total_display_bars, &mut edits);
+        let mut solos = self
+            .project
+            .tracks
+            .iter()
+            .filter(|t| t.solo && !t.is_return());
+        if let Some(first) = solos.next() {
+            let label = match solos.count() {
+                0 => format!("Solo · {}", first.name),
+                n => format!("{} tracks soloed", n + 1),
+            };
+            egui::Panel::top("solo_recovery").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.small_button("Clear Solo").clicked() {
+                        self.run_command(CommandId::ClearSolo, ui.ctx(), ui_time);
+                    }
+                    ui.add(egui::Label::new(label).truncate());
+                });
+            });
+        }
         self.draw_status_bar(ui, ui_time);
         self.show_track_inspector(
             ui,

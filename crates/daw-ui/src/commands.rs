@@ -124,6 +124,7 @@ commands! {
     NewProject, General, "New Project", cmd(Key::N);
     SaveAs, General, "Save As…";
     Quit, General, "Quit", cmd(Key::Q);
+    ClearSolo, General, "Clear Solo";
     ClearRecent, General, "Clear Recent Projects";
     MissingMedia, General, "Missing Media…";
     FindCommand, General, "Find a Command…", cmd(Key::K);
@@ -262,6 +263,7 @@ impl DawApp {
         let room = self.project.tracks.len() < daw_core::MAX_TRACKS;
         match id {
             ToggleReference | ClearReference => self.reference_ready(),
+            ClearSolo => self.project.tracks.iter().any(|t| t.solo && !t.is_return()),
             Undo => self.undo.history.can_undo(),
             Redo => self.undo.history.can_redo(),
             ClearRecent => !self.doc.recent.is_empty(),
@@ -659,6 +661,24 @@ impl DawApp {
                 }
                 export.open = true;
             }
+            ClearSolo => self.edit(crate::edit::Sync::NONE, |app| {
+                let mut ids = Vec::new();
+                for t in app
+                    .project
+                    .tracks
+                    .iter_mut()
+                    .filter(|t| t.solo && !t.is_return())
+                {
+                    t.solo = false;
+                    ids.push(t.id);
+                }
+                for track_id in ids {
+                    app.send_command(daw_core::Command::SetTrackSolo {
+                        track_id,
+                        solo: false,
+                    });
+                }
+            }),
             Undo => self.perform_undo(time),
             Redo => self.perform_redo(time),
             Mixer => self.bottom_tab = BottomTab::Mixer,
@@ -833,4 +853,19 @@ mod tests {
         ctx.set_os(egui::os::OperatingSystem::Mac);
         assert_eq!(MidiLearn.shortcut(&ctx), "Cmd+M");
     }
+}
+
+#[test]
+fn clear_all_solos_is_one_edit_preserving_mutes() {
+    let mut app = DawApp::new();
+    app.project = crate::demo::Starter::Song.project();
+    for t in app.project.tracks.iter_mut().take(2) {
+        t.solo = true;
+    }
+    app.project.tracks[0].muted = true;
+    app.run_command(ClearSolo, &egui::Context::default(), 0.);
+    assert!(app.project.tracks.iter().all(|t| !t.solo));
+    assert!(app.project.tracks[0].muted);
+    app.perform_undo(1.);
+    assert_eq!(app.project.tracks.iter().filter(|t| t.solo).count(), 2);
 }

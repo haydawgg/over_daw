@@ -7,6 +7,26 @@ use egui::{Rect, Sense, pos2, vec2};
 
 const BANKS: [(u8, &str); 4] = [(0, "A"), (1, "B"), (2, "C"), (3, "D")];
 
+// A shortened pattern can still contain hidden hits. Never overwrite those.
+fn free_bank(p: &Pattern) -> Option<u8> {
+    (0..4).find(|&b| {
+        b != p.solo
+            && !p.chain.contains(&b)
+            && (0..16).all(|l| (0..64).all(|s| p.hit(b, l, s).is_none()))
+    })
+}
+
+fn split_last(p: &mut Pattern, repeats: usize) -> Option<u8> {
+    if !p.chain.is_empty() || !(2..=MAX_CHAIN).contains(&repeats) {
+        return None;
+    }
+    let bank = free_bank(p)?;
+    p.copy_variation(p.solo, bank);
+    p.chain = vec![p.solo; repeats - 1];
+    p.chain.push(bank);
+    Some(bank)
+}
+
 #[derive(Default)]
 pub(super) struct StepEditor {
     clip: Option<(u64, u64)>,
@@ -180,6 +200,59 @@ impl DawApp {
         let region = self.project.transport.loop_region;
         let loop_active =
             region.enabled && region.start_tick == start_tick && region.end_tick == end_tick;
+        let duration = p.duration();
+        let repeats = clip.length_ticks / duration;
+        let meter = self.project.signature_map();
+        let bars = meter.bars_at(start_tick.saturating_add(duration)) - meter.bars_at(start_tick);
+        let exact = clip.length_ticks.is_multiple_of(duration);
+        ui.horizontal_wrapped(|ui| {
+            let span = if (bars - 1.).abs() < 0.0001 {
+                "1 bar".to_owned()
+            } else {
+                format!("{bars:.2} bars")
+            };
+            let scope = if !exact {
+                format!("{repeats} full cycles + partial")
+            } else if repeats == 1 {
+                "plays once".to_owned()
+            } else {
+                format!("repeats {repeats} times")
+            };
+            let playing = if play.is_some() {
+                format!(" · cycle {}", 1 + (tick - start_tick) / duration)
+            } else {
+                String::new()
+            };
+            ui.label(format!(
+                "{} {} · {span} · {scope}{playing}",
+                if p.chain.is_empty() {
+                    "Pattern"
+                } else {
+                    "Chain · editing"
+                },
+                BANKS[view.bank as usize].1
+            ));
+            if clip.looped
+                && p.chain.is_empty()
+                && exact
+                && (2..=MAX_CHAIN as u64).contains(&repeats)
+                && meter.bar_tick(meter.bar_index(start_tick)) == start_tick
+                && (1..=repeats)
+                    .all(|i| meter.shift_bars(start_tick, i as i64) == start_tick + i * duration)
+                && ui
+                    .add_enabled(
+                        free_bank(p).is_some(),
+                        egui::Button::new("Make last bar unique"),
+                    )
+                    .on_disabled_hover_text(
+                        "All banks are in use. Duplicate the clip before editing a variation.",
+                    )
+                    .clicked()
+                && let Some(bank) = split_last(p, repeats as usize)
+            {
+                view.bank = bank;
+            }
+        });
         let (convert, loop_clicked) = view.toolbar(ui, p, play, loop_active);
         view.inspector(ui, p, &labels, edits);
         egui::ScrollArea::vertical()
@@ -742,4 +815,19 @@ mod tests {
             assert!(p.hit(0, 0, 4).is_none());
         }
     }
+}
+
+#[test]
+fn variation_preserves_hidden_hits_and_refuses_full_banks() {
+    let mut p = Pattern::default();
+    p.set(0, 0, 0, Some(Hit::default()));
+    p.set(1, 0, 63, Some(Hit::default()));
+    assert_eq!(split_last(&mut p, 4), Some(2));
+    assert_eq!(p.chain, [0, 0, 0, 2]);
+    assert_eq!(p.hit(2, 0, 0), p.hit(0, 0, 0));
+    p.chain.clear();
+    p.set(3, 0, 0, Some(Hit::default()));
+    let before = p.clone();
+    assert_eq!(split_last(&mut p, 4), None);
+    assert_eq!(p, before);
 }

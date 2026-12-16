@@ -1962,3 +1962,39 @@ fn alt_drag_copies_a_song_section_in_one_undo_step() {
     assert_eq!(app.project.markers, before.markers);
     assert_eq!(app.project.tracks, before.tracks);
 }
+
+#[test]
+fn fit_starter_is_consumed_once() {
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    let mut view = TimelineView {
+        fit_starter: true,
+        ..Default::default()
+    };
+    let mut project = crate::demo::Starter::Song.project();
+    let mut track = Some(project.tracks[0].id);
+    let mut clip = None;
+    let mut focus = EditorFocus::Timeline;
+    run_timeline_frame(
+        &ctx,
+        &mut view,
+        &mut project,
+        &mut track,
+        &mut clip,
+        &mut focus,
+        vec![],
+    );
+    assert!(!view.fit_starter);
+    assert!(view.pixels_per_beat < 30.);
+    view.pixels_per_beat = 51.;
+    run_timeline_frame(
+        &ctx,
+        &mut view,
+        &mut project,
+        &mut track,
+        &mut clip,
+        &mut focus,
+        vec![],
+    );
+    assert_eq!(view.pixels_per_beat, 51.);
+}
