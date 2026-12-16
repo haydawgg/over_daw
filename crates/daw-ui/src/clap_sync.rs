@@ -645,17 +645,12 @@ impl DawApp {
                     })
                     && self.clap.instances.contains_key(&id)
             });
-            let proposal = switching.map(|_| {
-                let mut target = cfg.clone();
-                target.isolated = true;
-                target
-            });
-            let cfg = proposal.as_ref().unwrap_or(cfg);
             if let Some(rec) = self.clap.mounted.get_mut(&key)
                 && rec.config.bundle_path == cfg.bundle_path
                 && rec.config.plugin_id == cfg.plugin_id
                 && rec.config.isolated == cfg.isolated
-                && (rec.config.state_blob == cfg.state_blob || {
+            {
+                let state_current = rec.config.state_blob == cfg.state_blob || {
                     if cfg.state_blob.is_empty() && !rec.config.state_blob.is_empty() {
                         // Undo restored "no state" (e.g. a sampler back to
                         // no sample): a clean reload below drops any stale
@@ -686,25 +681,36 @@ impl DawApp {
                         state_loaded |= loaded;
                         loaded
                     }
-                })
-            {
-                // Identical plug-ins may have traded slots.
-                rec.config.uid = cfg.uid;
-                rec.config.state_blob = cfg.state_blob.clone();
-                // Keep the mounted record's sidechain routing in sync too —
-                // the send loop below routes from rec.config, so live edits
-                // to the sidechain source otherwise never reach the engine.
-                rec.config.sidechain_track_id = cfg.sidechain_track_id;
-                if rec.config.bypassed != cfg.bypassed {
-                    send(ClapTrackCommand::SetBypassed {
-                        track_id,
-                        role,
-                        bypassed: cfg.bypassed,
-                    });
-                    rec.config.bypassed = cfg.bypassed;
+                };
+                if state_current {
+                    // Identical plug-ins may have traded slots.
+                    rec.config.uid = cfg.uid;
+                    rec.config.state_blob = cfg.state_blob.clone();
                 }
-                continue;
+                if state_current || switching.is_some() {
+                    // A provisional switch can keep this node running even if
+                    // it needs a state reload. Apply live controls to it while
+                    // the proposed isolated replacement is checked or loaded.
+                    rec.config.sidechain_track_id = cfg.sidechain_track_id;
+                    if rec.config.bypassed != cfg.bypassed {
+                        send(ClapTrackCommand::SetBypassed {
+                            track_id,
+                            role,
+                            bypassed: cfg.bypassed,
+                        });
+                        rec.config.bypassed = cfg.bypassed;
+                    }
+                }
+                if state_current && switching.is_none() {
+                    continue;
+                }
             }
+            let proposal = switching.map(|_| {
+                let mut target = cfg.clone();
+                target.isolated = true;
+                target
+            });
+            let cfg = proposal.as_ref().unwrap_or(cfg);
 
             // A fresh load: skip slots that already failed with this exact
             // plug-in during this backlog, and stop for this frame once the
@@ -1266,6 +1272,73 @@ mod tests {
         assert!(app.undo.history.can_undo());
         assert!(engine.is_clap_node_isolated(slot.0, slot.1));
         assert!(!app.clap.instances.contains_key(&original));
+    }
+
+    #[test]
+    fn live_controls_follow_edits_during_a_failed_or_cancelled_isolation_probe() {
+        use crate::plugin_probe::{PluginProbes, probe_key};
+        use crate::plugin_worker::ProbeOutcome;
+
+        for cancel in [false, true] {
+            let (mut app, _engine, slot) = setup_delay_app(false);
+            let original = app.clap.mounted[&slot].instance_id;
+            let sidechain = app.project.add_track("Sidechain source").unwrap();
+            // Keep the real in-process instance but gate its isolated
+            // replacement as a third-party bundle, with no worker or timing.
+            let bundle = tempfile::NamedTempFile::new().unwrap();
+            let path = bundle.path().to_str().unwrap();
+            let cfg =
+                crate::clap_ui::project_plugin_slot_mut(&mut app.project, slot.0, slot.1).unwrap();
+            cfg.bundle_path = path.to_owned();
+            let probe = format!("{}|isolated=true", probe_key(path, &cfg.plugin_id).unwrap());
+            app.clap.mounted.get_mut(&slot).unwrap().config.bundle_path = path.to_owned();
+            app.clap.probes = PluginProbes::default();
+            let finish = app.clap.probes.begin_test_probe(probe);
+
+            // Observe what the audio thread would receive, not just the UI's
+            // config. Neither the pending nor the blocked check can swap nodes.
+            let (tx, mut rx) = rtrb::RingBuffer::new(16);
+            app.audio.engine.as_mut().unwrap().clap_cmd_tx =
+                crate::engine_commands::ClapCommands::new(tx);
+            let mut edit_and_sync = |app: &mut DawApp, bypassed, source| {
+                let cfg = crate::clap_ui::project_plugin_slot_mut(&mut app.project, slot.0, slot.1)
+                    .unwrap();
+                cfg.bypassed = bypassed;
+                cfg.sidechain_track_id = source;
+                app.sync_clap_plugins_at_rate_with(48_000, None, false, &mut |_, _, _, _| {
+                    panic!("the safety check never passed")
+                });
+                assert!(
+                    matches!(rx.pop(), Ok(ClapTrackCommand::SetBypassed {
+                        track_id, role, bypassed: value
+                    }) if (track_id, role) == slot && value == bypassed),
+                    "the retained node must receive the bypass edit"
+                );
+                assert!(
+                    matches!(rx.pop(), Ok(ClapTrackCommand::SetSidechain {
+                        track_id, role, source_track_id
+                    }) if (track_id, role) == slot && source_track_id == source),
+                    "the retained node must receive the sidechain edit"
+                );
+                assert!(rx.is_empty(), "no replacement should be queued");
+                assert_eq!(app.clap.mounted[&slot].instance_id, original);
+                assert!(!app.project.tracks[0].clap_effects[0].isolated);
+            };
+
+            app.toggle_isolation(slot.0, Some(0), 0.);
+            edit_and_sync(&mut app, true, Some(sidechain));
+            assert!(app.device_chain.pending_isolation.contains_key(&slot));
+            if cancel {
+                app.toggle_isolation(slot.0, Some(0), 0.1);
+            }
+            finish
+                .send(ProbeOutcome::Failed("test failure".to_owned()))
+                .unwrap();
+            assert_eq!(app.clap.probes.poll().0, 1);
+            edit_and_sync(&mut app, false, None);
+            assert!(app.device_chain.pending_isolation.is_empty());
+            assert_eq!(app.clap.error.is_some(), !cancel);
+        }
     }
 
     #[test]

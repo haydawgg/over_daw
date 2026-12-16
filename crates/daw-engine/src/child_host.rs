@@ -628,17 +628,15 @@ fn usable_host(path: &Path) -> bool {
     let Ok(metadata) = path.metadata() else {
         return false;
     };
-    if !metadata.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o111 == 0 {
-            return false;
-        }
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
     }
-    true
+    #[cfg(not(unix))]
+    {
+        metadata.is_file()
+    }
 }
 
 fn host_override() -> Option<PathBuf> {
@@ -648,11 +646,44 @@ fn host_override() -> Option<PathBuf> {
 }
 
 fn resolve_override(path: &Path) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH");
+    resolve_override_from(
+        path,
+        paths.as_ref().into_iter().flat_map(std::env::split_paths),
+        cfg!(windows),
+    )
+}
+
+fn resolve_override_from(
+    path: &Path,
+    search_paths: impl IntoIterator<Item = PathBuf>,
+    windows: bool,
+) -> Option<PathBuf> {
     if path.components().count() == 1 && path.is_relative() {
-        // Preserve Command::new's support for a bare command on PATH.
-        return std::env::split_paths(&std::env::var_os("PATH")?)
-            .map(|dir| dir.join(path))
+        // Like Command::new, Windows looks for ".exe" on PATH when the
+        // command has no extension. Unix uses the name literally.
+        let name = if windows && !path.as_os_str().as_encoded_bytes().contains(&b'.') {
+            path.with_extension("exe")
+        } else {
+            path.to_owned()
+        };
+        return search_paths
+            .into_iter()
+            .map(|dir| dir.join(&name))
             .find(|candidate| usable_host(candidate));
+    }
+    // An explicit Windows path may also omit the suffix. Try the
+    // suffixed filename first, then the exact path, as Command::new does.
+    if windows
+        && path.file_name().is_some()
+        && !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        let suffixed = path.with_added_extension("exe");
+        if usable_host(&suffixed) {
+            return Some(suffixed);
+        }
     }
     usable_host(path).then(|| path.to_owned())
 }
@@ -1261,6 +1292,38 @@ mod tests {
         write_test_host(&host);
         assert_eq!(resolve_override(&host), Some(host.clone()));
         assert_eq!(resolve_host_executable_from(&app), Some(host));
+    }
+
+    #[test]
+    fn windows_host_override_resolves_implicit_exe_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = || [dir.path().to_owned()];
+        let bare = Path::new("overdaw-plugin-host");
+        let path = dir.path().join(bare);
+        let exe = path.with_extension("exe");
+        write_test_host(&exe);
+
+        assert_eq!(
+            resolve_override_from(bare, paths(), true),
+            Some(exe.clone())
+        );
+        assert_eq!(resolve_override_from(&path, [], true), Some(exe.clone()));
+        assert_eq!(resolve_override_from(&exe, [], true), Some(exe));
+        assert_eq!(resolve_override_from(bare, paths(), false), None);
+        assert_eq!(resolve_override_from(&path, [], false), None);
+
+        let versioned = dir.path().join("custom-host.1");
+        let versioned_exe = versioned.with_added_extension("exe");
+        write_test_host(&versioned_exe);
+        assert_eq!(
+            resolve_override_from(&versioned, [], true),
+            Some(versioned_exe)
+        );
+        assert_eq!(
+            resolve_override_from(Path::new("custom-host.1"), paths(), true),
+            None,
+            "a bare command with an extension is searched literally"
+        );
     }
 
     #[test]

@@ -107,6 +107,13 @@ impl PluginProbes {
         self.start_with(key, move || crate::plugin_worker::probe(&job));
     }
 
+    #[cfg(test)]
+    pub(crate) fn begin_test_probe(&mut self, key: String) -> mpsc::Sender<ProbeOutcome> {
+        let (tx, rx) = mpsc::channel();
+        assert!(self.running.insert(key, rx).is_none());
+        tx
+    }
+
     fn start_with(&mut self, key: &str, run: impl FnOnce() -> ProbeOutcome + Send + 'static) {
         if self.running.contains_key(key) || self.records.contains_key(key) {
             return;
