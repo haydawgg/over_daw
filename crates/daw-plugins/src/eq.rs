@@ -69,6 +69,16 @@ impl BandCoeffs {
     }
 }
 
+/// One sample's band gains (dB) and linear output gain.
+#[derive(Clone, Copy)]
+struct BandGains {
+    low: f32,
+    low_mid: f32,
+    high_mid: f32,
+    high: f32,
+    output: f32,
+}
+
 pub struct Eq {
     sample_rate: f32,
     high_pass: StereoBiquad,
@@ -101,6 +111,143 @@ pub struct Eq {
 impl Eq {
     fn clamped_freq(freq: f32, sample_rate: f32) -> f32 {
         freq.clamp(10.0, sample_rate * 0.49)
+    }
+
+    /// Advances every parameter smoother one sample and refreshes any band
+    /// whose coefficients moved. Returns the band gains (dB) and the linear
+    /// output gain for this sample.
+    fn step_bands(&mut self, params: &[f32]) -> BandGains {
+        let sr = self.sample_rate;
+        let hp_freq = Self::clamped_freq(self.hp_freq.next(params[HP_FREQ]), sr);
+        if self
+            .high_pass_coeffs
+            .needs_update(hp_freq, 0.0, core::f32::consts::FRAC_1_SQRT_2)
+        {
+            self.high_pass.set_coeffs(highpass_coeffs(
+                hp_freq,
+                core::f32::consts::FRAC_1_SQRT_2,
+                sr,
+            ));
+            self.high_pass_coeffs = BandCoeffs {
+                freq: hp_freq,
+                gain_db: 0.0,
+                q: core::f32::consts::FRAC_1_SQRT_2,
+            };
+        }
+        let low_freq = Self::clamped_freq(self.low_freq.next(params[LOW_FREQ]), sr);
+        let low_gain = self.low_gain.next(params[LOW_GAIN]);
+        if self.low_coeffs.needs_update(low_freq, low_gain, SHELF_Q) {
+            self.low_shelf
+                .set_coeffs(low_shelf_coeffs(low_freq, low_gain, SHELF_Q, sr));
+            self.low_coeffs = BandCoeffs {
+                freq: low_freq,
+                gain_db: low_gain,
+                q: SHELF_Q,
+            };
+        }
+        let low_mid_freq = Self::clamped_freq(self.low_mid_freq.next(params[LOW_MID_FREQ]), sr);
+        let low_mid_gain = self.low_mid_gain.next(params[LOW_MID_GAIN]);
+        let low_mid_q = self.low_mid_q.next(params[LOW_MID_Q]);
+        if self
+            .low_mid_coeffs
+            .needs_update(low_mid_freq, low_mid_gain, low_mid_q)
+        {
+            self.low_mid
+                .set_coeffs(peaking_coeffs(low_mid_freq, low_mid_gain, low_mid_q, sr));
+            self.low_mid_coeffs = BandCoeffs {
+                freq: low_mid_freq,
+                gain_db: low_mid_gain,
+                q: low_mid_q,
+            };
+        }
+        let high_mid_freq = Self::clamped_freq(self.high_mid_freq.next(params[HIGH_MID_FREQ]), sr);
+        let high_mid_gain = self.high_mid_gain.next(params[HIGH_MID_GAIN]);
+        let high_mid_q = self.high_mid_q.next(params[HIGH_MID_Q]);
+        if self
+            .high_mid_coeffs
+            .needs_update(high_mid_freq, high_mid_gain, high_mid_q)
+        {
+            self.high_mid
+                .set_coeffs(peaking_coeffs(high_mid_freq, high_mid_gain, high_mid_q, sr));
+            self.high_mid_coeffs = BandCoeffs {
+                freq: high_mid_freq,
+                gain_db: high_mid_gain,
+                q: high_mid_q,
+            };
+        }
+        let high_freq = Self::clamped_freq(self.high_freq.next(params[HIGH_FREQ]), sr);
+        let high_gain = self.high_gain.next(params[HIGH_GAIN]);
+        if self.high_coeffs.needs_update(high_freq, high_gain, SHELF_Q) {
+            self.high_shelf
+                .set_coeffs(high_shelf_coeffs(high_freq, high_gain, SHELF_Q, sr));
+            self.high_coeffs = BandCoeffs {
+                freq: high_freq,
+                gain_db: high_gain,
+                q: SHELF_Q,
+            };
+        }
+        let lp_freq = Self::clamped_freq(self.lp_freq.next(params[LP_FREQ]), sr);
+        if self
+            .low_pass_coeffs
+            .needs_update(lp_freq, 0.0, core::f32::consts::FRAC_1_SQRT_2)
+        {
+            self.low_pass.set_coeffs(lowpass_coeffs(
+                lp_freq,
+                core::f32::consts::FRAC_1_SQRT_2,
+                sr,
+            ));
+            self.low_pass_coeffs = BandCoeffs {
+                freq: lp_freq,
+                gain_db: 0.0,
+                q: core::f32::consts::FRAC_1_SQRT_2,
+            };
+        }
+        BandGains {
+            low: low_gain,
+            low_mid: low_mid_gain,
+            high_mid: high_mid_gain,
+            high: high_gain,
+            output: db_to_gain(self.output.next(params[OUTPUT])),
+        }
+    }
+
+    /// Filters one stereo frame through the enabled bands.
+    #[inline]
+    fn process_frame(
+        &mut self,
+        gains: BandGains,
+        hp_on: bool,
+        lp_on: bool,
+        l: &mut f32,
+        r: &mut f32,
+    ) {
+        // One non-finite sample would poison every band's DF2T state
+        // until reset; sanitize at the input.
+        let mut sample = (
+            if l.is_finite() { *l } else { 0.0 },
+            if r.is_finite() { *r } else { 0.0 },
+        );
+        if hp_on {
+            sample = self.high_pass.process(sample.0, sample.1);
+        }
+        if gains.low.abs() >= 0.01 {
+            sample = self.low_shelf.process(sample.0, sample.1);
+        }
+        if gains.low_mid.abs() >= 0.01 {
+            sample = self.low_mid.process(sample.0, sample.1);
+        }
+        if gains.high_mid.abs() >= 0.01 {
+            sample = self.high_mid.process(sample.0, sample.1);
+        }
+        if gains.high.abs() >= 0.01 {
+            sample = self.high_shelf.process(sample.0, sample.1);
+        }
+        if lp_on {
+            sample = self.low_pass.process(sample.0, sample.1);
+        }
+        let output_gain = gains.output;
+        *l = sample.0 * output_gain;
+        *r = sample.1 * output_gain;
     }
 }
 
@@ -184,7 +331,6 @@ impl Kernel for Eq {
     }
 
     fn render(&mut self, params: &[f32], left: &mut [f32], right: &mut [f32]) {
-        let sr = self.sample_rate;
         let hp_on = params[HP_ON] >= 0.5;
         let lp_on = params[LP_ON] >= 0.5;
         // A bypassed band must not keep its delay registers: re-enabling it
@@ -198,124 +344,31 @@ impl Kernel for Eq {
             self.low_pass.reset();
             self.low_pass_coeffs = BandCoeffs::EMPTY;
         }
+        // With every smoother at its fixed point, each sample would compute
+        // the same parameters and coefficients: do that once per block.
+        let settled = self.hp_freq.is_settled(params[HP_FREQ])
+            && self.low_freq.is_settled(params[LOW_FREQ])
+            && self.low_gain.is_settled(params[LOW_GAIN])
+            && self.low_mid_freq.is_settled(params[LOW_MID_FREQ])
+            && self.low_mid_gain.is_settled(params[LOW_MID_GAIN])
+            && self.low_mid_q.is_settled(params[LOW_MID_Q])
+            && self.high_mid_freq.is_settled(params[HIGH_MID_FREQ])
+            && self.high_mid_gain.is_settled(params[HIGH_MID_GAIN])
+            && self.high_mid_q.is_settled(params[HIGH_MID_Q])
+            && self.high_freq.is_settled(params[HIGH_FREQ])
+            && self.high_gain.is_settled(params[HIGH_GAIN])
+            && self.lp_freq.is_settled(params[LP_FREQ])
+            && self.output.is_settled(params[OUTPUT]);
+        if settled && !left.is_empty() {
+            let gains = self.step_bands(params);
+            for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+                self.process_frame(gains, hp_on, lp_on, l, r);
+            }
+            return;
+        }
         for (l, r) in left.iter_mut().zip(right.iter_mut()) {
-            let hp_freq = Self::clamped_freq(self.hp_freq.next(params[HP_FREQ]), sr);
-            if self
-                .high_pass_coeffs
-                .needs_update(hp_freq, 0.0, core::f32::consts::FRAC_1_SQRT_2)
-            {
-                self.high_pass.set_coeffs(highpass_coeffs(
-                    hp_freq,
-                    core::f32::consts::FRAC_1_SQRT_2,
-                    sr,
-                ));
-                self.high_pass_coeffs = BandCoeffs {
-                    freq: hp_freq,
-                    gain_db: 0.0,
-                    q: core::f32::consts::FRAC_1_SQRT_2,
-                };
-            }
-            let low_freq = Self::clamped_freq(self.low_freq.next(params[LOW_FREQ]), sr);
-            let low_gain = self.low_gain.next(params[LOW_GAIN]);
-            if self.low_coeffs.needs_update(low_freq, low_gain, SHELF_Q) {
-                self.low_shelf
-                    .set_coeffs(low_shelf_coeffs(low_freq, low_gain, SHELF_Q, sr));
-                self.low_coeffs = BandCoeffs {
-                    freq: low_freq,
-                    gain_db: low_gain,
-                    q: SHELF_Q,
-                };
-            }
-            let low_mid_freq = Self::clamped_freq(self.low_mid_freq.next(params[LOW_MID_FREQ]), sr);
-            let low_mid_gain = self.low_mid_gain.next(params[LOW_MID_GAIN]);
-            let low_mid_q = self.low_mid_q.next(params[LOW_MID_Q]);
-            if self
-                .low_mid_coeffs
-                .needs_update(low_mid_freq, low_mid_gain, low_mid_q)
-            {
-                self.low_mid
-                    .set_coeffs(peaking_coeffs(low_mid_freq, low_mid_gain, low_mid_q, sr));
-                self.low_mid_coeffs = BandCoeffs {
-                    freq: low_mid_freq,
-                    gain_db: low_mid_gain,
-                    q: low_mid_q,
-                };
-            }
-            let high_mid_freq =
-                Self::clamped_freq(self.high_mid_freq.next(params[HIGH_MID_FREQ]), sr);
-            let high_mid_gain = self.high_mid_gain.next(params[HIGH_MID_GAIN]);
-            let high_mid_q = self.high_mid_q.next(params[HIGH_MID_Q]);
-            if self
-                .high_mid_coeffs
-                .needs_update(high_mid_freq, high_mid_gain, high_mid_q)
-            {
-                self.high_mid.set_coeffs(peaking_coeffs(
-                    high_mid_freq,
-                    high_mid_gain,
-                    high_mid_q,
-                    sr,
-                ));
-                self.high_mid_coeffs = BandCoeffs {
-                    freq: high_mid_freq,
-                    gain_db: high_mid_gain,
-                    q: high_mid_q,
-                };
-            }
-            let high_freq = Self::clamped_freq(self.high_freq.next(params[HIGH_FREQ]), sr);
-            let high_gain = self.high_gain.next(params[HIGH_GAIN]);
-            if self.high_coeffs.needs_update(high_freq, high_gain, SHELF_Q) {
-                self.high_shelf
-                    .set_coeffs(high_shelf_coeffs(high_freq, high_gain, SHELF_Q, sr));
-                self.high_coeffs = BandCoeffs {
-                    freq: high_freq,
-                    gain_db: high_gain,
-                    q: SHELF_Q,
-                };
-            }
-            let lp_freq = Self::clamped_freq(self.lp_freq.next(params[LP_FREQ]), sr);
-            if self
-                .low_pass_coeffs
-                .needs_update(lp_freq, 0.0, core::f32::consts::FRAC_1_SQRT_2)
-            {
-                self.low_pass.set_coeffs(lowpass_coeffs(
-                    lp_freq,
-                    core::f32::consts::FRAC_1_SQRT_2,
-                    sr,
-                ));
-                self.low_pass_coeffs = BandCoeffs {
-                    freq: lp_freq,
-                    gain_db: 0.0,
-                    q: core::f32::consts::FRAC_1_SQRT_2,
-                };
-            }
-
-            // One non-finite sample would poison every band's DF2T state
-            // until reset; sanitize at the input.
-            let mut sample = (
-                if l.is_finite() { *l } else { 0.0 },
-                if r.is_finite() { *r } else { 0.0 },
-            );
-            if hp_on {
-                sample = self.high_pass.process(sample.0, sample.1);
-            }
-            if low_gain.abs() >= 0.01 {
-                sample = self.low_shelf.process(sample.0, sample.1);
-            }
-            if low_mid_gain.abs() >= 0.01 {
-                sample = self.low_mid.process(sample.0, sample.1);
-            }
-            if high_mid_gain.abs() >= 0.01 {
-                sample = self.high_mid.process(sample.0, sample.1);
-            }
-            if high_gain.abs() >= 0.01 {
-                sample = self.high_shelf.process(sample.0, sample.1);
-            }
-            if lp_on {
-                sample = self.low_pass.process(sample.0, sample.1);
-            }
-            let output_gain = db_to_gain(self.output.next(params[OUTPUT]));
-            *l = sample.0 * output_gain;
-            *r = sample.1 * output_gain;
+            let gains = self.step_bands(params);
+            self.process_frame(gains, hp_on, lp_on, l, r);
         }
     }
 }
