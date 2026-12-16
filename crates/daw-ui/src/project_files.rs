@@ -89,6 +89,7 @@ impl FileWorkflow {
 struct PendingSave {
     writer: SaveWriter,
     path: PathBuf,
+    generation: u64,
     /// The project exactly as written, which becomes the saved baseline.
     snapshot: Project,
     before_action: bool,
@@ -449,6 +450,7 @@ impl DawApp {
     ) {
         self.flush_midi_learn_gesture();
         self.doc.generation = self.doc.generation.wrapping_add(1);
+        self.files.collect_after_save = false;
         self.clear_recovery();
         self.release_all_live_inputs();
         self.undo.history.clear();
@@ -663,6 +665,7 @@ impl DawApp {
         self.files.saving = Some(PendingSave {
             writer,
             path,
+            generation: self.doc.generation,
             snapshot,
             before_action,
         });
@@ -692,10 +695,23 @@ impl DawApp {
         let PendingSave {
             writer,
             path,
+            generation,
             snapshot,
             before_action,
         } = pending;
         let result = writer.join();
+        // The old write may finish after opening or creating another project.
+        // The file belongs to the old project, not the current document.
+        if generation != self.doc.generation {
+            if let Err(err) = result {
+                self.set_status(
+                    format!("Save failed for {}: {err}", path.display()),
+                    true,
+                    ui_time,
+                );
+            }
+            return;
+        }
         match result {
             Ok(()) => {
                 self.doc.remember_recent(&path);
@@ -707,6 +723,11 @@ impl DawApp {
                     self.clear_recovery();
                 }
                 self.set_status(format!("Saved {}", path.display()), false, ui_time);
+                if before_action && self.doc.dirty && self.files.pending_action.is_some() {
+                    self.files.action_error =
+                        Some("The project changed during saving. Save the new edits first.".into());
+                    return;
+                }
                 if before_action && let Some(action) = self.files.pending_action.take() {
                     self.apply_project_action(action, ui_time);
                 }
@@ -3358,6 +3379,68 @@ mod tests {
         app.project.name = "Written".to_owned();
         app.update_dirty_state();
         assert!(!app.doc.dirty, "the baseline is the project as written");
+    }
+
+    #[test]
+    fn background_save_does_not_retarget_a_replacement_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_path = dir.path().join("original.overdaw.json");
+        let next_path = dir.path().join("other.overdaw.json");
+        let mut app = DawApp::new();
+        app.files.background_saves = true;
+        app.files.collect_after_save = true;
+        app.project.name = "Original".to_owned();
+        app.finish_save(old_path.clone(), false, false, 0.0);
+
+        let mut next = empty_project();
+        next.name = "Other".to_owned();
+        app.replace_project(next, Some(next_path.clone()), false, 0.1);
+        app.poll_pending_save(true, 0.2);
+
+        assert!(!app.save_in_progress());
+        assert!(!app.files.collect_after_save);
+        assert_eq!(app.doc.path.as_deref(), Some(next_path.as_path()));
+        assert_eq!(app.doc.saved.as_ref().unwrap().name, "Other");
+        assert!(!app.doc.dirty);
+        assert_eq!(Project::load_from_file(&old_path).unwrap().name, "Original");
+
+        app.project.name = "Other, edited".to_owned();
+        app.save_project_or_pick(false, 0.3);
+        app.poll_pending_save(true, 0.4);
+        assert_eq!(
+            Project::load_from_file(&next_path).unwrap().name,
+            "Other, edited"
+        );
+        assert_eq!(Project::load_from_file(&old_path).unwrap().name, "Original");
+    }
+
+    #[test]
+    fn save_before_replacing_project_waits_for_edits_made_during_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("song.overdaw.json");
+        let mut app = DawApp::new();
+        app.files.background_saves = true;
+        app.project.name = "First snapshot".to_owned();
+        app.update_dirty_state();
+        app.request_project_action(ProjectAction::New, 0.0);
+        app.finish_save(path.clone(), false, true, 0.1);
+
+        app.project.name = "Last edit".to_owned();
+        app.poll_pending_save(true, 0.2);
+
+        assert!(app.doc.dirty);
+        assert!(matches!(app.files.pending_action, Some(ProjectAction::New)));
+        assert_eq!(app.project.name, "Last edit");
+        assert_eq!(
+            Project::load_from_file(&path).unwrap().name,
+            "First snapshot"
+        );
+
+        app.apply_project_guard_choice("Save", 0.3);
+        app.poll_pending_save(true, 0.4);
+        assert!(app.files.pending_action.is_none());
+        assert!(app.doc.path.is_none());
+        assert_eq!(Project::load_from_file(&path).unwrap().name, "Last edit");
     }
 
     #[test]

@@ -2779,6 +2779,10 @@ const METER_SCALE_W: f32 = 28.0;
 pub(crate) fn gain_to_db(gain: f32) -> f32 {
     if gain <= db_to_gain(MIN_DB + 0.05) {
         MIN_DB
+    } else if gain >= db_to_gain(MAX_DB) {
+        // A log/pow round trip can undershoot by an ulp, magnified by
+        // the square-root taper at the top of the fader.
+        MAX_DB
     } else {
         (20.0 * gain.log10()).clamp(MIN_DB, MAX_DB)
     }
@@ -3040,7 +3044,9 @@ mod tests {
             assert!((level_position(db) - gain_to_fader(db_to_gain(db))).abs() < 1e-6);
         }
         assert_eq!(level_position(MIN_DB), 0.0);
-        assert!((level_position(MAX_DB) - 1.0).abs() < 1e-6);
+        assert_eq!(level_position(MAX_DB), 1.0);
+        assert_eq!(gain_to_fader(fader_to_gain(1.0)), 1.0);
+        assert_eq!(level_position(MAX_DB + 6.0), 1.0);
         // Zones climb in order and the last one reaches the top of the scale.
         let tops: Vec<f32> = METER_ZONES
             .iter()
