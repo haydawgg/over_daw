@@ -1334,4 +1334,67 @@ mod tests {
             }
         ));
     }
+
+    fn pan_ticks(app: &DawApp, track: u64) -> Vec<u64> {
+        app.project
+            .track(track)
+            .unwrap()
+            .pan_automation
+            .points
+            .iter()
+            .map(|p| p.tick)
+            .collect()
+    }
+
+    #[test]
+    fn an_edit_during_a_latch_write_keeps_undo_in_order() {
+        let (mut app, track) = playing_app(AutoWriteMode::Latch);
+        app.transport.playhead_tick = 0;
+        app.note_auto_write(track, AutoLaneKind::Pan, 0.25, 0.0);
+        app.transport.playhead_tick = 480;
+        app.note_auto_write(track, AutoLaneKind::Pan, -0.25, 0.01);
+        // An explicit edit while Latch still holds the value.
+        app.edit(crate::edit::Sync::NONE, |app| {
+            app.project.add_marker(3_840);
+        });
+        app.transport.playhead_tick = 960;
+        app.poll_auto_write(0.1, false);
+        app.project.transport.playing = false;
+        app.poll_auto_write(0.2, false);
+        assert!(!app.auto_write.writing());
+        assert!(pan_ticks(&app, track).iter().any(|&t| t >= 960));
+
+        // Undo walks back in the order things happened.
+        app.perform_undo(1.0);
+        assert_eq!(app.project.markers.len(), 1, "the marker stays");
+        assert!(
+            pan_ticks(&app, track).iter().all(|&t| t <= 480),
+            "writes after the edit are undone first: {:?}",
+            pan_ticks(&app, track)
+        );
+        assert!(!pan_ticks(&app, track).is_empty());
+        app.perform_undo(1.1);
+        assert!(app.project.markers.is_empty(), "then the edit");
+        assert!(!pan_ticks(&app, track).is_empty());
+        app.perform_undo(1.2);
+        assert!(pan_ticks(&app, track).is_empty(), "then the first writes");
+    }
+
+    #[test]
+    fn undo_during_a_live_write_takes_back_what_was_written() {
+        let (mut app, track) = playing_app(AutoWriteMode::Latch);
+        app.transport.playhead_tick = 0;
+        app.note_auto_write(track, AutoLaneKind::Pan, 0.25, 0.0);
+        app.transport.playhead_tick = 480;
+        app.note_auto_write(track, AutoLaneKind::Pan, -0.25, 0.01);
+        assert!(app.auto_write.writing());
+        let written = pan_ticks(&app, track);
+        assert!(!written.is_empty());
+
+        app.perform_undo(1.0);
+        assert!(!app.auto_write.writing(), "the write ended");
+        assert!(pan_ticks(&app, track).is_empty(), "and was undone");
+        app.perform_redo(1.1);
+        assert_eq!(pan_ticks(&app, track), written, "redo brings it back");
+    }
 }
