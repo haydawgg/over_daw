@@ -55,6 +55,17 @@ impl TimelineView {
         // Toolbar row: one creation menu, edit settings, view controls, then the
         // selection menu. Automation settings live in the transport's Auto menu.
         let view_width = ui.available_width();
+        let fit_starter = self.fit_starter && view_width > 200. && !ui.is_sizing_pass();
+        let song_beats =
+            meter.bar_tick(u64::from(total_display_bars.max(1))) as f32 / ticks_per_beat as f32;
+        let fit_width = view_width - (view_width * 0.22).clamp(144., 190.) - 6.;
+        let song_zoom = (fit_width / song_beats).clamp(0.01, 160.);
+        if fit_starter {
+            self.fit_starter = false;
+            self.zoom_glide = None;
+            self.pixels_per_beat = (song_zoom * 0.97).max(0.01);
+            self.pending_scroll_tick = Some(0);
+        }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             if theme::editor_heading(ui, "Arrangement", *editor_focus == EditorFocus::Timeline)
@@ -257,8 +268,7 @@ impl TimelineView {
                 )
                 .clicked()
             {
-                let gutter = (view_width * 0.22).clamp(144.0, 190.0);
-                let width = view_width - gutter - 6.0;
+                let width = fit_width;
                 let ticks_per_beat = project.transport.time_signature.ticks_per_beat().max(1);
                 match clipboard::group_span(project, &self.selection) {
                     Some((start, end)) if end > start => {
@@ -270,9 +280,7 @@ impl TimelineView {
                         self.pending_scroll_tick = Some(start.saturating_sub(margin));
                     }
                     _ => {
-                        let beats = meter.bar_tick(u64::from(total_display_bars.max(1))) as f32
-                            / ticks_per_beat as f32;
-                        self.pixels_per_beat = (width / beats).clamp(0.01, 160.0);
+                        self.pixels_per_beat = song_zoom;
                         self.pending_scroll_tick = Some(0);
                     }
                 }

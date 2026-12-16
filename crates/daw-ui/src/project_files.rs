@@ -421,6 +421,7 @@ impl DawApp {
             ProjectAction::Starter(starter) => {
                 self.replace_project(starter.project(), None, false, ui_time);
                 self.set_status(format!("Started: {}", starter.title()), false, ui_time);
+                self.timeline.fit_starter = matches!(starter, crate::demo::Starter::Song);
             }
             ProjectAction::Open(path) => match Project::load_from_file_with_report(&path) {
                 Ok((mut project, repair_notes)) => {

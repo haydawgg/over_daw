@@ -230,6 +230,7 @@ pub struct TimelineView {
     /// underlying (or the control's pre-gesture) value, in milliseconds.
     /// `0` jumps back immediately.
     pub touch_return_ms: f32,
+    pub(crate) fit_starter: bool,
     pending_scroll_tick: Option<u64>,
     /// Lanes + ruler viewport, its left edge, and horizontal scroll from the previous
     /// frame, used to keep the tick under the mouse fixed while Ctrl+wheel zooming.
@@ -295,6 +296,7 @@ impl Default for TimelineView {
             auto_follow: true,
             auto_write_mode: AutoWriteMode::Read,
             touch_return_ms: 0.0,
+            fit_starter: false,
             pending_scroll_tick: None,
             zoom_anchor: None,
             follow_scroll: None,
@@ -365,6 +367,7 @@ impl TimelineView {
 
     /// Resets transient per-project UI state when opening or creating a project.
     pub(crate) fn reset_project_state(&mut self) {
+        self.fit_starter = false;
         self.drag = TimelineDrag::None;
         self.last_ruler_seek = None;
         self.menu_clip = None;
