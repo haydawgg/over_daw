@@ -220,7 +220,7 @@ impl DawApp {
         };
         // A published take the latest recovery snapshot already references
         // must stay where the restored project expects it (the snapshot
-        // is discovered before this runs); only unreferenced takes move.
+        // is discovered before this runs); other published takes are copied.
         let persisted: Vec<std::path::PathBuf> = self
             .files
             .recovery

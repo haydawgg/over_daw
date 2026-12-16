@@ -455,7 +455,7 @@ impl Project {
     }
 
     /// Moves a controller point to `(tick, value)`. If another point of the same
-    /// kind already occupies `tick`, that point is replaced (the moved point keeps
+    /// kind and channel occupies `tick`, that point is replaced (the moved point keeps
     /// its ID). Returns `true` if changed.
     pub fn move_control_point(
         &mut self,
@@ -472,15 +472,14 @@ impl Project {
             return false;
         };
         let kind = clip.control_events[index].kind;
+        let channel = clip.control_events[index].channel;
         let value = kind.clamp_value(value);
         if clip.control_events[index].tick == tick && clip.control_events[index].value == value {
             return false;
         }
-        if let Some(other) = clip
-            .control_events
-            .iter()
-            .position(|p| p.id != point_id && p.kind == kind && p.tick == tick)
-        {
+        if let Some(other) = clip.control_events.iter().position(|p| {
+            p.id != point_id && p.kind == kind && p.tick == tick && p.channel == channel
+        }) {
             clip.control_events.remove(other);
         }
         let index = clip
@@ -491,7 +490,7 @@ impl Project {
         clip.control_events[index].tick = tick;
         clip.control_events[index].value = value;
         clip.control_events
-            .sort_by_key(|p| (p.tick, p.kind.order_key()));
+            .sort_by_key(|p| (p.tick, p.kind.order_key(), p.channel));
         true
     }
 

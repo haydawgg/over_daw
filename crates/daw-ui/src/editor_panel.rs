@@ -546,6 +546,14 @@ impl DawApp {
                         && let Some(map) = crate::recording::audio_map(track.input_source)
                     {
                         self.draw_record_panel(ui, track.id, map, ui_time);
+                        // Cut/Delete can deselect the last audio clip and reveal
+                        // this panel on the very frame the schedules changed.
+                        if timeline_dirty {
+                            self.undo.queue_sync(edit::Sync::SEQUENCE);
+                        }
+                        if audio_clips_dirty {
+                            self.undo.queue_sync(edit::Sync::AUDIO);
+                        }
                     } else if self.selected_clip.is_none() {
                         ui.vertical_centered(|ui| {
                             ui.add_space(12.0);

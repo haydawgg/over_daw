@@ -379,6 +379,9 @@ mod tests {
     #[test]
     fn alt_arrow_nudges_linked_takes_together() {
         let (mut p, tracks, ids) = linked_pair();
+        let lane = &mut p.track_mut(tracks[0]).unwrap().volume_automation;
+        lane.enabled = true;
+        lane.insert_point(960, 0.25);
         let mut view = TimelineView::default();
         let clip = SelectedClip::Audio(ids[0]);
         view.selection = vec![(tracks[0], clip)];
@@ -416,6 +419,10 @@ mod tests {
         );
         frame.textures_delta.clear();
         let moved = audio_spans(&p, tracks[0]);
+        assert!(out.audio_clips_dirty && out.sequence_dirty);
+        let automation = p.compile_sequence().automation;
+        let track = automation.iter().find(|a| a.track_id == tracks[0]).unwrap();
+        assert_eq!(track.volume[0].tick, moved[0].0);
         assert_ne!(moved, vec![(960, 3_840)], "the clip moved");
         assert_eq!(
             moved,

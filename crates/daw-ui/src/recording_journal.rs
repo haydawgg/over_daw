@@ -205,7 +205,7 @@ impl FinishedJournal {
 /// journal *before* the completion reaches the UI and deleted only after
 /// the project (or a recovery snapshot) referencing the published WAV is
 /// persisted. A crash in between leaves the manifest behind so startup
-/// recovery can move the published file — with its placement metadata —
+/// recovery can copy the published file — with its placement metadata —
 /// to Recovered Takes instead of stranding it unreferenced.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RecordingManifest {
@@ -1178,10 +1178,9 @@ fn recover_orphans_inner(journal: &Path, recovered: &Path, persisted: &[PathBuf]
     };
     let entries: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
     let mut moved = Vec::new();
-    // Transaction manifests first: a published take whose placement never
-    // reached a persisted project still sits in the project Recordings
-    // folder, outside this directory. Move it (with its manifest as a
-    // placement sidecar) into Recovered Takes.
+    // A stale manifest is not proof the WAV is unreferenced. Save As may
+    // have succeeded just before a crash, with no snapshot left. Recover a
+    // copy and never move an already published WAV out of a song.
     for manifest_path in entries.iter().filter(|path| is_manifest_path(path)) {
         let Some(manifest) = read_manifest(manifest_path) else {
             continue;
@@ -1238,11 +1237,11 @@ fn recover_orphans_inner(journal: &Path, recovered: &Path, persisted: &[PathBuf]
             continue;
         };
         if let Ok(target) =
-            daw_core::file_io::move_file_unique(&manifest.published_path, recovered, name)
+            daw_core::file_io::copy_file_unique(&manifest.published_path, recovered, name)
         {
             if let Ok(bytes) = std::fs::read(manifest_path) {
                 let _ = daw_core::file_io::write_atomically(
-                    &target.path.with_extension("manifest.json"),
+                    &target.with_extension("manifest.json"),
                     &bytes,
                     true,
                 );
@@ -1252,7 +1251,7 @@ fn recover_orphans_inner(journal: &Path, recovered: &Path, persisted: &[PathBuf]
                 let _ = std::fs::remove_file(part);
                 let _ = std::fs::remove_file(part.with_extension("lock"));
             }
-            moved.push(target.path);
+            moved.push(target);
         }
     }
     for path in &entries {
@@ -1554,7 +1553,15 @@ mod tests {
         let moved = recover_orphans(&journal_dir, &recovered);
         assert_eq!(moved.len(), 1);
         assert_eq!(read(&moved[0]), vec![0.5, 0.5, 0.25, 0.25]);
-        assert!(!published.exists(), "published file moved, not copied");
+        assert_eq!(
+            read(&published),
+            read(&moved[0]),
+            "a saved project may reference the original"
+        );
+        assert!(
+            recover_orphans(&journal_dir, &recovered).is_empty(),
+            "recover only once"
+        );
         assert!(
             !manifest_path_for(&journal_path).exists(),
             "consumed manifest removed from the journal dir"
@@ -1673,7 +1680,7 @@ mod tests {
         drop(lease);
         let moved = recover_orphans(&journal_dir, &recovered);
         assert_eq!(moved.len(), 1, "once released, the take is recovered");
-        assert!(!published.exists(), "published file moved");
+        assert!(published.exists(), "published original is never moved");
         for part in &parts {
             assert!(!part.exists(), "journal part {} consumed", part.display());
         }

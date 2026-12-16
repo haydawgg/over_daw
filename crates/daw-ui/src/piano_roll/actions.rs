@@ -88,7 +88,8 @@ impl PianoRollView {
                 let Some(clip) = project.clip(track_id, clip_id) else {
                     return;
                 };
-                let length = clip.length_ticks;
+                let length = editable_clip_ticks(clip);
+                let looped = clip.looped;
                 let origin = clip.start_tick;
                 let meter = project.signature_map();
                 let targets: Vec<(u64, u64, u8)> = clip
@@ -122,6 +123,12 @@ impl PianoRollView {
                         meter.snap(tick, self.snap)
                     }
                     .saturating_sub(origin);
+                    // No grid point at the exclusive cycle end: moving there
+                    // silences every repeat, and clamping to its final tick
+                    // would shorten a sustained note to a one-tick click.
+                    if looped && raw_snapped >= length {
+                        continue;
+                    }
                     let snapped = raw_snapped.min(length.saturating_sub(1));
                     if project.move_note(track_id, clip_id, *id, snapped, *pitch) {
                         moved += 1;
@@ -133,7 +140,7 @@ impl PianoRollView {
                     "selection"
                 };
                 out.status = Some(if moved == 0 {
-                    format!("Notes in the {scope} are already on the grid")
+                    format!("No notes in the {scope} moved")
                 } else {
                     format!(
                         "Quantized {} in the {scope}",

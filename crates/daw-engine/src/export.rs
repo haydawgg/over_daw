@@ -275,10 +275,20 @@ fn serial_tail_frames(
                 .iter()
                 .find(|track| track.id == id)
                 .map_or(0, |track| {
-                    track
-                        .output_bus
+                    // Playback includes automation-only sends even when
+                    // the static fader is zero and no TrackSend exists.
+                    let (_, output_bus, _, sends) = track.routing();
+                    let returns = sends.into_iter().filter_map(|(id, level, _)| {
+                        let automated = !track.is_frozen()
+                            && track
+                                .send_automation
+                                .iter()
+                                .any(|send| send.return_id == id && send.lane.is_active());
+                        (id != 0 && (level > 0.0 || automated)).then_some(id)
+                    });
+                    output_bus
                         .into_iter()
-                        .chain(track.sends.iter().map(|send| send.return_id))
+                        .chain(returns)
                         .map(|next| path(next, tracks, own, memo, depth + 1))
                         .max()
                         .unwrap_or(0)
@@ -1992,6 +2002,30 @@ mod tests {
             240_000,
             "delay then reverb ring in series"
         );
+        assert_eq!(serial_tail_frames(&project.tracks, &own, 200_000), 200_000);
+    }
+
+    #[test]
+    fn plugin_tails_include_active_automation_only_sends() {
+        let mut project = Project::demo_4bar();
+        let source = project.tracks[0].id;
+        let ret = project.add_return_track("Verb").unwrap();
+        let mut lane = daw_core::AutomationLane::default();
+        lane.insert_point(0, 0.5);
+        project
+            .track_mut(source)
+            .unwrap()
+            .send_automation
+            .push(daw_core::SendLane {
+                return_id: ret,
+                lane,
+            });
+        let own = std::collections::HashMap::from([(source, 96_000), (ret, 144_000)]);
+        assert_eq!(serial_tail_frames(&project.tracks, &own, u64::MAX), 144_000);
+        project.track_mut(source).unwrap().send_automation[0]
+            .lane
+            .enabled = true;
+        assert_eq!(serial_tail_frames(&project.tracks, &own, u64::MAX), 240_000);
         assert_eq!(serial_tail_frames(&project.tracks, &own, 200_000), 200_000);
     }
 

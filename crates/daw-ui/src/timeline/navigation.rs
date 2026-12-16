@@ -87,6 +87,7 @@ impl TimelineView {
             if let Some(moved) =
                 clipboard::move_clips(project, &group, ticks, tracks, self.auto_follow)
             {
+                out.sequence_dirty |= self.auto_follow;
                 mark_group_edit(out, &moved);
                 if let Some(&(t, c)) = moved.iter().find(|(_, c)| Some(*c) == *selected_clip) {
                     *selected_track = Some(t);
@@ -107,6 +108,7 @@ impl TimelineView {
                     if self.auto_follow
                         && let Some((_, len)) = clip.bounds(project, target_id)
                     {
+                        out.sequence_dirty = true;
                         project.carry_automation_on_move(
                             track,
                             target_id,

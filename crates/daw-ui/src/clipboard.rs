@@ -5,7 +5,9 @@
 //! OverDAW windows) and to an in-app slot so menu "Paste" works without reading the
 //! OS clipboard (egui only delivers clipboard text through a Ctrl+V `Paste` event).
 
-use daw_core::{AudioClip, Clip, MAX_LOOP_ITERATIONS_PER_CLIP, MidiNote, Project};
+use daw_core::{
+    AudioClip, AutomationLane, Clip, MAX_LOOP_ITERATIONS_PER_CLIP, MidiNote, Project, Track,
+};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +29,108 @@ pub(crate) struct CopiedClip {
     pub track_offset: usize,
     pub start_offset: u64,
     pub data: CopiedClipData,
+    // Optional so a v2 clipboard from an earlier OverDAW still pastes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    automation: Vec<CopiedLane>,
+}
+
+/// Use the plug-in identity, not just its slot: a different insert can use
+/// the same parameter ID. Never create routes or plug-ins from clipboard data.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+enum CopiedTarget {
+    Volume,
+    Pan,
+    Send {
+        return_id: u64,
+    },
+    Plugin {
+        slot: u8,
+        param_id: u32,
+        plugin_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct CopiedLane {
+    target: CopiedTarget,
+    // Points are relative to their clip, not the whole selection.
+    lane: AutomationLane,
+}
+
+impl CopiedTarget {
+    fn destination<'a>(&self, track: &'a mut Track) -> Option<&'a mut AutomationLane> {
+        match self {
+            Self::Volume => Some(&mut track.volume_automation),
+            Self::Pan => Some(&mut track.pan_automation),
+            Self::Send { return_id } => track
+                .send_automation
+                .iter_mut()
+                .find(|send| send.return_id == *return_id)
+                .map(|send| &mut send.lane),
+            Self::Plugin {
+                slot,
+                param_id,
+                plugin_id,
+            } => {
+                if track.plugin_id_at_slot(*slot) != plugin_id.as_deref() {
+                    return None;
+                }
+                let index = track.param_lane_index(*slot, *param_id)?;
+                Some(&mut track.param_automation[index].lane)
+            }
+        }
+    }
+}
+
+impl CopiedClip {
+    pub(crate) fn has_automation(&self) -> bool {
+        !self.automation.is_empty()
+    }
+
+    fn capture_automation(&mut self, track: &Track, start: u64, len: u64) {
+        let span = start..start.saturating_add(len);
+        let mut collect = |target, lane: &AutomationLane| {
+            let points: Vec<_> = lane
+                .points
+                .iter()
+                .copied()
+                .filter(|p| span.contains(&p.tick))
+                .map(|mut p| {
+                    p.tick -= start;
+                    p
+                })
+                .collect();
+            if !points.is_empty() {
+                self.automation.push(CopiedLane {
+                    target,
+                    lane: AutomationLane {
+                        enabled: lane.enabled,
+                        points,
+                    },
+                });
+            }
+        };
+        collect(CopiedTarget::Volume, &track.volume_automation);
+        collect(CopiedTarget::Pan, &track.pan_automation);
+        for send in &track.send_automation {
+            collect(
+                CopiedTarget::Send {
+                    return_id: send.return_id,
+                },
+                &send.lane,
+            );
+        }
+        for param in &track.param_automation {
+            collect(
+                CopiedTarget::Plugin {
+                    slot: param.slot,
+                    param_id: param.param_id,
+                    plugin_id: track.plugin_id_at_slot(param.slot).map(str::to_owned),
+                },
+                &param.lane,
+            );
+        }
+    }
 }
 
 /// Something that can be pasted back into a project.
@@ -68,6 +172,14 @@ impl ClipboardItem {
                 };
                 if looped {
                     *length = (*length).min(cycle.saturating_mul(MAX_LOOP_ITERATIONS_PER_CLIP));
+                }
+                for copied_lane in &mut copied.automation {
+                    copied_lane.lane.points.retain(|p| p.tick < *length);
+                    copied_lane.lane.sanitize(match copied_lane.target {
+                        CopiedTarget::Volume => 0.0..=1.5,
+                        CopiedTarget::Pan => -1.0..=1.0,
+                        _ => 0.0..=1.0,
+                    });
                 }
                 if let CopiedClipData::Audio(clip) = &mut copied.data {
                     if !clip.offset_secs.is_finite() {
@@ -134,9 +246,23 @@ impl ClipboardItem {
                     track_offset: index - top,
                     start_offset: start - first,
                     data,
+                    automation: Vec::new(),
                 })
                 .collect(),
         ))
+    }
+
+    /// Capture the same half-open spans that Delete will remove, before
+    /// changing the project. Duplicate uses its own in-project transfer.
+    pub(crate) fn for_cut(project: &Project, clips: &[ClipRef]) -> Option<Self> {
+        let mut item = Self::from_clips(project, clips)?;
+        if let Self::Clips(entries) = &mut item {
+            for (entry, &(track, clip)) in entries.iter_mut().zip(clips) {
+                let (start, len) = clip.bounds(project, track)?;
+                entry.capture_automation(project.track(track)?, start, len);
+            }
+        }
+        Some(item)
     }
 
     /// Copies `ids` from a MIDI clip, rebased so the earliest note starts at tick 0.
@@ -242,26 +368,53 @@ pub(crate) fn paste_clips(
     track: u64,
     tick: u64,
     clips: &[CopiedClip],
-) -> Vec<ClipRef> {
+) -> Result<Vec<ClipRef>, &'static str> {
     let Some(top) = project.tracks.iter().position(|t| t.id == track) else {
-        return Vec::new();
+        return Err("Select a track before pasting clips");
     };
     if project.tracks[top].is_frozen() {
-        return Vec::new();
+        return Err("Unfreeze the track before pasting clips");
     }
     let last = project.tracks.len() - 1;
-    let mut pasted = Vec::with_capacity(clips.len());
-    let tempo = project.tempo_map();
+    // Validate the whole selection first: a single incompatible send or
+    // parameter must not produce a partial paste or silently lose points.
+    let mut plan = Vec::with_capacity(clips.len());
     for entry in clips {
-        // Return tracks take no clips: use the nearest instrument track instead.
-        let wanted = (top + entry.track_offset).min(last);
+        let wanted = top.saturating_add(entry.track_offset).min(last);
         let Some(index) = (0..=last)
             .filter(|&i| project.tracks[i].accepts_clips())
             .min_by_key(|&i| (i.abs_diff(wanted), i < wanted))
         else {
-            continue;
+            return Err("No track accepts clips");
         };
         let start = tick.saturating_add(entry.start_offset);
+        for copied in &entry.automation {
+            if copied
+                .target
+                .destination(&mut project.tracks[index])
+                .is_none()
+            {
+                return Err(
+                    "Paste needs matching send and plug-in lanes. Paste on the original track or undo Cut.",
+                );
+            }
+        }
+        plan.push((entry, index, start));
+    }
+    let mut pasted = Vec::with_capacity(clips.len());
+    let tempo = project.tempo_map();
+    for (entry, index, start) in plan {
+        for copied in &entry.automation {
+            let lane = copied
+                .target
+                .destination(&mut project.tracks[index])
+                .expect("paste preflight validated the destination lane");
+            lane.enabled |= copied.lane.enabled;
+            for point in &copied.lane.points {
+                let i = lane.insert_point(start.saturating_add(point.tick), point.value);
+                lane.points[i].curve = point.curve;
+            }
+        }
         let selected = match &entry.data {
             CopiedClipData::Midi(source) => {
                 let mut clip = source.clone();
@@ -283,7 +436,7 @@ pub(crate) fn paste_clips(
         };
         pasted.push((project.tracks[index].id, selected));
     }
-    pasted
+    Ok(pasted)
 }
 
 /// Earliest start and latest end of a set of clips.
@@ -325,7 +478,12 @@ pub(crate) fn duplicate_clips(
         .filter_map(|&(track, _)| project.tracks.iter().position(|t| t.id == track))
         .min()
         .map(|index| project.tracks[index].id);
-    let pasted = top.map_or_else(Vec::new, |track| paste_clips(project, track, end, &copied));
+    let Some(track) = top else {
+        return Vec::new();
+    };
+    let Ok(pasted) = paste_clips(project, track, end, &copied) else {
+        return Vec::new();
+    };
     if follow_automation {
         let delta = end as i64 - group_start as i64;
         for (track, start, len) in spans {
@@ -358,7 +516,7 @@ pub(crate) fn delete_clips(
         .count();
     if follow_automation {
         for (track, start, len) in spans {
-            project.remove_automation_in_span(track, start, start + len);
+            project.remove_automation_in_span(track, start, start.saturating_add(len));
         }
     }
     removed
@@ -677,7 +835,7 @@ mod tests {
         else {
             panic!("expected clips");
         };
-        let pasted = paste_clips(&mut project, track, 3_840, &copied);
+        let pasted = paste_clips(&mut project, track, 3_840, &copied).unwrap();
         let [(_, SelectedClip::Midi(copy))] = pasted[..] else {
             panic!("expected one MIDI clip");
         };
@@ -698,7 +856,7 @@ mod tests {
             panic!("expected clips");
         };
         // Pasting with the return selected falls back to the instrument track.
-        let pasted = paste_clips(&mut project, ret, 3_840, &copied);
+        let pasted = paste_clips(&mut project, ret, 3_840, &copied).unwrap();
         assert_eq!(pasted.len(), 1);
         assert_eq!(pasted[0].0, t1);
         assert!(project.track(ret).unwrap().clips.is_empty());
@@ -723,14 +881,14 @@ mod tests {
         let Some(ClipboardItem::Clips(copied)) = ClipboardItem::from_clips(&project, &group) else {
             panic!("expected clips");
         };
-        let pasted = paste_clips(&mut project, t2, 0, &copied);
+        let pasted = paste_clips(&mut project, t2, 0, &copied).unwrap();
         let starts: Vec<_> = pasted
             .iter()
             .map(|&(track, clip)| (track, clip.bounds(&project, track).unwrap().0))
             .collect();
         assert_eq!(starts, vec![(t2, 0), (t3, 1_920)]);
         // Pasting at the last track clamps lower rows onto it.
-        let pasted = paste_clips(&mut project, t3, 0, &copied);
+        let pasted = paste_clips(&mut project, t3, 0, &copied).unwrap();
         assert!(pasted.iter().all(|&(track, _)| track == t3));
 
         // Duplicate shifts the group by its span (7_680 - 1_920 = 5_760).
@@ -759,6 +917,57 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    #[test]
+    fn cut_preserves_compatible_automation_and_rejects_partial_pastes() {
+        let mut project = crate::empty_project();
+        let src = project.tracks[0].id;
+        let dst = project.add_track("Bass").unwrap();
+        let bus = project.add_return_track("Room").unwrap();
+        let first = project.add_clip(src, "Intro", 960, 960).unwrap();
+        let second = project.add_clip(src, "Verse", 2880, 960).unwrap();
+        let group = [
+            (src, SelectedClip::Midi(first)),
+            (src, SelectedClip::Midi(second)),
+        ];
+        for track in [src, dst] {
+            let row = project.track_mut(track).unwrap();
+            row.send_automation.push(daw_core::SendLane {
+                return_id: bus,
+                lane: AutomationLane::default(),
+            });
+            row.clap_effects.push(daw_core::ClapPluginConfig {
+                plugin_id: if track == src { "eq" } else { "delay" }.into(),
+                ..Default::default()
+            });
+            row.param_automation.push(daw_core::ParamLane {
+                slot: 1,
+                param_id: 42,
+                ..Default::default()
+            });
+        }
+        let row = project.track_mut(src).unwrap();
+        row.pan_automation.insert_point(1000, -0.25);
+        row.send_automation[0].lane.insert_point(3000, 0.75);
+        row.param_automation[0].lane.insert_point(3200, 0.5);
+        let item = ClipboardItem::for_cut(&project, &group).unwrap();
+        let Some(ClipboardItem::Clips(clips)) = ClipboardItem::decode(&item.encode()) else {
+            panic!("clipboard did not round trip");
+        };
+        assert_eq!(delete_clips(&mut project, &group, true), 2);
+        let before = project.clone();
+        // Second clip has the wrong plug-in. The first must not paste either.
+        assert!(paste_clips(&mut project, dst, 0, &clips).is_err());
+        assert_eq!(project, before);
+        project.track_mut(dst).unwrap().clap_effects[0].plugin_id = "eq".into();
+        assert_eq!(paste_clips(&mut project, dst, 0, &clips).unwrap().len(), 2);
+        let row = project.track(dst).unwrap();
+        assert_eq!(row.pan_automation.points[0].tick, 40);
+        assert_eq!(row.pan_automation.points[0].value, -0.25);
+        assert_eq!(row.send_automation[0].lane.points[0].tick, 2040);
+        assert_eq!(row.param_automation[0].lane.points[0].tick, 2240);
+        assert!(!row.param_automation[0].lane.enabled);
     }
 
     #[test]

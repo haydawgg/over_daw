@@ -396,14 +396,16 @@ impl DawApp {
             let mut takes = Vec::new();
             for pass in 0..pass_count {
                 let base = pass as u64 * loop_len;
+                let pass_end = base.saturating_add(loop_len);
                 let mut take_notes = Vec::new();
                 for note in &notes {
-                    if note.start_tick < base || note.start_tick >= base + loop_len {
+                    // A sustained note belongs to each pass it intersects.
+                    // Keep both sides of the seam as independently playable notes.
+                    if note.end_tick() <= base || note.start_tick >= pass_end {
                         continue;
                     }
-                    let local_start = note.start_tick - base;
-                    let local_end =
-                        (note.end_tick().min(base + loop_len) - base).max(local_start + 1);
+                    let local_start = note.start_tick.saturating_sub(base);
+                    let local_end = note.end_tick().min(pass_end) - base;
                     let id = if pass == active_pass {
                         match self.project.add_note_with_channel(
                             track_id,
@@ -431,7 +433,7 @@ impl DawApp {
                 }
                 let mut take_controls = Vec::new();
                 for point in &control_events {
-                    if point.tick < base || point.tick >= base + loop_len {
+                    if point.tick < base || point.tick >= pass_end {
                         continue;
                     }
                     let local = point.tick - base;
@@ -482,15 +484,16 @@ impl DawApp {
         let meter = self.project.signature_map();
         let clip_start = meter.floor(start_tick, daw_core::GridDivision::Bar);
         let offset = start_tick - clip_start;
-        let mut max_note_end = rel_end.saturating_add(offset);
+        let mut event_end = 0;
         for note in &mut notes {
             note.start_tick = note.start_tick.saturating_add(offset);
-            max_note_end = max_note_end.max(note.end_tick());
+            event_end = event_end.max(note.end_tick());
         }
         for point in &mut control_events {
             point.tick = point.tick.saturating_add(offset);
-            max_note_end = max_note_end.max(point.tick.saturating_add(1));
+            event_end = event_end.max(point.tick.saturating_add(1));
         }
+        let max_note_end = event_end.max(rel_end.saturating_add(offset));
         let last_tick = clip_start.saturating_add(max_note_end.saturating_sub(1));
         let clip_len = meter
             .next(last_tick, daw_core::GridDivision::Bar)
@@ -510,6 +513,7 @@ impl DawApp {
                 .min()
                 .unwrap_or(0);
             let first_tick = clip_start.saturating_add(first_event);
+            let event_end_tick = clip_start.saturating_add(event_end);
             let existing = self.project.track(track_id).and_then(|track| {
                 track
                     .clips
@@ -518,6 +522,12 @@ impl DawApp {
                         clip.start_tick <= first_tick
                             && clip.start_tick < take_end
                             && clip.start_tick.saturating_add(clip.length_ticks) > clip_start
+                            // Later repetitions are playback copies. Keep the
+                            // whole take linear rather than hiding notes or
+                            // controllers beyond the editable source cycle.
+                            && (!clip.looped
+                                || event_end_tick
+                                    <= clip.start_tick.saturating_add(clip.loop_cycle_ticks()))
                     })
                     .min_by_key(|clip| clip.start_tick)
                     .map(|clip| {
