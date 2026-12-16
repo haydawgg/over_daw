@@ -493,6 +493,38 @@ impl TrackMixer {
                 return None;
             }
         }
+        if pass == 0
+            && !hears_input
+            && chunk.max_latency == 0
+            && !chunk.audio_ctx.is_some_and(|ctx| ctx.playing)
+            && !self.stem_taps_active()
+            && !self.clap_rack.has_any_plugin(track_id)
+        {
+            let send_targets = self.send_targets(slot_index, false);
+            let frames = chunk.frames;
+            let slot = &mut self.channels[slot_index];
+            // Stopped, with no plug-ins, no input, no voices and a silent
+            // filter, the track can only render zeros: settle its smoothers
+            // where rendering would have taken them and skip the work.
+            if slot.synth.active_voice_count() == 0 && slot.filter.is_silent() {
+                // Advances the idle synth's sustain smoother; writes nothing.
+                slot.synth
+                    .render_add(&mut self.scratch_l, &mut self.scratch_r, frames);
+                slot.filter.settle();
+                slot.current_gain_l = target_gl;
+                slot.current_gain_r = target_gr;
+                slot.current_gate = target_gate;
+                slot.util_trim_current = slot.util_trim_target;
+                slot.util_phase_current = slot.util_phase_target;
+                slot.util_width_current = slot.util_width_target;
+                for (current, &(index, level, _)) in slot.send_current.iter_mut().zip(&send_targets)
+                {
+                    *current = if index == usize::MAX { 0.0 } else { level };
+                }
+                slot.reset_delays();
+                return None;
+            }
+        }
 
         Some(SlotPlan {
             track_id,
