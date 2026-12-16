@@ -75,7 +75,12 @@ impl DawApp {
         } else {
             Vec::new()
         };
-        if routes.is_empty() && !self.recording.input_testing && !self.is_recording_audio() {
+        let panel = self.recording.panel_meter.take();
+        if panel.is_none()
+            && routes.is_empty()
+            && !self.recording.input_testing
+            && !self.is_recording_audio()
+        {
             self.close_live_input();
             return;
         }
@@ -104,6 +109,7 @@ impl DawApp {
                 .as_ref()
                 .and_then(|s| s.audio.as_ref())
                 .map(|take| take.map)
+                .or(panel)
                 .or_else(|| routes.first().map(|(_, map)| *map))
                 .unwrap_or(self.recording.input_channel_map);
             input.set_channel_map(meter);

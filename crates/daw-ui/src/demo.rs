@@ -36,7 +36,7 @@ impl Starter {
         match self {
             Self::Beat => "92 BPM · 4 bars looped",
             Self::Song => "120 BPM · Intro, Verse, Chorus",
-            Self::Record => "Armed on inputs 1–2",
+            Self::Record => "Armed on configured input",
         }
     }
 
@@ -49,7 +49,7 @@ impl Starter {
                 "Chords on keys, a drum beat from the verse, and empty bass and lead tracks, with section markers laid out."
             }
             Self::Record => {
-                "An armed audio track on your first input pair. Check the level, then press R to record."
+                "An armed audio track on your configured input. Check the level, then press R to record."
             }
         }
     }

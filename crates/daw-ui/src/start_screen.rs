@@ -172,108 +172,113 @@ impl DawApp {
                 });
             });
             ui.add_space(18.0);
-            let side = if width >= 820.0 { 280.0 } else { 0.0 };
-            let gap = 14.0;
-            let grid_w = width - side - if side > 0.0 { 24.0 } else { 0.0 };
-            let card_size = vec2((grid_w - gap) / 2.0, 212.0);
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(grid_w);
-                    let mut cards: Vec<Option<Starter>> =
-                        Starter::ALL.into_iter().map(Some).collect();
-                    cards.push(None);
-                    for row in cards.chunks(2) {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            for starter in row {
-                                let (title, detail, summary) = match starter {
-                                    Some(s) => (s.title(), s.detail(), s.summary()),
-                                    None => (
-                                        "Empty project",
-                                        "120 BPM · 4/4",
-                                        "One instrument track and nothing else.",
-                                    ),
-                                };
-                                let resp = card(
-                                    ui,
-                                    card_size,
-                                    title,
-                                    detail,
-                                    summary,
-                                    &lanes(*starter),
-                                );
-                                if resp.clicked() {
-                                    choice = Some(match starter {
-                                        Some(s) => Choice::Starter(*s),
-                                        None => Choice::Empty,
-                                    });
-                                }
-                            }
-                        });
-                        ui.add_space(gap);
-                    }
-                });
-                if side > 0.0 {
-                    ui.add_space(24.0 - ui.spacing().item_spacing.x);
-                    ui.vertical(|ui| {
-                        ui.set_width(side);
-                        ui.horizontal(|ui| {
-                            ui.label(theme::micro_heading("Recent"));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.add(theme::Button::new("Open…").small()).clicked() {
-                                        choice = Some(Choice::Open);
+            egui::ScrollArea::vertical()
+                .max_height((screen.height() - 165.).max(100.))
+                .show(ui, |ui| {
+                    let width = ui.available_width().min(width);
+                    let side = if width >= 820.0 { 280.0 } else { 0.0 };
+                    let gap = 14.0;
+                    let grid_w = width - side - if side > 0.0 { 24.0 } else { 0.0 };
+                    let card_size = vec2((grid_w - gap) / 2.0, 212.0);
+                    ui.horizontal_top(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(grid_w);
+                            let mut cards: Vec<Option<Starter>> =
+                                Starter::ALL.into_iter().map(Some).collect();
+                            cards.push(None);
+                            for row in cards.chunks(2) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    for starter in row {
+                                        let (title, detail, summary) = match starter {
+                                            Some(s) => (s.title(), s.detail(), s.summary()),
+                                            None => (
+                                                "Empty project",
+                                                "120 BPM · 4/4",
+                                                "One instrument track and nothing else.",
+                                            ),
+                                        };
+                                        let resp = card(
+                                            ui,
+                                            card_size,
+                                            title,
+                                            detail,
+                                            summary,
+                                            &lanes(*starter),
+                                        );
+                                        if resp.clicked() {
+                                            choice = Some(match starter {
+                                                Some(s) => Choice::Starter(*s),
+                                                None => Choice::Empty,
+                                            });
+                                        }
                                     }
-                                },
-                            );
-                        });
-                        ui.add_space(6.0);
-                        if recent.is_empty() {
-                            ui.label(
-                                egui::RichText::new(
-                                    "Projects you open or save will appear here.",
-                                )
-                                .color(palette::TEXT_MUTED),
-                            );
-                        }
-                        for path in &recent {
-                            let name = path
-                                .file_stem()
-                                .map_or_else(|| path.display().to_string(), |s| {
-                                    s.to_string_lossy().into_owned()
                                 });
-                            let folder = path
-                                .parent()
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_default();
-                            let resp = ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(&name).strong().color(palette::TEXT),
-                                    )
-                                    .frame(false)
-                                    .truncate(),
-                                )
-                                .on_hover_text(path.display().to_string());
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(folder)
-                                        .size(11.0)
-                                        .color(palette::TEXT_FAINT),
-                                )
-                                .truncate(),
-                            );
-                            ui.add_space(6.0);
-                            if resp.clicked() {
-                                choice = Some(Choice::Recent(path.clone()));
+                                ui.add_space(gap);
                             }
+                        });
+                        if side > 0.0 {
+                            ui.add_space(24.0 - ui.spacing().item_spacing.x);
+                            ui.vertical(|ui| {
+                                ui.set_width(side);
+                                ui.horizontal(|ui| {
+                                    ui.label(theme::micro_heading("Recent"));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.add(theme::Button::new("Open…").small()).clicked() {
+                                                choice = Some(Choice::Open);
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                if recent.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Projects you open or save will appear here.",
+                                        )
+                                        .color(palette::TEXT_MUTED),
+                                    );
+                                }
+                                for path in &recent {
+                                    let name = path
+                                        .file_stem()
+                                        .map_or_else(|| path.display().to_string(), |s| {
+                                            s.to_string_lossy().into_owned()
+                                        });
+                                    let folder = path
+                                        .parent()
+                                        .map(|p| p.display().to_string())
+                                        .unwrap_or_default();
+                                    let resp = ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(&name).strong().color(palette::TEXT),
+                                            )
+                                            .frame(false)
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(path.display().to_string());
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(folder)
+                                                .size(11.0)
+                                                .color(palette::TEXT_FAINT),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add_space(6.0);
+                                    if resp.clicked() {
+                                        choice = Some(Choice::Recent(path.clone()));
+                                    }
+                                }
+                            });
                         }
                     });
-                }
-            });
+                });
             ui.separator();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new("New here?").color(palette::TEXT_MUTED));
                 if ui.link("Open the demo song").clicked() {
                     choice = Some(Choice::Demo);
@@ -367,6 +372,49 @@ mod tests {
         assert!(!app.start_screen_visible());
     }
 
+    #[test]
+    fn compact_starter_header_and_footer_are_in_bounds() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = DawApp::new();
+        app.layout.show_start = true;
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(960., 540.));
+        let mut visible = Vec::new();
+        for _ in 0..4 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| app.draw_start_screen(ui.ctx(), 0.),
+            );
+            out.textures_delta.clear();
+            visible = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t)
+                        if screen
+                            .intersect(s.clip_rect)
+                            .contains_rect(t.visual_bounding_rect()) =>
+                    {
+                        Some(t.galley.text().to_owned())
+                    }
+                    _ => None,
+                })
+                .collect();
+        }
+        for title in [
+            "What are you making?",
+            "Open the demo song",
+            "Show at launch",
+        ] {
+            assert!(
+                visible.iter().any(|v| v == title),
+                "missing {title}: {visible:?}"
+            );
+        }
+    }
     #[test]
     fn start_screen_draws_every_starting_point() {
         let ctx = egui::Context::default();

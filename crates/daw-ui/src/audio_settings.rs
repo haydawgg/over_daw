@@ -659,20 +659,42 @@ impl DawApp {
                             self.midi_choices(ui, &mut d, now);
                         } else {
                             if first {
-                                ui.weak(
-                                    "Choose your devices, apply changes, then test the output.",
-                                );
+                                ui.weak("Test the active output or choose another device below.");
                             }
                             self.live_output(ui, &mut d, now, locked);
                             ui.add_space(4.);
-                            if ui.available_width() >= 620. {
-                                ui.columns(2, |columns| {
-                                    self.output_choices(&mut columns[0], &mut d);
-                                    self.input_choices(&mut columns[1], &mut d, locked);
-                                });
+                            if first {
+                                device_picker(
+                                    ui,
+                                    "Output",
+                                    &mut d.choices.output.device,
+                                    &d.outputs,
+                                );
+                            }
+                            if first {
+                                ui.checkbox(
+                                    &mut d.choices.output.safe_mode,
+                                    "Safe mode (skip third-party plug-ins)",
+                                );
+                            }
+                            let mut devices = |ui: &mut egui::Ui| {
+                                if ui.available_width() >= 620. {
+                                    ui.columns(2, |columns| {
+                                        self.output_choices(&mut columns[0], &mut d);
+                                        self.input_choices(&mut columns[1], &mut d, locked);
+                                    });
+                                } else {
+                                    self.output_choices(ui, &mut d);
+                                    self.input_choices(ui, &mut d, locked);
+                                }
+                            };
+                            if first {
+                                ui.collapsing(
+                                    "Advanced · backend, buffer, input and calibration",
+                                    devices,
+                                );
                             } else {
-                                self.output_choices(ui, &mut d);
-                                self.input_choices(ui, &mut d, locked);
+                                devices(ui);
                             }
                         }
                         if let Some(note) = &self.audio.backend_note {
@@ -687,19 +709,20 @@ impl DawApp {
                     let can_apply = !locked && (first || changed || self.audio.host.is_none());
                     // First launch with a working device: the main action is to
                     // accept what was found, not to "apply" an unchanged form.
-                    let apply_label = if first && !changed && self.audio.host.is_some() {
-                        "Use These Settings"
-                    } else {
-                        "Apply"
-                    };
+                    let apply_label = if first { "Continue" } else { "Apply" };
                     if ui
                         .add_enabled(can_apply, theme::Button::primary(apply_label))
                         .clicked()
                     {
                         apply = true;
                     }
-                    let label = if changed || first { "Cancel" } else { "Done" };
+                    let label = if first || changed { "Cancel" } else { "Done" };
                     if ui.button(label).clicked() {
+                        close = true;
+                    }
+                    if first && self.audio.host.is_none() && ui.button("Work offline").clicked() {
+                        self.audio.setup_complete = true;
+                        self.save_settings();
                         close = true;
                     }
                     let reconnect_button = egui::Button::new("Reconnect");
@@ -724,6 +747,7 @@ impl DawApp {
                 if let Some(err) = &d.message {
                     self.set_status(err.clone(), true, now);
                 } else {
+                    close |= first && apply;
                     self.save_settings();
                 }
             }
@@ -770,7 +794,7 @@ impl DawApp {
                         egui::Button::new(if d.tone_until.is_some() {
                             "Stop tone"
                         } else {
-                            "Test tone"
+                            "Play test sound"
                         }),
                     )
                     .on_hover_text("Play one second of 440 Hz through the active output")
@@ -854,7 +878,9 @@ impl DawApp {
                 d.rescan(self);
             }
             let output = &mut d.choices.output;
-            device_picker(ui, "Output", &mut output.device, &d.outputs);
+            if self.audio.setup_complete {
+                device_picker(ui, "Output", &mut output.device, &d.outputs);
+            }
             let id = output.host(&self.audio.available_hosts).ok().flatten();
             if !self
                 .audio
@@ -893,12 +919,14 @@ impl DawApp {
                 std::iter::once((None, "Driver default".into())).chain(sizes),
                 buffer.as_deref(),
             );
-            // One line, so the explanation is never clipped below the panel.
-            ui.checkbox(
-                &mut output.safe_mode,
-                "Safe mode (skip third-party plug-ins)",
-            )
-            .on_hover_text("Skip third-party plug-ins during live playback.");
+            if self.audio.setup_complete {
+                // One line, so the explanation is never clipped below the panel.
+                ui.checkbox(
+                    &mut output.safe_mode,
+                    "Safe mode (skip third-party plug-ins)",
+                )
+                .on_hover_text("Skip third-party plug-ins during live playback.");
+            }
         });
     }
 
