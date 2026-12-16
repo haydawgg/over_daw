@@ -3,9 +3,10 @@
 use super::*;
 use crate::theme::{palette, role};
 use daw_core::steps::{Hit, MAX_CHAIN, PITCHES, Pattern, TICKS};
-use egui::{Rect, Sense, pos2, vec2};
+use egui::{Key, Rect, Sense, pos2, vec2};
 
 const BANKS: [(u8, &str); 4] = [(0, "A"), (1, "B"), (2, "C"), (3, "D")];
+const GRID_KEYS: &str = "Arrows move · Enter toggles · Shift+Enter fills every fourth step on this page\nShift+Left/Right jumps four steps · Shift+Up/Down adjusts velocity · Tab leaves the grid";
 
 // A shortened pattern can still contain hidden hits. Never overwrite those.
 fn free_bank(p: &Pattern) -> Option<u8> {
@@ -35,10 +36,11 @@ pub(super) struct StepEditor {
     bank: u8,
     page: u8,
     paint: Option<(bool, u8, u8)>,
+    reveal_cursor: bool,
     expanded: bool,
     // Compare before re-rendering. A dense 16-slot chain can contain 65,536 notes.
     verified: Option<daw_core::Clip>,
-    /// Pads changed by the pointer recently, for their pop or fade.
+    /// Pads changed recently, for their pop or fade.
     pops: Vec<PadPop>,
     /// The step the playhead entered last, and when, for the trigger flash.
     beat: Option<(u8, f64)>,
@@ -276,12 +278,29 @@ impl DawApp {
             {
                 view.bank = bank;
             }
+            // Use spare header space, never take a row away from the pads.
+            for (key, action) in [
+                ("Arrows", "Move"),
+                ("Enter", "Toggle"),
+                ("Shift + ← →", "Jump 4"),
+                ("Shift + ↑ ↓", "Velocity"),
+            ] {
+                if ui.available_size_before_wrap().x < 150. {
+                    break;
+                }
+                theme::keycap(ui, key);
+                theme::caption(ui, action);
+            }
         });
         let (convert, loop_clicked) = view.toolbar(ui, p, play, loop_active);
+        view.keyboard(ui, p);
         view.inspector(ui, p, &labels, edits);
         egui::ScrollArea::vertical()
             .id_salt(("steps", tid, cid))
             .show(ui, |ui| view.grid(ui, p, &labels, play, edits));
+        if ui.memory(|m| m.has_focus(view.grid_id())) {
+            self.focus.editor = EditorFocus::PianoRoll;
+        }
         let follow_length = loop_active && p.duration() != source.duration() && !clip.looped;
         let changed = *p != **source;
         if convert {
@@ -450,8 +469,137 @@ impl StepEditor {
         }
     }
 
+    fn grid_id(&self) -> egui::Id {
+        egui::Id::NULL.with(("step grid", self.clip))
+    }
+
+    fn focus_key_available(ctx: &egui::Context) -> bool {
+        let map = crate::shortcuts::Keymap::get(ctx);
+        !CommandId::ALL
+            .iter()
+            .any(|&id| map.matches(id, Key::F7, egui::Modifiers::NONE))
+    }
+
+    // Pointer, keyboard and beat fill share the same non-destructive write and animation.
+    fn paint_pad(&mut self, p: &mut Pattern, lane: u8, step: u8, on: bool, now: f64) {
+        let bank = self.bank;
+        if on == p.hit(bank, lane, step).is_some() {
+            return;
+        }
+        p.set(bank, lane, step, on.then(Hit::default));
+        self.pops
+            .retain(|q| !(q.bank == bank && q.lane == lane && q.step == step));
+        self.pops.push(PadPop {
+            bank,
+            lane,
+            step,
+            on,
+            at: now,
+        });
+    }
+
+    // Stay on this 16-step page. Starting on step 3 gives 3, 7, 11, 15.
+    fn fill_steps(&self) -> [u8; 4] {
+        [0, 4, 8, 12].map(|offset| self.page * 16 + self.step % 4 + offset)
+    }
+
+    fn fill(&mut self, p: &mut Pattern, now: f64) {
+        for step in self.fill_steps() {
+            self.paint_pad(p, self.lane, step, true, now);
+        }
+    }
+
+    fn toggle(&mut self, p: &mut Pattern, now: f64) {
+        let on = p.hit(self.bank, self.lane, self.step).is_none();
+        self.paint_pad(p, self.lane, self.step, on, now);
+    }
+
+    fn keyboard(&mut self, ui: &egui::Ui, p: &mut Pattern) {
+        if !ui.is_enabled()
+            || !modal_focus::shortcuts_allowed(ui.ctx())
+            || self.paint.is_some()
+            || ui.input(|i| i.pointer.any_down())
+        {
+            return;
+        }
+        let id = self.grid_id();
+        let activate =
+            ui.input(|i| i.has_accesskit_action_request(id, egui::accesskit::Action::Click));
+        if activate
+            || (ui.input(|i| i.key_pressed(Key::F7) && !i.modifiers.any())
+                && Self::focus_key_available(ui.ctx()))
+        {
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+        if !ui.memory(|m| m.has_focus(id)) {
+            return;
+        }
+        // Match in event order, so a fast move and hit in the same frame edits
+        // the new pad. Space stays with the transport, Tab leaves the whole grid.
+        let mut handled = activate;
+        ui.input_mut(|input| {
+            let now = input.time;
+            if activate {
+                self.toggle(p, now);
+            }
+            input.events.retain(|event| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                if modifiers.any() && !modifiers.shift_only() {
+                    return true;
+                }
+                let shift = modifiers.shift;
+                match key {
+                    Key::ArrowLeft | Key::ArrowRight => {
+                        let n = if shift { 4 } else { 1 };
+                        self.step = if *key == Key::ArrowLeft {
+                            self.step.saturating_sub(n)
+                        } else {
+                            (self.step + n).min(p.length - 1)
+                        };
+                        self.page = self.step / 16;
+                    }
+                    Key::ArrowUp | Key::ArrowDown if shift => {
+                        if !repeat && let Some(mut h) = p.hit(self.bank, self.lane, self.step) {
+                            let delta = if *key == Key::ArrowUp { 8 } else { -8 };
+                            h.velocity = h.velocity.saturating_add_signed(delta).clamp(1, 127);
+                            p.set(self.bank, self.lane, self.step, Some(h));
+                        }
+                    }
+                    Key::ArrowUp => self.lane = self.lane.saturating_sub(1),
+                    Key::ArrowDown => self.lane = (self.lane + 1).min(15),
+                    Key::Enter => {
+                        if !repeat && !activate {
+                            if shift {
+                                self.fill(p, now);
+                            } else {
+                                self.toggle(p, now);
+                            }
+                        }
+                    }
+                    _ => return true,
+                }
+                handled = true;
+                false
+            });
+        });
+        if handled {
+            // egui queued directional focus travel before App::ui.
+            ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+            self.reveal_cursor = true;
+        }
+    }
+
     fn inspector(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         p: &mut Pattern,
         labels: &[String; 16],
@@ -471,6 +619,11 @@ impl StepEditor {
                 .truncate(),
             );
             let hit = p.hit(self.bank, self.lane, self.step);
+            if hit.is_some() {
+                theme::badge(ui, "Hit", role::ACCENT);
+            } else {
+                theme::badge(ui, "Rest", palette::TEXT_FAINT);
+            }
             let mut h = hit.unwrap_or_default();
             let mut control =
                 |ui: &mut egui::Ui, label: &str, value: &mut u8, range, suffix: &str| {
@@ -497,6 +650,27 @@ impl StepEditor {
                 0..=75,
                 "%",
             );
+            let slots = self.fill_steps();
+            let vacant = slots.iter().any(|&step| p.hit(self.bank, self.lane, step).is_none());
+            let [a, b, c, d] = slots.map(|s| s + 1);
+            let room = ui.available_size_before_wrap().x;
+            let mut button = egui::Button::new(if room < 95. { "Fill" } else { "Fill every 4" });
+            if room >= 190. {
+                button = button.shortcut_text("Shift+Enter");
+            }
+            if ui.add_enabled(vacant, button)
+                .on_hover_text(format!(
+                    "Fill {} steps {a}, {b}, {c}, {d} on this page. Keeps existing hits.\nShift+Enter in the grid",
+                    labels[self.lane as usize]
+                ))
+                .on_disabled_hover_text("Those four steps already have hits")
+                .clicked()
+            {
+                self.fill(p, ui.input(|i| i.time));
+            }
+            if ui.available_size_before_wrap().x >= 150. {
+                theme::caption(ui, &format!("Steps {a} · {b} · {c} · {d}"));
+            }
         });
     }
 
@@ -512,8 +686,11 @@ impl StepEditor {
         let gutter = (width * 0.17).clamp(78., 126.);
         let dx = (width - gutter) / 16.;
         let dy = 28.;
-        let (rect, r) =
-            ui.allocate_exact_size(vec2(width, 22. + dy * 16.), Sense::click_and_drag());
+        let (_, rect) = ui.allocate_space(vec2(width, 22. + dy * 16.));
+        let r = ui.interact(rect, self.grid_id(), Sense::click_and_drag());
+        if r.is_pointer_button_down_on() || r.secondary_clicked() {
+            r.request_focus();
+        }
         let origin = rect.min + vec2(gutter, 22.);
         let first = self.page * 16;
         let current = play
@@ -547,20 +724,7 @@ impl StepEditor {
                         let from = if prev_lane == lane { prev_step } else { step };
                         let now = ui.input(|i| i.time);
                         for col in from.min(step)..=from.max(step) {
-                            if on != p.hit(self.bank, lane, col).is_some() {
-                                p.set(self.bank, lane, col, on.then(Hit::default));
-                                let bank = self.bank;
-                                self.pops.retain(|q| {
-                                    !(q.bank == bank && q.lane == lane && q.step == col)
-                                });
-                                self.pops.push(PadPop {
-                                    bank,
-                                    lane,
-                                    step: col,
-                                    on,
-                                    at: now,
-                                });
-                            }
+                            self.paint_pad(p, lane, col, on, now);
                         }
                         self.paint = Some((on, lane, step));
                     }
@@ -571,6 +735,58 @@ impl StepEditor {
             self.paint = None;
         }
         edits.gesture |= self.paint.is_some();
+        let focused = r.has_focus() && modal_focus::shortcuts_allowed(ui.ctx());
+        let cursor = Rect::from_min_size(
+            origin + vec2((self.step - first) as f32 * dx, self.lane as f32 * dy),
+            vec2(dx, dy),
+        );
+        if (std::mem::take(&mut self.reveal_cursor) || r.gained_focus())
+            && focused
+            && !r.is_pointer_button_down_on()
+        {
+            ui.scroll_to_rect(cursor, None);
+        }
+        // One focus stop, not 256. The accessible toggle follows the edit
+        // cursor, never the moving playhead, so playback won't chatter.
+        r.widget_info(|| {
+            let hit = p.hit(self.bank, self.lane, self.step);
+            let state = hit.map_or_else(
+                || "off".to_owned(),
+                |h| {
+                    format!(
+                        "on, velocity {}, chance {}%, repeats {}{}",
+                        h.velocity,
+                        h.chance,
+                        h.repeats,
+                        if h.accent { ", accent" } else { "" }
+                    )
+                },
+            );
+            egui::WidgetInfo::selected(
+                egui::Role::Button,
+                r.enabled(),
+                hit.is_some(),
+                format!(
+                    "{}, step {} of {}, {state}, bank {}",
+                    labels[self.lane as usize],
+                    self.step + 1,
+                    p.length,
+                    BANKS[self.bank as usize].1
+                ),
+            )
+        });
+        ui.ctx().accesskit_node_builder(r.id, |node| {
+            node.set_description(GRID_KEYS);
+            if focused {
+                node.set_live(egui::accesskit::Live::Polite);
+                node.set_bounds(egui::accesskit::Rect {
+                    x0: cursor.left().into(),
+                    y0: cursor.top().into(),
+                    x1: cursor.right().into(),
+                    y1: cursor.bottom().into(),
+                });
+            }
+        });
         let now = ui.input(|i| i.time);
         self.pops
             .retain(|q| now - q.at < f64::from(POP_SECONDS.max(ERASE_SECONDS)));
@@ -586,9 +802,47 @@ impl StepEditor {
         });
         let mut ripples = Vec::new();
         let painter = ui.painter();
+        let heading = Rect::from_min_size(rect.min, vec2(gutter - 5., 20.));
+        let caption = if focused {
+            "Grid active"
+        } else if Self::focus_key_available(ui.ctx()) {
+            "F7  ·  Grid"
+        } else {
+            "Tab to grid"
+        };
+        painter.rect_filled(
+            heading,
+            4.,
+            if focused {
+                role::PRIMARY_CONTAINER
+            } else {
+                palette::BG2
+            },
+        );
+        painter.text(
+            heading.center(),
+            egui::Align2::CENTER_CENTER,
+            caption,
+            egui::FontId::proportional(12.),
+            if focused {
+                role::ON_PRIMARY_CONTAINER
+            } else {
+                palette::TEXT_MUTED
+            },
+        );
         for col in 0..16u8 {
             let step = first + col;
-            let color = if current == Some(step) {
+            let selected = self.step == step && focused;
+            if selected {
+                painter.rect_filled(
+                    Rect::from_min_size(pos2(cursor.left() + 2., rect.top()), vec2(dx - 4., 20.)),
+                    4.,
+                    role::FOCUS,
+                );
+            }
+            let color = if selected {
+                palette::TEXT_ON_LIGHT
+            } else if current == Some(step) {
                 role::PLAYHEAD
             } else if col % 4 == 0 {
                 palette::TEXT
@@ -611,7 +865,18 @@ impl StepEditor {
             }
             let tint = [role::ACCENT, role::AUTO_PARAM, role::PLAY, role::SOLO][lane as usize % 4];
             if self.lane == lane {
-                painter.rect_filled(row, 4., tint.gamma_multiply(0.12));
+                painter.rect_filled(
+                    row,
+                    4.,
+                    tint.gamma_multiply(if focused { 0.20 } else { 0.12 }),
+                );
+                if focused {
+                    painter.rect_filled(
+                        Rect::from_min_size(row.min + vec2(0., 3.), vec2(3., dy - 6.)),
+                        2.,
+                        tint,
+                    );
+                }
             }
             let label = Rect::from_min_size(row.min, vec2(gutter - 3., dy));
             painter
@@ -635,6 +900,11 @@ impl StepEditor {
                     palette::BG3
                 } else {
                     palette::BG2
+                };
+                let base = if focused && self.step == step {
+                    theme::mix(base, role::FOCUS, 0.16)
+                } else {
+                    base
                 };
                 painter.rect_filled(pad, 4., base);
                 let pop = self
@@ -711,6 +981,20 @@ impl StepEditor {
                     }
                 }
                 let selected = self.lane == lane && self.step == step;
+                if selected && focused {
+                    painter.rect_stroke(
+                        pad.expand(1.5),
+                        5.,
+                        egui::Stroke::new(1.5, role::FOCUS),
+                        egui::StrokeKind::Outside,
+                    );
+                    painter.rect_stroke(
+                        pad,
+                        4.,
+                        egui::Stroke::new(1.5, palette::BG0),
+                        egui::StrokeKind::Outside,
+                    );
+                }
                 if selected
                     || current == Some(step)
                     || r.hover_pos().is_some_and(|pos| pad.contains(pos))
@@ -735,9 +1019,10 @@ impl StepEditor {
         for (pad, tint, t) in ripples {
             crate::motion::paint_ripple(painter, pad, 4.0, 6.0, tint, t);
         }
-        r.on_hover_text(
-            "Drag to paint or erase · right-click to select a step without changing it",
-        );
+        r.on_hover_ui(|ui| {
+            ui.label("Drag to paint or erase · right-click to select a step without changing it");
+            ui.label(GRID_KEYS);
+        });
     }
 }
 
@@ -874,6 +1159,130 @@ mod tests {
         assert_eq!(app.project.clip(track, clip).unwrap(), &edited);
         app.perform_undo(0.);
         assert_eq!(app.project.clip(track, clip).unwrap(), &original);
+    }
+
+    #[test]
+    fn keyboard_authors_a_beat_across_pages_and_undo_keeps_the_cursor() {
+        use egui::{Event, Modifiers as M, accesskit};
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        ctx.enable_accesskit();
+        let mut app = DawApp::new();
+        app.apply_capture_scenario(crate::capture::Scenario::Steps);
+        let (t, c) = app.pattern_target().unwrap();
+        let mut p = Pattern::default();
+        p.length = 32;
+        p.solo = 1;
+        // The existing accented hit is not replaced by a fill.
+        p.set(
+            1,
+            0,
+            24,
+            Some(Hit {
+                velocity: 63,
+                accent: true,
+                ..Default::default()
+            }),
+        );
+        assert!(app.project.update_pattern(t, c, p.clone()));
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut draw = |app: &mut DawApp, events| {
+            let raw = egui::RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280., 800.))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, &mut frame));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.unwrap()
+        };
+        let key = |key, modifiers| {
+            [true, false]
+                .map(|pressed| Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                })
+                .to_vec()
+        };
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![]);
+        let id = app.step_editor.grid_id().accesskit_id();
+        let history = app.undo.history.undo_len();
+        assert_eq!(draw(&mut app, key(Key::F7, M::NONE)).focus, id);
+        for _ in 0..4 {
+            assert_eq!(draw(&mut app, key(Key::ArrowRight, M::SHIFT)).focus, id);
+        }
+        assert_eq!(app.undo.history.undo_len(), history);
+        let tree = draw(&mut app, key(Key::Enter, M::SHIFT));
+        let node = &tree.nodes.iter().find(|(node, _)| *node == id).unwrap().1;
+        assert_eq!(node.toggled(), Some(accesskit::Toggled::True));
+        assert_eq!(node.live(), Some(accesskit::Live::Polite));
+        assert!(
+            node.label()
+                .unwrap()
+                .contains("Kick, step 17 of 32, on, velocity 96")
+        );
+        let mut filled = p.clone();
+        for step in [16, 20, 28] {
+            filled.set(1, 0, step, Some(Hit::default()));
+        }
+        let clip = |app: &DawApp| app.project.clip(t, c).unwrap().clone();
+        assert_eq!(clip(&app).pattern.as_deref(), Some(&filled));
+        assert_eq!(clip(&app).notes.len(), 4);
+        assert!(clip(&app).pattern_in_sync());
+        draw(&mut app, key(Key::Enter, M::SHIFT));
+        assert_eq!(app.undo.history.undo_len(), history + 1, "idempotent fill");
+        assert_eq!(draw(&mut app, key(Key::Z, M::COMMAND)).focus, id);
+        assert_eq!(clip(&app).pattern.as_deref(), Some(&p));
+        let v = &app.step_editor;
+        assert_eq!((v.bank, v.page, v.step), (1, 1, 16));
+
+        let mut fast = key(Key::ArrowDown, M::NONE);
+        fast.extend(key(Key::ArrowRight, M::NONE));
+        fast.extend(key(Key::Enter, M::NONE));
+        draw(&mut app, fast);
+        draw(&mut app, key(Key::ArrowUp, M::SHIFT));
+        assert_eq!(
+            clip(&app).pattern.unwrap().hit(1, 1, 17).unwrap().velocity,
+            104
+        );
+        // An assistive technology can operate the same toggle without pointer coordinates.
+        let tree = draw(
+            &mut app,
+            vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: id,
+                action: accesskit::Action::Click,
+                data: None,
+            })],
+        );
+        let node = &tree.nodes.iter().find(|(node, _)| *node == id).unwrap().1;
+        assert!(node.label().unwrap().contains("Snare, step 18 of 32, off"));
+        assert_eq!(clip(&app).pattern.as_deref(), Some(&p));
+        assert!(!app.project.transport.playing);
+        app.project.transport.playing = true;
+        draw(&mut app, key(Key::ArrowLeft, M::NONE));
+        assert!(app.project.transport.playing);
+        assert_eq!(app.step_editor.beat.map(|b| b.0), Some(0));
+        assert_eq!(app.step_editor.step, 16);
+        let mut held = key(Key::Enter, M::NONE);
+        held.pop(); // no release: the next press is a repeat
+        draw(&mut app, held);
+        let once = clip(&app);
+        assert!(once.pattern.as_ref().unwrap().hit(1, 1, 16).is_some());
+        draw(&mut app, key(Key::Enter, M::NONE));
+        assert_eq!(clip(&app), once, "ignore key repeat");
+        draw(&mut app, key(Key::Enter, M::NONE));
+        assert_eq!(clip(&app).pattern.as_deref(), Some(&p));
+        assert_ne!(draw(&mut app, key(Key::Tab, M::NONE)).focus, id);
+        app.layout.show_audio_settings = true;
+        draw(&mut app, key(Key::F7, M::NONE));
+        draw(&mut app, key(Key::Enter, M::NONE));
+        assert_eq!(clip(&app).pattern.as_deref(), Some(&p), "dialog owns keys");
     }
 
     #[test]
