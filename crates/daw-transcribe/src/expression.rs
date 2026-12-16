@@ -173,7 +173,7 @@ fn crepe(audio: &AudioBuffer, cancel: &AtomicBool) -> Result<Vec<Option<f32>>> {
                     .iter()
                     .enumerate()
                     .max_by(|a, b| a.1.total_cmp(b.1))
-                    .unwrap();
+                    .expect("a CREPE row has 360 bins");
                 result.push((peak >= 0.35).then(|| {
                     let bins = k.saturating_sub(4)..(k + 5).min(360);
                     let bin = bins.clone().map(|j| j as f32 * row[j]).sum::<f32>()

@@ -33,8 +33,8 @@ Select a note and use **Lock** to protect it during this edit session. Adjust **
 Run from the repository root.
 
 ```sh
-cargo test -p daw-engine --test transcription_accuracy -- --nocapture
-cargo test -p daw-engine --lib audio_to_midi
+cargo test -p daw-transcribe --test transcription_accuracy -- --nocapture
+cargo test -p daw-transcribe --lib
 cargo test -p daw-ui audio_to_midi
 cargo test -p daw-ui captured_groove
 python scripts/benchmark-maestro.py --onnx
@@ -63,4 +63,4 @@ Run `python scripts/benchmark-performances.py --onnx` to score Standard and Cros
 
 ### Long recordings
 
-Run `cargo test -p daw-engine --test transcription_accuracy long_performance -- --ignored --nocapture`. The test imports a five-minute synthetic performance with 600 notes through DSP Cross-check, verifies file-backed review audio and checks every 30-second boundary for missed or duplicate attacks. All 600 notes matched in the local DSP run. The secondary detector reads 30-second blocks with one second of context on either side. CREPE resamples in ten-second windows. Gain staging reuses the resampled buffer. Full-song neural separation still needs substantial memory and imports are capped at 15 minutes.
+Run `cargo test -p daw-transcribe --test transcription_accuracy long_performance -- --ignored --nocapture`. The test imports a five-minute synthetic performance with 600 notes through DSP Cross-check, verifies file-backed review audio and checks every 30-second boundary for missed or duplicate attacks. All 600 notes matched in the local DSP run. The secondary detector reads 30-second blocks with one second of context on either side. CREPE resamples in ten-second windows. Gain staging reuses the resampled buffer. Full-song neural separation still needs substantial memory and imports are capped at 15 minutes.

@@ -154,7 +154,7 @@ pub fn pack_sliced_sampler_state(
     let params_len = 8 + u32::from_le_bytes(out[4..8].try_into().unwrap_or([0; 4])) as usize * 12;
     let extra_len_at = params_len + 4;
     if out.get(params_len..params_len + 4) == Some(b"ODX1") && extra_len_at + 4 <= out.len() {
-        let extra_len = u32::from_le_bytes(out[extra_len_at..extra_len_at + 4].try_into().unwrap());
+        let extra_len = read_u32_le(&out, extra_len_at);
         let new_len = extra_len + table.len() as u32;
         out[extra_len_at..extra_len_at + 4].copy_from_slice(&new_len.to_le_bytes());
         out.extend_from_slice(&table);
@@ -322,8 +322,8 @@ impl Kernel for Sampler {
         if data.len() < 12 || &data[..4] != SAMPLE_MAGIC {
             return;
         }
-        let rate = u32::from_le_bytes(data[4..8].try_into().unwrap()).max(1);
-        let frames = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+        let rate = read_u32_le(data, 4).max(1);
+        let frames = read_u32_le(data, 8) as usize;
         if frames == 0 || frames > MAX_SAMPLE_FRAMES {
             return;
         }
@@ -356,8 +356,8 @@ impl Kernel for Sampler {
                 if offset + 8 > tail.len() {
                     break;
                 }
-                let start = u32::from_le_bytes(tail[offset..offset + 4].try_into().unwrap());
-                let end = u32::from_le_bytes(tail[offset + 4..offset + 8].try_into().unwrap());
+                let start = read_u32_le(tail, offset);
+                let end = read_u32_le(tail, offset + 4);
                 // Clamp to the loaded audio. Invalid/empty entries keep
                 // their index as `None` so later slices stay on their
                 // own keys instead of shifting down in pitch.
@@ -580,6 +580,15 @@ impl Kernel for Sampler {
             right[frame] += mix_r;
         }
     }
+}
+
+/// Little-endian `u32` at `at`, or 0 past the end. Callers check lengths
+/// first, so the fallback only guards against a malformed state blob.
+fn read_u32_le(bytes: &[u8], at: usize) -> u32 {
+    bytes
+        .get(at..at.saturating_add(4))
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map_or(0, u32::from_le_bytes)
 }
 
 #[cfg(test)]

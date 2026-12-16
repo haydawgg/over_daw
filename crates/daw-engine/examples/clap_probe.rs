@@ -1,4 +1,6 @@
 //! Opt-in compatibility check. Loads trusted third-party bundles in process.
+
+#![allow(clippy::unwrap_used)]
 use daw_engine::clap_host::{ClapPluginRole, LoadedClapPlugin, scan_clap_plugins_in};
 use std::{path::PathBuf, thread::sleep, time::Duration};
 

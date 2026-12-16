@@ -4324,6 +4324,20 @@ fn future_format_version_is_rejected() {
 }
 
 #[test]
+fn future_format_version_wins_over_an_incompatible_schema() {
+    // A newer OverDAW may change a field's shape. The user must still be
+    // told the file is from a newer version, not see a serde field error.
+    let future = r#"{"format_version": 999, "tracks": "a future shape"}"#;
+    let err = Project::from_json_with_report(future).unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("newer version of OverDAW"), "{text}");
+    assert!(
+        !text.contains("  "),
+        "no stray spaces in the message: {text}"
+    );
+}
+
+#[test]
 fn sanitized_with_report_records_repairs() {
     let mut project = Project::demo_4bar();
     // Duplicate track ID (the added track takes tracks[0]'s id).

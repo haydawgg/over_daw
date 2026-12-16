@@ -238,7 +238,13 @@ impl DawApp {
         let (errors, detail) = match &self.audio.host {
             Some(host) => (
                 host.error_count.load(Ordering::Relaxed),
-                host.last_stream_error(),
+                // A later driver error must not hide that the engine has
+                // stopped and the output is silent until a restart.
+                if host.engine_panicked() {
+                    Some(daw_engine::host::ENGINE_PANIC_MESSAGE.to_owned())
+                } else {
+                    host.last_stream_error()
+                },
             ),
             None => (0, None),
         };

@@ -2,6 +2,7 @@
 name = "daw-engine"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [features]
@@ -11,16 +12,6 @@ jack = ["cpal/jack"]
 pipewire = ["cpal/pipewire"]
 realtime = ["cpal/realtime"]
 realtime-dbus = ["cpal/realtime-dbus"]
-# Audio & YouTube-to-MIDI pipeline. The pure-Rust DSP fallbacks (stem split,
-# spectral transcription, drum detection) always work; `onnx` additionally
-# enables ONNX Runtime inference (HTDemucs stems + Spotify Basic Pitch) with
-# on-first-use model downloads into the user cache directory.
-onnx = ["dep:ort", "dep:rustfft"]
-cuda = ["onnx", "ort/cuda"]
-directml = ["onnx", "ort/directml"]
-coreml = ["onnx", "ort/coreml"]
-rocm = ["onnx", "ort/rocm"]
-migraphx = ["onnx", "ort/migraphx"]
 
 [dependencies]
 audio-stretch = { version = "0.1.0", default-features = false }
@@ -37,11 +28,6 @@ symphonia.workspace = true
 daw-plugins.workspace = true
 clack-host = { workspace = true, features = ["clack-plugin"] }
 clack-extensions.workspace = true
-directories.workspace = true
-sha2.workspace = true
-ureq.workspace = true
-ort = { version = "2.0.0-rc.15", optional = true }
-rustfft = { version = "6.4", optional = true }
 
 [dev-dependencies]
 assert_no_alloc.workspace = true
@@ -51,3 +37,6 @@ clack-plugin.workspace = true
 [target.'cfg(any(all(target_os = "windows", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
 plughost = "=0.4.2"
 plughost-helper = "=0.4.2"
+
+[lints.clippy]
+unwrap_used = "warn"

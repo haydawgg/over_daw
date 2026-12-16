@@ -9,6 +9,18 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  audit:
+    name: security advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Fails when a dependency in Cargo.lock has a published RustSec
+      # advisory. Fix it with `cargo update -p <crate>`, or record a
+      # reviewed exception in deny.toml.
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories
+
   check:
     name: fmt, clippy, test (${{ matrix.os }})
     strategy:
@@ -18,8 +30,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # Keep in step with rust-toolchain.toml.
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100"
           components: rustfmt, clippy
       - name: Install Linux audio and windowing headers
         if: runner.os == 'Linux'
@@ -46,7 +60,7 @@ jobs:
       # at runtime, never by the build, and no ONNX test runs.
       - name: Check the ONNX audio-to-MIDI backends
         run: |
-          cargo clippy -p daw-engine --features onnx --all-targets -- -D warnings
+          cargo clippy -p daw-transcribe --features onnx --all-targets -- -D warnings
           cargo check -p daw-ui --features onnx
       # NOTE: no `cargo check --workspace --all-features` here: it would
       # also enable `realtime-dbus` (system dbus headers not installed

@@ -2,6 +2,7 @@
 name = "daw-ui"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
@@ -9,6 +10,7 @@ hound.workspace = true
 daw-core.workspace = true
 daw-engine.workspace = true
 daw-plugins.workspace = true
+daw-transcribe.workspace = true
 eframe.workspace = true
 egui.workspace = true
 rtrb.workspace = true
@@ -23,12 +25,12 @@ serde_json.workspace = true
 default = []
 # Audio-to-MIDI ML backends: ONNX Runtime inference (HTDemucs + Basic Pitch)
 # instead of the built-in DSP fallbacks. `cuda` adds the CUDA EP first.
-onnx = ["daw-engine/onnx"]
-cuda = ["daw-engine/cuda", "onnx"]
-directml = ["daw-engine/directml", "onnx"]
-coreml = ["daw-engine/coreml", "onnx"]
-rocm = ["daw-engine/rocm", "onnx"]
-migraphx = ["daw-engine/migraphx", "onnx"]
+onnx = ["daw-transcribe/onnx"]
+cuda = ["daw-transcribe/cuda", "onnx"]
+directml = ["daw-transcribe/directml", "onnx"]
+coreml = ["daw-transcribe/coreml", "onnx"]
+rocm = ["daw-transcribe/rocm", "onnx"]
+migraphx = ["daw-transcribe/migraphx", "onnx"]
 asio = ["daw-engine/asio"]
 jack = ["daw-engine/jack"]
 pipewire = ["daw-engine/pipewire"]

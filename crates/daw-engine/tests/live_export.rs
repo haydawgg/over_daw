@@ -1,4 +1,6 @@
 //! Compare the live callback (including growable delay lines) with actual WAV bytes.
+
+#![allow(clippy::unwrap_used)]
 use std::path::Path;
 use std::sync::Arc;
 

@@ -235,7 +235,7 @@ pub fn load_audio(
 }
 
 /// Decodes a local audio file with the project's existing `symphonia`
-/// decoder ([`crate::decode_audio_file`]) into an [`AudioBuffer`].
+/// decoder ([`daw_engine::decode_audio_file`]) into an [`AudioBuffer`].
 pub fn decode_local_file(path: &Path) -> Result<AudioBuffer> {
     const EXTENSIONS: [&str; 4] = ["wav", "mp3", "flac", "ogg"];
     let extension = path
@@ -251,7 +251,7 @@ pub fn decode_local_file(path: &Path) -> Result<AudioBuffer> {
             path.display()
         )));
     }
-    let decoded = crate::decode_audio_file(path)
+    let decoded = daw_engine::decode_audio_file(path)
         .map_err(|err| msg(format!("could not decode {}: {err}", path.display())))?;
     let frames = decoded.frame_count();
     Ok(AudioBuffer::new(
@@ -774,7 +774,7 @@ fn gain_stage(
         ceiling_gain_db.min(0.0)
     };
     if let Some(target) = target_lufs {
-        let mut meter = crate::loudness::LoudnessMeter::new(buffer.sample_rate);
+        let mut meter = daw_engine::loudness::LoudnessMeter::new(buffer.sample_rate);
         let left = &buffer.channels[0];
         let right = buffer.channels.get(1).unwrap_or(left);
         for (&l, &r) in left.iter().zip(right.iter()) {

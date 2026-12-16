@@ -189,7 +189,7 @@ pub fn into_decoded_stereo(audio: AudioBuffer) -> Result<DecodedAudio> {
         .channels
         .try_into()
         .map_err(|_| msg("Expected a stereo render"))?;
-    let peaks = crate::audio_file::compute_waveform_peaks(&left, &right);
+    let peaks = daw_engine::audio_file::compute_waveform_peaks(&left, &right);
     Ok(DecodedAudio::from_channels(
         audio.sample_rate,
         left,
@@ -215,7 +215,7 @@ pub fn clip_audio(
     let frames = sample(clip.end_tick()).saturating_sub(sample(clip.start_tick));
     if frames == 0
         || frames as f64 > worker::MAX_PIPELINE_DURATION_SECS * rate as f64
-        || frames > crate::MAX_CLIP_FRAMES as u64
+        || frames > daw_engine::MAX_CLIP_FRAMES as u64
     {
         return Err(msg(
             "Choose a non-empty clip of at most 15 minutes within the audio render limit",
@@ -238,7 +238,7 @@ pub fn clip_audio(
         check_cancelled(cancel)?;
         let end = start.saturating_add(cycle).min(clip.end_tick());
         let count = sample(end).saturating_sub(sample(start)) as usize;
-        let rendered = crate::TempoClipRender::for_cycle(clip, tempo, source, start, end)
+        let rendered = daw_engine::TempoClipRender::for_cycle(clip, tempo, source, start, end)
             .map(|job| job.render())
             .transpose()
             .map_err(|e| msg(e.to_string()))?;
@@ -251,7 +251,7 @@ pub fn clip_audio(
         let speed = if rendered.is_some() {
             1.
         } else {
-            crate::tempo_clip::direct_rate(clip, tempo, start, end, cycle)
+            daw_engine::tempo_clip_direct_rate(clip, tempo, start, end, cycle)
         };
         let left = audio.left_slice();
         let right = audio.right_slice();

@@ -10,6 +10,8 @@
 //! `OVERDAW_BLESS_GOLDEN=1 cargo test -p daw-engine --test golden`
 //! and the commit body must say why the fingerprints moved.
 
+#![allow(clippy::unwrap_used)]
+
 use std::path::{Path, PathBuf};
 
 use daw_core::{

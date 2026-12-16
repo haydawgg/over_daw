@@ -765,7 +765,11 @@ impl Project {
                     return_id,
                     lane: AutomationLane::default(),
                 });
-                &mut track.send_automation.last_mut().unwrap().lane
+                &mut track
+                    .send_automation
+                    .last_mut()
+                    .expect("lane just pushed")
+                    .lane
             };
             lane.points.push(point);
             lane.points.sort_by_key(|p| p.tick);

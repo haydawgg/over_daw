@@ -3,6 +3,7 @@ name = "daw-plugins"
 description = "OverDAW's built-in CLAP instruments and effects"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [features]
@@ -18,3 +19,6 @@ directories.workspace = true
 
 [dev-dependencies]
 assert_no_alloc.workspace = true
+
+[lints.clippy]
+unwrap_used = "warn"

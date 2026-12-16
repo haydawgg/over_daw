@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 
 use daw_core::ClapPluginConfig;
-use daw_engine::audio_to_midi::StemKind as MidiStemKind;
-use daw_engine::{
+use daw_transcribe::StemKind as MidiStemKind;
+use daw_transcribe::{
     AudioSource, ImportOptions, ImportResult, InstrumentChoice, InstrumentRole, PipelineConfig,
     PipelineProgress, SeparatorBackend, TranscriptionConfig, TranscriptionMode,
     apply_import_result_with_options,
@@ -15,7 +15,7 @@ use eframe::egui;
 use crate::project_files::FilePicker;
 use crate::{DawApp, first_selected_clip};
 
-use daw_engine::audio_to_midi::worker::{Quality, spawn_pipeline_with_quality};
+use daw_transcribe::worker::{Quality, spawn_pipeline_with_quality};
 mod clip_tracks;
 mod correction;
 
@@ -125,7 +125,7 @@ impl Default for AudioToMidiPanel {
             follow_tempo_drift: false,
             include_muted_audio_stems: false,
             keep_stem_audio: true,
-            soundfont_path: daw_engine::find_available_soundfont(),
+            soundfont_path: daw_transcribe::find_available_soundfont(),
             sf_download_rx: None,
             sf_download_progress: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             sf_download_cancel: None,
@@ -353,7 +353,7 @@ impl AudioToMidiPanel {
         if std::thread::Builder::new()
             .name("overdaw-soundfont-download".to_owned())
             .spawn(move || {
-                let result = daw_engine::ensure_default_soundfont(&worker_cancel, &|frac| {
+                let result = daw_transcribe::ensure_default_soundfont(&worker_cancel, &|frac| {
                     progress.store(frac.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
                 })
                 .map_err(|err| err.to_string());
@@ -602,7 +602,7 @@ impl DawApp {
         };
         // Never cut an import short at the track limit: check the whole
         // import against the free slots first and explain the shortfall.
-        let needed = daw_engine::import_track_count(&review.result, &options);
+        let needed = daw_transcribe::import_track_count(&review.result, &options);
         let existing = if options.replace_existing_tracks {
             0
         } else {
@@ -631,7 +631,7 @@ impl DawApp {
         // Nothing is created on disk for a MIDI/GM-only import.
         let media_dir =
             crate::recording::recordings_dir(self.doc.path.as_deref()).join("Audio to MIDI");
-        let result = match daw_engine::adopt_import_media(
+        let result = match daw_transcribe::adopt_import_media(
             &review.result,
             &options.track_choices,
             options.include_muted_audio_stems,
@@ -1661,7 +1661,7 @@ mod tests {
             .map(|dir| dir.path().to_path_buf())
             .expect("stem audio is staged in scratch space");
         assert!(
-            !staging.starts_with(daw_engine::audio_to_midi::model_cache_dir()),
+            !staging.starts_with(daw_transcribe::model_cache_dir()),
             "never in the OS model cache"
         );
 
@@ -1790,8 +1790,8 @@ mod tests {
         }
     }
 
-    fn empty_result() -> daw_engine::ImportResult {
-        daw_engine::ImportResult {
+    fn empty_result() -> daw_transcribe::ImportResult {
+        daw_transcribe::ImportResult {
             source_audio: None,
             title: "test".to_owned(),
             bpm: None,
@@ -1854,7 +1854,7 @@ mod tests {
         let tracks_before = app.project.tracks.len();
         let mut result = empty_result();
         result.duration_secs = 2.0;
-        let stem = daw_engine::audio_to_midi::StemTranscription {
+        let stem = daw_transcribe::StemTranscription {
             kind: MidiStemKind::Bass,
             name: "Bass".to_owned(),
             role: InstrumentRole::classify(MidiStemKind::Bass, &Default::default()),
@@ -1963,7 +1963,7 @@ mod tests {
 
     #[test]
     fn youtube_without_yt_dlp_surfaces_an_actionable_error() {
-        if daw_engine::audio_to_midi::ingest::find_executable("yt-dlp").is_some() {
+        if daw_transcribe::ingest::find_executable("yt-dlp").is_some() {
             // With yt-dlp installed this would attempt a real download;
             // the missing-tool path is covered where the tool is absent.
             return;
@@ -1991,8 +1991,8 @@ mod tests {
         let mut result = empty_result();
         result.bpm = Some(120.0);
         result.duration_secs = 8.0;
-        let notes: Vec<daw_engine::audio_to_midi::TranscribedNote> = (0..70_000)
-            .map(|i| daw_engine::audio_to_midi::TranscribedNote {
+        let notes: Vec<daw_transcribe::TranscribedNote> = (0..70_000)
+            .map(|i| daw_transcribe::TranscribedNote {
                 pitch: 21 + (i % 88) as u8,
                 velocity: 90,
                 start_secs: f64::from(i) * 0.0001,
@@ -2001,7 +2001,7 @@ mod tests {
                 pitch_bend: None,
             })
             .collect();
-        result.stems = vec![daw_engine::audio_to_midi::StemTranscription {
+        result.stems = vec![daw_transcribe::StemTranscription {
             kind: MidiStemKind::Piano,
             name: "Piano".to_owned(),
             role: InstrumentRole::classify(MidiStemKind::Piano, &Default::default()),

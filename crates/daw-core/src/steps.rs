@@ -208,7 +208,7 @@ impl Project {
         for note in notes.iter_mut().filter(|n| n.id == 0) {
             note.id = self.allocate_id();
         }
-        let clip = self.clip_mut(track, id).unwrap();
+        let clip = self.clip_mut(track, id).expect("clip was found above");
         if clip.looped {
             clip.loop_length_ticks = Some(pattern.duration());
         } else {

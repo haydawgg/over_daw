@@ -257,7 +257,8 @@ pub(super) fn assign_chord_notes(
     let count = moved.len();
     if count > 0 {
         let mut flags = keep.into_iter();
-        src.notes.retain(|_| flags.next().unwrap());
+        src.notes
+            .retain(|_| flags.next().expect("one flag per note"));
         dst.notes.extend(moved);
         dst.notes
             .sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
@@ -271,7 +272,7 @@ pub(super) fn remove_stem_bleed(stems: &mut [StemTranscription]) -> usize {
     let mut removed = 0;
     for index in 0..stems.len() {
         let (before, rest) = stems.split_at_mut(index);
-        let (stem, after) = rest.split_first_mut().unwrap();
+        let (stem, after) = rest.split_first_mut().expect("index is in range");
         if stem.is_drum {
             continue;
         }
@@ -461,7 +462,7 @@ pub(super) fn filter_mix_attacks(
     // comparing simultaneous attacks, keeping unisons within 3 dB.
     for i in 0..stems.len() {
         let (before, rest) = stems.split_at_mut(i);
-        let (stem, after) = rest.split_first_mut().unwrap();
+        let (stem, after) = rest.split_first_mut().expect("index is in range");
         if !accompaniment(stem.kind) {
             continue;
         }
@@ -771,7 +772,7 @@ pub fn extract_tempo_points(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio_to_midi::profile::{InstrumentRole, StemProfile};
+    use crate::profile::{InstrumentRole, StemProfile};
 
     fn note(pitch: u8, velocity: u8, start: f64, end: f64) -> TranscribedNote {
         TranscribedNote {

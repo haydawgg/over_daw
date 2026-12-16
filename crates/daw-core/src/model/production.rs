@@ -106,7 +106,7 @@ impl Project {
                 return Err("Unfreeze tracks before moving song sections");
             }
             for cut in [a, b, c] {
-                let row = draft.track(track.id).unwrap();
+                let row = draft.track(track.id).expect("draft is a clone of self");
                 let midi: Vec<_> = row
                     .clips
                     .iter()

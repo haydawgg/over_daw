@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicBool;
 
 use daw_core::ClapPluginConfig;
 
-use crate::clap_host::BUILTIN_BUNDLE_PATH;
+use daw_engine::clap_host::BUILTIN_BUNDLE_PATH;
 
 use super::profile::{InstrumentRole, StemProfile};
 use super::stems::ensure_model_cached;

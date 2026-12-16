@@ -10,7 +10,6 @@
 pub mod audio_edit;
 pub mod audio_file;
 pub mod audio_input;
-pub mod audio_to_midi;
 pub mod calibration;
 pub mod child_host;
 pub mod clap_host;
@@ -43,17 +42,6 @@ pub use audio_input::{
     recording_to_decoded, write_audio_buffer_wav, write_recording_wav,
     write_recording_wav_with_overwrite,
 };
-pub use audio_to_midi::ingest::{
-    decode_local_file, prepare_for_separation, prepare_for_transcription,
-};
-pub use audio_to_midi::{
-    AudioBuffer as AudioToMidiBuffer, AudioSource, AudioToMidiError, ExtractedDrumKit,
-    ImportOptions, ImportResult, InstrumentChoice, InstrumentRole, KeyEstimate, PipelineConfig,
-    PipelineProgress, SeparatorBackend, StemKind as AudioToMidiStemKind, StemProfile,
-    TranscriptionConfig, TranscriptionMode, adopt_import_media, apply_import_result,
-    apply_import_result_with_options, ensure_default_soundfont, find_available_soundfont,
-    import_needs_media, import_track_count, spawn_pipeline,
-};
 pub use clap_host::{
     ClapAudioNode, ClapHostError, ClapParamInfo, ClapPluginRack, DiscoveredClapPlugin,
     OverDawClapHost, default_clap_search_paths, scan_clap_plugins,
@@ -78,4 +66,4 @@ pub use midi_in::{
 pub use midi_out::{MidiOutputError, MidiOutputHost, list_midi_output_ports};
 pub use sequencer::{AudioRenderContext, NoteSink, Sequencer};
 pub use synth::{MAX_VOICES, NoteSource, Synth};
-pub use tempo_clip::TempoClipRender;
+pub use tempo_clip::{TempoClipRender, direct_rate as tempo_clip_direct_rate};

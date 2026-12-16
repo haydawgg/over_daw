@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use daw_core::ClapPluginConfig;
 use daw_plugins::{DrumPadMeta, RACK_BASE_KEY};
 
-use crate::audio_input::write_recording_wav;
-use crate::clap_host::BUILTIN_BUNDLE_PATH;
-use crate::sample_refs::{SampleRef, set_pad_sample_ref};
+use daw_engine::audio_input::write_recording_wav;
+use daw_engine::clap_host::BUILTIN_BUNDLE_PATH;
+use daw_engine::sample_refs::{SampleRef, set_pad_sample_ref};
 
 use super::{AudioBuffer, TranscribedNote};
 

@@ -85,7 +85,7 @@ impl Control {
             || self
                 .chain
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .helper_monitor()
                 .exit_status()
                 .is_some()
@@ -104,7 +104,10 @@ impl Control {
             return;
         }
         self.last_poll = Instant::now();
-        let mut chain = self.chain.lock().unwrap();
+        let mut chain = self
+            .chain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if chain.helper_monitor().exit_status().is_some()
             || chain.realtime_status().is_some_and(|status| {
                 status.stalled > Duration::from_secs(2)
@@ -143,7 +146,10 @@ impl Control {
                 "Plug-in edit is still processing. Retry after playback advances",
             ));
         }
-        let mut chain = self.chain.lock().unwrap();
+        let mut chain = self
+            .chain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = chain.save_state(0, ph::StatePurpose::Project);
         match state {
             Ok(s) if !s.component().is_empty() || s.controller().is_some_and(|c| !c.is_empty()) => {
@@ -190,10 +196,22 @@ impl Control {
         if !self.offline {
             return Err(state_error("Reload the isolated instance to restore state"));
         }
-        restore(&mut self.chain.lock().unwrap(), self.clap, blob)
+        restore(
+            &mut self
+                .chain
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            self.clap,
+            blob,
+        )
     }
     pub(in crate::clap_host) fn list_params(&mut self) -> Vec<ClapParamInfo> {
-        if let Ok(values) = self.chain.lock().unwrap().parameters(0) {
+        if let Ok(values) = self
+            .chain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .parameters(0)
+        {
             for (info, v) in values {
                 if let Some(v) = v
                     && let Ok(i) = self
@@ -212,21 +230,29 @@ impl Control {
         let p = self.params.iter().find(|p| p.id == id)?;
         self.chain
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .parameter_text(0, u64::from(id), normalize(value, p.min_value, p.max_value))
             .ok()
     }
     pub(in crate::clap_host) fn open(&self) -> Result<(), ClapHostError> {
         self.chain
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .open_editor(0)
             .map_err(|e| ClapHostError::Editor(e.to_string()))
     }
     pub(in crate::clap_host) fn close(&self) {
-        let _ = self.chain.lock().unwrap().close_editor(0);
+        let _ = self
+            .chain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .close_editor(0);
     }
     pub(in crate::clap_host) fn editor_open(&self) -> bool {
-        self.chain.lock().unwrap().editor_open(0).unwrap_or(false)
+        self.chain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .editor_open(0)
+            .unwrap_or(false)
     }
 }
