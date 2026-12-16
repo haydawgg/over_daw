@@ -80,6 +80,7 @@ commands! {
     OpenProject, General, "Open Project", cmd(Key::O);
     Save, General, "Save Project", cmd(Key::S);
     OpenDemo, General, "Open Demo";
+    StartScreen, General, "Start Screen…";
     ImportAudio, General, "Import Audio";
     ImportYouTube, General, "Import YouTube Audio as MP3";
     ImportMidi, General, "Import MIDI";
@@ -638,6 +639,7 @@ impl DawApp {
             OpenProject => self.files.picker = Some(FilePicker::OpenProject),
             Save => self.save_project_or_pick(false, time),
             OpenDemo => self.request_project_action(ProjectAction::Demo, time),
+            StartScreen => self.layout.show_start = true,
             ImportAudio => self.files.picker = Some(FilePicker::ImportAudio),
             ImportYouTube => self.youtube_import.show(),
             ImportMidi => self.files.picker = Some(FilePicker::ImportMidi),

@@ -131,6 +131,7 @@ impl DawApp {
             sample_browser_open: self.samples.open,
             favorite_samples: self.samples.favorites.clone(),
             reduce_motion: self.layout.reduce_motion,
+            show_start_screen: self.layout.start_at_launch,
         }
     }
 

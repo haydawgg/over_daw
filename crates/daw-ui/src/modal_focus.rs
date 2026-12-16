@@ -115,6 +115,7 @@ pub(crate) enum Modal {
     AudioImport,
     YouTubeImport,
     Palette,
+    Start,
 }
 
 /// A snapshot, never a second set of open/closed flags. Native pickers and
@@ -136,6 +137,8 @@ impl ModalStack {
                 Some(Modal::YouTubeImport)
             } else if app.palette.is_open() {
                 Some(Modal::Palette)
+            } else if app.start_screen_visible() {
+                Some(Modal::Start)
             } else {
                 None
             },
