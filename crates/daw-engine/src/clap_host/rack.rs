@@ -56,6 +56,7 @@ impl ClapPluginRack {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn track_latencies(&self, track_id: u64) -> (usize, usize) {
         self.track_latencies_hinted(track_id, usize::MAX)
     }
@@ -81,6 +82,7 @@ impl ClapPluginRack {
     }
 
     /// Failed-start bitmask for `track_id` (see `ClapTrackSlot::failed_mask`).
+    #[cfg(test)]
     pub(crate) fn failed_mask(&self, track_id: u64) -> u32 {
         self.failed_mask_hinted(track_id, usize::MAX)
     }
