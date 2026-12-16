@@ -315,7 +315,7 @@ $Groups = @(
         Title = 'daw-ui: app shell, timeline, transport and theme'
         Files = @(
             'crates/daw-ui/Cargo.toml'
-            'crates/daw-ui/src/main.rs'
+            'crates/daw-ui/src/lib.rs'
             'crates/daw-ui/src/timeline.rs'
             'crates/daw-ui/src/theme.rs'
             'crates/daw-ui/src/transport.rs'
