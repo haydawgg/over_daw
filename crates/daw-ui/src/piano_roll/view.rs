@@ -120,7 +120,7 @@ impl PianoRollView {
         let Some(track_name) = project.track(track_id).map(|t| t.name.clone()) else {
             return out;
         };
-        let Some((clip_name, clip_start_tick, clip_length_ticks, clip_editable_ticks, _has_notes)) =
+        let Some((clip_name, clip_start_tick, clip_length_ticks, clip_editable_ticks, has_notes)) =
             project.clip(track_id, clip_id).map(|c| {
                 (
                     c.name.clone(),
@@ -190,21 +190,22 @@ impl PianoRollView {
         };
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-if !compact {            if theme::editor_heading(ui, &clip_name, *editor_focus == EditorFocus::PianoRoll)
-                .on_hover_text(format!("{track_name} / {clip_name}"))
-                .clicked()
-            {
-                *editor_focus = EditorFocus::PianoRoll;
-            }
-            ui.add_space(6.0);
-            if let Some(chord) = crate::chord_detect::detect_chord(
-                &chord_pitches,
-                self.scale.is_some_and(|(_, k)| scale_uses_flats(k)),
-            ) {
-                theme::badge(ui, &chord, role::ACCENT);
+            if !compact {
+                if theme::editor_heading(ui, &clip_name, *editor_focus == EditorFocus::PianoRoll)
+                    .on_hover_text(format!("{track_name} / {clip_name}"))
+                    .clicked()
+                {
+                    *editor_focus = EditorFocus::PianoRoll;
+                }
                 ui.add_space(6.0);
+                if let Some(chord) = crate::chord_detect::detect_chord(
+                    &chord_pitches,
+                    self.scale.is_some_and(|(_, k)| scale_uses_flats(k)),
+                ) {
+                    theme::badge(ui, &chord, role::ACCENT);
+                    ui.add_space(6.0);
+                }
             }
-}
             if theme::segmented_with_tips(
                 ui,
                 "piano_roll_tool",
@@ -252,95 +253,105 @@ if !compact {            if theme::editor_heading(ui, &clip_name, *editor_focus 
                         }
                     }
                 });
-let mut extra = |ui: &mut egui::Ui| {            theme::Dropdown::new("piano_roll_pitch_view", self.pitch_view_mode.label())
-                .small()
-                .width(92.0)
-                .tooltip("Pitch rows: full piano, folded to scale/used notes, or the GM drum kit")
-                .show(ui, |ui| {
-                    for mode in PitchViewMode::ALL {
-                        let resp =
-                            ui.selectable_value(&mut self.pitch_view_mode, mode, mode.label());
-                        if resp.changed() {
-                            *editor_focus = EditorFocus::PianoRoll;
+            let mut extra = |ui: &mut egui::Ui| {
+                theme::Dropdown::new("piano_roll_pitch_view", self.pitch_view_mode.label())
+                    .small()
+                    .width(92.0)
+                    .tooltip("Pitch rows: full piano, folded to scale/used notes, or the GM drum kit")
+                    .show(ui, |ui| {
+                        for mode in PitchViewMode::ALL {
+                            let resp =
+                                ui.selectable_value(&mut self.pitch_view_mode, mode, mode.label());
+                            if resp.changed() {
+                                *editor_focus = EditorFocus::PianoRoll;
+                            }
+                            if resp.clicked() {
+                                ui.close();
+                            }
                         }
-                        if resp.clicked() {
+                    });
+                group_gap(ui);
+                if ui
+                    .add(Button::icon(Icon::Minus).small().kind(Kind::Ghost).tooltip("Zoom out (Ctrl+scroll; add Shift for pitch)"))
+                    .clicked()
+                {
+                    self.pixels_per_beat = (self.pixels_per_beat / 1.25).clamp(32.0, 240.0);
+                }
+                if ui
+                    .add(Button::icon(Icon::Plus).small().kind(Kind::Ghost).tooltip("Zoom in (Ctrl+scroll; add Shift for pitch)"))
+                    .clicked()
+                {
+                    self.pixels_per_beat = (self.pixels_per_beat * 1.25).clamp(32.0, 240.0);
+                }
+                if ui
+                    .add(Button::icon(Icon::Fit).small().kind(Kind::Ghost).tooltip("Reset zoom"))
+                    .clicked()
+                {
+                    self.pixels_per_beat = 88.0;
+                    self.row_height = 15.0;
+                }
+                group_gap(ui);
+                let scale_text = self.scale.map_or_else(
+                    || "Scale: Off".to_owned(),
+                    |(root, kind)| format!("{} {}", KEY_NAMES[usize::from(root % 12)], kind.label()),
+                );
+                theme::Dropdown::new("piano_roll_scale", scale_text)
+                    .small()
+                    .width(if narrow { 92.0 } else { 132.0 })
+                    .tooltip("Highlight the rows of a scale; the root is marked on the keys")
+                    .show(ui, |ui| {
+                        ui.set_min_width(220.0);
+                        if ui.selectable_label(self.scale.is_none(), "Off").clicked() {
+                            self.scale = None;
                             ui.close();
                         }
-                    }
-                });
-            group_gap(ui);
-            if ui
-                .add(Button::icon(Icon::Minus).small().kind(Kind::Ghost).tooltip("Zoom out (Ctrl+scroll; add Shift for pitch)"))
-                .clicked()
-            {
-                self.pixels_per_beat = (self.pixels_per_beat / 1.25).clamp(32.0, 240.0);
-            }
-            if ui
-                .add(Button::icon(Icon::Plus).small().kind(Kind::Ghost).tooltip("Zoom in (Ctrl+scroll; add Shift for pitch)"))
-                .clicked()
-            {
-                self.pixels_per_beat = (self.pixels_per_beat * 1.25).clamp(32.0, 240.0);
-            }
-            if ui
-                .add(Button::icon(Icon::Fit).small().kind(Kind::Ghost).tooltip("Reset zoom"))
-                .clicked()
-            {
-                self.pixels_per_beat = 88.0;
-                self.row_height = 15.0;
-            }
-            group_gap(ui);
-            let scale_text = self.scale.map_or_else(
-                || "Scale: Off".to_owned(),
-                |(root, kind)| format!("{} {}", KEY_NAMES[usize::from(root % 12)], kind.label()),
-            );
-            theme::Dropdown::new("piano_roll_scale", scale_text)
-                .small()
-                .width(if narrow { 92.0 } else { 132.0 })
-                .tooltip("Highlight the rows of a scale; the root is marked on the keys")
-                .show(ui, |ui| {
-                    ui.set_min_width(220.0);
-                    if ui.selectable_label(self.scale.is_none(), "Off").clicked() {
-                        self.scale = None;
-                        ui.close();
-                    }
-                    ui.separator();
-                    let (root, kind) = self.scale.unwrap_or((0, ScaleKind::Major));
-                    theme::caption(ui, "Root");
-                    egui::Grid::new("piano_roll_scale_roots")
-                        .spacing([2.0, 2.0])
-                        .show(ui, |ui| {
-                            for (index, name) in KEY_NAMES.iter().enumerate() {
-                                let pitch_class = index as u8;
-                                let on = self.scale.is_some() && root == pitch_class;
-                                if ui
-                                    .add_sized([30.0, 22.0], egui::Button::selectable(on, *name))
-                                    .clicked()
-                                {
-                                    self.scale = Some((pitch_class, kind));
+                        ui.separator();
+                        let (root, kind) = self.scale.unwrap_or((0, ScaleKind::Major));
+                        theme::caption(ui, "Root");
+                        egui::Grid::new("piano_roll_scale_roots")
+                            .spacing([2.0, 2.0])
+                            .show(ui, |ui| {
+                                for (index, name) in KEY_NAMES.iter().enumerate() {
+                                    let pitch_class = index as u8;
+                                    let on = self.scale.is_some() && root == pitch_class;
+                                    if ui
+                                        .add_sized([30.0, 22.0], egui::Button::selectable(on, *name))
+                                        .clicked()
+                                    {
+                                        self.scale = Some((pitch_class, kind));
+                                    }
+                                    if index == 5 {
+                                        ui.end_row();
+                                    }
                                 }
-                                if index == 5 {
-                                    ui.end_row();
-                                }
+                            });
+                        ui.separator();
+                        for option in ScaleKind::ALL {
+                            let on = self.scale.is_some_and(|(_, current)| current == option);
+                            if ui.selectable_label(on, option.label()).clicked() {
+                                self.scale = Some((root, option));
                             }
-                        });
-                    ui.separator();
-                    for option in ScaleKind::ALL {
-                        let on = self.scale.is_some_and(|(_, current)| current == option);
-                        if ui.selectable_label(on, option.label()).clicked() {
-                            self.scale = Some((root, option));
                         }
-                    }
+                    });
+                if ui
+                    .add(
+                        Button::new("Lock")
+                            .small()
+                            .toggled(self.scale_lock && self.scale.is_some(), role::ACCENT, OnStyle::Tint)
+                            .tooltip("Scale Lock: snap new, moved, and nudged notes into the highlighted scale"),
+                    )
+                    .clicked()
+                {
+                    self.scale_lock = !self.scale_lock;
+                }
+            };
+            if compact {
+                theme::menu_button(ui, Button::new("More").small(), |ui| {
+                    ui.set_min_width(180.);
+                    extra(ui);
                 });
-            if ui
-                .add(
-                    Button::new("Lock")
-                        .small()
-                        .toggled(self.scale_lock && self.scale.is_some(), role::ACCENT, OnStyle::Tint)
-                        .tooltip("Scale Lock: snap new, moved, and nudged notes into the highlighted scale"),
-                )
-                .clicked()
-            {
-                self.scale_lock = !self.scale_lock;
+            } else {
+                extra(ui);
             }
             theme::Dropdown::new("piano_roll_chord", if narrow { "Chord" } else { "Insert Chord" })
                 .small()
@@ -426,9 +437,7 @@ let mut extra = |ui: &mut egui::Ui| {            theme::Dropdown::new("piano_rol
             {
                 self.drum_step_mode = !self.drum_step_mode;
             }
-};
- if compact {theme::menu_button(ui,Button::new("More").small(), |ui| {ui.set_min_width(180.);extra(ui);});} else {extra(ui);}
-             ui.horizontal(|ui| {
+            ui.horizontal(|ui| {
                 let options = ui.add(
                     Button::icon(Icon::MoreVert)
                         .small()
@@ -614,7 +623,7 @@ let mut extra = |ui: &mut egui::Ui| {            theme::Dropdown::new("piano_rol
                         playhead_tick,
                         &meter,
                     );
-                    if !_has_notes && !self.drum_step_mode {
+                    if !has_notes && !self.drum_step_mode {
                         let area = grid_rect.intersect(ui.clip_rect());
                         if area.width() > 280. && area.height() > 32. {
                             ui.painter().with_clip_rect(area).text(

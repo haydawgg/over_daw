@@ -1672,3 +1672,33 @@ fn targeting_uses_whole_folded_row_without_crossing_pitch_boundary() {
         }
     }
 }
+
+#[test]
+fn compact_chord_and_notes_have_distinct_click_targets() {
+    let mut editor = Editor::new();
+    let (_, frame) = editor.frame(vec![]);
+    let nodes = frame.platform_output.accesskit_update.unwrap().nodes;
+    let button = |label: &str| {
+        nodes
+            .iter()
+            .find_map(|(_, n)| {
+                n.label().filter(|name| *name == label)?;
+                n.bounds()
+            })
+            .unwrap_or_else(|| panic!("missing {label}"))
+    };
+    let chord = button("Chord");
+    let notes = button("Notes");
+    assert!(chord.x1 <= notes.x0 || chord.y1 <= notes.y0);
+    editor.click(egui::pos2(
+        ((chord.x0 + chord.x1) / 2.) as f32,
+        ((chord.y0 + chord.y1) / 2.) as f32,
+    ));
+    let (_, frame) = editor.frame(vec![]);
+    assert!(
+        frame
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="Major"))
+    );
+}
