@@ -285,7 +285,6 @@ impl DawApp {
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(arrange_rect), |ui| {
                     ui.set_clip_rect(arrange_rect.intersect(ui.clip_rect()));
-                    let rec_preview = self.recording.session.as_ref();
                     self.timeline.track_levels = self
                         .project
                         .tracks
@@ -302,7 +301,7 @@ impl DawApp {
                         &mut self.focus.editor,
                         self.transport.display_tick(),
                         total_display_bars,
-                        rec_preview,
+                        Some(&self.recording),
                         command_for(EditorFocus::Timeline),
                     );
                     new_pattern = t_out.new_pattern;

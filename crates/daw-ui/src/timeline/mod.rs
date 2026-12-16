@@ -506,6 +506,7 @@ struct TimelineFrame<'a> {
     actions: &'a mut Vec<ClipAction>,
     rename_rect: Option<egui::Rect>,
     clip_has_focus: bool,
+    section_time_locked: bool,
 }
 
 #[derive(Clone, Copy)]

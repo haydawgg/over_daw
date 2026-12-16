@@ -1998,6 +1998,145 @@ fn shrinking_the_arrangement_reveals_the_selected_track() {
 }
 
 #[test]
+fn section_keyboard_targets_seek_rename_and_open_the_right_menu_without_touching_clips() {
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    ctx.enable_accesskit();
+    let mut project = Project::demo_4bar();
+    let bar = project.signature_map().bar_tick(1);
+    project.markers.clear();
+    project.add_section(0, "Intro");
+    let verse = project.add_section(2 * bar, "Verse");
+    let mut view = TimelineView {
+        pixels_per_beat: 36.,
+        ..Default::default()
+    };
+    let mut focus = EditorFocus::Timeline;
+    let mut track = Some(project.tracks[0].id);
+    let mut clip = Some(SelectedClip::Midi(project.tracks[0].clips[0].id));
+    let before = project.tracks.clone();
+    let mut draw = |view: &mut TimelineView, project: &mut Project, events| {
+        run_timeline_frame(
+            &ctx, view, project, &mut track, &mut clip, &mut focus, events,
+        )
+    };
+    let key = |key, modifiers| {
+        [true, false]
+            .map(|pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            })
+            .to_vec()
+    };
+    let (_, output) = draw(&mut view, &mut project, vec![]);
+    let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+    let target = |prefix: &str| {
+        let (id, node) = nodes
+            .iter()
+            .find(|(_, n)| {
+                n.label()
+                    .is_some_and(|s| s.starts_with(prefix) && s.ends_with("2 bars"))
+            })
+            .unwrap();
+        assert!(node.supports_action(Action::Click));
+        assert!(node.supports_action(Action::ShowContextMenu));
+        *id
+    };
+    let intro = target("Intro");
+    let second = target("Verse");
+    let request = |target_node, action| {
+        vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action,
+            target_node,
+            target_tree: TreeId::ROOT,
+            data: None,
+        })]
+    };
+    let (out, _) = draw(&mut view, &mut project, request(intro, Action::Focus));
+    assert_eq!(out.seek_tick, None);
+    let (out, _) = draw(
+        &mut view,
+        &mut project,
+        key(egui::Key::ArrowRight, egui::Modifiers::NONE),
+    );
+    assert_eq!(view.selected_section, Some(verse));
+    assert_eq!(out.seek_tick, None);
+    let (out, _) = draw(
+        &mut view,
+        &mut project,
+        key(egui::Key::Enter, egui::Modifiers::NONE),
+    );
+    assert_eq!(out.seek_tick, Some(2 * bar));
+    assert!(!out.open_clip_editor);
+    draw(
+        &mut view,
+        &mut project,
+        key(egui::Key::F2, egui::Modifiers::NONE),
+    );
+    assert_eq!(view.marker_renaming.as_ref().unwrap().0, verse);
+    draw(
+        &mut view,
+        &mut project,
+        vec![egui::Event::Text(" B".into())],
+    );
+    let (out, _) = draw(
+        &mut view,
+        &mut project,
+        key(egui::Key::Enter, egui::Modifiers::NONE),
+    );
+    assert!(out.discrete_edited && !out.open_clip_editor);
+    assert_eq!(project.section(verse).unwrap().name, "Verse B");
+    draw(
+        &mut view,
+        &mut project,
+        key(egui::Key::F10, egui::Modifiers::SHIFT),
+    );
+    let (_, menu) = draw(&mut view, &mut project, vec![]);
+    assert_eq!(view.section_menu, Some(verse));
+    assert!(
+        menu.platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some("Loop This Section"))
+    );
+    draw(
+        &mut view,
+        &mut project,
+        key(egui::Key::Escape, egui::Modifiers::NONE),
+    );
+    let (out, _) = draw(&mut view, &mut project, request(second, Action::Click));
+    assert_eq!(out.seek_tick, Some(2 * bar));
+
+    // Open without a pointer and arrow into the menu's first action.
+    draw(
+        &mut view,
+        &mut project,
+        request(second, Action::ShowContextMenu),
+    );
+    draw(&mut view, &mut project, vec![]);
+    draw(
+        &mut view,
+        &mut project,
+        key(egui::Key::ArrowDown, egui::Modifiers::NONE),
+    );
+    let (out, _) = draw(
+        &mut view,
+        &mut project,
+        key(egui::Key::Enter, egui::Modifiers::NONE),
+    );
+    assert_eq!(out.seek_tick, Some(2 * bar));
+    assert!(!out.open_clip_editor && !out.discrete_edited);
+    assert_eq!(project.tracks, before);
+}
+
+#[test]
 fn sections_lane_seeks_and_only_reorders_on_a_new_boundary() {
     let ctx = egui::Context::default();
     theme::install(&ctx);

@@ -156,7 +156,10 @@ impl TimelineView {
                     ui.separator();
                     for (id, section) in section_commands() {
                         let label = id.menu_label();
-                        if ui.button(label).clicked() {
+                        if sections::menu_entry(ui, !frame.section_time_locked, label, "")
+                            .on_disabled_hover_text(sections::LOCK_HINT)
+                            .clicked()
+                        {
                             actions.push(section);
                             ui.close();
                         }
@@ -167,19 +170,30 @@ impl TimelineView {
                 .input(|i| i.pointer.press_origin())
                 .and_then(marker_at)
                 .filter(|_| !ui.input(|i| i.modifiers.shift));
+            if frame.section_time_locked
+                && matches!(
+                    self.drag,
+                    TimelineDrag::LoopNew { .. } | TimelineDrag::LoopEdge { .. }
+                )
+            {
+                self.drag = TimelineDrag::None;
+            }
             if ruler_resp.drag_started()
                 && let Some(id) = press_marker
             {
                 self.drag = TimelineDrag::Marker { id };
                 *editor_focus = EditorFocus::Timeline;
-            } else if ruler_resp.drag_started() && ui.input(|i| i.modifiers.shift) {
+            } else if ruler_resp.drag_started()
+                && !frame.section_time_locked
+                && ui.input(|i| i.modifiers.shift)
+            {
                 if let Some(pos) = ui.input(|input| input.pointer.press_origin()) {
                     self.drag = TimelineDrag::LoopNew {
                         anchor: ruler_tick_at(pos.x),
                     };
                 }
                 *editor_focus = EditorFocus::Timeline;
-            } else if ruler_resp.drag_started() {
+            } else if ruler_resp.drag_started() && !frame.section_time_locked {
                 self.drag = ui
                     .input(|input| input.pointer.press_origin())
                     .and_then(|pos| {
