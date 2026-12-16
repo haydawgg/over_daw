@@ -50,6 +50,7 @@ mod reliability;
 mod sample_browser;
 mod shortcuts;
 mod spectrum;
+mod start_screen;
 mod status_bar;
 mod step_editor;
 mod studio;
@@ -202,6 +203,7 @@ pub fn run() -> eframe::Result {
                 app.layout.show_audio_settings =
                     !app.audio.setup_complete || app.audio.host.is_none();
                 app.refresh_track_templates();
+                app.layout.show_start = app.layout.start_at_launch;
             }
             Ok(Box::new(app))
         }),
@@ -418,6 +420,9 @@ impl DawApp {
                 show_mixer_inspector: false,
                 show_compact_inspector: false,
                 show_keyboard_panel: false,
+                inspector_tab: Default::default(),
+                show_start: false,
+                start_at_launch: settings.show_start_screen,
                 persisted_settings: settings.clone(),
             },
             audio: app_state::AudioDevice::from_settings(&settings),
@@ -731,6 +736,7 @@ impl eframe::App for DawApp {
             // monitoring/recording reopen the input on their own if needed.
             self.recording.input_testing = false;
         }
+        self.draw_start_screen(&ctx, ui_time);
         self.draw_clap_editor_window(&ctx, ui_time);
         // The floating plug-in window runs after the inspector drain above;
         // drain again so Touch/Latch writes from its sliders land same-frame.

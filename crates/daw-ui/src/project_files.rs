@@ -48,6 +48,8 @@ pub(crate) enum FilePicker {
 pub(crate) enum ProjectAction {
     New,
     Demo,
+    /// A start-screen starting point.
+    Starter(crate::demo::Starter),
     Open(PathBuf),
     Close,
 }
@@ -415,6 +417,10 @@ impl DawApp {
             ProjectAction::Demo => {
                 self.replace_project(crate::demo::starter_demo(), None, false, ui_time);
                 self.set_status("Opened the OverDAW demo", false, ui_time);
+            }
+            ProjectAction::Starter(starter) => {
+                self.replace_project(starter.project(), None, false, ui_time);
+                self.set_status(format!("Started: {}", starter.title()), false, ui_time);
             }
             ProjectAction::Open(path) => match Project::load_from_file_with_report(&path) {
                 Ok((mut project, repair_notes)) => {

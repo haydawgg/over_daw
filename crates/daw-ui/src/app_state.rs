@@ -175,6 +175,12 @@ pub(crate) struct Layout {
     pub(crate) show_mixer_inspector: bool,
     pub(crate) show_compact_inspector: bool,
     pub(crate) show_keyboard_panel: bool,
+    /// The track inspector tab (not persisted).
+    pub(crate) inspector_tab: crate::track_inspector::InspectorTab,
+    /// The start screen is open (it waits behind audio setup and recovery).
+    pub(crate) show_start: bool,
+    /// Open the start screen at launch (persisted in app settings).
+    pub(crate) start_at_launch: bool,
 }
 
 /// Transport meter and keyboard-flash state decayed each frame.

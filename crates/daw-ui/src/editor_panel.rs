@@ -452,7 +452,7 @@ impl DawApp {
                                 if ui.add(theme::Button::new("Import Audio or MIDI").large()).clicked() {
                                     self.files.picker = Some(FilePicker::ImportMedia);
                                 }
-                                if !populated && ui.add(theme::Button::new("Open 4-Bar Demo").large()).clicked() {
+                                if !populated && ui.add(theme::Button::new("Open Demo Song").large()).clicked() {
                                     self.request_project_action(ProjectAction::Demo, ui_time);
                                     self.undo.rebase_frame(&self.project);
                                 }

@@ -19,6 +19,8 @@ use crate::{BottomTab, DawApp, ProjectAction, SelectedClip, clip_process, timeli
 pub(crate) enum Scenario {
     /// A new, empty project.
     Empty,
+    /// The start screen over an empty project.
+    Start,
     /// The starter demo in Arrange & Edit.
     Demo,
     /// The demo with extra tracks and a multi-clip selection.
@@ -66,6 +68,7 @@ impl Capture {
         let path = PathBuf::from(std::env::var_os("OVERDAW_CAPTURE")?);
         let scenario = match std::env::var("OVERDAW_CAPTURE_SCENARIO").as_deref() {
             Ok("empty") => Scenario::Empty,
+            Ok("start") => Scenario::Start,
             Ok("tracks") => Scenario::Tracks,
             Ok("mixer") => Scenario::Mixer,
             Ok("palette") => Scenario::Palette,
@@ -156,6 +159,10 @@ impl DawApp {
         // Screenshots never show the tip strip, whatever the saved preference says.
         self.layout.tips_dismissed = true;
         if scenario == Scenario::Empty {
+            return;
+        }
+        if scenario == Scenario::Start {
+            self.layout.show_start = true;
             return;
         }
         self.request_project_action(ProjectAction::Demo, 0.0);
@@ -439,7 +446,7 @@ impl DawApp {
                     0.0,
                 );
             }
-            Scenario::Empty | Scenario::Demo => {}
+            Scenario::Empty | Scenario::Start | Scenario::Demo => {}
         }
     }
 }

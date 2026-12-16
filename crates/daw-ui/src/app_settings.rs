@@ -83,6 +83,8 @@ pub(crate) struct AppSettings {
     /// View > Reduce Motion: no eased glides or pulsing indicators.
     #[serde(default)]
     pub reduce_motion: bool,
+    /// Open the start screen at launch.
+    pub show_start_screen: bool,
 }
 
 fn legacy_setup_complete() -> bool {
@@ -122,6 +124,7 @@ impl Default for AppSettings {
             sample_browser_open: false,
             favorite_samples: Vec::new(),
             reduce_motion: false,
+            show_start_screen: true,
         }
     }
 }
@@ -241,6 +244,7 @@ mod tests {
             favorite_samples: vec![PathBuf::from("fav.wav")],
             mixer_tab: true,
             reduce_motion: true,
+            show_start_screen: false,
         };
         saved.save_to(&path).unwrap();
         assert_eq!(AppSettings::load_from(&path), Some(saved));

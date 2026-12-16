@@ -64,6 +64,7 @@ impl DawApp {
                             }
                             None => {}
                         }
+                        self.command_item(ui, Id::StartScreen, ui_time);
                         self.command_item(ui, Id::OpenDemo, ui_time);
                         ui.separator();
                         for id in [Id::Save, Id::SaveAs, Id::CollectMedia] {
