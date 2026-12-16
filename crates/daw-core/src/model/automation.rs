@@ -70,6 +70,57 @@ impl AutomationLane {
         }
     }
 
+    /// Whether removing, shifting or copying `[start, end)` can change what the
+    /// lane plays outside that span: a point lies inside it or a sloped segment
+    /// crosses it. A lane holding one value everywhere is never reshaped. For an
+    /// insertion pass `start == end`.
+    #[must_use]
+    pub fn reshaped_by_span(&self, start: u64, end: u64) -> bool {
+        let Some(first) = self.points.first() else {
+            return false;
+        };
+        if self.points.iter().all(|p| p.value == first.value) {
+            return false;
+        }
+        let inside = self.points.iter().any(|p| (start..end).contains(&p.tick));
+        let before = first.tick < start;
+        let after = self.points.iter().any(|p| p.tick >= end);
+        inside || (before && after)
+    }
+
+    /// Adds breakpoints at `ticks` holding the values the lane plays there now,
+    /// so a later splice at those ticks cannot reshape a ramp that crosses them.
+    /// Playback is unchanged: the left part of a split curve keeps its exact
+    /// shape and the right part gets the closest bend. Ticks that already hold a
+    /// point are left alone.
+    pub fn anchor_at(&mut self, ticks: &[u64]) {
+        if self.points.is_empty() {
+            return;
+        }
+        // Values come from the lane as it was, so one anchor's fitted bend
+        // cannot shift the value of the next.
+        let anchors: Vec<(u64, f32)> = ticks
+            .iter()
+            .filter_map(|&tick| Some((tick, self.value_at(tick)?)))
+            .collect();
+        for (tick, value) in anchors {
+            let index = self.points.partition_point(|p| p.tick < tick);
+            if self.points.get(index).is_some_and(|p| p.tick == tick) {
+                continue;
+            }
+            let curve = match (index.checked_sub(1), self.points.get(index)) {
+                (Some(prev), Some(next)) => {
+                    let a = self.points[prev];
+                    let t = (tick - a.tick) as f32 / next.tick.saturating_sub(a.tick).max(1) as f32;
+                    split_curve_tail(a.curve, t)
+                }
+                _ => 0.0,
+            };
+            self.points
+                .insert(index, AutomationPoint { tick, value, curve });
+        }
+    }
+
     /// Sorts points, drops duplicates and non-finite values, and clamps values to `range`.
     pub fn sanitize(&mut self, range: std::ops::RangeInclusive<f32>) {
         self.points.retain(|p| p.value.is_finite());
@@ -233,6 +284,33 @@ pub fn automation_value(points: &[AutomationPoint], tick: u64) -> Option<f32> {
     let span = b.tick.saturating_sub(a.tick).max(1) as f32;
     let t = ((tick - a.tick) as f32 / span).clamp(0.0, 1.0);
     Some(a.value + (b.value - a.value) * automation_curve(t, a.curve))
+}
+
+/// The bend for the part of a curved segment after position `t` (`0..1`)
+/// once a breakpoint splits it there. The part before `t` keeps `curve`
+/// exactly (a power curve scales into itself); the part after is matched at
+/// its midpoint, the closest single bend.
+fn split_curve_tail(curve: f32, t: f32) -> f32 {
+    if curve.abs() < 1e-3 || !(t > 0.0 && t < 1.0) {
+        return 0.0;
+    }
+    let at = |x: f32| automation_curve(x, curve);
+    let (start, span) = (at(t), 1.0 - at(t));
+    if span <= f32::EPSILON {
+        return 0.0;
+    }
+    let mid = (at(t + (1.0 - t) * 0.5) - start) / span;
+    if !(mid > 0.0 && mid < 1.0) {
+        return 0.0;
+    }
+    // mid = 0.5^k with k = 2^(2.5 * bend).
+    let exponent = mid.ln() / 0.5_f32.ln();
+    let bend = exponent.log2() / 2.5;
+    if bend.is_finite() && bend.abs() >= 1e-3 {
+        bend.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 /// Shapes a segment position `t` (`0..=1`) by `curve` (`-1..=1`).

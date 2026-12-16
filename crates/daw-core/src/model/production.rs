@@ -135,17 +135,12 @@ impl Project {
             }
             // Guard both sides of the splice against interpolation to a
             // formerly distant breakpoint.
-            let mut edges = Vec::new();
-            for tick in [a, b, c] {
-                for x in [tick.checked_sub(1), Some(tick)].into_iter().flatten() {
-                    if let Some(v) = l.value_at(x) {
-                        edges.push((x, v))
-                    }
-                }
-            }
-            for (x, v) in edges {
-                l.insert_point(x, v);
-            }
+            let edges: Vec<u64> = [a, b, c]
+                .into_iter()
+                .flat_map(|tick| [tick.checked_sub(1), Some(tick)])
+                .flatten()
+                .collect();
+            l.anchor_at(&edges);
             for p in &mut l.points {
                 p.tick = shift(p.tick);
             }
