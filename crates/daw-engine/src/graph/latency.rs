@@ -2,6 +2,20 @@
 
 use super::*;
 
+impl PathLatencies {
+    /// No latency anywhere: the starting point of every computation.
+    pub(super) const EMPTY: Self = Self {
+        arrival: [0; MAX_TRACKS],
+        out_time: [0; MAX_TRACKS],
+        out_delay: [0; MAX_TRACKS],
+        send_delay: [[0; MAX_RETURNS]; MAX_TRACKS],
+        sc_delay: [[0; daw_core::MAX_TRACK_EFFECTS]; MAX_TRACKS],
+        sc_main_delay: [[0; daw_core::MAX_TRACK_EFFECTS]; MAX_TRACKS],
+        master: 0,
+        capped: false,
+    };
+}
+
 impl TrackMixer {
     /// Signal-path timing of every node this block (Plan 5.1 path model).
     ///
@@ -16,6 +30,9 @@ impl TrackMixer {
     /// allocation-free; cycles (rejected upstream) are broken arbitrarily
     /// and only lose alignment, never safety.
     pub(super) fn path_latencies(&self) -> PathLatencies {
+        if let Some(paths) = self.cached_path_latencies() {
+            return *paths;
+        }
         self.path_latencies_with_stale(self.last_render_frames)
     }
 
@@ -27,16 +44,7 @@ impl TrackMixer {
     /// sub-slices without any plug-in changing its latency.
     pub(super) fn path_latencies_with_stale(&self, stale_frames: usize) -> PathLatencies {
         let count = self.channels.len().min(MAX_TRACKS);
-        let mut paths = PathLatencies {
-            arrival: [0; MAX_TRACKS],
-            out_time: [0; MAX_TRACKS],
-            out_delay: [0; MAX_TRACKS],
-            send_delay: [[0; MAX_RETURNS]; MAX_TRACKS],
-            sc_delay: [[0; daw_core::MAX_TRACK_EFFECTS]; MAX_TRACKS],
-            sc_main_delay: [[0; daw_core::MAX_TRACK_EFFECTS]; MAX_TRACKS],
-            master: 0,
-            capped: false,
-        };
+        let mut paths = PathLatencies::EMPTY;
         let mut own_base = [0_u32; MAX_TRACKS];
         let mut target = [usize::MAX; MAX_TRACKS];
         let mut sends = [[usize::MAX; MAX_RETURNS]; MAX_TRACKS];
@@ -252,13 +260,15 @@ impl TrackMixer {
     /// Whether some plug-in chain or path is longer than the mixer can
     /// compensate for.
     pub(super) fn latency_capped(&self) -> bool {
-        self.path_latencies().capped
+        self.cached_path_latencies()
+            .map_or_else(|| self.path_latencies().capped, |paths| paths.capped)
     }
 
     /// Plug-in latency of the mix up to the master bus (every path arrives
     /// there at this offset).
     pub(super) fn total_latency(&self) -> usize {
-        self.path_latencies().master as usize
+        self.cached_path_latencies()
+            .map_or_else(|| self.path_latencies().master, |paths| paths.master) as usize
     }
 
     /// Master-bus insert latency, clamped to the compensation limit.

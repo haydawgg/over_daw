@@ -586,9 +586,14 @@ impl TrackMixer {
             &mut self.scratch_r,
             frames,
         );
+        // Resolve the rack slot once for the whole chain; an empty chain
+        // with no sidechain state left to clear does no per-insert work.
+        let rack_slot = self.clap_rack.resolve_slot(track_id, slot_index);
+        let mounted = rack_slot.map_or(0, |slot| self.clap_rack.effect_mask_in(slot));
         let mut applied_main_delay = 0_u32;
         for fx_index in 0..daw_core::MAX_TRACK_EFFECTS {
-            let source_id = self.clap_rack.sidechain_source(track_id, fx_index);
+            let source_id =
+                rack_slot.map_or(0, |slot| self.clap_rack.sidechain_source_in(slot, fx_index));
             // Main-path delay for early sidechains: apply only
             // the increment since the previous insert.
             let want_main = if slot_index < MAX_TRACKS {
@@ -596,6 +601,13 @@ impl TrackMixer {
             } else {
                 0
             };
+            if mounted & (1 << fx_index) == 0
+                && source_id == 0
+                && want_main <= applied_main_delay
+                && self.channels[slot_index].sc_sources[fx_index] == 0
+            {
+                continue;
+            }
             if want_main > applied_main_delay {
                 let delta = (want_main - applied_main_delay) as usize;
                 let slot = &mut self.channels[slot_index];
@@ -620,8 +632,11 @@ impl TrackMixer {
             } else {
                 None
             };
-            self.clap_rack.process_effect_at(
-                track_id,
+            let Some(rack_slot) = rack_slot else {
+                continue;
+            };
+            self.clap_rack.process_effect_in(
+                rack_slot,
                 fx_index,
                 &mut self.scratch_l,
                 &mut self.scratch_r,

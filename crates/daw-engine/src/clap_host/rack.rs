@@ -569,6 +569,75 @@ impl ClapPluginRack {
         transport: Option<&TransportEvent>,
         sidechain: Option<(&[f32], &[f32])>,
     ) {
+        let Some(slot) = self.resolve_slot(track_id, usize::MAX) else {
+            return;
+        };
+        self.process_effect_in(slot, effect_index, io_l, io_r, frames, transport, sidechain);
+    }
+
+    /// Finds `track_id`'s slot once, so a caller walking a whole insert chain
+    /// does not repeat the linear slot search per insert. `hint` is the
+    /// index to try first (the mixer passes its own channel index, which
+    /// usually matches because both racks fill the first free slot).
+    pub(crate) fn resolve_slot(&self, track_id: u64, hint: usize) -> Option<RackSlotRef> {
+        if track_id == daw_core::MASTER_BUS_ID {
+            return Some(RackSlotRef::Master);
+        }
+        if track_id == 0 {
+            return None;
+        }
+        if self.slots.get(hint).is_some_and(|s| s.track_id == track_id) {
+            return Some(RackSlotRef::Track(hint));
+        }
+        self.slots
+            .iter()
+            .position(|s| s.track_id == track_id)
+            .map(RackSlotRef::Track)
+    }
+
+    fn slot_at(&self, slot: RackSlotRef) -> &ClapTrackSlot {
+        match slot {
+            RackSlotRef::Master => &self.master_slot,
+            RackSlotRef::Track(idx) => &self.slots[idx],
+        }
+    }
+
+    /// Bitmask of the insert positions that hold an effect (bit n = insert n).
+    pub(crate) fn effect_mask_in(&self, slot: RackSlotRef) -> u32 {
+        self.slot_at(slot)
+            .effects
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (idx, fx)| {
+                if fx.is_some() {
+                    mask | (1 << idx)
+                } else {
+                    mask
+                }
+            })
+    }
+
+    /// [`Self::sidechain_source`] for an already resolved slot.
+    pub(crate) fn sidechain_source_in(&self, slot: RackSlotRef, effect_index: usize) -> u64 {
+        self.slot_at(slot)
+            .sidechain_sources
+            .get(effect_index)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// [`Self::process_effect_at`] for an already resolved slot.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn process_effect_in(
+        &mut self,
+        slot: RackSlotRef,
+        effect_index: usize,
+        io_l: &mut [f32],
+        io_r: &mut [f32],
+        frames: usize,
+        transport: Option<&TransportEvent>,
+        sidechain: Option<(&[f32], &[f32])>,
+    ) {
         let frames = frames
             .min(io_l.len())
             .min(io_r.len())
@@ -577,13 +646,9 @@ impl ClapPluginRack {
         if frames == 0 {
             return;
         }
-        let slot = if track_id == daw_core::MASTER_BUS_ID {
-            &mut self.master_slot
-        } else {
-            let Some(idx) = self.slots.iter().position(|s| s.track_id == track_id) else {
-                return;
-            };
-            &mut self.slots[idx]
+        let slot = match slot {
+            RackSlotRef::Master => &mut self.master_slot,
+            RackSlotRef::Track(idx) => &mut self.slots[idx],
         };
         let Some(Some(fx)) = slot.effects.get_mut(effect_index) else {
             return;
