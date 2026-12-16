@@ -113,6 +113,7 @@ impl Window {
 pub(crate) enum Modal {
     Files,
     AudioImport,
+    YouTubeImport,
     Palette,
 }
 
@@ -131,6 +132,8 @@ impl ModalStack {
                 Some(Modal::Files)
             } else if app.audio_to_midi.open {
                 Some(Modal::AudioImport)
+            } else if app.youtube_import.open {
+                Some(Modal::YouTubeImport)
             } else if app.palette.is_open() {
                 Some(Modal::Palette)
             } else {

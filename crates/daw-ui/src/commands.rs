@@ -81,6 +81,7 @@ commands! {
     Save, General, "Save Project", cmd(Key::S);
     OpenDemo, General, "Open Demo";
     ImportAudio, General, "Import Audio";
+    ImportYouTube, General, "Import YouTube Audio as MP3";
     ImportMidi, General, "Import MIDI";
     ExportAudio, General, "Export Audio";
     ExportStems, General, "Export Stems";
@@ -191,6 +192,7 @@ impl CommandId {
             CollectMedia => "Collect All Media & Save…",
             ImportMidi => "Import MIDI…",
             ImportAudio => "Import Audio…",
+            ImportYouTube => "Import YouTube Audio…",
             ExportMidi => "Export MIDI…",
             ExportAudio => "Export Audio…",
             ExportStems => "Export Stems…",
@@ -607,6 +609,7 @@ impl DawApp {
             Save => self.save_project_or_pick(false, time),
             OpenDemo => self.request_project_action(ProjectAction::Demo, time),
             ImportAudio => self.files.picker = Some(FilePicker::ImportAudio),
+            ImportYouTube => self.youtube_import.show(),
             ImportMidi => self.files.picker = Some(FilePicker::ImportMidi),
             ExportMidi => self.files.picker = Some(FilePicker::ExportMidi),
             ExportAudio | ExportStems => {

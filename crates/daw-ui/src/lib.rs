@@ -64,6 +64,7 @@ mod track_templates;
 mod transport;
 mod tuner;
 mod workspace_layout;
+mod youtube_import;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -244,6 +245,7 @@ struct DawApp {
     track_render: Option<track_render::TrackRenderJob>,
     clip_process: Option<clip_process::ClipProcessJob>,
     audio_to_midi: audio_to_midi::AudioToMidiPanel,
+    youtube_import: youtube_import::YouTubeImport,
 
     latest_telemetry: Option<TelemetrySnapshot>,
     retired_garbage_count: u64,
@@ -287,6 +289,7 @@ impl Drop for DawApp {
         // Stop the import worker (and any yt-dlp/ffmpeg child) before the
         // process exits; its temp dir is cleaned by the worker's own guards.
         self.audio_to_midi.abandon();
+        self.youtube_import.abandon();
         self.retire_all_clap_nodes(CLAP_TEARDOWN_TIMEOUT);
         self.audio.host = None;
         self.drain_clap_garbage();
@@ -380,6 +383,7 @@ impl DawApp {
             track_render: None,
             clip_process: None,
             audio_to_midi: audio_to_midi::AudioToMidiPanel::default(),
+            youtube_import: youtube_import::YouTubeImport::default(),
             latest_telemetry: None,
             retired_garbage_count: 0,
             clap: clap_ui::ClapHosting::default(),
@@ -559,9 +563,11 @@ impl eframe::App for DawApp {
         self.poll_track_render(ui_time);
         self.poll_clip_process(ui_time);
         self.poll_audio_to_midi(ui_time);
+        self.poll_youtube_import(ui_time);
         if self.track_render.is_some()
             || self.clip_process.is_some()
             || self.audio_to_midi.is_running()
+            || self.youtube_import.is_running()
             || self.audio_to_midi.sf_download_active()
         {
             // Worker threads don't wake the UI, so check back for their results.
@@ -715,6 +721,7 @@ impl eframe::App for DawApp {
         self.flush_queued_sync();
 
         self.draw_audio_to_midi_panel(&ctx, ui_time);
+        self.draw_youtube_import(&ctx, ui_time);
         self.draw_reliability(&ctx);
         self.draw_studio(&ctx);
         self.draw_audio_settings(&ctx, ui_time);
