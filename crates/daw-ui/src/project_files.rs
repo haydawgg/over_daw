@@ -68,6 +68,54 @@ pub(crate) struct FileWorkflow {
     last_directory: Option<PathBuf>,
     action_error: Option<String>,
     active_picker: Option<ActivePicker>,
+    /// Project save writing on a background thread.
+    saving: Option<PendingSave>,
+    /// Write project saves on a background thread so serializing and
+    /// fsyncing a large project never freezes the UI. Off by default so
+    /// tests observe a save as soon as it is requested; the app turns it on.
+    background_saves: bool,
+}
+
+impl FileWorkflow {
+    pub(crate) fn new() -> Self {
+        Self {
+            background_saves: !cfg!(test),
+            ..Self::default()
+        }
+    }
+}
+
+/// A project save whose file write is still running.
+struct PendingSave {
+    writer: SaveWriter,
+    path: PathBuf,
+    /// The project exactly as written, which becomes the saved baseline.
+    snapshot: Project,
+    before_action: bool,
+}
+
+enum SaveWriter {
+    Thread(std::thread::JoinHandle<std::io::Result<()>>),
+    /// Written in the foreground (or the thread could not be started).
+    Done(std::io::Result<()>),
+}
+
+impl SaveWriter {
+    fn is_finished(&self) -> bool {
+        match self {
+            Self::Thread(handle) => handle.is_finished(),
+            Self::Done(_) => true,
+        }
+    }
+
+    fn join(self) -> std::io::Result<()> {
+        match self {
+            Self::Thread(handle) => handle
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("save writer panicked"))),
+            Self::Done(result) => result,
+        }
+    }
 }
 
 struct ActivePicker {
@@ -573,6 +621,8 @@ impl DawApp {
     }
 
     fn finish_save(&mut self, path: PathBuf, overwrite: bool, before_action: bool, ui_time: f64) {
+        // One save at a time: let an earlier write land (and report) first.
+        self.poll_pending_save(true, ui_time);
         self.flush_midi_learn_gesture();
         let failures = self.snapshot_all_clap_states_into_project();
         if let Some(message) = crate::clap_sync::snapshot_abort_message(&failures) {
@@ -582,7 +632,8 @@ impl DawApp {
             self.set_status(message, true, ui_time);
             return;
         }
-        let mut saved = self.project.clone();
+        let snapshot = self.project.clone();
+        let mut saved = snapshot.clone();
         if let Some(folder) = path.parent().and_then(|dir| std::path::absolute(dir).ok()) {
             relativize_saved_project_paths(&mut saved, &folder);
             for plugin in &mut saved.master_effects {
@@ -591,16 +642,70 @@ impl DawApp {
                 }
             }
         }
-        match check_destination(&self.project, &path, None)
-            .and_then(|()| saved.save_to_file_with_overwrite(&path, overwrite))
-        {
+        self.undo.gesture_in_progress = false;
+        let checked = snapshot.clone();
+        let destination = path.clone();
+        let write = move || {
+            check_destination(&checked, &destination, None)
+                .and_then(|()| saved.save_to_file_with_overwrite(&destination, overwrite))
+        };
+        let writer = if self.files.background_saves {
+            match std::thread::Builder::new()
+                .name("overdaw-save".into())
+                .spawn(write)
+            {
+                Ok(handle) => SaveWriter::Thread(handle),
+                Err(err) => SaveWriter::Done(Err(err)),
+            }
+        } else {
+            SaveWriter::Done(write())
+        };
+        self.files.saving = Some(PendingSave {
+            writer,
+            path,
+            snapshot,
+            before_action,
+        });
+        if self.files.background_saves {
+            self.set_status("Saving…", false, ui_time);
+        } else {
+            self.poll_pending_save(true, ui_time);
+        }
+    }
+
+    /// Whether a project save is still being written.
+    #[cfg(test)]
+    pub(crate) fn save_in_progress(&self) -> bool {
+        self.files.saving.is_some()
+    }
+
+    /// Completes a finished background save (or waits for it when `block`):
+    /// updates the saved baseline and runs whatever waited on the save.
+    pub(crate) fn poll_pending_save(&mut self, block: bool, ui_time: f64) {
+        let Some(pending) = self
+            .files
+            .saving
+            .take_if(|pending| block || pending.writer.is_finished())
+        else {
+            return;
+        };
+        let PendingSave {
+            writer,
+            path,
+            snapshot,
+            before_action,
+        } = pending;
+        let result = writer.join();
+        match result {
             Ok(()) => {
                 self.doc.remember_recent(&path);
                 self.doc.path = Some(path.clone());
-                self.doc.saved = Some(self.project.clone());
-                self.doc.dirty = false;
-                self.undo.gesture_in_progress = false;
-                self.clear_recovery();
+                // Edits made while the file was being written stay dirty.
+                self.doc.dirty = crate::projects_differ_ignoring_runtime(&snapshot, &self.project);
+                self.doc.saved = Some(snapshot);
+                if !self.doc.dirty {
+                    self.clear_recovery();
+                }
                 self.set_status(format!("Saved {}", path.display()), false, ui_time);
                 if before_action && let Some(action) = self.files.pending_action.take() {
                     self.apply_project_action(action, ui_time);
@@ -726,7 +831,11 @@ impl DawApp {
     }
 
     pub(crate) fn poll_file_jobs(&mut self, ctx: &egui::Context, ui_time: f64) {
-        if ctx.input(|input| input.viewport().close_requested())
+        let close_requested = ctx.input(|input| input.viewport().close_requested());
+        // Closing waits for an in-flight save, so it is judged on the
+        // saved state and the write is never cut off by process exit.
+        self.poll_pending_save(close_requested, ui_time);
+        if close_requested
             && !self.files.closing
             && (self.doc.dirty
                 || self.undo.gesture_in_progress
@@ -1054,6 +1163,7 @@ impl DawApp {
         self.draw_recovery_dialog(ctx, ui_time);
         self.run_file_picker(ctx, frame, ui_time);
         if self.files.closing {
+            self.poll_pending_save(true, ui_time);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -3222,6 +3332,29 @@ mod tests {
         assert!(app.files.pending_action.is_none());
         assert!(!app.doc.dirty);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn background_save_lands_and_keeps_edits_made_while_writing_dirty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("song.overdaw.json");
+        let mut app = DawApp::new();
+        app.files.background_saves = true;
+        app.project.name = "Written".to_owned();
+        app.update_dirty_state();
+
+        app.finish_save(path.clone(), false, false, 0.0);
+        // An edit while the file is still being written.
+        app.project.name = "Edited during save".to_owned();
+        app.poll_pending_save(true, 0.1);
+
+        assert!(!app.save_in_progress());
+        assert_eq!(Project::load_from_file(&path).unwrap().name, "Written");
+        assert_eq!(app.doc.path.as_deref(), Some(path.as_path()));
+        assert!(app.doc.dirty, "the edit made during the write is unsaved");
+        app.project.name = "Written".to_owned();
+        app.update_dirty_state();
+        assert!(!app.doc.dirty, "the baseline is the project as written");
     }
 
     #[test]

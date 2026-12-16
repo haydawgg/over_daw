@@ -363,7 +363,7 @@ impl DawApp {
             piano_roll: PianoRollView::default(),
             audio_editor: audio_clip_editor::AudioClipEditor::default(),
             mixer: MixerView::default(),
-            files: FileWorkflow::default(),
+            files: FileWorkflow::new(),
             media_loader: MediaLoader::new(),
             samples: sample_browser::SampleBrowser::from_settings(
                 settings.sample_folders.clone(),
