@@ -125,6 +125,11 @@ impl DawApp {
             )
             .show(ui, |ui| {
                 use theme::{palette, role};
+                // A soloed track is named here, in the status bar's fixed row, so the
+                // reason for silence is always on screen and showing it never moves
+                // the button that caused it.
+                let solo_label = solo_summary(&self.project);
+                let solo_reserve = if solo_label.is_some() { 150.0 } else { 0.0 };
                 ui.horizontal_centered(|ui| {
                     // Messages live in the status bar so they never cover the editor or mixer.
                     let message = self
@@ -154,7 +159,8 @@ impl DawApp {
                                 // overlapping it. Set on the frame's child ui so
                                 // it cannot shrink the outer row's layout area.
                                 ui.set_max_width(
-                                    (ui.available_width() - 380.0).clamp(160.0, 560.0),
+                                    (ui.available_width() - 380.0 - solo_reserve)
+                                        .clamp(160.0, 560.0),
                                 );
                                 ui.spacing_mut().button_padding = egui::vec2(6.0, 0.0);
                                 theme::status_dot(
@@ -330,6 +336,31 @@ impl DawApp {
                         {
                             self.reliability.open = true;
                         }
+                        let solo_shown = ui.ctx().animate_bool_with_time(
+                            egui::Id::unique("status_solo_shown"),
+                            solo_label.is_some(),
+                            crate::motion::duration(ui.ctx(), 0.16),
+                        );
+                        if let Some((label, accessible)) = &solo_label {
+                            ui.add_space(10.0);
+                            let clear = ui
+                                .scope(|ui| {
+                                    ui.multiply_opacity(solo_shown.max(0.05));
+                                    ui.add(
+                                        theme::Button::new(label.as_str())
+                                            .small()
+                                            .pill()
+                                            .toggled(true, role::SOLO, theme::OnStyle::Tint)
+                                            .with_icon(theme::Icon::Close)
+                                            .accessible_label(accessible.as_str())
+                                            .tooltip("Clear Solo: every track plays again"),
+                                    )
+                                })
+                                .inner;
+                            if clear.clicked() {
+                                self.run_command(crate::CommandId::ClearSolo, ui.ctx(), ui_time);
+                            }
+                        }
                         if self.recording.live_input.is_some() {
                             ui.add_space(10.0);
                             input_meter(ui, self.recording.input_level);
@@ -370,6 +401,30 @@ impl DawApp {
             Some(format!("{count} {noun} · {length}"))
         })
     }
+}
+
+/// "Solo · Bass" (shortened to fit) and its spoken Clear Solo label, when any
+/// non-return track is soloed.
+fn solo_summary(project: &daw_core::Project) -> Option<(String, String)> {
+    let mut solos = project.tracks.iter().filter(|t| t.solo && !t.is_return());
+    let first = solos.next()?;
+    Some(match solos.count() {
+        0 => {
+            let name: String = if first.name.chars().count() > 14 {
+                first.name.chars().take(13).chain(['…']).collect()
+            } else {
+                first.name.clone()
+            };
+            (
+                format!("Solo · {name}"),
+                format!("Clear solo on {}", first.name),
+            )
+        }
+        n => (
+            format!("Solo · {} tracks", n + 1),
+            format!("Clear solo on {} tracks", n + 1),
+        ),
+    })
 }
 
 /// Status-bar audio input level while recording audio or testing the input.

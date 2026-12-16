@@ -531,7 +531,7 @@ pub fn set_reduced_motion(ctx: &egui::Context, reduced: bool) {
 }
 
 fn reduced_motion(ctx: &egui::Context) -> bool {
-    ctx.style_of(egui::Theme::Dark).animation_time <= 0.0
+    crate::motion::reduced(ctx)
 }
 
 /// Control heights on the 20 / 24 / 32 scale.
@@ -567,7 +567,7 @@ impl Size {
         }
     }
 
-    const fn radius(self) -> u8 {
+    pub(crate) const fn radius(self) -> u8 {
         match self {
             Self::Small | Self::Medium | Self::Large => radius::SM,
         }
@@ -788,6 +788,11 @@ impl Button {
 }
 
 /// Mixes two colors in gamma space (`t = 0` → `a`).
+/// `color` moved `t` of the way toward white (highlights, flashes, glints).
+pub fn lighten(color: Color32, t: f32) -> Color32 {
+    mix(color, Color32::WHITE, t)
+}
+
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     a.lerp_to_gamma(b, t.clamp(0.0, 1.0))
 }
@@ -1071,9 +1076,22 @@ impl Widget for Button {
                 } else {
                     look.text
                 };
+                // The glyph (never the button) squeezes while held and springs back
+                // past its rest size once on release.
+                let squeeze = crate::motion::spring(
+                    ctx,
+                    response.id.with("icon_press"),
+                    if response.is_pointer_button_down_on() && enabled {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    crate::motion::Spring::PRESS,
+                );
+                let glyph_w = icon_w * (1.0 - 0.14 * squeeze);
                 match (icon, self.morph) {
-                    (Icon::Play, Some(t)) => paint_play_pause(painter, center, icon_w, tint, t),
-                    _ => paint_icon(painter, icon, center, icon_w, tint),
+                    (Icon::Play, Some(t)) => paint_play_pause(painter, center, glyph_w, tint, t),
+                    _ => paint_icon(painter, icon, center, glyph_w, tint),
                 }
                 x += icon_w + if galley.is_some() { gap } else { 0.0 };
             }
@@ -1405,46 +1423,78 @@ pub fn segmented_with_tips<T: PartialEq + Copy>(
         x += *w;
     }
 
+    // Resolve the click before painting anything, so every label and the indicator
+    // agree on one selection in the frame the click lands.
     let mut changed = false;
     let mut responses = Vec::with_capacity(options.len());
-    for (index, ((option, label), seg)) in options.iter().zip(&seg_rects).enumerate() {
+    for (index, ((option, _), seg)) in options.iter().zip(&seg_rects).enumerate() {
         let mut response = ui.interact(*seg, base_id.with(index), Sense::click());
         if let Some(tip) = tips.get(index).filter(|tip| !tip.is_empty()) {
             response = response.on_hover_text(*tip);
         }
+        if response.clicked() && *value != *option {
+            *value = *option;
+            changed = true;
+        }
+        responses.push(response);
+    }
+    for (response, (option, label)) in responses.iter().zip(options) {
         let selected = *value == *option;
         response.widget_info(|| {
             egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, *label)
         });
-        if response.clicked() && !selected {
-            *value = *option;
-            changed = true;
-        }
-        responses.push((response, *option == *value));
     }
 
+    // The indicator's two edges are springs: the edge in the direction of travel
+    // leads and the other catches up, so the pill stretches toward the new label
+    // and settles into it. A click mid-slide turns it around with its momentum.
     let seg_radius = CornerRadius::same(radius::XS);
-    if let Some(sel_idx) = options.iter().position(|(opt, _)| *opt == *value) {
+    let selected_index = options.iter().position(|(opt, _)| *opt == *value);
+    let mut indicator_span = None;
+    if let Some(sel_idx) = selected_index {
+        let ctx = ui.ctx();
         let target = seg_rects[sel_idx];
-        let rel_x = target.left() - rect.left();
-        let anim_x = ui
-            .ctx()
-            .animate_value_with_time(base_id.with("slide_x"), rel_x, 0.14);
-        let anim_w =
-            ui.ctx()
-                .animate_value_with_time(base_id.with("slide_w"), target.width(), 0.14);
-        let indicator = Rect::from_min_size(
-            pos2(rect.left() + anim_x, rect.top() + 2.0),
-            vec2(anim_w, rect.height() - 4.0),
+        let (target_l, target_r) = (target.left() - rect.left(), target.right() - rect.left());
+        let dir_id = base_id.with("slide_dir");
+        let (last_idx, dir) = ctx
+            .data(|d| d.get_temp::<(usize, f32)>(dir_id))
+            .unwrap_or((sel_idx, 0.0));
+        let dir = if sel_idx == last_idx {
+            dir
+        } else if sel_idx > last_idx {
+            1.0
+        } else {
+            -1.0
+        };
+        ctx.data_mut(|d| d.insert_temp(dir_id, (sel_idx, dir)));
+        let (left_spring, right_spring) = if dir > 0.0 {
+            (crate::motion::Spring::TRAIL, crate::motion::Spring::LEAD)
+        } else {
+            (crate::motion::Spring::LEAD, crate::motion::Spring::TRAIL)
+        };
+        let max_x = rect.width() - 2.0;
+        let l = crate::motion::spring(ctx, base_id.with("edge_l"), target_l, left_spring)
+            .clamp(2.0, max_x);
+        let r = crate::motion::spring(ctx, base_id.with("edge_r"), target_r, right_spring)
+            .clamp(l + 4.0, max_x.max(l + 4.0));
+        let indicator = Rect::from_min_max(
+            pos2(rect.left() + l, rect.top() + 2.0),
+            pos2(rect.left() + r, rect.bottom() - 2.0),
         );
         painter.rect_filled(indicator, seg_radius, role::PRIMARY_CONTAINER);
+        indicator_span = Some((indicator.left(), indicator.right()));
     }
 
-    for ((seg, galley), (response, selected)) in seg_rects.iter().zip(galleys).zip(responses) {
+    for ((seg, galley), (response, (option, _))) in seg_rects
+        .iter()
+        .zip(galleys)
+        .zip(responses.iter().zip(options))
+    {
+        let selected = *value == *option;
         let hover = ui.ctx().animate_bool_with_time(
             response.id.with("hover"),
             response.hovered() && !selected,
-            0.09,
+            crate::motion::duration(ui.ctx(), 0.09),
         );
         if !selected && hover > 0.0 {
             painter.rect_filled(
@@ -1453,9 +1503,11 @@ pub fn segmented_with_tips<T: PartialEq + Copy>(
                 mix(Color32::TRANSPARENT, palette::BG3, hover),
             );
         }
-        let focus =
-            ui.ctx()
-                .animate_bool_with_time(response.id.with("focus"), response.has_focus(), 0.10);
+        let focus = ui.ctx().animate_bool_with_time(
+            response.id.with("focus"),
+            response.has_focus(),
+            crate::motion::duration(ui.ctx(), 0.10),
+        );
         if focus > 0.0 {
             painter.rect_stroke(
                 *seg,
@@ -1464,12 +1516,37 @@ pub fn segmented_with_tips<T: PartialEq + Copy>(
                 StrokeKind::Inside,
             );
         }
-        let text = if selected {
-            role::ON_PRIMARY_CONTAINER
+        // Labels light exactly where the indicator covers them, so the color edge
+        // travels across the letters with the pill.
+        let pos = seg.center() - galley.size() / 2.0;
+        let text_rect = Rect::from_min_size(pos, galley.size());
+        let lit_rect = indicator_span.map_or(Rect::NOTHING, |(l, r)| {
+            Rect::from_x_y_ranges(l..=r, text_rect.y_range()).intersect(text_rect)
+        });
+        let unlit = mix(palette::TEXT_MUTED, palette::TEXT, hover);
+        if lit_rect.width() <= 0.5 {
+            painter.galley(pos, galley.clone(), unlit);
         } else {
-            mix(palette::TEXT_MUTED, palette::TEXT, hover)
-        };
-        painter.galley(seg.center() - galley.size() / 2.0, galley, text);
+            // The uncovered parts on either side of the pill.
+            for x in [
+                text_rect.left()..=lit_rect.left(),
+                lit_rect.right()..=text_rect.right(),
+            ] {
+                if x.end() - x.start() > 0.5 {
+                    painter
+                        .with_clip_rect(
+                            Rect::from_x_y_ranges(x, text_rect.y_range())
+                                .intersect(painter.clip_rect()),
+                        )
+                        .galley(pos, galley.clone(), unlit);
+                }
+            }
+        }
+        if lit_rect.width() > 0.5 {
+            painter
+                .with_clip_rect(lit_rect.intersect(painter.clip_rect()))
+                .galley(pos, galley, role::ON_PRIMARY_CONTAINER);
+        }
         if response.hovered() && !selected {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -1552,7 +1629,7 @@ impl Widget for Switch<'_> {
             let anim = ctx.animate_bool_with_time_and_easing(
                 response.id.with("switch"),
                 *self.on,
-                0.12,
+                crate::motion::duration(ctx, 0.12),
                 emath_ease_out,
             );
             let hover = ctx.animate_bool_with_time(
@@ -1861,9 +1938,11 @@ pub fn linear_progress(ui: &mut Ui, fraction: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(width, 6.0), Sense::hover());
     if ui.is_rect_visible(rect) {
         let clamped = fraction.clamp(0.0, 1.0);
-        let animated =
-            ui.ctx()
-                .animate_value_with_time(ui.scope_id().with("linear_progress"), clamped, 0.16);
+        let animated = ui.ctx().animate_value_with_time(
+            ui.scope_id().with("linear_progress"),
+            clamped,
+            crate::motion::duration(ui.ctx(), 0.16),
+        );
         let painter = ui.painter();
         let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.0));
         painter.rect_filled(track, CornerRadius::same(radius::XS), palette::BG0);
@@ -3192,6 +3271,192 @@ mod tests {
         ] {
             check(Button::new(format!("{color:?}")).toggled(true, color, OnStyle::Solid));
         }
+    }
+
+    /// A two-option segmented control driven one 60 Hz frame at a time.
+    struct Segments {
+        ctx: egui::Context,
+        choice: u8,
+        time: f64,
+    }
+
+    /// One frame: the indicator, and for each label the x-span painted lit (if any)
+    /// and whether any part was painted unlit.
+    struct SegFrame {
+        indicator: Rect,
+        lit: [Option<egui::Rangef>; 2],
+        unlit: [bool; 2],
+        text_width: [f32; 2],
+    }
+
+    impl SegFrame {
+        fn fully_lit(&self, label: usize) -> bool {
+            !self.unlit[label]
+                && self.lit[label].is_some_and(|x| x.span() >= self.text_width[label] - 0.5)
+        }
+    }
+
+    impl Segments {
+        fn new(reduced: bool) -> Self {
+            let ctx = egui::Context::default();
+            install(&ctx);
+            set_reduced_motion(&ctx, reduced);
+            let mut segments = Self {
+                ctx,
+                choice: 0,
+                time: 0.0,
+            };
+            segments.frame(vec![]);
+            segments
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> SegFrame {
+            self.time += 1.0 / 60.0;
+            let choice = &mut self.choice;
+            let mut output = self.ctx.run_ui(
+                egui::RawInput {
+                    time: Some(self.time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    segmented(
+                        ui,
+                        "view_test",
+                        choice,
+                        &[(0, "Arrange"), (1, "Mixer")],
+                        Size::Medium,
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            let mut frame = SegFrame {
+                indicator: Rect::NOTHING,
+                lit: [None; 2],
+                unlit: [false; 2],
+                text_width: [0.0; 2],
+            };
+            for clipped in &output.shapes {
+                match &clipped.shape {
+                    egui::Shape::Rect(r) if r.fill == role::PRIMARY_CONTAINER => {
+                        frame.indicator = r.rect;
+                    }
+                    egui::Shape::Text(t) => {
+                        let label = match t.galley.text() {
+                            "Arrange" => 0,
+                            "Mixer" => 1,
+                            _ => continue,
+                        };
+                        frame.text_width[label] = t.galley.size().x;
+                        let shown = Rect::from_min_size(t.pos, t.galley.size())
+                            .intersect(clipped.clip_rect);
+                        if t.fallback_color == role::ON_PRIMARY_CONTAINER {
+                            frame.lit[label] = Some(shown.x_range());
+                        } else {
+                            frame.unlit[label] = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            frame
+        }
+
+        /// Press and release at `x` on one row of the control.
+        fn click(&mut self, x: f32) -> SegFrame {
+            let at = pos2(x, 12.0);
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(vec![egui::Event::PointerMoved(at), button(true)]);
+            self.frame(vec![button(false)])
+        }
+    }
+
+    #[test]
+    fn segmented_labels_are_lit_only_under_the_indicator() {
+        // CR-133: on release the old label used to stay lit beside the new one even
+        // though the indicator had not moved; now light follows the indicator.
+        let mut seg = Segments::new(false);
+        let rest = seg.frame(vec![]);
+        assert!(rest.fully_lit(0) && rest.lit[1].is_none());
+        let mixer_x = rest.indicator.right() + 20.0;
+        let mut frames = vec![seg.click(mixer_x)];
+        assert_eq!(seg.choice, 1);
+        for _ in 0..40 {
+            frames.push(seg.frame(vec![]));
+        }
+        for (n, frame) in frames.iter().enumerate() {
+            let pill = frame.indicator.x_range();
+            for lit in frame.lit.iter().flatten() {
+                assert!(
+                    lit.min >= pill.min - 0.5 && lit.max <= pill.max + 0.5,
+                    "frame {n}: lit text {lit:?} outside the indicator {pill:?}"
+                );
+            }
+        }
+        assert!(
+            frames[0].indicator.left() < rest.indicator.right(),
+            "the click frame starts the slide rather than jumping"
+        );
+    }
+
+    #[test]
+    fn segmented_pill_stretches_toward_the_new_label_then_settles_on_it() {
+        let mut seg = Segments::new(false);
+        let rest = seg.frame(vec![]).indicator;
+        seg.click(rest.right() + 20.0);
+        let mut stretched = false;
+        let mut last = rest;
+        for _ in 0..60 {
+            let now = seg.frame(vec![]).indicator;
+            // The leading edge runs ahead, so mid-way the pill is wider than at rest.
+            stretched |= now.width() > rest.width() + 8.0;
+            last = now;
+        }
+        assert!(stretched, "the pill stretched while travelling");
+        let settled = seg.frame(vec![]);
+        assert_eq!(settled.indicator, last, "settled and stopped moving");
+        assert!(
+            settled.indicator.left() >= rest.right() - 0.5,
+            "sits on Mixer"
+        );
+        assert!(settled.fully_lit(1) && settled.lit[0].is_none());
+    }
+
+    #[test]
+    fn segmented_pill_reverses_mid_slide_without_queueing() {
+        let mut seg = Segments::new(false);
+        let rest = seg.frame(vec![]).indicator;
+        seg.click(rest.right() + 20.0);
+        seg.frame(vec![]);
+        // Back to Arrange before the pill arrives.
+        seg.click(rest.center().x);
+        assert_eq!(seg.choice, 0);
+        for _ in 0..60 {
+            seg.frame(vec![]);
+        }
+        let settled = seg.frame(vec![]);
+        assert!((settled.indicator.left() - rest.left()).abs() < 0.01);
+        assert!((settled.indicator.right() - rest.right()).abs() < 0.01);
+        assert!(settled.fully_lit(0) && settled.lit[1].is_none());
+    }
+
+    #[test]
+    fn reduced_motion_puts_the_segmented_pill_in_place_on_the_click_frame() {
+        // CR-132: the indicator used to slide for 140 ms even with Reduce Motion on.
+        let mut seg = Segments::new(true);
+        let rest = seg.frame(vec![]).indicator;
+        let now = seg.click(rest.right() + 20.0);
+        assert!(
+            now.indicator.left() >= rest.right() - 0.5,
+            "{:?}",
+            now.indicator
+        );
+        assert!(now.fully_lit(1) && now.lit[0].is_none());
     }
 
     #[test]

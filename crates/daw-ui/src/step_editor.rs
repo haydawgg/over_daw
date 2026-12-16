@@ -38,7 +38,31 @@ pub(super) struct StepEditor {
     expanded: bool,
     // Compare before re-rendering. A dense 16-slot chain can contain 65,536 notes.
     verified: Option<daw_core::Clip>,
+    /// Pads changed by the pointer recently, for their pop or fade.
+    pops: Vec<PadPop>,
+    /// The step the playhead entered last, and when, for the trigger flash.
+    beat: Option<(u8, f64)>,
 }
+
+/// One pad turned on or off by hand, and when.
+#[derive(Debug, Clone, Copy)]
+struct PadPop {
+    bank: u8,
+    lane: u8,
+    step: u8,
+    on: bool,
+    at: f64,
+}
+
+/// How long a pad's pop lasts: the face settles in 0.22 s, the bright rim fades
+/// in 0.12 s, and the ring travels out over the whole time.
+const POP_SECONDS: f32 = 0.36;
+const POP_SCALE_SECONDS: f32 = 0.22;
+const POP_RIM_SECONDS: f32 = 0.12;
+/// An erased pad shrinks and goes out this quickly.
+const ERASE_SECONDS: f32 = 0.14;
+/// A pad the playhead triggers flashes this long.
+const BEAT_FLASH_SECONDS: f32 = 0.16;
 
 impl DawApp {
     fn drum_track(&self) -> Option<u64> {
@@ -521,9 +545,21 @@ impl StepEditor {
                         let (on, prev_lane, prev_step) =
                             self.paint.unwrap_or((hit.is_none(), lane, step));
                         let from = if prev_lane == lane { prev_step } else { step };
+                        let now = ui.input(|i| i.time);
                         for col in from.min(step)..=from.max(step) {
                             if on != p.hit(self.bank, lane, col).is_some() {
                                 p.set(self.bank, lane, col, on.then(Hit::default));
+                                let bank = self.bank;
+                                self.pops.retain(|q| {
+                                    !(q.bank == bank && q.lane == lane && q.step == col)
+                                });
+                                self.pops.push(PadPop {
+                                    bank,
+                                    lane,
+                                    step: col,
+                                    on,
+                                    at: now,
+                                });
                             }
                         }
                         self.paint = Some((on, lane, step));
@@ -535,6 +571,20 @@ impl StepEditor {
             self.paint = None;
         }
         edits.gesture |= self.paint.is_some();
+        let now = ui.input(|i| i.time);
+        self.pops
+            .retain(|q| now - q.at < f64::from(POP_SECONDS.max(ERASE_SECONDS)));
+        if current != self.beat.map(|(step, _)| step) {
+            self.beat = current.map(|step| (step, now));
+        }
+        let beat_flash = self.beat.map_or(0.0, |(_, at)| {
+            1.0 - crate::motion::ease_out_cubic(crate::motion::progress(
+                ui.ctx(),
+                at,
+                BEAT_FLASH_SECONDS,
+            ))
+        });
+        let mut ripples = Vec::new();
         let painter = ui.painter();
         for col in 0..16u8 {
             let step = first + col;
@@ -587,18 +637,45 @@ impl StepEditor {
                     palette::BG2
                 };
                 painter.rect_filled(pad, 4., base);
+                let pop = self
+                    .pops
+                    .iter()
+                    .find(|q| q.bank == self.bank && q.lane == lane && q.step == step)
+                    .map(|q| {
+                        let seconds = if q.on { POP_SECONDS } else { ERASE_SECONDS };
+                        let t = crate::motion::progress(ui.ctx(), q.at, seconds);
+                        (q.on, t * seconds)
+                    });
                 if let Some(h) = p.hit(self.bank, lane, step) {
+                    // A pad switched on pops in: the face springs from small to just
+                    // past full size, a bright rim fades, and a ring leaves the pad.
+                    let (scale, rim) = match pop {
+                        Some((true, elapsed)) => {
+                            let grow = (elapsed / POP_SCALE_SECONDS).min(1.0);
+                            let fade = (elapsed / POP_RIM_SECONDS).min(1.0);
+                            ripples.push((pad, tint, elapsed / POP_SECONDS));
+                            (
+                                0.72 + 0.28 * crate::motion::ease_out_back(grow),
+                                1.0 - crate::motion::ease_out_cubic(fade),
+                            )
+                        }
+                        _ => (1.0, 0.0),
+                    };
+                    let hit_flash = if current == Some(step) {
+                        beat_flash
+                    } else {
+                        0.0
+                    };
+                    let face = Rect::from_center_size(pad.center(), pad.size() * scale);
+                    let brighten = (0.45 * rim).max(0.3 * hit_flash);
                     for rep in 0..h.repeats {
-                        let w = pad.width() / h.repeats as f32;
+                        let w = face.width() / h.repeats as f32;
                         let bar = Rect::from_min_size(
-                            pad.min + vec2(w * rep as f32, 0.),
-                            vec2((w - 1.).max(1.), pad.height()),
+                            face.min + vec2(w * rep as f32, 0.),
+                            vec2((w - 1.).max(1.), face.height()),
                         );
-                        painter.rect_filled(
-                            bar,
-                            3.,
-                            tint.gamma_multiply(0.28 + 0.72 * h.velocity as f32 / 127.),
-                        );
+                        let fill = tint.gamma_multiply(0.28 + 0.72 * h.velocity as f32 / 127.);
+                        painter.rect_filled(bar, 3., theme::lighten(fill, brighten));
                         if h.chance < 100 {
                             painter.rect_filled(
                                 Rect::from_min_size(
@@ -610,8 +687,27 @@ impl StepEditor {
                             );
                         }
                     }
+                    let edge = rim.max(hit_flash * 0.8);
+                    if edge > 0.0 {
+                        painter.rect_stroke(
+                            face,
+                            4.,
+                            egui::Stroke::new(1.5, theme::lighten(tint, 0.6).gamma_multiply(edge)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                     if h.accent {
-                        painter.circle_filled(pad.center(), 2.5, theme::palette::HIGHLIGHT);
+                        painter.circle_filled(face.center(), 2.5, theme::palette::HIGHLIGHT);
+                    }
+                } else if let Some((false, elapsed)) = pop {
+                    // An erased pad goes out: its light shrinks toward the center.
+                    let k = crate::motion::ease_out_cubic((elapsed / ERASE_SECONDS).min(1.0));
+                    if k < 1.0 {
+                        painter.rect_filled(
+                            Rect::from_center_size(pad.center(), pad.size() * (1.0 - 0.45 * k)),
+                            3.,
+                            tint.gamma_multiply(0.6 * (1.0 - k)),
+                        );
                     }
                 }
                 let selected = self.lane == lane && self.step == step;
@@ -634,6 +730,10 @@ impl StepEditor {
                     );
                 }
             }
+        }
+        // Rings go last so a neighbouring pad never paints over one.
+        for (pad, tint, t) in ripples {
+            crate::motion::paint_ripple(painter, pad, 4.0, 6.0, tint, t);
         }
         r.on_hover_text(
             "Drag to paint or erase · right-click to select a step without changing it",
@@ -813,6 +913,69 @@ mod tests {
                 assert_eq!(p.hit(0, 0, col).is_some(), on);
             }
             assert!(p.hit(0, 0, 4).is_none());
+        }
+    }
+
+    #[test]
+    fn painted_pads_pop_once_then_go_idle() {
+        for reduced in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            crate::theme::set_reduced_motion(&ctx, reduced);
+            let mut view = StepEditor::default();
+            let mut p = Pattern::default();
+            let labels = std::array::from_fn(|_| "Pad".to_owned());
+            let mut time = 0.0;
+            let mut draw = |view: &mut StepEditor, p: &mut Pattern, x, down: Option<bool>| {
+                time += 1.0 / 60.0;
+                let pos = pos2(x, 36.);
+                // A negative x moves the pointer off the window.
+                let mut events = if x < 0. {
+                    vec![egui::Event::PointerGone]
+                } else {
+                    vec![egui::Event::PointerMoved(pos)]
+                };
+                if let Some(pressed) = down {
+                    events.push(egui::Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let raw = egui::RawInput {
+                    events,
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(766., 520.))),
+                    ..Default::default()
+                };
+                let mut edits = FrameEdits::default();
+                ctx.run_ui(raw, |ui| view.grid(ui, p, &labels, None, &mut edits))
+                    .textures_delta
+                    .clear();
+                // Frames asked for by the pad animations (egui adds its own for input).
+                ctx.repaint_causes()
+                    .iter()
+                    .any(|c| c.file.ends_with("motion.rs"))
+            };
+            draw(&mut view, &mut p, 146., None);
+            draw(&mut view, &mut p, 146., Some(true));
+            let animating = draw(&mut view, &mut p, 266., None);
+            draw(&mut view, &mut p, 266., Some(false));
+            assert_eq!(view.pops.len(), 4, "one pop per painted pad");
+            assert!(view.pops.iter().all(|q| q.on && q.lane == 0));
+            assert_eq!(animating, !reduced, "pops animate unless motion is reduced");
+            let mut still = true;
+            for _ in 0..30 {
+                still = draw(&mut view, &mut p, -50., None);
+            }
+            assert!(!still, "idle once every pop has played");
+            assert!(view.pops.is_empty());
+            // Erasing records its own, shorter fade.
+            draw(&mut view, &mut p, 146., Some(true));
+            draw(&mut view, &mut p, 146., Some(false));
+            assert!(view.pops.iter().any(|q| !q.on && q.step == 0));
+            assert!(p.hit(0, 0, 0).is_none());
         }
     }
 }

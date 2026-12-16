@@ -598,6 +598,64 @@ fn ctrl_wheel_zooms_the_arrangement_over_the_lanes() {
 }
 
 #[test]
+fn a_new_zoom_mid_glide_anchors_on_the_beat_under_the_pointer() {
+    // CR-131: a second Ctrl+wheel while the first is still easing must keep the beat
+    // under the pointer's new position in place, not the previous position's beat.
+    for second_x in [600.0, 720.0] {
+        let ctx = egui::Context::default();
+        let mut view = TimelineView::default();
+        let mut project = crate::empty_project();
+        let mut selected_track = project.tracks.first().map(|t| t.id);
+        let mut selected_clip = None;
+        let mut focus = EditorFocus::Timeline;
+        let mut frame = |view: &mut TimelineView, events| {
+            run_timeline_frame(
+                &ctx,
+                view,
+                &mut project,
+                &mut selected_track,
+                &mut selected_clip,
+                &mut focus,
+                events,
+            );
+        };
+        let wheel_in = || egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        let beat_under = |view: &TimelineView, x: f32| {
+            let (_, left, scroll_x) = view.zoom_anchor.expect("lanes drawn");
+            (scroll_x + x - left) / view.pixels_per_beat
+        };
+        frame(&mut view, vec![]);
+        frame(
+            &mut view,
+            vec![egui::Event::PointerMoved(egui::pos2(600.0, 70.0))],
+        );
+        frame(&mut view, vec![wheel_in()]);
+        frame(&mut view, vec![]);
+        frame(
+            &mut view,
+            vec![egui::Event::PointerMoved(egui::pos2(second_x, 70.0))],
+        );
+        let before = beat_under(&view, second_x);
+        frame(&mut view, vec![wheel_in()]);
+        for _ in 0..60 {
+            frame(&mut view, vec![]);
+        }
+        assert!(view.zoom_glide.is_none(), "the glide settles");
+        let after = beat_under(&view, second_x);
+        assert!(
+            (after - before).abs() < 0.05,
+            "pointer at x={second_x}: beat {before:.3} moved to {after:.3}"
+        );
+    }
+}
+
+#[test]
 fn select_all_and_group_delete_and_duplicate() {
     let ctx = egui::Context::default();
     let mut view = TimelineView::default();

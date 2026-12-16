@@ -520,7 +520,9 @@ impl TransportBar {
         let sig = meter.at(self.playhead_tick);
         let max_bars = total_display_bars.max(4);
         let width = ui.available_width();
-        let inline = !self.show_overview && !self.suppress_overview;
+        // The breakpoint follows the overview setting, not whether this view hides
+        // it, so switching to the Mixer never resizes or moves the transport buttons.
+        let inline = !self.show_overview;
         let compact = width < if inline { 1360.0 } else { 1220.0 };
         let recording = record.recording || record.count_in_beats_left.is_some();
 
@@ -530,11 +532,15 @@ impl TransportBar {
 
             // Play ↔ Pause: one fixed-size icon button whose glyph morphs.
             let playing_target = self.playing_target(transport);
-            let morph = ui.ctx().animate_bool_with_time(
+            // Springs into the pause bars with one small stretch; never undershoots
+            // past the triangle, whose tip would fold over itself.
+            let morph = crate::motion::spring(
+                ui.ctx(),
                 egui::Id::NULL.with("transport_play_morph"),
-                playing_target,
-                0.14,
-            );
+                if playing_target { 1.0 } else { 0.0 },
+                crate::motion::Spring::MORPH,
+            )
+            .clamp(0.0, 1.15);
             let play = Button::icon(Icon::Play)
                 .large()
                 .min_width(if compact { 40. } else { 60. })
@@ -560,6 +566,14 @@ impl TransportBar {
                     record.learn_badges[0].as_deref(),
                 );
             }
+            crate::motion::ripple_on_rise(
+                ui,
+                egui::Id::NULL.with("transport_play_ripple"),
+                playing_target,
+                play_resp.rect,
+                f32::from(Size::Large.radius()),
+                role::PLAY,
+            );
             if play_resp.clicked() {
                 if record.midi_learn_mode {
                     out.learn_transport = Some(TransportLearnTarget::Play);
@@ -648,15 +662,29 @@ impl TransportBar {
                             }
                         }
                         if !active && audio_ready {
-                            // Idle record dot stays red so the button reads as "record".
+                            // Idle record dot stays red so the button reads as "record",
+                            // and squeezes with the button's own glyph when pressed.
+                            let squeeze = crate::motion::current(
+                                ui.ctx(),
+                                rec_resp.id.with("icon_press"),
+                            )
+                            .unwrap_or(0.0);
                             theme::paint_icon(
                                 ui.painter(),
                                 Icon::Record,
                                 rec_resp.rect.center(),
-                                14.0,
+                                14.0 * (1.0 - 0.14 * squeeze),
                                 role::RECORD,
                             );
                         }
+                        crate::motion::ripple_on_rise(
+                            ui,
+                            egui::Id::NULL.with("transport_record_ripple"),
+                            record.recording,
+                            rec_resp.rect,
+                            f32::from(Size::Large.radius()),
+                            role::RECORD,
+                        );
 
                         // Hairline separating the record action from its options.
                         theme::divider_v(ui, 18.0);

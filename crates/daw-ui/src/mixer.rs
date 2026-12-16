@@ -323,6 +323,9 @@ impl MixerView {
                 120.0
             }))
         .clamp(64.0, 560.0);
+        // Until the strips have been measured once, fader heights are estimates;
+        // draw that first frame invisibly so the console never jumps on arrival.
+        let unmeasured = self.strip_overhead[usize::from(show_fx)].is_none();
         let mut measured_overhead: Option<f32> = None;
         let head_id = egui::Id::unique(if show_fx {
             "mixer_strip_head_fx"
@@ -384,6 +387,32 @@ impl MixerView {
         let mut mute_request: Option<(u64, bool)> = None;
         let mut solo_request: Option<(u64, bool)> = None;
         let mut move_request: Option<(u64, usize)> = None;
+
+        // Arriving in the Mixer (it wasn't drawn last pass) starts the selected
+        // strip's identity glow, and hides a not-yet-measured first frame.
+        let pass = ui.ctx().cumulative_pass_nr();
+        let now = ui.input(|i| i.time);
+        let (last_pass, arrived_at) = ui
+            .ctx()
+            .data(|d| d.get_temp::<(u64, f64)>(egui::Id::unique("mixer_arrival")))
+            .unwrap_or((0, f64::NEG_INFINITY));
+        let arriving = last_pass + 1 < pass;
+        let arrived_at = if arriving { now } else { arrived_at };
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::unique("mixer_arrival"), (pass, arrived_at)));
+        let arrival_glow =
+            1.0 - crate::motion::ease_out_cubic(crate::motion::progress(ui.ctx(), arrived_at, 0.7));
+        // The console fades in where it will stay (nothing slides). Its first frame
+        // is fully transparent, which also hides estimated fader heights on a first
+        // visit, before the strips have been measured.
+        let fade_in =
+            crate::motion::ease_out_cubic(crate::motion::progress(ui.ctx(), arrived_at, 0.12));
+        if arriving && unmeasured {
+            ui.multiply_opacity(0.0);
+            ui.ctx().request_repaint();
+        } else if fade_in < 1.0 {
+            ui.multiply_opacity(fade_in);
+        }
 
         // Faders: no trailing fill (a filled rail reads like a level meter).
         ui.visuals_mut().slider_trailing_fill = false;
@@ -449,10 +478,26 @@ impl MixerView {
                                                     && (track.solo
                                                         || !any_solo
                                                         || solo_audible_ids.contains(&track.id));
+                                                // Bars fade rather than blink as solo and
+                                                // mute change what is heard.
+                                                let level = ui.ctx().animate_value_with_time(
+                                                    egui::Id::unique("mixer_bar_level").with(track.id),
+                                                    if audible { 1.0 } else { 0.3 },
+                                                    crate::motion::duration(ui.ctx(), 0.18),
+                                                );
+                                                let glow = if selected { arrival_glow } else { 0.0 };
+                                                if glow > 0.0 {
+                                                    ui.painter().rect_filled(
+                                                        bar_rect.expand2(egui::vec2(2.0, 2.0 * glow)),
+                                                        3.0,
+                                                        accent.gamma_multiply(0.35 * glow * level),
+                                                    );
+                                                }
                                                 ui.painter().rect_filled(
                                                     bar_rect,
                                                     2.0,
-                                                    if audible { accent } else { accent.gamma_multiply(0.3) },
+                                                    theme::lighten(accent, 0.4 * glow)
+                                                        .gamma_multiply(level),
                                                 );
                                                 ui.add_space(3.0);
 

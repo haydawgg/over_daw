@@ -147,6 +147,23 @@ impl DawApp {
             self.layout.show_compact_inspector = open;
         } else if !compact {
             let mut open = *self.inspector_open_mut(false);
+            // Arrange and Mixer remember their own inspector state. Switching views
+            // shows the destination's state at once; only an explicit toggle slides.
+            let in_mixer = self.bottom_tab == crate::BottomTab::Mixer;
+            let view_id = egui::Id::unique("inspector_view_is_mixer");
+            let ctx = ui.ctx().clone();
+            if ctx
+                .data(|d| d.get_temp::<bool>(view_id))
+                .is_some_and(|was| was != in_mixer)
+            {
+                // The panel's own expansion animation (egui keys it by the panel id).
+                ctx.animate_bool_with_time(
+                    ui.scope_id().with("synth_panel").with("animation"),
+                    open,
+                    0.0,
+                );
+            }
+            ctx.data_mut(|d| d.insert_temp(view_id, in_mixer));
             let shown = egui::Panel::left("synth_panel")
                 .default_size(self.layout.inspector_width)
                 .min_size(240.0)

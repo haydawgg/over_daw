@@ -1,0 +1,234 @@
+//! Whole-window checks that controls stay under the pointer: repeated clicks land on
+//! the same control, and switching views never moves the transport or slides the
+//! console sideways.
+
+use eframe::egui;
+use egui::accesskit::Role;
+
+use crate::demo::Starter;
+use crate::{BottomTab, DawApp, theme};
+
+struct Window {
+    ctx: egui::Context,
+    app: DawApp,
+    frame: eframe::Frame,
+    screen: egui::Rect,
+    time: f64,
+    nodes: Vec<(String, Role, egui::Rect)>,
+}
+
+impl Window {
+    fn new(width: f32, height: f32) -> Self {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        ctx.enable_accesskit();
+        let mut app = DawApp::new();
+        app.project = Starter::Song.project();
+        app.selected_track_id = app.project.tracks.first().map(|t| t.id);
+        let mut window = Self {
+            frame: eframe::Frame::_new_kittest(),
+            ctx,
+            app,
+            screen: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height)),
+            time: 0.0,
+            nodes: Vec::new(),
+        };
+        for _ in 0..4 {
+            window.step(vec![]);
+        }
+        window
+    }
+
+    /// One 60 Hz frame.
+    fn step(&mut self, events: Vec<egui::Event>) {
+        self.time += 1.0 / 60.0;
+        let app = &mut self.app;
+        let frame = &mut self.frame;
+        let mut output = self.ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(self.screen),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            },
+            |ui| eframe::App::ui(app, ui, frame),
+        );
+        output.textures_delta.clear();
+        self.nodes = output
+            .platform_output
+            .accesskit_update
+            .map(|update| update.nodes)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(_, node)| {
+                let b = node.bounds()?;
+                Some((
+                    node.label()?.to_owned(),
+                    node.role(),
+                    egui::Rect::from_min_max(
+                        egui::pos2(b.x0 as f32, b.y0 as f32),
+                        egui::pos2(b.x1 as f32, b.y1 as f32),
+                    ),
+                ))
+            })
+            .collect();
+    }
+
+    fn settle(&mut self) {
+        for _ in 0..40 {
+            self.step(vec![]);
+        }
+    }
+
+    /// The leftmost (then topmost) button labelled `label`, or `label` plus a hint.
+    fn find(&self, label: &str) -> egui::Rect {
+        self.nodes
+            .iter()
+            .filter(|(text, role, _)| {
+                *role == Role::Button && (text == label || text.starts_with(&format!("{label} ")))
+            })
+            .min_by(|a, b| {
+                a.2.left()
+                    .total_cmp(&b.2.left())
+                    .then(a.2.top().total_cmp(&b.2.top()))
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "no {label:?} button in {:?}",
+                    self.nodes.iter().map(|n| (&n.0, n.1)).collect::<Vec<_>>()
+                )
+            })
+            .2
+    }
+
+    /// The first track's Solo button: "S" in the Mixer, its tooltip in Arrange.
+    fn solo(&self) -> egui::Rect {
+        if self.app.bottom_tab == BottomTab::Mixer {
+            self.find("S")
+        } else {
+            self.find("Solo ·")
+        }
+    }
+
+    /// Hover, press and release at one spot on separate frames, like a real click.
+    fn click_at(&mut self, at: egui::Pos2) {
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.step(vec![egui::Event::PointerMoved(at)]);
+        self.step(vec![press(true)]);
+        self.step(vec![press(false)]);
+    }
+
+    fn view(&mut self, mixer: bool) {
+        let at = self
+            .nodes
+            .iter()
+            .find(|(text, role, _)| {
+                *role == Role::RadioButton && text == if mixer { "Mixer" } else { "Arrange" }
+            })
+            .expect("view switcher")
+            .2
+            .center();
+        self.click_at(at);
+    }
+
+    fn soloed(&self) -> Vec<String> {
+        let project = &self.app.project;
+        project
+            .tracks
+            .iter()
+            .filter(|t| t.solo)
+            .map(|t| t.name.clone())
+            .collect()
+    }
+}
+
+#[test]
+fn a_second_solo_click_in_place_unsolos_in_both_views() {
+    // CR-129: soloing used to insert a bar above the views, moving S out from under
+    // the pointer so the second click hit something else.
+    for (width, height) in [(1280.0, 720.0), (1340.0, 880.0), (1920.0, 1080.0)] {
+        for mixer in [false, true] {
+            let mut window = Window::new(width, height);
+            if mixer {
+                window.view(true);
+                window.settle();
+            }
+            let pans: Vec<f32> = window.app.project.tracks.iter().map(|t| t.pan).collect();
+            let at = window.solo().center();
+            window.click_at(at);
+            window.settle();
+            assert_eq!(
+                window.soloed().len(),
+                1,
+                "{width}x{height} mixer={mixer}: first click solos"
+            );
+            assert_eq!(
+                window.solo().center(),
+                at,
+                "{width}x{height} mixer={mixer}: S stays put"
+            );
+            window.click_at(at);
+            window.settle();
+            assert!(
+                window.soloed().is_empty(),
+                "{width}x{height} mixer={mixer}: second click in place unsolos, got {:?}",
+                window.soloed()
+            );
+            let after: Vec<f32> = window.app.project.tracks.iter().map(|t| t.pan).collect();
+            assert_eq!(pans, after, "pan untouched");
+            assert!(
+                !window.ctx.egui_wants_keyboard_input(),
+                "no text field took focus"
+            );
+        }
+    }
+}
+
+#[test]
+fn switching_views_keeps_transport_targets_still() {
+    // CR-130: hiding the inline overview in the Mixer used to change the compact
+    // breakpoint and move Play, Stop and Record.
+    for (width, height) in [(1280.0, 720.0), (1340.0, 880.0), (1920.0, 1080.0)] {
+        let mut window = Window::new(width, height);
+        let arrange: Vec<_> = ["Play", "Stop", "Record"].map(|b| window.find(b)).into();
+        window.view(true);
+        let first_frame: Vec<_> = ["Play", "Stop", "Record"].map(|b| window.find(b)).into();
+        window.settle();
+        let mixer: Vec<_> = ["Play", "Stop", "Record"].map(|b| window.find(b)).into();
+        assert_eq!(
+            arrange, first_frame,
+            "{width}: moved on the switching frame"
+        );
+        assert_eq!(arrange, mixer, "{width}: moved in the Mixer");
+    }
+}
+
+#[test]
+fn arriving_in_the_mixer_shows_strips_in_place_without_sliding() {
+    // CR-130: the Arrange inspector used to slide shut over ~100 ms on every switch,
+    // dragging the Mixer's strips sideways under the pointer.
+    for (width, height) in [(1280.0, 720.0), (1340.0, 880.0), (1920.0, 1080.0)] {
+        let mut window = Window::new(width, height);
+        assert!(
+            window.app.layout.show_synth_panel,
+            "Arrange starts with its inspector"
+        );
+        window.view(true);
+        assert_eq!(window.app.bottom_tab, BottomTab::Mixer);
+        window.step(vec![]);
+        let first = window.solo();
+        window.settle();
+        assert_eq!(first, window.solo(), "{width}: first Solo button slid");
+        // And back: the Arrange inspector is shown at once too.
+        window.view(false);
+        window.step(vec![]);
+        let first = window.solo();
+        window.settle();
+        assert_eq!(first, window.solo(), "{width}: Arrange Solo button slid");
+    }
+}
