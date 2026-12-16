@@ -120,7 +120,7 @@ fn parse_duration_probe(output: &str) -> Option<f64> {
 /// only bounds single socket operations; retries, redirects and extractor
 /// work can still run far longer, and the probe must never stall an
 /// import indefinitely.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Fetches a URL's duration from yt-dlp metadata without downloading any
 /// media. Best-effort: an unknown duration, a tool error or the
@@ -152,7 +152,11 @@ fn probe_youtube_duration(yt_dlp: &Path, url: &str, cancel: &AtomicBool) -> Resu
 /// when `cancel` was raised (killed too). Output goes to a temporary file
 /// rather than a pipe, so a chatty tool can never block on a full pipe
 /// while being polled.
-fn run_probe(cmd: &mut Command, cancel: &AtomicBool, timeout: Duration) -> Result<Option<String>> {
+pub(crate) fn run_probe(
+    cmd: &mut Command,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Result<Option<String>> {
     let Ok(mut stdout) = tempfile::tempfile() else {
         return Ok(None);
     };
@@ -332,7 +336,7 @@ fn configure_child(cmd: &mut Command) {
 /// Runs `cmd`, polling so cooperative cancellation can kill it. Standard
 /// error is captured to `stderr_path` and folded into the error message on
 /// failure. Errors name the tool so missing installs are obvious.
-fn run_checked(
+pub(crate) fn run_checked(
     cmd: &mut Command,
     tool: &str,
     install_hint: &str,
@@ -412,9 +416,6 @@ fn read_tail(path: &Path, max_chars: usize) -> String {
     }
 }
 
-/// Downloads a YouTube URL's best audio with `yt-dlp`, then extracts a
-/// 44.1 kHz stereo WAV with `ffmpeg`. Returns actionable errors when either
-/// tool is missing. The temp dir is deleted when the result drops.
 /// The file yt-dlp produced: anything except its log and the host's later
 /// `audio.wav`/`ffmpeg.log` outputs. A WAV download is valid.
 fn select_downloaded_source(dir: &Path) -> Result<PathBuf> {
@@ -430,11 +431,8 @@ fn select_downloaded_source(dir: &Path) -> Result<PathBuf> {
         .ok_or_else(|| msg("yt-dlp finished but produced no audio file"))
 }
 
-pub fn download_youtube(
-    url: &str,
-    cancel: &AtomicBool,
-    progress: &dyn Fn(f32),
-) -> Result<DownloadedAudio> {
+/// Trims and checks a pasted download URL: one `http(s)://` token.
+pub(crate) fn validate_download_url(url: &str) -> Result<&str> {
     let url = url.trim();
     if url.is_empty() || url.chars().any(char::is_whitespace) {
         return Err(msg("enter a YouTube URL to download"));
@@ -444,6 +442,11 @@ pub fn download_youtube(
             "not a URL: {url} (expected an https:// YouTube link)"
         )));
     }
+    Ok(url)
+}
+
+/// Resolves `yt-dlp` and `ffmpeg` on `PATH`, with install hints when missing.
+pub(crate) fn find_download_tools() -> Result<(PathBuf, PathBuf)> {
     let yt_dlp = find_executable("yt-dlp").ok_or_else(|| {
         msg("yt-dlp not found: install it (pip install yt-dlp, or see \
              https://github.com/yt-dlp/yt-dlp#installation), then try again")
@@ -454,6 +457,19 @@ pub fn download_youtube(
              and make sure it is on PATH, then try again",
         )
     })?;
+    Ok((yt_dlp, ffmpeg))
+}
+
+/// Downloads a YouTube URL's best audio with `yt-dlp`, then extracts a
+/// 44.1 kHz stereo WAV with `ffmpeg`. Returns actionable errors when either
+/// tool is missing. The temp dir is deleted when the result drops.
+pub fn download_youtube(
+    url: &str,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(f32),
+) -> Result<DownloadedAudio> {
+    let url = validate_download_url(url)?;
+    let (yt_dlp, ffmpeg) = find_download_tools()?;
     check_cancelled(cancel)?;
 
     // Reject overlong videos from yt-dlp metadata before downloading any

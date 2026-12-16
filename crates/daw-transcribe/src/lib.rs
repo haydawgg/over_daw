@@ -16,6 +16,7 @@ pub mod stems;
 pub mod stems_guitar;
 pub mod transcribe;
 pub mod worker;
+pub mod youtube_audio;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
