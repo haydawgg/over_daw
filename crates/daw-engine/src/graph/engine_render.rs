@@ -410,15 +410,18 @@ impl AudioEngine {
     /// Asks the host for larger buffers for delay lines that had to clamp
     /// their delay this block (growable engines; allocation-free here).
     fn request_delay_growth(&mut self) -> bool {
+        // The queue only fills through the pushes below (its consumer only
+        // drains it), so check it once up front and after each push rather
+        // than with an atomic load per delay line.
+        if self.delay_grow_tx.is_full() {
+            return true;
+        }
         let mut growing = false;
         for (slot, channel) in self.mixer.channels.iter_mut().enumerate() {
             if !channel.in_use {
                 continue;
             }
             for (line, max) in DELAY_LINE_MAX.iter().enumerate() {
-                if self.delay_grow_tx.is_full() {
-                    return true;
-                }
                 let Some(delay) = channel.delay_line_mut(line as u8) else {
                     continue;
                 };
@@ -431,6 +434,9 @@ impl AudioEngine {
                         line: line as u8,
                         frames: frames as u32,
                     });
+                    if self.delay_grow_tx.is_full() {
+                        return true;
+                    }
                 }
             }
         }
@@ -451,7 +457,9 @@ impl AudioEngine {
             let (id, mask) = if channel.in_use {
                 (
                     channel.track_id,
-                    self.mixer.clap_rack.failed_mask(channel.track_id),
+                    self.mixer
+                        .clap_rack
+                        .failed_mask_hinted(channel.track_id, slot),
                 )
             } else {
                 (0, 0)

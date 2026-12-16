@@ -57,12 +57,19 @@ impl ClapPluginRack {
     }
 
     pub(crate) fn track_latencies(&self, track_id: u64) -> (usize, usize) {
-        self.find_slot(track_id).map_or((0, 0), |slot| {
-            (
-                slot.instrument.as_ref().map_or(0, |node| node.latency()),
-                slot.effect_latency(),
-            )
-        })
+        self.track_latencies_hinted(track_id, usize::MAX)
+    }
+
+    /// [`Self::track_latencies`], trying slot `hint` first (see [`Self::resolve_slot`]).
+    pub(crate) fn track_latencies_hinted(&self, track_id: u64, hint: usize) -> (usize, usize) {
+        self.resolve_slot(track_id, hint)
+            .map(|slot| self.slot_at(slot))
+            .map_or((0, 0), |slot| {
+                (
+                    slot.instrument.as_ref().map_or(0, |node| node.latency()),
+                    slot.effect_latency(),
+                )
+            })
     }
 
     /// Whether the node currently mounted at `(track_id, role)` runs out-of-process.
@@ -75,8 +82,13 @@ impl ClapPluginRack {
 
     /// Failed-start bitmask for `track_id` (see `ClapTrackSlot::failed_mask`).
     pub(crate) fn failed_mask(&self, track_id: u64) -> u32 {
-        self.find_slot(track_id)
-            .map_or(0, ClapTrackSlot::failed_mask)
+        self.failed_mask_hinted(track_id, usize::MAX)
+    }
+
+    /// [`Self::failed_mask`], trying slot `hint` first (see [`Self::resolve_slot`]).
+    pub(crate) fn failed_mask_hinted(&self, track_id: u64, hint: usize) -> u32 {
+        self.resolve_slot(track_id, hint)
+            .map_or(0, |slot| self.slot_at(slot).failed_mask())
     }
 
     /// Failed-start bitmask of the master inserts (bit n = insert n).

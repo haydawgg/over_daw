@@ -74,7 +74,8 @@ impl TrackMixer {
                 continue;
             }
             if !slot.frozen {
-                let (instrument, effects) = self.clap_rack.track_latencies(slot.track_id);
+                let (instrument, effects) =
+                    self.clap_rack.track_latencies_hinted(slot.track_id, idx);
                 let chain = if slot.is_return || slot.is_group {
                     effects
                 } else {
@@ -116,17 +117,43 @@ impl TrackMixer {
             paths.out_time = [0; MAX_TRACKS];
             paths.master = 0;
             // Kahn's order over slot masks (cycle: take the first remaining node).
+            // Visits ready nodes in sweeps over the slots instead of
+            // restarting the search after every node: the set of nodes
+            // reachable before a cycle forces a choice does not depend on
+            // visiting order, so the timings are the same, in O(n * depth).
             let mut visited = SlotMask::EMPTY;
-            for _ in 0..total {
-                let next = (0..count)
-                    .find(|&idx| {
-                        in_use(idx)
-                            && !visited.contains(idx)
-                            && deps[idx].and_not(visited).is_empty()
-                    })
-                    .or_else(|| (0..count).find(|&idx| in_use(idx) && !visited.contains(idx)));
-                let Some(idx) = next else { break };
+            let mut visited_count = 0;
+            let mut cursor = 0;
+            let mut swept_without_progress = 0;
+            while visited_count < total {
+                let ready = cursor < count
+                    && in_use(cursor)
+                    && !visited.contains(cursor)
+                    && deps[cursor].and_not(visited).is_empty();
+                let idx = if ready {
+                    swept_without_progress = 0;
+                    cursor
+                } else {
+                    cursor += 1;
+                    if cursor < count {
+                        continue;
+                    }
+                    cursor = 0;
+                    swept_without_progress += 1;
+                    if swept_without_progress < 2 {
+                        continue;
+                    }
+                    // A full sweep found nothing ready: a cycle. Take the
+                    // first remaining node, as before.
+                    swept_without_progress = 0;
+                    let Some(first) = (0..count).find(|&i| in_use(i) && !visited.contains(i))
+                    else {
+                        break;
+                    };
+                    first
+                };
                 visited.insert(idx);
+                visited_count += 1;
                 let out = paths.arrival[idx].saturating_add(own[idx]);
                 paths.out_time[idx] = out;
                 if target[idx] != usize::MAX {
@@ -168,9 +195,11 @@ impl TrackMixer {
                 let slot = &self.channels[idx];
                 let cons_pass = u8::from(slot.is_return || slot.is_group);
                 let mut main_extra: i64 = 0;
+                let rack_slot = self.clap_rack.resolve_slot(slot.track_id, idx);
                 for fx in 0..daw_core::MAX_TRACK_EFFECTS {
                     paths.sc_main_delay[idx][fx] = main_extra.max(0) as u32;
-                    let source_id = self.clap_rack.sidechain_source(slot.track_id, fx);
+                    let source_id =
+                        rack_slot.map_or(0, |rack| self.clap_rack.sidechain_source_in(rack, fx));
                     if source_id == 0 {
                         continue;
                     }

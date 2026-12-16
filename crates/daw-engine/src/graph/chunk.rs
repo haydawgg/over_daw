@@ -184,8 +184,10 @@ impl TrackMixer {
                         deps[target_idx].insert(idx);
                     }
                 }
+                let rack_slot = self.clap_rack.resolve_slot(track_id, idx);
                 for fx in 0..daw_core::MAX_TRACK_EFFECTS {
-                    let source = self.clap_rack.sidechain_source(track_id, fx);
+                    let source =
+                        rack_slot.map_or(0, |slot| self.clap_rack.sidechain_source_in(slot, fx));
                     if source != 0
                         && let Some(src) = self
                             .channels
@@ -521,7 +523,7 @@ impl TrackMixer {
         let (instrument_latency, _effect_latency) = if plan.frozen {
             (0, 0)
         } else {
-            self.clap_rack.track_latencies(track_id)
+            self.clap_rack.track_latencies_hinted(track_id, slot_index)
         };
         if let Some(index) = plan.return_index {
             self.scratch_l[..frames].copy_from_slice(&self.returns[index].left[..frames]);
