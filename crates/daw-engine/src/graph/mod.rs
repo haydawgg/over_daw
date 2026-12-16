@@ -156,6 +156,34 @@ struct ModRuntime {
     env: f32,
 }
 
+/// Notes, sustain and pitch bend the sequencer sent to a track's hardware
+/// MIDI output, per channel. Loop wraps and seeks release exactly these, so
+/// a key or pedal the player is holding through to the same synth survives.
+#[derive(Clone, Copy, Default)]
+struct HardwareSequenced {
+    notes: [u128; 16],
+    damper: u16,
+    bent: u16,
+}
+
+impl HardwareSequenced {
+    fn record(&mut self, status: u8, data1: u8, data2: u8) {
+        let channel = usize::from(status & 0x0F);
+        let bit = 1_u16 << channel;
+        let key = 1_u128 << (data1 & 0x7F);
+        match status & 0xF0 {
+            0x90 if data2 > 0 => self.notes[channel] |= key,
+            0x80 | 0x90 => self.notes[channel] &= !key,
+            0xB0 if data1 == 64 && data2 >= 64 => self.damper |= bit,
+            0xB0 if data1 == 64 => self.damper &= !bit,
+            // Centre is 0x2000: LSB 0, MSB 0x40.
+            0xE0 if data1 == 0 && data2 == 0x40 => self.bent &= !bit,
+            0xE0 => self.bent |= bit,
+            _ => {}
+        }
+    }
+}
+
 struct TrackChannel {
     in_use: bool,
     track_id: u64,
@@ -252,6 +280,8 @@ struct TrackChannel {
     /// Hardware MIDI output port and channel (`None` = no output).
     midi_out_port: Option<u8>,
     midi_out_channel: u8,
+    /// What the sequencer left sounding on that hardware output.
+    hardware_sequenced: HardwareSequenced,
     /// Post-fader (or pre-fader) sends `(return_id, target level, pre_fader)`; id 0 is unused.
     sends: [(u64, f32, bool); MAX_RETURNS],
     send_current: [f32; MAX_RETURNS],

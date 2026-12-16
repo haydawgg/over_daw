@@ -90,7 +90,7 @@ impl NoteSink for TrackMixer {
             slot.synth
                 .note_on_channel(pitch, velocity, source, note_id, channel);
         }
-        self.queue_midi_out(track_id, channel, 0x90, pitch, velocity.max(1));
+        self.queue_source_midi_out(track_id, channel, 0x90, pitch, velocity.max(1), source);
     }
 
     fn note_off(
@@ -138,7 +138,7 @@ impl NoteSink for TrackMixer {
             }
             return;
         }
-        self.queue_midi_out(track_id, channel, 0x80, pitch, 0);
+        self.queue_source_midi_out(track_id, channel, 0x80, pitch, 0, source);
         if let Some(slot) = self.find_slot_mut(track_id) {
             slot.synth.note_off_channel(pitch, source, note_id, channel);
         }
@@ -154,7 +154,7 @@ impl NoteSink for TrackMixer {
         channel: Option<u8>,
         source: NoteSource,
     ) {
-        self.queue_midi_out(track_id, channel, 0xB0, cc, value);
+        self.queue_source_midi_out(track_id, channel, 0xB0, cc, value, source);
         if let Some(slot) = self.find_slot_mut(track_id) {
             slot.synth.channel_cc(cc, value, source, channel);
         }
@@ -164,12 +164,13 @@ impl NoteSink for TrackMixer {
 
     fn pitch_bend(&mut self, track_id: u64, bend: i16, channel: Option<u8>, source: NoteSource) {
         let value = u16::try_from(i32::from(bend.clamp(-8192, 8191)) + 8192).unwrap_or(8192);
-        self.queue_midi_out(
+        self.queue_source_midi_out(
             track_id,
             channel,
             0xE0,
             (value & 0x7F) as u8,
             ((value >> 7) & 0x7F) as u8,
+            source,
         );
         let mut range = 2;
         if let Some(slot) = self.find_slot_mut(track_id) {
@@ -254,23 +255,12 @@ impl NoteSink for TrackMixer {
         }
         if source == NoteSource::Sequencer {
             self.clap_rack.release_sequencer_notes();
-            // Stop/seek/loop-wrap funnel here: release the damper and hang
-            // no notes on external hardware synths either.
-            for index in 0..self.channels.len() {
-                if self.channels[index].in_use && self.channels[index].midi_out_port.is_some() {
-                    let track_id = self.channels[index].track_id;
-                    // Notes may carry explicit channels (imported clips,
-                    // MPE takes), so reset every channel of the port.
-                    for channel in 0..16_u8 {
-                        self.queue_midi_out(track_id, Some(channel), 0xB0, 64, 0);
-                        self.queue_midi_out(track_id, Some(channel), 0xB0, 123, 0);
-                        // Center pitch bend too: a bend latched on
-                        // hardware at release would leave every later
-                        // note detuned.
-                        self.queue_midi_out(track_id, Some(channel), 0xE0, 0x00, 0x40);
-                    }
-                }
-            }
+            // Stop/seek/loop-wrap funnel here: hang no sequenced notes, held
+            // sustain or bend on external hardware synths either, on any
+            // channel they used (imported clips and MPE takes carry their
+            // own). A blanket All Notes Off would also cut the keys the
+            // player is holding through to the same synth.
+            self.release_hardware_sequenced();
         }
     }
 

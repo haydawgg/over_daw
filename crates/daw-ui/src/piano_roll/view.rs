@@ -34,50 +34,20 @@ impl PianoRollView {
         }
 
         // Release active drag / audition note when pointer is released.
-        // A final move and button-up can arrive in one frame. Keep the
-        // original anchor until the grid has consumed that last position.
+        // A final move and button-up can arrive in one frame. Keep pointer
+        // drags until the grid or lane below has applied that last position.
         let finish_grid_drag = matches!(
             self.drag,
-            PianoDrag::Moving { .. } | PianoDrag::Resizing { .. }
-        ) && ui.input(|i| i.focused && i.pointer.primary_released());
-        if !finish_grid_drag && !ui.input(|i| i.pointer.primary_down()) {
-            match std::mem::replace(&mut self.drag, PianoDrag::None) {
-                PianoDrag::AuditioningKey { track_id, pitch }
-                | PianoDrag::Creating {
-                    track_id, pitch, ..
-                }
-                | PianoDrag::Moving {
-                    track_id,
-                    auditioned_pitch: pitch,
-                    ..
-                }
-                | PianoDrag::StepVelocity {
-                    track_id, pitch, ..
-                } => {
-                    out.audition_events.push((track_id, false, pitch, 0));
-                }
-                PianoDrag::DrumPaint {
-                    track_id,
-                    pitch,
-                    erase,
-                    changed,
-                    ..
-                } => {
-                    if !erase {
-                        out.audition_events.push((track_id, false, pitch, 0));
-                    }
-                    out.discrete_edited |= changed;
-                }
-                PianoDrag::Erasing { erased } => out.discrete_edited |= erased,
-                // The velocity/controller lanes apply their ramps on release.
-                line @ PianoDrag::VelocityLine { .. } => self.drag = line,
-                ramp @ PianoDrag::ControllerRamp { .. } => self.drag = ramp,
-                PianoDrag::None
+            PianoDrag::Moving { .. }
                 | PianoDrag::Resizing { .. }
+                | PianoDrag::Creating { .. }
+                | PianoDrag::StepVelocity { .. }
+                | PianoDrag::DrumPaint { .. }
                 | PianoDrag::EditingVelocity
                 | PianoDrag::EditingController { .. }
-                | PianoDrag::Marquee { .. } => {}
-            }
+        ) && ui.input(|i| i.focused && i.pointer.primary_released());
+        if !finish_grid_drag && !ui.input(|i| i.pointer.primary_down()) {
+            self.release_drag(&mut out);
         }
 
         // Detect clip change to clear selection and center vertical scroll near notes or C4.
@@ -676,8 +646,18 @@ impl PianoRollView {
             }),
         );
 
-        if finish_grid_drag && let Some((track, pitch)) = self.cancel_active_drag() {
-            out.audition_events.push((track, false, pitch, 0));
+        if finish_grid_drag {
+            match self.drag {
+                PianoDrag::Moving { .. } | PianoDrag::Resizing { .. } => {
+                    if let Some((track, pitch)) = self.cancel_active_drag() {
+                        out.audition_events.push((track, false, pitch, 0));
+                    }
+                }
+                // The velocity and controller lanes draw below; they let go
+                // once they have applied the release position.
+                PianoDrag::EditingVelocity | PianoDrag::EditingController { .. } => {}
+                _ => self.release_drag(&mut out),
+            }
         }
         // Reset `handled_press_as_drag` AFTER `handle_grid_interactions` ran for this frame.
         if !ui.input(|i| i.pointer.primary_down()) {
@@ -789,6 +769,9 @@ impl PianoRollView {
                     snap_step,
                     &mut out,
                 );
+            }
+            if finish_grid_drag {
+                self.release_drag(&mut out);
             }
         });
 
@@ -962,5 +945,47 @@ impl PianoRollView {
 
         theme::pane_focus_frame(ui, pane_top, *editor_focus == EditorFocus::PianoRoll);
         out
+    }
+
+    /// Ends the drag once the button is up: stops its audition note and
+    /// marks a paint or erase stroke as one edit.
+    fn release_drag(&mut self, out: &mut PianoRollOutput) {
+        match std::mem::replace(&mut self.drag, PianoDrag::None) {
+            PianoDrag::AuditioningKey { track_id, pitch }
+            | PianoDrag::Creating {
+                track_id, pitch, ..
+            }
+            | PianoDrag::Moving {
+                track_id,
+                auditioned_pitch: pitch,
+                ..
+            }
+            | PianoDrag::StepVelocity {
+                track_id, pitch, ..
+            } => {
+                out.audition_events.push((track_id, false, pitch, 0));
+            }
+            PianoDrag::DrumPaint {
+                track_id,
+                pitch,
+                erase,
+                changed,
+                ..
+            } => {
+                if !erase {
+                    out.audition_events.push((track_id, false, pitch, 0));
+                }
+                out.discrete_edited |= changed;
+            }
+            PianoDrag::Erasing { erased } => out.discrete_edited |= erased,
+            // The velocity/controller lanes apply their ramps on release.
+            line @ PianoDrag::VelocityLine { .. } => self.drag = line,
+            ramp @ PianoDrag::ControllerRamp { .. } => self.drag = ramp,
+            PianoDrag::None
+            | PianoDrag::Resizing { .. }
+            | PianoDrag::EditingVelocity
+            | PianoDrag::EditingController { .. }
+            | PianoDrag::Marquee { .. } => {}
+        }
     }
 }

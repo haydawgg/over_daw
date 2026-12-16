@@ -1545,6 +1545,57 @@ fn stopping_playback_releases_hardware_midi_out() {
 }
 
 #[test]
+fn seeking_releases_sequenced_hardware_notes_but_not_held_live_keys() {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    project.tracks[0].clips.clear();
+    let clip = project.add_clip(track, "Drone", 0, 15_360).unwrap();
+    project.add_note(track, clip, 48, 110, 0, 15_360).unwrap();
+    let (mut engine, mut channels) = AudioEngine::from_project_live(48_000, &project);
+    channels
+        .cmd_tx
+        .push(Command::SetTrackMidiOutput {
+            track_id: track,
+            port_index: Some(0),
+            channel: 0,
+        })
+        .unwrap();
+    channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+    let mut buffer = [0.0_f32; 512 * 2];
+    for _ in 0..4 {
+        engine.render_interleaved_f32(&mut buffer, 2);
+    }
+    let key = LiveMidiEvent::NoteOn {
+        pitch: 60,
+        velocity: 110,
+    };
+    let pedal = LiveMidiEvent::ControlChange { cc: 64, value: 127 };
+    let mut send = |event| send_hardware_event(&mut engine, &mut channels, (0, 0), event);
+    send(key);
+    send(pedal);
+
+    channels
+        .cmd_tx
+        .push(Command::SeekTick {
+            tick: 0,
+            generation: 1,
+        })
+        .unwrap();
+    assert_no_alloc(|| engine.render_interleaved_f32(&mut buffer, 2));
+    let packets = drain_midi_out_packets(&mut channels);
+    assert!(
+        packets.iter().any(|(_, bytes, _)| *bytes == [0x80, 48, 0]),
+        "the sequenced note is released: {packets:?}"
+    );
+    for held in [[0xB0, 123, 0], [0x80, 60, 0], [0xB0, 64, 0]] {
+        assert!(
+            !packets.iter().any(|(_, bytes, _)| *bytes == held),
+            "a seek must not send {held:?} over the player's held key and pedal: {packets:?}"
+        );
+    }
+}
+
+#[test]
 fn send_automation_drives_a_return_even_without_a_static_send() {
     use daw_core::{AutomationLane, AutomationPoint, SendLane};
     let render = |project: &Project| {
@@ -2548,6 +2599,8 @@ fn frozen_track_renders_unity_without_double_utility() {
     ));
     let schedule = AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            joins_previous: false,
+            joins_next: false,
             track_id: track,
             clip_id,
             start_tick: 0,
@@ -2591,6 +2644,8 @@ fn audio_clip_fades_ramp_from_silence_with_an_equal_power_curve() {
     ));
     let schedule = AudioClips::Legacy(Box::new(AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            joins_previous: false,
+            joins_next: false,
             track_id: 7,
             clip_id: 1,
             start_tick: 0,
@@ -2609,6 +2664,7 @@ fn audio_clip_fades_ramp_from_silence_with_an_equal_power_curve() {
     let (mut l, mut r) = (vec![0.0_f32; frames], vec![0.0_f32; frames]);
     let tempo_map = TempoMap::constant(120.0);
     let ctx = AudioRenderContext {
+        loop_wrapped: false,
         start_sample: 0,
         playing: true,
         loop_region: LoopRegion {
@@ -2633,6 +2689,95 @@ fn audio_clip_fades_ramp_from_silence_with_an_equal_power_curve() {
     assert_eq!(l, r);
 }
 
+/// A 1 s, 0.5 DC clip at 120 BPM (`0..1_920` ticks, 24_000 samples per
+/// 960 ticks) split into the given `(start, end, joins_previous, joins_next)`
+/// entries.
+fn dc_clip_entries(entries: &[(u64, u64, bool, bool)]) -> AudioClips {
+    use daw_core::{DecodedAudio, ScheduledAudioClip};
+    let decoded = Arc::new(DecodedAudio::from_channels(
+        48_000,
+        vec![0.5; 48_000],
+        vec![0.5; 48_000],
+        Vec::new(),
+    ));
+    AudioClips::Legacy(Box::new(AudioClipSchedule {
+        clips: entries
+            .iter()
+            .map(
+                |&(start_tick, end_tick, joins_previous, joins_next)| ScheduledAudioClip {
+                    joins_previous,
+                    joins_next,
+                    track_id: 7,
+                    clip_id: 1,
+                    start_tick,
+                    end_tick,
+                    offset_secs: 0.0,
+                    gain: 1.0,
+                    fade_in_ticks: 0,
+                    fade_out_ticks: 0,
+                    fade_in_curve: daw_core::FadeCurve::EqualPower,
+                    fade_out_curve: daw_core::FadeCurve::EqualPower,
+                    playback_rate: 1.0,
+                    buffer: Arc::clone(&decoded),
+                },
+            )
+            .collect(),
+    }))
+}
+
+#[test]
+fn looped_clip_cycles_play_through_their_seam_without_a_dip() {
+    let schedule = dc_clip_entries(&[(0, 960, false, true), (960, 1_920, true, false)]);
+    let frames = 48_000;
+    let (mut l, mut r) = (vec![0.0_f32; frames], vec![0.0_f32; frames]);
+    let tempo_map = TempoMap::constant(120.0);
+    let ctx = AudioRenderContext {
+        loop_wrapped: false,
+        start_sample: 0,
+        playing: true,
+        loop_region: LoopRegion::default(),
+        tempo_map: &tempo_map,
+        sample_rate: 48_000,
+    };
+    render_track_audio_clips(&schedule, 7, &mut l, &mut r, frames, ctx);
+    let seam = l[23_900..24_100].iter().fold(1.0_f32, |m, &x| m.min(x));
+    assert!(seam > 0.49, "the cycle seam dips to {seam}");
+    // The clip's own outer edges still de-click.
+    assert!(l[0].abs() < 1e-3 && l[frames - 1].abs() < 1e-3);
+}
+
+#[test]
+fn playing_into_the_loop_start_does_not_dip_but_a_wrap_still_de_clicks() {
+    let schedule = dc_clip_entries(&[(0, 1_920, false, false)]);
+    let tempo_map = TempoMap::constant(120.0);
+    let loop_region = LoopRegion {
+        enabled: true,
+        start_tick: 960,
+        end_tick: 1_920,
+    };
+    let render = |start_sample: u64, frames: usize, loop_wrapped: bool| {
+        let (mut l, mut r) = (vec![0.0_f32; frames], vec![0.0_f32; frames]);
+        let ctx = AudioRenderContext {
+            loop_wrapped,
+            start_sample,
+            playing: true,
+            loop_region,
+            tempo_map: &tempo_map,
+            sample_rate: 48_000,
+        };
+        render_track_audio_clips(&schedule, 7, &mut l, &mut r, frames, ctx);
+        l
+    };
+    // First pass: playback runs from bar start straight through the loop start.
+    let first = render(23_000, 2_000, false);
+    let dip = first.iter().fold(1.0_f32, |m, &x| m.min(x));
+    assert!(dip > 0.49, "playing into the loop start dips to {dip}");
+    // After a wrap the loop start is a jump: it ramps up from silence.
+    let wrapped = render(24_000, 200, true);
+    assert!(wrapped[0].abs() < 1e-3, "{}", wrapped[0]);
+    assert!(wrapped[199] > 0.49);
+}
+
 #[test]
 fn audio_clip_fades_use_mapped_tick_spans_and_keep_source_speed_fixed() {
     use daw_core::{DecodedAudio, ScheduledAudioClip};
@@ -2641,6 +2786,8 @@ fn audio_clip_fades_use_mapped_tick_spans_and_keep_source_speed_fixed() {
     let source: Vec<_> = (0..16_000).map(|sample| sample as f32 / 16_000.0).collect();
     let schedule = AudioClips::Prepared(Box::new(PreparedAudioClips::new(AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            joins_previous: false,
+            joins_next: false,
             track_id: 7,
             clip_id: 1,
             start_tick: 480,
@@ -2668,6 +2815,7 @@ fn audio_clip_fades_use_mapped_tick_spans_and_keep_source_speed_fixed() {
         }],
     );
     let ctx = AudioRenderContext {
+        loop_wrapped: false,
         start_sample: 0,
         playing: true,
         loop_region: LoopRegion {
@@ -2687,6 +2835,7 @@ fn audio_clip_fades_use_mapped_tick_spans_and_keep_source_speed_fixed() {
             &mut right[start..end],
             end - start,
             AudioRenderContext {
+                loop_wrapped: false,
                 start_sample: start as u64,
                 ..ctx
             },
@@ -2765,6 +2914,8 @@ fn audio_clip_pitch_resampling_and_swap_are_allocation_free() {
 
     let initial_schedule = AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            joins_previous: false,
+            joins_next: false,
             track_id: 1,
             clip_id: 500,
             start_tick: 0,
@@ -2781,6 +2932,8 @@ fn audio_clip_pitch_resampling_and_swap_are_allocation_free() {
     };
     let replacement_schedule = Box::new(AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            joins_previous: false,
+            joins_next: false,
             track_id: 1,
             clip_id: 501,
             start_tick: 0,
@@ -3073,6 +3226,8 @@ fn latent_return_effects_stay_in_time_with_the_dry_tracks() {
     ));
     let schedule = AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            joins_previous: false,
+            joins_next: false,
             track_id: dry,
             clip_id: 1,
             start_tick: 0,
@@ -3296,6 +3451,8 @@ fn grouped_track_and_direct_track_align_under_assert_no_alloc() {
         let mut samples = vec![0.0; 512];
         samples[256] = 0.5;
         daw_core::ScheduledAudioClip {
+            joins_previous: false,
+            joins_next: false,
             track_id,
             clip_id: track_id,
             start_tick: 0,
@@ -3928,6 +4085,8 @@ fn two_sidechained_inserts_preserve_impulse_shape() {
     ));
     let schedule = AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            joins_previous: false,
+            joins_next: false,
             track_id: cons,
             clip_id: cons,
             start_tick: 0,
@@ -4251,6 +4410,8 @@ fn master_sidechain_tap_accumulates_across_chunk_sub_slices() {
     ));
     let schedule = AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            joins_previous: false,
+            joins_next: false,
             track_id: source,
             clip_id: 1,
             start_tick: 0,
@@ -4879,6 +5040,8 @@ fn clap_effect_latency_is_compensated_across_tracks() {
         clips: [left, right]
             .into_iter()
             .map(|track_id| ScheduledAudioClip {
+                joins_previous: false,
+                joins_next: false,
                 track_id,
                 clip_id: track_id,
                 start_tick: 0,
@@ -4968,6 +5131,8 @@ fn impulse_arrivals_with(
         clips: sources
             .iter()
             .map(|&track_id| ScheduledAudioClip {
+                joins_previous: false,
+                joins_next: false,
                 track_id,
                 clip_id: track_id,
                 start_tick: 0,
@@ -5318,6 +5483,8 @@ fn sidechain_tap_is_not_shifted_by_stage_compensation() {
     ));
     let schedule = AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            joins_previous: false,
+            joins_next: false,
             track_id: source,
             clip_id: 1,
             start_tick: 0,
@@ -5415,6 +5582,8 @@ fn instrument_send_stays_aligned_with_dry_when_group_is_latent() {
     ));
     let schedule = AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            joins_previous: false,
+            joins_next: false,
             track_id: dry,
             clip_id: 1,
             start_tick: 0,
@@ -6050,6 +6219,8 @@ fn hi_res_clip_downsampling_rejects_aliases() {
         project.master_volume = 1.5;
         let schedule = AudioClipSchedule {
             clips: vec![ScheduledAudioClip {
+                joins_previous: false,
+                joins_next: false,
                 track_id,
                 clip_id: 910,
                 start_tick: 0,
@@ -6334,6 +6505,8 @@ fn impulse_schedule(sources: &[u64]) -> AudioClipSchedule {
         clips: sources
             .iter()
             .map(|&track_id| ScheduledAudioClip {
+                joins_previous: false,
+                joins_next: false,
                 track_id,
                 clip_id: track_id,
                 start_tick: 0,

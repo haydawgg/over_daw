@@ -249,6 +249,57 @@ fn add_plugin_tail(chain_frames: u64, reported: u32, max_frames: u64) -> u64 {
         .min(max_frames)
 }
 
+/// The longest plug-in tail along any signal path. A group or return is in
+/// series with the tracks that feed it: a delay into a reverb return rings
+/// for the delay's tail plus the reverb's, not the longer of the two.
+fn serial_tail_frames(
+    tracks: &[daw_core::Shared<daw_core::Track>],
+    own: &std::collections::HashMap<u64, u64>,
+    max_frames: u64,
+) -> u64 {
+    fn path(
+        id: u64,
+        tracks: &[daw_core::Shared<daw_core::Track>],
+        own: &std::collections::HashMap<u64, u64>,
+        memo: &mut std::collections::HashMap<u64, u64>,
+        depth: usize,
+    ) -> u64 {
+        if let Some(&total) = memo.get(&id) {
+            return total;
+        }
+        // Routing is acyclic; the depth bound only guards a corrupt project.
+        let downstream = if depth > tracks.len() {
+            0
+        } else {
+            tracks
+                .iter()
+                .find(|track| track.id == id)
+                .map_or(0, |track| {
+                    track
+                        .output_bus
+                        .into_iter()
+                        .chain(track.sends.iter().map(|send| send.return_id))
+                        .map(|next| path(next, tracks, own, memo, depth + 1))
+                        .max()
+                        .unwrap_or(0)
+                })
+        };
+        let total = own
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(downstream);
+        memo.insert(id, total);
+        total
+    }
+    let mut memo = std::collections::HashMap::new();
+    own.keys()
+        .map(|&id| path(id, tracks, own, &mut memo, 0))
+        .max()
+        .unwrap_or(0)
+        .min(max_frames)
+}
+
 impl Default for ExportConfig {
     fn default() -> Self {
         Self {
@@ -1173,9 +1224,10 @@ fn render_to_wav_inner(
         engine.prepare_stem_render(track_flags.stem_taps, track_flags.audible_ids);
     }
 
-    // Longest serial plug-in tail across the rendered tracks/buses/returns,
-    // then the master chain on top (all capped at `max_auto_tail_frames`).
-    let mut tracks_tail_frames = 0_u64;
+    // Each rendered track's, bus's and return's own plug-in tail; the
+    // longest serial path through them, then the master chain on top (all
+    // capped at `max_auto_tail_frames`).
+    let mut chain_tails = std::collections::HashMap::new();
     let mut master_tail_frames = 0_u64;
     let any_solo = render_project
         .tracks
@@ -1274,8 +1326,10 @@ fn render_to_wav_inner(
             }
             mounted_claps.push((track.id, cfg.sidechain_track_id, loaded));
         }
-        tracks_tail_frames = tracks_tail_frames.max(track_chain_tail);
+        chain_tails.insert(track.id, track_chain_tail);
     }
+    let tracks_tail_frames =
+        serial_tail_frames(&render_project.tracks, &chain_tails, max_auto_tail_frames);
 
     // Master-bus inserts ride the dedicated master slot (never a track slot).
     // Stems tap the pre-master nodes, so they do not mount master inserts.
@@ -1915,6 +1969,30 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         std::env::temp_dir().join(format!("over_daw_export_{tag}_{nanos}.wav"))
+    }
+
+    #[test]
+    fn plugin_tails_add_up_through_groups_and_returns() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let other = project.add_track("Parallel").unwrap();
+        let group = project.add_group_track("Bus").unwrap();
+        let ret = project.add_return_track("Verb").unwrap();
+        assert!(project.set_output_bus(track, Some(group)));
+        project.track_mut(group).unwrap().set_send(ret, 0.5);
+        // A 2 s delay into a bus that sends to a 3 s reverb; a parallel 4 s track.
+        let own = std::collections::HashMap::from([
+            (track, 96_000),
+            (group, 0),
+            (ret, 144_000),
+            (other, 192_000),
+        ]);
+        assert_eq!(
+            serial_tail_frames(&project.tracks, &own, u64::MAX),
+            240_000,
+            "delay then reverb ring in series"
+        );
+        assert_eq!(serial_tail_frames(&project.tracks, &own, 200_000), 200_000);
     }
 
     #[test]

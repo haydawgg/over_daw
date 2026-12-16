@@ -760,7 +760,11 @@ impl PianoRollView {
             || (grid_resp.drag_stopped()
                 && matches!(
                     self.drag,
-                    PianoDrag::Moving { .. } | PianoDrag::Resizing { .. }
+                    PianoDrag::Moving { .. }
+                        | PianoDrag::Resizing { .. }
+                        | PianoDrag::Creating { .. }
+                        | PianoDrag::StepVelocity { .. }
+                        | PianoDrag::DrumPaint { .. }
                 )))
             && let Some(pos) = grid_resp.interact_pointer_pos()
         {
@@ -774,6 +778,8 @@ impl PianoRollView {
             // Captured before the drag borrow: Scale Lock snapping for
             // moved notes inside the `Moving` arm below.
             let scale_lock = if self.scale_lock { self.scale } else { None };
+            // The release frame applies its position but ends the gesture.
+            let still_down = ui.input(|i| i.pointer.primary_down());
 
             match &mut self.drag {
                 PianoDrag::Creating {
@@ -861,7 +867,7 @@ impl PianoRollView {
                         };
                     }
                     *last_tick = target;
-                    if *changed {
+                    if *changed && still_down {
                         out.gesture_active = true;
                     }
                 }
@@ -876,7 +882,7 @@ impl PianoRollView {
                         as u8;
                     if project.set_note_velocity(track_id, clip_id, *note_id, vel) {
                         out.sequence_dirty = true;
-                        out.gesture_active = true;
+                        out.gesture_active |= still_down;
                     }
                 }
                 PianoDrag::Resizing {

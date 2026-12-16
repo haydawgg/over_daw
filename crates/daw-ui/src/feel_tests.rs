@@ -232,3 +232,63 @@ fn arriving_in_the_mixer_shows_strips_in_place_without_sliding() {
         assert_eq!(first, window.solo(), "{width}: Arrange Solo button slid");
     }
 }
+
+fn key_stroke(key: egui::Key) -> Vec<egui::Event> {
+    [true, false]
+        .map(|pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        })
+        .to_vec()
+}
+
+#[test]
+fn opening_a_clip_from_devices_shows_the_clip_editor() {
+    let mut window = Window::new(1440.0, 900.0);
+    let (track, clip) = window
+        .app
+        .project
+        .tracks
+        .iter()
+        .find_map(|t| t.clips.first().map(|c| (t.id, c.id)))
+        .expect("the starter has a MIDI clip");
+    window.app.selected_track_id = Some(track);
+    window.app.selected_clip = Some(crate::SelectedClip::Midi(clip));
+    window.app.bottom_tab = BottomTab::Devices;
+    window.app.focus.editor = crate::EditorFocus::Timeline;
+    window.settle();
+    assert_eq!(window.app.bottom_tab, BottomTab::Devices);
+
+    window.step(key_stroke(egui::Key::Enter));
+    window.settle();
+    assert_eq!(window.app.bottom_tab, BottomTab::PianoRoll);
+    assert_eq!(window.app.focus.editor, crate::EditorFocus::PianoRoll);
+}
+
+#[test]
+fn a_command_that_opens_the_piano_roll_from_the_mixer_keeps_its_focus() {
+    let mut window = Window::new(1440.0, 900.0);
+    window.view(true);
+    window.settle();
+    assert_eq!(window.app.bottom_tab, BottomTab::Mixer);
+
+    // F4 (Layout: Editing) runs before the editor panel draws.
+    window.step(key_stroke(egui::Key::F4));
+    window.settle();
+    assert_eq!(window.app.bottom_tab, BottomTab::PianoRoll);
+    assert_eq!(
+        window.app.focus.editor,
+        crate::EditorFocus::PianoRoll,
+        "the tab-change reset must not override the focus the command chose"
+    );
+
+    // A plain tab change still lands on the arrangement.
+    window.view(true);
+    window.settle();
+    window.view(false);
+    window.settle();
+    assert_eq!(window.app.focus.editor, crate::EditorFocus::Timeline);
+}

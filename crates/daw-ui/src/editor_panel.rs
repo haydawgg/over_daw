@@ -193,7 +193,7 @@ impl DawApp {
         ui_time: f64,
         compact: bool,
         total_display_bars: u32,
-        previous_tab: BottomTab,
+        (previous_tab, previous_focus): (BottomTab, EditorFocus),
         edits: &mut FrameEdits,
     ) {
         // A palette edit belongs to this pass and to exactly one editor. Taking it
@@ -209,8 +209,13 @@ impl DawApp {
                 self.draw_tip_strip(ui);
             }
             if previous_tab != self.bottom_tab {
-                self.focus.editor = if self.bottom_tab == BottomTab::Mixer { EditorFocus::Mixer }
-                    else { EditorFocus::Timeline };
+                // A tab click lands on the arrangement. A command that changed
+                // the tab earlier this frame (Open Piano Roll, Create Clip, the
+                // Editing preset, opening a project) already chose the focus.
+                if self.focus.editor == previous_focus {
+                    self.focus.editor = if self.bottom_tab == BottomTab::Mixer { EditorFocus::Mixer }
+                        else { EditorFocus::Timeline };
+                }
                 if let Some((tid, pitch)) = self.piano_roll.cancel_active_drag() {
                     self.send_command(Command::NoteOff { track_id: tid, pitch });
                 }
@@ -331,6 +336,10 @@ impl DawApp {
                     audio_command = t_out.audio_command.take();
                     clip_process_request = t_out.clip_process.take();
                     if t_out.open_clip_editor {
+                        // From Devices the arrangement is still on screen, but
+                        // the clip editor is not: show it, or focus lands on
+                        // an editor that never draws.
+                        self.bottom_tab = BottomTab::PianoRoll;
                         self.focus.editor = EditorFocus::PianoRoll;
                         ui.ctx().memory_mut(|m| m.stop_text_input());
                     }

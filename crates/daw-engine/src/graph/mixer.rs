@@ -343,9 +343,22 @@ impl TrackMixer {
         data1: u8,
         data2: u8,
     ) {
+        self.queue_source_midi_out(track_id, channel, kind, data1, data2, NoteSource::Live);
+    }
+
+    /// [`Self::queue_midi_out`], remembering what the sequencer sent.
+    pub(super) fn queue_source_midi_out(
+        &mut self,
+        track_id: u64,
+        channel: Option<u8>,
+        kind: u8,
+        data1: u8,
+        data2: u8,
+        source: NoteSource,
+    ) {
         let Some(slot) = self
             .channels
-            .iter()
+            .iter_mut()
             .find(|slot| slot.in_use && slot.track_id == track_id && !slot.frozen)
         else {
             return;
@@ -354,26 +367,104 @@ impl TrackMixer {
             return;
         };
         let channel = channel.unwrap_or(slot.midi_out_channel).min(15);
+        let bytes = [kind | channel, data1.min(127), data2.min(127)];
+        if source == NoteSource::Sequencer {
+            slot.hardware_sequenced.record(bytes[0], bytes[1], bytes[2]);
+        }
         let _ = self.midi_out_tx.push(MidiOutPacket {
             port_index,
-            bytes: [kind | channel, data1.min(127), data2.min(127)],
+            bytes,
             // Program change and channel pressure are 2-byte messages.
             len: if matches!(kind, 0xC0 | 0xD0) { 2 } else { 3 },
         });
     }
 
+    /// Transport stop: silence every hardware output outright (damper off,
+    /// All Notes Off, bend centred on all 16 channels), like a stop button
+    /// on hardware. Loop wraps and seeks use the narrower release below.
+    pub(super) fn reset_hardware_outputs(&mut self) {
+        for index in 0..self.channels.len() {
+            let slot = &mut self.channels[index];
+            slot.hardware_sequenced = HardwareSequenced::default();
+            if !slot.in_use || slot.frozen {
+                continue;
+            }
+            let Some(port_index) = slot.midi_out_port else {
+                continue;
+            };
+            for channel in 0..16_u8 {
+                for bytes in [
+                    [0xB0 | channel, 64, 0],
+                    [0xB0 | channel, 123, 0],
+                    [0xE0 | channel, 0x00, 0x40],
+                ] {
+                    let _ = self.midi_out_tx.push(MidiOutPacket {
+                        port_index,
+                        bytes,
+                        len: 3,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Releases what the sequencer left on hardware outputs: its notes, a
+    /// sustain it pressed and a bend it left off centre. Live keys and a
+    /// live pedal on the same synth keep sounding.
+    pub(super) fn release_hardware_sequenced(&mut self) {
+        for index in 0..self.channels.len() {
+            let slot = &mut self.channels[index];
+            if !slot.in_use || slot.frozen {
+                continue;
+            }
+            let state = std::mem::take(&mut slot.hardware_sequenced);
+            let Some(port_index) = slot.midi_out_port else {
+                continue;
+            };
+            for channel in 0..16_u8 {
+                let status = |kind: u8| kind | channel;
+                let bit = 1_u16 << channel;
+                let mut packets = [None; 2];
+                if state.damper & bit != 0 {
+                    packets[0] = Some([status(0xB0), 64, 0]);
+                }
+                if state.bent & bit != 0 {
+                    packets[1] = Some([status(0xE0), 0x00, 0x40]);
+                }
+                let mut notes = state.notes[usize::from(channel)];
+                while notes != 0 {
+                    let pitch = notes.trailing_zeros() as u8;
+                    notes &= notes - 1;
+                    let _ = self.midi_out_tx.push(MidiOutPacket {
+                        port_index,
+                        bytes: [status(0x80), pitch, 0],
+                        len: 3,
+                    });
+                }
+                for bytes in packets.into_iter().flatten() {
+                    let _ = self.midi_out_tx.push(MidiOutPacket {
+                        port_index,
+                        bytes,
+                        len: 3,
+                    });
+                }
+            }
+        }
+    }
+
     /// Emits the hardware equivalent of one post-NoteFX note.
     pub(super) fn queue_fx_note_midi_out(&mut self, track_id: u64, note: &FxNote) {
         if note.on {
-            self.queue_midi_out(
+            self.queue_source_midi_out(
                 track_id,
                 note.channel,
                 0x90,
                 note.pitch,
                 note.velocity.max(1),
+                note.source,
             );
         } else {
-            self.queue_midi_out(track_id, note.channel, 0x80, note.pitch, 0);
+            self.queue_source_midi_out(track_id, note.channel, 0x80, note.pitch, 0, note.source);
         }
     }
 

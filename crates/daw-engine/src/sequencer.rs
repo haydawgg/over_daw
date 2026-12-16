@@ -12,6 +12,10 @@ use crate::synth::NoteSource;
 /// Song-timeline context supplied to [`NoteSink::render_chunk`].
 #[derive(Debug, Clone, Copy)]
 pub struct AudioRenderContext<'a> {
+    /// Playback reached the loop start by wrapping, not by playing into it
+    /// (or starting there): only then is the loop-start edge a jump that
+    /// needs a de-click.
+    pub loop_wrapped: bool,
     pub start_sample: u64,
     pub playing: bool,
     pub loop_region: LoopRegion,
@@ -119,6 +123,8 @@ pub struct Sequencer {
     notes_indexed: bool,
     chase_pending: bool,
     playing: bool,
+    /// See [`AudioRenderContext::loop_wrapped`].
+    loop_wrapped: bool,
     tempo_map: TempoMap,
     sample_rate: u32,
     loop_region: LoopRegion,
@@ -157,6 +163,7 @@ impl Sequencer {
             controls,
             notes_indexed: true,
             chase_pending: false,
+            loop_wrapped: false,
             playing: false,
             tempo_map: TempoMap::constant(DEFAULT_BPM),
             sample_rate: sample_rate.max(1),
@@ -275,6 +282,7 @@ impl Sequencer {
     pub fn stop_and_rewind(&mut self, generation: u64, sink: &mut impl NoteSink) {
         self.playing = false;
         self.chase_pending = false;
+        self.loop_wrapped = false;
         sink.release_source(NoteSource::Sequencer);
         let target_tick = if self.loop_region.enabled {
             self.loop_region.start_tick
@@ -289,6 +297,7 @@ impl Sequencer {
     /// Seeks the playhead to `tick` and releases any sounding sequencer voices.
     pub fn seek_tick(&mut self, tick: u64, generation: u64, sink: &mut impl NoteSink) {
         sink.release_source(NoteSource::Sequencer);
+        self.loop_wrapped = false;
         self.playhead_sample = self.tick_to_sample(tick);
         self.resync_event_idx(self.playhead_sample);
         self.chase_pending = self.playing;
@@ -307,12 +316,18 @@ impl Sequencer {
 
     /// Enables or disables loop wrapping.
     pub fn set_loop_enabled(&mut self, enabled: bool) {
+        if self.loop_region.enabled != enabled {
+            self.loop_wrapped = false;
+        }
         self.loop_region.enabled = enabled;
     }
 
     /// Updates loop bounds in PPQ ticks (ignores degenerate zero-length ranges).
     pub fn set_loop_range(&mut self, start_tick: u64, end_tick: u64) {
         if end_tick > start_tick {
+            if (self.loop_region.start_tick, self.loop_region.end_tick) != (start_tick, end_tick) {
+                self.loop_wrapped = false;
+            }
             self.loop_region.start_tick = start_tick;
             self.loop_region.end_tick = end_tick;
         }
@@ -476,6 +491,7 @@ impl Sequencer {
     #[must_use]
     pub fn render_context(&self) -> AudioRenderContext<'_> {
         AudioRenderContext {
+            loop_wrapped: self.loop_wrapped,
             start_sample: self.playhead_sample,
             playing: self.playing,
             loop_region: self.loop_region,
@@ -538,6 +554,7 @@ impl Sequencer {
             }
 
             if step.seg_start_sample < self.playhead_sample {
+                self.loop_wrapped = true;
                 sink.release_source(NoteSource::Sequencer);
                 self.resync_event_idx(step.seg_start_sample);
                 self.chase_pending = true;
@@ -674,6 +691,7 @@ impl Sequencer {
                 sink.release_source(NoteSource::Sequencer);
                 self.resync_event_idx(loop_start_sample);
                 self.chase_pending = true;
+                self.loop_wrapped = true;
             }
 
             self.playhead_sample = step.next_cursor_sample;
@@ -684,6 +702,7 @@ impl Sequencer {
 
     fn audio_context(&self, start_sample: u64) -> AudioRenderContext<'_> {
         AudioRenderContext {
+            loop_wrapped: self.loop_wrapped,
             start_sample,
             playing: self.playing,
             loop_region: self.loop_region,
@@ -1948,6 +1967,36 @@ mod tests {
                 (0, MidiControlKind::ControlChange(1), 30),
                 (0, MidiControlKind::ControlChange(1), 31),
             ]
+        );
+    }
+
+    #[test]
+    fn only_a_wrap_marks_the_loop_start_as_a_jump() {
+        // 9.6 kHz at 120 BPM: 4_800 samples per beat; loop is beats 2..4.
+        let loop_region = LoopRegion {
+            enabled: true,
+            start_tick: 1_920,
+            end_tick: 3_840,
+        };
+        let mut sequencer = Sequencer::new(9_600, SequenceData::default(), loop_region);
+        let mut sink = RecordingSink::default();
+        let mut left = vec![0.0_f32; 4_000];
+        let mut right = vec![0.0_f32; 4_000];
+        sequencer.set_playing(true, &mut sink);
+        // Play from bar start into the loop (sample 9_600 is its start).
+        for _ in 0..3 {
+            sequencer.process_block(&mut sink, &mut left, &mut right, 4_000);
+        }
+        assert!(!sequencer.render_context().loop_wrapped, "played into it");
+        // Past the loop end (sample 19_200): wrapped.
+        for _ in 0..3 {
+            sequencer.process_block(&mut sink, &mut left, &mut right, 4_000);
+        }
+        assert!(sequencer.render_context().loop_wrapped);
+        sequencer.seek_tick(0, 1, &mut sink);
+        assert!(
+            !sequencer.render_context().loop_wrapped,
+            "a seek starts over"
         );
     }
 

@@ -471,7 +471,7 @@ impl DawApp {
     /// paste, drag-duplicate, piano-roll draws): re-derive plug-in refs, and
     /// roll the whole frame back (engine resync included) when it would make
     /// the project unsaveable.
-    fn guard_frame_edits(&mut self, before: &Project) {
+    pub(crate) fn guard_frame_edits(&mut self, before: &Project) {
         // Widget edits (device chain, mixer inserts) may have changed a
         // chain or created references this frame.
         self.project.normalize_derived_state();
@@ -662,6 +662,7 @@ impl eframe::App for DawApp {
         self.sync_selection_bounds();
         // The tab can change in the command palette or the menu bar before the editors draw.
         let previous_tab = self.bottom_tab;
+        let previous_focus = self.focus.editor;
         if self.bottom_tab != BottomTab::Mixer {
             self.last_pane_tab = self.bottom_tab;
         }
@@ -707,26 +708,12 @@ impl eframe::App for DawApp {
             ui_time,
             compact,
             total_display_bars,
-            previous_tab,
+            (previous_tab, previous_focus),
             &mut edits,
         );
         self.sync_selection_bounds();
 
-        let frame_before = self.undo.frame_before.take();
-        if let Some(before) = &frame_before {
-            self.guard_frame_edits(before);
-        }
-        let ended_gesture = commit_frame_undo(
-            &mut self.undo.history,
-            &mut self.undo.gesture_in_progress,
-            &self.project,
-            frame_before.as_ref(),
-            edits.gesture,
-            edits.discrete,
-        );
-        if ended_gesture {
-            self.update_dirty_state();
-        }
+        let frame_before = self.commit_frame_edits(edits.gesture, edits.discrete);
         self.flush_queued_sync();
 
         self.draw_audio_to_midi_panel(&ctx, ui_time);

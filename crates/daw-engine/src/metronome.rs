@@ -294,6 +294,7 @@ mod tests {
     fn playback_crosses_a_meter_change_inside_a_block() {
         let tempo = TempoMap::constant(120.0);
         let ctx = AudioRenderContext {
+            loop_wrapped: false,
             start_sample: 0,
             playing: true,
             loop_region: LoopRegion::default(),
@@ -329,6 +330,7 @@ mod tests {
             }],
         );
         let ctx = AudioRenderContext {
+            loop_wrapped: false,
             start_sample: 8_000,
             playing: true,
             loop_region: LoopRegion {
@@ -354,6 +356,7 @@ mod tests {
             m.render(
                 8000,
                 Some(AudioRenderContext {
+                    loop_wrapped: false,
                     start_sample: ctx.start_sample + block * 8000,
                     ..ctx
                 }),

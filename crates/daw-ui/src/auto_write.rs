@@ -1381,6 +1381,38 @@ mod tests {
     }
 
     #[test]
+    fn a_piano_roll_or_arrangement_edit_during_a_latch_write_keeps_undo_in_order() {
+        let (mut app, track) = playing_app(AutoWriteMode::Latch);
+        app.transport.playhead_tick = 0;
+        app.note_auto_write(track, AutoLaneKind::Pan, 0.25, 0.0);
+        app.transport.playhead_tick = 480;
+        app.note_auto_write(track, AutoLaneKind::Pan, -0.25, 0.01);
+        // A frame-level editor edit (not the `edit` funnel) while Latch holds.
+        app.undo.frame_before = Some(app.project.clone());
+        app.project.add_marker(3_840);
+        let _ = app.commit_frame_edits(false, true);
+        app.transport.playhead_tick = 960;
+        app.poll_auto_write(0.1, false);
+        app.project.transport.playing = false;
+        app.poll_auto_write(0.2, false);
+        assert!(!app.auto_write.writing());
+
+        app.perform_undo(1.0);
+        assert_eq!(app.project.markers.len(), 1, "the marker stays");
+        assert!(
+            pan_ticks(&app, track).iter().all(|&t| t <= 480),
+            "writes after the edit are undone first: {:?}",
+            pan_ticks(&app, track)
+        );
+        assert!(!pan_ticks(&app, track).is_empty());
+        app.perform_undo(1.1);
+        assert!(app.project.markers.is_empty(), "then the edit");
+        assert!(!pan_ticks(&app, track).is_empty());
+        app.perform_undo(1.2);
+        assert!(pan_ticks(&app, track).is_empty(), "then the first writes");
+    }
+
+    #[test]
     fn undo_during_a_live_write_takes_back_what_was_written() {
         let (mut app, track) = playing_app(AutoWriteMode::Latch);
         app.transport.playhead_tick = 0;
