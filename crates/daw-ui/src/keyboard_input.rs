@@ -367,6 +367,28 @@ const fn qwerty_hint_for_offset(offset: u8) -> Option<&'static str> {
 }
 
 impl DawApp {
+    fn switch_keyboard_target(&mut self, id: u64) {
+        if self.is_recording()
+            || self.recording.is_finalizing()
+            || !self.project.track(id).is_some_and(|t| {
+                t.accepts_clips() && t.input_source == daw_core::TrackInputSource::Midi
+            })
+        {
+            return;
+        }
+        self.release_all_live_inputs();
+        self.edit(crate::edit::Sync::NONE, |app| {
+            for t in &mut app.project.tracks {
+                if t.input_source == daw_core::TrackInputSource::Midi && t.accepts_clips() {
+                    t.armed = t.id == id;
+                    if t.armed {
+                        t.monitor_input = true;
+                    }
+                }
+            }
+        });
+        self.sync_armed_track();
+    }
     pub(super) fn draw_keyboard_panel(&mut self, ui: &mut egui::Ui, compact: bool) {
         let mut show_keyboard_panel = self.layout.show_keyboard_panel;
         egui::Panel::bottom("keyboard_panel")
@@ -404,6 +426,36 @@ impl DawApp {
                         }
                     }
                     ui.add_space(8.0);
+                    let targets = self.live_input_targets().unwrap_or_default();
+                    let names = targets
+                        .iter()
+                        .filter_map(|id| self.project.track(*id))
+                        .map(|t| t.name.as_str())
+                        .collect::<Vec<_>>();
+                    let label = match names.as_slice() {
+                        [] => "No live MIDI".to_string(),
+                        [name] => format!("Playing {name}"),
+                        _ => format!("Playing {} tracks", names.len()),
+                    };
+                    ui.label(label).on_hover_text(names.join(", "));
+                    if let Some(t) = self.active_track_id().and_then(|id| self.project.track(id))
+                        && t.accepts_clips()
+                        && t.input_source == daw_core::TrackInputSource::Midi
+                        && !targets.contains(&t.id)
+                        && !self.is_recording()
+                        && !self.recording.is_finalizing()
+                    {
+                        let id = t.id;
+                        ui.menu_button(format!("Switch to {}", t.name), |ui| {
+                            ui.label(
+                                "This disarms other MIDI tracks. Audio arming stays unchanged.",
+                            );
+                            if ui.button("Arm and monitor this instrument").clicked() {
+                                self.switch_keyboard_target(id);
+                                ui.close();
+                            }
+                        });
+                    }
                     theme::caption(ui, "Octave");
                     if ui
                         .add_enabled(
@@ -589,4 +641,18 @@ impl DawApp {
             self.layout.show_shortcuts = false;
         }
     }
+}
+
+#[test]
+fn switch_target_preserves_armed_audio() {
+    let mut app = DawApp::new();
+    app.project = crate::demo::Starter::Song.project();
+    let audio = app.project.add_track("Mic").unwrap();
+    let t = app.project.track_mut(audio).unwrap();
+    t.input_source = daw_core::TrackInputSource::AudioMono(0);
+    t.armed = true;
+    let target = app.project.add_track("Keys 2").unwrap();
+    app.switch_keyboard_target(target);
+    assert_eq!(app.live_input_targets(), Some(vec![target]));
+    assert!(app.project.track(audio).unwrap().armed);
 }

@@ -17,6 +17,8 @@ use crate::theme::{self, Button, Icon, Kind, OnStyle, role};
 
 #[derive(Default)]
 pub(crate) struct DeviceChainState {
+    pub(crate) reveal: Option<(u64, u64)>,
+    pub(crate) insert_notice: Option<(u64, u64, f64)>,
     /// `(instance_id, fetched_at, params)` throttled parameter listings.
     pub(crate) param_cache: HashMap<u64, (f64, Vec<ClapParamInfo>)>,
     /// Latest meter reading per instance (gain-reduction dB or drum bitmask).
@@ -367,7 +369,40 @@ impl DawApp {
             ui.label("Select a track to view its device chain.");
             return (false, false);
         };
-        // The pane tabs above name the track.
+        // Undo only this insertion even if further edits landed since the click.
+        if let Some((id, uid, until)) = self.device_chain.insert_notice {
+            if ui_time > until || id != track_id {
+                self.device_chain.insert_notice = None;
+                self.device_chain.reveal = None;
+            } else if let Some(t) = self.project.track(id)
+                && let Some((i, fx)) = t
+                    .clap_effects
+                    .iter()
+                    .enumerate()
+                    .find(|(_, fx)| fx.uid == uid)
+            {
+                let label = format!("{} · {} · Slot {}", t.name, fx.plugin_name, i + 1);
+                if ui
+                    .horizontal(|ui| {
+                        ui.label(label);
+                        ui.small_button("Undo insert").clicked()
+                    })
+                    .inner
+                    && !t.is_frozen()
+                {
+                    self.edit(crate::edit::Sync::PLUGINS, |app| {
+                        if let Some(t) = app.project.track_mut(id) {
+                            t.clap_effects.retain(|fx| fx.uid != uid);
+                        }
+                    });
+                    self.device_chain.insert_notice = None;
+                    self.device_chain.reveal = None;
+                }
+            } else {
+                self.device_chain.insert_notice = None;
+                self.device_chain.reveal = None;
+            }
+        }
 
         let mut request: Option<ChainRequest> = None;
         let mut edited_params: Vec<(ClapPluginRole, u32, f64)> = Vec::new();
@@ -1842,6 +1877,22 @@ impl DawApp {
                 }
             }
         });
+        if self.device_chain.reveal == Some(key) {
+            ui.scroll_to_rect(card.response.rect, Some(egui::Align::Center));
+            self.device_chain.reveal = None;
+        }
+        if self
+            .device_chain
+            .insert_notice
+            .is_some_and(|(id, uid, until)| (id, uid) == key && ui_time < until - 3.)
+        {
+            ui.painter().rect_stroke(
+                card.response.rect,
+                4.,
+                egui::Stroke::new(2., role::ACCENT),
+                egui::StrokeKind::Inside,
+            );
+        }
         if is_eq && !expanded && self.device_chain.expanded_eq == Some(key) {
             let mut target = card.response.rect;
             target.set_width(width + 24.);
