@@ -608,6 +608,75 @@ fn audio_cut_paste_shortcuts_preserve_automation_and_sync_both_schedules() {
 }
 
 #[test]
+fn linked_cut_from_lower_mic_pastes_on_separate_tracks_without_losing_automation() {
+    let ctx = egui::Context::default();
+    let mut view = TimelineView::default();
+    let mut project = crate::empty_project();
+    let upper = project.tracks[0].id;
+    let lower = project.add_track("Room").unwrap();
+    let mut selected_track = Some(lower);
+    let mut selected_clip = None;
+    let mut focus = EditorFocus::Timeline;
+    for (track, file, value) in [(upper, "close.wav", 0.25), (lower, "room.wav", 0.75)] {
+        let clip = project.add_audio_clip(track, file, file, 960, 960).unwrap();
+        let row = project.track_mut(track).unwrap();
+        row.edit_group = 1;
+        row.volume_automation.enabled = true;
+        row.volume_automation.insert_point(1200, value);
+        if track == lower {
+            selected_clip = Some(SelectedClip::Audio(clip));
+        }
+    }
+    let mut run = |project: &mut Project, track: &mut Option<u64>, events| {
+        run_timeline_frame(
+            &ctx,
+            &mut view,
+            project,
+            track,
+            &mut selected_clip,
+            &mut focus,
+            events,
+        )
+    };
+    run(&mut project, &mut selected_track, vec![]);
+    let (_, frame) = run(&mut project, &mut selected_track, vec![egui::Event::Cut]);
+    let text = crate::clipboard::copied_text(&frame).expect("Cut writes clipboard");
+    assert!(project.tracks.iter().all(|row| row.audio_clips.is_empty()));
+    assert_eq!(
+        selected_track,
+        Some(upper),
+        "Paste starts at the top cut row"
+    );
+
+    // An explicit destination that would fold both rows onto one track
+    // must refuse the whole operation, not overwrite the first lane.
+    let before = project.clone();
+    let (refused, _) = run(
+        &mut project,
+        &mut Some(lower),
+        vec![egui::Event::Paste(text.clone())],
+    );
+    assert!(refused.status.is_some());
+    assert!(!refused.audio_clips_dirty && !refused.sequence_dirty);
+    assert_eq!(project, before);
+
+    let (paste, _) = run(
+        &mut project,
+        &mut selected_track,
+        vec![egui::Event::Paste(text)],
+    );
+    assert!(paste.audio_clips_dirty && paste.sequence_dirty);
+    for (track, file, value) in [(upper, "close.wav", 0.25), (lower, "room.wav", 0.75)] {
+        let row = project.track(track).unwrap();
+        assert_eq!(row.audio_clips.len(), 1);
+        assert_eq!(row.audio_clips[0].file_path, file);
+        let points = &row.volume_automation.points;
+        assert_eq!(points.len(), 1);
+        assert_eq!((points[0].tick, points[0].value), (240, value));
+    }
+}
+
+#[test]
 fn ctrl_wheel_zooms_the_arrangement_over_the_lanes() {
     let ctx = egui::Context::default();
     let mut view = TimelineView::default();

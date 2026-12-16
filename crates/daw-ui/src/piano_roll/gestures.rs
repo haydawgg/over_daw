@@ -819,6 +819,26 @@ impl PianoRollView {
                     // cell between the last painted tick and the pointer
                     // gets a hit (or loses its hit when erasing).
                     let target = floor(pointer_tick).min(clip_len.saturating_sub(1));
+                    if division == GridDivision::Off && *erase {
+                        // With no grid, erase only actual hits in the swept
+                        // range instead of scanning the clip at every tick.
+                        let swept = (*last_tick).min(target)..=(*last_tick).max(target);
+                        let ids: Vec<_> = project
+                            .clip(track_id, clip_id)
+                            .into_iter()
+                            .flat_map(|clip| &clip.notes)
+                            .filter(|note| note.pitch == *pitch && swept.contains(&note.start_tick))
+                            .map(|note| note.id)
+                            .collect();
+                        if project.delete_notes(track_id, clip_id, &ids) > 0 {
+                            out.sequence_dirty = true;
+                            *changed = true;
+                            self.selected_notes.retain(|id| !ids.contains(id));
+                        }
+                        *last_tick = target;
+                        out.gesture_active |= *changed && still_down;
+                        return;
+                    }
                     let dur = self.last_duration_ticks.max(min_note_len(target));
                     let mut tick = *last_tick;
                     loop {
@@ -857,7 +877,20 @@ impl PianoRollView {
                         if tick == target {
                             break;
                         }
-                        tick = if tick < target {
+                        tick = if division == GridDivision::Off {
+                            // Keep the unsnapped onset, but paint subsequent
+                            // hits a sixteenth apart, never one per PPQ tick.
+                            let step =
+                                GridDivision::Sixteenth.ticks(project.transport.time_signature);
+                            if tick.abs_diff(target) < step {
+                                break;
+                            }
+                            if tick < target {
+                                tick + step
+                            } else {
+                                tick - step
+                            }
+                        } else if tick < target {
                             meter
                                 .next(origin.saturating_add(tick), division)
                                 .saturating_sub(origin)
@@ -866,7 +899,9 @@ impl PianoRollView {
                             floor(tick.saturating_sub(1)).max(target)
                         };
                     }
-                    *last_tick = target;
+                    // Retain the last hit, not any fraction of a paint
+                    // step covered by this frame's pointer movement.
+                    *last_tick = tick;
                     if *changed && still_down {
                         out.gesture_active = true;
                     }

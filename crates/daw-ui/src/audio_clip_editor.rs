@@ -88,10 +88,6 @@ impl AudioClipEditor {
             self.scroll_secs = 0.0;
             self.drag = AudioEditorDrag::None;
         }
-        if !ui.input(|i| i.pointer.primary_down()) {
-            self.drag = AudioEditorDrag::None;
-        }
-
         let Some(track_name) = project.track(track_id).map(|t| t.name.clone()) else {
             return out;
         };
@@ -461,6 +457,11 @@ impl AudioClipEditor {
             playhead_tick,
             &mut out,
         );
+        // egui can deliver the final pointer movement on the release frame.
+        // Keep the active mode until the canvas has consumed that position.
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.drag = AudioEditorDrag::None;
+        }
         out
     }
 
@@ -923,10 +924,15 @@ impl AudioClipEditor {
                 out.seek_tick = Some(tick_at_x(pos.x));
             }
         }
+        let dragging = wave_resp.dragged_by(egui::PointerButton::Primary);
         if self.drag != AudioEditorDrag::None
-            && wave_resp.dragged()
+            && (dragging || wave_resp.drag_stopped_by(egui::PointerButton::Primary))
             && let Some(pos) = wave_resp.interact_pointer_pos()
         {
+            if self.drag != AudioEditorDrag::Seek {
+                out.gesture_active |= dragging;
+                out.discrete_edited |= !dragging;
+            }
             match self.drag {
                 AudioEditorDrag::Seek => {
                     out.seek_tick = Some(tick_at_x(pos.x));
@@ -947,7 +953,6 @@ impl AudioClipEditor {
                             out.audio_clips_dirty = true;
                         }
                     }
-                    out.gesture_active = true;
                 }
                 AudioEditorDrag::Slip {
                     start_x,
@@ -996,7 +1001,6 @@ impl AudioClipEditor {
                         );
                         out.audio_clips_dirty = true;
                     }
-                    out.gesture_active = true;
                 }
                 AudioEditorDrag::Warp(idx) => {
                     let alt = ui.input(|i| i.modifiers.alt);
@@ -1040,7 +1044,6 @@ impl AudioClipEditor {
                             }
                         }
                     }
-                    out.gesture_active = true;
                 }
                 AudioEditorDrag::None => {}
             }
@@ -1629,20 +1632,24 @@ mod tests {
             center + egui::vec2(12.0, 0.0),
         )]);
         harness.frame_full(vec![egui::Event::PointerMoved(
-            center + egui::vec2(rect.width() * 0.4, 0.0),
+            center + egui::vec2(rect.width() * 0.2, 0.0),
         )]);
-        harness.frame_full(vec![button(
+        // The last 20% of the motion is delivered only on release.
+        let release = harness.frame(vec![button(
             center + egui::vec2(rect.width() * 0.4, 0.0),
             false,
         )]);
+        assert!(release.audio_clips_dirty);
+        assert!(!release.gesture_active);
+        assert_eq!(harness.editor.drag, AudioEditorDrag::None);
         let offset = harness
             .project
             .audio_clip(harness.track, harness.clip)
             .unwrap()
             .offset_secs;
         assert!(
-            (0.0..0.9).contains(&offset),
-            "slipping right should decrease offset from 1.0, got {offset}"
+            (offset - 0.6).abs() < 0.001,
+            "slip should land at the release position, got offset {offset}"
         );
 
         // Drag far left: clamped at max_offset = full - window = 2 s.

@@ -362,7 +362,8 @@ pub(crate) fn edit_shortcuts(ui: &egui::Ui) -> EditShortcuts {
 }
 
 /// Pastes copied clips with their top track on `track` and earliest start at `tick`,
-/// giving every clip and note fresh ids. Rows below the last track land on the last track.
+/// giving every clip and note fresh ids. Ordinary copies can stack on the last track,
+/// but automated cuts need a distinct destination for each source row.
 pub(crate) fn paste_clips(
     project: &mut Project,
     track: u64,
@@ -379,6 +380,8 @@ pub(crate) fn paste_clips(
     // Validate the whole selection first: a single incompatible send or
     // parameter must not produce a partial paste or silently lose points.
     let mut plan = Vec::with_capacity(clips.len());
+    let preserve_rows = clips.iter().any(CopiedClip::has_automation);
+    let mut source_rows = std::collections::HashMap::new();
     for entry in clips {
         let wanted = top.saturating_add(entry.track_offset).min(last);
         let Some(index) = (0..=last)
@@ -387,6 +390,17 @@ pub(crate) fn paste_clips(
         else {
             return Err("No track accepts clips");
         };
+        // Last-row clamping or skipping a frozen/return track can fold two
+        // rows together. Their same-tick lane points would then overwrite.
+        if preserve_rows
+            && source_rows
+                .insert(index, entry.track_offset)
+                .is_some_and(|prior| prior != entry.track_offset)
+        {
+            return Err(
+                "Paste needs separate tracks for automation. Select a higher track or undo Cut.",
+            );
+        }
         let start = tick.saturating_add(entry.start_offset);
         for copied in &entry.automation {
             if copied

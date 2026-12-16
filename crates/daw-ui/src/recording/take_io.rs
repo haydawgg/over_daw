@@ -237,10 +237,8 @@ pub(super) fn finalize_take(
 /// Publishes a completed journal into the project media folder: adopts
 /// the single-part journal by moving it when no offset applies, else
 /// stream-splices the parts (skipping/prepending record-offset frames)
-/// into a fresh WAV with bounded memory. The decoded buffer comes from
-/// decoding the published file through the normal file decoder, so a
-/// long take is memory-mapped from its temp decode instead of being
-/// loaded back into heap RAM at stop time.
+/// into a fresh WAV with bounded memory. The normal file decoder maps
+/// long takes from a temp file rather than loading them back into RAM.
 fn publish_journal_take(
     destination: &RecordingDestination,
     journal: &FinishedJournal,
@@ -256,24 +254,25 @@ fn publish_journal_take(
             path,
         })
     };
-    if offset_frames == 0
-        && max_frames.is_none()
-        && journal.parts.len() == 1
-        && let Ok(published) = daw_core::file_io::move_file_unique(
-            &journal.parts[0],
-            &destination.dir,
-            &destination.name,
-        )
-    {
-        let warning = published.source_cleanup_error.map(|err| {
-            format!(
-                "Recording saved. Its recovery copy at {} could not be removed: {err}",
-                journal.parts[0].display()
-            )
-        });
-        return Ok((make_media(published.path)?, warning));
+    if offset_frames == 0 && max_frames.is_none() && journal.parts.len() == 1 {
+        // Decode before moving the only copy. On failure the parked take
+        // and startup recovery both still look for the original journal.
+        let source = &journal.parts[0];
+        let mut media = make_media(source.clone())?;
+        if let Ok(published) =
+            daw_core::file_io::move_file_unique(source, &destination.dir, &destination.name)
+        {
+            let warning = published.source_cleanup_error.map(|err| {
+                format!(
+                    "Recording saved. Its recovery copy at {} could not be removed: {err}",
+                    source.display()
+                )
+            });
+            media.path = published.path;
+            return Ok((media, warning));
+        }
     }
-    // Move failed (e.g. cross-device): fall through to the splice.
+    // Adoption was unavailable or the take needs editing: splice instead.
     let skip = offset_frames.max(0) as usize;
     let prepend = (-offset_frames).max(0) as usize;
     let (path, _) = splice_journal_parts(
@@ -501,5 +500,95 @@ pub(super) fn apply_record_offset(samples: &mut Vec<f32>, offset_ms: f32, sample
             0..0,
             std::iter::repeat_n(0.0, offset.unsigned_abs() as usize * 2),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parked_take(app: &DawApp, dir: &Path) -> UnsavedTake {
+        let audio = AudioTake {
+            journal: Some(TakeJournal::start(dir, "Vocal", 48_000).unwrap()),
+            sample_rate: 48_000,
+            samples: vec![0.25; 9_600],
+            ..Default::default()
+        };
+        finalize_take(
+            StoppedTake {
+                track_id: app.project.tracks[0].id,
+                audio,
+                pass_frames: Vec::new(),
+                destination: None,
+            },
+            &FinalizeSettings {
+                start_tick: 0,
+                offset_ms: 0.0,
+                loop_span: None,
+                input_counters: None,
+                project_path: app.doc.path.clone(),
+                max_frames: None,
+            },
+            true,
+        )
+        .unwrap()
+        .take
+    }
+
+    #[test]
+    fn decode_failure_keeps_the_original_journal_available_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = DawApp::new();
+        app.doc.path = Some(dir.path().join("Song.json"));
+        let take = parked_take(&app, dir.path());
+        let journal = take.recovery.as_ref().unwrap();
+        assert!(journal.complete);
+        assert_eq!(journal.parts.len(), 1);
+        let destination = RecordingDestination {
+            dir: dir.path().join("Recordings"),
+            name: "Take.wav".into(),
+        };
+        // Make the real decoder reject this file, then restore the bytes
+        // to simulate a temporary decoding failure without filling a disk.
+        let original = std::fs::read(&journal.path).unwrap();
+        std::fs::write(&journal.path, b"unreadable WAV").unwrap();
+        assert!(publish_journal_take(&destination, journal, 48_000, 0, None).is_err());
+        assert!(journal.path.is_file(), "the parked WAV must not have moved");
+        assert!(!destination.dir.join(&destination.name).exists());
+        std::fs::write(&journal.path, original).unwrap();
+        app.recording.unsaved_takes.push(take);
+        assert!(app.retry_unsaved_take(0.0));
+        let clip = &app.project.tracks[0].audio_clips[0];
+        assert_eq!(
+            read_parked_take(Path::new(&clip.file_path)).unwrap(),
+            vec![0.25; 9_600]
+        );
+    }
+
+    #[test]
+    fn save_take_as_cannot_overwrite_a_parked_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = DawApp::new();
+        app.doc.path = Some(dir.path().join("Song.json"));
+        for _ in 0..2 {
+            let take = parked_take(&app, dir.path());
+            app.recording.unsaved_takes.push(take);
+        }
+        for index in [0, 1] {
+            let path = app.recording.unsaved_takes[index]
+                .recovery
+                .as_ref()
+                .unwrap()
+                .path
+                .clone();
+            let original = std::fs::read(&path).unwrap();
+            assert!(!app.commit_unsaved_take_to(&path, true, 0.0));
+            assert_eq!(std::fs::read(path).unwrap(), original);
+            assert_eq!(app.recording.unsaved_takes.len(), 2);
+        }
+        let safe = dir.path().join("Vocal saved.wav");
+        assert!(app.commit_unsaved_take_to(&safe, false, 0.0));
+        assert_eq!(read_parked_take(&safe).unwrap(), vec![0.25; 9_600]);
+        assert_eq!(app.recording.unsaved_takes.len(), 1);
     }
 }

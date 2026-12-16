@@ -60,6 +60,14 @@ impl TimelineView {
             }
             ClipAction::Copy | ClipAction::Cut => {
                 let cut = matches!(action, ClipAction::Cut);
+                // Paste uses the selected row as the *top* of a group.
+                // A linked cut may have started on a lower microphone.
+                // Put the top row first so repeated pastes keep that anchor.
+                if cut && group.len() > 1 {
+                    group.sort_by_cached_key(|(track, _)| {
+                        project.tracks.iter().position(|row| row.id == *track)
+                    });
+                }
                 let item = if cut && self.auto_follow {
                     ClipboardItem::for_cut(project, &group)
                 } else {
@@ -76,6 +84,7 @@ impl TimelineView {
                     mark_group_edit(out, &group);
                     clipboard::delete_clips(project, &group, self.auto_follow);
                     self.selection.clear();
+                    *selected_track = group.first().map(|&(track, _)| track);
                     *selected_clip = None;
                     out.status.get_or_insert(format!("Cut {label}"));
                 } else {
