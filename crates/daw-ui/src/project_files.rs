@@ -2405,7 +2405,7 @@ impl DawApp {
                         let label = if needs_destination { "Export…" } else { "Export" };
                         if ui
                             .add_enabled(
-                                has_tracks && !waiting && encoder_ready && format==export.config.effective_format(),
+                                has_tracks && !waiting && encoder_ready && format == export.config.effective_format(),
                                 crate::theme::Button::primary(label)
                                     .large()
                                     .min_width(110.0)

@@ -35,20 +35,6 @@ macro_rules! commands {
         pub(crate) enum CommandId { $($id,)+ }
 
         impl CommandId {
-pub(crate) fn aliases(self)->&'static [&'static str]{
-match self {
-Self::AudioSettings=>&["mic","microphone","input","audio setup"],
-Self::SampleBrowser=>&["library","samples"],
-Self::SetTempo=>&["bpm","tempo"],
-Self::ShareMp3=>&["mp3","share mp3"],
-Self::ExportAudio=>&["render","wav","mixdown"],
-Self::ExportStems=>&["separate tracks"],
-Self::DrumTrack=>&["drums"],
-Self::OpenPiano=>&["piano"],
-Self::ShowDevices=>&["effects","fx"],
-_=>&[]
-}
-}
             pub const ALL: &'static [Self] = &[$(Self::$id,)+];
             pub fn code(self) -> &'static str { match self { $(Self::$id => stringify!($id),)+ } }
             pub fn spec(self) -> CommandSpec {
@@ -110,6 +96,7 @@ commands! {
     ClearReference, General, "Clear Reference Audio";
     Studio, General, "Studio · Sections, Folders, Takes and Mix";
     Reliability, General, "Session Reliability";
+    InputSettings, General, "Audio Input Settings";
     SetTempo, General, "Set Tempo";
     ShareMp3, General, "Export MP3";
     OpenPiano, General, "Open Piano Roll";
@@ -205,6 +192,22 @@ commands! {
 }
 
 impl CommandId {
+    pub(crate) fn aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::AudioSettings => &["audio setup"],
+            Self::InputSettings => &["mic", "microphone", "input"],
+            Self::SampleBrowser => &["library", "samples"],
+            Self::SetTempo => &["bpm", "tempo"],
+            Self::ShareMp3 => &["mp3", "share mp3"],
+            Self::ExportAudio => &["render", "wav", "mixdown"],
+            Self::ExportStems => &["separate tracks"],
+            Self::DrumTrack => &["drums"],
+            Self::OpenPiano => &["piano"],
+            Self::ShowDevices => &["effects", "fx"],
+            _ => &[],
+        }
+    }
+
     pub fn menu_label(self) -> &'static str {
         match self {
             OpenProject => "Open Project…",
@@ -693,6 +696,7 @@ impl DawApp {
             ClearReference => self.clear_reference(),
             Studio => self.studio.open = !self.studio.open,
             Reliability => self.reliability.open = true,
+            InputSettings => self.open_input_settings(),
             SetTempo => self.transport.focus_tempo = true,
             OpenPiano => {
                 self.bottom_tab = BottomTab::PianoRoll;

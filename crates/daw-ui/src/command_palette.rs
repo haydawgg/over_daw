@@ -590,8 +590,8 @@ mod tests {
         let entries = app.palette_entries(&egui::Context::default());
         use CommandId::*;
         for (query, id) in [
-            ("mic", AudioSettings),
-            ("microphone", AudioSettings),
+            ("mic", InputSettings),
+            ("microphone", InputSettings),
             ("library", SampleBrowser),
             ("BPM", SetTempo),
             ("mp3", ShareMp3),
