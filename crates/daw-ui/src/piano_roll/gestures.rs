@@ -707,10 +707,15 @@ impl PianoRollView {
                         };
                     }
                 }
-            } else if self.tool == NoteTool::Draw || grid_resp.double_clicked() {
-                // The Draw tool draws on a plain click; in Edit a double-click
-                // draws (a plain click only deselects, below). The new note
-                // replaces the selection. Drag on empty grid to box-select.
+            } else if self.tool == NoteTool::Draw
+                || grid_resp.double_clicked()
+                || self.selected_notes.is_empty()
+            {
+                // The Draw tool draws on a plain click. In Edit a plain click
+                // draws when nothing is selected (else it only deselects,
+                // below), and a double-click always draws. Drag on empty grid
+                // to box-select.
+                let keep_selected = self.tool == NoteTool::Draw || grid_resp.double_clicked();
                 self.selected_notes.clear();
                 let raw_tick = x_to_tick(grid_rect.left(), pos.x, px_per_tick);
                 if raw_tick >= clip_len {
@@ -730,7 +735,12 @@ impl PianoRollView {
                 if let Some(new_id) =
                     project.add_note(track_id, clip_id, pitch, 100, start_tick, default_dur)
                 {
-                    self.selected_notes.push(new_id);
+                    // A single Edit-tool click leaves the new note unselected,
+                    // so the next click places another note instead of
+                    // deselecting this one.
+                    if keep_selected {
+                        self.selected_notes.push(new_id);
+                    }
                     out.sequence_dirty = true;
                     out.discrete_edited = true;
                     out.audition_events.push((track_id, true, pitch, 100));

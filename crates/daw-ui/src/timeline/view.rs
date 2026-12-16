@@ -114,7 +114,8 @@ impl TimelineView {
                     if ui
                         .add_enabled(selected_track_id.is_some(), egui::Button::new("MIDI Clip"))
                         .on_hover_text(
-                            "Create a 2-bar MIDI clip at the playhead (or double-click a lane)",
+                            "Create a MIDI clip at the playhead (or double-click a lane). \
+                             At the loop start it fills the loop.",
                         )
                         .on_disabled_hover_text("Select a track first")
                         .clicked()
@@ -130,6 +131,15 @@ impl TimelineView {
                         .clicked()
                     {
                         out.new_pattern = true;
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(can_add_track, egui::Button::new("Drum Track"))
+                        .on_hover_text("Add a Drums track with a step pattern ready to program")
+                        .on_disabled_hover_text(format!("Maximum {MAX_TRACKS} tracks reached"))
+                        .clicked()
+                    {
+                        out.new_drum_track = true;
                         ui.close();
                     }
                     if ui
@@ -164,7 +174,10 @@ impl TimelineView {
             }
             if add_clip_clicked && let Some(tid) = *selected_track_id {
                 let start_tick = meter.floor(playhead_tick, self.snap);
-                let len = meter.shift_bars(start_tick, 2).saturating_sub(start_tick);
+                let len = project.new_clip_length(
+                    start_tick,
+                    meter.shift_bars(start_tick, 2).saturating_sub(start_tick),
+                );
                 let clip_count = project.track(tid).map_or(0, |t| t.clips.len());
                 if let Some(cid) =
                     project.add_clip(tid, format!("Clip {}", clip_count + 1), start_tick, len)

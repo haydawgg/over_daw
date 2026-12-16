@@ -249,12 +249,13 @@ impl TimelineView {
                         ((pos.x - lane_rect.left()).max(0.0) / px_per_tick).round() as u64;
                     let start_tick = meter.floor(raw_tick, self.snap);
                     let clip_num = project.tracks[track_idx].clips.len() + 1;
-                    if let Some(cid) = project.add_clip(
-                        track_id,
-                        format!("Clip {clip_num}"),
+                    let len = project.new_clip_length(
                         start_tick,
                         meter.shift_bars(start_tick, 2).saturating_sub(start_tick),
-                    ) {
+                    );
+                    if let Some(cid) =
+                        project.add_clip(track_id, format!("Clip {clip_num}"), start_tick, len)
+                    {
                         *selected_clip = Some(SelectedClip::Midi(cid));
                         out.sequence_dirty = true;
                         out.discrete_edited = true;

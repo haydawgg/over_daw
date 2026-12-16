@@ -75,6 +75,9 @@ impl DawApp {
                         }
                         ui.separator();
                         self.command_item(ui, Id::MissingMedia, ui_time);
+                        self.command_item(ui, Id::AudioSettings, ui_time);
+                        ui.separator();
+                        self.command_item(ui, Id::Quit, ui_time);
                     });
                     ui.menu_button("Edit", |ui| {
                         ui.set_min_width(220.0);
@@ -191,6 +194,7 @@ impl DawApp {
                     });
                     ui.menu_button("Help", |ui| {
                         ui.set_min_width(220.0);
+                        self.command_item(ui, Id::FindCommand, ui_time);
                         self.command_item(ui, Id::Shortcuts, ui_time);
                         self.command_item(ui, Id::Reliability, ui_time);
                         if self.layout.tips_dismissed {

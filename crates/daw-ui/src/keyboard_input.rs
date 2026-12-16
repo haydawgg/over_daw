@@ -464,7 +464,7 @@ impl DawApp {
                         let keys = map
                             .keys(*id)
                             .iter()
-                            .map(|key| ctx.format_shortcut(key))
+                            .map(|key| crate::shortcuts::display(ctx, key))
                             .collect::<Vec<_>>()
                             .join(" / ");
                         (keys, map.reference_label(*id))

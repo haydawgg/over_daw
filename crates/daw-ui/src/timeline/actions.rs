@@ -367,12 +367,9 @@ impl TimelineView {
             }
             ClipAction::NewClip { track, tick } => {
                 let number = project.track(track).map_or(0, |t| t.clips.len()) + 1;
-                if let Some(id) = project.add_clip(
-                    track,
-                    format!("Clip {number}"),
-                    tick,
-                    meter.shift_bars(tick, 2).saturating_sub(tick),
-                ) {
+                let len =
+                    project.new_clip_length(tick, meter.shift_bars(tick, 2).saturating_sub(tick));
+                if let Some(id) = project.add_clip(track, format!("Clip {number}"), tick, len) {
                     let clip = SelectedClip::Midi(id);
                     self.select_edited(
                         ui,

@@ -80,18 +80,34 @@ pub(super) fn restore(chain: &mut ph::Chain, clap: bool, blob: &[u8]) -> Result<
 }
 
 impl Control {
+    /// Audio-thread safe: reads only the shared flag. The audio side sets it
+    /// on IPC failure and [`Self::poll`] sets it when the helper exits.
+    /// Never lock `chain` here: the main thread holds it across blocking
+    /// helper IPC (up to the 2 s / 10 s timeouts), which would stall the
+    /// audio callback that publishes telemetry through this check.
     pub(in crate::clap_host) fn failed(&self) -> bool {
         self.shared.failed.load(Ordering::Acquire)
-            || self
-                .chain
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .helper_monitor()
-                .exit_status()
-                .is_some()
+    }
+    /// Main-thread check that also asks the helper monitor directly, so a
+    /// save or preset write right after a crash never waits for a poll.
+    pub(in crate::clap_host) fn failed_now(&self) -> bool {
+        if self.failed() {
+            return true;
+        }
+        let exited = self
+            .chain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .helper_monitor()
+            .exit_status()
+            .is_some();
+        if exited {
+            self.shared.failed.store(true, Ordering::Release);
+        }
+        exited
     }
     pub(in crate::clap_host) fn pending(&self) -> bool {
-        self.shared.pending.load(Ordering::Acquire) && !self.failed()
+        self.shared.pending.load(Ordering::Acquire) && !self.failed_now()
     }
     pub(in crate::clap_host) fn take_dirty(&self) -> bool {
         self.shared.dirty.swap(false, Ordering::AcqRel)
@@ -138,7 +154,7 @@ impl Control {
         }
     }
     pub(in crate::clap_host) fn save(&mut self) -> Result<Vec<u8>, ClapHostError> {
-        if self.failed() {
+        if self.failed_now() {
             return Err(state_error("The plug-in helper stopped responding"));
         }
         if self.pending() {

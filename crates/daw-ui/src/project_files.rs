@@ -413,7 +413,7 @@ impl DawApp {
                 self.set_undoable_status("Created new project", ui_time);
             }
             ProjectAction::Demo => {
-                self.replace_project(Project::demo_4bar(), None, false, ui_time);
+                self.replace_project(crate::demo::starter_demo(), None, false, ui_time);
                 self.set_status("Opened the OverDAW demo", false, ui_time);
             }
             ProjectAction::Open(path) => match Project::load_from_file_with_report(&path) {

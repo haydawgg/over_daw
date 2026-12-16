@@ -24,6 +24,7 @@ mod clip_process;
 mod clipboard;
 mod command_palette;
 mod commands;
+mod demo;
 mod device_chain;
 mod edit;
 mod editor_panel;

@@ -497,7 +497,7 @@ impl Editor {
                 .map
                 .keys(id)
                 .iter()
-                .map(|k| ctx.format_shortcut(k))
+                .map(|k| display(&ctx, k))
                 .collect::<Vec<_>>()
                 .join(" / ");
             let group = match id.spec().group {
@@ -637,6 +637,20 @@ impl DawApp {
             self.shortcuts.install(ui.ctx());
             self.save_settings();
         }
+    }
+}
+
+/// Shortcut text for menus, tooltips and the palette. Like
+/// [`egui::Context::format_shortcut`], but punctuation keys read as the
+/// character itself ("Ctrl+/") instead of egui's key name ("Ctrl+Slash").
+pub(crate) fn display(ctx: &egui::Context, shortcut: &egui::KeyboardShortcut) -> String {
+    let text = ctx.format_shortcut(shortcut);
+    let name = shortcut.logical_key.name();
+    let symbol = shortcut.logical_key.symbol_or_name();
+    let punctuation = symbol.len() == 1 && symbol.bytes().all(|b| b.is_ascii_punctuation());
+    match text.strip_suffix(name) {
+        Some(prefix) if punctuation && name != symbol => format!("{prefix}{symbol}"),
+        _ => text,
     }
 }
 

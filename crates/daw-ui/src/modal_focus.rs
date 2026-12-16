@@ -421,6 +421,24 @@ mod tests {
     }
 
     #[test]
+    fn track_commands_stay_available_while_the_piano_roll_has_focus() {
+        let ctx = context();
+        let mut app = DawApp::new();
+        app.selected_track_id = Some(app.project.tracks[0].id);
+        app.focus.editor = EditorFocus::PianoRoll;
+        pass(&ctx, input(vec![]), |ui| {
+            assert!(app.command_enabled(CommandId::RenameTrack, ui.ctx()));
+            assert!(app.command_enabled(CommandId::SaveTrackTemplate, ui.ctx()));
+            app.run_command(CommandId::RenameTrack, ui.ctx(), 0.);
+            assert_eq!(
+                app.palette.edit,
+                Some((EditorFocus::Timeline, CommandId::RenameTrack)),
+                "track commands go to the arrangement, not the focused editor"
+            );
+        });
+    }
+
+    #[test]
     fn modal_shortcut_matrix_blocks_both_editors_transport_and_workspace() {
         let mut app = DawApp::new();
         let ctx = context();

@@ -279,6 +279,59 @@ fn failed_take_is_parked_and_retry_commits_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The journal's drive fills up mid-take while the project folder is fine:
+/// the whole take, including everything captured after the failure, still
+/// lands as a clip.
+#[test]
+fn journal_write_failure_mid_take_still_lands_the_whole_take() {
+    let mut app = DawApp::new();
+    let track_id = app.project.tracks[0].id;
+    let dir = tempfile::tempdir().unwrap();
+    app.doc.path = Some(dir.path().join("Song.overdaw.json"));
+    let journal_dir = dir.path().join("journal");
+    std::fs::create_dir_all(&journal_dir).unwrap();
+    let journal =
+        crate::recording_journal::TakeJournal::start(&journal_dir, "Take", 48_000).unwrap();
+    journal.fail_writes_at(100_000);
+    let frames = 240_000;
+    let take: Vec<f32> = (0..frames * 2).map(|i| (i % 997) as f32 * 0.001).collect();
+    let mut audio = AudioTake {
+        journal: Some(journal),
+        started: true,
+        sample_rate: 48_000,
+        ..Default::default()
+    };
+    for chunk in take.chunks(4_800) {
+        audio.samples.extend_from_slice(chunk);
+        let _ = audio.sync_journal();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(audio.captured_frames(), frames as u64);
+    app.recording.session = Some(RecordSession {
+        track_id,
+        extra_audio: Vec::new(),
+        midi: Vec::new(),
+        phase: RecordPhase::Recording {
+            start_tick: 0,
+            loop_len_ticks: 0,
+            wrap_count: 0,
+            last_raw_tick: 0,
+            prev_playhead_tick: 0,
+            audio_pass_frames: Vec::new(),
+        },
+        audio: Some(audio),
+    });
+    assert!(!app.finish_recording(0.0, true));
+    wait_for_recording(&mut app);
+    assert!(app.recording.unsaved_takes.is_empty(), "nothing parked");
+    let clips = &app.project.track(track_id).unwrap().audio_clips;
+    assert_eq!(clips.len(), 1, "the take landed");
+    let mut reader = hound::WavReader::open(&clips[0].file_path).unwrap();
+    assert_eq!(reader.duration() as usize, frames, "no audio was lost");
+    let landed: Vec<f32> = reader.samples::<f32>().map(Result::unwrap).collect();
+    assert_eq!(landed, take);
+}
+
 #[test]
 fn project_switch_during_finalization_parks_the_finished_take() {
     let mut app = DawApp::new();

@@ -200,6 +200,19 @@ impl Project {
         true
     }
 
+    /// Length for a new clip starting at `start`: the rest of the loop when
+    /// the clip starts where an enabled loop starts (so a fresh clip fills
+    /// what the user hears while it cycles), otherwise `default`.
+    #[must_use]
+    pub fn new_clip_length(&self, start: u64, default: u64) -> u64 {
+        let region = self.transport.loop_region;
+        if region.enabled && start == region.start_tick && region.end_tick > start {
+            region.end_tick - start
+        } else {
+            default
+        }
+    }
+
     /// Toggles pattern looping on a MIDI clip. Enabling for the first time
     /// captures the current length as the loop cycle. Returns `true` if changed.
     pub fn set_clip_looped(&mut self, track_id: u64, clip_id: u64, looped: bool) -> bool {
