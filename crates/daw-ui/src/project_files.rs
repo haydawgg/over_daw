@@ -158,7 +158,10 @@ pub(crate) struct ExportDialog {
     pub open: bool,
     config: ExportConfig,
     pub(crate) destination: Option<PathBuf>,
-    overwrite: bool,
+    overwrite_mix: bool,
+    /// One job only. Track order affects filenames, so remember the exact
+    /// numbered destinations, not just the folder or a collision count.
+    approved_stems: Option<Vec<(u64, PathBuf)>>,
     pub(crate) state: ExportState,
     /// Set to stop the render worker (e.g. a plug-in hangs).
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -258,13 +261,38 @@ impl ExportDialog {
         }
         self.state = ExportState::Idle;
         self.start_after_pick = false;
-        self.overwrite = false;
+        self.overwrite_mix = false;
+        self.approved_stems = None;
         self.mode = mode;
         self.config.format = WavFormat::Pcm24;
         self.config.container = Some(format);
         if preset == ExportPreset::Mp3 && self.config.sample_rate > 48000 {
             self.config.sample_rate = 48000;
         }
+    }
+
+    /// Use the same paths for preview, overwrite approval and publication.
+    /// Before a folder is picked, show just the numbered filenames.
+    fn stem_items(&self, project: &Project) -> Vec<(u64, PathBuf)> {
+        let folder = self.destination.as_deref().unwrap_or_else(|| Path::new(""));
+        let ext = self.config.effective_format().extension();
+        project
+            .tracks
+            .iter()
+            .filter(|track| self.stem_selection.contains(&track.id))
+            .enumerate()
+            .map(|(index, track)| {
+                let name = stem_filename(&track.name);
+                (
+                    track.id,
+                    folder.join(format!("{:02} - {name}.{ext}", index + 1)),
+                )
+            })
+            .collect()
+    }
+
+    fn take_stem_approval(&mut self, items: &[(u64, PathBuf)]) -> bool {
+        self.approved_stems.take().as_deref() == Some(items)
     }
 
     pub fn is_running(&self) -> bool {
@@ -568,7 +596,7 @@ impl DawApp {
             // launch); drop the dialog's destination/overwrite so the new
             // project can't inherit them when the render finishes.
             self.files.export.destination = None;
-            self.files.export.overwrite = false;
+            self.files.export.overwrite_mix = false;
         }
         self.media_loader.reset();
         self.track_render = None;
@@ -698,10 +726,37 @@ impl DawApp {
         }
     }
 
+    /// A pending Save As can change the implicit destination. A guarded
+    /// save can even replace the whole document. Resolve these *before*
+    /// reading the path or snapshotting anything for the next request.
+    fn settle_prior_saves(&mut self, ui_time: f64) -> bool {
+        let generation = self.doc.generation;
+        // A completed Save As can start another write (Collect All).
+        while self.files.saving.is_some() {
+            if !self.poll_pending_save(true, ui_time)
+                || self.doc.generation != generation
+                || self.files.closing
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn guard_save_pending(&self) -> bool {
+        self.files
+            .saving
+            .as_ref()
+            .is_some_and(|save| save.before_action && save.generation == self.doc.generation)
+    }
+
     pub(crate) fn save_project_or_pick(&mut self, before_action: bool, ui_time: f64) {
         if self.recording.is_finalizing() {
             self.recording.save_after_finalization = Some(before_action);
             self.set_status("Finalizing recording before saving…", false, ui_time);
+            return;
+        }
+        if !self.settle_prior_saves(ui_time) {
             return;
         }
         self.flush_midi_learn_gesture();
@@ -738,8 +793,10 @@ impl DawApp {
         before_action: bool,
         ui_time: f64,
     ) {
-        // One save at a time: let an earlier write land (and report) first.
-        self.poll_pending_save(true, ui_time);
+        // Explicit Save As and recording finalization also enter here.
+        if !self.settle_prior_saves(ui_time) {
+            return;
+        }
         self.flush_midi_learn_gesture();
         let failures = self.snapshot_all_clap_states_into_project();
         if let Some(message) = crate::clap_sync::snapshot_abort_message(&failures) {
@@ -799,13 +856,14 @@ impl DawApp {
 
     /// Completes a finished background save (or waits for it when `block`):
     /// updates the saved baseline and runs whatever waited on the save.
-    pub(crate) fn poll_pending_save(&mut self, block: bool, ui_time: f64) {
+    /// Returns false when a failed write or a guarded action must stop a follow-up save.
+    pub(crate) fn poll_pending_save(&mut self, block: bool, ui_time: f64) -> bool {
         let Some(pending) = self
             .files
             .saving
             .take_if(|pending| block || pending.writer.is_finished())
         else {
-            return;
+            return true;
         };
         let PendingSave {
             writer,
@@ -825,7 +883,7 @@ impl DawApp {
                     ui_time,
                 );
             }
-            return;
+            return true;
         }
         match result {
             Ok(()) => {
@@ -841,15 +899,17 @@ impl DawApp {
                 if before_action && self.doc.dirty && self.files.pending_action.is_some() {
                     self.files.action_error =
                         Some("The project changed during saving. Save the new edits first.".into());
-                    return;
+                    return false;
                 }
                 if before_action && let Some(action) = self.files.pending_action.take() {
                     self.apply_project_action(action, ui_time);
+                    return false;
                 }
                 if self.files.collect_after_save {
                     self.files.collect_after_save = false;
                     self.collect_all_media(ui_time);
                 }
+                true
             }
             Err(err) => {
                 let message = format!("Save failed: {err}");
@@ -857,6 +917,7 @@ impl DawApp {
                     self.files.action_error = Some(message.clone());
                 }
                 self.set_status(message, true, ui_time);
+                false
             }
         }
     }
@@ -866,6 +927,9 @@ impl DawApp {
     /// copies as one undo step, and saves. For an unsaved project the save
     /// picker runs first and the collection follows the save.
     pub(crate) fn collect_all_media(&mut self, ui_time: f64) {
+        if !self.settle_prior_saves(ui_time) {
+            return;
+        }
         let Some(project_path) = self.doc.path.clone() else {
             self.files.collect_after_save = true;
             self.save_project_or_pick(false, ui_time);
@@ -942,27 +1006,28 @@ impl DawApp {
         });
         self.commit_edit(&before, crate::edit::Sync::CLAP);
         self.sync_audio_clips_to_engine();
+        // The copy is complete even if the project save is asynchronous.
+        // Errors persist in the status bar across the later "Saved" notice.
+        if let Some(first) = missing.first() {
+            self.set_status(
+                format!(
+                    "Collected {} media file(s) into Media/, but {} referenced \
+                     file(s) are missing (first: {})",
+                    mapping.len(),
+                    missing.len(),
+                    first.display()
+                ),
+                true,
+                ui_time,
+            );
+        }
         self.finish_save(project_path, true, false, ui_time);
-        if !self.doc.dirty {
-            if missing.is_empty() {
-                self.set_status(
-                    format!("Collected {} media file(s) into Media/", mapping.len()),
-                    false,
-                    ui_time,
-                );
-            } else {
-                self.set_status(
-                    format!(
-                        "Collected {} media file(s) into Media/, but {} referenced \
-                         file(s) are missing (first: {})",
-                        mapping.len(),
-                        missing.len(),
-                        missing[0].display()
-                    ),
-                    true,
-                    ui_time,
-                );
-            }
+        if missing.is_empty() && !self.doc.dirty {
+            self.set_status(
+                format!("Collected {} media file(s) into Media/", mapping.len()),
+                false,
+                ui_time,
+            );
         }
     }
 
@@ -1028,9 +1093,9 @@ impl DawApp {
                     {
                         if stale_origin {
                             self.files.export.destination = None;
-                            self.files.export.overwrite = false;
-                        } else {
-                            self.files.export.overwrite = true;
+                            self.files.export.overwrite_mix = false;
+                        } else if self.files.export.mode == ExportMode::MasterMix {
+                            self.files.export.overwrite_mix = true;
                         }
                         if latency_capped {
                             self.set_status(
@@ -1311,6 +1376,13 @@ impl DawApp {
         if self.files.pending_action.is_none() {
             return;
         }
+        if self.guard_save_pending() {
+            egui::Modal::new(egui::Id::unique("saving_before_project_action")).show(ctx, |ui| {
+                ui.label("Saving project…");
+                ui.spinner();
+            });
+            return;
+        }
         if self.recording.is_finalizing() {
             egui::Modal::new(egui::Id::unique("finalizing_before_project_action")).show(
                 ctx,
@@ -1410,7 +1482,7 @@ impl DawApp {
     /// take into the project before saving (and cancels the action if the
     /// take can only be parked), Don't Save ends it without writing audio.
     pub(crate) fn apply_project_guard_choice(&mut self, choice: &str, ui_time: f64) {
-        if self.recording.is_finalizing() {
+        if self.recording.is_finalizing() || self.guard_save_pending() {
             return;
         }
         match choice {
@@ -1895,7 +1967,8 @@ impl DawApp {
             RelinkAudio(previous) => self.relink_audio(previous, path),
             ExportWav(_) => {
                 self.files.export.destination = Some(path);
-                self.files.export.overwrite = overwrite;
+                self.files.export.overwrite_mix = overwrite;
+                self.files.export.approved_stems = None;
                 self.files.export.state = ExportState::Idle;
             }
             SaveTakeAs => {
@@ -1932,7 +2005,8 @@ impl DawApp {
                 self.files.export.destination = Some(path);
                 // Safe default: never overwrite existing stems unless the
                 // user confirms after seeing the collision count.
-                self.files.export.overwrite = false;
+                self.files.export.overwrite_mix = false;
+                self.files.export.approved_stems = None;
                 self.files.export.state = ExportState::Idle;
             }
         }
@@ -2082,7 +2156,6 @@ impl DawApp {
                                         .collect();
                                     export.stem_selection.retain(|id| !return_ids.contains(id));
                                 }
-                                let mut preview: Vec<String> = Vec::new();
                                 for track in &self.project.tracks {
                                     let enabled = !track.is_return() || export.include_returns;
                                     let mut checked = export.stem_selection.contains(&track.id);
@@ -2098,51 +2171,30 @@ impl DawApp {
                                         }
                                         stems_changed = true;
                                     }
-                                    if export.stem_selection.contains(&track.id) {
-                                        preview.push(format!(
-                                            "{:02} - {}.{}",
-                                            preview.len() + 1,
-                                            stem_filename(&track.name),
-                                            export.config.effective_format().extension()
-                                        ));
-                                    }
                                 }
-                                for name in preview.iter().take(6) {
-                                    ui.weak(name.as_str());
+                                let items = export.stem_items(&self.project);
+                                for (_, path) in items.iter().take(6) {
+                                    ui.weak(media_name(path));
                                 }
-                                if preview.len() > 6 {
-                                    ui.weak(format!("… and {} more", preview.len() - 6));
+                                if items.len() > 6 {
+                                    ui.weak(format!("… and {} more", items.len() - 6));
                                 }
-                                // Stem overwrite guard: planned paths are
-                                // known up front, so warn about collisions
-                                // instead of silently clobbering existing files.
-                                if let Some(folder) = &export.destination {
-                                    let collisions = self
-                                        .project
-                                        .tracks
-                                        .iter()
-                                        .filter(|t| export.stem_selection.contains(&t.id))
-                                        .enumerate()
-                                        .filter(|(index, track)| {
-                                            folder
-                                                .join(format!(
-                                                    "{:02} - {}.{}",
-                                                    index + 1,
-                                                    stem_filename(&track.name),
-                                                    export.config.effective_format().extension()
-                                                ))
-                                                .exists()
-                                        })
-                                        .count();
-                                    if collisions > 0 {
-                                        ui.label(format!(
-                                            "{collisions} of {} stem file(s) already exist",
-                                            preview.len()
-                                        ));
-                                        ui.checkbox(
-                                            &mut export.overwrite,
-                                            "Overwrite existing stem files",
-                                        );
+                                let collisions = if export.destination.is_some() {
+                                    items.iter().filter(|(_, path)| path.exists()).count()
+                                } else {
+                                    0
+                                };
+                                if collisions == 0 || export.approved_stems.as_ref() != Some(&items) {
+                                    export.approved_stems = None;
+                                }
+                                if collisions > 0 {
+                                    ui.label(format!(
+                                        "{collisions} of {} stem file(s) already exist",
+                                        items.len()
+                                    ));
+                                    let mut approved = export.approved_stems.is_some();
+                                    if ui.checkbox(&mut approved, "Overwrite existing stem files").changed() {
+                                        export.approved_stems = approved.then_some(items);
                                     }
                                 }
                             }
@@ -2295,7 +2347,8 @@ impl DawApp {
                                 {
                                     path.set_extension(next_ext);
                                 }
-                                export.overwrite = false;
+                                export.overwrite_mix = false;
+                                export.approved_stems = None;
                             }
                             let effective = export.config.effective_format();
                             row(ui, "Dither", &mut |ui| {
@@ -2563,6 +2616,7 @@ impl DawApp {
         if !open {
             export.ffmpeg_available = None;
             export.start_after_pick = false;
+            export.approved_stems = None;
         }
         if show_folder {
             // Stems mode: destination IS the folder; Master Mix: its parent.
@@ -2642,29 +2696,6 @@ impl DawApp {
             self.set_status(err.to_string(), true, time);
         }
     }
-    /// `(track_id, destination)` pairs for a stem export, numbered in track
-    /// order so duplicate track names still land in distinct files.
-    fn stem_items(&self) -> Vec<(u64, PathBuf)> {
-        let Some(folder) = &self.files.export.destination else {
-            return Vec::new();
-        };
-        let mut items = Vec::new();
-        for track in &self.project.tracks {
-            if self.files.export.stem_selection.contains(&track.id) {
-                let n = items.len() + 1;
-                items.push((
-                    track.id,
-                    folder.join(format!(
-                        "{:02} - {}.{}",
-                        n,
-                        stem_filename(&track.name),
-                        self.files.export.config.effective_format().extension()
-                    )),
-                ));
-            }
-        }
-        items
-    }
 
     fn start_wav_export(&mut self, allow_missing_media: bool, ctx: egui::Context) {
         self.flush_midi_learn_gesture();
@@ -2687,6 +2718,26 @@ impl DawApp {
             );
             return;
         }
+        let export = &mut self.files.export;
+        let stems_mode = export.mode == ExportMode::Stems;
+        let mut stems = Vec::new();
+        let overwrite = if stems_mode {
+            stems = export.stem_items(&self.project);
+            let approved = export.take_stem_approval(&stems);
+            if stems.is_empty() {
+                export.state = ExportState::Idle;
+                return;
+            }
+            // Includes auto-start after folder selection and retries. The
+            // worker still checks for files created after this preflight.
+            if !approved && stems.iter().any(|(_, path)| path.exists()) {
+                export.state = ExportState::Finished(Err(ExportError::DestinationExists));
+                return;
+            }
+            approved
+        } else {
+            export.overwrite_mix
+        };
         let failures = self.snapshot_all_clap_states_into_project();
         if let Some(message) = crate::clap_sync::snapshot_abort_message(&failures) {
             let ui_time = ctx.input(|i| i.time);
@@ -2696,7 +2747,6 @@ impl DawApp {
         let project = self.project.clone();
         let origin = self.doc.path.clone();
         let config = self.files.export.config;
-        let overwrite = self.files.export.overwrite;
         let metadata = self.files.export.metadata.clone();
         self.files.export.bound_generation = self.doc.generation;
         let (tx, rx) = mpsc::channel();
@@ -2713,16 +2763,6 @@ impl DawApp {
         self.files.export.cancel = std::sync::Arc::clone(&cancel);
         let progress_done = std::sync::Arc::clone(&self.files.export.progress_done);
         let progress_total = std::sync::Arc::clone(&self.files.export.progress_total);
-        let stems_mode = self.files.export.mode == ExportMode::Stems;
-        let stems = if stems_mode {
-            self.stem_items()
-        } else {
-            Vec::new()
-        };
-        if stems_mode && stems.is_empty() {
-            self.files.export.state = ExportState::Idle;
-            return;
-        }
         std::thread::spawn(move || {
             let result = if stems_mode {
                 crate::plugin_worker::export_stems(
@@ -2823,6 +2863,16 @@ fn collect_media_files(
     let mut mapping: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut missing: Vec<PathBuf> = Vec::new();
     let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Reserve local references before publishing *any* copy. Otherwise an
+    // external kick.wav can silently "repair" a missing Media/kick.wav
+    // with unrelated audio, even before the missing source is inspected.
+    for source in sources {
+        if let Some(name) = source.file_name()
+            && std::path::absolute(source)?.parent() == Some(media_absolute.as_path())
+        {
+            used_names.insert(name.to_string_lossy().to_lowercase());
+        }
+    }
     for source in sources {
         if mapping.iter().any(|(existing, _)| existing == source) {
             continue;
@@ -2841,7 +2891,6 @@ fn collect_media_files(
         };
         // Already collected: keep the path as-is.
         if std::path::absolute(source)?.parent() == Some(media_absolute.as_path()) {
-            used_names.insert(file_name.to_lowercase());
             mapping.push((source.clone(), source.clone()));
             continue;
         }
@@ -3059,6 +3108,52 @@ mod tests {
             format_snapshot_time(epoch + std::time::Duration::from_secs(1_700_000_000)),
             "2023-11-14 22:13"
         );
+    }
+
+    #[test]
+    fn collect_all_reserves_missing_references_and_warns_after_background_save() {
+        for external_first in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().join("song");
+            let project_path = folder.join("project.overdaw.json");
+            let missing = folder.join("Media").join("kick.wav");
+            let external = dir.path().join("kick.wav");
+            std::fs::write(&external, b"different kick").unwrap();
+            let mut app = DawApp::new();
+            app.files.background_saves = true;
+            app.doc.path = Some(project_path.clone());
+            let track = app.project.tracks[0].id;
+            let mut sources = [&external, &missing];
+            if !external_first {
+                sources.reverse();
+            }
+            for (index, source) in sources.into_iter().enumerate() {
+                app.project
+                    .add_audio_clip(
+                        track,
+                        "Kick",
+                        source.to_string_lossy(),
+                        index as u64 * 960,
+                        960,
+                    )
+                    .unwrap();
+            }
+            app.collect_all_media(0.0);
+            app.poll_pending_save(true, 0.1);
+            assert!(!missing.exists());
+            assert_eq!(
+                std::fs::read(folder.join("Media").join("kick (2).wav")).unwrap(),
+                b"different kick"
+            );
+            let saved = Project::load_from_file(&project_path).unwrap();
+            let clips = &saved.track(track).unwrap().audio_clips;
+            assert_ne!(clips[0].file_path, clips[1].file_path);
+            assert!(
+                app.status_messages_for_test()
+                    .iter()
+                    .any(|msg| msg.contains("are missing") && msg.contains("kick.wav"))
+            );
+        }
     }
 
     #[test]
@@ -3318,12 +3413,71 @@ mod tests {
         app.files.export.destination = Some(PathBuf::from("/tmp/stems"));
         app.files.export.stem_selection.insert(first);
         app.files.export.stem_selection.insert(second);
-        let items = app.stem_items();
+        let items = app.files.export.stem_items(&app.project);
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].1, PathBuf::from("/tmp/stems/01 - Track 1.wav"));
         assert_eq!(items[1].1, PathBuf::from("/tmp/stems/02 - Track 1.wav"));
         assert_eq!(items[0].0, first);
         assert_eq!(items[1].0, second);
+    }
+
+    #[test]
+    fn stem_approval_is_one_shot_and_bound_to_exact_outputs() {
+        let mut app = DawApp::new();
+        let track = app.project.tracks[0].id;
+        let export = &mut app.files.export;
+        export.choose_preset(ExportPreset::Stems);
+        export.destination = Some(PathBuf::from("stems"));
+        export.stem_selection.insert(track);
+        let first = export.stem_items(&app.project);
+        export.approved_stems = Some(first.clone());
+        assert!(export.take_stem_approval(&first));
+        assert!(!export.take_stem_approval(&first));
+
+        export.approved_stems = Some(first.clone());
+        app.project.track_mut(track).unwrap().name = "Renamed".to_owned();
+        let renamed = export.stem_items(&app.project);
+        assert!(!export.take_stem_approval(&renamed));
+        assert!(!export.take_stem_approval(&first));
+    }
+
+    #[test]
+    fn successful_stem_export_does_not_authorize_the_next_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = DawApp::new();
+        let drums = app.project.tracks[0].id;
+        app.project.track_mut(drums).unwrap().name = "Drums".to_owned();
+        let bass = app.project.add_track("Bass").unwrap();
+        let export = &mut app.files.export;
+        export.choose_preset(ExportPreset::Stems);
+        export.destination = Some(dir.path().to_owned());
+        export.stem_selection.insert(drums);
+        export.bound_generation = app.doc.generation;
+        let (tx, rx) = mpsc::channel();
+        export.state = ExportState::Rendering(rx);
+        tx.send(Ok(ExportSummary {
+            frames_written: 48_000,
+            duration_secs: 1.0,
+            peak_amplitude: 0.5,
+            latency_capped: false,
+        }))
+        .unwrap();
+        let ctx = egui::Context::default();
+        app.poll_file_jobs(&ctx, 0.0);
+        assert!(matches!(
+            app.files.export.state,
+            ExportState::Finished(Ok(_))
+        ));
+
+        let existing = dir.path().join("01 - Bass.wav");
+        std::fs::write(&existing, b"previous mix").unwrap();
+        app.files.export.stem_selection = [bass].into_iter().collect();
+        app.start_wav_export(false, ctx);
+        assert!(matches!(
+            app.files.export.state,
+            ExportState::Finished(Err(ExportError::DestinationExists))
+        ));
+        assert_eq!(std::fs::read(existing).unwrap(), b"previous mix");
     }
 
     #[test]
@@ -3365,13 +3519,13 @@ mod tests {
             ExportFormat::Wav(WavFormat::Pcm24)
         );
         e.destination = Some("old.wav".into());
-        e.overwrite = true;
+        e.overwrite_mix = true;
         e.choose_preset(ExportPreset::Mp3);
         assert_eq!(
             e.config.effective_format(),
             ExportFormat::Mp3 { bitrate_kbps: 320 }
         );
-        assert!(e.destination.is_none() && !e.overwrite);
+        assert!(e.destination.is_none() && !e.overwrite_mix);
         e.choose_preset(ExportPreset::Stems);
         assert_eq!(e.mode, ExportMode::Stems);
         assert_eq!(e.config.range, ExportRange::LoopRegion);
@@ -3535,6 +3689,104 @@ mod tests {
         app.project.name = "Written".to_owned();
         app.update_dirty_state();
         assert!(!app.doc.dirty, "the baseline is the project as written");
+    }
+
+    #[test]
+    fn repeated_guard_save_cannot_write_the_new_project_to_the_old_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original.overdaw.json");
+        let mut app = DawApp::new();
+        app.files.background_saves = true;
+        app.doc.path = Some(path.clone());
+        app.project.name = "Keep my edits".to_owned();
+        app.update_dirty_state();
+        app.request_project_action(ProjectAction::New, 0.0);
+        app.apply_project_guard_choice("Save", 0.1);
+
+        // Completion runs only when polled, even if the writer already finished.
+        assert!(app.guard_save_pending());
+        app.apply_project_guard_choice("Save", 0.2);
+        assert!(app.guard_save_pending());
+        app.poll_pending_save(true, 0.3);
+
+        assert!(!app.save_in_progress());
+        assert_eq!(app.project.name, "Untitled");
+        assert!(app.doc.path.is_none());
+        assert_eq!(
+            Project::load_from_file(&path).unwrap().name,
+            "Keep my edits"
+        );
+    }
+
+    #[test]
+    fn follow_up_save_aborts_if_draining_the_writer_opens_another_song() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("original.overdaw.json");
+        let other = dir.path().join("other.overdaw.json");
+        let mut app = DawApp::new();
+        app.files.background_saves = true;
+        app.project.name = "Other song".to_owned();
+        app.project.save_to_file(&other).unwrap();
+        app.doc.path = Some(old.clone());
+        app.project.name = "Original edits".to_owned();
+        app.update_dirty_state();
+        app.request_project_action(ProjectAction::Open(other.clone()), 0.0);
+        app.apply_project_guard_choice("Save", 0.1);
+
+        // A second request outside the modal must also respect document identity.
+        app.save_project_or_pick(false, 0.2);
+        app.poll_pending_save(true, 0.3);
+        assert_eq!(app.doc.path.as_deref(), Some(other.as_path()));
+        assert_eq!(app.project.name, "Other song");
+        assert_eq!(
+            Project::load_from_file(&old).unwrap().name,
+            "Original edits"
+        );
+    }
+
+    #[test]
+    fn save_during_save_as_uses_the_new_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("original.overdaw.json");
+        let new = dir.path().join("copy.overdaw.json");
+        let mut app = DawApp::new();
+        app.files.background_saves = true;
+        app.doc.path = Some(old.clone());
+        app.project.name = "Original".to_owned();
+        app.project.save_to_file(&old).unwrap();
+
+        app.save_project_as(new.clone(), false, false, 0.0);
+        app.project.name = "New version".to_owned();
+        app.save_project_or_pick(false, 0.1);
+        app.poll_pending_save(true, 0.2);
+
+        assert_eq!(app.doc.path.as_deref(), Some(new.as_path()));
+        assert_eq!(Project::load_from_file(&old).unwrap().name, "Original");
+        assert_eq!(Project::load_from_file(&new).unwrap().name, "New version");
+        assert!(!app.doc.dirty);
+    }
+
+    #[test]
+    fn failed_save_as_does_not_fall_back_to_overwriting_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("original.overdaw.json");
+        let new = dir.path().join("existing.overdaw.json");
+        let mut app = DawApp::new();
+        app.files.background_saves = true;
+        app.doc.path = Some(old.clone());
+        app.project.name = "Original".to_owned();
+        app.project.save_to_file(&old).unwrap();
+        std::fs::write(&new, b"unrelated").unwrap();
+
+        app.project.name = "New version".to_owned();
+        app.update_dirty_state();
+        app.save_project_as(new.clone(), false, false, 0.0);
+        app.save_project_or_pick(false, 0.1);
+        app.poll_pending_save(true, 0.2);
+
+        assert_eq!(Project::load_from_file(&old).unwrap().name, "Original");
+        assert_eq!(std::fs::read(&new).unwrap(), b"unrelated");
+        assert!(app.doc.dirty);
     }
 
     #[test]

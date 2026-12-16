@@ -553,6 +553,61 @@ fn clip_duplicate_copy_and_paste_shortcuts() {
 }
 
 #[test]
+fn audio_cut_paste_shortcuts_preserve_automation_and_sync_both_schedules() {
+    for follow in [true, false] {
+        let ctx = egui::Context::default();
+        let mut view = TimelineView {
+            auto_follow: follow,
+            ..Default::default()
+        };
+        let mut project = crate::empty_project();
+        let track = project.tracks[0].id;
+        let audio = project
+            .add_audio_clip(track, "Kick", "kick.wav", 960, 960)
+            .unwrap();
+        let lane = &mut project.tracks[0].volume_automation;
+        lane.enabled = true;
+        lane.insert_point(1200, 0.75);
+        lane.points[0].curve = -0.25;
+        lane.insert_point(1920, 0.5); // exactly outside the cut
+        let mut selected_track = Some(track);
+        let mut selected_clip = Some(SelectedClip::Audio(audio));
+        let mut focus = EditorFocus::Timeline;
+        let mut run = |project: &mut Project, events| {
+            run_timeline_frame(
+                &ctx,
+                &mut view,
+                project,
+                &mut selected_track,
+                &mut selected_clip,
+                &mut focus,
+                events,
+            )
+        };
+        run(&mut project, vec![]);
+        let (cut, frame) = run(&mut project, vec![egui::Event::Cut]);
+        assert!(cut.audio_clips_dirty && cut.discrete_edited);
+        assert_eq!(cut.sequence_dirty, follow);
+        assert!(project.tracks[0].audio_clips.is_empty());
+        let points = &project.tracks[0].volume_automation.points;
+        assert_eq!(points.len(), if follow { 1 } else { 2 });
+        assert_eq!(points.last().unwrap().tick, 1920);
+
+        let text = crate::clipboard::copied_text(&frame).expect("Cut writes clipboard");
+        let (paste, _) = run(&mut project, vec![egui::Event::Paste(text)]);
+        assert!(paste.audio_clips_dirty && paste.discrete_edited);
+        assert_eq!(paste.sequence_dirty, follow);
+        assert_eq!(project.tracks[0].audio_clips[0].start_tick, 0);
+        let sequence = project.compile_sequence();
+        let volume = &sequence.automation[0].volume;
+        assert_eq!(volume.len(), 2);
+        assert_eq!(volume[0].tick, if follow { 240 } else { 1200 });
+        assert_eq!((volume[0].value, volume[0].curve), (0.75, -0.25));
+        assert_eq!(volume[1].tick, 1920);
+    }
+}
+
+#[test]
 fn ctrl_wheel_zooms_the_arrangement_over_the_lanes() {
     let ctx = egui::Context::default();
     let mut view = TimelineView::default();

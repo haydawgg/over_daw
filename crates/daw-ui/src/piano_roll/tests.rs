@@ -889,6 +889,47 @@ fn ctrl_wheel_zooms_time_around_the_pointer() {
 }
 
 #[test]
+fn quantize_preserves_notes_that_round_past_the_source_cycle() {
+    let mut editor = Editor::new();
+    let (track, clip) = (editor.track, editor.clip);
+    assert!(editor.project.set_clip_looped(track, clip, true));
+    assert!(editor.project.resize_clip(track, clip, 7_680));
+    editor
+        .project
+        .add_note(track, clip, 60, 100, 250, 120)
+        .unwrap();
+    editor
+        .project
+        .add_note(track, clip, 64, 100, 3_800, 40)
+        .unwrap();
+    editor.frame(vec![]);
+    let (out, _) = editor.frame(vec![egui::Event::Key {
+        key: egui::Key::Q,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    assert!(out.sequence_dirty && out.discrete_edited);
+    let clip = editor.project.clip(track, clip).unwrap();
+    let mut heard: Vec<_> = clip
+        .effective_note_occurrences()
+        .into_iter()
+        .map(|(note, start, end)| (start, end, note.pitch))
+        .collect();
+    heard.sort_unstable();
+    assert_eq!(
+        heard,
+        vec![
+            (240, 360, 60),
+            (3_800, 3_840, 64),
+            (4_080, 4_200, 60),
+            (7_640, 7_680, 64),
+        ]
+    );
+}
+
+#[test]
 fn quantize_snaps_selected_note_starts_and_resize_moves_all_selected() {
     let mut editor = Editor::new();
     let (track, clip) = (editor.track, editor.clip);

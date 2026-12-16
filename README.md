@@ -27,11 +27,17 @@ On Linux, install the audio and windowing headers first:
 sudo apt-get install libasound2-dev libudev-dev libxkbcommon-dev
 ```
 
-Then run the app:
+Build the isolated CLAP host and run the app:
 
 ```sh
+cargo build --release -p daw-engine --bin overdaw-plugin-host
 cargo run --release -p daw-ui
 ```
+
+On Linux, keep `overdaw-plugin-host` beside `daw-ui` when installing the
+release binaries. The debug helper built for tests is not used by a release
+build. Projects with isolated plug-ins need the helper to play them; OverDAW
+will not silently switch those plug-ins to in-process playback.
 
 Optional features, passed to `daw-ui`:
 

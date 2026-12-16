@@ -59,13 +59,20 @@ impl TimelineView {
                 }
             }
             ClipAction::Copy | ClipAction::Cut => {
-                let Some(item) = ClipboardItem::from_clips(project, &group) else {
+                let cut = matches!(action, ClipAction::Cut);
+                let item = if cut && self.auto_follow {
+                    ClipboardItem::for_cut(project, &group)
+                } else {
+                    ClipboardItem::from_clips(project, &group)
+                };
+                let Some(item) = item else {
                     out.status = Some("Select clips to copy".to_owned());
                     return;
                 };
                 let label = clipboard::clips_label(project, &group);
                 clipboard::store(ui.ctx(), item);
-                if matches!(action, ClipAction::Cut) {
+                if cut {
+                    out.sequence_dirty |= self.auto_follow;
                     mark_group_edit(out, &group);
                     clipboard::delete_clips(project, &group, self.auto_follow);
                     self.selection.clear();
@@ -78,6 +85,7 @@ impl TimelineView {
             ClipAction::Delete => {
                 let label = clipboard::clips_label(project, &group);
                 mark_group_edit(out, &group);
+                out.sequence_dirty |= self.auto_follow;
                 clipboard::delete_clips(project, &group, self.auto_follow);
                 self.selection.clear();
                 *selected_clip = None;
@@ -93,7 +101,14 @@ impl TimelineView {
                         Some("The clipboard holds notes: paste them in the piano roll".to_owned());
                     return;
                 };
-                let pasted = clipboard::paste_clips(project, track, tick, &clips);
+                let pasted = match clipboard::paste_clips(project, track, tick, &clips) {
+                    Ok(pasted) => pasted,
+                    Err(reason) => {
+                        out.status = Some(reason.into());
+                        return;
+                    }
+                };
+                out.sequence_dirty |= clips.iter().any(|clip| clip.has_automation());
                 out.status = Some(format!(
                     "Pasted {} at {}",
                     clipboard::clips_label(project, &pasted),
@@ -118,6 +133,7 @@ impl TimelineView {
             }
             ClipAction::Duplicate => {
                 let copies = clipboard::duplicate_clips(project, &group, self.auto_follow);
+                out.sequence_dirty |= self.auto_follow && !copies.is_empty();
                 out.status.get_or_insert(format!(
                     "Duplicated {}",
                     clipboard::clips_label(project, &copies)

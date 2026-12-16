@@ -1644,7 +1644,17 @@ impl DawApp {
                                     .tooltip("Run in a separate process for crash protection. Adds buffering during live playback."),
                             ).clicked()
                     {
-                        *request = Some(ChainRequest::ToggleIsolated(slot.map(|(i, _)| i)));
+                        // Check only on click, before replacing a working node.
+                        // Turning isolation off must still work without a helper.
+                        if cfg.isolated || daw_engine::child_host::isolation_host_configured() {
+                            *request = Some(ChainRequest::ToggleIsolated(slot.map(|(i, _)| i)));
+                        } else {
+                            self.set_status(
+                                "Isolation unavailable: install overdaw-plugin-host beside the DAW",
+                                true,
+                                ui_time,
+                            );
+                        }
                     }
                 });
             });

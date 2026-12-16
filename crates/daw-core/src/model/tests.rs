@@ -181,6 +181,35 @@ fn humanize_is_bounded_repeatable_and_seed_dependent() {
 }
 
 #[test]
+fn moving_pitch_bend_only_replaces_points_on_its_own_channel() {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    let clip = project.add_clip(track, "Bends", 0, 3_840).unwrap();
+    let kind = MidiControlKind::PitchBend;
+    let other = project
+        .add_control_point_with_channel(track, clip, kind, 480, -100, Some(1))
+        .unwrap();
+    project
+        .add_control_point_with_channel(track, clip, kind, 480, 300, Some(2))
+        .unwrap();
+    let moved = project
+        .add_control_point_with_channel(track, clip, kind, 960, 100, Some(2))
+        .unwrap();
+
+    assert!(project.move_control_point(track, clip, moved, 480, 200));
+    assert!(project.move_control_point(track, clip, moved, 480, 400));
+    let loaded = Project::from_json(&project.to_json_pretty().unwrap()).unwrap();
+    let points = &loaded.clip(track, clip).unwrap().control_events;
+    assert_eq!(
+        points
+            .iter()
+            .map(|p| (p.id, p.tick, p.channel, p.value))
+            .collect::<Vec<_>>(),
+        vec![(other, 480, Some(1), -100), (moved, 480, Some(2), 400)]
+    );
+}
+
+#[test]
 fn control_points_trim_join_and_sanitize_with_notes() {
     let mut project = Project::demo_4bar();
     let track = project.tracks[0].id;

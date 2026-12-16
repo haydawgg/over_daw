@@ -1355,6 +1355,72 @@ fn learned_record_stop_commits_the_preceding_midi_and_guards_new() {
 }
 
 #[test]
+fn overdub_beyond_the_source_cycle_keeps_a_playable_linear_take() {
+    for (start, end) in [(4_000, 4_120), (3_800, 3_920), (240, 360)] {
+        let (mut app, id) = midi_test_app();
+        let old_id = app.project.add_clip(id, "Loop", 0, 3_840).unwrap();
+        app.project.add_note(id, old_id, 55, 100, 120, 60).unwrap();
+        assert!(app.project.set_clip_looped(id, old_id, true));
+        assert!(app.project.resize_clip(id, old_id, 7_680));
+        let old = app.project.clip(id, old_id).unwrap().clone();
+        app.recording.midi_overdub = true;
+        app.transport.playhead_tick = start;
+        app.record_note_on(60, 90, 0);
+        app.transport.playhead_tick = end;
+        app.record_note_off(60, 0);
+        // A controller alone outside the source is enough to require a new take.
+        if start == 240 {
+            app.record_midi_event(MidiSource::Local, LiveMidiEvent::PitchBend(500), 3_840);
+        }
+        app.transport.playhead_tick = 4_200;
+        assert!(app.finish_recording_as_edit(1.0));
+        let loaded = Project::from_json(&app.project.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(loaded.clip(id, old_id).unwrap(), &old);
+        let clips = &loaded.track(id).unwrap().clips;
+        assert_eq!(clips.len(), 2);
+        let take = clips.iter().find(|c| c.id != old_id).unwrap();
+        assert!(!take.looped);
+        let notes = take.effective_note_occurrences();
+        assert_eq!(notes.len(), 1);
+        assert_eq!((notes[0].1, notes[0].2), (start, end));
+        if start == 240 {
+            let points = take.effective_control_occurrences();
+            assert_eq!(points.len(), 1);
+            assert_eq!((points[0].1, points[0].0.value), (3_840, 500));
+        }
+        let undone = app.undo.history.undo(&app.project).unwrap();
+        assert_eq!(undone.track(id).unwrap().clips, vec![old]);
+    }
+}
+
+#[test]
+fn sustained_midi_note_survives_both_sides_of_a_loop_seam() {
+    let (mut app, id) = midi_test_app();
+    let sig = app.project.transport.time_signature;
+    app.project.transport.loop_region = daw_core::LoopRegion::bars(0, 1, sig, true);
+    let session = app.recording.session.as_mut().unwrap();
+    if let RecordPhase::Recording { loop_len_ticks, .. } = &mut session.phase {
+        *loop_len_ticks = 3_840;
+    }
+    app.transport.playhead_tick = 3_700;
+    app.record_note_on(60, 90, 0);
+    app.transport.playhead_tick = 60;
+    app.poll_loop_wraps();
+    app.record_note_off(60, 0);
+    assert!(app.finish_recording_as_edit(1.0));
+    let loaded = Project::from_json(&app.project.to_json_pretty().unwrap()).unwrap();
+    let clip = &loaded.track(id).unwrap().clips[0];
+    assert_eq!(clip.takes.len(), 2);
+    assert_eq!(clip.active_take, 1);
+    assert_eq!(clip.notes, clip.takes[1].notes);
+    let first = &clip.takes[0].notes[0];
+    let second = &clip.notes[0];
+    assert_ne!(first.id, second.id);
+    assert_eq!((first.start_tick, first.duration_ticks), (3_700, 140));
+    assert_eq!((second.start_tick, second.duration_ticks), (0, 60));
+}
+
+#[test]
 fn overdub_keeps_early_events_and_the_original_clip_through_reload() {
     for early_note in [true, false] {
         let (mut app, id) = midi_test_app();

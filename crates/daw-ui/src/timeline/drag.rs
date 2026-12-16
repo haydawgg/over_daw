@@ -247,6 +247,7 @@ impl TimelineView {
                         if group.len() == 1 {
                             if clip.move_to(project, track_id, target, tick) {
                                 if self.auto_follow {
+                                    out.sequence_dirty = true;
                                     project.carry_automation_on_move(
                                         track_id,
                                         target,
@@ -269,6 +270,7 @@ impl TimelineView {
                                 self.auto_follow,
                             )
                         {
+                            out.sequence_dirty |= self.auto_follow;
                             mark_group_edit(out, &moved);
                             if let Some(&(t, c)) = moved.iter().find(|(_, c)| *c == clip) {
                                 *selected_track_id = Some(t);

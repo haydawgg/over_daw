@@ -639,6 +639,14 @@ fn resolve_host_executable_from(exe: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Whether the desktop app can attempt to enable third-party CLAP isolation.
+/// Bridge builds host plug-ins through the app itself. Other builds need
+/// the standalone helper or a configured override. This does not spawn it.
+#[must_use]
+pub fn isolation_host_configured() -> bool {
+    cfg!(plugin_bridge) || resolve_host_executable().is_some()
+}
+
 /// Locates the `overdaw-plugin-host` executable: `OVERDAW_PLUGIN_HOST_PATH`
 /// override, else next to the current executable or in an enclosing Cargo
 /// profile directory (`target/<profile>/`).
@@ -1241,6 +1249,16 @@ mod tests {
         std::fs::write(&decoy, b"").unwrap();
         let isolated_root = target_dir.join("release").join("deps").join("daw_engine");
         assert_eq!(resolve_host_executable_from(&isolated_root), None);
+
+        // A debug helper does not satisfy a release install. Building the
+        // matching sidecar makes it immediately discoverable.
+        let release = target_dir.join("release");
+        let app = release.join("daw-ui");
+        assert_eq!(resolve_host_executable_from(&app), None);
+        std::fs::create_dir_all(&release).unwrap();
+        let release_host = release.join(name);
+        std::fs::write(&release_host, b"").unwrap();
+        assert_eq!(resolve_host_executable_from(&app), Some(release_host));
     }
 
     #[test]
