@@ -18,6 +18,8 @@ const AUDIO_EXTENSIONS: &[&str] = &["wav", "flac", "mp3", "ogg"];
 #[derive(Debug)]
 pub(crate) enum FilePicker {
     OpenProject,
+    /// Cancellation should return to the launch choices, not the editor.
+    OpenFromStart,
     SaveProject {
         before_action: bool,
     },
@@ -1767,7 +1769,7 @@ impl DawApp {
                 &'static [&'static str],
                 Option<String>,
             ) = match &request {
-                OpenProject => (
+                OpenProject | OpenFromStart => (
                     "Open Project".to_owned(),
                     "OverDAW project",
                     &["json"][..],
@@ -1901,6 +1903,9 @@ impl DawApp {
         };
         let request = self.files.active_picker.take().unwrap().request;
         let Some(mut path) = picked.map(|handle| handle.path().to_owned()) else {
+            if matches!(request, OpenFromStart) {
+                self.layout.show_start = true;
+            }
             if matches!(
                 request,
                 FilePicker::ExportWav(_) | FilePicker::ExportStemsFolder
@@ -1954,7 +1959,9 @@ impl DawApp {
         self.files.last_directory = path.parent().map(Path::to_path_buf);
         // The native save picker confirms replacement when the chosen path exists.
         match request {
-            OpenProject => self.request_project_action(ProjectAction::Open(path), ui_time),
+            OpenProject | OpenFromStart => {
+                self.request_project_action(ProjectAction::Open(path), ui_time)
+            }
             SaveProject { before_action } => {
                 self.save_project_as(path, overwrite, before_action, ui_time)
             }
@@ -3271,6 +3278,26 @@ mod tests {
             project,
         };
         std::fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn cancelling_open_returns_only_to_the_screen_that_launched_it() {
+        for (request, from_start) in [
+            (FilePicker::OpenFromStart, true),
+            (FilePicker::OpenProject, false),
+        ] {
+            let mut app = DawApp::new();
+            app.doc.dirty = true;
+            app.files.active_picker = Some(ActivePicker {
+                request,
+                future: Box::pin(std::future::ready(None)),
+            });
+            let frame = eframe::Frame::_new_kittest();
+            app.run_file_picker(&egui::Context::default(), &frame, 0.0);
+            assert!(!app.files.modal_open());
+            assert_eq!(app.start_screen_visible(), from_start);
+            assert!(app.doc.dirty);
+        }
     }
 
     #[test]

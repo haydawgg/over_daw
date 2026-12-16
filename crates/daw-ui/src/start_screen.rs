@@ -5,7 +5,7 @@
 //! audio, then pick what to make". Every choice goes through
 //! [`DawApp::request_project_action`], so unsaved work is never lost.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Color32, FontId, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 
@@ -59,11 +59,14 @@ fn card(
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
     if !ui.is_rect_visible(rect) {
         return response;
     }
     let hot = response.hovered() || response.has_focus();
-    let painter = ui.painter();
+    let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 12.0, if hot { palette::BG2 } else { palette::CARD });
     painter.rect_stroke(
         rect,
@@ -117,6 +120,133 @@ fn card(
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Keep the whole row clickable, including the folder that distinguishes
+/// projects with the same title. Never replace the actual open path.
+fn recent_row(ui: &mut egui::Ui, path: &Path) -> egui::Response {
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    let name = name.strip_suffix(".overdaw").unwrap_or(&name);
+    let folder = path
+        .parent()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Button,
+            true,
+            format!("Open {name} · {}", path.display()),
+        )
+    });
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    let painter = ui.painter_at(rect);
+    if response.hovered() || response.has_focus() {
+        painter.rect_filled(rect, 7.0, palette::BG2);
+    }
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect,
+            7.0,
+            Stroke::new(1.0, role::ACCENT),
+            StrokeKind::Inside,
+        );
+    }
+    let inner = rect.shrink(8.0);
+    for (text, font, color, y) in [
+        (
+            name.to_owned(),
+            FontId::new(14.0, theme::semibold()),
+            palette::TEXT,
+            0.0,
+        ),
+        (
+            folder,
+            FontId::proportional(12.0),
+            palette::TEXT_MUTED,
+            19.0,
+        ),
+    ] {
+        let mut job =
+            egui::text::LayoutJob::single_section(text, egui::TextFormat::simple(font, color));
+        job.wrap = egui::text::TextWrapping::truncate_at_width(inner.width());
+        painter.galley(inner.min + vec2(0.0, y), painter.layout_job(job), color);
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(path.display().to_string())
+}
+
+fn recent_projects(ui: &mut egui::Ui, recent: &[PathBuf], choice: &mut Option<Choice>) {
+    if recent.is_empty() {
+        ui.label(
+            egui::RichText::new("Projects you open or save will appear here.")
+                .color(palette::TEXT_MUTED),
+        );
+    }
+    for path in recent.iter().take(6) {
+        if recent_row(ui, path).clicked() {
+            *choice = Some(Choice::Recent(path.clone()));
+        }
+    }
+}
+
+fn starting_points(ui: &mut egui::Ui, choice: &mut Option<Choice>) {
+    let gap = 14.0;
+    let width = ui.available_width();
+    let columns = if width >= 510.0 { 2 } else { 1 };
+    let card_size = vec2(
+        if columns == 2 {
+            (width - gap) / 2.0
+        } else {
+            width
+        },
+        212.0,
+    );
+    let cards = Starter::ALL
+        .into_iter()
+        .map(Some)
+        .chain([None])
+        .collect::<Vec<_>>();
+    for row in cards.chunks(columns) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for &starter in row {
+                let (title, detail, summary) = match starter {
+                    Some(s) => (s.title(), s.detail(), s.summary()),
+                    None => (
+                        "Empty project",
+                        "120 BPM · 4/4",
+                        "One instrument track and nothing else.",
+                    ),
+                };
+                if card(ui, card_size, title, detail, summary, &lanes(starter)).clicked() {
+                    *choice = Some(starter.map_or(Choice::Empty, Choice::Starter));
+                }
+            }
+        });
+        ui.add_space(gap);
+    }
+}
+
+fn start_footer(ui: &mut egui::Ui, at_launch: &mut bool, choice: &mut Option<Choice>) {
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("New here?").color(palette::TEXT_MUTED));
+        if ui.link("Open the demo song").clicked() {
+            *choice = Some(Choice::Demo);
+        }
+        if ui.link("Keyboard shortcuts").clicked() {
+            *choice = Some(Choice::Shortcuts);
+        }
+        let find = crate::CommandId::FindCommand.hint(ui.ctx(), "Find a command");
+        if ui.link(find).clicked() {
+            *choice = Some(Choice::Palette);
+        }
+        ui.checkbox(at_launch, "Show at launch");
+    });
+}
+
 impl DawApp {
     /// The start screen is waiting to show and nothing more urgent is up.
     pub(crate) fn start_screen_visible(&self) -> bool {
@@ -129,8 +259,9 @@ impl DawApp {
         }
         let mut choice = None;
         let screen = ctx.content_rect();
-        let width = (screen.width() - 80.0).clamp(560.0, 980.0);
-        let recent: Vec<PathBuf> = self.doc.recent.iter().take(6).cloned().collect();
+        let width = (screen.width() - 48.0).clamp(260.0, 980.0);
+        let compact = width < 820.0;
+        let short = screen.height() < 500.0 || compact;
         let audio = self.audio.host.as_ref().map(|host| {
             format!(
                 "{} · {:.1} kHz",
@@ -141,159 +272,93 @@ impl DawApp {
         let mut at_launch = self.layout.start_at_launch;
         let modal = egui::Modal::new(egui::Id::unique("start_screen")).show(ctx, |ui| {
             ui.set_width(width);
+            // At higher interface zoom, keep the project actions above the
+            // scroll area. Changing tabs must not move their hit targets.
+            let tab_id = ui.scope_id().with("start_recent");
+            let mut show_recent =
+                compact && ui.data(|d| d.get_temp::<bool>(tab_id).unwrap_or(false));
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
+                if compact {
+                    if theme::segmented(
+                        ui,
+                        "start_view",
+                        &mut show_recent,
+                        &[(false, "New"), (true, "Recent")],
+                        theme::Size::Large,
+                    ) {
+                        ui.data_mut(|d| d.insert_temp(tab_id, show_recent));
+                    }
+                } else {
                     ui.label(
                         egui::RichText::new("What are you making?")
                             .font(FontId::new(24.0, theme::semibold()))
                             .color(palette::TEXT),
                     );
-                    ui.label(
-                        egui::RichText::new(
-                            "Pick a starting point. Each one is an ordinary project you can change completely.",
-                        )
-                        .color(palette::TEXT_MUTED),
-                    );
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    if ui
-                        .add(theme::Button::new("Audio & MIDI Settings").small())
-                        .clicked()
-                    {
-                        choice = Some(Choice::AudioSettings);
-                    }
-                    let (dot, text) = match &audio {
-                        Some(text) => (role::ONLINE, text.as_str()),
-                        None => (role::DANGER, "No audio output"),
-                    };
-                    ui.label(egui::RichText::new(text).size(12.0).color(palette::TEXT_MUTED));
-                    let (rect, _) = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover());
-                    ui.painter().circle_filled(rect.center(), 4.0, dot);
-                });
-            });
-            ui.add_space(18.0);
-            egui::ScrollArea::vertical()
-                .max_height((screen.height() - 165.).max(100.))
-                .show(ui, |ui| {
-                    let width = ui.available_width().min(width);
-                    let side = if width >= 820.0 { 280.0 } else { 0.0 };
-                    let gap = 14.0;
-                    let grid_w = width - side - if side > 0.0 { 24.0 } else { 0.0 };
-                    let card_size = vec2((grid_w - gap) / 2.0, 212.0);
-                    ui.horizontal_top(|ui| {
-                        ui.vertical(|ui| {
-                            ui.set_width(grid_w);
-                            let mut cards: Vec<Option<Starter>> =
-                                Starter::ALL.into_iter().map(Some).collect();
-                            cards.push(None);
-                            for row in cards.chunks(2) {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = gap;
-                                    for starter in row {
-                                        let (title, detail, summary) = match starter {
-                                            Some(s) => (s.title(), s.detail(), s.summary()),
-                                            None => (
-                                                "Empty project",
-                                                "120 BPM · 4/4",
-                                                "One instrument track and nothing else.",
-                                            ),
-                                        };
-                                        let resp = card(
-                                            ui,
-                                            card_size,
-                                            title,
-                                            detail,
-                                            summary,
-                                            &lanes(*starter),
-                                        );
-                                        if resp.clicked() {
-                                            choice = Some(match starter {
-                                                Some(s) => Choice::Starter(*s),
-                                                None => Choice::Empty,
-                                            });
-                                        }
-                                    }
-                                });
-                                ui.add_space(gap);
-                            }
-                        });
-                        if side > 0.0 {
-                            ui.add_space(24.0 - ui.spacing().item_spacing.x);
-                            ui.vertical(|ui| {
-                                ui.set_width(side);
-                                ui.horizontal(|ui| {
-                                    ui.label(theme::micro_heading("Recent"));
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui.add(theme::Button::new("Open…").small()).clicked() {
-                                                choice = Some(Choice::Open);
-                                            }
-                                        },
-                                    );
-                                });
-                                ui.add_space(6.0);
-                                if recent.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "Projects you open or save will appear here.",
-                                        )
-                                        .color(palette::TEXT_MUTED),
-                                    );
-                                }
-                                for path in &recent {
-                                    let name = path
-                                        .file_stem()
-                                        .map_or_else(|| path.display().to_string(), |s| {
-                                            s.to_string_lossy().into_owned()
-                                        });
-                                    let folder = path
-                                        .parent()
-                                        .map(|p| p.display().to_string())
-                                        .unwrap_or_default();
-                                    let resp = ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new(&name).strong().color(palette::TEXT),
-                                            )
-                                            .frame(false)
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(path.display().to_string());
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(folder)
-                                                .size(11.0)
-                                                .color(palette::TEXT_FAINT),
-                                        )
-                                        .truncate(),
-                                    );
-                                    ui.add_space(6.0);
-                                    if resp.clicked() {
-                                        choice = Some(Choice::Recent(path.clone()));
-                                    }
-                                }
-                            });
-                        }
-                    });
-                });
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new("New here?").color(palette::TEXT_MUTED));
-                if ui.link("Open the demo song").clicked() {
-                    choice = Some(Choice::Demo);
-                }
-                if ui.link("Keyboard shortcuts").clicked() {
-                    choice = Some(Choice::Shortcuts);
-                }
-                let find = crate::CommandId::FindCommand.hint(ui.ctx(), "Find a command");
-                if ui.link(find).clicked() {
-                    choice = Some(Choice::Palette);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.checkbox(&mut at_launch, "Show at launch");
+                    if ui.add(theme::Button::new("Open…")).clicked() {
+                        choice = Some(Choice::Open);
+                    }
                 });
             });
+            ui.horizontal(|ui| {
+                if ui
+                    .add(theme::Button::new("Audio & MIDI Settings").small())
+                    .clicked()
+                {
+                    choice = Some(Choice::AudioSettings);
+                }
+                let (dot, text) = match &audio {
+                    Some(text) => (role::ONLINE, text.as_str()),
+                    None => (role::DANGER, "No audio output"),
+                };
+                let (rect, _) = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover());
+                ui.painter().circle_filled(rect.center(), 4.0, dot);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(text)
+                            .size(12.0)
+                            .color(palette::TEXT_MUTED),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(text);
+            });
+            ui.add_space(10.0);
+            let reserved = if short { 122.0 } else { 170.0 };
+            egui::ScrollArea::vertical()
+                .id_salt(("start_body", compact, show_recent))
+                .auto_shrink([false, false])
+                .max_height((screen.height() - reserved).clamp(72.0, 470.0))
+                .show(ui, |ui| {
+                    if show_recent {
+                        recent_projects(ui, &self.doc.recent, &mut choice);
+                    } else if compact {
+                        starting_points(ui, &mut choice);
+                    } else {
+                        let side = 280.0;
+                        let gap = 24.0;
+                        let grid = ui.available_width() - side - gap;
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            ui.vertical(|ui| {
+                                ui.set_width(grid);
+                                starting_points(ui, &mut choice);
+                            });
+                            ui.vertical(|ui| {
+                                ui.set_width(side);
+                                ui.label(theme::micro_heading("Recent"));
+                                recent_projects(ui, &self.doc.recent, &mut choice);
+                            });
+                        });
+                    }
+                    if short {
+                        start_footer(ui, &mut at_launch, &mut choice);
+                    }
+                });
+            if !short {
+                start_footer(ui, &mut at_launch, &mut choice);
+            }
         });
         self.layout.start_at_launch = at_launch;
         if self.focus.modal_should_close(&modal, Modal::Start) {
@@ -313,7 +378,7 @@ impl DawApp {
             Choice::Empty => self.request_project_action(ProjectAction::New, ui_time),
             Choice::Demo => self.request_project_action(ProjectAction::Demo, ui_time),
             Choice::Recent(path) => self.request_project_action(ProjectAction::Open(path), ui_time),
-            Choice::Open => self.files.picker = Some(FilePicker::OpenProject),
+            Choice::Open => self.files.picker = Some(FilePicker::OpenFromStart),
             Choice::Shortcuts => self.layout.show_shortcuts = true,
             Choice::Palette => self.palette.open(),
             Choice::AudioSettings => {
@@ -328,6 +393,15 @@ impl DawApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_waits_for_native_picker_from_start() {
+        let mut app = DawApp::new();
+        app.layout.show_start = true;
+        app.apply_start_choice(Choice::Open, 0.0);
+        assert!(!app.start_screen_visible());
+        assert!(matches!(app.files.picker, Some(FilePicker::OpenFromStart)));
+    }
 
     #[test]
     fn starting_points_replace_the_project_and_close_the_screen() {
