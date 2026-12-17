@@ -615,6 +615,8 @@ pub fn expand_for_plugin_in_reporting<'a>(
             };
             if !resolved.is_file() {
                 missing.push(format!("SoundFont {path} is missing"));
+            } else if let Err(error) = daw_plugins::gm_player::validate_soundfont(&resolved) {
+                missing.push(format!("SoundFont {path}: {error}"));
             }
         }
         // A relative SoundFont path was validated against the project
@@ -891,7 +893,7 @@ mod tests {
             Some(dir.path()),
         )
         .unwrap();
-        assert!(warnings.is_empty());
+        assert_eq!(warnings.len(), 1, "invalid font must be reported");
         let std::borrow::Cow::Owned(bytes) = expanded else {
             panic!("relative SoundFont must be rewritten");
         };
@@ -1084,8 +1086,11 @@ mod tests {
         let (state, warnings) =
             expand_for_plugin_in_reporting(daw_plugins::GM_PLAYER_ID, &blob, &mut cache, None)
                 .unwrap();
-        assert!(warnings.is_empty());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("SoundFont"));
         assert_eq!(state.as_ref(), blob.as_slice(), "GM state passes through");
+        std::fs::write(&present, b"").unwrap();
+        assert!(expand_for_plugin_in(daw_plugins::GM_PLAYER_ID, &blob, &mut cache, None).is_err());
         // Relative paths resolve against the project folder.
         let relative = daw_plugins::pack_gm_state("gm.sf2", 0, false, 0, 0.0, 0.0, 0.0);
         let (_, warnings) = expand_for_plugin_in_reporting(
@@ -1095,7 +1100,8 @@ mod tests {
             Some(dir.path()),
         )
         .unwrap();
-        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("SoundFont"));
         let gone = daw_plugins::pack_gm_state(
             &dir.path().join("moved.sf2").to_string_lossy(),
             0,

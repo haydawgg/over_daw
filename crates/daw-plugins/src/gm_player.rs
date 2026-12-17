@@ -396,6 +396,22 @@ fn load_soundfont_cached(path: &Path) -> Result<Arc<SoundFont>, SoundFontLoadErr
     {
         return Ok(existing);
     }
+    let sf = read_soundfont(path)?;
+    if let Ok(mut guard) = cache.lock() {
+        remember_weak(&mut guard, key, &sf);
+    }
+    Ok(sf)
+}
+
+/// Validate the selected file itself, not a previously cached instance
+/// at the same path. Called from setup or offline preflight, never render.
+pub fn validate_soundfont(path: &Path) -> Result<(), &'static str> {
+    read_soundfont(path)
+        .map(drop)
+        .map_err(SoundFontLoadError::message)
+}
+
+fn read_soundfont(path: &Path) -> Result<Arc<SoundFont>, SoundFontLoadError> {
     let metadata = std::fs::metadata(path).map_err(|_| SoundFontLoadError::Unreadable)?;
     if metadata.len() > MAX_SOUNDFONT_BYTES {
         return Err(SoundFontLoadError::TooLarge);
@@ -411,9 +427,6 @@ fn load_soundfont_cached(path: &Path) -> Result<Arc<SoundFont>, SoundFontLoadErr
         .map_err(|_| SoundFontLoadError::Unreadable)?;
     let mut reader = BufReader::new(file);
     let sf = Arc::new(SoundFont::new(&mut reader).map_err(|_| SoundFontLoadError::Parse)?);
-    if let Ok(mut guard) = cache.lock() {
-        remember_weak(&mut guard, key, &sf);
-    }
     Ok(sf)
 }
 
@@ -528,23 +541,15 @@ impl Kernel for GmPlayer {
     }
 
     fn load_extra(&mut self, data: &[u8]) {
-        // A manually inserted GM Player (or a project whose stored path
-        // moved/corrupted) must not stay silent: fall back to any
-        // discovered SoundFont before giving up, but validate every
-        // candidate (size and SoundFont2 magic) first.
-        let stored = parse_soundfont_path(data)
-            .filter(|stored| Path::new(stored).is_file())
-            .map(PathBuf::from);
-        let discovered = find_available_soundfont();
-        let candidates = stored.into_iter().chain(
-            discovered
-                .into_iter()
-                .filter(|candidate| candidate.is_file()),
-        );
+        // Auto-discovery is for an unconfigured player only. Never
+        // substitute another bank when the project explicitly selected one.
+        let candidates = parse_soundfont_path(data)
+            .map(PathBuf::from)
+            .or_else(find_available_soundfont);
         let sr = (self.sample_rate.round() as i32).clamp(16_000, 192_000);
         let settings = SynthesizerSettings::new(sr);
         let mut last_error = SoundFontLoadError::Unreadable;
-        for path in candidates {
+        for path in candidates.into_iter() {
             let sf = match load_soundfont_cached(&path) {
                 Ok(sf) => sf,
                 Err(err) => {
