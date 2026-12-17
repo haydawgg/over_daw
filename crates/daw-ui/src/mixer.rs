@@ -61,6 +61,8 @@ pub struct MixerOutput {
     pub add_return: Option<bool>,
     /// Add a group (submix) bus track.
     pub add_group: bool,
+    /// Show the multi-channel submix chooser.
+    pub open_submix: bool,
     /// The master-bus insert chain changed (add/remove/bypass): resync CLAP.
     pub master_effects_changed: bool,
     /// Deferred master-bus structural edits, applied by the app shell after
@@ -154,6 +156,7 @@ pub struct MixerView {
     show_fx_in_compact: bool,
     /// View-only: faders edit sends to this return instead of the main mix.
     send_return: Option<u64>,
+    reveal_track: Option<u64>,
     /// Measured height of everything in a track strip except the fader, indexed by
     /// `show_fx`. A guess drifts whenever a control or font changes and clips the
     /// strip's bottom controls, so it is measured from the last frame instead.
@@ -183,6 +186,12 @@ fn track_continuous_undo(
 }
 
 impl MixerView {
+    /// Reveal a newly created group without moving the existing channels.
+    pub(crate) fn reveal_track(&mut self, track_id: u64) {
+        self.send_return = None;
+        self.reveal_track = Some(track_id);
+    }
+
     /// Whether a strip's name is being edited inline.
     pub fn is_renaming(&self) -> bool {
         self.renaming.is_some()
@@ -330,6 +339,7 @@ impl MixerView {
             return out;
         }
 
+        let reveal_track = self.reveal_track.take();
         let master_strip_w = if compact { 156.0_f32 } else { 184.0_f32 };
         let strip_h = ui.available_height().max(210.0);
         // Strip content (measured) plus the frame's margins and the outer gap.
@@ -449,7 +459,15 @@ impl MixerView {
                 egui::vec2(tracks_avail_w, strip_h),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    ui.label(theme::micro_heading("Tracks"));
+                    ui.horizontal(|ui| {
+                        ui.label(theme::micro_heading("Tracks"));
+                        ui.add_space(8.);
+                        out.open_submix = ui.add(
+                            Button::new("Create Submix…")
+                                .small()
+                                .tooltip("Route several channels into one new fader"),
+                        ).clicked();
+                    });
                     ui.add_space(2.0);
                     egui::ScrollArea::both()
                         .id_salt("mixer_tracks_scroll")
@@ -551,7 +569,7 @@ impl MixerView {
                                                                     .truncate()
                                                                     .sense(egui::Sense::click()),
                                                                 )
-                                                                .on_hover_text("Click to select · double-click to rename");
+                                                                .on_hover_text(format!("{} · Click to select · double-click to rename", track.name));
                                                             title_rect = title.rect;
                                                             if title.clicked() {
                                                                 *selected_track_id = Some(track.id);
@@ -1774,6 +1792,16 @@ impl MixerView {
                                     // Any press inside a strip (fader, pan, buttons) selects
                                     // its track, so the inspector follows what you touch.
                                     let strip_rect = strip.response.rect;
+                                    if reveal_track == Some(track.id) {
+                                        // Reveal the new fader without moving the page underneath
+                                        // the pointer when Reduce Motion is enabled.
+                                        let animation = if crate::motion::reduced(ui.ctx()) {
+                                            egui::style::ScrollAnimation::none()
+                                        } else {
+                                            ui.style().scroll_animation
+                                        };
+                                        ui.scroll_to_rect_animation(strip_rect, Some(egui::Align::Min), animation);
+                                    }
                                     if ui.input(|i| {
                                         i.pointer.any_pressed()
                                             && i.pointer

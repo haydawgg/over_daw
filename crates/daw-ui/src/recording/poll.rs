@@ -210,12 +210,18 @@ impl DawApp {
                     ..
                 }) = self.recording.session.as_ref()
                 else {
-                    self.retro.push(
-                        tagged.event,
-                        Some(tagged.channel),
-                        at_ns,
-                        self.retro_song_tick(),
-                    );
+                    if self.recording.session.is_none() {
+                        self.remember_played_midi(
+                            tagged.event,
+                            MidiSource::Hardware {
+                                port: tagged.port_index,
+                                channel: tagged.channel,
+                            },
+                            at_ns,
+                            &tempo,
+                            &connected,
+                        );
+                    }
                     continue;
                 };
                 if midi.is_empty() {
@@ -237,19 +243,7 @@ impl DawApp {
                     let Some(track) = self.project.track(take.track_id) else {
                         continue;
                     };
-                    let mask = crate::midi_input::in_port_mask(
-                        &connected,
-                        track.midi_input_port.as_deref(),
-                    );
-                    let zone = track.patch.mpe;
-                    if mask & bit != 0
-                        && (zone.members == 0
-                            || tagged.channel == zone.manager()
-                            || zone.member(tagged.channel))
-                        && track
-                            .midi_input_channel
-                            .is_none_or(|ch| ch == tagged.channel)
-                    {
+                    if accepts_midi_input(track, &connected, bit, tagged.channel) {
                         take.record(source, tagged.event, rel);
                     }
                 }

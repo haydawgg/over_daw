@@ -31,91 +31,8 @@ use take_io::*;
 #[cfg(test)]
 pub(crate) mod tests;
 
-/// One recently played MIDI event kept for retrospective capture.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct RetroEvent {
-    pub(crate) event: LiveMidiEvent,
-    pub(crate) at_ns: u64,
-    /// Song tick when played during playback (`None` when stopped).
-    pub(crate) song_tick: Option<u64>,
-    /// Hardware channel the event arrived on; `None` for local keys.
-    pub(crate) channel: Option<u8>,
-}
-
-/// Rolling 60-second buffer of live MIDI played while not recording, so the
-/// last phrase can be captured into a clip after the fact.
-#[derive(Debug, Default)]
-pub(crate) struct RetrospectiveMidiBuffer {
-    events: VecDeque<RetroEvent>,
-}
-
-const RETRO_MAX_EVENTS: usize = 4_096;
-const RETRO_MAX_AGE_NS: u64 = 60_000_000_000;
-const RETRO_PHRASE_GAP_NS: u64 = 4_000_000_000;
-
-impl RetrospectiveMidiBuffer {
-    pub(crate) fn push(
-        &mut self,
-        event: LiveMidiEvent,
-        channel: Option<u8>,
-        at_ns: u64,
-        song_tick: Option<u64>,
-    ) {
-        while self
-            .events
-            .front()
-            .is_some_and(|front| at_ns.saturating_sub(front.at_ns) > RETRO_MAX_AGE_NS)
-        {
-            self.events.pop_front();
-        }
-        self.events.push_back(RetroEvent {
-            event,
-            at_ns,
-            song_tick,
-            channel: channel.map(|channel| channel.min(15)),
-        });
-        while self.events.len() > RETRO_MAX_EVENTS {
-            self.events.pop_front();
-        }
-    }
-
-    pub(crate) fn has_notes(&self) -> bool {
-        self.events
-            .iter()
-            .any(|e| matches!(e.event, LiveMidiEvent::NoteOn { .. }))
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.events.clear();
-    }
-
-    /// The most recent continuous phrase: walk back from the newest event
-    /// until a gap over 4 s; while playing, keep only the last 8 bars.
-    pub(crate) fn phrase(&self, ticks_per_bar: u64) -> Vec<RetroEvent> {
-        let Some(last) = self.events.back() else {
-            return Vec::new();
-        };
-        let playing_floor = last
-            .song_tick
-            .map(|tick| tick.saturating_sub(8 * ticks_per_bar.max(1)));
-        let mut phrase: Vec<RetroEvent> = Vec::new();
-        let mut prev_ns = last.at_ns;
-        for event in self.events.iter().rev() {
-            if prev_ns.saturating_sub(event.at_ns) > RETRO_PHRASE_GAP_NS && !phrase.is_empty() {
-                break;
-            }
-            if let (Some(floor), Some(tick)) = (playing_floor, event.song_tick)
-                && tick < floor
-            {
-                break;
-            }
-            prev_ns = event.at_ns;
-            phrase.push(*event);
-        }
-        phrase.reverse();
-        phrase
-    }
-}
+mod phrase_buffer;
+pub(crate) use phrase_buffer::{RetroEvent, RetrospectiveMidiBuffer};
 
 /// Hardware notes from different sources may share a pitch. Local keys
 /// (computer and on-screen) have no hardware port or channel.
@@ -706,6 +623,20 @@ fn monitors_live_midi(track: &daw_core::Track) -> bool {
         && track.monitor_input
         && track.accepts_clips()
         && track.input_source == daw_core::TrackInputSource::Midi
+}
+
+/// Shared filters for recorded and retrospectively captured hardware events.
+fn accepts_midi_input(
+    track: &daw_core::Track,
+    connected: &[(u8, String)],
+    port_bit: u8,
+    channel: u8,
+) -> bool {
+    let mask = crate::midi_input::in_port_mask(connected, track.midi_input_port.as_deref());
+    let zone = track.patch.mpe;
+    mask & port_bit != 0
+        && (zone.members == 0 || channel == zone.manager() || zone.member(channel))
+        && track.midi_input_channel.is_none_or(|ch| ch == channel)
 }
 
 /// Recording target: the armed clip-accepting track, else the selected

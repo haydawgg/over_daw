@@ -333,14 +333,6 @@ impl DawApp {
         *prev_playhead_tick = playhead;
     }
 
-    /// Song tick for retrospective events played right now (playing only).
-    pub(super) fn retro_song_tick(&self) -> Option<u64> {
-        self.project
-            .transport
-            .playing
-            .then_some(self.transport.playhead_tick)
-    }
-
     pub(crate) fn record_note_on(&mut self, pitch: u8, velocity: u8, at_ns: u64) {
         self.record_local_event(LiveMidiEvent::NoteOn { pitch, velocity }, at_ns);
     }
@@ -351,7 +343,8 @@ impl DawApp {
 
     fn record_local_event(&mut self, event: LiveMidiEvent, at_ns: u64) {
         if self.recording.session.is_none() {
-            self.retro.push(event, None, at_ns, self.retro_song_tick());
+            let tempo = self.project.tempo_map();
+            self.remember_played_midi(event, MidiSource::Local, at_ns, &tempo, &[]);
             return;
         }
         // A rendered block can cross Punch In before that part of the block is

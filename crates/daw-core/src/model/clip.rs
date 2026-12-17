@@ -689,6 +689,16 @@ pub struct AudioClip {
     pub stretch_mode: StretchMode,
 }
 
+/// Geometry of a fixed-duration source window at a new song position.
+/// For a loop the window is one cycle; the arranged clip may span many.
+struct RetimedWindow {
+    source_secs: f64,
+    start_secs: f64,
+    end_tick: u64,
+    window_ticks: u64,
+    length_ticks: u64,
+}
+
 impl AudioClip {
     /// Total non-destructive transpose in semitones (coarse + fine).
     #[must_use]
@@ -913,6 +923,47 @@ impl AudioClip {
         });
     }
 
+    /// Beat length after moving within this song, without copying takes or
+    /// rewriting any fades or warp markers. Uses the same geometry as a move.
+    #[must_use]
+    pub fn moved_length_ticks(&self, tempo: &TempoMap, start_tick: u64) -> u64 {
+        if self.follow_tempo || tempo.is_constant() {
+            return self.length_ticks;
+        }
+        self.retimed_window(tempo, tempo, start_tick).length_ticks
+    }
+
+    fn retimed_window(
+        &self,
+        before: &TempoMap,
+        after: &TempoMap,
+        start_tick: u64,
+    ) -> RetimedWindow {
+        let source_secs = self.source_duration_secs(before);
+        let start_secs = after.tick_to_seconds(start_tick);
+        let end_tick = after.seconds_to_tick(start_secs + source_secs);
+        let window_ticks = end_tick.saturating_sub(start_tick).max(1);
+        let length_ticks = if self.looped {
+            // Preserve the repetition count, including a partial last cycle.
+            let old_cycle = u128::from(self.loop_cycle_ticks());
+            let scaled = (u128::from(self.length_ticks.max(1)) * u128::from(window_ticks)
+                + old_cycle / 2)
+                / old_cycle;
+            u64::try_from(scaled)
+                .unwrap_or(u64::MAX)
+                .clamp(1, loop_max_length(window_ticks))
+        } else {
+            window_ticks
+        };
+        RetimedWindow {
+            source_secs,
+            start_secs,
+            end_tick,
+            window_ticks,
+            length_ticks,
+        }
+    }
+
     /// Keeps the audio and fade times when its position or the song tempo changes.
     pub fn retime(&mut self, before: &TempoMap, after: &TempoMap, start_tick: u64) {
         self.retime_inner(before, after, start_tick, false);
@@ -936,25 +987,12 @@ impl AudioClip {
             self.start_tick = start_tick;
             return;
         }
+        let geometry = self.retimed_window(before, after, start_tick);
+        let old_length = self.length_ticks.max(1);
         if self.looped {
-            // `duration_secs` is the source window of one cycle. A tempo
-            // change rescales the cycle (and therefore the total length at
-            // the same repetition count); the window seconds stay fixed.
-            let old_length = self.length_ticks.max(1);
             let old_cycle = self.loop_cycle_ticks();
-            let cycle_secs = self.source_duration_secs(before);
-            let new_start_secs = after.tick_to_seconds(start_tick);
-            let new_cycle = after
-                .seconds_to_tick(new_start_secs + cycle_secs)
-                .saturating_sub(start_tick)
-                .max(1);
-            let scaled = (u128::from(old_length) * u128::from(new_cycle)
-                + u128::from(old_cycle) / 2)
-                / u128::from(old_cycle);
-            let new_length = u64::try_from(scaled)
-                .unwrap_or(u64::MAX)
-                .max(1)
-                .min(loop_max_length(new_cycle));
+            let new_cycle = geometry.window_ticks;
+            let new_length = geometry.length_ticks;
             if !self.warp_markers.is_empty() {
                 let old_cycle128 = u128::from(old_cycle.max(1));
                 let new_cycle128 = u128::from(new_cycle);
@@ -977,24 +1015,23 @@ impl AudioClip {
             self.start_tick = start_tick;
             self.loop_length_ticks = Some(new_cycle);
             self.length_ticks = new_length;
-            self.source_window_secs = Some(cycle_secs);
+            self.source_window_secs = Some(geometry.source_secs);
             self.fade_in_ticks = u64::try_from(fade_in).unwrap_or(u64::MAX);
             self.fade_out_ticks = u64::try_from(fade_out).unwrap_or(u64::MAX);
             self.clamp_fades();
             return;
         }
-        let old_length = self.length_ticks.max(1);
         let start = before.tick_to_seconds(self.start_tick);
         let end = before.tick_to_seconds(self.end_tick());
         let fade_in =
             before.tick_to_seconds(self.start_tick.saturating_add(self.fade_in_ticks)) - start;
         let fade_out =
             end - before.tick_to_seconds(self.end_tick().saturating_sub(self.fade_out_ticks));
-        let duration = self.source_window_secs.unwrap_or(end - start);
-        let new_start = after.tick_to_seconds(start_tick);
-        let new_end = after.seconds_to_tick(new_start + duration);
+        let duration = geometry.source_secs;
+        let new_start = geometry.start_secs;
+        let new_end = geometry.end_tick;
         self.start_tick = start_tick;
-        self.length_ticks = new_end.saturating_sub(start_tick).max(1);
+        self.length_ticks = geometry.length_ticks;
         // Scale the loop cycle with the clip so a tempo change preserves the
         // loop count, and rebase warp markers proportionally inside the new
         // bounds (they pin source positions, which stay put).

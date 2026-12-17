@@ -2950,6 +2950,8 @@ impl DawApp {
     }
 
     fn commit_drum_pad_clear(&mut self, track_id: u64, pad: usize) {
+        self.media_loader
+            .cancel_sample_load(crate::media::SampleTarget::DrumPad(track_id, pad));
         self.snapshot_clap_states_into_project();
         let before = self.project.clone();
         let Some(cfg) = self
@@ -2977,12 +2979,14 @@ impl DawApp {
         path: std::path::PathBuf,
         ui_time: f64,
     ) {
+        let target = crate::media::SampleTarget::DrumPad(track_id, pad);
+        self.media_loader.cancel_sample_load(target);
         if let Some(decoded) = self.audio_cache.get_cached(&path).cloned() {
             self.apply_drum_pad_sample(track_id, pad, &path, &decoded, ui_time);
-        } else if self.media_loader.request(
-            path.clone(),
-            crate::media::MediaUse::DrumPadSample { track_id, pad },
-        ) {
+        } else if self
+            .media_loader
+            .request_sample(&self.project, target, path.clone())
+        {
             self.set_status(
                 format!("Loading {}…", crate::project_files::media_name(&path)),
                 false,
@@ -3421,6 +3425,9 @@ fn rack_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> egui
         inner
     })
 }
+
+#[cfg(test)]
+mod drum_pad_tests;
 
 #[cfg(test)]
 mod tests {

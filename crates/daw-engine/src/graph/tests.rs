@@ -7230,3 +7230,123 @@ fn mpe_unisons_bends_and_note_off_keep_member_channels() {
         assert_eq!(sent, [(0, [0x80 | ch, 60, 0], 3)]);
     }
 }
+
+#[test]
+fn submix_preserves_parallel_dry_and_wet_latency_in_live_and_offline_engines() {
+    let (mut project, direct) = unity_project();
+    let a = project.add_track("A").unwrap();
+    let b = project.add_track("B").unwrap();
+    let parent = project.add_group_track("Pre-existing bus").unwrap();
+    let ambience = project.add_return_track("Ambience").unwrap();
+    assert!(project.set_output_bus(a, Some(parent)));
+    assert!(project.set_output_bus(b, Some(parent)));
+    assert!(project.set_send_level(a, ambience, 0.3));
+    assert!(project.set_send_level(b, ambience, 0.5));
+    assert!(project.set_send_pre_fader(a, ambience, true));
+    let mut grouped = project.clone();
+    grouped.add_submix("New group", &[a, b]).unwrap();
+
+    for live in [false, true] {
+        let before = impulse_arrivals_with(&project, &[direct, a, b], &[parent, ambience], live);
+        let after = impulse_arrivals_with(&grouped, &[direct, a, b], &[parent, ambience], live);
+        assert_eq!(before, (vec![256 + 37], 37));
+        assert_eq!(after, before);
+    }
+}
+
+#[test]
+fn submix_unity_renders_the_same_mix_and_adds_one_working_meter() {
+    let mut project = Project::demo_4bar();
+    let a = project.tracks[0].id;
+    let b = project.duplicate_track(a).unwrap();
+    let dry = project.duplicate_track(a).unwrap();
+    let return_id = project.add_return_track("Send").unwrap();
+    for (id, gain, pan) in [(a, 0.45, -0.28), (b, 0.25, 0.39), (dry, 0.2, -0.4)] {
+        let track = project.track_mut(id).unwrap();
+        track.volume = gain;
+        track.pan = pan;
+    }
+    assert!(project.set_send_level(a, return_id, 0.3));
+    assert!(project.set_send_level(b, return_id, 0.5));
+    assert!(project.set_send_pre_fader(a, return_id, true));
+
+    let mut grouped = project.clone();
+    let bus = grouped.add_submix("Keys and doubles", &[a, b]).unwrap();
+    let mut solo_before = project.clone();
+    let mut solo_after = grouped.clone();
+    solo_before.track_mut(a).unwrap().solo = true;
+    solo_after.track_mut(a).unwrap().solo = true;
+    for (before, after) in [(&project, &grouped), (&solo_before, &solo_after)] {
+        let before = render_project_no_alloc(before, 24_000);
+        let after = render_project_no_alloc(after, 24_000);
+        let peak = before
+            .iter()
+            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        let error = before
+            .iter()
+            .zip(&after)
+            .fold(0.0_f32, |error, (a, b)| error.max((a - b).abs()));
+        assert!(peak > 0.03, "{peak}");
+        assert!(error < 2e-6, "unity group changed the mix: {error:e}");
+        println!("48 kHz submix unity: peak={peak:.6}, peak residual={error:e}");
+    }
+
+    let (mut engine, mut channels) = AudioEngine::from_project(48_000, &grouped);
+    channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+    let mut block = [0.0_f32; 256 * 2];
+    for _ in 0..16 {
+        engine.render_interleaved_f32(&mut block, 2);
+    }
+    let peaks = channels.telemetry.read_and_reset_peaks();
+    for id in [a, b, dry, return_id, bus] {
+        let (l, r) = peaks.track_peak(id);
+        assert!(l > 0.001 && r > 0.001, "silent meter {id}: {l}, {r}");
+    }
+    assert!(peaks.peak_left > 0.03 && peaks.peak_right > 0.03);
+}
+
+#[test]
+fn submix_keeps_the_hardware_mix_off_master() {
+    let mut project = Project::demo_4bar();
+    let a = project.tracks[0].id;
+    let b = project.duplicate_track(a).unwrap();
+    assert!(project.set_hardware_output(a, Some(1)));
+    assert!(project.set_hardware_output(b, Some(1)));
+    for id in [a, b] {
+        project.track_mut(id).unwrap().volume = 0.3;
+    }
+    project.master_volume = 0.0;
+    let mut grouped = project.clone();
+    grouped.add_submix("Cue gang", &[a, b]).unwrap();
+
+    let render = |project: &Project| {
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, project);
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut out = vec![0.0; 4096 * 4];
+        for block in out.chunks_mut(128 * 4) {
+            assert_no_alloc::assert_no_alloc(|| engine.render_interleaved_f32(block, 4));
+        }
+        out
+    };
+    let before = render(&project);
+    let after = render(&grouped);
+    let (main, direct, residual) = before
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(after.as_chunks::<4>().0)
+        .fold(
+            (0.0_f32, 0.0_f32, 0.0_f32),
+            |(main, direct, residual), (a, b)| {
+                (
+                    main.max(b[0].abs()).max(b[1].abs()),
+                    direct.max(b[2].abs()).max(b[3].abs()),
+                    residual.max((a[2] - b[2]).abs()).max((a[3] - b[3]).abs()),
+                )
+            },
+        );
+    assert_eq!(main, 0.0);
+    assert!(direct > 0.03);
+    assert!(residual < 2e-6, "direct cue changed: {residual:e}");
+    println!("48 kHz Out 3/4: peak={direct:.6}, peak residual={residual:e}, Master={main}");
+}

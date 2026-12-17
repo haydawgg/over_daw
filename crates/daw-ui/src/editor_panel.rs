@@ -857,6 +857,9 @@ impl DawApp {
                         self.add_return(delay, ui_time);
                         edits.discrete = true;
                     }
+                    if m_out.open_submix {
+                        self.open_submix();
+                    }
                     if m_out.add_group {
                         self.add_group(ui_time);
                         edits.discrete = true;

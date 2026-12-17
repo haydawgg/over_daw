@@ -1068,6 +1068,7 @@ impl DawApp {
         self.files.media_scan = None;
         self.clear_recovery();
         self.release_all_live_inputs();
+        self.retro.clear(); // Track IDs and played positions belong to the old song.
         self.undo.history.clear();
         self.undo.gesture_in_progress = false;
         self.doc.title_draft = None;
@@ -1077,6 +1078,7 @@ impl DawApp {
         self.timeline.reset_project_state();
         self.studio.last_takes.clear();
         self.mixer = Default::default();
+        self.submix_prompt = None;
         self.doc.path = path;
         self.doc.saved = (!dirty).then(|| self.project.clone());
         self.doc.dirty = dirty;
@@ -1146,12 +1148,13 @@ impl DawApp {
         ui_time: f64,
     ) {
         // A cache hit is also a new choice and must supersede any in-flight decode.
-        self.media_loader.cancel_sampler_load(track_id, role);
+        let target = crate::media::SampleTarget::Sampler(track_id, role);
+        self.media_loader.cancel_sample_load(target);
         if let Some(decoded) = self.audio_cache.get_cached(&path).cloned() {
             self.apply_sampler_sample(track_id, role, &path, &decoded, ui_time);
         } else if self
             .media_loader
-            .request_sampler(&self.project, track_id, role, path.clone())
+            .request_sample(&self.project, target, path.clone())
         {
             self.set_status(
                 format!("Loading sample {}…", media_name(&path)),
