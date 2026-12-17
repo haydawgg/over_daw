@@ -1,6 +1,7 @@
 use super::*;
 
 mod phrase_repeat;
+mod viewport_bench;
 
 fn run_timeline_frame(
     ctx: &egui::Context,

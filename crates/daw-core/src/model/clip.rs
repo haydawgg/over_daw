@@ -155,6 +155,30 @@ pub struct Clip {
     pub color: Option<u8>,
 }
 
+/// Full repetitions and the optional partial tail of a MIDI clip.
+#[derive(Clone, Copy)]
+struct MidiOccurrenceWindow {
+    cycle: u64,
+    complete: u64,
+    tail: u64,
+}
+
+impl MidiOccurrenceWindow {
+    fn starts(self, offset: u64) -> impl Iterator<Item = (u64, u64, u64)> {
+        let count = if offset < self.cycle {
+            self.complete + u64::from(offset < self.tail)
+        } else {
+            0
+        };
+        (0..count).map(move |iter| {
+            // The full-cycle count and the partial-tail check prove that
+            // base + offset is strictly before the clip end (even at u64::MAX).
+            let base = iter * self.cycle;
+            (iter, base, base + offset)
+        })
+    }
+}
+
 impl Clip {
     /// Length of one loop cycle in ticks (`length_ticks` when unset/zero).
     #[must_use]
@@ -182,74 +206,67 @@ impl Clip {
         (notes, controls)
     }
 
-    /// Bounded loop expansion shared by compilation and SMF export:
-    /// `(note, local_start, local_end)` per repetition, each clamped at its
-    /// cycle end and at the clip end (matching playback exactly).
-    pub fn effective_note_occurrences(&self) -> Vec<(&MidiNote, u64, u64)> {
+    fn midi_occurrence_window(&self) -> MidiOccurrenceWindow {
         let cycle = if self.looped {
             self.loop_cycle_ticks()
         } else {
             self.length_ticks.max(1)
         };
-        let iterations = if self.looped {
-            self.length_ticks
-                .div_ceil(cycle)
-                .clamp(1, MAX_LOOP_ITERATIONS_PER_CLIP)
-        } else {
-            1
-        };
-        let mut out = Vec::new();
-        for note in &self.notes {
-            if note.start_tick >= cycle {
-                continue;
-            }
-            for iter in 0..iterations {
-                let base = iter.saturating_mul(cycle);
-                let occ_start = base.saturating_add(note.start_tick);
-                if occ_start >= self.length_ticks {
-                    break;
-                }
-                let occ_end = occ_start
-                    .saturating_add(note.duration_ticks.max(1))
-                    .min(base.saturating_add(cycle))
-                    .min(self.length_ticks);
-                if occ_end > occ_start {
-                    out.push((note, occ_start, occ_end));
-                }
-            }
+        let complete = self.length_ticks / cycle;
+        MidiOccurrenceWindow {
+            cycle,
+            complete: complete.min(MAX_LOOP_ITERATIONS_PER_CLIP),
+            tail: if complete < MAX_LOOP_ITERATIONS_PER_CLIP {
+                self.length_ticks % cycle
+            } else {
+                0
+            },
         }
-        out
     }
 
-    /// Bounded loop expansion for control points: `(point, local_tick)` per
+    /// Bounded loop expansion shared by compilation and SMF export:
+    /// (note, local_start, local_end) per repetition, each clamped at its
+    /// cycle end and at the clip end (matching playback exactly).
+    pub fn effective_note_occurrences(&self) -> Vec<(&MidiNote, u64, u64)> {
+        self.iter_note_occurrences()
+            .map(|(note, _, start, end)| (note, start, end))
+            .collect()
+    }
+
+    /// The sequence builder can stop at its own event budget without first
+    /// materializing all the expanded occurrences of every clip.
+    pub(super) fn iter_note_occurrences(&self) -> impl Iterator<Item = (&MidiNote, u64, u64, u64)> {
+        let window = self.midi_occurrence_window();
+        let length = self.length_ticks;
+        self.notes.iter().flat_map(move |note| {
+            let duration = note.duration_ticks.max(1);
+            window
+                .starts(note.start_tick)
+                .map(move |(iter, base, start)| {
+                    let end = start
+                        .saturating_add(duration)
+                        .min(base.saturating_add(window.cycle))
+                        .min(length);
+                    (note, iter, start, end)
+                })
+        })
+    }
+
+    /// Bounded loop expansion for control points: (point, local_tick) per
     /// repetition inside the clip length.
     pub fn effective_control_occurrences(&self) -> Vec<(&MidiControlPoint, u64)> {
-        let cycle = if self.looped {
-            self.loop_cycle_ticks()
-        } else {
-            self.length_ticks.max(1)
-        };
-        let iterations = if self.looped {
-            self.length_ticks
-                .div_ceil(cycle)
-                .clamp(1, MAX_LOOP_ITERATIONS_PER_CLIP)
-        } else {
-            1
-        };
-        let mut out = Vec::new();
-        for point in &self.control_events {
-            if point.tick >= cycle {
-                continue;
-            }
-            for iter in 0..iterations {
-                let local = iter.saturating_mul(cycle).saturating_add(point.tick);
-                if local >= self.length_ticks {
-                    break;
-                }
-                out.push((point, local));
-            }
-        }
-        out
+        self.iter_control_occurrences().collect()
+    }
+
+    pub(super) fn iter_control_occurrences(
+        &self,
+    ) -> impl Iterator<Item = (&MidiControlPoint, u64)> {
+        let window = self.midi_occurrence_window();
+        self.control_events.iter().flat_map(move |point| {
+            window
+                .starts(point.tick)
+                .map(move |(_, _, local)| (point, local))
+        })
     }
 
     /// Length the clip would have after [`Self::materialize_loop`] clamps

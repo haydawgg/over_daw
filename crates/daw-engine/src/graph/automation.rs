@@ -19,6 +19,9 @@ impl TrackMixer {
             slot.auto_pan = None;
             slot.auto_sends = [None; MAX_RETURNS];
         }
+        if lanes.is_empty() {
+            return;
+        }
         let paths = self.path_latencies();
         let mut routing_changed = false;
         let mut sent_index = 0;
@@ -135,6 +138,9 @@ impl TrackMixer {
         params: &[daw_core::ParamAutomation],
         tick_delayed_by: impl Fn(u64) -> u64,
     ) {
+        if params.is_empty() {
+            return;
+        }
         let total_latency = self.total_latency();
         // Master lanes use a reserved tail of `param_sent`, so track lanes
         // and master lanes can never collide.

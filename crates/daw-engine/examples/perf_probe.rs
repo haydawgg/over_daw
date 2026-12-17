@@ -1,16 +1,18 @@
 //! Render-time benchmark for the live engine graph, with no audio device.
-//! Prints p50/p99 callback times and a hash of the output, so a change can
+//! Prints p50/p95/p99 callback times and a hash of the output, so a change can
 //! be checked for both speed and bit-identical sound against another build.
 //!
 //! cargo run --release -p daw-engine --example perf_probe -- <scenario> <tracks> <block> [engine_rate] [clip_rate] [seconds]
-//! scenarios: dry | wet | fx | midi | human | audio | stopped
+//! scenarios: dry | wet | fx | solo | pdc | midi | human | audio | stopped
 
 #![allow(clippy::unwrap_used)]
 use daw_core::{Command, Project};
 use daw_engine::clap_host::{
     BUILTIN_BUNDLE_PATH, ClapPluginRole, ClapTrackCommand, LoadedClapPlugin,
 };
-use daw_engine::{AudioBufferCache, AudioEngine, MAX_BLOCK_FRAMES, write_recording_wav};
+use daw_engine::{
+    AudioBufferCache, AudioEngine, MAX_BLOCK_FRAMES, grow_delay_line, write_recording_wav,
+};
 use std::time::Instant;
 
 fn fixture(count: usize, wet: bool, wav: &str, kind: &str) -> Project {
@@ -81,9 +83,15 @@ fn main() {
         })
         .collect();
     write_recording_wav(&path, clip_rate, &samples).unwrap();
-    let wet = scenario == "wet" || scenario == "fx";
+    assert!((3..=daw_core::MAX_TRACKS).contains(&count));
+    assert!((1..=MAX_BLOCK_FRAMES).contains(&block));
+    assert!(rate > 0 && clip_rate > 0 && seconds > 0);
+    let wet = matches!(scenario.as_str(), "wet" | "fx" | "solo" | "pdc");
     let kind = scenario.as_str();
     let mut project = fixture(count, wet, path.to_str().unwrap(), kind);
+    if scenario == "solo" {
+        project.tracks[0].solo = true;
+    }
     let mut cache = AudioBufferCache::default();
     let (schedule, missing) = cache.build_schedule(&project);
     assert!(missing.is_empty());
@@ -131,17 +139,55 @@ fn main() {
             }
         }
     }
+    if scenario == "pdc" {
+        // Put the limiter's look-ahead on one group: the other paths and
+        // the return have to wait for it instead of taking the zero path.
+        let bus = project.tracks.iter().find(|t| t.name == "Bus").unwrap().id;
+        let (loaded, node) = LoadedClapPlugin::load_from_path(
+            std::path::Path::new(BUILTIN_BUNDLE_PATH),
+            "org.overdaw.limiter",
+            "",
+            ClapPluginRole::Effect(0),
+            rate,
+            MAX_BLOCK_FRAMES,
+            None,
+        )
+        .unwrap();
+        keep.push(loaded);
+        io.clap_cmd_tx
+            .push(ClapTrackCommand::SetNode {
+                track_id: bus,
+                role: ClapPluginRole::Effect(0),
+                node: Some(node),
+            })
+            .unwrap();
+    }
     if scenario != "stopped" {
         io.cmd_tx.push(Command::SetPlaying(true)).unwrap();
     }
     let blocks = |secs: usize| (secs * rate as usize).div_ceil(block);
     for _ in 0..blocks(1) {
         engine.render_interleaved_f32(&mut out, 2);
+        // Mirror the live host's off-callback delay-buffer growth; it
+        // finishes in warmup and is not included in callback timings.
+        while !io.cmd_tx.is_full()
+            && let Ok(request) = io.delay_grow_rx.pop()
+        {
+            io.cmd_tx.push(grow_delay_line(request)).unwrap();
+        }
+        while let Ok(garbage) = io.garbage_rx.pop() {
+            drop(garbage);
+        }
+    }
+    let latency = engine.output_latency_frames();
+    if scenario == "pdc" {
+        assert!(latency > 0, "the PDC control must report nonzero latency");
     }
     let mut times = Vec::with_capacity(blocks(seconds));
     let wall = Instant::now();
     // Bit-exact fingerprint of everything rendered, to compare builds.
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut peak = 0.0_f32;
     for i in 0..blocks(seconds) {
         if wet && i % 64 == 0 {
             let _ = io.cmd_tx.push(Command::SetTrackPan {
@@ -153,20 +199,23 @@ fn main() {
         engine.render_interleaved_f32(&mut out, 2);
         times.push(start.elapsed().as_nanos() as u64);
         for sample in &out {
+            peak = peak.max(sample.abs());
             hash = (hash ^ u64::from(sample.to_bits())).wrapping_mul(0x100_0000_01b3);
         }
     }
     let total = wall.elapsed().as_secs_f64();
-    let peak = out.iter().fold(0.0f32, |a, b| a.max(b.abs()));
     times.sort_unstable();
     let budget_ns = block as f64 / rate as f64 * 1e9;
     let p50 = times[times.len() / 2];
-    let p99 = times[(times.len() * 99).div_ceil(100) - 1];
+    let percentile = |p: usize| times[(times.len() * p).div_ceil(100) - 1];
+    let late = times.len() - times.partition_point(|&ns| (ns as f64) <= budget_ns);
     println!(
-        "{scenario},{count},{block},{rate},{clip_rate},p50_us={:.1},p99_us={:.1},max_us={:.1},load_p50={:.1}%,realtime_x={:.1},peak={peak:.3},hash={hash:016x}",
+        "{scenario},{count},{block},{rate},{clip_rate},p50_us={:.1},p95_us={:.1},p99_us={:.1},max_us={:.1},late={late}/{},load_p50={:.1}%,realtime_x={:.1},peak={peak:.3},pdc_frames={latency},hash={hash:016x}",
         p50 as f64 / 1e3,
-        p99 as f64 / 1e3,
+        percentile(95) as f64 / 1e3,
+        percentile(99) as f64 / 1e3,
         *times.last().unwrap() as f64 / 1e3,
+        times.len(),
         p50 as f64 / budget_ns * 100.0,
         seconds as f64 / total
     );

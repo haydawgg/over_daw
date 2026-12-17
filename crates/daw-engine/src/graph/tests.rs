@@ -2512,6 +2512,64 @@ fn solo_upward_through_return_does_not_open_group_siblings() {
 }
 
 #[test]
+fn solo_walk_follows_pre_fader_and_automated_sends_without_opening_siblings() {
+    let mut project = Project::demo_4bar();
+    let lead = project.tracks[0].id;
+    let inner = project.add_group_track("Inner").unwrap();
+    let outer = project.add_group_track("Outer").unwrap();
+    let sibling = project.add_track("Sibling in Inner").unwrap();
+    let other = project.add_track("Sibling in Outer").unwrap();
+    let pre = project.add_return_track("Pre-fader return").unwrap();
+    let automated = project.add_return_track("Automated return").unwrap();
+    let inactive = project.add_return_track("Inactive return").unwrap();
+    for (track, target) in [
+        (lead, inner),
+        (sibling, inner),
+        (inner, outer),
+        (other, outer),
+    ] {
+        assert!(project.set_output_bus(track, Some(target)));
+    }
+    assert!(project.set_send_level(lead, pre, 0.5));
+    assert!(project.set_send_pre_fader(lead, pre, true));
+    assert!(project.set_output_bus(pre, Some(outer)));
+    project.track_mut(lead).unwrap().solo = true;
+    // Channel-slot order need not match track ids or dependency order.
+    project.tracks.reverse();
+    let (mut engine, _) = AudioEngine::from_project_live(48_000, &project);
+    let mixer = &mut engine.mixer;
+    let lead_slot = mixer.find_slot_mut(lead).unwrap();
+    lead_slot.sends[1] = (automated, 0.0, false);
+    lead_slot.sends[2] = (inactive, 0.0, false);
+    lead_slot.auto_sends[1] = Some(0.0);
+    // A malformed command stream can leave a cycle. Each reachable slot
+    // is visited at most once even if its output brings us back here.
+    mixer.find_slot_mut(outer).unwrap().output_bus = inner;
+
+    let slots = |mixer: &TrackMixer, ids: &[u64]| {
+        let mut expected = SlotMask::EMPTY;
+        for (idx, channel) in mixer.channels.iter().enumerate() {
+            if channel.in_use && ids.contains(&channel.track_id) {
+                expected.insert(idx);
+            }
+        }
+        expected
+    };
+    let expected = slots(mixer, &[lead, inner, outer, pre, automated]);
+    assert_eq!(assert_no_alloc(|| mixer.solo_mask()), expected);
+    mixer.find_slot_mut(lead).unwrap().solo = false;
+    mixer.find_slot_mut(outer).unwrap().output_bus = 0;
+    mixer.find_slot_mut(inner).unwrap().solo = true;
+    let expected = slots(mixer, &[lead, sibling, inner, outer, pre, automated]);
+    assert_eq!(assert_no_alloc(|| mixer.solo_mask()), expected);
+
+    // A return is solo-safe but does not start a solo traversal.
+    mixer.find_slot_mut(inner).unwrap().solo = false;
+    mixer.find_slot_mut(pre).unwrap().solo = true;
+    assert!(assert_no_alloc(|| mixer.solo_mask()).is_empty());
+}
+
+#[test]
 fn sends_feed_return_tracks_post_fader_and_returns_are_solo_safe() {
     // Returns the (return track peak, master peak) after a sustained note.
     let render = |send: f32, solo_lead: bool, mute_lead: bool| {
@@ -5937,7 +5995,28 @@ fn path_latency_computation_is_cheap_at_the_track_limit() {
             assert!(project.set_send_level(id, ret, 0.5));
         }
     }
-    let (engine, _channels) = AudioEngine::from_project(48_000, &project);
+    let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+    let (_plugin, node) = crate::clap_host::LoadedClapPlugin::load_from_entry(
+        &crate::clap_host::tests::load_latency_entry(),
+        "/virtual/latency.clap",
+        "org.overdaw.test.latency",
+        "Test Delay",
+        ClapPluginRole::Effect(0),
+        48_000,
+        MAX_BLOCK_FRAMES,
+        None,
+    )
+    .unwrap();
+    channels
+        .clap_cmd_tx
+        .push(ClapTrackCommand::SetNode {
+            track_id: groups[0],
+            role: ClapPluginRole::Effect(0),
+            node: Some(node),
+        })
+        .unwrap();
+    engine.render_interleaved_f32(&mut [0.0; 128], 2);
+    assert_eq!(engine.mixer.path_latencies().master, 37);
     // Best of several batches: a shared CI runner's preemption only ever
     // inflates a batch, so the fastest one reflects the real cost (a single
     // 2,000-call mean swung between ~0.6 and ~1.75 ms on macOS runners).
@@ -5964,6 +6043,7 @@ fn path_latency_computation_is_cheap_at_the_track_limit() {
         per_call < std::time::Duration::from_micros(1_500),
         "{per_call:?}"
     );
+    drop(engine);
 }
 
 #[test]
@@ -7158,6 +7238,58 @@ fn hardware_outputs_align_with_master_insert_latency() {
         vec![256 + 37],
         "direct hardware output stays phase-aligned with the master chain"
     );
+}
+
+#[test]
+fn zero_latency_path_leaves_and_reenters_when_master_bypass_changes() {
+    let (mut project, _) = unity_project();
+    let direct = project.add_track("Direct").unwrap();
+    assert!(project.set_hardware_output(direct, Some(1)));
+    let (mut engine, mut channels) = AudioEngine::from_project_live(48_000, &project);
+    let direct_idx = engine
+        .mixer
+        .channels
+        .iter()
+        .position(|c| c.in_use && c.track_id == direct)
+        .unwrap();
+    let (_plugin, node) = crate::clap_host::LoadedClapPlugin::load_from_entry(
+        &crate::clap_host::tests::load_latency_entry(),
+        "/virtual/latency.clap",
+        "org.overdaw.test.latency",
+        "Test Delay",
+        ClapPluginRole::Effect(0),
+        48_000,
+        MAX_BLOCK_FRAMES,
+        None,
+    )
+    .unwrap();
+    let render = |engine: &mut AudioEngine| {
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut [0.0; 128], 4));
+        let paths = assert_no_alloc(|| engine.mixer.path_latencies());
+        paths.out_delay[direct_idx]
+    };
+    assert_eq!(render(&mut engine), 0);
+    channels
+        .clap_cmd_tx
+        .push(ClapTrackCommand::SetNode {
+            track_id: daw_core::MASTER_BUS_ID,
+            role: ClapPluginRole::Effect(0),
+            node: Some(node),
+        })
+        .unwrap();
+    assert_eq!(render(&mut engine), 37);
+    for bypassed in [true, false, true] {
+        channels
+            .clap_cmd_tx
+            .push(ClapTrackCommand::SetBypassed {
+                track_id: daw_core::MASTER_BUS_ID,
+                role: ClapPluginRole::Effect(0),
+                bypassed,
+            })
+            .unwrap();
+        assert_eq!(render(&mut engine), if bypassed { 0 } else { 37 });
+    }
+    drop(engine);
 }
 
 #[test]
