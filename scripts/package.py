@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -117,6 +118,8 @@ def main():
     identity = os.environ.get("APPLE_SIGNING_IDENTITY", "").strip()
     if platform == "macos" and identity:
         config.setdefault("macos", {})["signingIdentity"] = identity
+    if "appimage" in formats:
+        prepare_appimage_tools(target)
     generated = PACKAGING / f".packager-{target}.json"
     generated.write_text(json.dumps(config, indent=2))
     run(["cargo", "packager", "--config", generated], cwd=ROOT)
@@ -127,6 +130,27 @@ def main():
     print("\nPackages in", out_dir)
     for path in sorted(out_dir.iterdir()):
         print("   ", path.name)
+
+
+def prepare_appimage_tools(target):
+    """Pre-fetches cargo-packager's AppRun with mode 0755.
+
+    cargo-packager 0.11 downloads AppRun with mode 0764 and copies it into
+    the AppDir, where the umask leaves 0744; current appimagetool refuses
+    an AppRun that other users cannot execute. The packager reuses a file
+    that is already in its cache, so put a world-executable one there.
+    """
+    arch = target.split("-", 1)[0]
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    tools = cache / ".cargo-packager" / "AppImage"
+    tools.mkdir(parents=True, exist_ok=True)
+    apprun = tools / f"AppRun-{arch}"
+    if not apprun.exists():
+        url = f"https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-{arch}"
+        print("+ download", url, flush=True)
+        with urllib.request.urlopen(url, timeout=120) as response:
+            apprun.write_bytes(response.read())
+    apprun.chmod(0o755)
 
 
 def finish_macos(out_dir, product, version, target, signed):
