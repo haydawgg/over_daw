@@ -724,7 +724,7 @@ impl eframe::App for DawApp {
         let frame_snapshot = self.undo.frame_before.clone();
         self.drain_auto_write_requests(ui_time, frame_snapshot.as_ref());
         self.capture_new_dialogs(&ctx);
-        self.draw_sample_browser(ui, ui_time);
+        edits.discrete |= self.draw_sample_browser(ui, ui_time);
 
         self.draw_keyboard_panel(ui, compact);
         self.draw_editor_panel(

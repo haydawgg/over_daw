@@ -48,6 +48,20 @@ impl Project {
             .unwrap_or(0)
     }
 
+    /// Exclusive end of the last section, including an unmarked song's
+    /// implicit Start. Preserve at least one bar and finish on a bar line.
+    pub fn sections_end_tick(&self) -> u64 {
+        let last_start = self.markers.last().map_or(0, |marker| marker.tick);
+        let meter = self.signature_map();
+        let end = self.content_end_tick().max(meter.shift_bars(last_start, 1));
+        let bar = meter.bar_tick(meter.bar_index(end));
+        if bar < end {
+            meter.shift_bars(bar, 1)
+        } else {
+            end
+        }
+    }
+
     /// The song's sections in time order. The last runs to the end of the
     /// content rounded up to a whole bar (at least one bar long). Markers
     /// sharing a tick make one section, named after the later marker.
@@ -55,7 +69,6 @@ impl Project {
         if self.markers.is_empty() {
             return Vec::new();
         }
-        let meter = self.signature_map();
         let mut starts: Vec<&Marker> = Vec::with_capacity(self.markers.len());
         for marker in &self.markers {
             match starts.last_mut() {
@@ -63,24 +76,12 @@ impl Project {
                 _ => starts.push(marker),
             }
         }
-        let content_end = self.content_end_tick();
+        let song_end = self.sections_end_tick();
         starts
             .iter()
             .enumerate()
             .map(|(index, marker)| {
-                let end_tick = match starts.get(index + 1) {
-                    Some(next) => next.tick,
-                    None => {
-                        let one_bar = meter.shift_bars(marker.tick, 1);
-                        let end = content_end.max(one_bar);
-                        let bar = meter.bar_tick(meter.bar_index(end));
-                        if bar < end {
-                            meter.shift_bars(bar, 1)
-                        } else {
-                            end
-                        }
-                    }
-                };
+                let end_tick = starts.get(index + 1).map_or(song_end, |next| next.tick);
                 SongSection {
                     marker_id: marker.id,
                     name: marker.name.clone(),

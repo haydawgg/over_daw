@@ -107,7 +107,7 @@ impl DawApp {
     pub(crate) fn sync_project_to_engine(&mut self, stop_and_rewind: bool, ui_time: Option<f64>) {
         // Undo can rewind the UID allocator. Forget removed targets before
         // a new edit can reuse the old track and device IDs.
-        self.media_loader.retain_sampler_targets(&self.project);
+        self.media_loader.retain_sample_targets(&self.project);
         if self.playback_blocked_over_budget() {
             // Safe mode: empty the engine so nothing stale plays under a
             // project that must not be prepared, and stop the transport.

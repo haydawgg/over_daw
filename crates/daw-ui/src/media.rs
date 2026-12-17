@@ -28,16 +28,10 @@ pub(crate) enum MediaUse {
     /// Audition decode for the sample browser preview path.
     Preview,
     Reference(u64),
-    /// A sample for a sampler slot (applied when the decode lands).
-    SamplerSample {
-        track_id: u64,
-        role: ClapPluginRole,
+    /// Queued selections belong to one destination and one choice within it.
+    DeviceSample {
+        target: SampleTarget,
         generation: u64,
-    },
-    /// A sample for a drum rack pad (applied when the decode lands).
-    DrumPadSample {
-        track_id: u64,
-        pad: usize,
     },
 }
 
@@ -62,27 +56,43 @@ pub(crate) struct MediaLoader {
     pending: HashSet<PathBuf>,
     pending_tempo: HashSet<(u64, u64)>,
     jobs: usize,
-    sampler_generation: u64,
-    pending_samplers: HashMap<(u64, ClapPluginRole), PendingSampler>,
+    sample_generation: u64,
+    pending_samples: HashMap<SampleTarget, PendingSample>,
 }
 
-struct PendingSampler {
+struct PendingSample {
     uid: u64,
     generation: u64,
 }
 
-fn sampler_uid(project: &Project, track_id: u64, role: ClapPluginRole) -> Option<u64> {
-    let config = match role {
-        ClapPluginRole::Instrument => project.track(track_id)?.clap_instrument.as_ref()?,
-        ClapPluginRole::Effect(index) if track_id == daw_core::MASTER_BUS_ID => {
-            project.master_effects.get(usize::from(index))?
-        }
-        ClapPluginRole::Effect(index) => project
-            .track(track_id)?
-            .clap_effects
-            .get(usize::from(index))?,
-    };
-    (config.plugin_id == daw_plugins::SAMPLER_ID).then_some(config.uid)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SampleTarget {
+    Sampler(u64, ClapPluginRole),
+    DrumPad(u64, usize),
+}
+
+impl SampleTarget {
+    fn uid(self, project: &Project) -> Option<u64> {
+        let (track_id, role, plugin_id) = match self {
+            Self::Sampler(track_id, role) => (track_id, role, daw_plugins::SAMPLER_ID),
+            Self::DrumPad(track_id, _) => (
+                track_id,
+                ClapPluginRole::Instrument,
+                daw_plugins::DRUM_RACK_ID,
+            ),
+        };
+        let config = match role {
+            ClapPluginRole::Instrument => project.track(track_id)?.clap_instrument.as_ref()?,
+            ClapPluginRole::Effect(index) if track_id == daw_core::MASTER_BUS_ID => {
+                project.master_effects.get(usize::from(index))?
+            }
+            ClapPluginRole::Effect(index) => project
+                .track(track_id)?
+                .clap_effects
+                .get(usize::from(index))?,
+        };
+        (config.plugin_id == plugin_id).then_some(config.uid)
+    }
 }
 
 impl MediaLoader {
@@ -113,8 +123,8 @@ impl MediaLoader {
             pending: HashSet::new(),
             pending_tempo: HashSet::new(),
             jobs: 0,
-            sampler_generation: 0,
-            pending_samplers: HashMap::new(),
+            sample_generation: 0,
+            pending_samples: HashMap::new(),
         }
     }
 
@@ -129,7 +139,7 @@ impl MediaLoader {
         self.pending.clear();
         self.pending_tempo.clear();
         self.jobs = 0;
-        self.pending_samplers.clear();
+        self.pending_samples.clear();
     }
 
     pub(crate) fn is_loading(&self) -> bool {
@@ -153,41 +163,32 @@ impl MediaLoader {
         }
     }
 
-    pub(crate) fn cancel_sampler_load(&mut self, track_id: u64, role: ClapPluginRole) {
-        self.pending_samplers.remove(&(track_id, role));
+    pub(crate) fn cancel_sample_load(&mut self, target: SampleTarget) {
+        self.pending_samples.remove(&target);
     }
 
-    pub(crate) fn request_sampler(
+    pub(crate) fn request_sample(
         &mut self,
         project: &Project,
-        track_id: u64,
-        role: ClapPluginRole,
+        target: SampleTarget,
         path: PathBuf,
     ) -> bool {
-        let Some(uid) = sampler_uid(project, track_id, role) else {
+        let Some(uid) = target.uid(project) else {
             return false;
         };
-        self.sampler_generation = self.sampler_generation.wrapping_add(1);
-        let generation = self.sampler_generation;
-        if !self.request(
-            path,
-            MediaUse::SamplerSample {
-                track_id,
-                role,
-                generation,
-            },
-        ) {
+        self.sample_generation = self.sample_generation.wrapping_add(1);
+        let generation = self.sample_generation;
+        if !self.request(path, MediaUse::DeviceSample { target, generation }) {
             return false;
         }
-        self.pending_samplers
-            .insert((track_id, role), PendingSampler { uid, generation });
+        self.pending_samples
+            .insert(target, PendingSample { uid, generation });
         true
     }
 
-    pub(crate) fn retain_sampler_targets(&mut self, project: &Project) {
-        self.pending_samplers.retain(|&(track_id, role), request| {
-            sampler_uid(project, track_id, role) == Some(request.uid)
-        });
+    pub(crate) fn retain_sample_targets(&mut self, project: &Project) {
+        self.pending_samples
+            .retain(|&target, request| target.uid(project) == Some(request.uid));
     }
 }
 
@@ -331,22 +332,16 @@ impl DawApp {
             // A newer selection may already be playing (including a cache
             // hit). Drop stale failures as well as successes, and never
             // consume a newer request when an older reply arrives first.
-            if let MediaUse::SamplerSample {
-                track_id,
-                role,
-                generation,
-            } = usage
-            {
-                let key = (track_id, role);
-                let Some(pending) = self.media_loader.pending_samplers.get(&key) else {
+            if let MediaUse::DeviceSample { target, generation } = usage {
+                let Some(pending) = self.media_loader.pending_samples.get(&target) else {
                     continue;
                 };
                 if generation != pending.generation {
                     continue;
                 }
                 let uid = pending.uid;
-                self.media_loader.pending_samplers.remove(&key);
-                if sampler_uid(&self.project, track_id, role) != Some(uid) {
+                self.media_loader.pending_samples.remove(&target);
+                if target.uid(&self.project) != Some(uid) {
                     continue;
                 }
             }
@@ -376,14 +371,16 @@ impl DawApp {
             match usage {
                 MediaUse::Reference(_) => unreachable!(),
                 MediaUse::Session => {}
-                MediaUse::SamplerSample { track_id, role, .. } => {
+                MediaUse::DeviceSample { target, .. } => {
                     self.audio_cache.insert(path.clone(), Arc::clone(&buffer));
-                    self.apply_sampler_sample(track_id, role, &path, &buffer, ui_time);
-                    continue;
-                }
-                MediaUse::DrumPadSample { track_id, pad } => {
-                    self.audio_cache.insert(path.clone(), Arc::clone(&buffer));
-                    self.apply_drum_pad_sample(track_id, pad, &path, &buffer, ui_time);
+                    match target {
+                        SampleTarget::Sampler(track_id, role) => {
+                            self.apply_sampler_sample(track_id, role, &path, &buffer, ui_time);
+                        }
+                        SampleTarget::DrumPad(track_id, pad) => {
+                            self.apply_drum_pad_sample(track_id, pad, &path, &buffer, ui_time);
+                        }
+                    }
                     continue;
                 }
                 MediaUse::Preview => {
@@ -554,7 +551,7 @@ impl DawApp {
                         // Cache the replacement before the CLAP resync so
                         // expansion reuses this decode instead of
                         // synchronously re-decoding the file on the UI
-                        // thread (matching SamplerSample / DrumPadSample).
+                        // thread (matching DeviceSample).
                         self.audio_cache.insert(path.clone(), Arc::clone(&buffer));
                         self.commit_edit(
                             &before,
