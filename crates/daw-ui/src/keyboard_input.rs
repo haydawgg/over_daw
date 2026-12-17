@@ -39,7 +39,11 @@ impl DawApp {
                 }
             }
         }
-        if Id::ToggleDevices.consume(ctx) && self.bottom_tab != BottomTab::Mixer {
+        // Shift+Tab belongs to backward focus traversal while a widget
+        // has focus. Leave customized non-Tab shortcuts alone.
+        let traversing =
+            ctx.memory(|m| m.focused().is_some()) && ctx.input(|i| i.key_pressed(egui::Key::Tab));
+        if !traversing && Id::ToggleDevices.consume(ctx) && self.bottom_tab != BottomTab::Mixer {
             self.run_command(Id::ToggleDevices, ctx, ui_time);
         }
         // Transport keys work in every view, like Space.

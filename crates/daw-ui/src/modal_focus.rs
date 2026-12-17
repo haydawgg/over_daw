@@ -303,8 +303,9 @@ impl DawApp {
             Some(Window::Shortcuts) => self.layout.show_shortcuts = false,
             Some(Window::Tempo) => self.timeline.tempo_lane.cancel_editor(),
             Some(Window::Plugin) => self.clap.editor_slot = None,
+            Some(Window::Inspector) => self.layout.show_compact_inspector = false,
             // These windows have explicit close controls only.
-            Some(Window::Export | Window::MissingMedia | Window::Inspector) => return None,
+            Some(Window::Export | Window::MissingMedia) => return None,
             None if self.midi_learn.mode => return Some(Escape::ExitLearn),
             None if self.recording.session.is_some() => return Some(Escape::CancelRecording),
             None => return Some(Escape::ReleaseNotes),

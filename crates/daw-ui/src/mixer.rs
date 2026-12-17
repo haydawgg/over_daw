@@ -50,6 +50,8 @@ pub struct MixerOutput {
     pub discrete_edited: bool,
     /// A plug-in slot was clicked: show the inspector, where plug-ins are chosen.
     pub show_inspector: bool,
+    pub(crate) inspector_tab: crate::track_inspector::InspectorTab,
+    pub(crate) focus_add_insert: bool,
     /// Track to copy below itself.
     pub duplicate_track_id: Option<u64>,
     pub track_render_action: Option<crate::track_render::TrackRenderAction>,
@@ -640,6 +642,13 @@ impl MixerView {
                                                     {
                                                         *selected_track_id = Some(track.id);
                                                         out.show_inspector = true;
+                                                        use crate::track_inspector::InspectorTab;
+                                                        out.inspector_tab = match caption {
+                                                            "FX" => InspectorTab::Fx,
+                                                            "INST" => InspectorTab::Instrument,
+                                                            "IN" => InspectorTab::Sends,
+                                                            _ => InspectorTab::Track,
+                                                        };
                                                     }
                                                 }
 
@@ -763,6 +772,8 @@ impl MixerView {
                                                     {
                                                         *selected_track_id = Some(track.id);
                                                         out.show_inspector = true;
+                                                        out.inspector_tab = crate::track_inspector::InspectorTab::Fx;
+                                                        out.focus_add_insert = true;
                                                     }
                                                 }
 

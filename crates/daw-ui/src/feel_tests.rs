@@ -577,3 +577,78 @@ fn master_palette_inserts_an_effect_on_the_bus_only() {
     window.app.perform_undo(window.time);
     assert!(window.app.project.master_effects.is_empty());
 }
+
+fn modified_key(k: egui::Key, m: egui::Modifiers) -> Vec<egui::Event> {
+    [true, false]
+        .map(|pressed| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: m,
+        })
+        .to_vec()
+}
+fn invoke_palette(w: &mut Window, cmd: &str) {
+    w.step(modified_key(egui::Key::K, egui::Modifiers::COMMAND));
+    w.step(vec![]);
+    assert!(w.app.palette.is_open());
+    w.step(vec![egui::Event::Text(cmd.to_string())]);
+    w.step(vec![]);
+    w.step(key_stroke(egui::Key::Enter));
+    w.step(vec![]);
+    assert!(!w.app.palette.is_open());
+}
+
+#[test]
+fn escape_closes_compact_inspector_and_returns_keyboard_control() {
+    let mut w = Window::new(960., 540.);
+    invoke_palette(&mut w, "Toggle Track Inspector");
+    w.settle();
+    assert!(w.app.layout.show_compact_inspector);
+    w.step(key_stroke(egui::Key::Escape));
+    w.step(vec![]);
+    assert!(!w.app.layout.show_compact_inspector);
+    w.step(modified_key(egui::Key::K, egui::Modifiers::COMMAND));
+    w.step(vec![]);
+    assert!(w.app.palette.is_open());
+}
+
+#[test]
+fn shift_tab_moves_widget_focus_not_the_editor() {
+    let mut w = Window::new(1280., 720.);
+    for _ in 0..2 {
+        w.step(key_stroke(egui::Key::Tab));
+        w.step(vec![]);
+    }
+    let previous = w.focused_label.clone();
+    w.step(key_stroke(egui::Key::Tab));
+    w.step(vec![]);
+    assert_ne!(w.focused_label, previous);
+    let tab = w.app.bottom_tab;
+    w.step(modified_key(egui::Key::Tab, egui::Modifiers::SHIFT));
+    w.step(vec![]);
+    assert_eq!(w.focused_label, previous);
+    assert_eq!(w.app.bottom_tab, tab);
+}
+
+#[test]
+fn mixer_add_fx_reveals_the_selected_strips_rack() {
+    for (width, height) in [(1920., 1080.), (960., 540.)] {
+        let mut w = Window::new(width, height);
+        w.view(true);
+        w.settle();
+        w.app.layout.inspector_tab = crate::track_inspector::InspectorTab::Sends;
+        let label = if width > 1000. { "+ FX" } else { "FX:" };
+        w.click_at(w.find(label).center());
+        w.settle();
+        assert!(w.app.layout.show_mixer_inspector || w.app.layout.show_compact_inspector);
+        assert_eq!(
+            w.app.layout.inspector_tab,
+            crate::track_inspector::InspectorTab::Fx
+        );
+        assert_eq!(w.app.selected_track_id, Some(w.app.project.tracks[0].id));
+        assert!(w.app.clap.focus_add_insert.is_none());
+        assert!(w.screen.intersects(w.find("Add Insert Effect…")));
+    }
+}

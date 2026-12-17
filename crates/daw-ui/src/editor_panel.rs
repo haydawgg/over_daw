@@ -897,6 +897,8 @@ impl DawApp {
                         self.toggle_clap_window(id, &title, ui_time);
                     }
                     if m_out.show_inspector {
+                        self.layout.inspector_tab = m_out.inspector_tab;
+                        self.clap.focus_add_insert = self.selected_track_id.filter(|_| m_out.focus_add_insert);
                         *self.inspector_open_mut(compact) = true;
                     }
                     edits.gesture |= m_out.gesture_active;

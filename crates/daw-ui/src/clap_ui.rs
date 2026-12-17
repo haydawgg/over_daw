@@ -23,6 +23,8 @@ enum ChainEdit {
 /// Everything the app tracks about hosted CLAP plug-ins: the scanned catalog, live
 /// instances and the track slots they are mounted in, and the open editor's state.
 pub(crate) struct ClapHosting {
+    /// One-shot jump from a Mixer strip's + FX action to its add slot.
+    pub(crate) focus_add_insert: Option<u64>,
     pub(crate) last_editor_capture: f64,
     pub(crate) discovered: Vec<DiscoveredClapPlugin>,
     pub(crate) scan_rx: Option<mpsc::Receiver<Vec<DiscoveredClapPlugin>>>,
@@ -73,6 +75,7 @@ impl Default for ClapHosting {
             discovered: daw_engine::clap_host::builtin_clap_plugins(),
             scan_rx: None,
             auto_scanned: false,
+            focus_add_insert: None,
             last_editor_capture: 0.,
             editor_slot: None,
             param_filter: String::new(),
@@ -443,6 +446,10 @@ impl DawApp {
             } else {
                 // The empty add slot: one full-width dashed button.
                 let resp = theme::dashed_button(ui, "Add Insert Effect…");
+                if self.clap.focus_add_insert.take() == Some(track_id) {
+                    resp.request_focus();
+                    resp.scroll_to_me(Some(egui::Align::Center));
+                }
                 let mut replacement = None;
                 egui::Popup::menu(&resp).show(|ui| {
                     ui.set_min_width(220.0);
