@@ -1740,9 +1740,15 @@ fn validate_destination(
             Ok(())
         }
     })?;
-    // Samples referenced by built-in samplers/drum racks are media too.
+    // Match expand_for_plugin_in_reporting: relative samples and SoundFonts
+    // belong to the project folder, not the export worker's working directory.
+    let project_dir = project_path.and_then(Path::parent);
     for sample in crate::sample_refs::project_sample_paths(project) {
-        if paths_refer_to_same_file(path, Path::new(&sample))? {
+        let source = match project_dir {
+            Some(dir) => dir.join(sample),
+            None => sample.into(),
+        };
+        if paths_refer_to_same_file(path, &source)? {
             return Err(ExportError::ProtectedDestination);
         }
     }
@@ -2191,6 +2197,59 @@ mod tests {
         assert_eq!(std::fs::read(&source).unwrap(), original);
         std::fs::remove_file(alias).unwrap();
         std::fs::remove_file(source).unwrap();
+    }
+
+    #[test]
+    fn exports_protect_project_relative_sampler_media_and_its_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_path = dir.path().join("song.json");
+        let samples = dir.path().join("Samples");
+        std::fs::create_dir(&samples).unwrap();
+        let source = samples.join("kick.wav");
+        crate::audio_input::write_recording_wav(&source, 8_000, &[0.25; 800]).unwrap();
+        let original = std::fs::read(&source).unwrap();
+        let alias = dir.path().join("stem.wav");
+        std::fs::hard_link(&source, &alias).unwrap();
+
+        let mut project = Project::demo_4bar();
+        let sample = crate::sample_refs::SampleRef::whole("Samples/kick.wav");
+        project.tracks[0].clap_instrument = Some(daw_core::ClapPluginConfig {
+            bundle_path: crate::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+            plugin_id: daw_plugins::SAMPLER_ID.to_owned(),
+            state_blob: crate::sample_refs::pack_sampler_ref_state(&[], &sample, None).into(),
+            ..Default::default()
+        });
+        let config = ExportConfig {
+            sample_rate: 8_000,
+            tail_secs: 0.0,
+            ..Default::default()
+        };
+        let options = ExportOptions {
+            project_path: Some(&project_path),
+            overwrite: true,
+            ..Default::default()
+        };
+
+        let mix = export_project_to_audio(&project, &source, config, options);
+        assert!(
+            matches!(mix, Err(ExportError::ProtectedDestination)),
+            "{mix:?}"
+        );
+        let stem =
+            export_tracks_to_audio(&project, &alias, config, options, &[project.tracks[0].id]);
+        assert!(
+            matches!(stem, Err(ExportError::ProtectedDestination)),
+            "{stem:?}"
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        assert_eq!(std::fs::read(&alias).unwrap(), original);
+        // Only an unsaved project resolves that reference against the CWD.
+        let relative = Path::new(&sample.path);
+        validate_export_destination(&project, relative, Some(&project_path)).unwrap();
+        assert!(matches!(
+            validate_export_destination(&project, relative, None),
+            Err(ExportError::ProtectedDestination)
+        ));
     }
 
     #[test]
