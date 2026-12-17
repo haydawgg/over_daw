@@ -317,6 +317,7 @@ impl DawApp {
             self.selected_clip = Some(SelectedClip::Audio(c));
             self.timeline.selection = vec![(t, SelectedClip::Audio(c))];
             self.bottom_tab = BottomTab::PianoRoll;
+            self.focus.editor = crate::EditorFocus::Timeline;
             self.timeline.folded_folders.clear();
             self.timeline.collapsed_groups.clear();
             self.jump_to(a);
@@ -368,7 +369,8 @@ impl DawApp {
         });
         ui.separator();
         ui.heading("Master loudness");
-        ui.add(
+        crate::theme::native_slider(
+            ui,
             egui::Slider::new(&mut self.studio.target, -30.0..=-6.0)
                 .step_by(0.5)
                 .text("Target LUFS"),
@@ -468,6 +470,12 @@ impl DawApp {
                         1 => BottomTab::Devices,
                         2 => BottomTab::Mixer,
                         _ => BottomTab::PianoRoll,
+                    };
+                    // Studio paints after the editor's tab-change handler.
+                    self.focus.editor = if self.bottom_tab == BottomTab::Mixer {
+                        crate::EditorFocus::Mixer
+                    } else {
+                        crate::EditorFocus::Timeline
                     };
                     self.set_sample_browser_open(l.samples);
                     self.transport.show_overview = l.overview;

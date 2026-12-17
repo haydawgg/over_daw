@@ -431,6 +431,7 @@ impl DawApp {
                     )
                 });
                 let mut inspector_tab = self.layout.inspector_tab;
+                let generation = self.doc.generation;
                 if let Some(track) = self.active_track_mut() {
                     let tid = track.id;
                     inspector_tid = Some(tid);
@@ -731,7 +732,7 @@ impl DawApp {
                         || track.midi_output_port.is_some()
                         || track.input_source != daw_core::TrackInputSource::Midi;
                     egui::CollapsingHeader::new(io_summary)
-                        .id_salt(("inspector_io_routing", tid))
+                        .id_salt(("inspector_io_routing", generation, tid))
                         .default_open(non_default_io)
                         .show(ui, |ui| {
                     if input_locked { ui.weak("Input routing is locked during recording."); ui.disable(); }
@@ -828,17 +829,10 @@ impl DawApp {
                             midi_routing_changed = true;
                             synth_discrete = true;
                         }
-                        let mut out_channel = i32::from(track.midi_output_channel) + 1;
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut out_channel)
-                                    .range(1..=16)
-                                    .prefix("Ch "),
-                            )
-                            .changed()
-                        {
-                            track.midi_output_channel =
-                                u8::try_from(out_channel - 1).unwrap_or(0).min(15);
+                        let mut out_channel = track.midi_output_channel + 1;
+                        routing_number(ui, &mut out_channel, 16, "Ch ", "");
+                        if out_channel - 1 != track.midi_output_channel {
+                            track.midi_output_channel = out_channel - 1;
                             midi_routing_changed = true;
                             synth_discrete = true;
                         }
@@ -1021,7 +1015,9 @@ impl DawApp {
                     }
                     ui.add_space(6.0);
                     ui.label(theme::micro_heading("Organise"));
-                    track_edit_options(ui,track,input_locked,&mut synth_gesture,&mut synth_discrete,&mut midi_routing_changed,&mut pending_cmds);
+                    ui.push_id(("track_options", generation, tid), |ui| {
+                        track_edit_options(ui,track,input_locked,&mut synth_gesture,&mut synth_discrete,&mut midi_routing_changed,&mut pending_cmds);
+                    });
                     });
                     }
                     ui.add_space(2.0);
@@ -1518,6 +1514,34 @@ pub(crate) enum InspectorTab {
     Sends,
 }
 
+/// A routing edit can reconnect the MIDI path or replace the engine patch.
+/// Show a local draft while dragging, then publish just the release value.
+/// The enclosing widget IDs are scoped to the document and track.
+fn routing_number(
+    ui: &mut egui::Ui,
+    value: &mut u8,
+    max: u8,
+    prefix: &str,
+    suffix: &str,
+) -> egui::Response {
+    let id = ui.next_auto_id().with("routing_draft");
+    let draft = ui.data_mut(|data| data.remove_temp::<u8>(id));
+    let mut shown = draft.unwrap_or(*value);
+    let response = ui.add(
+        egui::DragValue::new(&mut shown)
+            .range(1..=max)
+            .prefix(prefix)
+            .suffix(suffix)
+            .update_while_editing(false),
+    );
+    if response.dragged() {
+        ui.data_mut(|data| data.insert_temp(id, shown));
+    } else if response.enabled() && (response.changed() || response.drag_stopped()) {
+        *value = shown;
+    }
+    response
+}
+
 fn track_edit_options(
     ui: &mut egui::Ui,
     track: &mut daw_core::Track,
@@ -1592,17 +1616,9 @@ fn track_edit_options(
                 if enabled {
                     ui.selectable_value(&mut zone.upper, false, "Lower");
                     ui.selectable_value(&mut zone.upper, true, "Upper");
-                    ui.add(
-                        egui::DragValue::new(&mut zone.members)
-                            .range(1..=15)
-                            .suffix(" members"),
-                    );
-                    ui.add(
-                        egui::DragValue::new(&mut zone.bend_semitones)
-                            .range(1..=96)
-                            .suffix(" st"),
-                    )
-                    .on_hover_text("Pitch bend range per member channel, in semitones");
+                    routing_number(ui, &mut zone.members, 15, "", " members");
+                    routing_number(ui, &mut zone.bend_semitones, 96, "", " st")
+                        .on_hover_text("Pitch bend range per member channel, in semitones");
                 }
             });
         });
