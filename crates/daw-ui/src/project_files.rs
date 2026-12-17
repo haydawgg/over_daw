@@ -20,6 +20,7 @@ pub(crate) enum FilePicker {
     OpenProject,
     /// Cancellation should return to the launch choices, not the editor.
     OpenFromStart,
+    SetupFromStart,
     SaveProject {
         before_action: bool,
     },
@@ -55,6 +56,8 @@ pub(crate) enum ProjectAction {
     /// A start-screen starting point.
     Starter(crate::demo::Starter),
     Open(PathBuf),
+    /// Reuse the saved project's sound and routing, not its song or save path.
+    NewFromSetup(PathBuf),
     Close,
 }
 
@@ -863,6 +866,36 @@ impl DawApp {
                 self.set_status(format!("Started: {}", starter.title()), false, ui_time);
                 self.timeline.fit_starter = matches!(starter, crate::demo::Starter::Song);
             }
+            ProjectAction::NewFromSetup(path) => match Project::load_from_file_with_report(&path) {
+                Ok((source, repairs)) => {
+                    let mut project = source.into_song_setup();
+                    // Resolve instruments against the source before detaching its
+                    // path. Do not open the old song, even for a single frame.
+                    resolve_project_paths(&mut project, &path);
+                    self.replace_project(project, None, false, ui_time);
+                    self.midi_learn = Default::default();
+                    self.timeline.scroll_to(0);
+                    self.selected_track_id = self
+                        .project
+                        .tracks
+                        .iter()
+                        .find(|track| track.accepts_clips())
+                        .map(|track| track.id);
+                    if repairs.is_empty() {
+                        self.set_status("Started a new song from the saved setup", false, ui_time);
+                    } else {
+                        self.set_status(
+                            format!(
+                                "Started from a repaired setup ({}). Original unchanged.",
+                                repairs[0]
+                            ),
+                            true,
+                            ui_time,
+                        );
+                    }
+                }
+                Err(err) => self.set_status(format!("Could not use setup: {err}"), true, ui_time),
+            },
             ProjectAction::Open(path) => match Project::load_from_file_with_report(&path) {
                 Ok((mut project, repair_notes)) => {
                     resolve_project_paths(&mut project, &path);
@@ -2107,8 +2140,13 @@ impl DawApp {
                 &'static [&'static str],
                 Option<String>,
             ) = match &request {
-                OpenProject | OpenFromStart => (
-                    "Open Project".to_owned(),
+                OpenProject | OpenFromStart | SetupFromStart => (
+                    if matches!(request, SetupFromStart) {
+                        "Choose a project to reuse its setup"
+                    } else {
+                        "Open Project"
+                    }
+                    .to_owned(),
                     "OverDAW project",
                     &["json"][..],
                     None,
@@ -2245,7 +2283,7 @@ impl DawApp {
         let start_export = matches!(request, ExportWav(_) | ExportStemsFolder)
             && std::mem::take(&mut self.files.export.start_after_pick);
         let Some(mut path) = picked.map(|handle| handle.path().to_owned()) else {
-            if matches!(request, OpenFromStart) {
+            if matches!(request, OpenFromStart | SetupFromStart) {
                 self.layout.show_start = true;
             }
             return;
@@ -2300,6 +2338,9 @@ impl DawApp {
         self.files.last_directory = path.parent().map(Path::to_path_buf);
         // The native save picker confirms replacement when the chosen path exists.
         match request {
+            SetupFromStart => {
+                self.request_project_action(ProjectAction::NewFromSetup(path), ui_time)
+            }
             OpenProject | OpenFromStart => {
                 self.request_project_action(ProjectAction::Open(path), ui_time)
             }
@@ -3689,9 +3730,42 @@ mod tests {
     }
 
     #[test]
+    fn setup_picker_resolves_relative_instruments_before_detaching_the_document() {
+        use daw_engine::sample_refs::{SampleRef, pack_sampler_ref_state, project_sample_paths};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Source.overdaw.json");
+        let mut source = Project::demo_4bar();
+        source.tracks[0].clap_instrument = Some(daw_core::ClapPluginConfig {
+            bundle_path: daw_engine::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+            plugin_id: daw_plugins::SAMPLER_ID.to_owned(),
+            state_blob: pack_sampler_ref_state(&[], &SampleRef::whole("Media/kick.wav"), None)
+                .into(),
+            ..Default::default()
+        });
+        source.save_to_file(&path).unwrap();
+        let mut app = DawApp::new();
+        app.files.active_picker = Some(ActivePicker {
+            request: FilePicker::SetupFromStart,
+            future: Box::pin(std::future::ready(Some(path.into()))),
+        });
+        app.run_file_picker(
+            &egui::Context::default(),
+            &eframe::Frame::_new_kittest(),
+            0.,
+        );
+        assert_eq!(app.project.name, "Untitled");
+        assert!(app.doc.path.is_none());
+        let samples = project_sample_paths(&app.project);
+        assert_eq!(samples.len(), 1);
+        assert_eq!(Path::new(&samples[0]), dir.path().join("Media/kick.wav"));
+    }
+
+    #[test]
     fn cancelling_open_returns_only_to_the_screen_that_launched_it() {
         for (request, from_start) in [
             (FilePicker::OpenFromStart, true),
+            (FilePicker::SetupFromStart, true),
             (FilePicker::OpenProject, false),
         ] {
             let mut app = DawApp::new();

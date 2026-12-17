@@ -482,6 +482,72 @@ fn a_command_that_opens_the_piano_roll_from_the_mixer_keeps_its_focus() {
 }
 
 #[test]
+fn clicking_use_setup_starts_an_empty_song_and_first_save_cannot_reuse_the_source_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("Beat.overdaw.json");
+    let new_path = dir.path().join("Next.overdaw.json");
+    Starter::Beat.project().save_to_file(&source).unwrap();
+    let bytes = std::fs::read(&source).unwrap();
+    let mut window = Window::new(960., 540.);
+    window.app.doc.path = Some(source.clone());
+    window.app.midi_learn.mode = true;
+    window.app.midi_learn.target = Some(daw_core::MidiLearnTarget::TransportRecord);
+    window.app.doc.recent = vec![source.clone()];
+    window.app.layout.show_start = true;
+    window.settle();
+    let setup = window.find(&format!("Use setup from {}", source.display()));
+    assert!(window.screen.contains_rect(setup));
+    window.click_at(setup.center());
+    window.settle();
+
+    let app = &mut window.app;
+    assert!(!app.layout.show_start);
+    assert!(app.doc.path.is_none() && !app.doc.dirty);
+    assert_eq!(app.project.name, "Untitled");
+    assert!(!app.midi_learn.mode && app.midi_learn.target.is_none());
+    assert_eq!(app.project.transport.bpm, 92.);
+    assert_eq!(app.project.tracks[0].name, "Drums");
+    assert!(
+        app.project
+            .tracks
+            .iter()
+            .all(|t| t.clips.is_empty() && t.audio_clips.is_empty())
+    );
+    assert!(app.selected_clip.is_none() && !app.undo.history.can_undo());
+
+    app.save_project_or_pick(false, 1.);
+    assert!(matches!(
+        app.files.picker.take(),
+        Some(crate::project_files::FilePicker::SaveProject {
+            before_action: false
+        })
+    ));
+    // A colliding path without overwrite consent must leave both files alone.
+    app.save_project_as(source.clone(), false, false, 1.5);
+    app.poll_pending_save(true, 1.6);
+    assert!(app.doc.path.is_none());
+    assert_eq!(std::fs::read(&source).unwrap(), bytes);
+    app.save_project_as(new_path.clone(), false, false, 2.);
+    app.poll_pending_save(true, 3.);
+    assert_eq!(app.doc.path.as_ref(), Some(&new_path));
+    assert_eq!(
+        daw_core::Project::load_from_file(&new_path).unwrap().name,
+        "Untitled"
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), bytes);
+}
+
+#[test]
+fn browse_for_setup_is_available_even_without_recent_projects() {
+    let mut window = Window::new(960., 540.);
+    window.app.doc.recent.clear();
+    window.app.layout.show_start = true;
+    window.settle();
+    let browse = window.find("Browse for setup…");
+    assert!(window.screen.contains_rect(browse));
+}
+
+#[test]
 fn zoomed_start_keeps_open_and_recent_reachable_without_moving_targets() {
     // 960 x 540 minimum viewport at 100%, 125%, 150% and 200% interface scale.
     for (w, h) in [(960., 540.), (768., 432.), (640., 360.), (480., 270.)] {

@@ -23,6 +23,8 @@ enum Choice {
     Demo,
     Open,
     Recent(PathBuf),
+    UseSetup(PathBuf),
+    BrowseSetup,
     Shortcuts,
     Palette,
     AudioSettings,
@@ -122,14 +124,14 @@ fn card(
 
 /// Keep the whole row clickable, including the folder that distinguishes
 /// projects with the same title. Never replace the actual open path.
-fn recent_row(ui: &mut egui::Ui, path: &Path) -> egui::Response {
+fn recent_row(ui: &mut egui::Ui, path: &Path, width: f32) -> egui::Response {
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
     let name = name.strip_suffix(".overdaw").unwrap_or(&name);
     let folder = path
         .parent()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 48.0), Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::Role::Button,
@@ -184,17 +186,56 @@ fn recent_projects(ui: &mut egui::Ui, recent: &[PathBuf], choice: &mut Option<Ch
                 .color(palette::TEXT_MUTED),
         );
     }
+    const SETUP_WIDTH: f32 = 92.;
+    const SETUP_HINT: &str = "Start an untitled song with the saved tracks, devices, mix and routing. No clips, automation or hardware assignments.";
     for path in recent.iter().take(6) {
-        if recent_row(ui, path).clicked() {
-            *choice = Some(Choice::Recent(path.clone()));
-        }
+        ui.horizontal(|ui| {
+            // Don't inherit the wide gap between the Recent and starter columns.
+            ui.spacing_mut().item_spacing.x = 8.;
+            let width = ui.available_width() - ui.spacing().item_spacing.x - SETUP_WIDTH;
+            if recent_row(ui, path, width).clicked() {
+                *choice = Some(Choice::Recent(path.clone()));
+            }
+            let setup = ui.add(
+                theme::Button::new("Use setup")
+                    .small()
+                    .fixed_width(SETUP_WIDTH)
+                    .accessible_label(format!("Use setup from {}", path.display()))
+                    .tooltip(format!("{SETUP_HINT}\n{}", path.display())),
+            );
+            if setup.gained_focus() {
+                setup.scroll_to_me(None);
+            }
+            if setup.clicked() {
+                *choice = Some(Choice::UseSetup(path.clone()));
+            }
+        });
     }
+    ui.add_space(6.0);
+    let browse = ui.add(
+        theme::Button::new("Browse for setup…")
+            .small()
+            .tooltip(SETUP_HINT),
+    );
+    if browse.gained_focus() {
+        browse.scroll_to_me(None);
+    }
+    if browse.clicked() {
+        *choice = Some(Choice::BrowseSetup);
+    }
+    ui.label(
+        egui::RichText::new("Reuse the tracks and mix. Start with an empty timeline.")
+            .size(12.0)
+            .color(palette::TEXT_MUTED),
+    );
 }
+
+const TWO_CARD_WIDTH: f32 = 510.;
 
 fn starting_points(ui: &mut egui::Ui, choice: &mut Option<Choice>) {
     let gap = 14.0;
     let width = ui.available_width();
-    let columns = if width >= 510.0 { 2 } else { 1 };
+    let columns = if width >= TWO_CARD_WIDTH { 2 } else { 1 };
     let card_size = vec2(
         if columns == 2 {
             (width - gap) / 2.0
@@ -336,8 +377,8 @@ impl DawApp {
                     } else if compact {
                         starting_points(ui, &mut choice);
                     } else {
-                        let side = 280.0;
                         let gap = 24.0;
+                        let side = (ui.available_width() - gap - TWO_CARD_WIDTH).min(360.);
                         let grid = ui.available_width() - side - gap;
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
@@ -379,6 +420,10 @@ impl DawApp {
             Choice::Demo => self.request_project_action(ProjectAction::Demo, ui_time),
             Choice::Recent(path) => self.request_project_action(ProjectAction::Open(path), ui_time),
             Choice::Open => self.files.picker = Some(FilePicker::OpenFromStart),
+            Choice::UseSetup(path) => {
+                self.request_project_action(ProjectAction::NewFromSetup(path), ui_time)
+            }
+            Choice::BrowseSetup => self.files.picker = Some(FilePicker::SetupFromStart),
             Choice::Shortcuts => self.layout.show_shortcuts = true,
             Choice::Palette => self.palette.open(),
             Choice::AudioSettings => {
@@ -400,7 +445,15 @@ mod tests {
         app.layout.show_start = true;
         app.apply_start_choice(Choice::Open, 0.0);
         assert!(!app.start_screen_visible());
-        assert!(matches!(app.files.picker, Some(FilePicker::OpenFromStart)));
+        assert!(matches!(
+            app.files.picker.take(),
+            Some(FilePicker::OpenFromStart)
+        ));
+
+        app.layout.show_start = true;
+        app.apply_start_choice(Choice::BrowseSetup, 0.0);
+        assert!(!app.start_screen_visible());
+        assert!(matches!(app.files.picker, Some(FilePicker::SetupFromStart)));
     }
 
     #[test]
@@ -432,6 +485,31 @@ mod tests {
             app.files.pending_action,
             Some(ProjectAction::Starter(Starter::Song))
         ));
+    }
+
+    #[test]
+    fn use_setup_guards_unsaved_work_and_missing_sources_leave_the_song_alone() {
+        let mut app = DawApp::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Missing.overdaw.json");
+        let before = app.project.clone();
+        app.doc.dirty = true;
+        app.apply_start_choice(Choice::UseSetup(path.clone()), 0.);
+        assert!(
+            matches!(&app.files.pending_action, Some(ProjectAction::NewFromSetup(p)) if p == &path)
+        );
+        app.apply_project_guard_choice("Cancel", 1.);
+        assert!(app.doc.dirty && app.files.pending_action.is_none());
+        assert_eq!(app.project, before);
+
+        app.doc.dirty = false;
+        app.apply_start_choice(Choice::UseSetup(path), 2.);
+        assert_eq!(app.project, before);
+        assert!(
+            app.status_messages_for_test()
+                .iter()
+                .any(|s| s.contains("Could not use setup"))
+        );
     }
 
     #[test]

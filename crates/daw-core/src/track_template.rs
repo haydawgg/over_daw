@@ -2,11 +2,14 @@
 //! state, built-in synth patch, note FX, modulators and mix settings) saved
 //! without its timeline content, so it can be added to any project.
 //!
-//! Templates drop everything that is arrangement-specific or names another
+//! Single-track templates drop everything that is arrangement-specific or names another
 //! track of the source project: clips, takes, freeze renders, automation,
 //! sends, bus assignment and sidechain sources. Plug-in `uid`s are kept:
 //! they only need to be unique within the track's own chain, which a
 //! template preserves (see `plugin_refs`).
+//!
+//! A whole-song setup keeps connections between the tracks it reuses,
+//! but never carries over live inputs, external outputs or hardware controls.
 
 use serde::{Deserialize, Serialize};
 
@@ -68,25 +71,30 @@ impl TrackTemplate {
     }
 }
 
-/// Removes everything a template does not carry (see the module docs).
-fn strip_for_template(track: &mut Track) {
-    track.id = 0;
+/// Both kinds of template start with an empty, disarmed timeline.
+fn clear_performance(track: &mut Track) {
     track.armed = false;
     track.solo = false;
     track.muted = false;
     track.clips.clear();
     track.audio_clips.clear();
     track.frozen = None;
-    track.output_bus = None;
-    track.hardware_output = None;
     track.automation_mode = None;
-    track.edit_group = 0;
-    track.folder.clear();
-    track.sends.clear();
+    track.hardware_output = None;
     track.send_automation.clear();
     track.volume_automation = AutomationLane::default();
     track.pan_automation = AutomationLane::default();
     track.param_automation.clear();
+}
+
+/// Removes everything a single-track template does not carry (see the module docs).
+fn strip_for_template(track: &mut Track) {
+    clear_performance(track);
+    track.id = 0;
+    track.output_bus = None;
+    track.edit_group = 0;
+    track.folder.clear();
+    track.sends.clear();
     for plugin in track
         .clap_instrument
         .iter_mut()
@@ -108,6 +116,50 @@ fn strip_for_template(track: &mut Track) {
 }
 
 impl Project {
+    /// Turns a loaded project into an untitled song with the same studio setup.
+    /// Unlike importing tracks one by one, keep IDs: the entire graph moves
+    /// together, including group buses, sends, sidechains and modulators.
+    #[must_use]
+    pub fn into_song_setup(mut self) -> Self {
+        use crate::{LoopRegion, TrackInputSource, TransportState};
+
+        self.name = "Untitled".to_owned();
+        let meter = self.transport.time_signature;
+        self.transport = TransportState {
+            bpm: self.transport.bpm,
+            time_signature: meter,
+            loop_region: LoopRegion::bars(0, 4, meter, false),
+            ..Default::default()
+        };
+        self.tempo_points.clear();
+        self.signature_points.clear();
+        self.markers.clear();
+        self.mixes = [None, None];
+        self.device_comparisons = Default::default();
+        self.master_mono = false;
+        self.master_volume_automation = AutomationLane::default();
+        self.master_param_automation.clear();
+        self.master_automation_mode = None;
+
+        // Reuse internal routing, not device assignments or live inputs
+        // from a different recording room.
+        self.midi_mappings.clear();
+        for track in &mut self.tracks {
+            clear_performance(track);
+            track.monitor_input = false;
+            track.midi_input_port = None;
+            track.midi_input_channel = None;
+            track.midi_output_port = None;
+            track.midi_output_channel = 0;
+            track.input_source = match track.input_source {
+                TrackInputSource::AudioStereo(_) => TrackInputSource::AudioStereo(0),
+                TrackInputSource::AudioMono(_) => TrackInputSource::AudioMono(0),
+                TrackInputSource::Midi => TrackInputSource::Midi,
+            };
+        }
+        self
+    }
+
     /// Captures `track_id` as a template (see the module docs for what is
     /// kept). Callers should fold live plug-in state into the project first
     /// so `state_blob`s are current.
@@ -237,6 +289,113 @@ mod tests {
             }],
         }];
         (project, source, other)
+    }
+
+    #[test]
+    fn song_setup_keeps_the_entire_sound_graph_but_none_of_the_performance() {
+        let (mut project, lead, kick) = project_with_rich_track();
+        let group = project.add_group_track("Drums").unwrap();
+        assert!(project.set_output_bus(kick, Some(group)));
+        project
+            .add_audio_clip(kick, "Take", "verse.wav", 0, 960)
+            .unwrap();
+        let track = project.track_mut(kick).unwrap();
+        track.frozen = Some(track.audio_clips[0].clone());
+        track.folder = "Rhythm".to_owned();
+        track.edit_group = 2;
+        project.master_volume = 0.8;
+        project.master_volume_automation.insert_point(0, 0.2);
+        project.master_automation_mode = Some(crate::AutomationMode::Latch);
+        project.capture_mix(0);
+        project.transport.playhead_tick = 4800;
+        project.transport.bpm = 103.0;
+        let meter = crate::TimeSignature {
+            numerator: 7,
+            denominator: 8,
+        };
+        project.transport.time_signature = meter;
+        project.add_marker(960);
+        project.tempo_points.push(crate::TempoPoint {
+            tick: 960,
+            bpm: 110.0,
+        });
+        project.signature_points.push(crate::SignaturePoint {
+            tick: 3360,
+            signature: Default::default(),
+        });
+
+        let song = project.clone().into_song_setup();
+        assert_eq!(song.name, "Untitled");
+        assert_eq!(song.transport.bpm, 103.0);
+        assert_eq!(song.transport.time_signature, meter);
+        assert_eq!(song.transport.playhead_tick, 0);
+        assert_eq!(
+            song.transport.loop_region,
+            crate::LoopRegion::bars(0, 4, meter, false)
+        );
+        assert!(song.tempo_points.is_empty() && song.signature_points.is_empty());
+        assert!(song.markers.is_empty() && song.mixes.iter().all(Option::is_none));
+        assert_eq!(song.master_volume, 0.8);
+        assert_eq!(song.master_volume_automation, AutomationLane::default());
+        assert_eq!(song.master_automation_mode, None);
+        assert_eq!(song.tracks.len(), project.tracks.len());
+        assert!(
+            song.tracks
+                .iter()
+                .all(|t| t.clips.is_empty() && t.audio_clips.is_empty() && t.frozen.is_none())
+        );
+        let drum = song.track(kick).unwrap();
+        assert_eq!(drum.output_bus, Some(group));
+        assert_eq!(drum.folder, "Rhythm");
+        assert_eq!(drum.edit_group, 2);
+        let before = project.track(lead).unwrap();
+        let after = song.track(lead).unwrap();
+        assert_eq!(after.clap_effects, before.clap_effects);
+        assert_eq!(after.sends, before.sends);
+        assert_eq!(after.modulators, before.modulators);
+        assert_eq!((after.volume, after.pan), (0.7, -0.25));
+        assert_eq!(after.volume_automation, AutomationLane::default());
+    }
+
+    #[test]
+    fn song_setup_cannot_arm_or_address_the_previous_rooms_devices() {
+        use crate::{
+            MidiControlSource, MidiLearnSourceKind, MidiLearnTarget, MidiMapping, TrackInputSource,
+        };
+
+        let (mut project, lead, _) = project_with_rich_track();
+        let track = project.track_mut(lead).unwrap();
+        track.monitor_input = true;
+        track.input_source = TrackInputSource::AudioStereo(6);
+        track.midi_input_port = Some("Keyboard".into());
+        track.midi_input_channel = Some(3);
+        track.midi_output_port = Some("Rack".into());
+        track.midi_output_channel = 9;
+        project.midi_mappings.push(MidiMapping {
+            source: MidiControlSource {
+                channel: 3,
+                kind: MidiLearnSourceKind::Cc(1),
+            },
+            target: MidiLearnTarget::TransportRecord,
+            min: 0.,
+            max: 1.,
+            invert: false,
+        });
+
+        let song = project.into_song_setup();
+        assert!(song.midi_mappings.is_empty());
+        assert!(
+            song.tracks
+                .iter()
+                .all(|track| !track.armed && !track.monitor_input)
+        );
+        let track = song.track(lead).unwrap();
+        assert_eq!(track.input_source, TrackInputSource::AudioStereo(0));
+        assert_eq!(track.hardware_output, None);
+        assert_eq!(track.midi_input_port, None);
+        assert_eq!(track.midi_input_channel, None);
+        assert_eq!(track.midi_output_port, None);
+        assert_eq!(track.midi_output_channel, 0);
     }
 
     #[test]
