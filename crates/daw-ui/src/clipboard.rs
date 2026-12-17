@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 use crate::SelectedClip;
 
 const HEADER: &str = "OverDAW clipboard v2\n";
+/// Bound external text before cloning or parsing it. In-app copies do not
+/// need to make a round trip through JSON.
+const MAX_CLIPBOARD_BYTES: usize = 32 * 1024 * 1024;
 
 /// A clip's content inside a copied arrangement selection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -83,6 +86,35 @@ impl CopiedTarget {
 }
 
 impl CopiedClip {
+    // Menu Paste and Duplicate can arrive as typed data without passing
+    // through JSON. Apply the same row and loop limits at both boundaries.
+    fn bound_shape(&mut self) -> Option<()> {
+        if self.track_offset >= daw_core::MAX_TRACKS {
+            return None;
+        }
+        let (looped, cycle, length) = match &mut self.data {
+            CopiedClipData::Midi(clip) => {
+                (clip.looped, clip.loop_cycle_ticks(), &mut clip.length_ticks)
+            }
+            CopiedClipData::Audio(clip) => {
+                (clip.looped, clip.loop_cycle_ticks(), &mut clip.length_ticks)
+            }
+        };
+        *length = (*length).max(1);
+        if looped {
+            *length = (*length).min(cycle.saturating_mul(MAX_LOOP_ITERATIONS_PER_CLIP));
+        }
+        for copied_lane in &mut self.automation {
+            copied_lane.lane.points.retain(|p| p.tick < *length);
+            copied_lane.lane.sanitize(match copied_lane.target {
+                CopiedTarget::Volume => 0.0..=1.5,
+                CopiedTarget::Pan => -1.0..=1.0,
+                _ => 0.0..=1.0,
+            });
+        }
+        Some(())
+    }
+
     pub(crate) fn has_automation(&self) -> bool {
         !self.automation.is_empty()
     }
@@ -154,6 +186,9 @@ impl ClipboardItem {
     }
 
     fn decode(text: &str) -> Option<Self> {
+        if text.len() > MAX_CLIPBOARD_BYTES {
+            return None;
+        }
         let body = text.strip_prefix(HEADER)?;
         let mut item: Self = serde_json::from_str(body).ok()?;
         // Foreign clipboard JSON (or a NaN that serialized as 1e999) must
@@ -162,25 +197,7 @@ impl ClipboardItem {
         // (an uncapped length/cycle would freeze the timeline painters).
         if let Self::Clips(clips) = &mut item {
             for copied in clips {
-                let (looped, cycle, length) = match &mut copied.data {
-                    CopiedClipData::Midi(clip) => {
-                        (clip.looped, clip.loop_cycle_ticks(), &mut clip.length_ticks)
-                    }
-                    CopiedClipData::Audio(clip) => {
-                        (clip.looped, clip.loop_cycle_ticks(), &mut clip.length_ticks)
-                    }
-                };
-                if looped {
-                    *length = (*length).min(cycle.saturating_mul(MAX_LOOP_ITERATIONS_PER_CLIP));
-                }
-                for copied_lane in &mut copied.automation {
-                    copied_lane.lane.points.retain(|p| p.tick < *length);
-                    copied_lane.lane.sanitize(match copied_lane.target {
-                        CopiedTarget::Volume => 0.0..=1.5,
-                        CopiedTarget::Pan => -1.0..=1.0,
-                        _ => 0.0..=1.0,
-                    });
-                }
+                copied.bound_shape()?;
                 if let CopiedClipData::Audio(clip) = &mut copied.data {
                     if !clip.offset_secs.is_finite() {
                         clip.offset_secs = 0.0;
@@ -331,7 +348,10 @@ pub(crate) fn edit_shortcuts(ui: &egui::Ui) -> EditShortcuts {
             match event {
                 egui::Event::Copy => out.copy = true,
                 egui::Event::Cut => out.cut = true,
-                egui::Event::Paste(text) => paste_text = Some(text.clone()),
+                egui::Event::Paste(text) => {
+                    // Large in-app cuts can still be pasted from the menu.
+                    paste_text = (text.len() <= MAX_CLIPBOARD_BYTES).then(|| text.clone());
+                }
                 egui::Event::Key {
                     key,
                     pressed: true,
@@ -419,8 +439,15 @@ fn place_clips(
     let mut plan = Vec::with_capacity(clips.len());
     let preserve_rows = clips.iter().any(CopiedClip::has_automation);
     let mut source_rows = std::collections::HashMap::new();
-    for entry in clips {
-        let wanted = top.saturating_add(entry.track_offset);
+    let tempo = project.tempo_map();
+    for source in clips {
+        let mut entry = source.clone();
+        entry
+            .bound_shape()
+            .ok_or("Invalid source track in pasted clips")?;
+        let wanted = top
+            .checked_add(entry.track_offset)
+            .ok_or("Invalid source track in pasted clips")?;
         let index = if exact_drop {
             // A drag must never land on a different row than its preview.
             if !project
@@ -449,8 +476,30 @@ fn place_clips(
                 "Paste needs separate tracks for automation. Select a higher track or undo Cut.",
             );
         }
-        let start = tick.saturating_add(entry.start_offset);
+        let timing_error = "Pasted clips would extend past the end of the timeline";
+        let start = tick.checked_add(entry.start_offset).ok_or(timing_error)?;
+        let length = match &mut entry.data {
+            CopiedClipData::Midi(clip) => {
+                clip.sanitize_for_paste();
+                clip.start_tick = start;
+                clip.length_ticks
+            }
+            CopiedClipData::Audio(clip) => {
+                clip.sanitize_for_paste(&tempo);
+                clip.retime(&tempo, &tempo, start);
+                clip.length_ticks
+            }
+        };
+        start.checked_add(length).ok_or(timing_error)?;
         for copied in &entry.automation {
+            if copied
+                .lane
+                .points
+                .iter()
+                .any(|p| start.checked_add(p.tick).is_none())
+            {
+                return Err(timing_error);
+            }
             let Some(lane) = copied.target.destination(&mut project.tracks[index]) else {
                 return Err(if exact_drop {
                     "Copy needs matching send and plug-in lanes. Try the original track."
@@ -475,7 +524,6 @@ fn place_clips(
         plan.push((entry, index, start));
     }
     let mut pasted = Vec::with_capacity(clips.len());
-    let tempo = project.tempo_map();
     for (entry, index, start) in plan {
         for copied in &entry.automation {
             let lane = copied
@@ -488,20 +536,16 @@ fn place_clips(
                 lane.points[i].curve = point.curve;
             }
         }
-        let selected = match &entry.data {
-            CopiedClipData::Midi(source) => {
-                let mut clip = source.clone();
+        let selected = match entry.data {
+            CopiedClipData::Midi(mut clip) => {
                 clip.id = project.allocate_id();
-                clip.start_tick = start;
                 clip.reassign_note_ids(|| project.allocate_id());
                 let selected = SelectedClip::Midi(clip.id);
                 project.tracks[index].clips.push(clip);
                 selected
             }
-            CopiedClipData::Audio(source) => {
-                let mut clip = source.clone();
+            CopiedClipData::Audio(mut clip) => {
                 clip.id = project.allocate_id();
-                clip.retime(&tempo, &tempo, start);
                 let selected = SelectedClip::Audio(clip.id);
                 project.tracks[index].audio_clips.push(clip);
                 selected
@@ -691,11 +735,17 @@ pub(crate) fn paste_notes(
     else {
         return PastedNotes::default();
     };
-    let end = notes
-        .iter()
-        .map(|note| tick.saturating_add(note.end_tick()))
-        .max()
-        .unwrap_or(0);
+    // Reject an unplaceable phrase as a unit, before resizing the clip
+    // or allocating note IDs. Rounding a *valid* end to a bar may saturate.
+    let Some(end) = notes.iter().try_fold(0_u64, |max_end, note| {
+        let end = tick
+            .checked_add(note.start_tick)?
+            .checked_add(note.duration_ticks.max(1))?;
+        origin.checked_add(end)?;
+        Some(max_end.max(end))
+    }) else {
+        return PastedNotes::default();
+    };
     let mut extended_to = None;
     if end > length {
         let last = origin.saturating_add(end.saturating_sub(1));
@@ -831,6 +881,79 @@ mod tests {
             ],
             "looped lengths clamp to cycle * iteration cap on decode"
         );
+    }
+
+    #[test]
+    fn safe_paste_requires_the_whole_phrase_to_fit_before_growing_a_clip() {
+        let mut p = crate::empty_project();
+        let row = p.tracks[0].id;
+        let id = p.add_clip(row, "Phrase", 0, 960).unwrap();
+        p.add_note(row, id, 60, 100, 0, 120).unwrap();
+        p.add_note(row, id, 62, 100, 480, 120).unwrap();
+        let before = p.clone();
+        let notes = &before.clip(row, id).unwrap().notes;
+        let placed = paste_notes(&mut p, row, id, u64::MAX - 500, notes);
+        assert!(placed.ids.is_empty());
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn safe_paste_checks_the_whole_selection_before_placing_any_row() {
+        let mut project = crate::empty_project();
+        let track = project.tracks[0].id;
+        let id = project.add_clip(track, "Phrase", 0, 960).unwrap();
+        let Some(ClipboardItem::Clips(mut clips)) =
+            ClipboardItem::from_clips(&project, &[(track, SelectedClip::Midi(id))])
+        else {
+            panic!("expected MIDI clip");
+        };
+        clips.push(clips[0].clone());
+        clips[1].track_offset = daw_core::MAX_TRACKS;
+        let before = project.clone();
+        assert!(paste_clips(&mut project, track, 1920, &clips).is_err());
+        assert_eq!(project, before);
+        assert!(ClipboardItem::decode(&ClipboardItem::Clips(clips).encode()).is_none());
+    }
+
+    #[test]
+    fn safe_paste_applies_the_same_note_and_loop_rules_to_menu_and_system_paste() {
+        let mut project = crate::empty_project();
+        let track = project.tracks[0].id;
+        let id = project.add_clip(track, "Phrase", 0, 960).unwrap();
+        project.add_note(track, id, 60, 100, 0, 120).unwrap();
+        project.set_clip_looped(track, id, true);
+        let Some(ClipboardItem::Clips(mut clips)) =
+            ClipboardItem::from_clips(&project, &[(track, SelectedClip::Midi(id))])
+        else {
+            panic!("expected MIDI clip");
+        };
+        let CopiedClipData::Midi(source) = &mut clips[0].data else {
+            unreachable!()
+        };
+        // A clip from an older project one cycle over the current limit.
+        source.length_ticks = 960 * (MAX_LOOP_ITERATIONS_PER_CLIP + 1);
+        source.notes[0].velocity = 0;
+        source.notes[0].channel = Some(16);
+        source.notes[0].pitch = 128;
+        source.notes[0].duration_ticks = 0;
+        let item = ClipboardItem::Clips(clips);
+        let decoded = ClipboardItem::decode(&item.encode()).unwrap();
+        for entry in [item, decoded] {
+            let ClipboardItem::Clips(entries) = entry else {
+                unreachable!()
+            };
+            let placed = paste_clips(&mut project, track, 1920, &entries).unwrap();
+            let SelectedClip::Midi(new) = placed[0].1 else {
+                unreachable!()
+            };
+            let clip = project.clip(track, new).unwrap();
+            let note = clip.notes[0];
+            assert_eq!(
+                (note.pitch, note.velocity, note.channel, note.duration_ticks),
+                (127, 1, Some(15), 1)
+            );
+            assert_eq!(clip.length_ticks, 960 * MAX_LOOP_ITERATIONS_PER_CLIP);
+        }
     }
 
     #[test]

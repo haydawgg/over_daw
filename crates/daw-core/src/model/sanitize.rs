@@ -2,6 +2,15 @@
 
 use super::*;
 
+pub(super) fn finite32(value: &mut f32, fallback: f32) -> bool {
+    if !value.is_finite() {
+        *value = fallback;
+        true
+    } else {
+        false
+    }
+}
+
 impl Project {
     /// Sanitizes deserialized or imported project values into safe finite ranges, guarantees
     /// at least one track exists, and repairs any zero (`id == 0`) or duplicate entity IDs.
@@ -593,14 +602,6 @@ impl Project {
     /// recovery snapshot). Idempotent; safe to call before serializing.
     /// Returns how many non-finite floats were replaced.
     pub fn sanitize_floats_for_save(&mut self) -> usize {
-        fn finite32(value: &mut f32, fallback: f32) -> bool {
-            if !value.is_finite() {
-                *value = fallback;
-                true
-            } else {
-                false
-            }
-        }
         fn finite64(value: &mut f64, fallback: f64) -> bool {
             if !value.is_finite() {
                 *value = fallback;
@@ -619,6 +620,12 @@ impl Project {
         }
         fn sanitize_audio_clip(clip: &mut AudioClip) -> usize {
             let mut repaired = usize::from(finite64(&mut clip.offset_secs, 0.0));
+            // Do not invent a dropout at zero or erase any valid marker
+            // when a recording's gap endpoint is unknown.
+            clip.recording_gaps.retain(|&(start, end)| {
+                repaired += usize::from(!start.is_finite()) + usize::from(!end.is_finite());
+                start.is_finite() && end.is_finite()
+            });
             repaired += usize::from(finite32(&mut clip.gain, 1.0));
             repaired += usize::from(finite32(&mut clip.detune_cents, 0.0));
             clip.pitch_semitones = clip.pitch_semitones.clamp(-24, 24);
@@ -648,6 +655,9 @@ impl Project {
             repaired += finite64(&mut point.bpm, DEFAULT_BPM) as usize;
         }
         repaired += finite32(&mut self.master_volume, default_master_volume()) as usize;
+        for snapshot in self.mixes.iter_mut().flatten() {
+            repaired += snapshot.sanitize_floats_for_save();
+        }
         repaired += sanitize_lane(&mut self.master_volume_automation);
         for param in &mut self.master_param_automation {
             repaired += finite64(&mut param.min, 0.0) as usize;
@@ -816,6 +826,7 @@ impl RepairCounts {
 
 /// Replaces zero and duplicate entity IDs with fresh ones, in the order
 /// entities are visited, and counts the repairs.
+#[derive(Default)]
 struct IdRepairer {
     seen: HashSet<u64>,
     next_fresh: u64,
@@ -1118,6 +1129,26 @@ fn repair_notes(visible: &mut [MidiNote], hidden: &mut [MidiNote], ids: &mut IdR
             ids.repair(&mut note.id);
         }
         clamp_note(note);
+    }
+}
+
+impl Clip {
+    /// Apply the same channel, note, controller and take rules as a loaded
+    /// project. The caller still assigns fresh IDs in the destination.
+    pub fn sanitize_for_paste(&mut self) {
+        repair_midi_clip(self, &mut IdRepairer::default());
+    }
+}
+
+impl AudioClip {
+    /// Validate source windows, gaps and takes before retiming a copied clip.
+    pub fn sanitize_for_paste(&mut self, tempo: &TempoMap) {
+        repair_audio_clip(
+            self,
+            &mut IdRepairer::default(),
+            CURRENT_FORMAT_VERSION,
+            tempo,
+        );
     }
 }
 
