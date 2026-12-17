@@ -4299,3 +4299,78 @@ fn punch_commands_and_timing_lock_do_not_change_a_running_take() {
         crate::punch::both(480, 960)
     );
 }
+#[test]
+fn phrase_survives_filtered_note_after_stop() {
+    let mut app = DawApp::new();
+    app.project = Project::default();
+    for t in &mut app.project.tracks {
+        t.armed = false;
+    }
+    let a = app.project.add_track("Upper").unwrap();
+    let b = app.project.add_track("Lower").unwrap();
+    for (id, port) in [(a, "A"), (b, "B")] {
+        let t = app.project.track_mut(id).unwrap();
+        t.midi_input_port = Some(port.into());
+        t.midi_input_channel = Some(2);
+        t.armed = true;
+        t.monitor_input = true;
+    }
+    let ports = [(0, "A".into()), (1, "B".into())];
+    let tempo = app.project.tempo_map();
+    let send = |app: &mut DawApp, port, channel, event, ns| {
+        app.remember_played_midi(
+            event,
+            MidiSource::Hardware { port, channel },
+            ns,
+            &tempo,
+            &ports,
+        );
+    };
+    let on = LiveMidiEvent::NoteOn {
+        pitch: 62,
+        velocity: 105,
+    };
+    app.project.transport.playing = true;
+    send(&mut app, 0, 2, on, 1_000_000_000);
+    send(
+        &mut app,
+        0,
+        2,
+        LiveMidiEvent::NoteOff { pitch: 62 },
+        1_200_000_000,
+    );
+    assert!(app.retro.has_notes());
+    app.project.transport.playing = false;
+    send(&mut app, 0, 3, on, 1_300_000_000);
+    assert!(
+        app.retro.has_notes(),
+        "filtered note erased accepted phrase"
+    );
+}
+#[test]
+fn phrase_keeps_controller_lead_in_after_gap() {
+    let mut b = RetrospectiveMidiBuffer::default();
+    let on = LiveMidiEvent::NoteOn {
+        pitch: 62,
+        velocity: 105,
+    };
+    b.push(on, None, 0, None);
+    b.push(
+        LiveMidiEvent::NoteOff { pitch: 62 },
+        None,
+        200_000_000,
+        None,
+    );
+    b.push(
+        LiveMidiEvent::ControlChange { cc: 1, value: 20 },
+        None,
+        10_000_000_000,
+        None,
+    );
+    b.push(on, None, 10_100_000_000, None);
+    let phrase = b.phrase(3840);
+    assert_eq!(phrase.len(), 2);
+    assert_eq!(phrase[0].at_ns, 10_000_000_000);
+    b.push(on, None, 16_000_000_000, None);
+    assert_eq!(b.phrase(3840).len(), 3, "a held key spans the gap");
+}
