@@ -46,6 +46,7 @@ fn arrangement_viewport_frame_perf() {
     }
     for (name, tracks, repeats, zoom, first_tick) in [
         ("small-all-visible", 2, 4_u64, 30., 0_u64),
+        ("song-zoomed", 8, 64, 120., 100 * 3_840 + 1_760),
         ("dense-zoomed", 8, 512, 120., 800 * 3_840 + 1_760),
         ("dense-overview", 8, 512, 0.25, 0),
     ] {
