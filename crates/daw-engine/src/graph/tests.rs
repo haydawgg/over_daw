@@ -5890,11 +5890,12 @@ fn pdc_live_engine_matches_offline_rendering() {
     assert_eq!(live, offline);
 }
 
-/// The live path model and the off-thread `routing_plan` compiler are
-/// independent implementations of the same latency maths: they must
-/// agree on every node's output time and on the master arrival.
+/// Every node's output time follows the longest latent path into it. With
+/// a 37-frame plug-in on Nested, Inner and Return: Nested leaves at 37,
+/// Inner waits for it and adds its own (74), Return waits for Nested's
+/// send (37) and adds its own (74), and Outer and the master line up at 74.
 #[test]
-fn live_path_latencies_match_the_routing_plan_compiler() {
+fn live_path_latencies_follow_the_longest_latent_path() {
     use crate::clap_host::LoadedClapPlugin;
     let (mut project, dry) = unity_project();
     let nested = project.add_track("Nested").unwrap();
@@ -5934,40 +5935,19 @@ fn live_path_latencies_match_the_routing_plan_compiler() {
     let mut buf = vec![0.0; 256];
     engine.render_interleaved_f32(&mut buf, 2);
     let paths = engine.mixer.path_latencies();
-    let slots: Vec<(u64, u16)> = engine
-        .mixer
-        .channels
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.in_use)
-        .map(|(idx, c)| (c.track_id, idx as u16))
-        .collect();
-    let latencies: Vec<(u64, u32)> = project
-        .tracks
-        .iter()
-        .map(|t| {
-            let (instrument, effects) = engine.mixer.clap_rack.track_latencies(t.id);
-            let own = if t.is_group() || t.is_return() {
-                effects
-            } else {
-                instrument + effects
-            };
-            (t.id, own as u32)
-        })
-        .collect();
-    let plan = crate::routing_plan::compile_routing_plan(
-        &crate::routing_plan::routing_inputs_from_project(&project, &slots, &latencies),
-    );
-    assert_eq!(plan.master_arrival_frames, paths.master);
-    assert_eq!(paths.master, 74);
-    for step in plan.steps.iter() {
-        let idx = usize::from(step.track_slot);
-        assert_eq!(
-            step.out_latency_frames, paths.out_time[idx],
-            "out time of track {}",
-            step.track_id
-        );
+    let out_time = |track: u64| {
+        let slot = engine
+            .mixer
+            .channels
+            .iter()
+            .position(|c| c.in_use && c.track_id == track)
+            .unwrap();
+        paths.out_time[slot]
+    };
+    for (track, expected) in [(dry, 0), (nested, 37), (inner, 74), (ret, 74), (outer, 74)] {
+        assert_eq!(out_time(track), expected, "out time of track {track}");
     }
+    assert_eq!(paths.master, 74);
     drop(engine);
     drop(loaded);
 }
