@@ -260,6 +260,83 @@ fn key_stroke(key: egui::Key) -> Vec<egui::Event> {
         .to_vec()
 }
 
+fn unavailable_audio_setup() -> Window {
+    let mut w = Window::new(480., 270.);
+    w.app.audio.setup_complete = false;
+    // Fail before any system audio or MIDI call, even on a machine with a
+    // working device. This also exercises a long backend error.
+    w.app.audio.requested_output.backend = Some("Disconnected audio interface".into());
+    w.app.layout.show_audio_settings = true;
+    w.settle();
+    w
+}
+
+#[test]
+fn offline_setup_keeps_recovery_actions_visible_at_high_zoom() {
+    let mut window = unavailable_audio_setup();
+    let before = window.app.current_settings();
+    // 960x540 at 200% and 250%, including a resize back down from desktop.
+    for (w, h) in [(480., 270.), (1280., 800.), (384., 216.), (320., 180.)] {
+        window.screen.set_width(w);
+        window.screen.set_height(h);
+        window.settle();
+        let mut previous_right = 0.;
+        for action in ["Continue", "Cancel", "Work offline", "Reconnect"] {
+            let rect = window.find(action);
+            assert!(
+                window.screen.contains_rect(rect) && rect.left() >= previous_right,
+                "{action} at {w}×{h}: {rect:?}"
+            );
+            previous_right = rect.right();
+        }
+    }
+    let cancel = window.find("Cancel");
+    window.click_at(cancel.center());
+    assert!(!window.app.layout.show_audio_settings);
+    assert_eq!(window.app.current_settings(), before);
+}
+
+#[test]
+fn offline_setup_keeps_keyboard_focus_after_failed_continue() {
+    let mut window = unavailable_audio_setup();
+    let before = window.app.current_settings();
+    assert_eq!(window.focused_label.as_deref(), Some("Continue"));
+    window.step(key_stroke(egui::Key::Enter));
+    window.step(vec![]);
+    assert!(window.app.layout.show_audio_settings);
+    assert!(!window.app.audio.setup_complete);
+    assert!(window.app.audio.host.is_none());
+    for action in ["Cancel", "Work offline", "Reconnect"] {
+        window.step(key_stroke(egui::Key::Tab));
+        window.step(vec![]);
+        assert_eq!(window.focused_label.as_deref(), Some(action));
+    }
+    window.step(key_stroke(egui::Key::Escape));
+    assert!(!window.app.layout.show_audio_settings);
+    assert_eq!(before, window.app.current_settings());
+}
+
+#[test]
+fn offline_setup_can_stage_system_output_without_restarting_audio() {
+    let mut window = unavailable_audio_setup();
+    let before = window.app.current_settings();
+    let reset = window.find("Use system output");
+    assert!(window.screen.contains_rect(reset));
+    window.click_at(reset.center());
+    window.settle();
+    assert!(window.app.layout.show_audio_settings);
+    assert!(window.app.audio.host.is_none());
+    assert_eq!(window.app.current_settings(), before);
+    assert!(
+        !window
+            .nodes
+            .iter()
+            .any(|(name, _, _)| name == "Use system output")
+    );
+    window.click_at(window.find("Cancel").center());
+    assert_eq!(window.app.current_settings(), before);
+}
+
 #[test]
 fn palette_keeps_the_keyboard_target_visible_after_resize_and_runs_it_once() {
     let mut window = Window::new(1280., 800.);
