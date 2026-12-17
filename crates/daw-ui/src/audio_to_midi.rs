@@ -417,6 +417,23 @@ fn retire_job(job: AudioToMidiJob) {
     }
 }
 
+// Stop clears the live session before the audio worker returns. The pending
+// batch still needs the original tracks for both its WAVs and its MIDI.
+fn import_blocker(
+    replace: bool,
+    recording: &crate::recording::RecordingState,
+) -> Option<&'static str> {
+    if !replace {
+        None
+    } else if recording.is_finalizing() {
+        Some("Wait for the recording to finish saving before replacing tracks")
+    } else if recording.session.is_some() || !recording.unsaved_takes.is_empty() {
+        Some("Finish or discard the current recording before replacing tracks")
+    } else {
+        None
+    }
+}
+
 fn is_unmodified_starter_project(app: &DawApp) -> bool {
     app.doc.path.is_none()
         && !app.doc.dirty
@@ -565,16 +582,9 @@ impl DawApp {
     }
 
     fn commit_reviewed_import(&mut self, ui_time: f64) {
-        // Replacing every track would strand a live recording and any
-        // parked (unsaved) takes, whose retry would target dead tracks.
-        if self.audio_to_midi.replace_existing
-            && (self.recording.session.is_some() || !self.recording.unsaved_takes.is_empty())
+        if let Some(message) = import_blocker(self.audio_to_midi.replace_existing, &self.recording)
         {
-            self.set_status(
-                "Finish or discard the current recording before replacing tracks",
-                true,
-                ui_time,
-            );
+            self.set_status(message, true, ui_time);
             return;
         }
         self.flush_midi_learn_gesture();
@@ -1344,12 +1354,16 @@ impl DawApp {
                     ui.add_space(6.0);
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
+                let blocker = import_blocker(self.audio_to_midi.replace_existing, &self.recording);
+                if let Some(message) = blocker {
+                    ui.label(message);
+                }
                 ui.add_space(10.0);
                 crate::theme::footer(ui, |ui| {
                     use crate::theme::{Button, Kind};
-                    let any_enabled = review.enabled.iter().any(|&on| on);
+                    let can_add = blocker.is_none() && review.enabled.iter().any(|&on| on);
                     if ui
-                        .add_enabled(any_enabled, Button::primary("Add to Project").min_width(110.0))
+                        .add_enabled(can_add, Button::primary("Add to Project").min_width(110.0))
                         .clicked()
                     {
                         apply_clicked = true;
@@ -1847,14 +1861,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn import_larger_than_the_free_track_slots_is_refused_whole() {
-        let mut app = DawApp::new();
-        while app.project.add_track("Filler").is_some() {}
-        let tracks_before = app.project.tracks.len();
-        let mut result = empty_result();
-        result.duration_secs = 2.0;
-        let stem = daw_transcribe::StemTranscription {
+    fn bass_stem() -> daw_transcribe::StemTranscription {
+        daw_transcribe::StemTranscription {
             kind: MidiStemKind::Bass,
             name: "Bass".to_owned(),
             role: InstrumentRole::classify(MidiStemKind::Bass, &Default::default()),
@@ -1865,7 +1873,76 @@ mod tests {
             control_events: Vec::new(),
             audio_stem_path: None,
             extracted_drum_kit: None,
-        };
+        }
+    }
+
+    fn import_during_finalization(replace: bool) {
+        use crate::recording::tests::{stop_mixed_take, wait_for_recording};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = DawApp::new();
+        app.doc.path = Some(dir.path().join("Song.overdaw.json"));
+        let keys = app.project.tracks[0].id;
+        let mic = app.project.add_track("Mic").unwrap();
+        let mut result = empty_result();
+        result.duration_secs = 2.0;
+        result.stems = vec![bass_stem()];
+        app.audio_to_midi.replace_existing = replace;
+        app.audio_to_midi.review = Some(PendingReview {
+            choices: vec![InstrumentChoice::BuiltIn(result.stems[0].role)],
+            enabled: vec![true],
+            result,
+            _staging: None,
+        });
+
+        stop_mixed_take(&mut app, keys, mic);
+        app.commit_reviewed_import(0.1);
+        if replace {
+            assert!(app.audio_to_midi.review.is_some(), "review kept for retry");
+            assert_eq!(app.undo.history.undo_len(), 0);
+            assert_eq!(app.project.tracks.len(), 2);
+        } else {
+            assert!(app.audio_to_midi.review.is_none(), "append committed");
+            assert_eq!(app.project.tracks.len(), 3);
+        }
+        wait_for_recording(&mut app);
+        assert!(app.recording.unsaved_takes.is_empty());
+        assert_eq!(app.project.track(keys).unwrap().clips[0].notes[0].pitch, 60);
+        assert_eq!(app.project.track(mic).unwrap().audio_clips.len(), 1);
+
+        if replace {
+            // An explicit retry can now replace tracks. Undo must restore
+            // the landed take, not the pre-recording project.
+            let recorded = app.project.clone();
+            app.commit_reviewed_import(0.2);
+            assert!(app.audio_to_midi.review.is_none());
+            assert_eq!(app.project.tracks.len(), 1);
+            app.perform_undo(0.3);
+            assert!(!crate::projects_differ_ignoring_runtime(
+                &app.project,
+                &recorded
+            ));
+        }
+    }
+
+    #[test]
+    fn replace_waits_for_finalizing_mixed_take_and_keeps_review() {
+        import_during_finalization(true);
+    }
+
+    #[test]
+    fn append_preserves_finalizing_mixed_take() {
+        import_during_finalization(false);
+    }
+
+    #[test]
+    fn import_larger_than_the_free_track_slots_is_refused_whole() {
+        let mut app = DawApp::new();
+        while app.project.add_track("Filler").is_some() {}
+        let tracks_before = app.project.tracks.len();
+        let mut result = empty_result();
+        result.duration_secs = 2.0;
+        let stem = bass_stem();
         result.stems = vec![stem.clone(), stem];
         app.audio_to_midi.replace_existing = false;
         app.audio_to_midi.review = Some(PendingReview {
