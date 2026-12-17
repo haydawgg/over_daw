@@ -323,11 +323,9 @@ impl AudioEngine {
                 } else {
                     (d0_l, d0_r)
                 };
+                // Out 1/2 shares the main speakers, not the master bus.
+                // Direct audio and test tones belong only in the monitor peak.
                 let (l, r) = (master_l + d0_l, master_r + d0_r);
-                if direct_active {
-                    peak_left = peak_left.max(d0_l.abs());
-                    peak_right = peak_right.max(d0_r.abs());
-                }
                 let (l, r) = if self.output_soft_clip && !self.mixer.stem_taps_active() {
                     (soft_clip(l), soft_clip(r))
                 } else {

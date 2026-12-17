@@ -6479,6 +6479,14 @@ fn direct_hardware_outputs_hit_their_pair_and_bypass_master() {
             peaks[usize::from(pair)] > 0.001,
             "pair {pair} must carry the direct track: {peaks:?}"
         );
+        let snap = io.telemetry.read_and_reset_peaks();
+        let (left, right) = snap.track_peak(track);
+        assert!(left.max(right) > 0.001, "the direct track still meters");
+        assert_eq!(
+            (snap.peak_left, snap.peak_right),
+            (0.0, 0.0),
+            "pair {pair} bypasses the silent master"
+        );
         for (index, &peak) in peaks.iter().enumerate() {
             if index != usize::from(pair) {
                 assert!(
@@ -6488,6 +6496,27 @@ fn direct_hardware_outputs_hit_their_pair_and_bypass_master() {
             }
         }
     }
+}
+
+#[test]
+fn output_test_tone_stays_off_master_with_a_direct_route() {
+    let mut project = Project::demo_4bar();
+    // Out 3/4 is configured but idle. Audition Out 1/2 with transport stopped.
+    assert!(project.set_hardware_output(project.tracks[0].id, Some(1)));
+    let (mut engine, mut io) = AudioEngine::from_project(48_000, &project);
+    io.cmd_tx.push(Command::SetOutputTestTone(Some(0))).unwrap();
+    let mut output = [0.0_f32; 512 * 4];
+    assert_no_alloc(|| engine.render_interleaved_f32(&mut output, 4));
+    let peak = output
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|f| f[0].abs())
+        .fold(0.0, f32::max);
+    assert!(peak > 0.1);
+    assert_eq!(io.telemetry.monitor_peak(), peak);
+    let snap = io.telemetry.read_and_reset_peaks();
+    assert_eq!((snap.peak_left, snap.peak_right), (0.0, 0.0));
 }
 
 #[test]
