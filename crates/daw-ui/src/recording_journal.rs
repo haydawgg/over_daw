@@ -1310,7 +1310,13 @@ fn recover_manifested_take(
 }
 
 fn has_recovery_manifest(path: &Path) -> bool {
-    if read_manifest(&manifest_path_for(path)).is_some() {
+    // A directory can block initial publication without ever containing
+    // placement. A file with unreadable metadata must be retried instead.
+    let may_have_placement = |sidecar: &Path| match std::fs::metadata(sidecar) {
+        Ok(meta) => !meta.is_dir(),
+        Err(err) => err.kind() != io::ErrorKind::NotFound,
+    };
+    if may_have_placement(&manifest_path_for(path)) {
         return true;
     }
     // For a rolled WAV, placement belongs to the first part. If recovery
@@ -1326,8 +1332,11 @@ fn has_recovery_manifest(path: &Path) -> bool {
         return false;
     }
     let first = path.with_file_name(format!("{stem}.wav"));
-    read_manifest(&manifest_path_for(&first))
-        .is_some_and(|manifest| manifest.parts.iter().any(|part| part == path))
+    let sidecar = manifest_path_for(&first);
+    read_manifest(&sidecar).map_or_else(
+        || may_have_placement(&sidecar),
+        |manifest| manifest.parts.iter().any(|part| part == path),
+    )
 }
 
 fn recover_orphans_inner(
@@ -1774,6 +1783,29 @@ mod tests {
         };
         write_manifest(&source, &record).unwrap();
         (source, record)
+    }
+
+    #[test]
+    fn inaccessible_placement_defers_raw_recovery_including_rolled_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal");
+        let recovered = dir.path().join("recovered");
+        let (source, mut record) = prepared_take_fixture(dir.path());
+        let second = journal_part_path(&source, 2);
+        std::fs::copy(&source, &second).unwrap();
+        record.parts.push(second.clone());
+        // Simulate a temporarily undecodable sidecar without relying on OS permissions.
+        let sidecar = manifest_path_for(&source);
+        std::fs::write(&sidecar, b"{").unwrap();
+        assert!(recover_orphans(&journal, &recovered).is_empty());
+        assert!(source.exists() && second.exists());
+
+        write_manifest(&source, &record).unwrap();
+        let found = recover_orphans(&journal, &recovered);
+        assert_eq!(found.len(), 1);
+        let placement = read_manifest(&manifest_path_for(&found[0])).unwrap();
+        assert_eq!(placement.start_tick, record.start_tick);
+        assert_eq!(placement.track_id, record.track_id);
     }
 
     #[test]
