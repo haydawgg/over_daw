@@ -87,32 +87,69 @@ impl Events {
         }
     }
 
+    fn has_ordinary_room(&self) -> bool {
+        self.len < MAX_EVENTS && self.ordinary < MAX_EVENTS - RELEASE_RESERVE
+    }
+
+    fn manual_edit(event: &IsolationEvent) -> bool {
+        event.kind == EVENT_PARAM && event.b != 0
+    }
+
+    // Only scan on overload. Coalesce the same knob first, then prefer a
+    // hand edit to pressure or automation. Do not steal notes or releases.
+    fn edit_victim(&self, id: u32) -> Option<usize> {
+        let items = self.as_slice();
+        items
+            .iter()
+            .rposition(|e| e.kind == EVENT_PARAM && e.a == id)
+            .or_else(|| {
+                items.iter().rposition(|e| {
+                    matches!(
+                        e.kind,
+                        EVENT_CHANNEL_PRESSURE | EVENT_POLY_PRESSURE | EVENT_PARAM_MOD
+                    ) || (e.kind == EVENT_PARAM && e.b == 0)
+                })
+            })
+    }
+
+    /// Check before publishing an edit sequence. No other producer can
+    /// modify the mirror between this check and the following push.
+    pub(crate) fn accepts_param(&self, id: u32, manual: bool) -> bool {
+        !self.reset_only && (self.has_ordinary_room() || manual && self.edit_victim(id).is_some())
+    }
+
     /// Return the number of input events discarded by this insertion.
     pub(crate) fn push(&mut self, event: IsolationEvent) -> u64 {
-        let release = Self::is_release(&event);
-        if self.reset_only || (!release && self.ordinary == MAX_EVENTS - RELEASE_RESERVE) {
+        if self.reset_only {
             return 1;
         }
+        let release = Self::is_release(&event);
         let mut discarded = 0;
-        if self.len == MAX_EVENTS {
-            if !release {
+        if self.len == MAX_EVENTS || (!release && !self.has_ordinary_room()) {
+            let victim = if release {
+                let items = self.as_slice();
+                items
+                    .iter()
+                    .rposition(|e| !Self::is_release(e) && !Self::manual_edit(e))
+                    .or_else(|| items.iter().position(Self::manual_edit))
+            } else if Self::manual_edit(&event) {
+                self.edit_victim(event.a)
+            } else {
                 return 1;
-            }
-            if let Some(index) = self
-                .items
-                .iter()
-                .rposition(|event| !Self::is_release(event))
-            {
+            };
+            if let Some(index) = victim {
                 self.items.copy_within(index + 1..self.len, index);
                 self.len -= 1;
                 self.ordinary -= 1;
                 discarded = 1;
-            } else {
+            } else if release {
                 // Replace an unrepresentable release burst with a global reset.
                 let discarded = self.user_count() + 1;
                 self.set_reset();
                 self.reset_only = true;
                 return discarded;
+            } else {
+                return 1;
             }
         }
         let mut index = self.len;
@@ -349,6 +386,11 @@ pub(crate) fn advance_transport(mut t: TransportEvent, frames: usize, rate: u32)
 }
 
 impl IsolatedClient {
+    // A previous callback may already have filled the current quantum.
+    pub(crate) fn accepts_param(&self, id: u32, manual: bool) -> bool {
+        self.capture.events.accepts_param(id, manual)
+    }
+
     pub(crate) fn worker(&self) -> thread::Thread {
         self.host.thread().clone()
     }

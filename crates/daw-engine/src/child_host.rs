@@ -365,6 +365,10 @@ pub struct IsolatedBackend {
 }
 
 impl IsolatedBackend {
+    pub(crate) fn accepts_param(&self, id: u32, manual: bool) -> bool {
+        self.client.accepts_param(id, manual)
+    }
+
     /// The child may still be waiting for a full quantum. Never save an
     /// older value while a user edit is in transit.
     pub(crate) fn begin_edit(&self) -> u32 {
