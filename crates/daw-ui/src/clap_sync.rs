@@ -724,6 +724,26 @@ impl DawApp {
             {
                 continue;
             }
+            // A reused slot is not necessarily the same device. If the
+            // replacement cannot mount now, only a provisional isolation
+            // switch may keep processing through the previous node.
+            let mut retire_previous = || {
+                if self.clap.mounted.remove(&key).is_some() {
+                    send(ClapTrackCommand::SetNode {
+                        track_id,
+                        role,
+                        node: None,
+                    });
+                }
+            };
+            let mut defer_mount = || {
+                if let Some(request) = switching {
+                    self.device_chain.pending_isolation.insert(key, request);
+                } else {
+                    retire_previous();
+                }
+            };
+
             // Third-party plug-ins pass a one-time safety check in a worker
             // process before their first live mount (Plan 7.4 phase A).
             if crate::plugin_probe::needs_probe(&cfg.bundle_path)
@@ -747,9 +767,7 @@ impl DawApp {
                             },
                         );
                         self.clap.probe_held.insert(key, (probe_key, None));
-                        if let Some(request) = switching {
-                            self.device_chain.pending_isolation.insert(key, request);
-                        }
+                        defer_mount();
                         continue;
                     }
                     Gate::Blocked(message) => {
@@ -768,22 +786,14 @@ impl DawApp {
                         }
                         first_err.get_or_insert_with(|| format!("{name} {message}"));
                         self.clap.probe_held.insert(key, (probe_key, Some(message)));
-                        if self.clap.mounted.remove(&key).is_some() {
-                            send(ClapTrackCommand::SetNode {
-                                track_id,
-                                role,
-                                node: None,
-                            });
-                        }
+                        retire_previous();
                         continue;
                     }
                 }
             }
             if !budget.allow(std::time::Instant::now()) {
                 self.clap.mount_backlog = true;
-                if let Some(request) = switching {
-                    self.device_chain.pending_isolation.insert(key, request);
-                }
+                defer_mount();
                 continue;
             }
             let expanded = match daw_engine::sample_refs::expand_for_plugin_reporting(
@@ -853,13 +863,7 @@ impl DawApp {
                             .failed_mounts
                             .insert(key, (cfg.bundle_path.clone(), cfg.plugin_id.clone()));
                         first_err.get_or_insert_with(|| format!("{msg}; plug-in not mounted"));
-                        if self.clap.mounted.remove(&key).is_some() {
-                            send(ClapTrackCommand::SetNode {
-                                track_id,
-                                role,
-                                node: None,
-                            });
-                        }
+                        retire_previous();
                         continue;
                     }
                     let instance_id = loaded.instance_id();
@@ -911,13 +915,7 @@ impl DawApp {
                     if !daw_engine::clap_host::bundle_path_loads_here(&cfg.bundle_path) {
                         foreign_path_failed = true;
                     }
-                    if self.clap.mounted.remove(&key).is_some() {
-                        send(ClapTrackCommand::SetNode {
-                            track_id,
-                            role,
-                            node: None,
-                        });
-                    }
+                    retire_previous();
                 }
             }
         }
@@ -1236,6 +1234,48 @@ mod tests {
         let slot = (track_id, ClapPluginRole::Effect(0));
         assert_eq!(engine.is_clap_node_isolated(slot.0, slot.1), isolated);
         (app, engine, slot)
+    }
+
+    #[test]
+    fn committed_replacements_retire_the_old_node_while_checks_are_pending() {
+        use crate::plugin_probe::{PluginProbes, probe_key};
+
+        for require_isolation in [false, true] {
+            let (mut app, mut engine, slot) = setup_delay_app(false);
+            let original = app.clap.mounted[&slot].instance_id;
+            let original_config = app.clap.mounted[&slot].config.clone();
+            let bundle = tempfile::NamedTempFile::new().unwrap();
+            let path = bundle.path().to_str().unwrap();
+            let cfg =
+                crate::clap_ui::project_plugin_slot_mut(&mut app.project, slot.0, slot.1).unwrap();
+            cfg.bundle_path = path.to_owned();
+            if require_isolation {
+                // Explicit session state, not the provisional "Isolated" button.
+                app.clap.mounted.get_mut(&slot).unwrap().config.bundle_path = path.to_owned();
+                cfg.isolated = true;
+            } else {
+                cfg.plugin_id = "replacement-effect".to_owned();
+            }
+            let probe = format!(
+                "{}|isolated={require_isolation}",
+                probe_key(path, &cfg.plugin_id).unwrap()
+            );
+            app.clap.probes = PluginProbes::default();
+            let _pending = app.clap.probes.begin_test_probe(probe.clone());
+            app.sync_clap_plugins_at_rate(48_000, None, false);
+            assert_eq!(app.clap.probe_held.get(&slot), Some(&(probe, None)));
+            assert!(!app.clap.mounted.contains_key(&slot));
+            pump_engine(&mut engine);
+            app.drain_clap_garbage();
+            assert!(!app.clap.instances.contains_key(&original));
+
+            // Undo can remount the original even before the other check finishes.
+            app.project.tracks[0].clap_effects[0] = original_config;
+            app.sync_clap_plugins_at_rate(48_000, None, false);
+            pump_engine(&mut engine);
+            assert!(!app.clap.probe_held.contains_key(&slot));
+            assert_ne!(app.clap.mounted[&slot].instance_id, original);
+        }
     }
 
     #[test]
