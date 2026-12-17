@@ -607,6 +607,10 @@ pub struct AudioEngine {
     output_test: Option<output_test::OutputTestTone>,
     /// Plug-in node swaps applied per callback (see `drain_clap_commands`).
     clap_swaps_per_callback: usize,
+    /// Total CLAP commands, core commands and MIDI events processed per call.
+    clap_commands_per_callback: usize,
+    command_budget: usize,
+    midi_event_budget: usize,
     gain_smooth_coeff: f32,
     scratch_left: Vec<f32>,
     scratch_right: Vec<f32>,

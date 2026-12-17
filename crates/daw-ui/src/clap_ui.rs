@@ -139,6 +139,10 @@ impl DawApp {
             .filter(|t| t.id != track_id && !t.is_return())
             .map(|t| (t.id, t.name.clone()))
             .collect();
+        // Capture live insert states before draining `clap_effects` into the
+        // local slot model: otherwise the project track appears empty and a
+        // same-frame Replace/Remove snapshots the stale pre-drain blob.
+        self.snapshot_clap_states_into_project();
         let Some(track) = self.project.track_mut(track_id) else {
             return false;
         };

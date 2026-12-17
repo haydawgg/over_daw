@@ -431,11 +431,19 @@ impl AudioEngine {
                 if let Some(frames) = delay.growth_request(*max) {
                     // Round up so small latency changes don't re-grow.
                     let frames = frames.next_power_of_two().min(*max);
-                    let _ = self.delay_grow_tx.push(DelayGrowRequest {
-                        slot: slot as u16,
-                        line: line as u8,
-                        frames: frames as u32,
-                    });
+                    if self
+                        .delay_grow_tx
+                        .push(DelayGrowRequest {
+                            slot: slot as u16,
+                            line: line as u8,
+                            frames: frames as u32,
+                        })
+                        .is_err()
+                    {
+                        // Ring full: let the same request retry next callback.
+                        delay.cancel_growth_request();
+                        return true;
+                    }
                     if self.delay_grow_tx.is_full() {
                         return true;
                     }

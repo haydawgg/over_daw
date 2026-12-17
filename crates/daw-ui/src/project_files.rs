@@ -1078,6 +1078,7 @@ impl DawApp {
         self.timeline.reset_project_state();
         self.studio.last_takes.clear();
         self.mixer = Default::default();
+        self.submix_prompt = None;
         self.doc.path = path;
         self.doc.saved = (!dirty).then(|| self.project.clone());
         self.doc.dirty = dirty;
@@ -1147,12 +1148,13 @@ impl DawApp {
         ui_time: f64,
     ) {
         // A cache hit is also a new choice and must supersede any in-flight decode.
-        self.media_loader.cancel_sampler_load(track_id, role);
+        let target = crate::media::SampleTarget::Sampler(track_id, role);
+        self.media_loader.cancel_sample_load(target);
         if let Some(decoded) = self.audio_cache.get_cached(&path).cloned() {
             self.apply_sampler_sample(track_id, role, &path, &decoded, ui_time);
         } else if self
             .media_loader
-            .request_sampler(&self.project, track_id, role, path.clone())
+            .request_sample(&self.project, target, path.clone())
         {
             self.set_status(
                 format!("Loading sample {}…", media_name(&path)),
@@ -1853,7 +1855,14 @@ impl DawApp {
                 .map(|file| file.path().to_path_buf())
                 .collect()
         });
-        if self.files.pending_action.is_some() {
+        if self.files.pending_action.is_some()
+            || self.files.modal_open()
+            || crate::modal_focus::modal_surface_open(self, ctx)
+            || self.audio_to_midi.open
+            || self.palette.is_open()
+        {
+            // A drop behind a blocking picker/recovery/guard/export surface
+            // must never replace or edit the project out from under it.
             return;
         }
         if let Some(path) = paths.iter().find(|path| extension_is(path, &["json"])) {

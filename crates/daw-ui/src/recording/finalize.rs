@@ -19,8 +19,10 @@ impl RecordingState {
             .extract_if(.., |(path, _)| referenced.contains(path.as_path()))
         {
             let manifest = manifest_path_for(&journal.path);
-            let _ = std::fs::remove_file(manifest);
+            // Leave the association with persisted media available until its
+            // redundant journal parts have been retired, not the other way around.
             journal.remove();
+            let _ = std::fs::remove_file(manifest);
         }
     }
 }

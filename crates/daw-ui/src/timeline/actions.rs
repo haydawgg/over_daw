@@ -597,6 +597,23 @@ impl Id {
 }
 
 impl TimelineView {
+    fn command_group<'a>(&'a self, primary: &'a Option<ClipRef>) -> &'a [ClipRef] {
+        if primary.is_some_and(|c| self.selection.contains(&c)) {
+            &self.selection
+        } else {
+            primary.as_slice()
+        }
+    }
+
+    pub(crate) fn loop_repeat_count(
+        &self,
+        project: &Project,
+        primary: Option<ClipRef>,
+    ) -> Result<u64, &'static str> {
+        let primary = primary.filter(|&(t, c)| c.bounds(project, t).is_some());
+        repeat::Plan::loop_selection(project, self.command_group(&primary))
+    }
+
     pub(crate) fn command_enabled(
         &self,
         id: Id,
@@ -609,11 +626,7 @@ impl TimelineView {
         let primary = track
             .zip(clip)
             .filter(|&(t, c)| c.bounds(project, t).is_some());
-        let group = if primary.is_some_and(|c| self.selection.contains(&c)) {
-            self.selection.as_slice()
-        } else {
-            primary.as_slice()
-        };
+        let group = self.command_group(&primary);
         match id {
             Id::RenameTrack | Id::SaveTrackTemplate => {
                 track.is_some_and(|t| project.track(t).is_some())
@@ -643,7 +656,7 @@ impl TimelineView {
             Id::InsertSilence | Id::DeleteTime | Id::DuplicateTime => {
                 project.transport.loop_region.enabled && project.transport.loop_region.is_valid()
             }
-            Id::RepeatToLoopEnd => repeat::Plan::loop_selection(project, group).is_ok(),
+            Id::RepeatToLoopEnd => self.loop_repeat_count(project, primary).is_ok(),
             Id::Join => joinable_midi_clips(group).is_some(),
             Id::Rename => track.is_some(),
             Id::LoopClip | Id::EditClip => group.len() == 1,

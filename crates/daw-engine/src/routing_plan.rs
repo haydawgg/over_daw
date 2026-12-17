@@ -272,6 +272,9 @@ pub fn compile_routing_plan(nodes: &[TrackRoutingInput]) -> RoutingPlan {
     let mut arrival = [0_u32; MAX_TRACKS];
     let mut out_lat = [0_u32; MAX_TRACKS];
     let mut latency_capped = false;
+    // Match the live mixer's per-chain cap: a single node/chain longer than
+    // MAX_CHAIN_LATENCY clamps to that budget and reports capped.
+    let max_chain_latency = MAX_COMPENSATION_DELAY / 2;
     for &u in &order {
         let mut max_in = 0_u32;
         for &pred in &hard_in[u] {
@@ -280,13 +283,22 @@ pub fn compile_routing_plan(nodes: &[TrackRoutingInput]) -> RoutingPlan {
             }
         }
         arrival[u] = max_in;
-        out_lat[u] = max_in.saturating_add(nodes[u].own_latency_frames);
+        let mut own = nodes[u].own_latency_frames;
+        if own > max_chain_latency {
+            own = max_chain_latency;
+            latency_capped = true;
+        }
+        out_lat[u] = max_in.saturating_add(own);
     }
     let mut master_arrival = 0_u32;
     for &u in &order {
         if nodes[u].hardware_output.is_some() || nodes[u].output_bus.and_then(find_idx).is_none() {
             master_arrival = master_arrival.max(out_lat[u]);
         }
+    }
+    if master_arrival > MAX_COMPENSATION_DELAY {
+        master_arrival = MAX_COMPENSATION_DELAY;
+        latency_capped = true;
     }
     let mut clamp_delay = |raw: u32| -> u32 {
         if raw > MAX_COMPENSATION_DELAY {
@@ -475,14 +487,25 @@ mod tests {
         let t2 = node(2, 1, TrackKind::Instrument, None, 0);
         let g = node(3, 2, TrackKind::Group, None, 70_000);
         let plan = compile_routing_plan(&[t1, t2, g]);
-        assert_eq!(plan.master_arrival_frames, 70_000);
-        assert_eq!(step(&plan, 2).output_delay_frames, MAX_COMPENSATION_DELAY);
+        // The live mixer clamps a single over-long chain to MAX_CHAIN_LATENCY
+        // (half of MAX_PATH_LATENCY); the compiler must report the same.
+        assert_eq!(plan.master_arrival_frames, MAX_COMPENSATION_DELAY / 2);
+        assert_eq!(
+            step(&plan, 2).output_delay_frames,
+            MAX_COMPENSATION_DELAY / 2
+        );
         assert!(plan.latency_capped);
 
-        // Fully serial latent chain needs no compensation at all.
+        // Fully serial latent chain needs no compensation, but an over-cap
+        // chain still flags `latency_capped` just like the live mixer.
         let t1 = node(1, 0, TrackKind::Instrument, Some(2), 0);
         let g = node(2, 1, TrackKind::Group, None, 40_000);
         let plan = compile_routing_plan(&[t1, g]);
+        assert!(plan.latency_capped);
+        assert_eq!(step(&plan, 2).output_delay_frames, 0);
+        let ok = node(1, 0, TrackKind::Instrument, Some(2), 0);
+        let g = node(2, 1, TrackKind::Group, None, 1_000);
+        let plan = compile_routing_plan(&[ok, g]);
         assert!(!plan.latency_capped);
         assert_eq!(step(&plan, 2).output_delay_frames, 0);
     }

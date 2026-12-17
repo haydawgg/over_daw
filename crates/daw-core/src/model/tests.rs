@@ -32,6 +32,38 @@ fn audio_duration_stays_fixed_across_tempo_edits_and_moves() {
     );
 }
 
+#[test]
+fn moved_audio_length_matches_placement_across_a_tempo_boundary() {
+    let mut p = Project::demo_4bar();
+    let track = p.tracks[0].id;
+    let id = p.add_audio_clip(track, "Mic", "mic.wav", 0, 1200).unwrap();
+    let clip = p.audio_clip_mut(track, id).unwrap();
+    let map = TempoMap::new(
+        120.,
+        &[TempoPoint {
+            tick: 2400,
+            bpm: 60.,
+        }],
+    );
+    // Some starts cross the marker mid-window. Include fractional numbers
+    // of cycles, clips with no stored window and the Follow Tempo bypass.
+    for cycle in [None, Some(480)] {
+        clip.looped = cycle.is_some();
+        clip.loop_length_ticks = cycle;
+        for source_secs in [None, Some(0.35)] {
+            clip.source_window_secs = source_secs;
+            for follows in [false, true] {
+                clip.follow_tempo = follows;
+                for start in [0, 1199, 1200, 1999, 2400, 4097] {
+                    let mut placed = clip.clone();
+                    placed.retime(&map, &map, start);
+                    assert_eq!(clip.moved_length_ticks(&map, start), placed.length_ticks);
+                }
+            }
+        }
+    }
+}
+
 fn trim_fixture() -> Clip {
     let note = |id, pitch, start_tick, duration_ticks| MidiNote {
         id,
@@ -395,6 +427,57 @@ fn audio_take_switch_mirrors_file_and_offset_and_sanitizes() {
 }
 
 #[test]
+fn legacy_project_round_trip_keeps_long_audio_and_midi_take_stacks() {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    let audio_id = project
+        .add_audio_clip(track, "Loop takes", "first.wav", 0, 1_920)
+        .unwrap();
+    project.audio_clip_mut(track, audio_id).unwrap().takes = (0..66)
+        .map(|index| AudioTake {
+            name: format!("Audio pass {index}"),
+            file_path: format!("take-{index}.wav"),
+            offset_secs: 0.0,
+        })
+        .collect();
+    assert!(project.set_audio_clip_take(track, audio_id, 65));
+
+    let mut midi = trim_fixture();
+    midi.takes = (0..66)
+        .map(|index| MidiTake {
+            name: format!("MIDI pass {index}"),
+            notes: midi.notes.clone(),
+            control_events: Vec::new(),
+        })
+        .collect();
+    project.tracks[0].clips = vec![midi];
+    let midi_id = project.tracks[0].clips[0].id;
+    assert!(project.set_midi_clip_take(track, midi_id, 65));
+
+    project.format_version = 4;
+    let legacy = serde_json::to_string(&project).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let original = directory.path().join("legacy.overdaw");
+    let resaved = directory.path().join("resaved.overdaw");
+    std::fs::write(&original, &legacy).unwrap();
+    let loaded = Project::load_from_file(&original).unwrap();
+    assert_eq!(loaded.format_version, CURRENT_FORMAT_VERSION);
+    loaded.save_to_file(&resaved).unwrap();
+    assert_eq!(std::fs::read_to_string(&original).unwrap(), legacy);
+    let reopened = Project::load_from_file(&resaved).unwrap();
+    for project in [&loaded, &reopened] {
+        let audio = project.audio_clip(track, audio_id).unwrap();
+        assert_eq!((audio.takes.len(), audio.active_take), (66, 65));
+        assert_eq!(audio.takes[65].name, "Audio pass 65");
+        assert_eq!(audio.file_path, "take-65.wav");
+        let midi = &project.track(track).unwrap().clips[0];
+        assert_eq!((midi.takes.len(), midi.active_take), (66, 65));
+        assert_eq!(midi.takes[65].name, "MIDI pass 65");
+        assert!(!midi.takes[65].notes.is_empty());
+    }
+}
+
+#[test]
 fn thinning_collapses_ramps_and_preserves_curves() {
     // Straight ramp: collapses to the two endpoints.
     let mut ramp: Vec<AutomationPoint> = (0..=100)
@@ -489,12 +572,14 @@ fn automation_follow_moves_duplicates_and_removes_with_clips() {
             .collect()
     };
     assert_eq!(ticks(&project, from), vec![3_840]);
-    assert_eq!(ticks(&project, to), vec![1_920, 2_880]);
+    assert_eq!(ticks(&project, to), vec![1_920, 2_880, 3_840]);
+    let moved_lane = &project.track(to).unwrap().volume_automation;
+    assert!((automation_value(&moved_lane.points, 3_840).unwrap() - 0.6).abs() < 1e-6);
 
-    // Duplicate the remaining source point back onto the destination
-    // (same tick as an existing point: the copy replaces its value).
+    // Duplicate the remaining source point back onto the destination span,
+    // overwriting the destination span with the copied value.
     project.duplicate_automation_in_span(from, to, 3_840, 4_800, -1_920);
-    assert_eq!(ticks(&project, to), vec![1_920, 2_880]);
+    assert_eq!(ticks(&project, to), vec![1_920, 3_840]);
     assert_eq!(
         project.track(to).unwrap().volume_automation.points[0].value,
         0.2
@@ -503,7 +588,7 @@ fn automation_follow_moves_duplicates_and_removes_with_clips() {
 
     // Remove the span from the destination.
     project.remove_automation_in_span(to, 1_920, 2_880);
-    assert_eq!(ticks(&project, to), vec![2_880]);
+    assert_eq!(ticks(&project, to), vec![3_840]);
 }
 
 #[test]

@@ -1,5 +1,7 @@
 //! Standard MIDI File (`.mid`) import and export using `midly`.
 
+mod channels;
+
 use core::fmt;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -7,7 +9,7 @@ use std::path::Path;
 use midly::num::{u4, u7, u15, u24, u28};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
 
-use crate::model::{ClapPluginConfig, MidiControlKind, MidiControlPoint, MidiNote, Project, Track};
+use crate::model::{MidiControlKind, MidiControlPoint, MidiNote, Project};
 use crate::tempo::{TempoPoint, normalize_tempo_points};
 use crate::time::{DEFAULT_BPM, PPQ, TimeSignature, clamp_bpm};
 
@@ -41,6 +43,9 @@ pub enum MidiFileError {
     UnsupportedTimecodeTiming,
     UnsupportedSequential,
     ImportLimit(&'static str),
+    /// A delta time does not fit the SMF 28-bit field and would corrupt
+    /// later event timing if clamped.
+    DeltaTooLarge(u64),
     /// The project expands past the loop budgets; exporting would silently
     /// truncate repetitions, so it is refused instead.
     BudgetExceeded(String),
@@ -62,6 +67,10 @@ impl fmt::Display for MidiFileError {
                 "MIDI Format 2 contains independent sequential patterns; export them separately as Format 0 or 1"
             ),
             Self::ImportLimit(reason) => write!(f, "MIDI import limit exceeded: {reason}"),
+            Self::DeltaTooLarge(delta) => write!(
+                f,
+                "MIDI event delta {delta} ticks exceeds the Standard MIDI File 28-bit limit"
+            ),
             Self::BudgetExceeded(err) => write!(f, "project too large to export: {err}"),
         }
     }
@@ -409,8 +418,11 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
     events.sort_by_key(|event| event.0);
     for (tick, event) in events {
         let delta = tick.saturating_sub(last_tick);
+        if delta > u64::from(u28::max_value().as_int()) {
+            return Err(MidiFileError::DeltaTooLarge(delta));
+        }
         conductor_track.push(TrackEvent {
-            delta: u28::new(delta.min(0x0fff_ffff) as u32),
+            delta: u28::new(delta as u32),
             kind: TrackEventKind::Meta(event),
         });
         last_tick = tick;
@@ -421,65 +433,12 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
     });
     smf.tracks.push(conductor_track);
 
-    // Track 1..N: one MIDI track per MIDI-bearing OverDAW track. Group
-    // and return buses carry no notes of their own, so they get no SMF
-    // track and consume no channel. Channel assignment: drum tracks
-    // export on GM drum channel 10 (index 9); an explicit non-default
-    // `midi_output_channel` wins; other melodic tracks auto-assign
-    // round-robin skipping channel 10, so no melodic track lands on the
-    // drum channel by position alone.
-    fn track_is_drum(track: &Track) -> bool {
-        let is_drum_plugin = |cfg: &ClapPluginConfig| {
-            cfg.plugin_id == "org.overdaw.drum-rack"
-                || cfg.plugin_id == "org.overdaw.drums"
-                || (cfg.plugin_id == "org.overdaw.gm-player" && gm_blob_is_drum(&cfg.state_blob))
-        };
-        track.clap_instrument.as_ref().is_some_and(is_drum_plugin)
-    }
-    fn gm_blob_is_drum(blob: &[u8]) -> bool {
-        if blob.len() < 8 || &blob[..4] != b"ODP1" {
-            return false;
-        }
-        let count = u32::from_le_bytes(blob[4..8].try_into().unwrap_or_default()) as usize;
-        let mut pos = 8;
-        for _ in 0..count {
-            let Some(id) = blob
-                .get(pos..pos + 4)
-                .map(|b| u32::from_le_bytes(b.try_into().unwrap_or_default()))
-            else {
-                break;
-            };
-            let value = blob
-                .get(pos + 4..pos + 12)
-                .map(|b| f64::from_le_bytes(b.try_into().unwrap_or_default()))
-                .unwrap_or(0.0);
-            if id == 1 {
-                return value >= 0.5;
-            }
-            pos += 12;
-        }
-        false
-    }
-    let melodic_channels: Vec<u8> = (0..16_u8).filter(|channel| *channel != 9).collect();
-    let mut next_melodic = 0_usize;
-    for track in project.tracks.iter() {
+    // The parts in a Format 1 file share a receiver's channel state.
+    // Resolve every part before writing, including channels used by later tracks.
+    for (track, midi_channel) in project.tracks.iter().zip(channels::plan(project)) {
         if track.is_group() || track.is_return() {
             continue;
         }
-        let channel_index = if track_is_drum(track) {
-            if track.midi_output_channel != 0 {
-                track.midi_output_channel
-            } else {
-                9
-            }
-        } else if track.midi_output_channel != 0 {
-            track.midi_output_channel
-        } else {
-            let assigned = melodic_channels[next_melodic % melodic_channels.len()];
-            next_melodic += 1;
-            assigned
-        };
-        let midi_channel = u4::new(channel_index.min(15));
         #[derive(Clone, Copy)]
         enum ExportEvent {
             NoteOn {
@@ -554,9 +513,10 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
 
         let mut prev_tick = 0_u64;
         for (tick, _order, event) in events {
-            let delta_ticks = tick
-                .saturating_sub(prev_tick)
-                .min(u64::from(u28::max_value().as_int()));
+            let delta_ticks = tick.saturating_sub(prev_tick);
+            if delta_ticks > u64::from(u28::max_value().as_int()) {
+                return Err(MidiFileError::DeltaTooLarge(delta_ticks));
+            }
             prev_tick = tick;
             let (channel, message) = match event {
                 ExportEvent::NoteOn {

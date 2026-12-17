@@ -426,6 +426,9 @@ pub(crate) fn drag_copy_clips(
     place_clips(project, top, first_tick, &copied, true)
 }
 
+pub(crate) const REPEAT_TEMPO_MISMATCH: &str =
+    "Audio changes length here · enable Follow Project Tempo to repeat";
+
 /// Build all repeats from one immutable snapshot. The caller uses a throwaway
 /// project until the entire batch succeeds; one late failure rolls it all back.
 pub(crate) fn repeat_clips(
@@ -465,7 +468,7 @@ pub(crate) fn repeat_clips(
             let src = original.bounds(trial, row);
             let dst = clip.bounds(trial, row);
             if src.map(|(_, len)| len) != dst.map(|(_, len)| len) {
-                return Err("Audio changes length here · enable Follow Project Tempo to repeat");
+                return Err(REPEAT_TEMPO_MISMATCH);
             }
         }
     }

@@ -75,11 +75,14 @@ impl AudioEngine {
 
     fn update_live_pedal(&mut self, source: usize, value: u8, targets: SlotMask) {
         let (off, on) = change_midi_owners(&mut self.live_damper, source, targets);
+        let source_channel = (source % MIDI_CHANNELS) as u8;
         for slot in midi_slots(off.union(on)) {
             let id = self.mixer.channels[slot].track_id;
             let level = if on.contains(slot) { value } else { 0 };
+            let channel =
+                (self.mixer.channels[slot].synth.zone.members > 0).then_some(source_channel);
             self.mixer
-                .control_change(id, 64, level, None, NoteSource::Live);
+                .control_change(id, 64, level, channel, NoteSource::Live);
         }
     }
 
@@ -94,8 +97,20 @@ impl AudioEngine {
             }
             held
         };
-        if clear(&mut self.live_damper) {
-            self.mixer.control_change(id, 64, 0, None, NoteSource::Live);
+        let mut pedal_channels = 0_u16;
+        for (source, mask) in self.live_damper.iter_mut().enumerate() {
+            if mask.remove(slot) {
+                pedal_channels |= 1 << (source % MIDI_CHANNELS);
+            }
+        }
+        if pedal_channels != 0 {
+            let mpe = self.mixer.channels[slot].synth.zone.members > 0;
+            for ch in 0..16_u8 {
+                if pedal_channels & (1 << ch) != 0 {
+                    self.mixer
+                        .control_change(id, 64, 0, mpe.then_some(ch), NoteSource::Live);
+                }
+            }
         }
         for (pitch, owners) in self.midi_held.iter_mut().enumerate() {
             if self.mixer.channels[slot].synth.zone.members > 0 {

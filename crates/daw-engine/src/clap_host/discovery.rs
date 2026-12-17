@@ -121,6 +121,14 @@ pub fn scan_clap_plugins_in(search_paths: &[PathBuf]) -> Vec<DiscoveredClapPlugi
     scan_bundles(bundle_paths)
 }
 
+/// Like [`scan_clap_plugins_in`], but returns the first bridge scanner failure
+/// (missing/crashed helper) instead of reporting an empty success.
+pub fn scan_clap_plugins_in_checked(
+    search_paths: &[PathBuf],
+) -> Result<Vec<DiscoveredClapPlugin>, ClapHostError> {
+    scan_bundles_checked(clap_bundle_paths(search_paths))
+}
+
 pub fn clap_bundle_paths(search_paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut bundle_paths = Vec::new();
     let mut visited_files = HashSet::new();
@@ -354,13 +362,28 @@ pub fn builtin_clap_plugins() -> Vec<DiscoveredClapPlugin> {
 }
 
 pub(super) fn scan_bundles(bundle_paths: Vec<PathBuf>) -> Vec<DiscoveredClapPlugin> {
+    scan_bundles_checked(bundle_paths).unwrap_or_default()
+}
+
+fn scan_bundles_checked(
+    bundle_paths: Vec<PathBuf>,
+) -> Result<Vec<DiscoveredClapPlugin>, ClapHostError> {
     let mut discovered = Vec::new();
     let mut seen_plugins = HashSet::new();
+    #[cfg(plugin_bridge)]
+    let mut bridge_error: Option<ClapHostError> = None;
 
     for bundle_path in bundle_paths {
         #[cfg(plugin_bridge)]
         if requires_plugin_bridge(&bundle_path) {
-            discovered.extend(bridge::scan(&bundle_path));
+            match bridge::scan(&bundle_path) {
+                Ok(plugins) => discovered.extend(plugins),
+                Err(err) => {
+                    if bridge_error.is_none() {
+                        bridge_error = Some(err);
+                    }
+                }
+            }
             continue;
         }
         // SAFETY: `PluginEntry::load` invokes external dynamic library entrypoints per CLAP spec.
@@ -370,13 +393,17 @@ pub(super) fn scan_bundles(bundle_paths: Vec<PathBuf>) -> Vec<DiscoveredClapPlug
         describe_entry(&entry, &bundle_path, &mut seen_plugins, &mut discovered);
     }
 
+    #[cfg(plugin_bridge)]
+    if let Some(err) = bridge_error {
+        return Err(err);
+    }
     discovered.sort_by(|a, b| {
         a.name
             .to_ascii_lowercase()
             .cmp(&b.name.to_ascii_lowercase())
             .then_with(|| a.id.cmp(&b.id))
     });
-    discovered
+    Ok(discovered)
 }
 
 pub(super) fn describe_entry(

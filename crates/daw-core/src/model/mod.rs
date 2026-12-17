@@ -23,6 +23,7 @@ mod persistence;
 mod production;
 pub use production::*;
 mod routing;
+pub use routing::{SubmixError, SubmixOutput};
 mod sanitize;
 mod sections;
 pub use sections::SongSection;
@@ -67,6 +68,8 @@ pub const MAX_COMPILED_NOTE_EVENTS: usize = 250_000;
 pub const MAX_COMPILED_CONTROL_EVENTS: usize = 250_000;
 /// Maximum scheduled audio-clip entries per project schedule.
 pub const MAX_SCHEDULED_AUDIO_CLIPS: usize = 65_536;
+/// Maximum decoded plug-in state blob accepted from project JSON.
+pub const MAX_STATE_BLOB_BYTES: usize = 64 * 1024 * 1024;
 
 /// Longest looped-clip length (ticks) for a given cycle at the iteration cap.
 fn loop_max_length(cycle: u64) -> u64 {
@@ -110,8 +113,10 @@ impl Default for TransportState {
 /// Current on-disk project schema version. Legacy files without
 /// `format_version` deserialize as 0 and upgrade silently; files from a
 /// newer version are rejected so they cannot be silently downgraded.
-/// Format 4 protects meter changes and editable step patterns from older readers.
-pub const CURRENT_FORMAT_VERSION: u32 = 4;
+/// Format 4 added meter changes and editable step patterns; format 5 adds
+/// per-note/controller channels and pressure, MPE zones, mix snapshots,
+/// folders/edit groups and recording gap metadata.
+pub const CURRENT_FORMAT_VERSION: u32 = 5;
 
 /// A device card operation on the active and inactive sounds.
 #[derive(Clone, Copy)]

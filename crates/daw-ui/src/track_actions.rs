@@ -24,10 +24,17 @@ impl DawApp {
             None => {
                 let returns_full = self.project.track(id).is_some_and(Track::is_return)
                     && self.project.return_count() >= daw_core::MAX_RETURNS;
+                let groups_full = self.project.track(id).is_some_and(Track::is_group)
+                    && self.project.group_count() >= daw_core::MAX_GROUPS;
                 let reason = if returns_full {
                     format!(
                         "the project already has {} return tracks",
                         daw_core::MAX_RETURNS
+                    )
+                } else if groups_full {
+                    format!(
+                        "the project already has {} group buses",
+                        daw_core::MAX_GROUPS
                     )
                 } else if self.project.tracks.len() < daw_core::MAX_TRACKS {
                     "the copy would make the project too large to save".to_owned()

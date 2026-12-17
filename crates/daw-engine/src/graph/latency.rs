@@ -108,7 +108,10 @@ impl TrackMixer {
         let in_use = |idx: usize| self.channels[idx].in_use;
         let total = (0..count).filter(|&idx| in_use(idx)).count();
         let any_sidechain = self.clap_rack.has_track_sidechain_sources();
-        for _iteration in 0..6 {
+        let max_passes = total.max(1);
+        let mut pass = 0_usize;
+        let mut settle = false;
+        loop {
             let mut own = [0_u32; MAX_TRACKS];
             for idx in 0..count {
                 own[idx] = own_base[idx].saturating_add(own_extra[idx]);
@@ -171,20 +174,7 @@ impl TrackMixer {
             if !any_sidechain {
                 break;
             }
-            // Per-insert sidechain alignment. Insert `fx` on slot `idx`
-            // processes its main audio at
-            // `arrival[idx] + prefix(fx) + main_extra`, while the source
-            // tap sits at `out_time[src]` (plus the previous sub-slice
-            // when the tap is stale: pass-0 consumer of a group/return
-            // source, or a track sidechaining from itself — both read
-            // last sub-slice's tap because the snapshot lands after the
-            // inserts). The stale tap is *late*: its content emerges one
-            // sub-slice after its timeline position, so re-timing is by
-            // emergence time (`out_time + stale`), verified against the
-            // same-pass reference by
-            // `cross_pass_sidechain_impulse_alignment`. A positive
-            // remainder delays the tap; a negative one grows the
-            // main-path delay instead.
+            let mut next_extra = own_extra;
             let mut changed = false;
             for idx in 0..count {
                 paths.sc_delay[idx] = [0; daw_core::MAX_TRACK_EFFECTS];
@@ -234,12 +224,19 @@ impl TrackMixer {
                 }
                 let total_extra = main_extra.max(0) as u32;
                 if own_extra[idx] != total_extra {
-                    own_extra[idx] = total_extra;
                     changed = true;
                 }
+                next_extra[idx] = total_extra;
             }
-            if !changed {
+            if settle || !changed {
                 break;
+            }
+            own_extra = next_extra;
+            if pass >= max_passes {
+                paths.capped = true;
+                settle = true;
+            } else {
+                pass += 1;
             }
         }
         if paths.master as usize > MAX_PATH_LATENCY {

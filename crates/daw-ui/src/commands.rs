@@ -68,6 +68,7 @@ commands! {
     ReverbReturn, General, "Add Reverb Return";
     DelayReturn, General, "Add Delay Return";
     GroupBus, General, "Add Group Bus";
+    CreateSubmix, General, "Create Submix…";
     NewPattern, General, "New Step Pattern";
     ConvertPattern, General, "Convert Step Pattern to MIDI";
     CreateClip, General, "Create MIDI Clip";
@@ -217,6 +218,7 @@ impl CommandId {
             Self::InputSettings => &["mic", "microphone", "input"],
             Self::SampleBrowser => &["library", "samples"],
             Self::SetTempo => &["bpm", "tempo"],
+            Self::CreateSubmix => &["group channels", "mixer", "routing", "bus"],
             Self::GoToBar => &["jump", "go to", "position", "seek", "locate"],
             Self::ShareMp3 => &["mp3", "share mp3"],
             Self::ExportAudio => &["render", "wav", "mixdown"],
@@ -327,11 +329,16 @@ impl DawApp {
             GoToBar => self.recording.session.is_none() && !self.recording.is_finalizing(),
             DrumTrack => !self.undo.gesture_in_progress && !self.is_recording() && room,
             ScanPlugins => self.clap.scan_rx.is_none(),
-            AddTrack | GroupBus => room && !self.undo.gesture_in_progress,
+            AddTrack => room && !self.undo.gesture_in_progress,
+            GroupBus => {
+                room && !self.undo.gesture_in_progress
+                    && self.project.group_count() < daw_core::MAX_GROUPS
+            }
             DuplicateTrack => {
                 room && !self.undo.gesture_in_progress
                     && track().is_some_and(|t| {
-                        !t.is_return() || self.project.return_count() < daw_core::MAX_RETURNS
+                        (!t.is_return() || self.project.return_count() < daw_core::MAX_RETURNS)
+                            && (!t.is_group() || self.project.group_count() < daw_core::MAX_GROUPS)
                     })
             }
             ReverbReturn | DelayReturn => {
@@ -645,6 +652,7 @@ impl DawApp {
                 app.project.add_marker(app.transport.playhead_tick);
             }),
             GroupBus => self.edit(edit::Sync::NONE, |app| app.add_group(time)),
+            CreateSubmix => self.open_submix(),
             NewPattern => self.new_pattern(),
             ConvertPattern => {
                 if let Some((t, c)) = self.pattern_target() {

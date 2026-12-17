@@ -14,21 +14,54 @@ use serde::{Deserialize, Serialize};
 
 use crate::plugin_worker::{ProbeJob, ProbeOutcome};
 
-/// Cache key: plug-in id, bundle path and the bundle's size and
-/// modification time, so updating a plug-in re-checks it. `None` when the
-/// bundle cannot be inspected (the mount then reports its own error).
+/// Stable fingerprint of a bundle file or directory tree: recursively hashes
+/// relative names, sizes and file contents, so in-place bundle updates that
+/// preserve directory metadata still invalidate probe/blacklist caches.
+pub(crate) fn bundle_fingerprint(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    fn hash_path(root: &Path, path: &Path, hasher: &mut Sha256) -> std::io::Result<()> {
+        let metadata = std::fs::symlink_metadata(path)?;
+        let relative = path.strip_prefix(root).unwrap_or(path);
+        hasher.update(relative.to_string_lossy().as_bytes());
+        if metadata.is_dir() {
+            hasher.update(b"dir\0");
+            let mut children: Vec<_> = std::fs::read_dir(path)?
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .collect();
+            children.sort();
+            for child in children {
+                hash_path(root, &child, hasher)?;
+            }
+        } else if metadata.is_file() {
+            hasher.update(b"file\0");
+            hasher.update(metadata.len().to_le_bytes());
+            let mut file = std::fs::File::open(path)?;
+            let mut buffer = [0_u8; 16 * 1024];
+            loop {
+                use std::io::Read;
+                let read = file.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..read]);
+            }
+        } else {
+            hasher.update(b"other\0");
+        }
+        Ok(())
+    }
+    let mut hasher = Sha256::new();
+    hash_path(path, path, &mut hasher).ok()?;
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+/// Cache key: plug-in id, bundle path and the bundle's recursive content
+/// fingerprint, so updating a plug-in re-checks it. `None` when the bundle
+/// cannot be inspected (the mount then reports its own error).
 pub(crate) fn probe_key(bundle_path: &str, plugin_id: &str) -> Option<String> {
-    let metadata = std::fs::metadata(bundle_path).ok()?;
-    let modified = metadata
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_secs();
-    Some(format!(
-        "{plugin_id}|{bundle_path}|{}|{modified}",
-        metadata.len()
-    ))
+    let fingerprint = bundle_fingerprint(Path::new(bundle_path))?;
+    Some(format!("{plugin_id}|{bundle_path}|{fingerprint}"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

@@ -7,6 +7,15 @@ pub(super) fn finalize_take(
     settings: &FinalizeSettings,
     publish: bool,
 ) -> Option<FinalizedTake> {
+    finalize_take_with_manifest_writer(stopped, settings, publish, write_manifest)
+}
+
+fn finalize_take_with_manifest_writer(
+    stopped: StoppedTake,
+    settings: &FinalizeSettings,
+    publish: bool,
+    commit_manifest: impl FnOnce(&Path, &RecordingManifest) -> std::io::Result<()>,
+) -> Option<FinalizedTake> {
     let StoppedTake {
         track_id,
         audio,
@@ -121,16 +130,26 @@ pub(super) fn finalize_take(
             None => "The recording journal stopped. The whole take was kept in memory".to_owned(),
         });
     }
+    let placement = |journal: &FinishedJournal, path: &Path| RecordingManifest {
+        published_path: path.to_owned(),
+        track_id,
+        start_tick: settings.start_tick,
+        sample_rate,
+        loop_span: settings.loop_span,
+        take_offsets: take_offsets.clone(),
+        project_path: settings.project_path.clone(),
+        parts: journal.parts.clone(),
+    };
     let mut media = None;
     if let Some(destination) = destination.filter(|_| publish) {
         let published = match &recovery {
-            // Journaled takes publish from disk (move or splice), never
+            // Journaled takes publish from disk (link, copy or splice), never
             // from a whole-take RAM buffer. An incomplete journal parks
             // as its durable prefix file below instead of publishing.
             Some(journal) if complete.is_some() => publish_journal_take(
                 &destination,
                 journal,
-                sample_rate,
+                &placement(journal, &journal.path),
                 offset_frames,
                 trim_end.then_some(limit),
             ),
@@ -169,18 +188,21 @@ pub(super) fn finalize_take(
     // WAV, written before completion reaches the UI and removed only
     // after the referencing project/snapshot is persisted (see
     // `land_finalized_recordings`). Skipped without a journal (tests).
-    if let (Some(published), Some(journal)) = (&media, &recovery) {
-        let manifest = RecordingManifest {
-            published_path: published.path.clone(),
-            track_id,
-            start_tick: settings.start_tick,
-            sample_rate,
-            loop_span: settings.loop_span,
-            take_offsets: take_offsets.clone(),
-            project_path: settings.project_path.clone(),
-            parts: journal.parts.clone(),
-        };
-        if let Err(err) = write_manifest(&journal.path, &manifest) {
+    let mut parked_publication = None;
+    if let (Some(published), Some(journal)) = (&media, &recovery)
+        && let Err(err) = commit_manifest(&journal.path, &placement(journal, &published.path))
+    {
+        if journal.complete
+            && is_unedited_single_part(journal, offset_frames, trim_end.then_some(limit))
+        {
+            // The write-ahead record still names the retained journal. Don't
+            // let the project reference a *different* WAV before recovery can
+            // identify that placement. Retry/Save Take As owns this publication.
+            parked_publication = media.take().map(|published| published.path);
+            warning = Some(format!(
+                "Recording audio is safe but its recovery manifest could not be updated: {err}. The take was parked"
+            ));
+        } else {
             warning.get_or_insert_with(|| {
                 format!("Recording saved, but its recovery manifest could not be written: {err}")
             });
@@ -189,7 +211,12 @@ pub(super) fn finalize_take(
     if stream_errors > 0 {
         warning.get_or_insert_with(|| format!("The audio input reported {stream_errors} error(s) during the take. The recording may be incomplete."));
     }
-    let source = if media.is_some() {
+    let source = if let Some(path) = parked_publication {
+        ParkedSamples::File {
+            path,
+            offset_ms: 0.0,
+        }
+    } else if media.is_some() {
         ParkedSamples::Memory(Vec::new())
     } else if let Some(rebuilt) = rebuilt {
         ParkedSamples::Memory(rebuilt)
@@ -242,15 +269,23 @@ pub(super) fn finalize_take(
     })
 }
 
+fn is_unedited_single_part(
+    journal: &FinishedJournal,
+    offset_frames: i64,
+    max_frames: Option<usize>,
+) -> bool {
+    offset_frames == 0 && max_frames.is_none() && journal.parts.len() == 1
+}
+
 /// Publishes a completed journal into the project media folder: adopts
-/// the single-part journal by moving it when no offset applies, else
+/// the single-part journal without unlinking it when no offset applies, else
 /// stream-splices the parts (skipping/prepending record-offset frames)
 /// into a fresh WAV with bounded memory. The normal file decoder maps
 /// long takes from a temp file rather than loading them back into RAM.
 fn publish_journal_take(
     destination: &RecordingDestination,
     journal: &FinishedJournal,
-    sample_rate: u32,
+    placement: &RecordingManifest,
     offset_frames: i64,
     max_frames: Option<usize>,
 ) -> Result<(PublishedTake, Option<String>), String> {
@@ -262,31 +297,30 @@ fn publish_journal_take(
             path,
         })
     };
-    if offset_frames == 0 && max_frames.is_none() && journal.parts.len() == 1 {
-        // Decode before moving the only copy. On failure the parked take
-        // and startup recovery both still look for the original journal.
+    if is_unedited_single_part(journal, offset_frames, max_frames) {
+        // Journal and final WAV have the same contents on this path. Write
+        // placement for the already sealed, leased journal first, so startup
+        // can recover the take even if we stop before retargeting the manifest.
         let source = &journal.parts[0];
         let mut media = make_media(source.clone())?;
-        if let Ok(published) =
-            daw_core::file_io::move_file_unique(source, &destination.dir, &destination.name)
-        {
-            let warning = published.source_cleanup_error.map(|err| {
-                format!(
-                    "Recording saved. Its recovery copy at {} could not be removed: {err}",
-                    source.display()
-                )
-            });
-            media.path = published.path;
-            return Ok((media, warning));
-        }
+        write_manifest(&journal.path, placement).map_err(|err| {
+            format!("Could not prepare recording recovery: {err}. The take was parked")
+        })?;
+        media.path = daw_core::file_io::link_or_copy_file_unique(
+            source,
+            &destination.dir,
+            &destination.name,
+        )
+        .map_err(|err| format!("Could not publish recording: {err}"))?;
+        return Ok((media, None));
     }
-    // Adoption was unavailable or the take needs editing: splice instead.
+    // Rolled, offset or trimmed takes must be spliced instead.
     let skip = offset_frames.max(0) as usize;
     let prepend = (-offset_frames).max(0) as usize;
     let (path, _) = splice_journal_parts(
         &journal.parts,
         destination,
-        sample_rate,
+        placement.sample_rate,
         skip,
         prepend,
         max_frames.unwrap_or(usize::MAX),
@@ -512,6 +546,10 @@ pub(super) fn apply_record_offset(samples: &mut Vec<f32>, offset_ms: f32, sample
 }
 
 #[cfg(test)]
+#[path = "tests/publication_recovery.rs"]
+mod publication_recovery;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -560,7 +598,16 @@ mod tests {
         // to simulate a temporary decoding failure without filling a disk.
         let original = std::fs::read(&journal.path).unwrap();
         std::fs::write(&journal.path, b"unreadable WAV").unwrap();
-        assert!(publish_journal_take(&destination, journal, 48_000, 0, None).is_err());
+        assert!(
+            publish_journal_take(
+                &destination,
+                journal,
+                &publication_recovery::test_placement(journal),
+                0,
+                None
+            )
+            .is_err()
+        );
         assert!(journal.path.is_file(), "the parked WAV must not have moved");
         assert!(!destination.dir.join(&destination.name).exists());
         std::fs::write(&journal.path, original).unwrap();

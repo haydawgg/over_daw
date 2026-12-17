@@ -43,12 +43,13 @@ fn fresh_escape(ctx: &Context) -> bool {
 impl FocusManager {
     /// Leave backdrop clicks and programmatic closes to egui. Escape belongs
     /// to the top modal only after its nested popup or field has yielded.
-    /// The palette and Go to Bar use the field itself as their keyboard interface.
+    /// Some dialogs use their fields as part of their keyboard interface.
     pub fn modal_should_close(&self, modal: &egui::ModalResponse<()>, owner: Modal) -> bool {
         let ctx = &modal.response.ctx;
         if self.popup_last_pass
             || popup_open(ctx)
-            || (!matches!(owner, Modal::Palette | Modal::GoToBar) && self.text_last_pass)
+            || (!matches!(owner, Modal::Palette | Modal::GoToBar | Modal::Submix)
+                && self.text_last_pass)
             || pass_focus(ctx).modal != Some(owner)
             || !ctx.input(|i| i.focused)
             || !fresh_escape(ctx)
@@ -116,6 +117,7 @@ pub(crate) enum Modal {
     YouTubeImport,
     Palette,
     GoToBar,
+    Submix,
     Start,
 }
 
@@ -140,6 +142,8 @@ impl ModalStack {
                 Some(Modal::Palette)
             } else if app.go_to_bar.is_some() {
                 Some(Modal::GoToBar)
+            } else if app.submix_prompt.is_some() {
+                Some(Modal::Submix)
             } else if app.start_screen_visible() {
                 Some(Modal::Start)
             } else {
@@ -239,6 +243,12 @@ pub(crate) fn shortcuts_allowed(ctx: &Context) -> bool {
     editors_enabled(ctx) && !ctx.text_edit_focused()
 }
 
+/// Whether a foreground modal or blocking floating window currently owns the
+/// UI (used to keep OS drag-and-drop behind open dialogs).
+pub(crate) fn modal_surface_open(app: &DawApp, ctx: &Context) -> bool {
+    ModalStack::read(app, ctx).blocks_editors()
+}
+
 impl DawApp {
     /// A toolbar action may open another surface after the initial key dispatch.
     pub(super) fn capture_new_dialogs(&self, ctx: &Context) {
@@ -298,6 +308,10 @@ impl DawApp {
         }
         if pass.modal == Some(Modal::GoToBar) {
             self.draw_go_to_bar(ctx);
+            return None;
+        }
+        if pass.modal == Some(Modal::Submix) {
+            self.draw_submix(ctx, time);
             return None;
         }
         // egui modals handle their own dismissal and backdrop clicks.

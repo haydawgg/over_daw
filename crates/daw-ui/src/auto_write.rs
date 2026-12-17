@@ -232,16 +232,23 @@ impl DawApp {
                     *origin_track == track_id && *origin_kind == kind
                 })
                 .map(|at| self.auto_write.pending_origins.remove(at).2);
-            // The first lane of a batch snapshots the project once for the
-            // batch's single undo step; later lanes only copy their own
-            // lane and static value (no further whole-project clones).
-            let snapshot = before_snapshot.unwrap_or_else(|| self.project.clone());
-            let before_lane = Self::auto_lane_ref(&snapshot, track_id, &kind).cloned();
-            let before_static = Self::auto_static_value(&snapshot, track_id, &kind);
-            if self.auto_write.batch_before.is_none() {
+            // The first lane of a batch snapshots the whole project once
+            // for the batch's single undo step. Later lanes (including a
+            // lane re-touched while another stays held) read only their own
+            // current lane and static value, with no further project clone.
+            let (before_lane, before_static) = if self.auto_write.batch_before.is_some() {
+                (
+                    Self::auto_lane_ref(&self.project, track_id, &kind).cloned(),
+                    Self::auto_static_value(&self.project, track_id, &kind),
+                )
+            } else {
+                let snapshot = before_snapshot.unwrap_or_else(|| self.project.clone());
+                let before_lane = Self::auto_lane_ref(&snapshot, track_id, &kind).cloned();
+                let before_static = Self::auto_static_value(&snapshot, track_id, &kind);
                 self.auto_write.batch_before = Some(snapshot);
                 self.auto_write.batch_changed = false;
-            }
+                (before_lane, before_static)
+            };
             self.auto_write.sessions.push(AutoWriteSession {
                 track_id,
                 kind: kind.clone(),
@@ -280,10 +287,16 @@ impl DawApp {
         // from the last earlier point (or the song start) instead.
         let pre_anchor = if (restart || split_span.is_some()) && tick > 0 {
             let session = &self.auto_write.sessions[index];
-            Some((
-                tick - 1,
-                Self::auto_underlying_value(session, tick - 1, value),
-            ))
+            let underlying = if split_span.is_some() {
+                // A backward seek inside an active write must not clobber
+                // the value already written just before the jump.
+                Self::auto_lane_ref(&self.project, track_id, &kind)
+                    .and_then(|lane| lane.value_at(tick - 1))
+                    .unwrap_or_else(|| Self::auto_underlying_value(session, tick - 1, value))
+            } else {
+                Self::auto_underlying_value(session, tick - 1, value)
+            };
+            Some((tick - 1, underlying))
         } else {
             None
         };

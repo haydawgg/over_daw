@@ -454,12 +454,24 @@ impl Kernel for Sampler {
         // freeze/export never clips either.
         let release_secs = params.get(RELEASE).copied().unwrap_or(0.25).max(0.001);
         let mut tail = release_secs * self.sample_rate;
-        if params.get(ONE_SHOT).copied().unwrap_or(0.0) > 0.5 {
+        if params.get(ONE_SHOT).copied().unwrap_or(0.5) > 0.5 {
             let frames = self.frame_count() as f32;
             let start = params.get(START).copied().unwrap_or(0.0).clamp(0.0, 1.0) * frames;
             let end = params.get(END).copied().unwrap_or(1.0).clamp(0.0, 1.0) * frames;
             let rate_ratio = self.sample_rate / self.pcm_rate.max(1) as f32;
-            tail = tail.max((end - start).max(0.0) * rate_ratio);
+            // Longest playback is the lowest possible key/pitch: root key 127
+            // with tune +100 cents and full downward bend (key 0). Account
+            // for pitch ratio so pitched-down one-shots are not truncated.
+            let root = params.get(ROOT_KEY).copied().unwrap_or(60.0);
+            let tune = params.get(TUNE).copied().unwrap_or(0.0) / 100.0;
+            let min_semitones = (0.0 - root + tune - 12.0).max(-84.0);
+            let min_pitch_ratio = 2.0_f32.powf(min_semitones / 12.0).max(0.015625);
+            tail = tail.max((end - start).max(0.0) / (rate_ratio * min_pitch_ratio));
+            // Slice playback is unity-pitched; cap by the longest slice.
+            for slice in self.slices.iter().flatten() {
+                let length = slice.1.saturating_sub(slice.0) as f32;
+                tail = tail.max(length / rate_ratio.max(f32::EPSILON));
+            }
         }
         tail.ceil() as u32
     }

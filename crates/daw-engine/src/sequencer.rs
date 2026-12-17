@@ -589,8 +589,14 @@ impl Sequencer {
                     .copied();
                 let note_sample = note_ev.map(|ev| self.tick_to_sample(ev.tick));
                 let ctrl_sample = ctrl_ev.map(|ev| self.tick_to_sample(ev.tick));
+                let poly_pressure_tie = ctrl_ev
+                    .is_some_and(|ev| matches!(ev.kind, MidiControlKind::PolyPressure(_)))
+                    && note_ev.is_some_and(|ev| ev.kind == NoteEventKind::NoteOn);
                 let (ev_sample, is_control) = match (ctrl_sample, note_sample) {
-                    (Some(c), Some(n)) if c <= n => (c, true),
+                    // Poly pressure at a note-on's tick must run after the
+                    // note exists (the synth/CLAP voice ignores pressure
+                    // before NoteOn); other controllers stay before notes.
+                    (Some(c), Some(n)) if c <= n && !(c == n && poly_pressure_tie) => (c, true),
                     (Some(c), None) => (c, true),
                     (None, Some(n)) => (n, false),
                     (Some(_), Some(n)) => (n, false),

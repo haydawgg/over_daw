@@ -2,6 +2,9 @@
 
 use super::*;
 
+mod submix;
+pub use submix::{SubmixError, SubmixOutput};
+
 impl Project {
     /// Routes a track's output into a group or return bus (`None` = Master).
     /// Instrument tracks may target groups; groups and returns may nest into
