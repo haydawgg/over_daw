@@ -1413,9 +1413,18 @@ fn recover_orphans_inner(
             recovered,
             &stage_manifest,
         ) {
-            let _ = std::fs::remove_file(manifest_path);
-            for part in &check_parts {
-                let _ = std::fs::remove_file(part);
+            // Like finalization, retire the old placement last. If part
+            // cleanup fails, keep the manifest (and the primary journal)
+            // rather than leaving an unplaced fragment for the raw scan.
+            let remove_part = |path: &Path| {
+                !std::fs::remove_file(path).is_err_and(|e| e.kind() != io::ErrorKind::NotFound)
+            };
+            let mut retired = true;
+            for part in check_parts.iter().filter(|part| *part != &journal_path) {
+                retired &= remove_part(part);
+            }
+            if retired && remove_part(&journal_path) {
+                let _ = std::fs::remove_file(manifest_path);
             }
             // JournalLease removes the locks of retired WAVs on drop.
             moved.push(target);
