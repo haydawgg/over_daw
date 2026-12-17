@@ -88,11 +88,14 @@ fn hardware_recording_keeps_same_pitch_notes_on_different_channels_apart() {
 
 #[test]
 fn retro_pairs_same_pitch_notes_per_channel() {
-    use super::retro::pair_phrase;
+    use super::retro::pair_parts;
     let event = |event, channel, song_tick| RetroEvent {
         event,
         at_ns: song_tick,
         song_tick: Some(song_tick),
+        port: None,
+        linear: Some(song_tick),
+        targets: None,
         channel,
     };
     let phrase = vec![
@@ -115,9 +118,11 @@ fn retro_pairs_same_pitch_notes_per_channel() {
         event(LiveMidiEvent::NoteOff { pitch: 64 }, Some(2), 220),
         event(LiveMidiEvent::NoteOff { pitch: 64 }, Some(3), 330),
     ];
-    let (notes, controls, last_tick) = pair_phrase(&phrase, |event| event.song_tick.unwrap(), 0);
-    assert!(controls.is_empty());
-    assert_eq!(last_tick, 330);
+    let part = pair_parts(&phrase, |e| e.song_tick.unwrap(), Some(1))
+        .remove(&Some(1))
+        .unwrap();
+    assert!(part.controls.is_empty());
+    let notes = part.notes;
     assert_eq!(notes.len(), 2);
     let ch2 = notes.iter().find(|note| note.channel == Some(2)).unwrap();
     assert_eq!((ch2.start_tick, ch2.duration_ticks), (100, 120));
@@ -3944,3 +3949,201 @@ fn audio_passes_survive_a_missed_ui_poll_and_reload() {
 }
 
 mod deferred_save;
+
+#[test]
+fn phrase_rescue_keeps_original_instruments_in_one_undo() {
+    let mut app = DawApp::new();
+    app.project = Project::default();
+    let mic = app.project.add_track("Mic").unwrap();
+    let keys = app.project.add_track("Keys").unwrap();
+    let pad = app.project.add_track("Pad").unwrap();
+    for t in &mut app.project.tracks {
+        t.armed = [mic, keys, pad].contains(&t.id);
+        t.monitor_input = true;
+    }
+    app.project.track_mut(mic).unwrap().input_source = daw_core::TrackInputSource::AudioMono(0);
+    app.selected_track_id = Some(keys);
+    app.record_note_on(60, 101, 0);
+    app.record_note_off(60, 500_000_000);
+    app.project.track_mut(keys).unwrap().armed = false;
+    app.project.track_mut(pad).unwrap().armed = false;
+    app.selected_track_id = Some(mic);
+    let before = app.project.tracks.clone();
+    app.capture_retrospective_midi(1.0);
+    assert_eq!(app.project.track(mic).unwrap().clips.len(), 0);
+    for id in [keys, pad] {
+        let clip = &app.project.track(id).unwrap().clips[0];
+        assert_eq!(
+            (clip.notes[0].pitch, clip.notes[0].duration_ticks),
+            (60, 960)
+        );
+    }
+    app.perform_undo(2.0);
+    assert_eq!(app.project.tracks, before);
+    app.perform_redo(3.0);
+    assert_eq!(app.project.track(keys).unwrap().clips.len(), 1);
+    assert_eq!(app.project.track(pad).unwrap().clips.len(), 1);
+}
+
+#[test]
+fn phrase_rescue_unfolds_sustain_across_loop_after_many_previous_passes() {
+    let mut app = DawApp::new();
+    app.project = Project::default();
+    for t in &mut app.project.tracks {
+        t.armed = false;
+    }
+    let keys = app.project.add_track("Keys").unwrap();
+    app.project.track_mut(keys).unwrap().armed = true;
+    app.selected_track_id = Some(keys);
+    app.project.transport.playing = true;
+    let region = daw_core::LoopRegion {
+        enabled: true,
+        start_tick: 960,
+        end_tick: 4800,
+    };
+    app.project.transport.loop_region = region;
+    let mut t = daw_core::SharedTelemetry::new(48_000, 120., true).read_and_reset_peaks();
+    t.playing = true;
+    t.loop_wraps = 23;
+    t.published_at_ns = 10_000_000_000;
+    t.playhead_tick = 4560;
+    t.playhead_sample = 114000;
+    t.block_frames = 0;
+    app.latest_telemetry = Some(t);
+    app.transport.playhead_tick = t.playhead_tick;
+    app.record_note_on(60, 90, t.published_at_ns);
+    t.loop_wraps = 24;
+    t.published_at_ns += 250_000_000;
+    t.playhead_tick = 1200;
+    t.playhead_sample = 30000;
+    app.latest_telemetry = Some(t);
+    app.transport.playhead_tick = t.playhead_tick;
+    app.record_note_off(60, t.published_at_ns);
+    app.project.transport.playing = false;
+    app.transport.playhead_tick = 80_000;
+    app.capture_retrospective_midi(1.);
+    let clip = &app.project.track(keys).unwrap().clips[0];
+    assert_eq!((clip.start_tick, clip.notes[0].duration_ticks), (4560, 480));
+    assert_eq!(clip.length_ticks, 480);
+}
+
+#[test]
+fn phrase_route_filters_and_same_key_on_two_ports_survive_save() {
+    let mut app = DawApp::new();
+    app.project = Project::default();
+    for t in &mut app.project.tracks {
+        t.armed = false;
+    }
+    let a = app.project.add_track("Upper").unwrap();
+    let b = app.project.add_track("Lower").unwrap();
+    for (id, port) in [(a, "A"), (b, "B")] {
+        let t = app.project.track_mut(id).unwrap();
+        t.midi_input_port = Some(port.into());
+        t.midi_input_channel = Some(2);
+        t.armed = true;
+        t.monitor_input = true;
+    }
+    let ports = [(0, "A".into()), (1, "B".into())];
+    let tempo = app.project.tempo_map();
+    let send = |app: &mut DawApp, port, channel, event, ns| {
+        app.remember_played_midi(
+            event,
+            MidiSource::Hardware { port, channel },
+            ns,
+            &tempo,
+            &ports,
+        );
+    };
+    let on = LiveMidiEvent::NoteOn {
+        pitch: 62,
+        velocity: 105,
+    };
+    send(&mut app, 0, 3, on, 0);
+    assert!(
+        !app.retro.has_notes(),
+        "a rejected channel must not light Capture"
+    );
+    send(&mut app, 0, 2, on, 1_000_000_000);
+    send(&mut app, 1, 2, on, 1_125_000_000);
+    send(
+        &mut app,
+        1,
+        2,
+        LiveMidiEvent::ControlChange { cc: 1, value: 95 },
+        1_200_000_000,
+    );
+    send(&mut app, 0, 2, LiveMidiEvent::AllNotesOff, 1_250_000_000);
+    send(
+        &mut app,
+        1,
+        2,
+        LiveMidiEvent::NoteOff { pitch: 62 },
+        1_625_000_000,
+    );
+    app.capture_retrospective_midi(4.);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("duet.overdaw.json");
+    app.project.save_to_file(&path).unwrap();
+    let p = Project::load_from_file(&path).unwrap();
+    let first = &p.track(a).unwrap().clips[0];
+    let second = &p.track(b).unwrap().clips[0];
+    assert_eq!(first.notes.len(), 1);
+    assert_eq!(second.notes.len(), 1);
+    assert_eq!(first.notes[0].duration_ticks, 480);
+    assert_eq!(second.notes[0].duration_ticks, 960);
+    assert_eq!(
+        first.start_tick, 0,
+        "filtered traffic cannot move stopped notes off the cursor"
+    );
+    assert_eq!(second.start_tick - first.start_tick, 240);
+    assert_eq!(second.notes[0].channel, Some(2));
+    assert!(first.control_events.is_empty());
+    assert_eq!(second.control_events.len(), 1);
+    assert_eq!(second.control_events[0].value, 95);
+}
+
+#[test]
+fn phrase_rescue_refuses_partial_layer_and_retries_after_restore() {
+    let mut app = DawApp::new();
+    app.project = Project::default();
+    for t in &mut app.project.tracks {
+        t.armed = false;
+    }
+    let a = app.project.add_track("A").unwrap();
+    let b = app.project.add_track("B").unwrap();
+    for id in [a, b] {
+        let t = app.project.track_mut(id).unwrap();
+        t.armed = true;
+        t.monitor_input = true;
+    }
+    app.record_note_on(62, 80, 0);
+    app.record_note_off(62, 6_000_000_000);
+    let idx = app.project.tracks.iter().position(|t| t.id == b).unwrap();
+    let gone = app.project.tracks.remove(idx);
+    app.capture_retrospective_midi(1.0);
+    assert!(app.retro.has_notes());
+    assert!(app.project.track(a).unwrap().clips.is_empty());
+    app.project.tracks.insert(idx, gone);
+    app.capture_retrospective_midi(2.0);
+    assert!(!app.retro.has_notes());
+    for id in [a, b] {
+        assert_eq!(
+            app.project.track(id).unwrap().clips[0].notes[0].duration_ticks,
+            11_520
+        );
+    }
+}
+
+#[test]
+fn phrase_rescue_never_reuses_a_previous_documents_track_ids() {
+    let mut app = DawApp::new();
+    let tid = app.project.tracks[0].id;
+    app.selected_track_id = Some(tid);
+    app.record_note_on(65, 90, 0);
+    app.record_note_off(65, 250_000_000);
+    assert!(app.retro.has_notes());
+    app.request_project_action(crate::project_files::ProjectAction::New, 1.);
+    assert!(!app.retro.has_notes());
+    app.capture_retrospective_midi(2.);
+    assert!(app.project.tracks.iter().all(|t| t.clips.is_empty()));
+}

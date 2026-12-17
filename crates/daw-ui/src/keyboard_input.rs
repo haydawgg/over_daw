@@ -446,6 +446,25 @@ impl DawApp {
                         _ => format!("Playing {} tracks", names.len()),
                     };
                     ui.label(label).on_hover_text(names.join(", "));
+                    // Keep the rescue action beside the instrument the player is
+                    // touching. Reserve its width even when the buffer is empty.
+                    if ui
+                        .add_enabled(
+                            self.command_enabled(Id::Capture, ui.ctx()),
+                            Button::new("Capture").small().tooltip(Id::Capture.hint(
+                                ui.ctx(),
+                                "Keep the phrase you just played on its original instruments",
+                            )),
+                        )
+                        .on_disabled_hover_text(
+                            "Play notes outside an active take to capture them here",
+                        )
+                        .clicked()
+                    {
+                        let time = ui.input(|i| i.time);
+                        self.run_command(Id::Capture, ui.ctx(), time);
+                    }
+
                     if let Some(t) = self.active_track_id().and_then(|id| self.project.track(id))
                         && t.accepts_clips()
                         && t.input_source == daw_core::TrackInputSource::Midi

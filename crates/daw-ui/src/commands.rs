@@ -304,11 +304,14 @@ impl DawApp {
         let room = self.project.tracks.len() < daw_core::MAX_TRACKS;
         match id {
             _ if self.master_selected() && id.requires_track() => false,
-            Capture if self.master_selected() => self
-                .project
-                .tracks
-                .iter()
-                .any(|t| t.armed && t.accepts_clips()),
+            Capture => {
+                self.recording.session.is_none()
+                    && !self.recording.is_finalizing()
+                    && self.retro.has_notes()
+                    && (!self.master_selected()
+                        || self.retro.has_routed_notes()
+                        || self.capture_fallback().is_some())
+            }
             ToggleReference | ClearReference => self.reference_ready(),
             ClearSolo => self.project.tracks.iter().any(|t| t.solo && !t.is_return()),
             Undo => self.undo.history.can_undo(),

@@ -1061,7 +1061,7 @@ impl TransportBar {
                     Button::new("Capture")
                         .small()
                         .tooltip(
-                            "Capture the phrase you just played (without recording) as a MIDI clip",
+                            "Keep your recent phrase on the instruments you played, including notes held across a loop",
                         ),
                 )
                 .on_disabled_hover_text("Play some notes first, then capture them")
@@ -1077,7 +1077,7 @@ impl TransportBar {
                         .max_height((ui.ctx().content_rect().bottom() - options.rect.bottom() - 24.0).max(96.0))
                         .show(ui, |ui| {
                     ui.label(theme::heading("Record"));
-                    if compact && ui.add_enabled(record.capture_ready && !recording, Button::new("Capture Recent MIDI"))
+                    if compact && ui.add_enabled(record.capture_ready && !recording, Button::new("Capture Recent MIDI").tooltip("Keep your phrase on the instruments you played"))
                         .on_disabled_hover_text("Play some notes first, then capture them").clicked() {
                         out.capture_clicked=true;
                         ui.close();

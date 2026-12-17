@@ -1068,6 +1068,7 @@ impl DawApp {
         self.files.media_scan = None;
         self.clear_recovery();
         self.release_all_live_inputs();
+        self.retro.clear(); // Track IDs and played positions belong to the old song.
         self.undo.history.clear();
         self.undo.gesture_in_progress = false;
         self.doc.title_draft = None;
