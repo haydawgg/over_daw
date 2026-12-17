@@ -2810,3 +2810,98 @@ fn controller_only_lanes_reset_on_stop_but_live_only_lanes_do_not() {
     );
     loaded.deactivate_node(node);
 }
+
+/// Pressure traffic in a single callback or earlier slices of the same
+/// quantum must not make a knob edit look permanently in flight.
+fn check_saturated_edit(split: bool, releases_only: bool) {
+    use crate::plugin_isolation::MAX_EVENTS;
+    let path = Path::new(BUILTIN_BUNDLE_PATH);
+    let (mut loaded, mut node) = LoadedClapPlugin::load_from_path(
+        path,
+        "org.overdaw.fm-keys",
+        "",
+        ClapPluginRole::Instrument,
+        48_000,
+        256,
+        None,
+    )
+    .unwrap();
+    node.isolate(path, 48_000, None).unwrap();
+    let param = loaded.list_params()[0].clone();
+    let target = if param.value == param.min_value {
+        param.max_value
+    } else {
+        param.min_value
+    };
+    let process = |node: &mut ClapAudioNode, frames: usize| {
+        node.process_block(
+            &[0.; 256],
+            &[0.; 256],
+            &mut [0.; 256],
+            &mut [0.; 256],
+            frames,
+            None,
+        );
+    };
+    let (automation, modulation) = assert_no_alloc(|| {
+        for _ in 0..MAX_EVENTS {
+            if releases_only {
+                node.queue_control_change(0, 64, 0, Some(4));
+            } else {
+                node.queue_channel_pressure(0, 80, Some(4));
+            }
+        }
+        if split {
+            process(&mut node, 128);
+        }
+        let automation = node.queue_automation_value(param.id, target);
+        let modulation = node.queue_param_mod(param.id, 0.1);
+        node.queue_param_value(param.id, target);
+        if !releases_only {
+            // The next pedal-up after the 16 release slots fill must
+            // displace pressure rather than the manual edit.
+            for _ in 0..17 {
+                node.queue_control_change(1, 64, 0, Some(4));
+            }
+        }
+        process(&mut node, if split { 128 } else { 256 });
+        (automation, modulation)
+    });
+    wait_for_iso_quanta(&node, 1);
+    for block in 2..=4 {
+        process(&mut node, 256);
+        wait_for_iso_quanta(&node, block);
+    }
+    assert!(!node.processing_failed());
+    assert!(node.dropped_mirror_events() > 0);
+    let snapshot = loaded.save_state_clearing_dirty();
+    let actual = loaded.list_params()[0].value;
+    loaded.deactivate_node(node);
+    // Never sacrifice a release just to make room for a knob change.
+    let expected = if releases_only { param.value } else { target };
+    assert!(
+        snapshot.is_ok() && (actual - expected).abs() < 1e-5 && !automation && !modulation,
+        "saved={:?}, expected={expected} actual={actual}, automation={automation}, modulation={modulation}",
+        snapshot.as_ref().map(|v| v.len())
+    );
+}
+
+#[test]
+fn isolated_manual_edit_survives_full_mirror() {
+    check_saturated_edit(false, false);
+}
+
+#[test]
+fn isolated_manual_edit_survives_full_quantum_across_callbacks() {
+    check_saturated_edit(true, false);
+}
+
+#[test]
+fn isolated_manual_edit_rejected_by_all_releases_never_blocks_save() {
+    check_saturated_edit(false, true);
+}
+
+#[test]
+fn isolated_manual_edit_rejected_by_previous_slice_never_blocks_save() {
+    check_saturated_edit(true, true);
+}

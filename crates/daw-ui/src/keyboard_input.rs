@@ -420,9 +420,11 @@ impl DawApp {
                                     role::ACCENT,
                                     OnStyle::Solid,
                                 )
-                                .tooltip(
-                                    "Play notes with A–; on your keyboard. Use the octave controls to change range.",
-                                ),
+                                .tooltip(format!(
+                                    "Play notes with A–; on your keyboard.\n{} · {}",
+                                    Id::OctaveDown.hint(ui.ctx(), "Octave down"),
+                                    Id::OctaveUp.hint(ui.ctx(), "Octave up"),
+                                )),
                         )
                         .clicked()
                     {

@@ -436,6 +436,12 @@ impl DawApp {
                 return;
             }
             let Some(tid) = self.active_track_id() else {
+                let message = if self.master_selected() {
+                    format!("Select a track to load {}", plugin.name)
+                } else {
+                    format!("Add a track to load {}", plugin.name)
+                };
+                self.set_status(message, true, ui_time);
                 return;
             };
             let cfg = daw_core::ClapPluginConfig {
@@ -795,18 +801,19 @@ BrowserTab::Templates => {
                     && crate::modal_focus::shortcuts_allowed(ui.ctx())
                     && !theme::slider_has_focus(ui.ctx())
                 {
-                    // Consume navigation even at the list boundary, on repeats
-                    // and when filtering leaves the list empty. A held key must
-                    // neither start more decodes nor edit notes behind the list.
+                    // Consume every arrow, including repeats and empty lists.
+                    // Horizontal arrows must not nudge notes behind the browser.
                     let down = crate::key_pressed_once(ui, egui::Key::ArrowDown);
                     let up = crate::key_pressed_once(ui, egui::Key::ArrowUp);
-                    ui.input_mut(|i| {
-                        use egui::Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp};
-                        i.events.retain(|event| !matches!(event, egui::Event::Key {
-                            key: ArrowLeft | ArrowRight | ArrowDown | ArrowUp,
-                            pressed: true, modifiers, ..
-                        } if !modifiers.command && !modifiers.ctrl));
+                    ui.input_mut(|input| {
+                        input.events.retain(|event| !matches!(event,
+                            egui::Event::Key {
+                                key: egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::ArrowLeft | egui::Key::ArrowRight,
+                                pressed: true, modifiers, ..
+                            } if !modifiers.ctrl && !modifiers.command
+                        ));
                     });
+                    // Holding an arrow must not queue a decode on every repeat.
                     if (down || up) && !files.is_empty() {
                         let current = self
                             .samples

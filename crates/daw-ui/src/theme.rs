@@ -2465,7 +2465,7 @@ impl Widget for Slider<'_> {
             if response.has_focus() {
                 // Editors drawn before this slider's panel consult
                 // `slider_has_focus` so their arrow shortcuts don't steal keys.
-                register_slider_focus(&response);
+                remember_slider(&response);
                 let (presses, fine) = ui.input_mut(|i| {
                     let modifiers = i.modifiers;
                     if modifiers.command || modifiers.ctrl || modifiers.alt {
@@ -2695,20 +2695,20 @@ impl Widget for Slider<'_> {
     }
 }
 
-/// Keep the native widget, including its numeric editor and step size,
-/// while reserving arrows in editors that run earlier in the frame.
-pub fn native_slider(ui: &mut Ui, slider: egui::Slider<'_>) -> Response {
-    let response = ui.add(slider);
-    if response.has_focus() {
-        register_slider_focus(&response);
-    }
-    response
+fn remember_slider(response: &Response) {
+    response.ctx.data_mut(|data| {
+        data.insert_temp(egui::Id::NULL.with("theme_slider_focus"), response.id);
+    });
 }
 
-fn register_slider_focus(response: &Response) {
-    response.ctx.data_mut(|data| {
-        data.insert_temp(egui::Id::NULL.with("slider_focus"), response.id);
-    });
+/// A native egui slider, including its number field, participates in the
+/// same arrow-key ownership as the themed faders.
+pub(crate) fn native_slider(ui: &mut Ui, slider: egui::Slider<'_>) -> Response {
+    let response = ui.add(slider);
+    if response.has_focus() {
+        remember_slider(&response);
+    }
+    response
 }
 
 /// Whether a slider currently owns keyboard focus. Editors drawn
@@ -2721,7 +2721,8 @@ pub fn slider_has_focus(ctx: &egui::Context) -> bool {
     let Some(focused) = ctx.memory(|memory| memory.focused()) else {
         return false;
     };
-    ctx.data(|data| data.get_temp::<egui::Id>(egui::Id::NULL.with("slider_focus"))) == Some(focused)
+    ctx.data(|data| data.get_temp::<egui::Id>(egui::Id::NULL.with("theme_slider_focus")))
+        == Some(focused)
 }
 
 /// Paints the play triangle morphing into pause bars (`t` 0 → 1).

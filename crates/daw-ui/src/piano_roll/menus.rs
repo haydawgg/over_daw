@@ -231,13 +231,14 @@ impl PianoRollView {
             out.discrete_edited = true;
         }
         if add
-            && let Some(id) = project.add_note(
+            && let Some(id) = project.add_note_with_channel(
                 track_id,
                 clip_id,
                 60,
                 100,
                 0,
                 self.last_duration_ticks.min(length),
+                self.draw_channel(project, track_id, clip_id),
             )
         {
             focus_piano_roll(ui, editor_focus);
@@ -278,11 +279,8 @@ impl PianoRollView {
             if !self.groove.is_empty() && ui.button("Clear groove").clicked(){self.groove.clear();}
         });
         if !self.groove.is_empty() {
-            theme::native_slider(
-                ui,
-                egui::Slider::new(&mut self.groove_strength, 0.0..=1.0).text("Groove"),
-            )
-            .on_hover_text("Overrides swing for 1/16 quantization when above zero");
+            ui.add(egui::Slider::new(&mut self.groove_strength, 0.0..=1.0).text("Groove"))
+                .on_hover_text("Overrides swing for 1/16 quantization when above zero");
         }
         // Swing amount for Quantize on straight 1/8 and 1/16 grids.
         if !self.swing.is_finite() {

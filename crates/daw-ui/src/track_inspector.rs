@@ -732,7 +732,7 @@ impl DawApp {
                         || track.midi_output_port.is_some()
                         || track.input_source != daw_core::TrackInputSource::Midi;
                     egui::CollapsingHeader::new(io_summary)
-                        .id_salt(("inspector_io_routing", tid))
+                        .id_salt(("inspector_io_routing", generation, tid))
                         .default_open(non_default_io)
                         .show(ui, |ui| {
                     if input_locked { ui.weak("Input routing is locked during recording."); ui.disable(); }
@@ -829,10 +829,8 @@ impl DawApp {
                             midi_routing_changed = true;
                             synth_discrete = true;
                         }
-                        let mut out_channel = track.midi_output_channel.saturating_add(1).clamp(1, 16);
-                        ui.push_id(("channel",generation,tid), |ui| {
-                            routing_value(ui, &mut out_channel, 16, "Ch ", "");
-                        });
+                        let mut out_channel = track.midi_output_channel + 1;
+                        routing_number(ui, &mut out_channel, 16, "Ch ", "");
                         if out_channel - 1 != track.midi_output_channel {
                             track.midi_output_channel = out_channel - 1;
                             midi_routing_changed = true;
@@ -1017,7 +1015,7 @@ impl DawApp {
                     }
                     ui.add_space(6.0);
                     ui.label(theme::micro_heading("Organise"));
-                    ui.push_id(("track_options",generation,tid), |ui| {
+                    ui.push_id(("track_options", generation, tid), |ui| {
                         track_edit_options(ui,track,input_locked,&mut synth_gesture,&mut synth_discrete,&mut midi_routing_changed,&mut pending_cmds);
                     });
                     });
@@ -1516,29 +1514,30 @@ pub(crate) enum InspectorTab {
     Sends,
 }
 
-/// Preview routing changes locally. Changing a hardware channel sends
-/// note-offs to the old port, so intermediate drag values must not reach
-/// either the project or the engine. Commit once on release or text submit.
-fn routing_value(
+/// A routing edit can reconnect the MIDI path or replace the engine patch.
+/// Show a local draft while dragging, then publish just the release value.
+/// The enclosing widget IDs are scoped to the document and track.
+fn routing_number(
     ui: &mut egui::Ui,
     value: &mut u8,
     max: u8,
     prefix: &str,
     suffix: &str,
 ) -> egui::Response {
-    let id = ui.next_auto_id().with("routing_preview");
-    let mut next = ui.data_mut(|d| d.remove_temp::<u8>(id)).unwrap_or(*value);
+    let id = ui.next_auto_id().with("routing_draft");
+    let draft = ui.data_mut(|data| data.remove_temp::<u8>(id));
+    let mut shown = draft.unwrap_or(*value);
     let response = ui.add(
-        egui::DragValue::new(&mut next)
+        egui::DragValue::new(&mut shown)
             .range(1..=max)
             .prefix(prefix)
             .suffix(suffix)
             .update_while_editing(false),
     );
     if response.dragged() {
-        ui.data_mut(|d| d.insert_temp(id, next));
-    } else if response.enabled() && (response.drag_stopped() || response.changed()) {
-        *value = next;
+        ui.data_mut(|data| data.insert_temp(id, shown));
+    } else if response.enabled() && (response.changed() || response.drag_stopped()) {
+        *value = shown;
     }
     response
 }
@@ -1617,8 +1616,8 @@ fn track_edit_options(
                 if enabled {
                     ui.selectable_value(&mut zone.upper, false, "Lower");
                     ui.selectable_value(&mut zone.upper, true, "Upper");
-                    routing_value(ui, &mut zone.members, 15, "", " members");
-                    routing_value(ui, &mut zone.bend_semitones, 96, "", " st")
+                    routing_number(ui, &mut zone.members, 15, "", " members");
+                    routing_number(ui, &mut zone.bend_semitones, 96, "", " st")
                         .on_hover_text("Pitch bend range per member channel, in semitones");
                 }
             });

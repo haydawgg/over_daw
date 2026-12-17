@@ -728,6 +728,8 @@ Shift+drag: draw a new loop · right-click: add a marker",
         let owns_shortcuts = !section_has_focus
             && editor_focus.owns_shortcuts(EditorFocus::Timeline, ui.ctx(), clip_has_focus);
         if owns_shortcuts {
+            // The app consumes Duplicate Track before drawing, while
+            // standalone timelines can still report the same request.
             if Id::DuplicateTrack.consume(ui.ctx())
                 && let Some(track) = *selected_track_id
             {

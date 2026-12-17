@@ -567,7 +567,13 @@ impl DawApp {
                             let populated = self.project.tracks.iter().any(|track| {
                                 !track.clips.is_empty() || !track.audio_clips.is_empty()
                             });
-                            let (heading, hint) = if populated {
+                            let can_create = self
+                                .selected_track_id
+                                .and_then(|id| self.project.track(id))
+                                .is_some_and(|track| track.accepts_clips());
+                            let (heading, hint) = if populated && !can_create {
+                                ("Select a clip", "Pick a clip above to edit it, or select an instrument or audio track to add one.")
+                            } else if populated {
                                 ("Select a clip", "Pick a clip above to edit it, or add one to the selected track.")
                             } else {
                                 ("Start arranging", "Create a clip, import audio or MIDI, or open the starter demo.")
@@ -583,7 +589,13 @@ impl DawApp {
                                 let width = if populated { 300.0 } else { 440.0 };
                                 ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
                                 if ui
-                                    .add(theme::Button::primary("Create MIDI Clip").with_icon(theme::Icon::Plus).large())
+                                    .add_enabled(
+                                        can_create,
+                                        theme::Button::primary("Create MIDI Clip").with_icon(theme::Icon::Plus).large(),
+                                    )
+                                    .on_disabled_hover_text(
+                                        "Select an instrument or audio track first (return, group and frozen tracks can't hold clips)",
+                                    )
                                     .clicked()
                                     && let Some(track) = self.selected_track_id
                                 {

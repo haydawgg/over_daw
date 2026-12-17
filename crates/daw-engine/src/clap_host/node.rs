@@ -279,6 +279,18 @@ impl ClapAudioNode {
         }
     }
 
+    // A rejected value must not advance begin_edit or be marked as sent
+    // by the automation cache. The child cannot acknowledge a lost edit.
+    fn accepts_isolated_param(&mut self, id: u32, manual: bool) -> bool {
+        if let Some(backend) = &self.isolated
+            && (!self.iso_events.accepts_param(id, manual) || !backend.accepts_param(id, manual))
+        {
+            self.dropped_mirror_events = self.dropped_mirror_events.saturating_add(1);
+            return false;
+        }
+        true
+    }
+
     /// Events discarded by this node before entering the isolation ring.
     #[must_use]
     pub const fn dropped_mirror_events(&self) -> u64 {
@@ -398,6 +410,9 @@ impl ClapAudioNode {
             }
             Err(_) => return false,
         };
+        if !self.accepts_isolated_param(param_id, user_edit) {
+            return false;
+        }
         let ev = ParamValueEvent::new(0, ClapId::new(param_id), Pckn::match_all(), value);
         self.input_events.push(&ev);
         let edit_sequence = match &self.isolated {
@@ -428,6 +443,9 @@ impl ClapAudioNode {
             .binary_search_by_key(&param_id, |(id, ..)| *id)
             .is_err()
         {
+            return false;
+        }
+        if !self.accepts_isolated_param(param_id, false) {
             return false;
         }
         let ev = ParamModEvent::new(0, ClapId::new(param_id), Pckn::match_all(), amount);
