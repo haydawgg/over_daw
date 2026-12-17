@@ -427,6 +427,10 @@ impl DawApp {
                 settings.sample_folders.clone(),
                 settings.sample_browser_open,
                 settings.favorite_samples.clone(),
+            )
+            .with_plugin_lists(
+                settings.favorite_plugins.clone(),
+                settings.recent_plugins.clone(),
             ),
             track_render: None,
             clip_process: None,
@@ -471,6 +475,8 @@ impl DawApp {
                 inspector_tab: Default::default(),
                 show_start: false,
                 start_at_launch: settings.show_start_screen,
+                devices_under: settings.devices_under_editor,
+                devices_under_height: settings.devices_under_height,
                 persisted_settings: settings.clone(),
             },
             audio: app_state::AudioDevice::from_settings(&settings),

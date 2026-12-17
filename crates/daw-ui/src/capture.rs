@@ -67,6 +67,10 @@ pub(crate) enum Scenario {
     /// A spoken-style take with quiet room noise between phrases, selected
     /// in the clip editor.
     VocalTake,
+    /// The demo's first clip in the piano roll with its track's devices in
+    /// the strip below, and the library's instruments (one starred, one
+    /// recent) docked beside it; the inspector's Instrument tab links there.
+    DevicesUnder,
 }
 
 pub(crate) struct Capture {
@@ -108,6 +112,7 @@ impl Capture {
             Ok("spectrum") => Scenario::Spectrum,
             Ok("tuner") => Scenario::Tuner,
             Ok("vocal-take") => Scenario::VocalTake,
+            Ok("devices-under") => Scenario::DevicesUnder,
             _ => Scenario::Demo,
         };
         Some(Self {
@@ -507,6 +512,22 @@ impl DawApp {
             }
             Scenario::VocalTake => {
                 self.capture_vocal_take();
+            }
+            Scenario::DevicesUnder => {
+                let first = self.project.tracks.first().map(|t| t.id);
+                self.selected_track_id = first;
+                self.selected_clip = first
+                    .and_then(|id| self.project.track(id))
+                    .and_then(|t| t.clips.first())
+                    .map(|c| SelectedClip::Midi(c.id));
+                self.bottom_tab = BottomTab::PianoRoll;
+                self.focus.editor = crate::EditorFocus::PianoRoll;
+                self.layout.devices_under = true;
+                self.layout.inspector_tab = crate::track_inspector::InspectorTab::Instrument;
+                self.samples.open = true;
+                self.samples.tab = crate::sample_browser::BrowserTab::Instruments;
+                self.samples.favorite_plugins = vec![daw_plugins::DRUMS_ID.to_owned()];
+                self.samples.recent_plugins = vec!["org.overdaw.fm-keys".to_owned()];
             }
             Scenario::Empty | Scenario::Start | Scenario::Demo => {}
         }

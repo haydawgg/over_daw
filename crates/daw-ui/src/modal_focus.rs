@@ -10,6 +10,10 @@ pub(crate) enum EditorFocus {
     Mixer,
     #[default]
     PianoRoll,
+    /// The Devices strip under the clip editor: neither editor owns the
+    /// editing keys, so Delete or arrows on a device card never edit the
+    /// clip or the arrangement behind it.
+    Devices,
 }
 
 impl EditorFocus {

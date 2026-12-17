@@ -131,6 +131,10 @@ impl DawApp {
             sample_browser_open: self.samples.open,
             favorite_samples: self.samples.favorites.clone(),
             reduce_motion: self.layout.reduce_motion,
+            devices_under_editor: self.layout.devices_under,
+            devices_under_height: self.layout.devices_under_height,
+            favorite_plugins: self.samples.favorite_plugins.clone(),
+            recent_plugins: self.samples.recent_plugins.clone(),
             show_start_screen: self.layout.start_at_launch,
         }
     }
