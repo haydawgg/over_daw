@@ -1,8 +1,6 @@
 use super::*;
 use daw_core::SharedTelemetry;
 
-mod deferred_save;
-
 fn wait_for_recording(app: &mut DawApp) {
     let job = app
         .recording
@@ -3802,3 +3800,5 @@ fn audio_passes_survive_a_missed_ui_poll_and_reload() {
         assert_eq!(clip.takes[1].offset_secs, 0.5);
     }
 }
+
+mod deferred_save;
