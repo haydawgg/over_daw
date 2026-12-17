@@ -1529,6 +1529,45 @@ mod tests {
     }
 
     #[test]
+    fn missing_packet_concealment_keeps_mapped_audio_in_sync() {
+        use std::io::Write as _;
+        let (left, left_guard) = tempfile::NamedTempFile::new().unwrap().into_parts();
+        let (right, right_guard) = tempfile::NamedTempFile::new().unwrap().into_parts();
+        let mut sink = DecodeSink::Mapped {
+            left_writer: std::io::BufWriter::new(left),
+            right_writer: std::io::BufWriter::new(right),
+            left_guard,
+            right_guard,
+            frames: 0,
+        };
+        let mut concealed = 0;
+        sink.push_batch(&[0.25], &[-0.25]).unwrap();
+        sink.push_gap(4_099, &mut concealed, Some(4_101)).unwrap();
+        sink.push_batch(&[0.5], &[-0.5]).unwrap();
+        assert_eq!((sink.frames(), concealed), (4_101, 4_099));
+        let DecodeSink::Mapped {
+            mut left_writer,
+            mut right_writer,
+            left_guard,
+            right_guard,
+            ..
+        } = sink
+        else {
+            unreachable!()
+        };
+        left_writer.flush().unwrap();
+        right_writer.flush().unwrap();
+        drop((left_writer, right_writer));
+        for (path, sign) in [(left_guard, 1.0_f32), (right_guard, -1.0_f32)] {
+            let bytes = std::fs::read(path).unwrap();
+            assert_eq!(bytes.len(), 4_101 * 4);
+            assert_eq!(&bytes[..4], &(0.25 * sign).to_le_bytes());
+            assert!(bytes[4..4_100 * 4].iter().all(|&b| b == 0));
+            assert_eq!(&bytes[4_100 * 4..], &(0.5 * sign).to_le_bytes());
+        }
+    }
+
+    #[test]
     fn missing_packet_budget_cannot_partially_extend_a_recording() {
         let mut sink = DecodeSink::Memory {
             left: vec![0.5],
