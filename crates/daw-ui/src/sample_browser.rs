@@ -284,6 +284,9 @@ impl DawApp {
                     ui.weak("No matching plug-ins. Click Scan to search plug-in folders.");
                     return;
                 }
+                if !want_inst && self.master_selected() {
+                    ui.label("Insert on Master");
+                }
                 for (group_title, is_builtin) in
                     [("OverDAW Built-in", true), ("Third-Party", false)]
                 {
@@ -385,7 +388,7 @@ impl DawApp {
                                     plugin
                                         .description
                                         .as_deref()
-                                        .unwrap_or("Click to insert on selected track"),
+                                        .unwrap_or("Click to insert on the selected channel"),
                                 );
                             if resp.clicked() {
                                 apply_to_selected = Some(plugin.clone());
@@ -427,9 +430,14 @@ impl DawApp {
             } else {
                 self.set_status("Maximum tracks reached", true, ui_time);
             }
-        } else if let Some(plugin) = apply_to_selected
-            && let Some(tid) = self.active_track_id()
-        {
+        } else if let Some(plugin) = apply_to_selected {
+            if self.master_selected() && !want_inst {
+                self.insert_master_effect(plugin, ui_time);
+                return;
+            }
+            let Some(tid) = self.active_track_id() else {
+                return;
+            };
             let cfg = daw_core::ClapPluginConfig {
                 state_blob: preset_params
                     .and_then(|params| daw_plugins::preset_state(&plugin.id, params))

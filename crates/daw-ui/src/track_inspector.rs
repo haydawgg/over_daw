@@ -189,6 +189,104 @@ impl DawApp {
         }
     }
 
+    /// The virtual bus has inserts and automation, but no instrument,
+    /// arm switch or clips. Keep its controls independent of track order.
+    fn draw_master_inspector(&mut self, ui: &mut egui::Ui, time: f64) {
+        use crate::CommandId;
+        use theme::{Button, Icon, OnStyle, role};
+        egui::ScrollArea::vertical()
+            .id_salt("master_inspector")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                theme::card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(theme::heading("Master"));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            theme::badge(ui, "OUTPUT", role::ACCENT);
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Base level");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            theme::readout(ui, &mixer::format_db(self.project.master_volume), 74.);
+                        });
+                    });
+                    let enabled = self.project.master_volume_automation.enabled;
+                    let state = if enabled { "On" } else { "Off" };
+                    if ui
+                        .add(
+                            Button::new(format!("Volume automation: {state}"))
+                                .with_icon(Icon::Automation)
+                                .toggled(enabled, role::ACCENT, OnStyle::Tint)
+                                .fixed_width(ui.available_width())
+                                .accessible_label(format!("Master volume automation: {state}"))
+                                .tooltip("Toggle Master volume automation without erasing points"),
+                        )
+                        .clicked()
+                    {
+                        self.run_command(CommandId::VolumeAutomation, ui.ctx(), time);
+                    }
+                });
+                ui.add_space(4.);
+                theme::card(ui, |ui| {
+                    let count = self.project.master_effects.len();
+                    ui.horizontal(|ui| {
+                        ui.label(theme::micro_heading("Master inserts"));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            theme::badge(
+                                ui,
+                                &format!("{count} / {}", daw_core::MAX_TRACK_EFFECTS),
+                                role::ACCENT,
+                            );
+                        });
+                    });
+                    for (index, cfg) in self.project.master_effects.iter().enumerate() {
+                        let name = crate::clap_ui::plugin_label(cfg);
+                        let state = if cfg.bypassed { " · Bypassed" } else { "" };
+                        let label = format!("{:02}   {name}{state}", index + 1);
+                        ui.add(egui::Label::new(&label).truncate())
+                            .on_hover_text(label);
+                    }
+                    if count == 0 {
+                        ui.weak("Use + Add FX in Devices or add a built-in effect here.");
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        for (id, name) in [
+                            (CommandId::MasterReverb, "Reverb"),
+                            (CommandId::MasterDelay, "Delay"),
+                        ] {
+                            if ui
+                                .add_enabled(
+                                    self.command_enabled(id, ui.ctx()),
+                                    Button::new(name)
+                                        .small()
+                                        .with_icon(Icon::Plus)
+                                        .accessible_label(id.spec().label),
+                                )
+                                .clicked()
+                            {
+                                self.run_command(id, ui.ctx(), time);
+                            }
+                        }
+                    });
+                });
+                ui.add_space(4.);
+                if ui
+                    .add(
+                        Button::new("Choose a track")
+                            .with_icon(Icon::Search)
+                            .fixed_width(ui.available_width())
+                            .accessible_label("Choose a track")
+                            .tooltip("Search tracks to edit clips, freeze or bounce"),
+                    )
+                    .clicked()
+                {
+                    self.palette.open_tracks();
+                }
+                ui.weak("Select a track to edit clips, freeze or bounce.");
+            });
+    }
+
     fn draw_track_inspector(
         &mut self,
         ui: &mut egui::Ui,
@@ -196,6 +294,10 @@ impl DawApp {
         gesture_active: &mut bool,
         discrete_edited: &mut bool,
     ) {
+        if self.master_selected() {
+            self.draw_master_inspector(ui, ui_time);
+            return;
+        }
         let output_pairs = self.available_output_pairs();
         let global_auto_mode = self.timeline.auto_write_mode;
         if let Some(track) = self.active_track_id().and_then(|id| self.project.track(id))
