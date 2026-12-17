@@ -435,6 +435,9 @@ pub struct GmPlayer {
     synth: Option<Synthesizer>,
     last_program: i32,
     last_bank: i32,
+    /// RustySynth applies CC0 immediately; MIDI Bank Select is pending
+    /// until the next Program Change. The SoundFont bank is the coarse byte.
+    pending_bank_msb: i32,
     last_drum_mode: bool,
     last_reverb_cc: i32,
     last_chorus_cc: i32,
@@ -470,6 +473,7 @@ impl GmPlayer {
             synth.reset();
             self.active_ids.fill(0);
             self.last_drum_mode = drum_mode;
+            self.pending_bank_msb = 0;
             self.last_program = -1;
             self.last_bank = -1;
             self.last_reverb_cc = -1;
@@ -481,9 +485,10 @@ impl GmPlayer {
             0
         };
         if bank != self.last_bank && !drum_mode {
+            // The host's Bank control still updates the instrument immediately.
             synth.process_midi_message(ch, 0xB0, 0, bank);
-            synth.process_midi_message(ch, 0xB0, 32, 0);
             self.last_bank = bank;
+            self.pending_bank_msb = bank;
             self.last_program = -1;
         }
         if program != self.last_program {
@@ -518,6 +523,7 @@ impl Kernel for GmPlayer {
             synth: None,
             last_program: -1,
             last_bank: -1,
+            pending_bank_msb: 0,
             last_drum_mode: false,
             last_reverb_cc: -1,
             last_chorus_cc: -1,
@@ -535,6 +541,7 @@ impl Kernel for GmPlayer {
         }
         self.last_program = -1;
         self.last_bank = -1;
+        self.pending_bank_msb = 0;
         self.last_reverb_cc = -1;
         self.last_chorus_cc = -1;
         self.active_ids.fill(0);
@@ -564,6 +571,7 @@ impl Kernel for GmPlayer {
                 continue;
             };
             self.synth = Some(synth);
+            self.pending_bank_msb = 0;
             self.load_error = None;
             self.last_program = -1;
             self.last_bank = -1;
@@ -624,6 +632,12 @@ impl Kernel for GmPlayer {
     }
 
     fn control_change(&mut self, cc: u8, value: u8) {
+        if cc == 0 {
+            self.pending_bank_msb = i32::from(value.min(127));
+            return;
+        }
+        // RustySynth's SF2 bank mapping has no LSB. The sequencer still
+        // forwards both standard bank selectors to MIDI-capable receivers.
         let ch = self.channel();
         if let Some(synth) = &mut self.synth {
             synth.process_midi_message(ch, 0xB0, i32::from(cc.min(127)), i32::from(value.min(127)));
@@ -635,6 +649,7 @@ impl Kernel for GmPlayer {
         if let Some(synth) = &mut self.synth {
             // The parameter cache tracks host automation, not MIDI. A
             // subsequent render must not immediately undo this patch.
+            synth.process_midi_message(ch, 0xb0, 0, self.pending_bank_msb);
             synth.process_midi_message(ch, 0xc0, i32::from(program.min(127)), 0);
         }
     }

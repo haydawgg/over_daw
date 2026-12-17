@@ -15,6 +15,9 @@ use crate::model::{
 };
 use crate::time::DEFAULT_BPM;
 
+mod chase;
+pub use chase::{CHASE_CHECKPOINT_EVENTS, ControlChaseIndex, LegacyControlChase};
+
 /// Nanoseconds on a process-wide monotonic clock shared by the UI, MIDI, and audio threads.
 ///
 /// Used to place timestamped MIDI input on the engine timeline. Call once from the UI
@@ -147,131 +150,6 @@ impl PreparedSequence {
             sequence: Box::new(sequence),
             notes,
             controls,
-        }
-    }
-}
-
-/// Control events between chase checkpoints.
-pub const CHASE_CHECKPOINT_EVENTS: usize = 4_096;
-
-/// Checkpointed "latest controller value per (track, controller)" index,
-/// built off the audio thread, so chasing controllers at a seek, play start
-/// or loop wrap costs at most [`CHASE_CHECKPOINT_EVENTS`] steps instead of
-/// a scan back through every earlier control event in the song.
-#[derive(Debug, Default)]
-pub struct ControlChaseIndex {
-    /// Dense key (distinct `(track, controller)`) of each control event.
-    event_keys: Vec<u32>,
-    key_count: usize,
-    /// `checkpoints[c * key_count + k]` = 1 + index of the latest event with
-    /// key `k` among `events[..c * CHASE_CHECKPOINT_EVENTS]` (0 = none).
-    checkpoints: Vec<u32>,
-    /// Audio-thread scratch, preallocated to `key_count` (never grows).
-    latest: Vec<u32>,
-    fired: Vec<u32>,
-}
-
-impl Clone for ControlChaseIndex {
-    fn clone(&self) -> Self {
-        Self {
-            event_keys: self.event_keys.clone(),
-            key_count: self.key_count,
-            checkpoints: self.checkpoints.clone(),
-            latest: self.latest.clone(),
-            // Keep the RT scratch preallocated: cloning a Vec only preserves
-            // length, and `fired` is intentionally length 0 between chases.
-            fired: Vec::with_capacity(self.key_count),
-        }
-    }
-}
-
-impl ControlChaseIndex {
-    /// Builds the index for tick-sorted `events` (allocates; UI thread).
-    #[must_use]
-    pub fn new(events: &[ControlEvent]) -> Self {
-        let key_of = |ev: &ControlEvent| {
-            let kind = match ev.kind {
-                MidiControlKind::ControlChange(cc) => u16::from(cc),
-                MidiControlKind::PitchBend => 128,
-                MidiControlKind::ChannelPressure => 129,
-                MidiControlKind::PolyPressure(pitch) => 130 + u16::from(pitch.min(127)),
-                MidiControlKind::ProgramChange => 258,
-            };
-            (ev.track_id, kind, ev.channel)
-        };
-        let mut keys: HashMap<(u64, u16, Option<u8>), u32> = HashMap::new();
-        let event_keys: Vec<u32> = events
-            .iter()
-            .map(|ev| {
-                let next = keys.len() as u32;
-                *keys.entry(key_of(ev)).or_insert(next)
-            })
-            .collect();
-        let key_count = keys.len();
-        let checkpoint_count = events.len() / CHASE_CHECKPOINT_EVENTS + 1;
-        let mut checkpoints = vec![0_u32; checkpoint_count * key_count];
-        let mut running = vec![0_u32; key_count];
-        for c in 1..checkpoint_count {
-            let from = (c - 1) * CHASE_CHECKPOINT_EVENTS;
-            for (i, &key) in event_keys
-                .iter()
-                .enumerate()
-                .skip(from)
-                .take(CHASE_CHECKPOINT_EVENTS)
-            {
-                running[key as usize] = i as u32 + 1;
-            }
-            checkpoints[c * key_count..(c + 1) * key_count].copy_from_slice(&running);
-        }
-        Self {
-            event_keys,
-            key_count,
-            checkpoints,
-            latest: vec![0; key_count],
-            fired: Vec::with_capacity(key_count),
-        }
-    }
-
-    /// Whether the index was built for `events` (same length).
-    #[must_use]
-    pub fn covers(&self, events: &[ControlEvent]) -> bool {
-        self.event_keys.len() == events.len()
-    }
-
-    /// Visits, in event order, the latest event per `(track, controller)`
-    /// strictly before `events[before]`, optionally only for `track`.
-    /// Real-time safe: no allocation, at most one checkpoint span scanned.
-    pub fn visit_latest_before(
-        &mut self,
-        events: &[ControlEvent],
-        before: usize,
-        track: Option<u64>,
-        mut visit: impl FnMut(ControlEvent),
-    ) {
-        let before = before.min(self.event_keys.len()).min(events.len());
-        if self.key_count == 0 {
-            return;
-        }
-        let checkpoint = before / CHASE_CHECKPOINT_EVENTS;
-        let base = checkpoint * self.key_count;
-        self.latest
-            .copy_from_slice(&self.checkpoints[base..base + self.key_count]);
-        let from = checkpoint * CHASE_CHECKPOINT_EVENTS;
-        for i in from..before {
-            self.latest[self.event_keys[i] as usize] = i as u32 + 1;
-        }
-        self.fired.clear();
-        for &slot in &self.latest {
-            if slot != 0 {
-                let index = slot - 1;
-                if track.is_none_or(|t| events[index as usize].track_id == t) {
-                    self.fired.push(index);
-                }
-            }
-        }
-        self.fired.sort_unstable();
-        for &index in &self.fired {
-            visit(events[index as usize]);
         }
     }
 }
@@ -1576,21 +1454,41 @@ mod tests {
     }
 
     #[test]
-    fn cloned_chase_index_keeps_scratch_capacity() {
-        let events: Vec<ControlEvent> = (0..32_u64)
-            .map(|i| ControlEvent {
-                channel: None,
-                tick: i,
-                track_id: 1,
-                kind: MidiControlKind::ControlChange((i % 4) as u8),
-                value: i as i16,
-            })
-            .collect();
-        let index = ControlChaseIndex::new(&events);
-        let cloned = index.clone();
-        assert!(
-            cloned.fired.capacity() >= cloned.key_count,
-            "cloning must not drop the allocation-free chase scratch"
+    fn indexed_bank_chase_crosses_checkpoints_and_filters_tracks() {
+        let event = |tick, track_id, kind, value, channel| ControlEvent {
+            tick,
+            track_id,
+            kind,
+            value,
+            channel,
+        };
+        let bank = MidiControlKind::ControlChange(0);
+        let lsb = MidiControlKind::ControlChange(32);
+        let program = MidiControlKind::ProgramChange;
+        let mut events = vec![
+            event(0, 1, bank, 3, Some(2)),
+            event(0, 1, lsb, 5, Some(2)),
+            event(1, 1, program, 40, Some(2)),
+        ];
+        events.extend(
+            (2..10_000).map(|tick| event(tick, 2, MidiControlKind::ControlChange(1), 12, None)),
+        );
+        events.push(event(10_000, 1, bank, 7, Some(2)));
+        events.push(event(10_001, 1, lsb, 9, Some(2)));
+        events.push(event(10_002, 1, program, 48, Some(2)));
+        let mut index = ControlChaseIndex::new(&events).clone();
+        let mut got = Vec::with_capacity(8);
+        index.visit_latest_before(&events, events.len() - 1, Some(1), |ev| got.push(ev));
+        assert_eq!(
+            got,
+            [&events[..3], &events[events.len() - 3..events.len() - 1]].concat()
+        );
+        got.clear();
+        index.visit_latest_before(&events, events.len(), Some(1), |ev| got.push(ev));
+        assert_eq!(
+            got,
+            &events[events.len() - 3..],
+            "the later program owns both newer selectors"
         );
     }
 
