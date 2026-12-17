@@ -230,6 +230,7 @@ pub(super) fn clip_menu(
     playhead: u64,
     division: GridDivision,
     group: &[ClipRef],
+    recording: bool,
 ) -> Option<ClipAction> {
     let group_len = group.len();
     let ctx = ui.ctx().clone();
@@ -311,6 +312,25 @@ pub(super) fn clip_menu(
         .clicked()
     {
         action = Some(ClipAction::Duplicate);
+    }
+    let repeats = if recording {
+        Err(repeat::RECORDING)
+    } else {
+        repeat::Plan::loop_selection(project, group)
+    };
+    let repeat_label = match repeats {
+        Ok(count) => format!("Repeat to Loop End · {count}×"),
+        Err(_) => Id::RepeatToLoopEnd.menu_label().to_owned(),
+    };
+    let button = egui::Button::new(repeat_label).shortcut_text(Id::RepeatToLoopEnd.shortcut(&ctx));
+    let response = ui.add_enabled(repeats.is_ok(), button);
+    if let Err(reason) = repeats {
+        response.on_disabled_hover_text(reason);
+    } else if response
+        .on_hover_text("Repeat whole phrases without moving other clips. For a custom range, Ctrl/Cmd+Shift-drag right.")
+        .clicked()
+    {
+        action = Some(ClipAction::Repeat(repeat::Extent::LoopEnd));
     }
     if ui
         .add(

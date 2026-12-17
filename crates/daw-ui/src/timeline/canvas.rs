@@ -74,10 +74,10 @@ impl TimelineView {
             if let Some((hit, _, _)) = hovered_clip {
                 self.hover_hint = Some(match hit {
                     SelectedClip::Audio(_) => {
-                        "Drag: Move · Ctrl/Cmd+Drag: Copy · Edges: Trim · Alt+Drag: Slip · Dots: Fade · 0: Mute"
+                        "Ctrl/Cmd+drag: Copy · Add Shift: Repeat · Alt+drag: Slip · Edges: Trim · Dots: Fade"
                     }
                     SelectedClip::Midi(_) => {
-                        "Drag: Move · Ctrl/Cmd+Drag: Copy · Edges: Trim · Double-click: Edit · 0: Mute"
+                        "Ctrl/Cmd+drag: Copy · Add Shift: Repeat · Edges: Trim · Double-click: Edit · 0: Mute"
                     }
                 });
             }
@@ -199,6 +199,7 @@ impl TimelineView {
                         None => TimelineDrag::Moving {
                             track_id,
                             clip: hit,
+                            repeating: false,
                             grab_offset_ticks: pointer_tick as i64 - cstart as i64,
                         },
                     });
@@ -353,6 +354,7 @@ impl TimelineView {
                         playhead_tick,
                         self.snap,
                         &group,
+                        frame.section_time_locked,
                     ) {
                         actions.push(action);
                     }

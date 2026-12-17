@@ -352,6 +352,7 @@ impl TimelineView {
                                 playhead_tick,
                                 self.snap,
                                 &group,
+                                section_time_locked,
                             )
                         } else {
                             ui.weak("Select a clip to edit it.");
@@ -762,6 +763,8 @@ Shift+drag: draw a new loop · right-click: add a marker",
                 actions.push(ClipAction::Delete);
             } else if has_selection && edit.duplicate {
                 actions.push(ClipAction::Duplicate);
+            } else if has_selection && Id::RepeatToLoopEnd.pressed(ui) {
+                actions.push(ClipAction::Repeat(repeat::Extent::LoopEnd));
             } else if has_selection && edit.loop_selection {
                 actions.push(ClipAction::LoopSelection);
             } else if self.selection.len() == 1 && edit.split {
@@ -797,9 +800,17 @@ Shift+drag: draw a new loop · right-click: add a marker",
                         | ClipAction::DeleteTime
                         | ClipAction::DuplicateTime
                         | ClipAction::LoopSelection
+                        | ClipAction::Repeat(_)
                 )
             {
-                out.status = Some(sections::LOCK_HINT.to_owned());
+                out.status = Some(
+                    if matches!(action, ClipAction::Repeat(_)) {
+                        repeat::RECORDING
+                    } else {
+                        sections::LOCK_HINT
+                    }
+                    .to_owned(),
+                );
                 continue;
             }
             self.apply_clip_action(

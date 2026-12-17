@@ -15,6 +15,7 @@ pub(super) enum TimelineDrag {
         track_id: u64,
         clip: SelectedClip,
         grab_offset_ticks: i64,
+        repeating: bool,
     },
     Trimming {
         track_id: u64,
@@ -177,6 +178,7 @@ impl TimelineView {
                 track_id,
                 clip,
                 grab_offset_ticks,
+                repeating,
             } => {
                 if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     self.drag = TimelineDrag::None;
@@ -184,7 +186,7 @@ impl TimelineView {
                 }
                 // Allow switching between move and copy while dragging. If key-up
                 // and mouse-up share a frame, use modifiers at the actual drop.
-                let copy = ui.input(|i| {
+                let modifiers = ui.input(|i| {
                     i.events
                         .iter()
                         .find_map(|event| match event {
@@ -193,11 +195,12 @@ impl TimelineView {
                                 pressed: false,
                                 modifiers,
                                 ..
-                            } => Some(modifiers.command),
+                            } => Some(*modifiers),
                             _ => None,
                         })
-                        .unwrap_or(i.modifiers.command)
+                        .unwrap_or(i.modifiers)
                 });
+                let copy = modifiers.command;
                 // Off the lanes (above, below, or over the headers) the
                 // clip follows the nearest lane rather than cancelling.
                 let move_lane = drop_lane.or_else(|| {
@@ -224,6 +227,32 @@ impl TimelineView {
                             vec![(track_id, clip)]
                         };
                     let linked_ok = link_selection(project, &mut group);
+                    if repeating || (copy && modifiers.shift) {
+                        // Once repeats are visible, releasing either modifier before the
+                        // pointer must never turn the gesture into a destructive move.
+                        self.drag = TimelineDrag::Moving {
+                            track_id,
+                            clip,
+                            grab_offset_ticks,
+                            repeating: true,
+                        };
+                        let extent = repeat::Extent::Drag(relative.saturating_sub(old_start));
+                        let plan = if frame.section_time_locked {
+                            Err(repeat::RECORDING)
+                        } else if !linked_ok {
+                            Err(LINK_WARNING)
+                        } else {
+                            repeat::Plan::new(project, &group, extent)
+                        };
+                        repeat::preview(ui, project, &group, plan, grid, lane_rects, pos);
+                        if release {
+                            match plan {
+                                Ok(_) => frame.actions.push(ClipAction::Repeat(extent)),
+                                Err(reason) => out.status = Some(reason.into()),
+                            }
+                        }
+                        return;
+                    }
                     if !linked_ok && release {
                         out.status = Some(LINK_WARNING.into());
                     }

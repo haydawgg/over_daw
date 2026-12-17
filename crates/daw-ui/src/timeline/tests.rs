@@ -1,5 +1,7 @@
 use super::*;
 
+mod phrase_repeat;
+
 fn run_timeline_frame(
     ctx: &egui::Context,
     view: &mut TimelineView,
@@ -2328,6 +2330,16 @@ fn drag_copy(
     to: (usize, f32),
     cancel: bool,
 ) -> egui::CursorIcon {
+    drag_clips(app, from, to, cancel, false)
+}
+
+fn drag_clips(
+    app: &mut crate::DawApp,
+    from: (usize, f32),
+    to: (usize, f32),
+    cancel: bool,
+    repeat: bool,
+) -> egui::CursorIcon {
     let ctx = egui::Context::default();
     theme::install(&ctx);
     let mut frame = eframe::Frame::_new_kittest();
@@ -2360,12 +2372,20 @@ fn drag_copy(
     let item = ClipboardItem::Notes(Vec::new());
     clipboard::store(&ctx, item.clone());
     let before = app.project.clone();
-    let mods = egui::Modifiers::COMMAND;
-    let button = |pos, pressed| egui::Event::PointerButton {
+    let mods = if repeat {
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT
+    } else {
+        egui::Modifiers::COMMAND
+    };
+    let button = |pos, pressed: bool| egui::Event::PointerButton {
         pos,
         pressed,
         button: egui::PointerButton::Primary,
-        modifiers: mods,
+        modifiers: if repeat && !pressed {
+            egui::Modifiers::NONE
+        } else {
+            mods
+        },
     };
     let mut event =
         |app: &mut crate::DawApp, e| draw(app, vec![egui::Event::ModifiersChanged(mods), e]);
@@ -2386,6 +2406,14 @@ fn drag_copy(
                 repeat: false,
                 modifiers: mods,
             },
+        );
+    }
+    if repeat {
+        // Release the chord while still holding the mouse. A visible repeat
+        // preview must never fall through to a destructive move.
+        draw(
+            app,
+            vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)],
         );
     }
     // Even when both are delivered together, releasing the modifier AFTER

@@ -162,7 +162,7 @@ impl DawApp {
                             self.command_item(ui, id, ui_time);
                         }
                         ui.separator();
-                        for id in [Id::EditClip, Id::LoopClip, Id::MuteClip, Id::Quantize] {
+                        for id in [Id::EditClip, Id::LoopClip, Id::RepeatToLoopEnd, Id::MuteClip, Id::Quantize] {
                             self.command_item(ui, id, ui_time);
                         }
                         ui.separator();

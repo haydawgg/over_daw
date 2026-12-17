@@ -6,6 +6,8 @@
 //! `OVERDAW_CAPTURE_SCALE` overrides pixels per UI point for display-scale checks, and
 //! `OVERDAW_CAPTURE_SIZE=1280x720` sizes the window instead of maximizing it.
 
+mod sequence;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +27,8 @@ pub(crate) enum Scenario {
     Demo,
     /// The song starter with named sections.
     Sections,
+    /// Four bars of the demo inside a sixteen-bar loop.
+    Repeat,
     /// The demo with extra tracks and a multi-clip selection.
     Tracks,
     /// The demo in the Mixer tab.
@@ -59,6 +63,7 @@ pub(crate) enum Scenario {
 
 pub(crate) struct Capture {
     path: PathBuf,
+    pub(super) sequence: Option<sequence::Sequence>,
     pub scenario: Scenario,
     frames: u32,
     requested: bool,
@@ -69,6 +74,7 @@ impl Capture {
     pub(crate) fn from_env() -> Option<Self> {
         let path = PathBuf::from(std::env::var_os("OVERDAW_CAPTURE")?);
         let scenario = match std::env::var("OVERDAW_CAPTURE_SCENARIO").as_deref() {
+            Ok("repeat") => Scenario::Repeat,
             Ok("empty") => Scenario::Empty,
             Ok("start") => Scenario::Start,
             Ok("sections") => Scenario::Sections,
@@ -94,6 +100,11 @@ impl Capture {
             _ => Scenario::Demo,
         };
         Some(Self {
+            sequence: if path == std::path::Path::new("-") {
+                sequence::Sequence::from_env()
+            } else {
+                None
+            },
             path,
             scenario,
             frames: 0,
@@ -120,6 +131,10 @@ impl Capture {
             ctx.set_pixels_per_point(scale);
         }
         self.frames += 1;
+        if let Some(sequence) = &self.sequence {
+            sequence.tick(ctx);
+            return;
+        }
         if self.done.load(Ordering::Acquire) {
             std::process::exit(0);
         }
@@ -147,13 +162,17 @@ impl Capture {
 
 /// Writes an image as binary PPM (P6), which needs no image-encoding dependency.
 fn write_ppm(path: &std::path::Path, image: &egui::ColorImage) -> std::io::Result<()> {
+    std::fs::write(path, ppm(image))
+}
+
+fn ppm(image: &egui::ColorImage) -> Vec<u8> {
     let [width, height] = image.resolution();
     let mut bytes = format!("P6\n{width} {height}\n255\n").into_bytes();
     bytes.reserve(width * height * 3);
     for pixel in image.pixels() {
         bytes.extend_from_slice(&[pixel.r(), pixel.g(), pixel.b()]);
     }
-    std::fs::write(path, bytes)
+    bytes
 }
 
 impl DawApp {
@@ -176,6 +195,11 @@ impl DawApp {
         self.request_project_action(ProjectAction::Demo, 0.0);
         match scenario {
             Scenario::Sections => unreachable!(),
+            Scenario::Repeat => {
+                self.project.transport.loop_region.end_tick *= 4;
+                self.timeline.pixels_per_beat = 11.0;
+                self.sync_project_to_engine(false, None);
+            }
             Scenario::Mixer => {
                 self.bottom_tab = BottomTab::Mixer;
                 self.add_return(false, 0.0);

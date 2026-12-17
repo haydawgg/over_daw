@@ -77,6 +77,16 @@ To copy a clip or a selection, hold **Ctrl** (**⌘** on Mac) and drag the
 body of a clip. Check the destination in the preview, then release the mouse
 to place the copies. **Esc** cancels. Your clipboard stays intact.
 
+To build a longer groove, select clips on one or more tracks and
+**Ctrl+Shift-drag** (**⌘⇧-drag** on Mac) a clip body to the right.
+Each step adds a whole copy of the phrase, including its gaps. Check the
+count and range, then drop. **Esc** cancels. Or enable a longer loop and
+choose **Clip → Repeat Clips to Loop End** (also in Actions and command
+search). Only full repetitions are placed; a partial bar or phrase at the
+end stays clear. The last copy is selected. **Undo** removes all the copies
+together. No music is pushed aside or layered on occupied tracks.
+The per-edit limit is 64 repeats and 1,024 new clips.
+
 Press **Ctrl+G** (**⌘G** on Mac) or choose **Transport → Go to Bar…** to
 jump without a marker. Type `13` for the start of bar 13, `13.3` for beat 3,
 or `13:3:240` for a precise tick. Check the position, elapsed time and meter
