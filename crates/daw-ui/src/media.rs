@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,6 +14,7 @@ pub(crate) enum MediaUse {
     Import {
         track_id: u64,
         tick: u64,
+        destination: std::sync::Weak<()>,
     },
     /// Drop-to-new-track: appends the track and clip atomically (one undo
     /// step) only after the decode succeeds.
@@ -51,6 +52,9 @@ struct Reply {
 }
 
 pub(crate) struct MediaLoader {
+    // Undo can rewind Project::next_id. Only the UI owns these tokens:
+    // a queued decode must not keep a removed destination alive.
+    import_targets: HashMap<u64, Arc<()>>,
     session: Arc<AtomicU64>,
     requests: Sender<Request>,
     replies: Receiver<Reply>,
@@ -80,6 +84,7 @@ impl MediaLoader {
             }
         });
         Self {
+            import_targets: HashMap::new(),
             session,
             requests,
             replies,
@@ -89,7 +94,13 @@ impl MediaLoader {
         }
     }
 
+    pub(crate) fn retain_import_targets(&mut self, project: &Project) {
+        self.import_targets
+            .retain(|&id, token| Arc::weak_count(token) > 0 && project.track(id).is_some());
+    }
+
     pub(crate) fn reset(&mut self) {
+        self.import_targets.clear();
         self.session.fetch_add(1, Ordering::Relaxed);
         self.pending.clear();
         self.pending_tempo.clear();
@@ -174,11 +185,15 @@ impl DawApp {
     }
 
     pub(crate) fn import_audio_at(&mut self, path: PathBuf, track_id: u64, tick: u64) {
-        if self
-            .project
-            .track(track_id)
-            .is_some_and(daw_core::Track::is_frozen)
-        {
+        let Some(track) = self.project.track(track_id) else {
+            self.set_status(
+                "Import cancelled: track no longer exists",
+                true,
+                self.last_ui_time,
+            );
+            return;
+        };
+        if track.is_frozen() {
             self.set_status(
                 "Unfreeze the track before importing audio",
                 true,
@@ -186,8 +201,20 @@ impl DawApp {
             );
             return;
         }
-        self.media_loader
-            .request(path, MediaUse::Import { track_id, tick });
+        let destination = Arc::downgrade(
+            self.media_loader
+                .import_targets
+                .entry(track_id)
+                .or_default(),
+        );
+        self.media_loader.request(
+            path,
+            MediaUse::Import {
+                track_id,
+                tick,
+                destination,
+            },
+        );
     }
 
     pub(crate) fn import_audio_new_track(&mut self, path: PathBuf, tick: u64) {
@@ -326,12 +353,22 @@ impl DawApp {
                     self.set_status(format!("Imported {name}"), false, ui_time);
                 }
                 MediaUse::Tempo(_) => unreachable!("tempo render handled before media import"),
-                MediaUse::Import { track_id, tick } => {
-                    if !self
-                        .project
-                        .track(track_id)
-                        .is_some_and(daw_core::Track::accepts_clips)
+                MediaUse::Import {
+                    track_id,
+                    tick,
+                    destination,
+                } => {
+                    if destination.upgrade().is_none()
+                        || !self
+                            .project
+                            .track(track_id)
+                            .is_some_and(daw_core::Track::accepts_clips)
                     {
+                        self.set_status(
+                            format!("Import cancelled: the original track for {} is no longer available", path.display()),
+                            true,
+                            ui_time,
+                        );
                         continue;
                     }
                     if self.undo.gesture_in_progress {
@@ -764,5 +801,76 @@ mod tests {
                     .state_blob
             )[0] <= daw_plugins::MAX_PAD_FRAMES
         );
+    }
+
+    fn drain_imports(app: &mut DawApp) {
+        for _ in 0..300 {
+            app.poll_media(0.1);
+            if !app.media_loader.is_loading() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("media loader did not drain");
+    }
+
+    #[test]
+    fn pending_import_cannot_follow_a_reused_track_id_after_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.wav");
+        daw_engine::write_recording_wav(&path, 8_000, &[0.1; 1600]).unwrap();
+        let mut app = DawApp::new();
+        let add = |app: &mut DawApp| app.project.add_track("Guitar").unwrap();
+        let old = app.edit(crate::edit::Sync::TRACKS, add);
+        app.import_audio_at(path.clone(), old, 0);
+        // Even a fast decode cannot apply until the next poll.
+        app.perform_undo(0.);
+        assert!(app.project.track(old).is_none());
+        let new = app.edit(crate::edit::Sync::TRACKS, add);
+        assert_eq!(old, new, "the new track must exercise ID reuse");
+        let before = app.project.clone();
+        // A fresh drop on the replacement is still valid, even for the same WAV.
+        app.import_audio_at(path, new, 960);
+        drain_imports(&mut app);
+        let clips = &app.project.track(new).unwrap().audio_clips;
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].start_tick, 960);
+        assert!(
+            app.status_messages_for_test()
+                .iter()
+                .any(|message| message.contains("Import cancelled"))
+        );
+        app.perform_undo(0.2);
+        assert_eq!(
+            app.project, before,
+            "only the fresh drop should be undoable"
+        );
+    }
+
+    #[test]
+    fn pending_imports_survive_history_changes_only_for_surviving_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.wav");
+        daw_engine::write_recording_wav(&path, 8_000, &[0.1; 1600]).unwrap();
+        let mut app = DawApp::new();
+        let stable = app.project.tracks[0].id;
+        let initial = app.project.track(stable).unwrap().audio_clips.len();
+        let removed = app.edit(crate::edit::Sync::TRACKS, |app| {
+            app.project.add_track("Temporary").unwrap()
+        });
+        app.edit(crate::edit::Sync::NONE, |app| app.project.add_marker(960));
+        app.import_audio_at(path.clone(), stable, 0);
+        app.import_audio_at(path.clone(), removed, 240);
+        app.import_audio_at(path, stable, 480);
+        app.jump_history(-2, 0.);
+        assert!(app.project.track(removed).is_none());
+        app.perform_redo(0.);
+        assert!(app.project.track(removed).is_some());
+        drain_imports(&mut app);
+        assert_eq!(
+            app.project.track(stable).unwrap().audio_clips.len(),
+            initial + 2
+        );
+        assert!(app.project.track(removed).unwrap().audio_clips.is_empty());
     }
 }
