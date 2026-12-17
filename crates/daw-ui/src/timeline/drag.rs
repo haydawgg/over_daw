@@ -53,6 +53,37 @@ pub(super) struct SlipMember {
     pub(super) warp_markers: Vec<daw_core::WarpMarker>,
 }
 
+/// Test linked copies on a trial project: a stacked destination or a tempo
+/// change that retimes the microphones differently could break later edits.
+fn copy_drop(
+    project: &mut Project,
+    group: &[ClipRef],
+    tick: u64,
+    track_delta: i64,
+    follow: bool,
+    linked: bool,
+) -> Result<Vec<ClipRef>, &'static str> {
+    let mut trial = linked.then(|| project.clone());
+    let copies = clipboard::drag_copy_clips(
+        trial.as_mut().unwrap_or(project),
+        group,
+        tick,
+        track_delta,
+        follow,
+    )?;
+    if let Some(trial) = trial {
+        for &(track, clip) in &copies {
+            if let SelectedClip::Audio(id) = clip
+                && members(&trial, track, id).is_none()
+            {
+                return Err("Copy needs a clear, aligned position for every linked recording.");
+            }
+        }
+        *project = trial;
+    }
+    Ok(copies)
+}
+
 impl TimelineView {
     pub(super) fn handle_lane_drag(
         &mut self,
@@ -147,6 +178,26 @@ impl TimelineView {
                 clip,
                 grab_offset_ticks,
             } => {
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.drag = TimelineDrag::None;
+                    return;
+                }
+                // Allow switching between move and copy while dragging. If key-up
+                // and mouse-up share a frame, use modifiers at the actual drop.
+                let copy = ui.input(|i| {
+                    i.events
+                        .iter()
+                        .find_map(|event| match event {
+                            egui::Event::PointerButton {
+                                button: egui::PointerButton::Primary,
+                                pressed: false,
+                                modifiers,
+                                ..
+                            } => Some(modifiers.command),
+                            _ => None,
+                        })
+                        .unwrap_or(i.modifiers.command)
+                });
                 // Off the lanes (above, below, or over the headers) the
                 // clip follows the nearest lane rather than cancelling.
                 let move_lane = drop_lane.or_else(|| {
@@ -189,12 +240,17 @@ impl TimelineView {
                     // Drops must land on visible, clip-accepting tracks.
                     let linked = has_linked_audio(project, &group);
                     let fits = linked_ok
+                        && (!copy || (tick_delta, track_delta) != (0, 0))
                         && (!linked || track_delta == 0)
-                        && group.iter().all(|&(t, _)| {
+                        && group.iter().all(|&(t, member)| {
                             proj_index_of(t).is_some_and(|i| {
                                 let to = i as i64 + track_delta;
                                 (0..project.tracks.len() as i64).contains(&to)
                                     && project.tracks[to as usize].accepts_clips()
+                                    // Don't add an unmatched take to a linked row.
+                                    && !(copy && track_delta != 0
+                                        && matches!(member, SelectedClip::Audio(_))
+                                        && project.tracks[to as usize].edit_group != 0)
                                     && (track_delta == 0
                                         || !self.track_hidden(project, to as usize)
                                             && lane_rects.iter().any(|(lane_track, _, _)| {
@@ -221,7 +277,8 @@ impl TimelineView {
                             let at = (start as i64 + tick_delta) as u64;
                             let label = if member == clip {
                                 format!(
-                                    "{} · {}",
+                                    "{}{} · {}",
+                                    if copy { "Copy → " } else { "" },
                                     project
                                         .track(lane_rects[lane].0)
                                         .map_or("", |t| t.name.as_str()),
@@ -236,12 +293,58 @@ impl TimelineView {
                                 &label,
                             );
                         }
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                        ui.ctx().set_cursor_icon(if copy {
+                            egui::CursorIcon::Copy
+                        } else {
+                            egui::CursorIcon::Grabbing
+                        });
                     } else {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                        if copy && release && linked_ok {
+                            out.status = Some(
+                                if (tick_delta, track_delta) == (0, 0) {
+                                    "Drop at another position to copy"
+                                } else if linked {
+                                    "Copy linked recordings along their original tracks"
+                                } else {
+                                    "Choose a destination that fits every selected clip"
+                                }
+                                .into(),
+                            );
+                        }
                     }
                     if release && fits {
-                        if group.len() == 1 {
+                        if copy {
+                            let first = earliest.saturating_add_signed(tick_delta);
+                            match copy_drop(
+                                project,
+                                &group,
+                                first,
+                                track_delta,
+                                self.auto_follow,
+                                linked,
+                            ) {
+                                Ok(copies) => {
+                                    // The grabbed clip need not be first in the group.
+                                    if let Some(index) =
+                                        group.iter().position(|&r| r == (track_id, clip))
+                                    {
+                                        let (track, selected) = copies[index];
+                                        *selected_track_id = Some(track);
+                                        *selected_clip = Some(selected);
+                                    }
+                                    out.sequence_dirty |= self.auto_follow;
+                                    mark_group_edit(out, &copies);
+                                    out.status = Some(format!(
+                                        "Copied {} at {}",
+                                        clipboard::clips_label(project, &copies),
+                                        meter.position(first)
+                                    ));
+                                    self.selection = copies;
+                                }
+                                Err(reason) => out.status = Some(reason.into()),
+                            }
+                        } else if group.len() == 1 {
                             if clip.move_to(project, track_id, target, tick) {
                                 if self.auto_follow {
                                     out.sequence_dirty = true;

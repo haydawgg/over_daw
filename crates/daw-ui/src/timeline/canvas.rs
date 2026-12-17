@@ -74,10 +74,10 @@ impl TimelineView {
             if let Some((hit, _, _)) = hovered_clip {
                 self.hover_hint = Some(match hit {
                     SelectedClip::Audio(_) => {
-                        "Drag: Move · Edges: Trim · Alt+Drag: Slip · Dots: Fade · 0: Mute"
+                        "Drag: Move · Ctrl/Cmd+Drag: Copy · Edges: Trim · Alt+Drag: Slip · Dots: Fade · 0: Mute"
                     }
                     SelectedClip::Midi(_) => {
-                        "Drag: Move · Edges: Trim · Double-click: Edit · 0: Mute"
+                        "Drag: Move · Ctrl/Cmd+Drag: Copy · Edges: Trim · Double-click: Edit · 0: Mute"
                     }
                 });
             }
@@ -161,7 +161,14 @@ impl TimelineView {
                     find_any_clip_hit(&project.tracks[track_idx], lane_rect, px_per_tick, pos)
                 {
                     if !self.selection.contains(&(track_id, hit)) {
-                        if additive {
+                        // Ctrl/Cmd-click still toggles selection. On a body drag the
+                        // same modifier means copy, not "include the old selection".
+                        let copying = is_resize.is_none()
+                            && ui.input(|i| {
+                                i.modifiers.command
+                                    && !(i.modifiers.alt && matches!(hit, SelectedClip::Audio(_)))
+                            });
+                        if additive && !copying {
                             self.selection.push((track_id, hit));
                         } else {
                             self.selection = vec![(track_id, hit)];

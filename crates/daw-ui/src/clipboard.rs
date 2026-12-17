@@ -376,6 +376,43 @@ pub(crate) fn paste_clips(
     if project.tracks[top].is_frozen() {
         return Err("Unfreeze the track before pasting clips");
     }
+    place_clips(project, top, tick, clips, false)
+}
+
+/// Capture every source before inserting any copies. This also handles a drag
+/// onto another source row without rereading automation we just wrote. Never
+/// publish the snapshot to either clipboard.
+pub(crate) fn drag_copy_clips(
+    project: &mut Project,
+    group: &[ClipRef],
+    first_tick: u64,
+    track_delta: i64,
+    follow_automation: bool,
+) -> Result<Vec<ClipRef>, &'static str> {
+    let top = group
+        .iter()
+        .filter_map(|(id, _)| project.tracks.iter().position(|t| t.id == *id))
+        .min()
+        .and_then(|i| usize::try_from(i as i64 + track_delta).ok())
+        .ok_or("Choose a destination that fits every selected clip")?;
+    let item = if follow_automation {
+        ClipboardItem::for_cut(project, group)
+    } else {
+        ClipboardItem::from_clips(project, group)
+    };
+    let Some(ClipboardItem::Clips(copied)) = item else {
+        return Err("Select clips to copy");
+    };
+    place_clips(project, top, first_tick, &copied, true)
+}
+
+fn place_clips(
+    project: &mut Project,
+    top: usize,
+    tick: u64,
+    clips: &[CopiedClip],
+    exact_drop: bool,
+) -> Result<Vec<ClipRef>, &'static str> {
     let last = project.tracks.len() - 1;
     // Validate the whole selection first: a single incompatible send or
     // parameter must not produce a partial paste or silently lose points.
@@ -383,12 +420,23 @@ pub(crate) fn paste_clips(
     let preserve_rows = clips.iter().any(CopiedClip::has_automation);
     let mut source_rows = std::collections::HashMap::new();
     for entry in clips {
-        let wanted = top.saturating_add(entry.track_offset).min(last);
-        let Some(index) = (0..=last)
-            .filter(|&i| project.tracks[i].accepts_clips())
-            .min_by_key(|&i| (i.abs_diff(wanted), i < wanted))
-        else {
-            return Err("No track accepts clips");
+        let wanted = top.saturating_add(entry.track_offset);
+        let index = if exact_drop {
+            // A drag must never land on a different row than its preview.
+            if !project
+                .tracks
+                .get(wanted)
+                .is_some_and(|t| t.accepts_clips())
+            {
+                return Err("Choose a destination that fits every selected clip");
+            }
+            wanted
+        } else {
+            let wanted = wanted.min(last);
+            (0..=last)
+                .filter(|&i| project.tracks[i].accepts_clips())
+                .min_by_key(|&i| (i.abs_diff(wanted), i < wanted))
+                .ok_or("No track accepts clips")?
         };
         // Last-row clamping or skipping a frozen/return track can fold two
         // rows together. Their same-tick lane points would then overwrite.
@@ -403,13 +451,24 @@ pub(crate) fn paste_clips(
         }
         let start = tick.saturating_add(entry.start_offset);
         for copied in &entry.automation {
-            if copied
-                .target
-                .destination(&mut project.tracks[index])
-                .is_none()
+            let Some(lane) = copied.target.destination(&mut project.tracks[index]) else {
+                return Err(if exact_drop {
+                    "Copy needs matching send and plug-in lanes. Try the original track."
+                } else {
+                    "Paste needs matching send and plug-in lanes. Paste on the original track or undo Cut."
+                });
+            };
+            // In particular, don't overwrite a source point when a copy
+            // partially overlaps its original. Reject the whole drag instead.
+            if exact_drop
+                && copied.lane.points.iter().any(|point| {
+                    lane.points
+                        .binary_search_by_key(&start.saturating_add(point.tick), |p| p.tick)
+                        .is_ok()
+                })
             {
                 return Err(
-                    "Paste needs matching send and plug-in lanes. Paste on the original track or undo Cut.",
+                    "Copy would overwrite automation. Choose another position or turn off automation follow.",
                 );
             }
         }
