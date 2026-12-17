@@ -175,7 +175,12 @@ impl DawApp {
                             self.command_item(ui, id, ui_time);
                         }
                         ui.separator();
-                        for id in [Id::ReverseAudio, Id::NormalizeAudio, Id::ConsolidateClip] {
+                        for id in [
+                            Id::ReverseAudio,
+                            Id::NormalizeAudio,
+                            Id::StripSilence,
+                            Id::ConsolidateClip,
+                        ] {
                             self.command_item(ui, id, ui_time);
                         }
                         ui.separator();

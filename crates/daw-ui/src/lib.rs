@@ -59,6 +59,7 @@ mod spectrum;
 mod start_screen;
 mod status_bar;
 mod step_editor;
+mod strip_silence;
 mod studio;
 mod submix;
 mod tempo_lane;
@@ -262,6 +263,7 @@ struct DawApp {
     samples: sample_browser::SampleBrowser,
     track_render: Option<track_render::TrackRenderJob>,
     clip_process: Option<clip_process::ClipProcessJob>,
+    strip_silence: Option<strip_silence::StripSilence>,
     audio_to_midi: audio_to_midi::AudioToMidiPanel,
     #[cfg(feature = "youtube")]
     youtube_import: youtube_import::YouTubeImport,
@@ -427,6 +429,7 @@ impl DawApp {
             ),
             track_render: None,
             clip_process: None,
+            strip_silence: None,
             audio_to_midi: audio_to_midi::AudioToMidiPanel::default(),
             #[cfg(feature = "youtube")]
             youtube_import: youtube_import::YouTubeImport::default(),
@@ -623,11 +626,13 @@ impl eframe::App for DawApp {
         self.poll_media(ui_time);
         self.poll_track_render(ui_time);
         self.poll_clip_process(ui_time);
+        self.update_strip_silence();
         self.poll_audio_to_midi(ui_time);
         #[cfg(feature = "youtube")]
         self.poll_youtube_import(ui_time);
         if self.track_render.is_some()
             || self.clip_process.is_some()
+            || self.strip_silence_measuring()
             || self.audio_to_midi.is_running()
             || self.youtube_import_running()
             || self.audio_to_midi.sf_download_active()

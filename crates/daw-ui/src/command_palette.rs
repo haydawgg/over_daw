@@ -434,8 +434,8 @@ impl PaletteEntry {
             NextMarker => "No later marker",
             PreviousMarker => "No earlier marker",
             ExtractGuitar if !cfg!(feature = "onnx") => "Requires an ONNX build",
-            SplitIntoStems | ExtractGuitar | SliceToDrumRack | ConsolidateClip | TranscribeClip
-            | TranscribeDrums | SliceSampler => {
+            SplitIntoStems | ExtractGuitar | SliceToDrumRack | ConsolidateClip | StripSilence
+            | TranscribeClip | TranscribeDrums | SliceSampler => {
                 if app.is_recording() || app.recording.is_finalizing() {
                     "Finish recording first"
                 } else if app.audio_to_midi.is_running() || app.clip_process.is_some() {

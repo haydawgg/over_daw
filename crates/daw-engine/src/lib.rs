@@ -27,6 +27,7 @@ pub mod note_fx;
 pub mod plugin_isolation;
 pub mod sample_refs;
 pub mod sequencer;
+pub mod silence;
 pub mod synth;
 mod tempo_clip;
 
@@ -64,5 +65,6 @@ pub use midi_in::{
 };
 pub use midi_out::{MidiOutputError, MidiOutputHost, list_midi_output_ports};
 pub use sequencer::{AudioRenderContext, NoteSink, Sequencer};
+pub use silence::{SilenceMap, SilenceSettings};
 pub use synth::{MAX_VOICES, NoteSource, Synth};
 pub use tempo_clip::{TempoClipRender, direct_rate as tempo_clip_direct_rate};

@@ -1876,6 +1876,7 @@ fn clip_tracks_context_menu_targets_right_clicked_audio() {
         Id::TranscribeClip,
         Id::TranscribeDrums,
         Id::SliceToDrumRack,
+        Id::StripSilence,
         Id::ConsolidateClip,
     ] {
         assert!(

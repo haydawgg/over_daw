@@ -503,6 +503,7 @@ impl DawApp {
                     if let (Some(tid), Some(SelectedClip::Audio(ac_id))) =
                         (self.selected_track_id, self.selected_clip)
                     {
+                        self.draw_strip_silence(ui, ui_time);
                         let editor_out = self.audio_editor.ui(
                             ui,
                             &mut self.project,
