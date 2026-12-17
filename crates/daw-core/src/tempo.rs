@@ -217,6 +217,16 @@ impl TempoMap {
             .map_or(tick, |next| tick.min(next as f64))
     }
 
+    /// Exact tempo-change ticks strictly inside the window, in timeline order.
+    /// Unlike rounded sample boundaries, these retain the musical position.
+    pub fn change_ticks_between(&self, start: u64, end: u64) -> impl Iterator<Item = u64> + '_ {
+        let first = self.changes.partition_point(|change| change.tick <= start);
+        self.changes[first..]
+            .iter()
+            .map(|change| change.tick)
+            .take_while(move |&tick| tick < end)
+    }
+
     /// Returns the next rounded tempo change sample strictly after `after_sample`.
     /// A zero sample rate has no change samples.
     #[must_use]
