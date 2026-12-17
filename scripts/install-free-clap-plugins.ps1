@@ -65,7 +65,7 @@ function Find-Asset($plugin) {
 # asset and/or the checksum pinned in the manifest's per-plug-in "sha256" map
 # (asset file name -> hex digest; used for assets uploaded before GitHub started
 # publishing digests). Every available checksum must match; a mismatch aborts the
-# install. An asset with neither is reported instead of silently trusted.
+# install. A package without either digest must not be extracted or run.
 function Assert-Digest($plugin, $asset, $path) {
     $expected = @()
     if ($asset.Digest) {
@@ -82,8 +82,7 @@ function Assert-Digest($plugin, $asset, $path) {
         $expected += @{ Source = 'pinned'; Hash = $pinned.Value.ToLowerInvariant() }
     }
     if (-not $expected) {
-        Write-Warning "  no published or pinned checksum for $($asset.Name); installed without verification"
-        return
+        throw "no published or pinned SHA-256 for $($asset.Name); not installed. Use a verified release or ask the publisher for a checksum."
     }
     $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
     foreach ($check in $expected) {

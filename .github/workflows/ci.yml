@@ -41,6 +41,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libudev-dev libxkbcommon-dev libjack-jackd2-dev libpipewire-0.3-dev libspa-0.2-dev
       - uses: Swatinem/rust-cache@v2
+      - name: Verify Windows plug-in installer checksum policy (offline)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/test-plugin-download-integrity.ps1
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # The isolation e2e tests spawn this binary and fail (never skip)
