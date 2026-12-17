@@ -165,7 +165,7 @@ impl NoteSink for TrackMixer {
             slot.synth.channel_cc(cc, value, source, channel);
         }
         self.clap_rack
-            .queue_control_change(track_id, channel, cc, value);
+            .queue_control_change_from(track_id, channel, cc, value, source);
     }
 
     fn pitch_bend(&mut self, track_id: u64, bend: i16, channel: Option<u8>, source: NoteSource) {
@@ -184,7 +184,7 @@ impl NoteSink for TrackMixer {
             range = slot.synth.bend_range(source, channel);
         }
         self.clap_rack
-            .queue_bend_with_range(track_id, channel, bend, range);
+            .queue_bend_with_range(track_id, channel, bend, range, source);
     }
 
     fn channel_pressure(

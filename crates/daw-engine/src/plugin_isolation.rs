@@ -89,7 +89,7 @@ impl Events {
 
     /// Return the number of input events discarded by this insertion.
     pub(crate) fn push(&mut self, event: IsolationEvent) -> u64 {
-        let release = Self::is_release(event.kind);
+        let release = Self::is_release(&event);
         if self.reset_only || (!release && self.ordinary == MAX_EVENTS - RELEASE_RESERVE) {
             return 1;
         }
@@ -101,7 +101,7 @@ impl Events {
             if let Some(index) = self
                 .items
                 .iter()
-                .rposition(|event| !Self::is_release(event.kind))
+                .rposition(|event| !Self::is_release(event))
             {
                 self.items.copy_within(index + 1..self.len, index);
                 self.len -= 1;
@@ -126,8 +126,16 @@ impl Events {
         discarded
     }
 
-    fn is_release(kind: u32) -> bool {
-        matches!(kind, EVENT_NOTE_OFF | EVENT_CHOKE | EVENT_RESET)
+    fn is_release(event: &IsolationEvent) -> bool {
+        // Applied both in the node mirror and when several callbacks
+        // share a transport quantum. A note-off cannot release a voice
+        // whose earlier pedal-down reached the child but pedal-up did not.
+        match event.kind {
+            EVENT_NOTE_OFF | EVENT_CHOKE | EVENT_RESET => true,
+            EVENT_CC => (event.a == 64 && event.b < 64) || matches!(event.a, 120 | 123),
+            EVENT_PITCH_BEND => event.a == 0,
+            _ => false,
+        }
     }
 
     fn user_count(&self) -> u64 {
@@ -167,6 +175,7 @@ struct Block {
     sequence: u64,
     input: Stereo,
     sidechain: Stereo,
+    sidechain_connected: bool,
     output: Stereo,
     events: Events,
 }
@@ -178,6 +187,7 @@ impl Block {
             sequence: 0,
             input: stereo(quantum),
             sidechain: stereo(quantum),
+            sidechain_connected: false,
             output: stereo(quantum),
             events: Events::new(),
         }
@@ -219,8 +229,8 @@ pub trait HostProcessor: Send + 'static {
         events: &[IsolationEvent],
     );
 
-    /// Sidechain-aware variant; the default ignores the sidechain input
-    /// (silence-filled when the client supplied none).
+    /// Called for quanta with a routed sidechain, including digital silence.
+    /// Without a route the host calls `process` instead.
     #[allow(clippy::too_many_arguments)]
     fn process_sc(
         &mut self,
@@ -403,6 +413,7 @@ impl IsolatedClient {
         while start < frames {
             if self.position == 0 {
                 self.begin_quantum();
+                self.capture.sidechain_connected = false;
                 self.capture.transport =
                     transport.map(|t| advance_transport(*t, start, self.sample_rate));
             }
@@ -413,6 +424,9 @@ impl IsolatedClient {
             self.capture.input[1][plane.clone()].copy_from_slice(&input_r[start..end]);
             match sidechain {
                 Some((sc_l, sc_r)) => {
+                    // The CLAP constant mask applies to the entire quantum.
+                    // A routed span makes this port variable, even if silent.
+                    self.capture.sidechain_connected = true;
                     self.capture.sidechain[0][plane.clone()].copy_from_slice(&sc_l[start..end]);
                     self.capture.sidechain[1][plane.clone()].copy_from_slice(&sc_r[start..end]);
                 }
@@ -601,15 +615,25 @@ fn run_host<P: HostProcessor>(
         left.fill(0.0);
         right.fill(0.0);
         processor.set_transport(block.transport);
-        processor.process_sc(
-            &block.input[0],
-            &block.input[1],
-            &block.sidechain[0],
-            &block.sidechain[1],
-            left,
-            right,
-            &block.events.items[..block.events.len],
-        );
+        if block.sidechain_connected {
+            processor.process_sc(
+                &block.input[0],
+                &block.input[1],
+                &block.sidechain[0],
+                &block.sidechain[1],
+                left,
+                right,
+                block.events.as_slice(),
+            );
+        } else {
+            processor.process(
+                &block.input[0],
+                &block.input[1],
+                left,
+                right,
+                block.events.as_slice(),
+            );
+        }
         results.push(block).expect("result capacity");
         shared.host_blocks.fetch_add(1, Ordering::Release);
         #[cfg(test)]

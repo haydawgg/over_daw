@@ -301,6 +301,11 @@ impl AudioEngine {
         self.mixer.clap_rack.first_failed_plugin()
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_sidechain_source(&self, track_id: u64, index: usize) -> u64 {
+        self.mixer.clap_rack.sidechain_source(track_id, index)
+    }
+
     /// Whether the CLAP node mounted at `(track_id, role)` runs isolated.
     #[must_use]
     pub fn is_clap_node_isolated(&self, track_id: u64, role: ClapPluginRole) -> bool {

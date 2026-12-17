@@ -99,6 +99,7 @@ const RELEASE_RESERVE: usize = 128;
 /// modulators can never starve notes (lowest-priority events drop first).
 const PARAM_RESERVE: usize = 384;
 const MAX_PLUGIN_CHANNELS: usize = 8;
+const MAX_AUDIO_PORTS: usize = 64;
 const MAX_SCAN_DEPTH: usize = 8;
 pub(crate) const MAX_PLUGIN_LATENCY: usize = 32_768;
 
@@ -326,6 +327,9 @@ pub struct ClapAudioNode {
     /// 31-bit, so the node allocates its own per-voice IDs instead of
     /// truncating (which made loop repeats and chord voices collide).
     held_seq_notes: [Option<HeldNote>; MAX_HELD_SEQ_NOTES],
+    /// Channels a sequenced note or controller used since the last stop.
+    /// A pedal or bend can outlive the final note-off.
+    sequencer_channels: u16,
     next_clap_note_id: u32,
     /// MIDI channel (0..=15) the node's notes, controllers and bends are
     /// sent on: the track's MIDI channel setting, so multi-timbral
@@ -337,6 +341,7 @@ pub struct ClapAudioNode {
     /// Mirror of queued events for the isolated child (fixed-capacity,
     /// allocation-free like `input_events`).
     iso_events: crate::plugin_isolation::Events,
+    dropped_mirror_events: u64,
     /// Scratch the isolation client writes into before the result is
     /// copied into the output ports (sized `max_frames` at activation).
     iso_scratch_l: Vec<f32>,
