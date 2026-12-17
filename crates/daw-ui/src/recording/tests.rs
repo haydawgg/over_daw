@@ -15,6 +15,53 @@ pub(crate) fn wait_for_recording(app: &mut DawApp) {
 }
 
 #[test]
+fn recording_landing_is_independent_of_a_held_mixer_fader() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, track) = midi_test_app();
+    app.files.recovery = None;
+    app.doc.path = Some(dir.path().join("Song.overdaw.json"));
+    app.recording.session.as_mut().unwrap().audio = Some(AudioTake {
+        started: true,
+        sample_rate: 48_000,
+        samples: vec![0.25; 9_600],
+        ..Default::default()
+    });
+    let original = app.project.track(track).unwrap().volume;
+    // Stop hands off the audio to the worker. The mixer stays editable.
+    assert!(!app.finish_recording(0.0, true));
+    assert!(app.recording.is_finalizing());
+    app.undo.frame_before = Some(app.project.clone());
+    app.project.track_mut(track).unwrap().volume = 0.31;
+    app.commit_frame_edits(true, false);
+    wait_for_recording(&mut app);
+    let wav = PathBuf::from(&app.project.track(track).unwrap().audio_clips[0].file_path);
+    // Moving an already-held fader normally doesn't capture a new frame
+    // snapshot. A fresh gesture, on the other hand, does.
+    if !app.undo.gesture_in_progress {
+        app.undo.frame_before = Some(app.project.clone());
+    }
+    app.project.track_mut(track).unwrap().volume = 0.41;
+    app.commit_frame_edits(true, false);
+    app.commit_frame_edits(false, false);
+
+    let state = |app: &DawApp| {
+        let t = app.project.track(track).unwrap();
+        (t.audio_clips.len(), t.volume)
+    };
+    assert_eq!(state(&app), (1, 0.41));
+    for expected in [(1, 0.31), (0, 0.31), (0, original)] {
+        app.perform_undo(0.5);
+        assert_eq!(state(&app), expected);
+    }
+    assert!(!app.undo.history.can_undo());
+    for expected in [(0, 0.31), (1, 0.31), (1, 0.41)] {
+        app.perform_redo(0.6);
+        assert_eq!(state(&app), expected);
+    }
+    assert!(wav.is_file());
+}
+
+#[test]
 fn hardware_recording_preserves_channel_and_allows_one_tick_notes() {
     let mut recording = MidiRecording::default();
     let source = MidiSource::Hardware {
