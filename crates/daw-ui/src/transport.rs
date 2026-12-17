@@ -1894,9 +1894,8 @@ fn draw_master_meter(
     }
 }
 
-/// "2" for a bar line, "2.3" for beat 3 of bar 2 (`beat` is 0-based).
 /// Playhead as `mm:ss.mmm` at the project tempo.
-fn format_clock(tick: u64, tempo: &TempoMap) -> String {
+pub(super) fn format_clock(tick: u64, tempo: &TempoMap) -> String {
     let millis = (tempo.tick_to_seconds(tick) * 1000.0).round() as u64;
     format!(
         "{:02}:{:02}.{:03}",

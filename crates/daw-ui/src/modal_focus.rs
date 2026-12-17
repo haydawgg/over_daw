@@ -43,12 +43,12 @@ fn fresh_escape(ctx: &Context) -> bool {
 impl FocusManager {
     /// Leave backdrop clicks and programmatic closes to egui. Escape belongs
     /// to the top modal only after its nested popup or field has yielded.
-    /// The palette search box is the palette's keyboard interface.
+    /// The palette and Go to Bar use the field itself as their keyboard interface.
     pub fn modal_should_close(&self, modal: &egui::ModalResponse<()>, owner: Modal) -> bool {
         let ctx = &modal.response.ctx;
         if self.popup_last_pass
             || popup_open(ctx)
-            || (owner != Modal::Palette && self.text_last_pass)
+            || (!matches!(owner, Modal::Palette | Modal::GoToBar) && self.text_last_pass)
             || pass_focus(ctx).modal != Some(owner)
             || !ctx.input(|i| i.focused)
             || !fresh_escape(ctx)
@@ -115,6 +115,7 @@ pub(crate) enum Modal {
     AudioImport,
     YouTubeImport,
     Palette,
+    GoToBar,
     Start,
 }
 
@@ -137,6 +138,8 @@ impl ModalStack {
                 Some(Modal::YouTubeImport)
             } else if app.palette.is_open() {
                 Some(Modal::Palette)
+            } else if app.go_to_bar.is_some() {
+                Some(Modal::GoToBar)
             } else if app.start_screen_visible() {
                 Some(Modal::Start)
             } else {
@@ -265,11 +268,15 @@ impl DawApp {
             return None;
         }
         if active && stack.foreground.is_none() {
-            if !blocked && CommandId::FindCommand.consume(ctx) {
-                self.run_command(CommandId::FindCommand, ctx, time);
+            if !blocked
+                && let Some(id) = [CommandId::FindCommand, CommandId::GoToBar]
+                    .into_iter()
+                    .find(|id| id.consume(ctx) && self.command_enabled(*id, ctx))
+            {
+                self.run_command(id, ctx, time);
                 pass = PassFocus {
                     blocked: true,
-                    modal: Some(Modal::Palette),
+                    modal: ModalStack::read(self, ctx).foreground,
                     window: None,
                 };
             } else if (!blocked || window == Some(Window::Shortcuts))
@@ -283,6 +290,10 @@ impl DawApp {
         ctx.data_mut(|data| data.insert_temp(gate_id(), pass));
         if pass.modal == Some(Modal::Palette) {
             self.draw_command_palette(ctx, time);
+            return None;
+        }
+        if pass.modal == Some(Modal::GoToBar) {
+            self.draw_go_to_bar(ctx);
             return None;
         }
         // egui modals handle their own dismissal and backdrop clicks.

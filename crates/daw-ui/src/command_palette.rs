@@ -417,6 +417,7 @@ impl PaletteEntry {
             Redo => "Nothing to redo",
             ActualSize => "Already at 100%",
             SetTempo | ToggleLoop => "Stop recording first",
+            GoToBar => "Wait for the take to finish",
             ScanPlugins => "Scan in progress",
             InstrumentParameters => "Select a live instrument",
             EffectParameters => "Select a live effect",

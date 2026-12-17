@@ -60,6 +60,12 @@ the music, rounded up to a bar, and lasts at least one bar.
 - Right-click to loop, duplicate or move a section. **Remove Section Label**
   keeps the music. **Delete Section and Its Bars** closes the gap.
 
+Press **Ctrl+G** (**⌘G** on Mac) or choose **Transport → Go to Bar…** to
+jump without a marker. Type `13` for the start of bar 13, `13.3` for beat 3,
+or `13:3:240` for a precise tick. Check the position, elapsed time and meter
+before pressing **Enter**. **Esc** cancels. The dialog uses the current
+arrangement ruler's range and leaves playback, looping and selection alone.
+
 Click the song overview in the transport to seek or drag the outlined
 window to scroll without changing playback. Use the View menu for the
 full-width overview when space is tight.

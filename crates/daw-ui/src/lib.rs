@@ -32,6 +32,7 @@ mod engine_commands;
 mod engine_sync;
 #[cfg(test)]
 mod feel_tests;
+mod go_to_bar;
 mod history;
 mod keyboard_input;
 mod media;
@@ -221,6 +222,7 @@ struct DawApp {
     studio: studio::Studio,
     shortcuts: shortcuts::Editor,
     palette: command_palette::Palette,
+    go_to_bar: Option<go_to_bar::Prompt>,
     status_bar: StatusBar,
     reliability: reliability::Dashboard,
     engine_track_ids: Vec<u64>,
@@ -354,6 +356,7 @@ impl DawApp {
             studio: studio::Studio::new(settings.studio.clone()),
             shortcuts: shortcuts::Editor::new(settings.shortcuts.clone()),
             palette: Default::default(),
+            go_to_bar: None,
             status_bar: StatusBar::default(),
             reliability: Default::default(),
             engine_track_ids,
