@@ -1,6 +1,10 @@
-//! OverDAW desktop entry point. The application lives in the `daw_ui`
-//! library so tests, benchmarks and other tools can build on it.
+//! OverDAW desktop entry point. All normal launches still go to the DAW.
+mod groove_studies;
 
 fn main() -> eframe::Result {
-    daw_ui::run()
+    if std::env::args_os().skip(1).eq(["--groove-studies"]) {
+        groove_studies::run()
+    } else {
+        daw_ui::run()
+    }
 }
