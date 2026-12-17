@@ -25,6 +25,44 @@ pub fn builtin_presets_for(plugin_id: &str) -> Vec<BuiltinPreset> {
         .collect()
 }
 
+/// Stable Delay ids and the musical grid shared by the editor, CLAP text and DSP.
+pub mod delay {
+    pub const TIME: u32 = 0;
+    pub const FEEDBACK: u32 = 1;
+    pub const PING_PONG: u32 = 2;
+    pub const TONE: u32 = 3;
+    pub const MIX: u32 = 4;
+    pub const SYNC: u32 = 5;
+    pub const DUCK: u32 = 6;
+    pub const DOTTED_EIGHTH: usize = 6;
+    /// Stored indices are part of the project format. Append, never reorder.
+    /// Lengths in quarter notes. T = triplet, D = dotted.
+    pub const DIVISIONS: &[(&str, f64)] = &[
+        ("Free", 0.),
+        ("1/16T", 1. / 6.),
+        ("1/16", 0.25),
+        ("1/16D", 0.375),
+        ("1/8T", 1. / 3.),
+        ("1/8", 0.5),
+        ("1/8D", 0.75),
+        ("1/4T", 2. / 3.),
+        ("1/4", 1.),
+    ];
+
+    /// A missing host tempo uses 120 BPM. Limit the longest tap to 3 s
+    /// (a quarter note at the bottom of OverDAW's 20–300 BPM range).
+    #[must_use]
+    pub fn seconds(index: usize, bpm: f64) -> Option<f64> {
+        let &(_, quarters) = DIVISIONS.get(index)?;
+        let bpm = if bpm.is_finite() && bpm > 0. {
+            bpm.clamp(20., 300.)
+        } else {
+            120.
+        };
+        (index != 0).then_some(quarters * 60. / bpm)
+    }
+}
+
 /// Built-in EQ parameter ids (see `eq::PARAMS`).
 pub mod eq {
     pub const HP_ON: u32 = 0;

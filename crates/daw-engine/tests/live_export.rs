@@ -102,7 +102,7 @@ impl Live {
                     role,
                     RATE,
                     MAX_BLOCK_FRAMES,
-                    None,
+                    (!cfg.state_blob.is_empty()).then_some(cfg.state_blob.as_ref()),
                 )
                 .unwrap();
                 plugins.push(plugin);
@@ -455,4 +455,162 @@ fn export_and_preview_preserve_treble_and_reject_ultrasonic_aliases() {
             }
         }
     }
+}
+
+#[test]
+fn dotted_eighth_tracks_host_tempo_in_live_playback_and_the_exported_file() {
+    let preset = daw_plugins::host_api::builtin_presets_for(daw_plugins::DELAY_ID)
+        .into_iter()
+        .find(|p| p.name == "Dotted Eighth")
+        .unwrap();
+    for (bpm, expected_delay) in [(120., 18_000), (96., 22_500)] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("pulse.wav");
+        let mut p = Project::demo_4bar();
+        p.master_volume = 1.;
+        p.tracks[0].volume = 1.;
+        p.tracks[0].pan = 0.;
+        p.transport.bpm = bpm;
+        p.transport.loop_region.enabled = false;
+        p.tempo_points.clear();
+        let mut pulse = vec![0.; RATE as usize * 2];
+        pulse[IMPULSE * 2..IMPULSE * 2 + 2].fill(0.25);
+        daw_engine::audio_input::write_recording_wav(&source, RATE, &pulse).unwrap();
+        let track = p.tracks[0].id;
+        p.tracks[0].clips.clear();
+        p.add_audio_clip(track, "Impulse", source.to_string_lossy(), 0, 1920)
+            .unwrap();
+        let mut delay = effect(daw_plugins::DELAY_ID);
+        delay.state_blob = daw_plugins::preset_state(&delay.plugin_id, preset.params)
+            .unwrap()
+            .into();
+        p.tracks[0].clap_effects.push(delay);
+        let path = dir.path().join("echo.wav");
+        export_project_to_wav(
+            &p,
+            &path,
+            ExportConfig {
+                sample_rate: RATE,
+                format: WavFormat::Float32,
+                range: ExportRange::FullSong,
+                tail_secs: 0.0,
+                dither: false,
+                normalize_target_lufs: None,
+                normalize_peak_ceiling_db: None,
+                container: None,
+                auto_plugin_tail: false,
+            },
+        )
+        .unwrap();
+        let capture = Live::new(&p).capture(RATE as usize);
+        let wav = hound::WavReader::open(path)
+            .unwrap()
+            .samples::<f32>()
+            .take(capture.len())
+            .map(Result::unwrap)
+            .collect::<Vec<_>>();
+        let first_echo = |samples: &[f32]| {
+            samples
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .enumerate()
+                .skip(IMPULSE + 2)
+                .find(|(_, frame)| frame.iter().any(|s| s.abs() > 0.001))
+                .map(|(i, _)| i - IMPULSE)
+        };
+        assert_eq!(
+            (first_echo(&capture), first_echo(&wav)),
+            (Some(expected_delay), Some(expected_delay)),
+            "BPM {bpm}"
+        );
+        assert_eq!(capture.len(), wav.len());
+        // The WAV writer clears residuals below -400 dBFS.
+        let residual = capture
+            .iter()
+            .zip(&wav)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(residual < 1e-18, "BPM {bpm}: live vs export {residual}");
+    }
+}
+
+/// Compare the old and current Delay on the same 48 kHz callback workload:
+/// `cargo test --release -p daw-engine --test live_export delay_budget -- --ignored --nocapture`
+#[test]
+#[ignore = "wall-clock benchmark, not a CI timing assertion"]
+fn delay_budget() {
+    use std::time::Instant;
+    for frames in [64usize, 128, 256] {
+        let mut project = Project::demo_4bar();
+        project.transport.loop_region.enabled = true;
+        project.transport.bpm = 120.;
+        project.tempo_points = vec![daw_core::TempoPoint {
+            tick: 7680,
+            bpm: 96.,
+        }];
+        let preset = daw_plugins::host_api::builtin_presets_for(daw_plugins::DELAY_ID)
+            .into_iter()
+            .find(|p| p.name == "Dotted Eighth")
+            .unwrap();
+        let mut params = preset.params.to_vec();
+        params.push((daw_plugins::host_api::delay::DUCK, 0.8));
+        let mut delay = effect(daw_plugins::DELAY_ID);
+        delay.state_blob = daw_plugins::preset_state(&delay.plugin_id, &params)
+            .unwrap()
+            .into();
+        project.tracks[0].clap_effects.push(delay);
+        let mut live = Live::new(&project);
+        let mut block = vec![0.; 2 * frames];
+        let mut times = Vec::with_capacity(12000);
+        for i in 0..12100 {
+            let start = Instant::now();
+            live.engine.render_interleaved_f32(&mut block, 2);
+            let elapsed = start.elapsed().as_secs_f64() * 1e6;
+            if i >= 100 {
+                times.push(elapsed);
+            }
+            std::hint::black_box(&block);
+        }
+        times.sort_by(f64::total_cmp);
+        let deadline = 1e6 * frames as f64 / f64::from(RATE);
+        let mean = times.iter().sum::<f64>() / times.len() as f64;
+        let late = times.iter().filter(|t| **t > deadline).count();
+        println!(
+            "{frames} frames, mean {mean:.2}us ({:.2}%), p99 {:.2}us, worst {:.2}us, {late}/12000 late",
+            mean * 100. / deadline,
+            times[11880],
+            times[11999]
+        );
+    }
+}
+
+#[test]
+fn older_delay_projects_restore_free_time_and_disable_duck_on_an_edited_instance() {
+    let mut state =
+        daw_plugins::preset_state(daw_plugins::DELAY_ID, &[(0, 500.), (4, 0.35)]).unwrap();
+    // Original five-id ODP1 state, before Sync and Duck were added.
+    state.truncate(8 + 5 * 12);
+    state[4..8].copy_from_slice(&5_u32.to_le_bytes());
+    use daw_plugins::host_api::delay::{DUCK, SYNC, TIME};
+    let edited =
+        daw_plugins::preset_state(daw_plugins::DELAY_ID, &[(SYNC, 6.), (DUCK, 0.8)]).unwrap();
+    let (mut plugin, node) = LoadedClapPlugin::load_from_path(
+        Path::new(BUILTIN_BUNDLE_PATH),
+        daw_plugins::DELAY_ID,
+        "",
+        ClapPluginRole::Effect(0),
+        RATE,
+        MAX_BLOCK_FRAMES,
+        Some(&edited),
+    )
+    .unwrap();
+    plugin.deactivate_node(node);
+    let canonical = plugin.save_state().unwrap();
+    plugin.load_state(&state).unwrap();
+    let params = plugin.list_params();
+    let read = |id| params.iter().find(|p| p.id == id).unwrap().value;
+    assert_eq!((read(TIME), read(SYNC), read(DUCK)), (500., 0., 0.));
+    plugin.load_state(&edited).unwrap();
+    assert_eq!(plugin.save_state().unwrap(), canonical);
 }
