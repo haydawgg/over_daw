@@ -1,6 +1,8 @@
 use super::*;
 use daw_core::SharedTelemetry;
 
+mod deferred_save;
+
 fn wait_for_recording(app: &mut DawApp) {
     let job = app
         .recording
