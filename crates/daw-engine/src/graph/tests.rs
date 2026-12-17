@@ -12,7 +12,7 @@ fn push_live(
     })
 }
 
-/// The original per-tap trig implementation, kept as the reference.
+/// Direct per-tap trigonometric reference for the rotation recurrence.
 fn sinc_at_reference(samples: &[f32], src_pos: f64, step: f64) -> f32 {
     const HALF: isize = 16;
     let fc = 0.45 / step.max(1.0);
@@ -28,7 +28,7 @@ fn sinc_at_reference(samples: &[f32], src_pos: f64, step: f64) -> f32 {
             continue;
         }
         let window = 0.5 + 0.5 * (core::f64::consts::PI * d / HALF as f64).cos();
-        let x = core::f64::consts::PI * fc * d;
+        let x = core::f64::consts::TAU * fc * d;
         let sinc = if x.abs() < 1e-6 { 1.0 } else { x.sin() / x };
         let weight = sinc * window;
         acc += f64::from(samples[tap as usize]) * weight;
