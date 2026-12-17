@@ -985,12 +985,14 @@ impl DawApp {
         path: PathBuf,
         ui_time: f64,
     ) {
+        // A cache hit is also a new choice and must supersede any in-flight decode.
+        self.media_loader.cancel_sampler_load(track_id, role);
         if let Some(decoded) = self.audio_cache.get_cached(&path).cloned() {
             self.apply_sampler_sample(track_id, role, &path, &decoded, ui_time);
-        } else if self.media_loader.request(
-            path.clone(),
-            crate::media::MediaUse::SamplerSample { track_id, role },
-        ) {
+        } else if self
+            .media_loader
+            .request_sampler(&self.project, track_id, role, path.clone())
+        {
             self.set_status(
                 format!("Loading sample {}…", media_name(&path)),
                 false,
