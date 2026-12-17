@@ -186,6 +186,9 @@ fn handle_http_connection(
     server_stopped: Arc<AtomicBool>,
     dispatch_timeout: Duration,
 ) -> io::Result<()> {
+    // macOS can inherit the listener's nonblocking mode on accept. Each
+    // connection has its own worker and must wait for the next request chunk.
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(HTTP_IO_TIMEOUT))?;
     stream.set_write_timeout(Some(HTTP_IO_TIMEOUT))?;
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -894,6 +897,45 @@ mod tests {
         drop(server);
         assert!(!disc.exists(), "discovery file is cleaned up on drop");
         let _ = ui_thread.join();
+    }
+
+    #[test]
+    fn http_worker_waits_for_remaining_chunks_on_inherited_nonblocking_socket() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        // Simulate macOS accept() semantics on every platform.
+        stream.set_nonblocking(true).unwrap();
+        client
+            .write_all(b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .unwrap();
+        let (done, result) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let (tx, _rx) = mpsc::channel();
+            done.send(handle_http_connection(
+                stream,
+                "test",
+                &tx,
+                &|| {},
+                Arc::new(AtomicBool::new(false)),
+                DISPATCH_TIMEOUT,
+            ))
+            .unwrap();
+        });
+        // A pause between headers and the first chunk must not end the request.
+        let early = result.recv_timeout(Duration::from_millis(100));
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "{early:?}"
+        );
+        let payload = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        write!(client, "{:x}\r\n{payload}\r\n0\r\n\r\n", payload.len()).unwrap();
+        result.recv_timeout(HTTP_IO_TIMEOUT).unwrap().unwrap();
+        worker.join().unwrap();
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200 OK"));
+        assert!(raw.contains("\"result\":{}"));
     }
 
     #[test]
