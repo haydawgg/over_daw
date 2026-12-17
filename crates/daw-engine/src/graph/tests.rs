@@ -6508,7 +6508,9 @@ fn output_test_tone_stays_off_master_with_a_direct_route() {
     let mut output = [0.0_f32; 512 * 4];
     assert_no_alloc(|| engine.render_interleaved_f32(&mut output, 4));
     let peak = output
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|f| f[0].abs())
         .fold(0.0, f32::max);
     assert!(peak > 0.1);
