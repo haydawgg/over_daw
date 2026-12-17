@@ -2319,3 +2319,208 @@ fn fit_starter_is_consumed_once() {
     );
     assert_eq!(view.pixels_per_beat, 51.);
 }
+
+/// Real arrangement input, from a clip body to a snapped destination, in the
+/// full app so selection, clipboard, engine-dirty and undo routing all run.
+fn drag_copy(
+    app: &mut crate::DawApp,
+    from: (usize, f32),
+    to: (usize, f32),
+    cancel: bool,
+) -> egui::CursorIcon {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut draw = |app: &mut crate::DawApp, events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1340., 900.),
+                )),
+                ..Default::default()
+            },
+            |ui| eframe::App::ui(app, ui, &mut frame),
+        );
+        output.textures_delta.clear();
+        output.platform_output.cursor_icon
+    };
+    draw(app, vec![]);
+    draw(app, vec![]);
+    let point = |(row, beat): (usize, f32)| {
+        let lane = app.timeline.last_lane_rects[row].1;
+        egui::pos2(
+            lane.left() + app.timeline.pixels_per_beat * beat,
+            lane.center().y,
+        )
+    };
+    let start = point(from);
+    let target = point(to);
+    let item = ClipboardItem::Notes(Vec::new());
+    clipboard::store(&ctx, item.clone());
+    let before = app.project.clone();
+    let mods = egui::Modifiers::COMMAND;
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: mods,
+    };
+    let mut event =
+        |app: &mut crate::DawApp, e| draw(app, vec![egui::Event::ModifiersChanged(mods), e]);
+    event(app, egui::Event::PointerMoved(start));
+    event(app, button(start, true));
+    let cursor = event(app, egui::Event::PointerMoved(target));
+    assert_eq!(
+        app.project.tracks, before.tracks,
+        "preview must be read-only"
+    );
+    if cancel {
+        event(
+            app,
+            egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: mods,
+            },
+        );
+    }
+    // Even when both are delivered together, releasing the modifier AFTER
+    // the mouse mustn't convert the previewed copy into a destructive move.
+    draw(
+        app,
+        vec![
+            button(target, false),
+            egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+        ],
+    );
+    assert_eq!(clipboard::in_app(&ctx), Some(item));
+    cursor
+}
+
+#[test]
+fn drag_copy_makes_an_independent_clip_without_adding_a_previous_selection() {
+    let mut app = crate::DawApp::new();
+    app.project = crate::empty_project();
+    let t = app.project.tracks[0].id;
+    let a = app.project.add_clip(t, "Motif", 0, 1920).unwrap();
+    let note = app.project.add_note(t, a, 60, 98, 480, 240).unwrap();
+    let b = app.project.add_clip(t, "Previous", 7680, 960).unwrap();
+    app.selected_track_id = Some(t);
+    app.selected_clip = Some(SelectedClip::Midi(b));
+    let before = app.project.clone();
+    let cursor = drag_copy(&mut app, (0, 0.5), (0, 4.65), false);
+    let row = &app.project.tracks[0];
+    assert_eq!(row.clips.len(), 3);
+    assert_eq!(cursor, egui::CursorIcon::Copy);
+    assert_eq!(&row.clips[..2], &before.tracks[0].clips[..]);
+    let copy = &row.clips[2];
+    assert_eq!((copy.name.as_str(), copy.start_tick), ("Motif", 3840));
+    assert_ne!(copy.id, a);
+    assert_ne!(copy.notes[0].id, note);
+    assert_eq!(app.selected_clip, Some(SelectedClip::Midi(copy.id)));
+    assert_eq!(app.timeline.selection.len(), 1);
+    let after = app.project.clone();
+    assert_eq!(app.undo.history.undo_len(), 1);
+    app.perform_undo(0.);
+    assert_eq!(app.project.tracks, before.tracks);
+    app.perform_redo(0.);
+    assert_eq!(app.project.tracks, after.tracks);
+}
+
+#[test]
+fn drag_copy_places_a_mixed_group_relative_to_the_grabbed_clip() {
+    let mut app = crate::DawApp::new();
+    app.project = crate::empty_project();
+    let p = &mut app.project;
+    let t1 = p.tracks[0].id;
+    let t2 = p.add_track("Two").unwrap();
+    let t3 = p.add_track("Three").unwrap();
+    let midi = p.add_clip(t1, "Verse", 0, 960).unwrap();
+    let audio = p.add_audio_clip(t2, "Room", "room.wav", 960, 1920).unwrap();
+    p.audio_clip_mut(t2, audio).unwrap().offset_secs = 0.4;
+    p.track_mut(t1)
+        .unwrap()
+        .pan_automation
+        .insert_point(120, 0.5);
+    app.selected_track_id = Some(t1);
+    app.selected_clip = Some(SelectedClip::Midi(midi));
+    app.timeline.selection = vec![
+        (t1, SelectedClip::Midi(midi)),
+        (t2, SelectedClip::Audio(audio)),
+    ];
+    app.timeline.auto_follow = true;
+    let before = p.clone();
+    drag_copy(&mut app, (1, 1.5), (2, 5.5), false);
+    let p = &app.project;
+    assert_eq!(p.tracks[0], before.tracks[0]);
+    assert_eq!(p.tracks[1].audio_clips, before.tracks[1].audio_clips);
+    assert_eq!(p.tracks[1].clips[0].start_tick, 3840);
+    assert_eq!(p.tracks[1].pan_automation.points[0].tick, 3960);
+    let copy = &p.tracks[2].audio_clips[0];
+    assert_eq!((copy.start_tick, copy.offset_secs), (4800, 0.4));
+    assert_eq!(app.timeline.selection.len(), 2);
+    assert_eq!(app.selected_track_id, Some(t3));
+    assert_eq!(app.selected_clip, Some(SelectedClip::Audio(copy.id)));
+    assert_eq!(app.undo.history.undo_len(), 1);
+    app.perform_undo(0.);
+    assert_eq!(app.project.tracks, before.tracks);
+}
+
+#[test]
+fn drag_copy_linked_takes_stay_together_and_rejected_drops_do_not_move() {
+    let mut app = crate::DawApp::new();
+    app.project = crate::empty_project();
+    let t1 = app.project.tracks[0].id;
+    let t2 = app.project.add_track("Room").unwrap();
+    for t in [t1, t2] {
+        app.project.track_mut(t).unwrap().edit_group = 1;
+        app.project
+            .add_audio_clip(t, "Mic", "mic.wav", 0, 1920)
+            .unwrap();
+    }
+    let before = app.project.clone();
+    // Same snapped point, Escape over a valid drop, then a cross-track drop.
+    for (to, cancel) in [((0, 0.85), false), ((0, 4.5), true), ((1, 4.5), false)] {
+        drag_copy(&mut app, (0, 0.5), to, cancel);
+        assert_eq!(app.project.tracks, before.tracks);
+        assert_eq!(app.undo.history.undo_len(), 0);
+    }
+    drag_copy(&mut app, (0, 0.5), (0, 4.5), false);
+    for track in &app.project.tracks {
+        assert_eq!(track.audio_clips.len(), 2);
+        assert_eq!(track.audio_clips[1].start_tick, 3840);
+    }
+    assert_eq!(app.timeline.selection.len(), 2);
+    // Repeating the drop at the same position would create indistinguishable
+    // stacks and disable all future edits of the linked copies.
+    drag_copy(&mut app, (0, 0.5), (0, 4.5), false);
+    assert!(app.project.tracks.iter().all(|t| t.audio_clips.len() == 2));
+    assert_eq!(app.undo.history.undo_len(), 1);
+}
+
+#[test]
+fn drag_copy_preserves_existing_automation_and_respects_follow_setting() {
+    let mut app = crate::DawApp::new();
+    app.project = crate::empty_project();
+    let t = app.project.tracks[0].id;
+    app.project.add_clip(t, "Keys", 0, 1920).unwrap();
+    let lane = &mut app.project.tracks[0].volume_automation;
+    lane.insert_point(240, 0.25);
+    lane.insert_point(4080, 1.0);
+    let before = app.project.clone();
+    app.timeline.auto_follow = true;
+    drag_copy(&mut app, (0, 0.5), (0, 4.5), false);
+    assert_eq!(app.project.tracks, before.tracks);
+    assert_eq!(app.undo.history.undo_len(), 0);
+    app.timeline.auto_follow = false;
+    drag_copy(&mut app, (0, 0.5), (0, 4.5), false);
+    assert_eq!(app.project.tracks[0].clips.len(), 2);
+    assert_eq!(
+        app.project.tracks[0].volume_automation,
+        before.tracks[0].volume_automation
+    );
+}

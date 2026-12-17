@@ -60,6 +60,10 @@ the music, rounded up to a bar, and lasts at least one bar.
 - Right-click to loop, duplicate or move a section. **Remove Section Label**
   keeps the music. **Delete Section and Its Bars** closes the gap.
 
+To copy a clip or a selection, hold **Ctrl** (**⌘** on Mac) and drag the
+body of a clip. Check the destination in the preview, then release the mouse
+to place the copies. **Esc** cancels. Your clipboard stays intact.
+
 Press **Ctrl+G** (**⌘G** on Mac) or choose **Transport → Go to Bar…** to
 jump without a marker. Type `13` for the start of bar 13, `13.3` for beat 3,
 or `13:3:240` for a precise tick. Check the position, elapsed time and meter
