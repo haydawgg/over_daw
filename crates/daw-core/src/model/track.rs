@@ -142,6 +142,9 @@ pub enum TrackKind {
     Group,
     /// No clips: its input is the sum of other tracks' sends (reverb / delay buses).
     Return,
+    /// A fader only: no clips and no audio. Scales the gain of every track
+    /// whose `vca` points here.
+    Vca,
 }
 
 impl TrackKind {
@@ -152,12 +155,16 @@ impl TrackKind {
             Self::Instrument => "Instrument",
             Self::Group => "Group",
             Self::Return => "Return",
+            Self::Vca => "VCA",
         }
     }
 }
 
 /// Maximum number of group (submix) buses.
 pub const MAX_GROUPS: usize = 16;
+
+/// Maximum number of VCA faders.
+pub const MAX_VCAS: usize = 16;
 
 /// A track's engine routing: kind, output bus, direct hardware pair, and
 /// sends `(return_id, level, pre_fader)` padded with zero slots.
@@ -436,6 +443,9 @@ pub struct Track {
     /// toolbar mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation_mode: Option<AutomationMode>,
+    /// VCA fader that scales this track's gain (`None` = no VCA).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vca: Option<u64>,
     /// Post-fader sends to return tracks.
     #[serde(default)]
     pub sends: Vec<TrackSend>,
@@ -516,6 +526,7 @@ impl Track {
             output_bus: None,
             hardware_output: None,
             automation_mode: None,
+            vca: None,
             edit_group: 0,
             folder: String::new(),
             sends: Vec::new(),
@@ -548,13 +559,18 @@ impl Track {
     }
 
     #[must_use]
+    pub fn is_vca(&self) -> bool {
+        self.kind == TrackKind::Vca
+    }
+
+    #[must_use]
     pub fn is_frozen(&self) -> bool {
         self.frozen.is_some()
     }
 
     #[must_use]
     pub fn accepts_clips(&self) -> bool {
-        !self.is_return() && !self.is_group() && !self.is_frozen()
+        !self.is_return() && !self.is_group() && !self.is_vca() && !self.is_frozen()
     }
 
     /// Whether this track stays audible under solo (pure model twin of the

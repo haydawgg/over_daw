@@ -2238,6 +2238,7 @@ fn compile_sequence_enforces_clip_bounds_and_tags_ids() {
         output_bus: None,
         hardware_output: None,
         automation_mode: None,
+        vca: None,
         edit_group: 0,
         folder: String::new(),
         sends: Vec::new(),
