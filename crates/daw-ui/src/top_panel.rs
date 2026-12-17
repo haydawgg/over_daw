@@ -499,6 +499,7 @@ impl DawApp {
 
                 ui.add_space(5.0);
                 let recording = self.is_recording();
+                let capture_ready = self.command_enabled(Id::Capture, &ctx);
                 let count_in_beats_left = self.count_in_beats_left(ui_time);
                 let count_in_before = self.recording.count_in_bars;
                 let count_in_flash = self.count_in_flash(ui_time);
@@ -592,7 +593,7 @@ impl DawApp {
                                 .unwrap_or_else(|| "System default".to_owned()),
                         ),
                         audio_channel_label: Some(target_map.unwrap_or(self.recording.input_channel_map).label()),
-                        capture_ready: self.retro.has_notes(),
+                        capture_ready,
                         midi_learn_mode: self.midi_learn.mode,
                         midi_learn_target: self.midi_learn.target.clone(),
                         learn_badges,

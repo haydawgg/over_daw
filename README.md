@@ -58,6 +58,21 @@ Sampler instruments still reference their existing files. The first **Save**
 asks for a new destination. Use **Collect All Media & Save…** to copy
 media into the new project folder if the song needs to travel.
 
+## Keep a MIDI idea you played before pressing Record
+
+Play the on-screen piano, Computer Keys, or an armed hardware MIDI input. Click
+**Capture** beside the on-screen keyboard, or find **Capture Recent MIDI** in
+the command palette. A layered patch becomes one MIDI clip per instrument you
+played, even if you selected a different track afterwards. One Undo removes
+the entire capture. Holding a note across a loop keeps its played length; the
+clip can extend beyond the loop, without being moved to a later bar.
+
+Stopped phrases start at the snapped playhead. During playback, their original
+song position is preserved. Capture keeps the newest phrase (a new onset after
+four seconds of silence starts another), bounded by 4,096 events, one minute of
+incoming event history and eight bars while rolling. This is a per-project,
+in-memory safety net, not a substitute for recording a whole performance.
+
 ## Arranging a song
 
 Choose **Sketch a song** to try the Sections lane with an Intro, Verse and
