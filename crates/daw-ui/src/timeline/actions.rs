@@ -35,14 +35,14 @@ impl TimelineView {
         let meter = project.signature_map();
         let mut group = self.selection.clone();
         // Edits that change clips reach every linked take in an Edit group,
-        // like a drag; a group that no longer lines up edits only what is
-        // selected and says why.
+        // like a drag. Refuse the whole action when any member cannot be matched.
         if matches!(
             action,
             ClipAction::Cut | ClipAction::Delete | ClipAction::Duplicate
         ) && !link_selection(project, &mut group)
         {
             out.status = Some(LINK_WARNING.into());
+            return;
         }
         match action {
             ClipAction::AudioCommand(id, track, clip) => {
@@ -165,7 +165,20 @@ impl TimelineView {
                 }
             }
             ClipAction::Join => {
-                if let Some((track, ids)) = joinable_midi_clips(&self.selection)
+                let selection = joinable_midi_clips(&self.selection);
+                if let Some((track, ids)) = &selection {
+                    let mut states = ids
+                        .iter()
+                        .filter_map(|id| project.clip(*track, *id).map(|c| c.muted));
+                    if let Some(first) = states.next()
+                        && states.any(|muted| muted != first)
+                    {
+                        out.status =
+                            Some("Match the MIDI clips’ mute states before joining them".into());
+                        return;
+                    }
+                }
+                if let Some((track, ids)) = selection
                     && let Some(joined) = project.join_clips(track, &ids)
                 {
                     let clip = SelectedClip::Midi(joined);

@@ -823,6 +823,28 @@ impl PianoRollView {
             {
                 self.flush_pending_click_audition(&mut out);
                 let editable_len = editable_clip_ticks(clip);
+                // A phrase is a rigid selection. Only move as far as its
+                // first/last member can go without changing the rhythm.
+                let mut delta = snap_step.max(1);
+                if matches!(key, egui::Key::ArrowLeft | egui::Key::ArrowRight) {
+                    for n in clip
+                        .notes
+                        .iter()
+                        .filter(|n| self.selected_notes.contains(&n.id))
+                    {
+                        let limit = if n.duration_ticks >= editable_len {
+                            editable_len.saturating_sub(1)
+                        } else {
+                            editable_len.saturating_sub(n.duration_ticks)
+                        };
+                        delta = delta.min(if key == egui::Key::ArrowLeft {
+                            n.start_tick
+                        } else {
+                            limit.saturating_sub(n.start_tick)
+                        });
+                    }
+                }
+                let mut moves = Vec::new();
                 let mut preview = None;
                 for note in clip
                     .notes
@@ -857,22 +879,9 @@ impl PianoRollView {
                             };
                         }
                         egui::Key::ArrowLeft => {
-                            note.start_tick = note.start_tick.saturating_sub(snap_step.max(1))
+                            note.start_tick = note.start_tick.saturating_sub(delta)
                         }
-                        _ => {
-                            // Notes at least as long as the editable area
-                            // (the loop cycle for looped clips) clamp to
-                            // the last tick instead of jumping back to 0.
-                            let limit = if note.duration_ticks >= editable_len {
-                                editable_len.saturating_sub(1)
-                            } else {
-                                editable_len.saturating_sub(note.duration_ticks)
-                            };
-                            let before = note.start_tick;
-                            note.start_tick = before
-                                .saturating_add(snap_step.max(1))
-                                .min(limit.max(before));
-                        }
+                        _ => note.start_tick = note.start_tick.saturating_add(delta),
                     }
                     if old.pitch != note.pitch {
                         // Arrow-stepped pitches under Scale Lock stay on
@@ -883,7 +892,11 @@ impl PianoRollView {
                         preview = Some((note.pitch, note.velocity));
                     }
                     out.sequence_dirty |= old != *note;
+                    if old != *note && !clip.control_events.is_empty() {
+                        moves.push((old, *note));
+                    }
                 }
+                move_poly_pressure(clip, &moves);
                 if let Some((pitch, vel)) = preview {
                     out.audition_events.push((track_id, true, pitch, vel));
                     self.pending_click_audition = Some((track_id, pitch, ui_time + 0.15));

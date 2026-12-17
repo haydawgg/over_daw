@@ -1924,3 +1924,50 @@ fn drum_paint_reaches_the_cell_under_the_release() {
     app.perform_undo(1.0);
     assert!(clip_notes(&app, track, clip).is_empty(), "one undo step");
 }
+
+#[test]
+fn arrow_moves_keep_group_spacing_and_carry_per_key_pressure() {
+    for (key, starts) in [
+        (egui::Key::ArrowLeft, [60, 180]),
+        (egui::Key::ArrowRight, [3500, 3620]),
+        (egui::Key::ArrowUp, [60, 180]),
+    ] {
+        let mut editor = Editor::new();
+        editor.frame(vec![]);
+        for start in starts {
+            let id = editor
+                .project
+                .add_note(editor.track, editor.clip, 60, 100, start, 120)
+                .unwrap();
+            editor.view.selected_notes.push(id);
+        }
+        editor
+            .project
+            .add_control_point(
+                editor.track,
+                editor.clip,
+                daw_core::MidiControlKind::PolyPressure(60),
+                starts[0] + 10,
+                95,
+            )
+            .unwrap();
+        let events = [true, false].map(|pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let out = editor.frame(events.to_vec()).0;
+        let c = editor.project.clip(editor.track, editor.clip).unwrap();
+        assert!(out.sequence_dirty);
+        assert_eq!(c.notes[1].start_tick - c.notes[0].start_tick, 120);
+        let pitch = if key == egui::Key::ArrowUp { 61 } else { 60 };
+        assert_eq!(c.notes[0].pitch, pitch);
+        assert_eq!(
+            c.control_events[0].kind,
+            MidiControlKind::PolyPressure(pitch)
+        );
+        assert_eq!(c.control_events[0].tick, c.notes[0].start_tick + 10);
+    }
+}

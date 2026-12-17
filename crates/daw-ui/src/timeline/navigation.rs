@@ -76,6 +76,11 @@ impl TimelineView {
         };
         if alt_down && !link_selection(project, &mut group) {
             out.status = Some(LINK_WARNING.into());
+            return;
+        }
+        if alt_down && target != index && has_linked_audio(project, &group) {
+            out.status = Some("Linked recordings can only move along their original tracks".into());
+            return;
         }
         if alt_down && group.len() > 1 {
             let ticks = match key {

@@ -471,3 +471,36 @@ fn focus_piano_roll(ui: &egui::Ui, editor_focus: &mut EditorFocus) {
     *editor_focus = EditorFocus::PianoRoll;
     ui.ctx().memory_mut(|m| m.stop_text_input());
 }
+
+/// Match against the original positions, once per gesture update. Updating
+/// pressure in the note loop could move it twice when keys swap or cross.
+fn move_poly_pressure(clip: &mut daw_core::Clip, moves: &[(MidiNote, MidiNote)]) {
+    if moves.is_empty() {
+        return;
+    }
+    for point in &mut clip.control_events {
+        let MidiControlKind::PolyPressure(pitch) = point.kind else {
+            continue;
+        };
+        let matches = |n: &MidiNote| {
+            n.pitch == pitch
+                && n.channel == point.channel
+                && (n.start_tick..n.end_tick()).contains(&point.tick)
+        };
+        let mut owners = moves.iter().filter(|(old, _)| matches(old));
+        let Some((old, new)) = owners.next() else {
+            continue;
+        };
+        // Per-key pressure shared with an unmoved note is ambiguous. Avoid
+        // stealing it from that note or assigning it to an arbitrary owner.
+        if owners.next().is_some()
+            || clip.notes.iter().any(|note| {
+                matches(note) && !moves.iter().any(|(original, _)| original.id == note.id)
+            })
+        {
+            continue;
+        }
+        point.kind = MidiControlKind::PolyPressure(new.pitch);
+        point.tick = new.start_tick.saturating_add(point.tick - old.start_tick);
+    }
+}

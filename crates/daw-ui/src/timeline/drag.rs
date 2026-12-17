@@ -187,10 +187,7 @@ impl TimelineView {
                         clipboard::group_span(project, &group).map_or(0, |(start, _)| start);
                     let tick_delta = (tick as i64 - old_start as i64).max(-(earliest as i64));
                     // Drops must land on visible, clip-accepting tracks.
-                    let linked = group.iter().any(|(t, c)| {
-                        matches!(c, SelectedClip::Audio(_))
-                            && project.track(*t).is_some_and(|t| t.edit_group != 0)
-                    });
+                    let linked = has_linked_audio(project, &group);
                     let fits = linked_ok
                         && (!linked || track_delta == 0)
                         && group.iter().all(|&(t, _)| {
