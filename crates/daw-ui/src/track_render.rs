@@ -308,7 +308,10 @@ impl DawApp {
                 // The stereo file already contains the source's pan. Compensate for
                 // the center of the new track's equal-power panner.
                 track.volume = std::f32::consts::SQRT_2;
-                track.output_bus = job.source.output_bus;
+                track.hardware_output = job.source.hardware_output;
+                if track.hardware_output.is_none() {
+                    track.output_bus = job.source.output_bus;
+                }
                 // The bounced file bakes the source fader in, so copied
                 // sends become post-fader taps of the bounced track;
                 // keeping pre-fader would double-apply the fader change.
@@ -690,6 +693,7 @@ mod tests {
         let mut app = DawApp::new();
         app.project = Project::demo_4bar();
         let track_count = app.project.tracks.len();
+        app.project.tracks[0].hardware_output = Some(1);
         let source = daw_core::Track::clone(&app.project.tracks[0]);
         let config = ExportConfig {
             sample_rate: 8_000,
@@ -798,6 +802,8 @@ mod tests {
                 }
                 TrackRenderMode::Bounce => {
                     assert!(track.muted);
+                    assert_eq!(app.project.tracks[1].hardware_output, Some(1));
+                    assert_eq!(app.project.tracks[1].output_bus, None);
                     assert_eq!(app.project.tracks[1].audio_clips.len(), 1);
                     assert_eq!(app.project.tracks[1].audio_clips[0].start_tick, 0);
                 }

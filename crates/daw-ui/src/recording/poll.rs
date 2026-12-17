@@ -183,8 +183,15 @@ impl DawApp {
             let connected = self.connected_midi_inputs();
             let tempo = self.project.tempo_map();
             for &(tagged, at_ns) in events.iter() {
-                if !self.handle_midi_learn(&tagged, ui_time) {
-                    self.apply_midi_mappings(&tagged, ui_time);
+                let consumed = if self.handle_midi_learn(&tagged, ui_time) {
+                    matches!(tagged.event, LiveMidiEvent::ControlChange { .. })
+                } else {
+                    self.apply_midi_mappings(&tagged, ui_time)
+                };
+                // Match the engine's learned-CC suppression for normal and
+                // retrospective capture. Unmapped channels still reach takes.
+                if consumed {
+                    continue;
                 }
                 let Some(RecordSession {
                     phase:

@@ -71,6 +71,8 @@ pub(crate) struct MidiOutputs {
 /// MIDI Learn mode and the gesture its mapped controllers feed.
 #[derive(Default)]
 pub(crate) struct MidiLearnState {
+    /// Held CC buttons by physical port, MIDI channel and controller.
+    pub(crate) high_ccs: std::collections::HashSet<(u8, u8, u8)>,
     pub(crate) mode: bool,
     pub(crate) target: Option<daw_core::MidiLearnTarget>,
     /// UI time of the last MIDI Learn CC folded into the open gesture.
