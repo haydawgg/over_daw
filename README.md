@@ -45,6 +45,19 @@ Optional features, passed to `daw-ui`:
 - `onnx`: neural stem separation and transcription through ONNX Runtime.
   `cuda`, `directml`, `coreml`, `rocm` and `migraphx` add GPU providers.
 
+## Start a new song from an existing setup
+
+In **File → Start Screen → Recent**, click **Use setup** beside a project,
+or **Browse for setup…** to choose another saved project. Clicking the
+project name still opens the original.
+
+The new song starts at bar 1 with the same tempo, meter, tracks, folders,
+instruments, effects, faders, buses, sends and sidechains. Clips, takes,
+automation, markers, record arms and hardware assignments stay behind.
+Sampler instruments still reference their existing files. The first **Save**
+asks for a new destination. Use **Collect All Media & Save…** to copy
+media into the new project folder if the song needs to travel.
+
 ## Arranging a song
 
 Choose **Sketch a song** to try the Sections lane with an Intro, Verse and
