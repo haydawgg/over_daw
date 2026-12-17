@@ -67,18 +67,6 @@ pub const MAX_COMPILED_NOTE_EVENTS: usize = 250_000;
 pub const MAX_COMPILED_CONTROL_EVENTS: usize = 250_000;
 /// Maximum scheduled audio-clip entries per project schedule.
 pub const MAX_SCHEDULED_AUDIO_CLIPS: usize = 65_536;
-/// Maximum MIDI/audio clips on a single track accepted on load.
-pub const MAX_CLIPS_PER_TRACK: usize = 4_096;
-/// Maximum notes stored in one MIDI clip (or alternate take) on load.
-pub const MAX_NOTES_PER_CLIP: usize = MAX_COMPILED_NOTE_EVENTS / 2;
-/// Maximum control points stored in one MIDI clip (or alternate take) on load.
-pub const MAX_CONTROL_POINTS_PER_CLIP: usize = MAX_COMPILED_CONTROL_EVENTS;
-/// Maximum alternate takes stored on one clip on load.
-pub const MAX_TAKES_PER_CLIP: usize = 64;
-/// Maximum timeline markers accepted on load.
-pub const MAX_MARKERS: usize = 4_096;
-/// Maximum serialized project file size accepted on load.
-pub const MAX_PROJECT_FILE_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum decoded plug-in state blob accepted from project JSON.
 pub const MAX_STATE_BLOB_BYTES: usize = 64 * 1024 * 1024;
 

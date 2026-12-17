@@ -395,6 +395,57 @@ fn audio_take_switch_mirrors_file_and_offset_and_sanitizes() {
 }
 
 #[test]
+fn legacy_project_round_trip_keeps_long_audio_and_midi_take_stacks() {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    let audio_id = project
+        .add_audio_clip(track, "Loop takes", "first.wav", 0, 1_920)
+        .unwrap();
+    project.audio_clip_mut(track, audio_id).unwrap().takes = (0..66)
+        .map(|index| AudioTake {
+            name: format!("Audio pass {index}"),
+            file_path: format!("take-{index}.wav"),
+            offset_secs: 0.0,
+        })
+        .collect();
+    assert!(project.set_audio_clip_take(track, audio_id, 65));
+
+    let mut midi = trim_fixture();
+    midi.takes = (0..66)
+        .map(|index| MidiTake {
+            name: format!("MIDI pass {index}"),
+            notes: midi.notes.clone(),
+            control_events: Vec::new(),
+        })
+        .collect();
+    project.tracks[0].clips = vec![midi];
+    let midi_id = project.tracks[0].clips[0].id;
+    assert!(project.set_midi_clip_take(track, midi_id, 65));
+
+    project.format_version = 4;
+    let legacy = serde_json::to_string(&project).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let original = directory.path().join("legacy.overdaw");
+    let resaved = directory.path().join("resaved.overdaw");
+    std::fs::write(&original, &legacy).unwrap();
+    let loaded = Project::load_from_file(&original).unwrap();
+    assert_eq!(loaded.format_version, CURRENT_FORMAT_VERSION);
+    loaded.save_to_file(&resaved).unwrap();
+    assert_eq!(std::fs::read_to_string(&original).unwrap(), legacy);
+    let reopened = Project::load_from_file(&resaved).unwrap();
+    for project in [&loaded, &reopened] {
+        let audio = project.audio_clip(track, audio_id).unwrap();
+        assert_eq!((audio.takes.len(), audio.active_take), (66, 65));
+        assert_eq!(audio.takes[65].name, "Audio pass 65");
+        assert_eq!(audio.file_path, "take-65.wav");
+        let midi = &project.track(track).unwrap().clips[0];
+        assert_eq!((midi.takes.len(), midi.active_take), (66, 65));
+        assert_eq!(midi.takes[65].name, "MIDI pass 65");
+        assert!(!midi.takes[65].notes.is_empty());
+    }
+}
+
+#[test]
 fn thinning_collapses_ramps_and_preserves_curves() {
     // Straight ramp: collapses to the two endpoints.
     let mut ramp: Vec<AutomationPoint> = (0..=100)

@@ -37,7 +37,7 @@ pub struct ClapPluginConfig {
 }
 
 /// Serde shim for `state_blob`: base64 string on write; base64 string,
-/// legacy `u8` array, or null/unit on read (all existing saves load).
+/// legacy `u8` array, or null/unit on read.
 mod state_blob_serde {
     use super::MAX_STATE_BLOB_BYTES;
     use serde::de::{self, SeqAccess, Visitor};
@@ -47,6 +47,11 @@ mod state_blob_serde {
         blob: &std::sync::Arc<[u8]>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
+        if blob.len() > MAX_STATE_BLOB_BYTES {
+            return Err(serde::ser::Error::custom(
+                "state_blob exceeds the 64 MiB size limit; project was not saved",
+            ));
+        }
         serializer.serialize_str(&crate::base64::encode(blob))
     }
 
@@ -64,11 +69,18 @@ mod state_blob_serde {
 
             fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
                 if value.len() > MAX_STATE_BLOB_BYTES.div_ceil(3).saturating_mul(4) {
-                    return Err(de::Error::custom("state_blob exceeds the size limit"));
+                    return Err(de::Error::custom(
+                        "state_blob exceeds the 64 MiB size limit",
+                    ));
                 }
-                crate::base64::decode(value)
-                    .map(|bytes| std::sync::Arc::from(bytes.into_boxed_slice()))
-                    .map_err(|()| de::Error::custom("invalid base64 in state_blob"))
+                let bytes = crate::base64::decode(value)
+                    .map_err(|()| de::Error::custom("invalid base64 in state_blob"))?;
+                if bytes.len() > MAX_STATE_BLOB_BYTES {
+                    return Err(de::Error::custom(
+                        "state_blob exceeds the 64 MiB size limit",
+                    ));
+                }
+                Ok(std::sync::Arc::from(bytes.into_boxed_slice()))
             }
 
             fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
@@ -79,7 +91,9 @@ mod state_blob_serde {
                 let mut bytes = Vec::new();
                 while let Some(byte) = seq.next_element::<u8>()? {
                     if bytes.len() >= MAX_STATE_BLOB_BYTES {
-                        return Err(de::Error::custom("state_blob exceeds the size limit"));
+                        return Err(de::Error::custom(
+                            "state_blob exceeds the 64 MiB size limit",
+                        ));
                     }
                     bytes.push(byte);
                 }
