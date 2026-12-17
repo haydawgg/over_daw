@@ -886,9 +886,19 @@ fn spawn_isolated_node_from(
     quantum: usize,
     timeout: Duration,
 ) -> Result<IsolatedBackend, String> {
-    let mut child = std::process::Command::new(exe)
+    let mut command = std::process::Command::new(exe);
+    command
         .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped());
+    // The installed DAW is a GUI app on Windows, so a console child would
+    // otherwise open its own console window per isolated plug-in.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command
         .spawn()
         .map_err(|err| format!("could not spawn plug-in host {}: {err}", exe.display()))?;
     let writer = std::io::BufWriter::new(
