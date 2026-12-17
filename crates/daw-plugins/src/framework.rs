@@ -25,6 +25,7 @@ use clack_extensions::params::{
 use clack_extensions::state::{PluginState, PluginStateImpl};
 use clack_extensions::tail::{HostTail, PluginTail, PluginTailImpl, TailLength};
 use clack_plugin::events::Match;
+use clack_plugin::events::event_types::TransportFlags;
 use clack_plugin::events::spaces::CoreEventSpace;
 use clack_plugin::host::HostInfo;
 use clack_plugin::prelude::*;
@@ -62,6 +63,8 @@ pub enum Unit {
     Cents,
     /// General MIDI program number (0..127) shown with its preset name.
     GmProgram,
+    /// Delay grid index (Free, straight, triplet or dotted).
+    DelayDivision,
     /// Plain number with two decimals.
     Plain,
 }
@@ -127,11 +130,27 @@ impl ParamSpec {
                 let idx = (value.round() as i64).clamp(0, 127) as usize;
                 write!(out, "{idx}: {}", crate::gm_player::GM_PROGRAM_NAMES[idx])
             }
+            Unit::DelayDivision => {
+                out.write_str(crate::host_api::delay::DIVISIONS[self.clamp(value) as usize].0)
+            }
             Unit::Plain => write!(out, "{value:.2}"),
         }
     }
 
     fn parse(&self, text: &str) -> Option<f64> {
+        if self.unit == Unit::DelayDivision {
+            let text = text.trim();
+            return crate::host_api::delay::DIVISIONS
+                .iter()
+                .position(|(label, _)| label.eq_ignore_ascii_case(text))
+                .map(|i| i as f64)
+                .or_else(|| {
+                    text.parse::<usize>()
+                        .ok()
+                        .filter(|&i| i < crate::host_api::delay::DIVISIONS.len())
+                        .map(|i| i as f64)
+                });
+        }
         let lower = text.trim().to_ascii_lowercase();
         let number: String = lower
             .trim_start_matches('x')
@@ -190,6 +209,11 @@ pub trait Kernel: Send + Sized + 'static {
     /// Allocates all buffers the kernel will ever need. Called during activation.
     fn new(sample_rate: f32, max_frames: usize) -> Self;
     fn reset(&mut self);
+    /// A historical full preset without newer controls must restore their
+    /// defaults even when loaded into an already edited, active instance.
+    const LEGACY_PARAM_COUNT: Option<usize> = None;
+    /// Current host tempo, at the same sample boundary as the event.
+    fn set_tempo(&mut self, _bpm: f64) {}
     fn note_on(&mut self, _key: u8, _velocity: f32) {}
     fn note_off(&mut self, _key: u8) {}
     /// ID-aware note entry used by the CLAP event loop. `note_id` is `None`
@@ -708,6 +732,16 @@ impl<K: Kernel> PluginStateImpl for BuiltinMainThread<'_, K> {
             ));
         }
         // The blob is whole: now apply it.
+        if let Some(n) = K::LEGACY_PARAM_COUNT
+            && buffered_params.len() == n
+            && K::INFO.params[..n]
+                .iter()
+                .all(|spec| buffered_params.iter().any(|(id, _)| *id == spec.id))
+        {
+            for (index, spec) in K::INFO.params.iter().enumerate().skip(n) {
+                self.shared.set(index, spec.default);
+            }
+        }
         for (id, value) in buffered_params {
             // Unknown ids come from newer versions; skip them so old builds still load the rest.
             if let Some((index, spec)) = K::INFO.spec(id) {
@@ -792,10 +826,15 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
 
     fn process(
         &mut self,
-        _process: Process,
+        process: Process,
         mut audio: Audio,
         events: Events,
     ) -> Result<ProcessStatus, PluginError> {
+        if let Some(transport) = process.transport
+            && transport.flags.contains(TransportFlags::HAS_TEMPO)
+        {
+            self.kernel.set_tempo(transport.tempo);
+        }
         if self
             .shared
             .live
@@ -1097,6 +1136,9 @@ fn handle_event<K: Kernel>(
 ) {
     {
         match event.as_core_event() {
+            Some(CoreEventSpace::Transport(t)) if t.flags.contains(TransportFlags::HAS_TEMPO) => {
+                kernel.set_tempo(t.tempo);
+            }
             Some(CoreEventSpace::NoteOn(note)) => {
                 if let Match::Specific(key) = note.key() {
                     let key = key.min(127) as u8;
@@ -1483,5 +1525,33 @@ mod tests {
             render_peak(&mut keys, &mut left, &mut right) < 0.01,
             "released on pedal up"
         );
+    }
+}
+
+#[cfg(test)]
+mod grid_text_tests {
+    use super::{ParamSpec, Unit};
+    use crate::host_api::delay::{DIVISIONS, SYNC};
+
+    #[test]
+    fn delay_grid_text_round_trips_and_rejects_invalid_subdivisions() {
+        let spec = ParamSpec::new(
+            SYNC,
+            "Sync",
+            0.,
+            (DIVISIONS.len() - 1) as f64,
+            0.,
+            Unit::DelayDivision,
+        )
+        .stepped();
+        for (index, &(name, _)) in DIVISIONS.iter().enumerate() {
+            let mut label = String::new();
+            spec.format(index as f64, &mut label).unwrap();
+            assert_eq!(label, name);
+            assert_eq!(spec.parse(&label), Some(index as f64));
+        }
+        for text in ["1/7", "1/8x", "-1", "999", "NaN", "0.125"] {
+            assert_eq!(spec.parse(text), None);
+        }
     }
 }

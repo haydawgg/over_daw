@@ -24,6 +24,7 @@ mod clip_process;
 mod clipboard;
 mod command_palette;
 mod commands;
+mod delay_capture;
 mod demo;
 mod device_chain;
 mod edit;
@@ -196,6 +197,11 @@ pub fn run() -> eframe::Result {
             // Start the shared clock on the UI thread before audio or MIDI threads read it.
             let _ = monotonic_ns();
             theme::install(&cc.egui_ctx);
+            if capture.is_some()
+                && std::env::var("OVERDAW_CAPTURE_SCENARIO").as_deref() == Ok("delay")
+            {
+                return Ok(Box::new(delay_capture::DelayCapture::new()?));
+            }
             let mut app = DawApp::desktop();
             if let Some(capture) = capture {
                 app.apply_capture_scenario(capture.scenario);

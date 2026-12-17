@@ -3,6 +3,8 @@
 //! with bespoke egui faces for the built-in plug-ins and compact parameter
 //! sliders for everything else.
 
+mod delay;
+
 use std::collections::HashMap;
 
 use daw_core::model::{CompareAction, DeviceComparison};
@@ -478,7 +480,7 @@ impl DawApp {
         let mut gesture_active = false;
         let mut discrete_edited = false;
         self.device_chain.auto_eq_claimed = false;
-        egui::ScrollArea::horizontal()
+        egui::ScrollArea::both()
             .id_salt("device_chain_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -733,7 +735,7 @@ impl DawApp {
         let mut param_held = false;
 
         self.device_chain.auto_eq_claimed = false;
-        egui::ScrollArea::horizontal()
+        egui::ScrollArea::both()
             .id_salt("master_device_chain_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -1730,6 +1732,7 @@ impl DawApp {
         let card = rack_card(ui, |ui| {
             // The drum rack needs the pad grid plus the pad inspector.
             ui.set_width(match crate::clap_ui::builtin_kind(&cfg.plugin_id) {
+                crate::clap_ui::BuiltinKind::Delay => 364.0,
                 crate::clap_ui::BuiltinKind::DrumRack => 520.0,
                 crate::clap_ui::BuiltinKind::Eq if expanded => width,
                 _ => 230.0,
@@ -1966,6 +1969,17 @@ impl DawApp {
                     .map_or(fallback, |p| p.value)
             };
             match crate::clap_ui::builtin_kind(&cfg.plugin_id) {
+                crate::clap_ui::BuiltinKind::Delay => {
+                    self.delay_face(
+                        ui,
+                        track_id,
+                        instance_id,
+                        &params,
+                        edited,
+                        param_held,
+                        role_slot,
+                    );
+                }
                 crate::clap_ui::BuiltinKind::Eq => {
                     self.eq_face(ui, track_id, &params, edited, param_held, role_slot);
                 }
@@ -2060,34 +2074,55 @@ impl DawApp {
                     .live_value(Some(live));
             }
             let resp = ui.add(slider);
-            if self.midi_learn.mode {
-                let target = daw_core::MidiLearnTarget::ClapParam {
-                    track_id,
-                    slot,
-                    param_id: param.id,
-                    plugin_uid: 0,
-                };
-                crate::midi_learn::paint_learn_overlay(
-                    ui,
-                    resp.rect,
-                    self.midi_learn.target.as_ref() == Some(&target),
-                    crate::midi_learn::mapping_badge_for(&self.project, &target).as_deref(),
-                );
-                if resp.clicked() {
-                    let now = ui.input(|i| i.time);
-                    self.arm_midi_learn(target, now);
-                }
+            self.finish_chain_slider(
+                ui, track_id, role_slot, param, resp, value, edited, param_held,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_chain_slider(
+        &mut self,
+        ui: &mut egui::Ui,
+        track_id: u64,
+        role_slot: ClapPluginRole,
+        param: &ClapParamInfo,
+        resp: egui::Response,
+        value: f32,
+        edited: &mut Vec<(ClapPluginRole, u32, f64)>,
+        param_held: &mut bool,
+    ) {
+        let slot = match role_slot {
+            ClapPluginRole::Instrument => 0,
+            ClapPluginRole::Effect(i) => i + 1,
+        };
+        if self.midi_learn.mode {
+            let target = daw_core::MidiLearnTarget::ClapParam {
+                track_id,
+                slot,
+                param_id: param.id,
+                plugin_uid: 0,
+            };
+            crate::midi_learn::paint_learn_overlay(
+                ui,
+                resp.rect,
+                self.midi_learn.target.as_ref() == Some(&target),
+                crate::midi_learn::mapping_badge_for(&self.project, &target).as_deref(),
+            );
+            if resp.clicked() {
+                let now = ui.input(|i| i.time);
+                self.arm_midi_learn(target, now);
             }
-            let primary_held =
-                resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
-            *param_held |= resp.dragged() || primary_held;
-            if resp.dragged() || primary_held {
-                self.auto_write
-                    .queue_param(track_id, role_slot, param, f64::from(value));
-            }
-            if resp.changed() {
-                edited.push((role_slot, param.id, f64::from(value)));
-            }
+        }
+        let primary_held =
+            resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
+        *param_held |= resp.dragged() || primary_held;
+        if resp.dragged() || primary_held {
+            self.auto_write
+                .queue_param(track_id, role_slot, param, f64::from(value));
+        }
+        if resp.changed() {
+            edited.push((role_slot, param.id, f64::from(value)));
         }
     }
 
@@ -3063,10 +3098,15 @@ impl DawApp {
                 let plugin_id =
                     crate::clap_ui::project_plugin_slot_mut(&mut self.project, track_id, role)
                         .map(|cfg| cfg.plugin_id.clone());
-                let Some(blob) = plugin_id
-                    .as_deref()
-                    .and_then(|id| daw_plugins::preset_state(id, params))
-                else {
+                let Some(blob) = plugin_id.as_deref().and_then(|id| {
+                    if id == daw_plugins::DELAY_ID
+                        && self.project.track(track_id).is_some_and(|t| t.is_return())
+                    {
+                        crate::clap_ui::delay_return_preset(params)
+                    } else {
+                        daw_plugins::preset_state(id, params)
+                    }
+                }) else {
                     return;
                 };
                 if let Some(cfg) =

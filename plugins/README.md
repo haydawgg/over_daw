@@ -11,7 +11,7 @@ These ship inside OverDAW and appear in every track's **Plug-ins** list without 
 | OverDAW Chorus | Effect | Stereo chorus with rate, depth, delay, width, feedback and mix. |
 | OverDAW Compressor | Effect | Stereo-linked soft-knee compressor with makeup gain and parallel mix. |
 | OverDAW Reverb | Effect | Stereo Freeverb-style room with size, damping, pre-delay, width and mix. |
-| OverDAW Delay | Effect | Stereo echo with time, feedback, ping-pong, a darkening tone filter and mix. |
+| OverDAW Delay | Effect | Free or tempo-synced stereo echo with wet ducking, feedback, ping-pong, tone and mix. |
 | OverDAW EQ | Effect | Parametric equalizer with high-pass, peaking bands, low/high shelves and low-pass. |
 | OverDAW Limiter | Effect | Brick-wall limiter with input gain, release and ceiling; reports gain reduction. |
 | OverDAW Sampler | Instrument | Plays a loaded audio file with start/end, loop and one-shot modes, pitch and level. |
@@ -21,6 +21,15 @@ They pass every applicable [clap-validator](https://github.com/free-audio/clap-v
 
 To use them in another DAW, build `OverDAW.clap` with `scripts/build-overdaw-clap.ps1` (Windows)
 or `scripts/build-overdaw-clap.sh` (Linux).
+
+### Delay: keep the lead out front
+
+In **Devices**, choose **Dotted Eighth** for a repeating three-sixteenth pattern, or **Ducked Lead** to hear repeats rise in the gaps between notes. **Duck** reduces just the wet output, not the dry signal or what stays in the feedback line. The number beside the timing diagram is the live reduction in dB; the bars show the first four quarter notes, not a recording of the signal.
+
+- **Sync** follows the tempo map. **T** means triplet, **D** means dotted. At 120 BPM a dotted eighth is 375 ms; at 96 BPM it's 468.75 ms. A meter change by itself does not change note length.
+- **Free** uses the **Time** slider and its tape glide. Old projects open this way with Duck off, including saved copies of the old 500 ms preset. Applying a new preset changes these settings.
+- On a Delay return, factory presets leave **Mix** at 100% so a send doesn't add another dry copy. On a track insert, use Mix for the dry/wet balance. On short windows, scroll **Devices** vertically to reach the controls.
+- An external host without tempo information starts at 120 BPM. Sync is bounded to 20–300 BPM. Auto Tail may add extra silence because it must budget for slow tempos before playback starts.
 
 ## Loading third-party plug-ins
 
