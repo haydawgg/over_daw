@@ -885,3 +885,5 @@ fn go_to_bar_validates_cancels_and_runs_by_pointer_at_high_zoom() {
     assert!(w.app.go_to_bar.is_none());
     assert_eq!(w.app.transport.playhead_tick, 3840 + 2 * 960);
 }
+
+mod keyboard_layout;

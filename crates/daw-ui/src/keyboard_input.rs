@@ -4,7 +4,7 @@ use daw_core::{Command, monotonic_ns};
 use eframe::egui;
 
 use crate::modal_focus::Escape;
-use crate::{BottomTab, CommandId as Id, DawApp, theme};
+use crate::{CommandId as Id, DawApp, theme};
 
 impl DawApp {
     pub(crate) fn handle_keyboard_input(&mut self, ctx: &egui::Context, ui_time: f64) {
@@ -31,19 +31,20 @@ impl DawApp {
         let mut toggle_play = false;
         let mut command = None;
         let mut octave_delta: i8 = 0;
-        // The visible timeline handles these inside its own edit transaction.
-        if !self.timeline_visible(crate::modal_focus::compact(ctx)) {
-            for id in [Id::AddTrack, Id::DuplicateTrack] {
-                if id.consume(ctx) {
-                    self.run_command(id, ctx, ui_time);
-                }
-            }
+        // The visible timeline handles Add in its own edit transaction.
+        if !self.timeline_visible(crate::modal_focus::compact(ctx)) && Id::AddTrack.consume(ctx) {
+            self.run_command(Id::AddTrack, ctx, ui_time);
+        }
+        // Duplicate Track targets the selected track, not the editor that
+        // owns clip/note shortcuts. Consume once before either editor draws.
+        if Id::DuplicateTrack.consume(ctx) {
+            self.run_command(Id::DuplicateTrack, ctx, ui_time);
         }
         // Shift+Tab belongs to backward focus traversal while a widget
         // has focus. Leave customized non-Tab shortcuts alone.
         let traversing =
             ctx.memory(|m| m.focused().is_some()) && ctx.input(|i| i.key_pressed(egui::Key::Tab));
-        if !traversing && Id::ToggleDevices.consume(ctx) && self.bottom_tab != BottomTab::Mixer {
+        if !traversing && Id::ToggleDevices.consume(ctx) {
             self.run_command(Id::ToggleDevices, ctx, ui_time);
         }
         // Transport keys work in every view, like Space.
@@ -59,6 +60,7 @@ impl DawApp {
                 Id::Redo,
                 Id::Undo,
                 Id::NewProject,
+                Id::Quit,
                 Id::OpenProject,
                 Id::Save,
                 Id::MidiLearn,
@@ -419,7 +421,7 @@ impl DawApp {
                                     OnStyle::Solid,
                                 )
                                 .tooltip(
-                                    "Play notes with A–; on your keyboard (Z / X change octave)",
+                                    "Play notes with A–; on your keyboard. Use the octave controls to change range.",
                                 ),
                         )
                         .clicked()

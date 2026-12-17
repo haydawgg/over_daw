@@ -194,6 +194,12 @@ fn destination_button(
     );
     let rect = response.rect;
     let painter = ui.painter_at(rect);
+    if width < 60. {
+        // A split-button chevron at extreme zoom. The full destination
+        // remains in the accessible name, hover text and recording menu.
+        theme::paint_icon(&painter, Icon::ChevronDown, rect.center(), 14., color);
+        return response;
+    }
     let left = rect.left() + 7.0;
     painter.text(
         egui::pos2(left, rect.top() + 2.0),
@@ -838,6 +844,7 @@ impl TransportBar {
         let width = ui.available_width();
         // Decide what fits from width alone. View, count-in, playback,
         // clipping, long destination names and offline mode never reflow the row.
+        let micro = width < 456.0;
         let tiny = width < 610.0;
         let short_readout = width < 810.0;
         let condensed = width < 1120.0;
@@ -846,7 +853,9 @@ impl TransportBar {
         let inline = !self.show_overview && !self.suppress_overview;
         let recording =
             record.session.is_some() || record.recording || record.count_in_beats_left.is_some();
-        let (button_w, record_w, destination_w) = if tiny {
+        let (button_w, record_w, destination_w) = if micro {
+            (32.0, 44.0, 24.0)
+        } else if tiny {
             (32.0, 48.0, 96.0)
         } else if short_readout {
             (36.0, 54.0, 110.0)
@@ -857,7 +866,7 @@ impl TransportBar {
         };
 
         ui.allocate_ui_with_layout(egui::vec2(width, 54.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = if tiny { 3.0 } else { 6.0 };
+            ui.spacing_mut().item_spacing.x = if micro { 2.0 } else if tiny { 3.0 } else { 6.0 };
             let audio_ready = cmd_tx.is_some();
 
             // Play ↔ Pause: one fixed-size icon button whose glyph morphs.
@@ -1282,7 +1291,7 @@ impl TransportBar {
                                     .color(state_color),
                             );
                             ui.allocate_ui_with_layout(
-                                egui::vec2(if short_readout { 72.0 } else { 104.0 }, 20.0),
+                                egui::vec2(if micro { 60.0 } else if short_readout { 72.0 } else { 104.0 }, 20.0),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     let clicked = ui

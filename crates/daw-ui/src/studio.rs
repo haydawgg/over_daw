@@ -1,7 +1,7 @@
 //! Session tools accessible from View and the command palette.
 mod take_compare;
 
-use crate::{BottomTab, DawApp, SelectedClip, edit::Sync};
+use crate::{BottomTab, DawApp, EditorFocus, SelectedClip, edit::Sync};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -317,6 +317,9 @@ impl DawApp {
             self.selected_clip = Some(SelectedClip::Audio(c));
             self.timeline.selection = vec![(t, SelectedClip::Audio(c))];
             self.bottom_tab = BottomTab::PianoRoll;
+            // Studio runs after the central editor's tab-change check.
+            // Audio takes use the arrangement's clip navigation.
+            self.focus.editor = EditorFocus::Timeline;
             self.timeline.folded_folders.clear();
             self.timeline.collapsed_groups.clear();
             self.jump_to(a);
@@ -368,7 +371,8 @@ impl DawApp {
         });
         ui.separator();
         ui.heading("Master loudness");
-        ui.add(
+        crate::theme::native_slider(
+            ui,
             egui::Slider::new(&mut self.studio.target, -30.0..=-6.0)
                 .step_by(0.5)
                 .text("Target LUFS"),
@@ -468,6 +472,15 @@ impl DawApp {
                         1 => BottomTab::Devices,
                         2 => BottomTab::Mixer,
                         _ => BottomTab::PianoRoll,
+                    };
+                    self.focus.editor = match self.bottom_tab {
+                        BottomTab::Mixer => EditorFocus::Mixer,
+                        BottomTab::PianoRoll
+                            if matches!(self.selected_clip, Some(SelectedClip::Midi(_))) =>
+                        {
+                            EditorFocus::PianoRoll
+                        }
+                        _ => EditorFocus::Timeline,
                     };
                     self.set_sample_browser_open(l.samples);
                     self.transport.show_overview = l.overview;

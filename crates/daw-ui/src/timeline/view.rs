@@ -481,10 +481,11 @@ impl TimelineView {
                 )
             });
             ruler_viewport_rect = r_rect;
-            ruler_resp_opt = Some(r_resp.on_hover_text(
+            ruler_resp_opt = Some(r_resp.on_hover_text(Id::AddMarker.hint(
+                ui.ctx(),
                 "Click or drag to move the playhead · drag a loop edge to resize the loop
-Shift+drag: draw a new loop · right-click: add a marker (or press M)",
-            ));
+Shift+drag: draw a new loop · right-click: add a marker",
+            )));
         });
 
         let section_response = ui

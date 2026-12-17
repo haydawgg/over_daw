@@ -793,13 +793,21 @@ BrowserTab::Templates => {
                 // inside the panel) so arrows elsewhere keep their meaning.
                 if self.samples.has_focus
                     && crate::modal_focus::shortcuts_allowed(ui.ctx())
-                    && !files.is_empty()
+                    && !theme::slider_has_focus(ui.ctx())
                 {
-                    // Ignore key repeats: holding an arrow must not enqueue
-                    // a redundant full-file decode on every repeat tick.
+                    // Consume navigation even at the list boundary, on repeats
+                    // and when filtering leaves the list empty. A held key must
+                    // neither start more decodes nor edit notes behind the list.
                     let down = crate::key_pressed_once(ui, egui::Key::ArrowDown);
                     let up = crate::key_pressed_once(ui, egui::Key::ArrowUp);
-                    if down || up {
+                    ui.input_mut(|i| {
+                        use egui::Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp};
+                        i.events.retain(|event| !matches!(event, egui::Event::Key {
+                            key: ArrowLeft | ArrowRight | ArrowDown | ArrowUp,
+                            pressed: true, modifiers, ..
+                        } if !modifiers.command && !modifiers.ctrl));
+                    });
+                    if (down || up) && !files.is_empty() {
                         let current = self
                             .samples
                             .selected

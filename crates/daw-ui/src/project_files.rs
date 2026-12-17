@@ -475,9 +475,15 @@ impl ExportDialog {
             ""
         };
         let duration = frames as f64 / f64::from(rate) + f64::from(self.config.tail_secs);
-        theme::card_with_margin(ui, egui::Margin::symmetric(12, 9), |ui| {
+        let compact = ui.ctx().content_rect().height() < 320.;
+        let margin = if compact {
+            egui::Margin::symmetric(6, 3)
+        } else {
+            egui::Margin::symmetric(12, 9)
+        };
+        theme::card_with_margin(ui, margin, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 4.;
+            ui.spacing_mut().item_spacing.y = if compact { 1. } else { 4. };
             ui.horizontal(|ui| {
                 ui.colored_label(theme::role::ACCENT, egui::RichText::new(mode).strong());
                 ui.label(format!("{format}  ·  {} kHz", rate as f64 / 1000.0));
@@ -967,7 +973,6 @@ impl DawApp {
                     // path. Do not open the old song, even for a single frame.
                     resolve_project_paths(&mut project, &path);
                     self.replace_project(project, None, false, ui_time);
-                    self.midi_learn = Default::default();
                     self.timeline.scroll_to(0);
                     self.selected_track_id = self
                         .project
@@ -1023,6 +1028,10 @@ impl DawApp {
         ui_time: f64,
     ) {
         self.flush_midi_learn_gesture();
+        // Track IDs can recur in the replacement project. Neither an armed
+        // learn target nor a device/plug-in undo boundary can cross projects.
+        self.midi_learn = Default::default();
+        self.undo.param_gesture = None;
         self.doc.generation = self.doc.generation.wrapping_add(1);
         self.files.media_scan = None;
         self.clear_recovery();
@@ -2586,28 +2595,44 @@ impl DawApp {
         let running = export.is_running();
         let finding_version = matches!(export.state, ExportState::FindingVersion(_));
         let waiting = picker_open || export.start_after_pick || finding_version;
-        let height = (ctx.content_rect().height() - 28.).clamp(210., 620.);
+        let screen = ctx.content_rect().size();
+        let short = screen.y < 320.;
+        let width = (screen.x - 32.).clamp(240., 508.);
+        let height = (screen.y - if short { 16. } else { 28. }).clamp(120., 620.);
+        let mut frame = egui::Frame::window(&ctx.global_style());
+        if short {
+            frame.inner_margin = egui::Margin::symmetric(8, 5);
+        }
         egui::Window::new("Export Audio")
+            .frame(frame)
             .id(crate::modal_focus::Window::Export.id())
             .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
             .open(&mut open)
             .collapsible(false)
-            .default_width(508.)
-            .min_width(424.)
+            .default_width(width)
+            .min_width(width.min(424.))
+            .vscroll(short)
             .default_height(height)
             .min_height(height.min(300.))
             .max_height(height)
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 6.;
+                ui.spacing_mut().item_spacing.y = if short { 3. } else { 6. };
                 let mut settings_changed = false;
                 let missing_audio = matches!(export.state, ExportState::Finished(Err(ExportError::MissingMedia(_))));
-                // Only the editable details scroll. Even in a short window the
-                // file, summary, error recovery, and primary action stay together.
-                let details_height = (ui.available_height() - 196.).max(48.);
+                // Keep the settings scroll separate so browsing long stem lists
+                // doesn't move the summary and primary action off screen.
+                let details_height = if short {
+                    // Leave the primary actions on screen. A second scroll
+                    // region is available for long errors at extreme zoom.
+                    let reserved = if export.destination.is_some() { 172. } else { 148. };
+                    (height - reserved).max(27.)
+                } else {
+                    (ui.available_height() - 196.).max(48.)
+                };
                 ui.add_enabled_ui(!running && !waiting, |ui| {
                     egui::ScrollArea::vertical()
                         .id_salt(("export_settings", missing_audio))
-                        .min_scrolled_height(48.)
+                        .min_scrolled_height(48.0_f32.min(details_height))
                         .max_height(details_height)
                         .show(ui, |ui| {
                             if let ExportState::Finished(Err(ExportError::MissingMedia(missing))) = &export.state {
@@ -4309,7 +4334,17 @@ mod tests {
     // Use the actual painted button location; a node below the viewport
     // must not pass this check merely because it is in the accessibility tree.
     fn export_control(app: &mut DawApp, ctx: &egui::Context, text: &str, click: bool) {
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(768., 432.));
+        export_control_at(app, ctx, text, click, egui::vec2(768., 432.));
+    }
+
+    fn export_control_at(
+        app: &mut DawApp,
+        ctx: &egui::Context,
+        text: &str,
+        click: bool,
+        size: egui::Vec2,
+    ) {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
         let mut draw = |events| {
             let mut frame = ctx.run_ui(
                 egui::RawInput {
@@ -4348,6 +4383,37 @@ mod tests {
                 }]);
             }
         }
+    }
+
+    #[test]
+    fn keyboard_layout_export_actions_fit_at_minimum_size_and_max_zoom() {
+        let size = egui::vec2(384., 216.);
+        for mode in [ExportMode::MasterMix, ExportMode::Stems] {
+            let mut app = DawApp::new();
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            app.files.export.open = true;
+            app.files.export.mode = mode;
+            let destination = if mode == ExportMode::Stems {
+                "Choose folder…"
+            } else {
+                "Choose destination…"
+            };
+            export_control_at(&mut app, &ctx, destination, false, size);
+            export_control_at(&mut app, &ctx, "Export…", true, size);
+            assert!(app.files.picker.is_some() && app.files.export.start_after_pick);
+        }
+        // Keep the numbered version and explicit overwrite choices available
+        // together with the safe alternative for an existing destination.
+        let mut app = DawApp::new();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        app.files.export.open = true;
+        app.files.export.destination = Some("Song.wav".into());
+        app.files.export.existing_mix = true;
+        export_control_at(&mut app, &ctx, "Use next version", false, size);
+        export_control_at(&mut app, &ctx, "Choose another file…", true, size);
+        assert!(app.files.picker.is_some() && !app.files.export.start_after_pick);
     }
 
     #[test]
