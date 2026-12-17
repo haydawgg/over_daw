@@ -444,6 +444,44 @@ impl DawApp {
                             },
                         );
                     }
+                    if path == previous {
+                        // A file restored in place has an identical compact
+                        // state blob, so ordinary state sync would skip it.
+                        self.audio_cache.insert(path.clone(), Arc::clone(&buffer));
+                        let mut failed = false;
+                        for rec in self.clap.mounted.values() {
+                            let cfg = &rec.config;
+                            if !daw_engine::sample_refs::sample_ref_paths(
+                                &cfg.plugin_id,
+                                &cfg.state_blob,
+                            )
+                            .iter()
+                            .any(|reference| Path::new(reference) == path)
+                            {
+                                continue;
+                            }
+                            let expanded = daw_engine::sample_refs::expand_for_plugin_reporting(
+                                &cfg.plugin_id,
+                                &cfg.state_blob,
+                                &mut self.audio_cache,
+                            );
+                            if !expanded.is_ok_and(|(state, _)| {
+                                self.clap
+                                    .instances
+                                    .get_mut(&rec.instance_id)
+                                    .is_some_and(|instance| instance.load_state(&state).is_ok())
+                            }) {
+                                failed = true;
+                            }
+                        }
+                        if failed {
+                            self.audio_cache
+                                .record_failure(path.clone(), "Instrument reload failed".into());
+                            self.set_status("The file was found but an instrument could not reload it. Retry Locate File.",true,ui_time);
+                            continue;
+                        }
+                    }
+                    self.files.media_scan = None;
                     self.clear_missing_export_error();
                     self.set_status(format!("Loaded {}", path.display()), false, ui_time);
                 }
@@ -526,6 +564,55 @@ mod tests {
             !references(&app.project, &missing),
             "old missing path no longer referenced"
         );
+    }
+
+    #[test]
+    fn relink_same_path_reloads_a_silent_drum_pad() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kick.wav");
+        let mut app = crate::DawApp::new();
+        let track = app.project.tracks[0].id;
+        let slot = (track, daw_engine::clap_host::ClapPluginRole::Instrument);
+        app.project.track_mut(track).unwrap().clap_instrument = Some(daw_core::ClapPluginConfig {
+            plugin_id: daw_plugins::DRUM_RACK_ID.into(),
+            bundle_path: daw_core::BUILTIN_CLAP_BUNDLE.into(),
+            state_blob: daw_engine::sample_refs::set_pad_sample_ref(
+                &[],
+                0,
+                &daw_plugins::DrumPadMeta::default(),
+                daw_engine::sample_refs::SampleRef::whole(path.to_string_lossy()),
+            )
+            .into(),
+            ..Default::default()
+        });
+        app.project.normalize_plugin_refs();
+        let mut engine = crate::edit::tests::attach_engine(&mut app);
+        app.sync_clap_plugins_at_rate(48_000, None, false);
+        engine.render_interleaved_f32(&mut [0.; 512], 2);
+        let id = app.clap.mounted[&slot].instance_id;
+        let frames = |app: &mut crate::DawApp| {
+            daw_plugins::parse_pad_metas(
+                &app.clap
+                    .instances
+                    .get_mut(&id)
+                    .unwrap()
+                    .save_state()
+                    .unwrap(),
+            )[0]
+            .frame_count
+        };
+        assert_eq!(frames(&mut app), 0);
+        daw_engine::write_recording_wav(&path, 8_000, &[0.1; 1600]).unwrap();
+        app.relink_audio(path.clone(), path.clone());
+        for _ in 0..300 {
+            app.poll_media(0.);
+            if app.audio_cache.get_cached(&path).is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(frames(&mut app), 800);
+        assert!(app.audio_cache.cached_failure(&path).is_none());
     }
 
     #[test]

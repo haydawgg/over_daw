@@ -23,6 +23,7 @@ pub(crate) enum FilePicker {
     SaveProject {
         before_action: bool,
     },
+    CollectProject(u64),
     ImportMidi,
     ExportMidi,
     Diagnostics(Vec<u8>),
@@ -65,8 +66,7 @@ pub(crate) struct FileWorkflow {
     pub export: ExportDialog,
     pub recovery: Option<Recovery>,
     pub show_missing_media: bool,
-    /// Run Collect All & Save once the pending save picker completes.
-    pub collect_after_save: bool,
+    pub(crate) media_scan: Option<MediaScan>,
     /// Second confirmation before discarding parked recordings with the
     /// project's unsaved changes.
     confirm_discard_takes: bool,
@@ -90,6 +90,35 @@ impl FileWorkflow {
     }
 }
 
+/// Check referenced files once per dialog or reference change, without
+/// decoding every alternate take or performing disk I/O on a paint pass.
+pub(crate) struct MediaScan {
+    paths: Vec<PathBuf>,
+    result: std::sync::mpsc::Receiver<Vec<PathBuf>>,
+    missing: Option<Vec<PathBuf>>,
+}
+
+impl MediaScan {
+    fn start(paths: Vec<PathBuf>) -> Self {
+        let (sender, result) = std::sync::mpsc::channel();
+        let files = paths.clone();
+        let _ = std::thread::Builder::new()
+            .name("overdaw-check-media".into())
+            .spawn(move || {
+                let missing = files
+                    .into_iter()
+                    .filter(|p| !p.is_file() || std::fs::File::open(p).is_err())
+                    .collect();
+                let _ = sender.send(missing);
+            });
+        Self {
+            paths,
+            result,
+            missing: None,
+        }
+    }
+}
+
 /// A project save whose file write is still running.
 struct PendingSave {
     writer: SaveWriter,
@@ -98,6 +127,7 @@ struct PendingSave {
     /// The project exactly as written, which becomes the saved baseline.
     snapshot: Project,
     before_action: bool,
+    collect: bool,
 }
 
 enum SaveWriter {
@@ -867,7 +897,7 @@ impl DawApp {
     ) {
         self.flush_midi_learn_gesture();
         self.doc.generation = self.doc.generation.wrapping_add(1);
-        self.files.collect_after_save = false;
+        self.files.media_scan = None;
         self.clear_recovery();
         self.release_all_live_inputs();
         self.undo.history.clear();
@@ -1092,6 +1122,17 @@ impl DawApp {
         before_action: bool,
         ui_time: f64,
     ) {
+        self.finish_save_with_collection(path, overwrite, before_action, false, ui_time);
+    }
+
+    fn finish_save_with_collection(
+        &mut self,
+        path: PathBuf,
+        overwrite: bool,
+        before_action: bool,
+        collect: bool,
+        ui_time: f64,
+    ) {
         // Explicit Save As and recording finalization also enter here.
         if !self.settle_prior_saves(ui_time) {
             return;
@@ -1111,7 +1152,7 @@ impl DawApp {
             relativize_saved_project_paths(&mut saved, &folder);
             for plugin in &mut saved.master_effects {
                 if let Ok(relative) = Path::new(&plugin.bundle_path).strip_prefix(&folder) {
-                    plugin.bundle_path = relative.to_string_lossy().into_owned();
+                    plugin.bundle_path = portable_relative(relative);
                 }
             }
         }
@@ -1139,6 +1180,7 @@ impl DawApp {
             generation: self.doc.generation,
             snapshot,
             before_action,
+            collect,
         });
         if self.files.background_saves {
             self.set_status("Saving…", false, ui_time);
@@ -1170,6 +1212,7 @@ impl DawApp {
             generation,
             snapshot,
             before_action,
+            collect,
         } = pending;
         let result = writer.join();
         if result.is_ok() {
@@ -1207,8 +1250,7 @@ impl DawApp {
                     self.apply_project_action(action, ui_time);
                     return false;
                 }
-                if self.files.collect_after_save {
-                    self.files.collect_after_save = false;
+                if collect {
                     self.collect_all_media(ui_time);
                 }
                 true
@@ -1232,9 +1274,18 @@ impl DawApp {
         if !self.settle_prior_saves(ui_time) {
             return;
         }
+        if self.recording.is_finalizing() {
+            self.set_status(
+                "Wait for recording to finish before collecting media",
+                true,
+                ui_time,
+            );
+            return;
+        }
         let Some(project_path) = self.doc.path.clone() else {
-            self.files.collect_after_save = true;
-            self.save_project_or_pick(false, ui_time);
+            // Only this picker can request collection. Cancellation, a bad
+            // suffix or a failed writer no longer arms a later ordinary save.
+            self.files.picker = Some(FilePicker::CollectProject(self.doc.generation));
             return;
         };
         let Some(project_dir) = project_path.parent().map(Path::to_path_buf) else {
@@ -2051,7 +2102,7 @@ impl DawApp {
                     &["json"][..],
                     None,
                 ),
-                SaveProject { .. } => (
+                SaveProject { .. } | CollectProject(_) => (
                     "Save Project".to_owned(),
                     "OverDAW project",
                     &["json"][..],
@@ -2191,6 +2242,7 @@ impl DawApp {
         let save_name = matches!(
             request,
             FilePicker::SaveProject { .. }
+                | FilePicker::CollectProject(_)
                 | FilePicker::Diagnostics(_)
                 | FilePicker::ExportMidi
                 | FilePicker::ExportWav(_)
@@ -2200,7 +2252,7 @@ impl DawApp {
         let mut overwrite = path.exists();
         if save_name {
             let (suffix, accepted): (&str, &[&str]) = match request {
-                SaveProject { .. } => (".overdaw.json", &["json"]),
+                SaveProject { .. } | CollectProject(_) => (".overdaw.json", &["json"]),
                 Diagnostics(_) => (".json", &["json"]),
                 ExportMidi => (".mid", &["mid", "midi"]),
                 ExportWav(format) => match format {
@@ -2239,6 +2291,17 @@ impl DawApp {
         match request {
             OpenProject | OpenFromStart => {
                 self.request_project_action(ProjectAction::Open(path), ui_time)
+            }
+            CollectProject(generation) => {
+                if generation == self.doc.generation && !self.recording.is_finalizing() {
+                    self.finish_save_with_collection(path, overwrite, false, true, ui_time);
+                } else {
+                    self.set_status(
+                        "Project or recording changed; choose Collect All again",
+                        true,
+                        ui_time,
+                    );
+                }
             }
             SaveProject { before_action } => {
                 self.save_project_as(path, overwrite, before_action, ui_time)
@@ -2827,33 +2890,68 @@ impl DawApp {
 
     fn draw_missing_media(&mut self, ctx: &egui::Context) {
         if !self.files.show_missing_media {
+            self.files.media_scan = None;
             return;
         }
-        let mut paths = self
+        let mut references = self
             .project
             .tracks
             .iter()
-            .flat_map(|t| t.media_clips())
-            .map(|clip| PathBuf::from(&clip.file_path))
-            .filter(|path| self.audio_cache.cached_failure(path).is_some())
+            .flat_map(|t| t.all_media_paths())
+            .map(PathBuf::from)
+            .chain(
+                daw_engine::sample_refs::project_sample_paths(&self.project)
+                    .into_iter()
+                    .map(PathBuf::from),
+            )
             .collect::<Vec<_>>();
-        // Sampler / drum rack references are project media too; a failed
-        // expansion records the same decode error.
-        for sample in daw_engine::sample_refs::project_sample_paths(&self.project) {
-            let path = PathBuf::from(sample);
-            if self.audio_cache.cached_failure(&path).is_some() {
-                paths.push(path);
+        references.sort_unstable();
+        references.dedup();
+        if self
+            .files
+            .media_scan
+            .as_ref()
+            .is_none_or(|scan| scan.paths != references)
+        {
+            self.files.media_scan = Some(MediaScan::start(references));
+        }
+        let Some(scan) = self.files.media_scan.as_mut() else {
+            return;
+        };
+        let mut notice = None;
+        if scan.missing.is_none() {
+            match scan.result.try_recv() {
+                Ok(missing) => scan.missing = Some(missing),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    notice = Some("Checking project media…");
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    notice = Some("Media check incomplete. Reopen to retry.")
+                }
             }
         }
-        paths.sort_unstable();
-        paths.dedup();
+        let paths = scan
+            .paths
+            .iter()
+            .filter(|path| {
+                self.audio_cache.cached_failure(path).is_some()
+                    || scan
+                        .missing
+                        .as_ref()
+                        .is_some_and(|missing| missing.binary_search(path).is_ok())
+            })
+            .cloned()
+            .collect::<Vec<_>>();
         egui::Window::new("Missing Media")
             .id(crate::modal_focus::Window::MissingMedia.id())
             .open(&mut self.files.show_missing_media)
             .default_width(400.0)
             .collapsible(false)
             .show(ctx, |ui| {
-                if paths.is_empty() {
+                if let Some(notice) = notice {
+                    ui.label(notice);
+                } else if paths.is_empty() {
                     ui.label("No missing media found.");
                 }
                 egui::ScrollArea::vertical()
@@ -3181,7 +3279,7 @@ fn track_needs_path_rewrite(track: &daw_core::Track, folder: &Path) -> bool {
 fn relativize_track_paths(track: &mut daw_core::Track, folder: &Path) {
     fn relativize(reference: &mut String, folder: &Path) {
         if let Ok(relative) = Path::new(&*reference).strip_prefix(folder) {
-            *reference = relative.to_string_lossy().into_owned();
+            *reference = portable_relative(relative);
         }
     }
     for clip in track.audio_clips.iter_mut().chain(&mut track.frozen) {
@@ -3214,8 +3312,19 @@ fn relativize_saved_project_paths(saved: &mut Project, folder: &Path) {
         Path::new(reference)
             .strip_prefix(folder)
             .ok()
-            .map(|relative| relative.to_string_lossy().into_owned())
+            .map(portable_relative)
     });
+}
+
+// Use slash-separated components on Windows. On Unix a backslash may
+// actually be part of a filename and must not be rewritten on save.
+fn portable_relative(relative: &Path) -> String {
+    let text = relative.to_string_lossy();
+    if cfg!(windows) {
+        text.replace('\\', "/")
+    } else {
+        text.into_owned()
+    }
 }
 
 fn resolve_project_paths(project: &mut Project, path: &Path) {
@@ -3225,12 +3334,19 @@ fn resolve_project_paths(project: &mut Project, path: &Path) {
         if !relative.is_relative() || daw_engine::clap_host::is_builtin_bundle(relative) {
             return None;
         }
-        let from_project = folder.join(relative);
-        let source = if from_project.exists() || !relative.exists() {
-            from_project.as_path()
-        } else {
-            relative
-        };
+        // Never adopt an unrelated same-name file from the launch folder.
+        let mut source = folder.join(relative);
+        if !cfg!(windows)
+            && reference.contains('\\')
+            && !reference.starts_with('\\')
+            && reference.as_bytes().get(1) != Some(&b':')
+            && !source.exists()
+        {
+            let legacy = folder.join(reference.replace('\\', "/"));
+            if legacy.is_file() {
+                source = legacy;
+            }
+        }
         std::path::absolute(source)
             .ok()
             .map(|absolute| absolute.to_string_lossy().into_owned())
@@ -3305,6 +3421,110 @@ pub(crate) fn check_destination(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn missing_media_checks_inactive_takes_even_without_a_cached_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let present = dir.path().join("current.wav");
+        let missing = dir.path().join("alternate.wav");
+        std::fs::write(&present, b"readable").unwrap();
+        let mut app = DawApp::new();
+        let t = app.project.tracks[0].id;
+        let id = app
+            .project
+            .add_audio_clip(t, "active", present.to_string_lossy(), 0, 480)
+            .unwrap();
+        app.project
+            .audio_clip_mut(t, id)
+            .unwrap()
+            .takes
+            .push(daw_core::AudioTake {
+                name: "alt".into(),
+                file_path: missing.to_string_lossy().into_owned(),
+                offset_secs: 0.,
+            });
+        app.files.show_missing_media = true;
+        let ctx = egui::Context::default();
+        for _ in 0..100 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.draw_missing_media(ui.ctx())
+            });
+            output.textures_delta.clear();
+            let scan = app.files.media_scan.as_ref().unwrap();
+            if let Some(paths) = &scan.missing {
+                assert_eq!(paths, &[missing]);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("media check did not finish");
+    }
+
+    #[test]
+    fn missing_relative_media_never_adopts_a_launch_directory_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // A known file in the cargo test working directory serves as a decoy.
+        assert!(Path::new("Cargo.toml").is_file());
+        let mut p = empty_project();
+        let t = p.tracks[0].id;
+        let id = p
+            .add_audio_clip(t, "Missing", "Cargo.toml", 0, 480)
+            .unwrap();
+        resolve_project_paths(&mut p, &dir.path().join("song.json"));
+        assert_eq!(
+            Path::new(&p.audio_clip(t, id).unwrap().file_path),
+            dir.path().join("Cargo.toml")
+        );
+        relativize_saved_project_paths(&mut p, dir.path());
+        assert_eq!(p.audio_clip(t, id).unwrap().file_path, "Cargo.toml");
+    }
+
+    #[test]
+    fn windows_relative_media_resolves_against_the_transferred_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("Media")).unwrap();
+        let wav = dir.path().join("Media/kick.wav");
+        std::fs::write(&wav, b"fixture").unwrap();
+        let mut p = empty_project();
+        let t = p.tracks[0].id;
+        let id = p
+            .add_audio_clip(t, "Kick", r"Media\kick.wav", 0, 480)
+            .unwrap();
+        resolve_project_paths(&mut p, &dir.path().join("song.json"));
+        assert_eq!(Path::new(&p.audio_clip(t, id).unwrap().file_path), wav);
+        relativize_saved_project_paths(&mut p, dir.path());
+        assert_eq!(p.audio_clip(t, id).unwrap().file_path, "Media/kick.wav");
+    }
+
+    #[test]
+    fn cancel_collect_cannot_rewrite_the_next_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("external.wav");
+        std::fs::write(&original, b"sample").unwrap();
+        let folder = dir.path().join("song");
+        std::fs::create_dir(&folder).unwrap();
+        let mut app = DawApp::new();
+        app.files.background_saves = true;
+        let track = app.project.tracks[0].id;
+        let clip = app
+            .project
+            .add_audio_clip(track, "Audio", original.to_string_lossy(), 0, 480)
+            .unwrap();
+        app.collect_all_media(0.);
+        assert!(matches!(
+            app.files.picker,
+            Some(FilePicker::CollectProject(_))
+        ));
+        export_picker_result(&mut app, &egui::Context::default(), None);
+        app.save_project_as(folder.join("project.json"), false, false, 0.);
+        app.poll_pending_save(true, 0.);
+        assert!(!folder.join("Media/external.wav").exists());
+        assert_eq!(
+            Path::new(&app.project.audio_clip(track, clip).unwrap().file_path),
+            original
+        );
+        assert!(folder.join("project.json").exists());
+    }
+
     #[test]
     fn record_starter_respects_tested_input() {
         let mut app = DawApp::new();
@@ -4296,9 +4516,8 @@ mod tests {
         let next_path = dir.path().join("other.overdaw.json");
         let mut app = DawApp::new();
         app.files.background_saves = true;
-        app.files.collect_after_save = true;
         app.project.name = "Original".to_owned();
-        app.finish_save(old_path.clone(), false, false, 0.0);
+        app.finish_save_with_collection(old_path.clone(), false, false, true, 0.0);
 
         let mut next = empty_project();
         next.name = "Other".to_owned();
@@ -4306,7 +4525,6 @@ mod tests {
         app.poll_pending_save(true, 0.2);
 
         assert!(!app.save_in_progress());
-        assert!(!app.files.collect_after_save);
         assert_eq!(app.doc.path.as_deref(), Some(next_path.as_path()));
         assert_eq!(app.doc.saved.as_ref().unwrap().name, "Other");
         assert!(!app.doc.dirty);

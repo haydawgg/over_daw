@@ -704,6 +704,10 @@ impl DawApp {
             );
             return;
         };
+        if let Err(error) = daw_plugins::gm_player::validate_soundfont(path) {
+            self.set_status(format!("SoundFont not loaded: {error}"), true, ui_time);
+            return;
+        }
         let (program, drum_mode, bank, reverb, chorus, level) =
             daw_plugins::gm_state_params(&current_blob);
         let blob: Vec<u8> = daw_plugins::pack_gm_state(
