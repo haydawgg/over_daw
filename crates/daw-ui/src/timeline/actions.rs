@@ -38,7 +38,7 @@ impl TimelineView {
         // like a drag. Refuse the whole action when any member cannot be matched.
         if matches!(
             action,
-            ClipAction::Cut | ClipAction::Delete | ClipAction::Duplicate
+            ClipAction::Cut | ClipAction::Delete | ClipAction::Duplicate | ClipAction::Repeat(_)
         ) && !link_selection(project, &mut group)
         {
             out.status = Some(LINK_WARNING.into());
@@ -124,6 +124,33 @@ impl TimelineView {
                     meter.position(tick)
                 ));
                 self.select_edited(ui, project, pasted, selected_track, selected_clip, out);
+            }
+            ClipAction::Repeat(extent) => {
+                let result = repeat::Plan::new(project, &group, extent).and_then(|plan| {
+                    let copies = plan.commit(project, &group, self.auto_follow)?;
+                    Ok((plan, copies))
+                });
+                match result {
+                    Ok((plan, mut copies)) => {
+                        // Select just the last repetition. Duplicate continues the phrase
+                        // instead of doubling the entire filled range.
+                        if let Some(index) = selected_track
+                            .zip(*selected_clip)
+                            .and_then(|primary| group.iter().position(|&c| c == primary))
+                        {
+                            copies.swap(0, index);
+                        }
+                        out.sequence_dirty |= self.auto_follow;
+                        out.status = Some(plan.label(&meter));
+                        self.select_edited(ui, project, copies, selected_track, selected_clip, out);
+                        if let (Some(view), Some(primary)) =
+                            (self.viewport_ticks, self.pending_scroll_tick)
+                        {
+                            self.pending_scroll_tick = Some(plan.reveal_tick(view, primary));
+                        }
+                    }
+                    Err(reason) => out.status = Some(reason.into()),
+                }
             }
             ClipAction::LoopSelection => {
                 if let Some((start, end)) = clipboard::group_span(project, &group) {
@@ -480,6 +507,7 @@ pub(super) enum ClipAction {
         item: ClipboardItem,
     },
     Duplicate,
+    Repeat(repeat::Extent),
     LoopSelection,
     Split,
     Join,
@@ -615,6 +643,7 @@ impl TimelineView {
             Id::InsertSilence | Id::DeleteTime | Id::DuplicateTime => {
                 project.transport.loop_region.enabled && project.transport.loop_region.is_valid()
             }
+            Id::RepeatToLoopEnd => repeat::Plan::loop_selection(project, group).is_ok(),
             Id::Join => joinable_midi_clips(group).is_some(),
             Id::Rename => track.is_some(),
             Id::LoopClip | Id::EditClip => group.len() == 1,
@@ -683,6 +712,7 @@ impl TimelineView {
             Id::InsertSilence => ClipAction::InsertSilence,
             Id::DeleteTime => ClipAction::DeleteTime,
             Id::DuplicateTime => ClipAction::DuplicateTime,
+            Id::RepeatToLoopEnd => ClipAction::Repeat(repeat::Extent::LoopEnd),
             Id::LoopSelection => ClipAction::LoopSelection,
             Id::Split => ClipAction::Split,
             Id::Join => ClipAction::Join,

@@ -28,6 +28,7 @@ mod gutter;
 mod menus;
 mod navigation;
 mod paint;
+mod repeat;
 mod ruler;
 mod sections;
 pub(crate) use sections::{SECTIONS_HEIGHT, section_color};

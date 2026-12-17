@@ -458,6 +458,10 @@ impl PaletteEntry {
             }
             Paste => "Copy matching notes or clips",
             _ if id.spec().group == crate::commands::Group::Notes => "Open MIDI in Piano Roll",
+            RepeatToLoopEnd if app.recording.session.is_some() || app.recording.is_finalizing() => {
+                "Finish recording first"
+            }
+            RepeatToLoopEnd => "Select clips inside a longer loop",
             InsertSilence | DeleteTime | DuplicateTime => "Enable a loop region",
             Split => "Place playhead inside a clip",
             Join => "Select MIDI clips to join",

@@ -426,6 +426,52 @@ pub(crate) fn drag_copy_clips(
     place_clips(project, top, first_tick, &copied, true)
 }
 
+/// Build all repeats from one immutable snapshot. The caller uses a throwaway
+/// project until the entire batch succeeds; one late failure rolls it all back.
+pub(crate) fn repeat_clips(
+    trial: &mut Project,
+    group: &[ClipRef],
+    first: u64,
+    stride: u64,
+    count: u64,
+    follow: bool,
+) -> Result<Vec<ClipRef>, &'static str> {
+    let item = if follow {
+        ClipboardItem::for_cut(trial, group)
+    } else {
+        ClipboardItem::from_clips(trial, group)
+    };
+    let Some(ClipboardItem::Clips(snapshot)) = item else {
+        return Err("Select clips to repeat");
+    };
+    let top = group
+        .iter()
+        .filter_map(|(id, _)| trial.tracks.iter().position(|t| t.id == *id))
+        .min()
+        .ok_or("Select clips to repeat")?;
+    // Event budgets alone don't bound a large stack of alternate takes or
+    // automation. Bound the *whole* growth before allocating repeated copies.
+    let bytes = serde_json::to_vec(&snapshot)
+        .map_err(|_| "Could not measure the phrase")?
+        .len();
+    if bytes.saturating_mul(count as usize) > MAX_CLIPBOARD_BYTES {
+        return Err("Phrase too large to repeat this many times");
+    }
+    let mut last = Vec::new();
+    for i in 0..count {
+        let tick = first + i * stride;
+        last = place_clips(trial, top, tick, &snapshot, true)?;
+        for (&(row, clip), &(_, original)) in last.iter().zip(group) {
+            let src = original.bounds(trial, row);
+            let dst = clip.bounds(trial, row);
+            if src.map(|(_, len)| len) != dst.map(|(_, len)| len) {
+                return Err("Audio changes length here · enable Follow Project Tempo to repeat");
+            }
+        }
+    }
+    Ok(last)
+}
+
 fn place_clips(
     project: &mut Project,
     top: usize,

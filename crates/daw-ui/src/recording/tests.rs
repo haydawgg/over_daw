@@ -2757,6 +2757,7 @@ fn section_edits_preserve_song_and_history_when_count_in_starts_mid_drag() {
     for command in [
         crate::CommandId::InsertSilence,
         crate::CommandId::DuplicateTime,
+        crate::CommandId::RepeatToLoopEnd,
         crate::CommandId::DeleteTime,
         crate::CommandId::LoopSelection,
     ] {

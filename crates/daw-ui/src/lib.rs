@@ -555,6 +555,18 @@ struct FrameEdits {
 }
 
 impl eframe::App for DawApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        if let Some(sequence) = self.capture.as_mut().and_then(|c| c.sequence.as_mut()) {
+            sequence.input(input);
+        }
+    }
+
+    fn output_hook(&mut self, _ctx: &egui::Context, output: &mut egui::FullOutput) {
+        if let Some(sequence) = self.capture.as_mut().and_then(|c| c.sequence.as_mut()) {
+            sequence.output(output);
+        }
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Meters fall by real elapsed time; a larger cap lets the first frame after
         // an idle gap catch up instead of replaying it in slow motion.

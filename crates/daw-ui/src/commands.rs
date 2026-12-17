@@ -143,6 +143,7 @@ commands! {
     ReduceMotion, General, "Reduce Motion";
     Rename, Arrangement, "Rename Clip or Track", plain(Key::F2);
     EditClip, Arrangement, "Edit Clip", plain(Key::Enter);
+    RepeatToLoopEnd, Arrangement, "Repeat Clips to Loop End";
     LoopSelection, Arrangement, "Loop Selection", cmd(Key::L);
     Split, Arrangement, "Split at Playhead", cmd(Key::E);
     Join, Arrangement, "Join MIDI Clips", cmd(Key::J);
@@ -315,6 +316,11 @@ impl DawApp {
             ClearRecent => !self.doc.recent.is_empty(),
             ActualSize => (ctx.zoom_factor() - 1.0).abs() > 0.001,
             SetTempo => !self.is_recording(),
+            RepeatToLoopEnd
+                if self.recording.session.is_some() || self.recording.is_finalizing() =>
+            {
+                false
+            }
             GoToBar => self.recording.session.is_none() && !self.recording.is_finalizing(),
             DrumTrack => !self.undo.gesture_in_progress && !self.is_recording() && room,
             ScanPlugins => self.clap.scan_rx.is_none(),
@@ -508,6 +514,7 @@ impl DawApp {
             | TransposeClipUp
             | Rename
             | EditClip
+            | RepeatToLoopEnd
             | LoopSelection
             | Split
             | Join
