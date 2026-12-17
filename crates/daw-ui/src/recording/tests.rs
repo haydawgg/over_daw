@@ -3663,6 +3663,14 @@ fn audio_passes_survive_a_missed_ui_poll_and_reload() {
         let path = dir.path().join("Result.overdaw.json");
         app.doc.path = Some(path.clone());
         let id = app.project.tracks[0].id;
+        // This synthetic take is the sole input. As in the punch-out
+        // fixture, prevent poll_recording from also opening a system
+        // stream on runners that expose an audio device.
+        app.recording.input_failure = Some((
+            app.recording.input_device.clone(),
+            app.audio.selected_host_id,
+            None,
+        ));
         app.recording.session.as_mut().unwrap().audio = Some(AudioTake {
             sample_rate: 48000,
             started: true,
@@ -3695,8 +3703,9 @@ fn audio_passes_survive_a_missed_ui_poll_and_reload() {
         let dur = hound::WavReader::open(dir.path().join(&clip.file_path))
             .unwrap()
             .duration();
-        assert_eq!(clip.takes[1].offset_secs, 0.5);
+        assert!(app.recording.live_input.is_none());
         assert_eq!(dur, 26400);
         assert_eq!(clip.takes.len(), 2);
+        assert_eq!(clip.takes[1].offset_secs, 0.5);
     }
 }
