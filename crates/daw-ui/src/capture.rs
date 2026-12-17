@@ -59,6 +59,9 @@ pub(crate) enum Scenario {
     ExpandedEq,
     /// The demo playing with the inspector tuner on.
     Tuner,
+    /// A spoken-style take with quiet room noise between phrases, selected
+    /// in the clip editor.
+    VocalTake,
 }
 
 pub(crate) struct Capture {
@@ -97,6 +100,7 @@ impl Capture {
             Ok("expanded-eq") => Scenario::ExpandedEq,
             Ok("spectrum") => Scenario::Spectrum,
             Ok("tuner") => Scenario::Tuner,
+            Ok("vocal-take") => Scenario::VocalTake,
             _ => Scenario::Demo,
         };
         Some(Self {
@@ -142,7 +146,7 @@ impl Capture {
         let settle = match self.scenario {
             Scenario::Recording => 150,
             Scenario::Recorded => 190,
-            Scenario::Stretch => 90,
+            Scenario::Stretch | Scenario::VocalTake => 90,
             Scenario::Spectrum | Scenario::ExpandedEq | Scenario::Tuner => 120,
             _ => 30,
         };
@@ -479,7 +483,79 @@ impl DawApp {
                     0.0,
                 );
             }
+            Scenario::VocalTake => {
+                self.capture_vocal_take();
+            }
             Scenario::Empty | Scenario::Start | Scenario::Demo => {}
         }
     }
+
+    /// Eight seconds of three sung phrases with breaths, short pauses and
+    /// room noise between them, on a new track starting at bar 2.
+    fn capture_vocal_take(&mut self) -> Option<(u64, u64)> {
+        let dir = std::env::var_os("OVERDAW_CAPTURE_PROJECT_DIR")
+            .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+        self.doc.path = Some(dir.join("Capture.json"));
+        let rate = 48_000_u32;
+        let take = vocal_take(rate);
+        let path = dir.join("Capture Vocal.wav");
+        daw_engine::write_recording_wav(&path, rate, &take).ok()?;
+        let bar = self.project.transport.time_signature.ticks_per_bar();
+        let track = self.project.add_track("Vocal")?;
+        let reference = path.to_string_lossy().into_owned();
+        let seconds = take.len() as f64 / 2.0 / f64::from(rate);
+        let tempo = self.project.tempo_map();
+        let length = tempo.seconds_to_tick(tempo.tick_to_seconds(bar) + seconds) - bar;
+        let clip = self
+            .project
+            .add_audio_clip(track, "Vocal", reference, bar, length)?;
+        if let Ok(decoded) = daw_engine::decode_audio_file(&path) {
+            self.audio_cache.insert(path, decoded);
+        }
+        self.sync_project_to_engine(false, None);
+        self.selected_track_id = Some(track);
+        self.selected_clip = Some(SelectedClip::Audio(clip));
+        self.timeline.selection = vec![(track, SelectedClip::Audio(clip))];
+        self.bottom_tab = BottomTab::PianoRoll;
+        self.timeline.pixels_per_beat = 28.0;
+        Some((track, clip))
+    }
+}
+
+/// Interleaved stereo: three phrases of a vibrato voice with syllables,
+/// a breath before the second phrase, and room noise at about -54 dBFS.
+pub(crate) fn vocal_take(rate: u32) -> Vec<f32> {
+    const PHRASES: [(f32, f32); 3] = [(0.30, 2.10), (2.95, 4.60), (5.80, 7.40)];
+    let frames = 8 * rate as usize;
+    let mut noise_state = 0x2545_f491_u32;
+    let mut noise = move || {
+        noise_state ^= noise_state << 13;
+        noise_state ^= noise_state >> 17;
+        noise_state ^= noise_state << 5;
+        noise_state as f32 / u32::MAX as f32 * 2.0 - 1.0
+    };
+    let mut breath_lp = 0.0_f32;
+    let mut out = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let t = i as f32 / rate as f32;
+        let mut s = 0.002 * noise();
+        if let Some(&(a, b)) = PHRASES.iter().find(|(a, b)| (*a..*b).contains(&t)) {
+            let edge = ((t - a).min(b - t) / 0.03).min(1.0);
+            // Syllables every 0.28 s, with short dips between them.
+            let syllable = 0.55 + 0.45 * (std::f32::consts::PI * (t - a) / 0.28).sin().abs();
+            let f0 = 196.0 * (1.0 + 0.012 * (t * 5.5 * std::f32::consts::TAU).sin());
+            let phase = t * f0 * std::f32::consts::TAU;
+            let voice = phase.sin() + 0.5 * (2.0 * phase).sin() + 0.25 * (3.0 * phase).sin();
+            s += 0.22 * edge * syllable * voice;
+        }
+        // A soft breath just before the second phrase.
+        let breath_at = PHRASES[1].0 - 0.22;
+        if (breath_at..breath_at + 0.18).contains(&t) {
+            breath_lp += 0.25 * (noise() - breath_lp);
+            let env = (std::f32::consts::PI * (t - breath_at) / 0.18).sin();
+            s += 0.05 * env * breath_lp;
+        }
+        out.extend_from_slice(&[s, s]);
+    }
+    out
 }

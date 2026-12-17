@@ -247,6 +247,8 @@ pub struct TimelineView {
     follow_scroll: Option<(f64, f64, f64)>,
     /// Ctrl+wheel zoom easing toward its target, keeping one tick under the mouse.
     zoom_glide: Option<ZoomGlide>,
+    /// Gaps that Strip Silence would remove, shaded over their clip.
+    pub(crate) strip_preview: Option<StripPreview>,
     /// First track header's rect from the last frame (test positioning).
     #[cfg(test)]
     pub(crate) last_track_header_rect: Option<egui::Rect>,
@@ -258,9 +260,19 @@ pub struct TimelineView {
     pub(crate) last_lane_rects: Vec<(u64, egui::Rect)>,
 }
 
+/// The arrangement preview of a pending Strip Silence edit.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct StripPreview {
+    pub(crate) track_id: u64,
+    pub(crate) clip_id: u64,
+    /// Song-tick ranges that would be removed.
+    pub(crate) removed: Vec<std::ops::Range<u64>>,
+}
+
 impl Default for TimelineView {
     fn default() -> Self {
         Self {
+            strip_preview: None,
             can_add_pattern: true,
             pixels_per_beat: 48.0,
             snap: GridDivision::Beat,

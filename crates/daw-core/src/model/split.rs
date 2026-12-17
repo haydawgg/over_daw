@@ -329,6 +329,72 @@ impl Project {
         Some(ids)
     }
 
+    /// Keeps only the `keep` tick ranges of an audio clip and drops the rest,
+    /// as Strip Silence does. Each range becomes its own piece (looped clips
+    /// keep their repetitions, takes and warp pins ride along). The clip's
+    /// own fade-in stays on a piece that still starts at the clip start and
+    /// its fade-out on one that still ends at the clip end; new edges rely
+    /// on the engine's de-click ramp. The first piece keeps the clip ID.
+    ///
+    /// Returns the piece IDs in order, or `None` (project unchanged) when the
+    /// track is frozen, the clip is missing, or the ranges are empty,
+    /// unsorted, overlapping or outside the clip.
+    pub fn keep_audio_ranges(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        keep: &[std::ops::Range<u64>],
+    ) -> Option<Vec<u64>> {
+        let tempo = self.tempo_map();
+        let clip = self.audio_clip(track_id, clip_id)?.clone();
+        if self.track(track_id)?.is_frozen() || keep.is_empty() {
+            return None;
+        }
+        let (start, end) = (clip.start_tick, clip.end_tick());
+        let mut previous_end = start;
+        for range in keep {
+            if range.start >= range.end || range.start < previous_end || range.end > end {
+                return None;
+            }
+            previous_end = range.end;
+        }
+        let mut next_id = self.next_id.max(1);
+        let mut allocate = || {
+            let id = next_id;
+            next_id = next_id.saturating_add(1);
+            id
+        };
+        let mut pieces = Vec::new();
+        for (index, range) in keep.iter().enumerate() {
+            let first_id = if index == 0 { clip.id } else { allocate() };
+            let mut slice = Self::audio_slice_pieces(
+                &mut allocate,
+                &clip,
+                range.start,
+                range.end,
+                &tempo,
+                first_id,
+            );
+            if range.start > start
+                && let Some(first) = slice.first_mut()
+            {
+                first.fade_in_ticks = 0;
+            }
+            if range.end < end
+                && let Some(last) = slice.last_mut()
+            {
+                last.fade_out_ticks = 0;
+            }
+            pieces.append(&mut slice);
+        }
+        let ids: Vec<u64> = pieces.iter().map(|piece| piece.id).collect();
+        let track = self.track_mut(track_id)?;
+        let pos = track.audio_clips.iter().position(|c| c.id == clip_id)?;
+        track.audio_clips.splice(pos..pos + 1, pieces);
+        self.next_id = next_id;
+        Some(ids)
+    }
+
     /// Left-trims (or extends) an audio clip so it starts at `next_start`.
     ///
     /// Looped clips trimmed inward are replaced by slice pieces
@@ -482,5 +548,106 @@ impl Project {
             target.source_window_secs = Some(duration);
         }
         Some(clip_id)
+    }
+}
+
+#[cfg(test)]
+mod keep_ranges_tests {
+    use super::*;
+
+    fn take() -> (Project, u64, u64) {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip = project
+            .add_audio_clip(track, "Vocal", "vocal.wav", 960, 4 * 3_840)
+            .unwrap();
+        let audio = project.audio_clip_mut(track, clip).unwrap();
+        audio.fade_in_ticks = 120;
+        audio.fade_out_ticks = 240;
+        audio.offset_secs = 0.25;
+        (project, track, clip)
+    }
+
+    #[test]
+    fn keeps_each_range_at_its_source_position() {
+        let (mut project, track, clip) = take();
+        let tempo = project.tempo_map();
+        let original = project.audio_clip(track, clip).unwrap().clone();
+        let keep = [960..2_000, 4_000..6_400, 9_000..16_320];
+        let ids = project.keep_audio_ranges(track, clip, &keep).unwrap();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(ids[0], clip, "the first piece keeps the clip ID");
+        let pieces: Vec<_> = ids
+            .iter()
+            .map(|&id| project.audio_clip(track, id).unwrap().clone())
+            .collect();
+        for (piece, range) in pieces.iter().zip(&keep) {
+            assert_eq!(
+                (piece.start_tick, piece.end_tick()),
+                (range.start, range.end)
+            );
+            let expected = original.source_secs_at_tick(range.start, &tempo);
+            assert!((piece.offset_secs - expected).abs() < 1e-12);
+        }
+        // Outer fades stay where the clip's edges still are; new edges get none.
+        assert_eq!(
+            (pieces[0].fade_in_ticks, pieces[0].fade_out_ticks),
+            (120, 0)
+        );
+        assert_eq!((pieces[1].fade_in_ticks, pieces[1].fade_out_ticks), (0, 0));
+        assert_eq!(
+            (pieces[2].fade_in_ticks, pieces[2].fade_out_ticks),
+            (0, 240)
+        );
+        assert_eq!(project.tracks[0].audio_clips.len(), 3);
+        assert!(project.next_id > *ids.iter().max().unwrap());
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)] // one kept range is the case under test
+    fn refuses_bad_ranges_without_changing_anything() {
+        let (mut project, track, clip) = take();
+        let before = project.clone();
+        for keep in [
+            vec![],
+            vec![900..2_000],
+            vec![2_000..2_000],
+            vec![3_000..4_000, 3_500..5_000],
+            vec![5_000..6_000, 2_000..3_000],
+            vec![15_000..16_321],
+        ] {
+            assert!(
+                project.keep_audio_ranges(track, clip, &keep).is_none(),
+                "{keep:?}"
+            );
+            assert_eq!(project, before);
+        }
+        let frozen = project.audio_clip(track, clip).cloned();
+        project.track_mut(track).unwrap().frozen = frozen;
+        assert!(
+            project
+                .keep_audio_ranges(track, clip, &[960..2_000])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn looped_clips_keep_their_repetitions() {
+        let (mut project, track, clip) = take();
+        let audio = project.audio_clip_mut(track, clip).unwrap();
+        audio.looped = true;
+        audio.loop_length_ticks = Some(3_840);
+        let ids = project
+            .keep_audio_ranges(track, clip, &[960..2_000, 4_800..16_320])
+            .unwrap();
+        let tail: Vec<_> = ids[1..]
+            .iter()
+            .map(|&id| project.audio_clip(track, id).unwrap())
+            .collect();
+        // The second range starts on a cycle boundary and stays looped.
+        assert!(
+            tail.iter()
+                .any(|piece| piece.looped && piece.start_tick == 4_800)
+        );
     }
 }

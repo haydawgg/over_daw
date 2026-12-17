@@ -263,6 +263,7 @@ pub(super) fn clip_menu(
             Id::TranscribeClip,
             Id::TranscribeDrums,
             Id::SliceToDrumRack,
+            Id::StripSilence,
             Id::ConsolidateClip,
         ] {
             let hint = match id {
@@ -274,6 +275,7 @@ pub(super) fn clip_menu(
                     "Map up to 16 transients to pads, add a MIDI pattern and mute the original clip"
                 }
                 Id::ConsolidateClip => "Render selected audio on one track to a new clip",
+                Id::StripSilence => "Preview and remove the quiet gaps in this clip",
                 Id::TranscribeDrums => "Review detected drum hits before adding a MIDI track",
                 _ => "Review detected notes before adding a MIDI track",
             };

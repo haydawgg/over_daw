@@ -827,6 +827,20 @@ impl TimelineView {
                         );
                     }
                 }
+                if let Some(preview) = self
+                    .strip_preview
+                    .as_ref()
+                    .filter(|p| p.track_id == track_id && p.clip_id == ac.id)
+                {
+                    paint_strip_preview(
+                        &lp,
+                        cr,
+                        header_h,
+                        lane_rect,
+                        px_per_tick,
+                        &preview.removed,
+                    );
+                }
                 if ac.looped {
                     paint_loop_dividers(&lp, cr, ac.length_ticks, ac.loop_cycle_ticks());
                 }
@@ -1265,6 +1279,36 @@ impl TimelineView {
                     ],
                     egui::Stroke::new(1.8, theme::role::PLAYHEAD_LINE),
                 );
+            }
+        }
+    }
+}
+
+/// Shades the stretches Strip Silence would remove and marks where each
+/// kept part begins and ends, so the edit reads before it is applied.
+fn paint_strip_preview(
+    lp: &egui::Painter,
+    cr: egui::Rect,
+    header_h: f32,
+    lane_rect: egui::Rect,
+    px_per_tick: f32,
+    removed: &[std::ops::Range<u64>],
+) {
+    // Leave the clip's name strip readable.
+    let body = egui::Rect::from_x_y_ranges(cr.x_range(), (cr.top() + header_h)..=cr.bottom());
+    let edge = egui::Stroke::new(1.5, theme::role::ACCENT);
+    for range in removed {
+        let left = lane_rect.left() + range.start as f32 * px_per_tick;
+        let right = lane_rect.left() + range.end as f32 * px_per_tick;
+        let gap = egui::Rect::from_x_y_ranges(left..=right.max(left + 1.0), body.y_range())
+            .intersect(body);
+        if !gap.is_positive() {
+            continue;
+        }
+        lp.rect_filled(gap, 0.0, theme::alpha(theme::palette::SHADOW, 190));
+        for x in [left, right] {
+            if x > cr.left() + 0.5 && x < cr.right() - 0.5 {
+                lp.vline(x, body.y_range(), edge);
             }
         }
     }
