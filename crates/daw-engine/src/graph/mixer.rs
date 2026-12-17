@@ -346,7 +346,7 @@ impl TrackMixer {
         self.queue_source_midi_out(track_id, channel, kind, data1, data2, NoteSource::Live);
     }
 
-    /// [`Self::queue_midi_out`], remembering what the sequencer sent.
+    /// [`Self::queue_midi_out`], tracking the live and sequenced sources separately.
     pub(super) fn queue_source_midi_out(
         &mut self,
         track_id: u64,
@@ -379,19 +379,28 @@ impl TrackMixer {
         };
         let channel = channel.unwrap_or(slot.midi_out_channel).min(15);
         let bytes = [kind | channel, data1.min(127), data2.min(127)];
-        if source == NoteSource::Sequencer {
-            slot.hardware_sequenced.record(bytes[0], bytes[1], bytes[2]);
-            if let Some(id) = direct_on_id {
-                slot.hardware_sequenced.direct[usize::from(channel)] |= 1_u128 << bytes[1];
-                slot.hardware_note_ids[usize::from(channel)][usize::from(bytes[1])] = id;
-            }
+        if source == NoteSource::Live && slot.hardware_live.unmatched_release(bytes) {
+            return;
         }
-        let _ = self.midi_out_tx.push(MidiOutPacket {
+        let packet = MidiOutPacket {
             port_index,
             bytes,
             // Program change and channel pressure are 2-byte messages.
             len: if matches!(kind, 0xC0 | 0xD0) { 2 } else { 3 },
-        });
+        };
+        if self.midi_out_tx.push(packet).is_err() {
+            return;
+        }
+        match source {
+            NoteSource::Live => slot.hardware_live.record(bytes),
+            NoteSource::Sequencer => {
+                slot.hardware_sequenced.record(bytes);
+                if let Some(id) = direct_on_id {
+                    slot.hardware_sequenced.direct[usize::from(channel)] |= 1_u128 << bytes[1];
+                    slot.hardware_note_ids[usize::from(channel)][usize::from(bytes[1])] = id;
+                }
+            }
+        }
     }
 
     /// Transport stop: silence every hardware output outright (damper off,
@@ -400,6 +409,7 @@ impl TrackMixer {
     pub(super) fn reset_hardware_outputs(&mut self) {
         for index in 0..self.channels.len() {
             let slot = &mut self.channels[index];
+            slot.hardware_live = HardwareMidiState::default();
             slot.hardware_sequenced = HardwareSequenced::default();
             if !slot.in_use || slot.frozen {
                 continue;
@@ -428,11 +438,18 @@ impl TrackMixer {
     /// live pedal on the same synth keep sounding.
     pub(super) fn release_hardware_sequenced(&mut self) {
         for index in 0..self.channels.len() {
-            self.release_hardware_slot(index);
+            self.release_hardware_source(index, NoteSource::Sequencer);
         }
     }
 
+    /// Before rerouting, freezing or removing a track, silence both
+    /// sources on their old output. Leave other tracks and ports alone.
     pub(super) fn release_hardware_slot(&mut self, index: usize) {
+        self.release_hardware_source(index, NoteSource::Sequencer);
+        self.release_hardware_source(index, NoteSource::Live);
+    }
+
+    fn release_hardware_source(&mut self, index: usize, source: NoteSource) {
         let slot = &mut self.channels[index];
         if !slot.in_use || slot.frozen {
             return;
@@ -440,7 +457,10 @@ impl TrackMixer {
         let Some(port_index) = slot.midi_out_port else {
             return;
         };
-        let state = std::mem::take(&mut slot.hardware_sequenced);
+        let state = match source {
+            NoteSource::Live => std::mem::take(&mut slot.hardware_live),
+            NoteSource::Sequencer => std::mem::take(&mut slot.hardware_sequenced).sent,
+        };
         for channel in 0..16_u8 {
             let status = |kind: u8| kind | channel;
             let bit = 1_u16 << channel;
@@ -503,7 +523,7 @@ impl TrackMixer {
                             })
                             .is_ok()
                         {
-                            slot.hardware_sequenced.record(bytes[0], pitch, 0);
+                            slot.hardware_sequenced.record(bytes);
                         }
                     }
                 }
