@@ -227,7 +227,7 @@ pub(crate) fn sinc_at(samples: &[f32], src_pos: f64, step: f64) -> f32 {
 /// [`sinc_at`] for a stereo pair, sharing one set of filter weights.
 ///
 /// The tap angles form arithmetic progressions, so the sinc numerator
-/// `sin(pi*fc*d)` and the Hann window `cos(pi*d/half)` are advanced by
+/// `sin(omega*d)` and the Hann window `cos(pi*d/half)` are advanced by
 /// complex rotation from one seed each: 6 trig calls per output frame
 /// instead of `4 * half` for the naive per-tap `sin`/`cos` on both channels.
 #[inline]
@@ -239,15 +239,16 @@ pub(super) fn sinc_half_width(step: f64) -> isize {
 /// `step` (see [`sinc_half_width`]).
 pub(crate) fn sinc_at_stereo(left: &[f32], right: &[f32], src_pos: f64, step: f64) -> (f32, f32) {
     let half = sinc_half_width(step);
-    let fc = 0.45 / step.max(1.0);
+    // Convert cycles/sample to radians/sample exactly once.
+    let omega = core::f64::consts::TAU * (0.45 / step.max(1.0));
     let center = src_pos.floor() as isize;
     let first = center - half + 1;
     // Distance from the first tap; each later tap is one sample closer.
     let d_first = src_pos - first as f64;
     let pi = core::f64::consts::PI;
-    // sin/cos of pi*fc*d, rotated by -pi*fc per tap.
-    let (mut s, mut c) = (pi * fc * d_first).sin_cos();
-    let (rot_s, rot_c) = (pi * fc).sin_cos();
+    // sin/cos of omega*d, rotated by -omega per tap.
+    let (mut s, mut c) = (omega * d_first).sin_cos();
+    let (rot_s, rot_c) = omega.sin_cos();
     // cos/sin of pi*d/half, rotated by -pi/half per tap.
     let (mut ws, mut wc) = (pi * d_first / half as f64).sin_cos();
     let (wrot_s, wrot_c) = (pi / half as f64).sin_cos();
@@ -260,7 +261,7 @@ pub(crate) fn sinc_at_stereo(left: &[f32], right: &[f32], src_pos: f64, step: f6
         let d = d_first - k as f64;
         if tap >= 0 && (tap as usize) < len && d.abs() < half as f64 {
             let window = 0.5 + 0.5 * wc;
-            let x = pi * fc * d;
+            let x = omega * d;
             let sinc = if x.abs() < 1e-6 { 1.0 } else { s / x };
             let weight = sinc * window;
             acc_l += f64::from(left[tap as usize]) * weight;

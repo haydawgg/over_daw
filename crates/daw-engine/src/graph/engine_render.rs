@@ -223,6 +223,18 @@ impl AudioEngine {
                 }
             }
 
+            // Master-bus selection: feed the analyzer and scope from the
+            // final post-FX, post-gain master signal (the per-channel
+            // scope path only knows track channels, never the master).
+            let master_selected = self.telemetry.get_selected_track_id() == daw_core::MASTER_BUS_ID
+                && !self.mixer.stem_taps_active();
+            let mut master_analyzer_buf = [0.0_f32; 128];
+            let mut master_analyzer_len = 0_usize;
+            if master_selected {
+                let scope_len = self.mixer.scope_scratch.len();
+                self.mixer.scope_scratch[..chunk_frames.min(scope_len)].fill(0.0);
+            }
+
             // Master fader and mono check apply to the instrument mix only:
             // the metronome and sample preview are monitor signals and must
             // not move LUFS, master peaks, the fader reading, or mono.
@@ -247,6 +259,21 @@ impl AudioEngine {
                 };
                 peak_left = peak_left.max(l.abs());
                 peak_right = peak_right.max(r.abs());
+                if master_selected {
+                    let mono = 0.5 * (l + r);
+                    if i < self.mixer.scope_scratch.len() {
+                        self.mixer.scope_scratch[i] = mono;
+                    }
+                    master_analyzer_buf[master_analyzer_len] = mono;
+                    master_analyzer_len += 1;
+                    if master_analyzer_len == master_analyzer_buf.len() {
+                        self.telemetry.push_analyzer(
+                            daw_core::MASTER_BUS_ID,
+                            master_analyzer_buf.iter().copied(),
+                        );
+                        master_analyzer_len = 0;
+                    }
+                }
                 self.loudness.push_frame(l, r);
                 self.scratch_left[i] = l;
                 self.scratch_right[i] = r;
@@ -275,18 +302,6 @@ impl AudioEngine {
 
             let out_slice =
                 &mut output[frame_offset * channels..(frame_offset + chunk_frames) * channels];
-
-            // Master-bus selection: feed the analyzer and scope from the
-            // final post-FX, post-gain master signal (the per-channel
-            // scope path only knows track channels, never the master).
-            let master_selected = self.telemetry.get_selected_track_id() == daw_core::MASTER_BUS_ID
-                && !self.mixer.stem_taps_active();
-            let mut master_analyzer_buf = [0.0_f32; 128];
-            let mut master_analyzer_len = 0_usize;
-            if master_selected {
-                let scope_len = self.mixer.scope_scratch.len();
-                self.mixer.scope_scratch[..chunk_frames.min(scope_len)].fill(0.0);
-            }
 
             let direct_active = !self.mixer.stem_taps_active()
                 && self
@@ -318,21 +333,6 @@ impl AudioEngine {
                 } else {
                     (l, r)
                 };
-                if master_selected {
-                    let mono = 0.5 * (l + r);
-                    if i < self.mixer.scope_scratch.len() {
-                        self.mixer.scope_scratch[i] = mono;
-                    }
-                    master_analyzer_buf[master_analyzer_len] = mono;
-                    master_analyzer_len += 1;
-                    if master_analyzer_len == master_analyzer_buf.len() {
-                        self.telemetry.push_analyzer(
-                            daw_core::MASTER_BUS_ID,
-                            master_analyzer_buf.iter().copied(),
-                        );
-                        master_analyzer_len = 0;
-                    }
-                }
                 let base = i * channels;
                 if channels == 1 {
                     let mono = 0.5 * (l + r);
@@ -497,7 +497,7 @@ impl AudioEngine {
         );
     }
 
-    /// Mixes the audition preview into the scratch buffers (linear-interp
+    /// Mixes the audition preview into the scratch buffers (band-limited downsampling, linear
     /// resampling from the buffer's rate to the engine rate). A finished
     /// preview retires its buffer through the garbage queue — dropping it
     /// here could deallocate on the audio thread.
@@ -523,9 +523,15 @@ impl AudioEngine {
                 finished = true;
                 break;
             }
-            let frac = (self.preview_pos - index as f64) as f32;
-            let l = left[index] * (1.0 - frac) + left[index + 1] * frac;
-            let r = right[index] * (1.0 - frac) + right[index + 1] * frac;
+            let (l, r) = if step > 1.0 {
+                sinc_at_stereo(left, right, self.preview_pos, step)
+            } else {
+                let frac = (self.preview_pos - index as f64) as f32;
+                (
+                    left[index] * (1.0 - frac) + left[index + 1] * frac,
+                    right[index] * (1.0 - frac) + right[index + 1] * frac,
+                )
+            };
             self.scratch_left[i] += l * self.preview_gain;
             self.scratch_right[i] += r * self.preview_gain;
             self.preview_pos += step;

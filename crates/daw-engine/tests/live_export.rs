@@ -341,3 +341,118 @@ fn live_bypass_changes_latency_and_seek_realigns_parallel_impulses() {
     let muted = live.capture(5000);
     assert!(muted[9800..].iter().all(|s| s.abs() < 0.001));
 }
+
+#[test]
+fn master_analyzer_excludes_monitor_click() {
+    let mut project = Project::default();
+    for t in &mut project.tracks {
+        t.clips.clear();
+        t.audio_clips.clear();
+    }
+    let (mut engine, mut channels) = daw_engine::AudioEngine::from_project(48000, &project);
+    channels
+        .telemetry
+        .set_selected_track_id(daw_core::MASTER_BUS_ID);
+    channels
+        .cmd_tx
+        .push(Command::SetMetronome {
+            enabled: true,
+            gain: 0.8,
+        })
+        .unwrap();
+    channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+    let mut buf = vec![0.0; 4096];
+    engine.render_interleaved_f32(&mut buf, 2);
+    let mut ring = vec![0.0_f32; 2048];
+    let (bus, frames) = channels.telemetry.read_analyzer(&mut ring).unwrap();
+    assert_eq!(bus, daw_core::MASTER_BUS_ID);
+    assert!(frames > 0);
+    let a = ring.iter().fold(0.0_f32, |p, s| p.max(s.abs()));
+    let m = channels.telemetry.monitor_peak();
+    let snap = channels.telemetry.read_and_reset_peaks();
+    println!(
+        "master metronome with no clips: meter {:.5}, analyzer {:.5}, monitor {:.5}, frames {}",
+        snap.peak_left, a, m, frames
+    );
+    assert_eq!(snap.peak_left, 0.);
+    assert!(m > 0.01);
+    assert_eq!(a, 0.0);
+}
+
+#[test]
+fn export_and_preview_preserve_treble_and_reject_ultrasonic_aliases() {
+    use std::f64::consts::TAU;
+    let temp = tempfile::tempdir().unwrap();
+    for (src, dst) in [(48_000_u32, 48_000_u32), (48_000, 44_100), (96_000, 48_000)] {
+        let mut baseline = 1.0;
+        let mut prev_base = 1.0;
+        for hz in [1000, 10000, 12000, 16000, 40000] {
+            if hz >= src / 2 {
+                continue;
+            }
+            let path = temp.path().join(format!("source-{src}-{dst}-{hz}.wav"));
+            let samples: Vec<f32> = (0..src / 4)
+                .flat_map(|i| {
+                    [(0.25 * (TAU * f64::from(i) * f64::from(hz) / f64::from(src)).sin()) as f32; 2]
+                })
+                .collect();
+            daw_engine::write_recording_wav(&path, src, &samples).unwrap();
+            let mut p = Project::default();
+            p.tracks[0].clips.clear();
+            p.transport.bpm = 120.0;
+            p.transport.loop_region.enabled = false;
+            p.add_audio_clip(p.tracks[0].id, "test", path.to_string_lossy(), 0, 480)
+                .unwrap();
+            let out_path = temp.path().join(format!("render-{src}-{dst}-{hz}.wav"));
+            let config = ExportConfig {
+                sample_rate: dst,
+                format: WavFormat::Float32,
+                range: ExportRange::FullSong,
+                tail_secs: 0.,
+                dither: false,
+                normalize_target_lufs: None,
+                normalize_peak_ceiling_db: None,
+                container: None,
+                auto_plugin_tail: false,
+            };
+            daw_engine::export_project_to_wav(&p, &out_path, config).unwrap();
+            let output = daw_engine::decode_audio_file(&out_path).unwrap();
+            let center = (dst / 20) as usize;
+            let end = center + (dst / 10) as usize;
+            let rms = |v: &[f32]| {
+                (v.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / v.len() as f64).sqrt()
+            };
+            let amp = rms(&output.left_slice()[center..end]);
+            let (mut engine, mut io) = AudioEngine::from_project(dst, &p);
+            io.cmd_tx
+                .push(Command::PreviewAudio(Some(
+                    daw_engine::decode_audio_file(&path).unwrap(),
+                )))
+                .unwrap();
+            let mut b = vec![0.0; 2 * end];
+            engine.render_interleaved_f32(&mut b, 2);
+            let prev = rms(&b[2 * center..2 * end]);
+            if hz == 1000 {
+                baseline = amp;
+                prev_base = prev;
+            }
+            println!(
+                "{src} -> {dst}, {hz:5} Hz : WAV {:+.2} dB vs 1k, preview {:+.2} dB vs 1k",
+                20.0 * (amp / baseline).log10(),
+                20.0 * (prev / prev_base).log10()
+            );
+            // Use the rendered 1 kHz tone, not the filter formula, as the reference.
+            if hz == 1000 {
+                assert!(baseline > 0.01 && prev_base > 0.01);
+            }
+            for relative in [amp / baseline, prev / prev_base] {
+                if hz == 40000 {
+                    // A 40 kHz sine in a 96 kHz file must not fold back to 8 kHz.
+                    assert!(relative < 0.001, "alias: {relative}");
+                } else {
+                    assert!((0.98..1.02).contains(&relative), "{hz} Hz: {relative}");
+                }
+            }
+        }
+    }
+}
