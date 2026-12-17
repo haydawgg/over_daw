@@ -4434,7 +4434,9 @@ mod tests {
                 .any(|(_, n)| n.label() == Some("Export…") && n.is_disabled())
         );
         app.files.export.start_after_pick = false;
-        let destination = std::env::temp_dir().join("Mixes").join("Demo.wav");
+        // This frame only displays a destination; use a CI-independent path
+        // that fits the label. The next-version test covers long paths.
+        let destination = PathBuf::from("Mixes").join("Demo.wav");
         app.files.export.destination = Some(destination.clone());
         let nodes = draw(&mut app);
         assert!(
