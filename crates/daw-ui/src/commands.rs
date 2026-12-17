@@ -122,6 +122,7 @@ commands! {
     Bounce, General, "Bounce Track to Audio on New Track";
     BounceInPlace, General, "Bounce Track in Place";
     ToggleDevices, General, "Switch Clip Editor / Devices", Shortcut::new(Modifiers::SHIFT, Key::Tab);
+    DevicesUnderEditor, General, "Devices Under Clip Editor";
     Inspector, General, "Toggle Track Inspector";
     TempoLane, General, "Toggle Tempo Lane";
     Tuner, General, "Toggle Chromatic Tuner";
@@ -237,6 +238,7 @@ impl CommandId {
             Self::DrumTrack => &["drums"],
             Self::OpenPiano => &["piano"],
             Self::ShowDevices => &["effects", "fx"],
+            Self::DevicesUnderEditor => &["device strip", "split devices", "instrument"],
             _ => &[],
         }
     }
@@ -847,11 +849,16 @@ impl DawApp {
                 }
             }
             ToggleDevices => {
-                self.bottom_tab = match self.bottom_tab {
-                    BottomTab::Devices => BottomTab::PianoRoll,
-                    _ => BottomTab::Devices,
-                };
+                // With Devices under the clip editor, Shift+Tab moves the
+                // keyboard between the two instead of swapping the pane.
+                if !self.toggle_devices_strip_focus(ctx) {
+                    self.bottom_tab = match self.bottom_tab {
+                        BottomTab::Devices => BottomTab::PianoRoll,
+                        _ => BottomTab::Devices,
+                    };
+                }
             }
+            DevicesUnderEditor => self.set_devices_under(!self.layout.devices_under),
             Inspector => {
                 let panel = self.inspector_open_mut(modal_focus::compact(ctx));
                 *panel = !*panel;

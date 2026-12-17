@@ -140,6 +140,7 @@ impl DawApp {
                         self.command_toggle(ui, Id::ClockTime, self.transport.show_clock, ui_time);
                         self.command_toggle(ui, Id::SampleBrowser, self.samples.open, ui_time);
                         self.command_toggle(ui, Id::KeyboardPanel, self.layout.show_keyboard_panel, ui_time);
+                        self.command_toggle(ui, Id::DevicesUnderEditor, self.layout.devices_under, ui_time);
                         self.command_toggle(ui, Id::Tips, !self.layout.tips_dismissed, ui_time);
                         self.command_toggle(ui, Id::ReduceMotion, self.layout.reduce_motion, ui_time);
                         ui.separator();

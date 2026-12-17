@@ -83,12 +83,37 @@ pub(crate) struct AppSettings {
     /// View > Reduce Motion: no eased glides or pulsing indicators.
     #[serde(default)]
     pub reduce_motion: bool,
+    /// View > Devices Under Clip Editor: the selected track's device chain
+    /// shows as a strip below the clip editor.
+    #[serde(default)]
+    pub devices_under_editor: bool,
+    /// Height of that strip in points (clamped on load).
+    #[serde(default = "default_devices_under_height")]
+    pub devices_under_height: f32,
+    /// Starred plug-ins in the browser, by plug-in id (sorted, deduped on load).
+    #[serde(default)]
+    pub favorite_plugins: Vec<String>,
+    /// Plug-ins most recently loaded from the browser, newest first.
+    #[serde(default)]
+    pub recent_plugins: Vec<String>,
     /// Open the start screen at launch.
     pub show_start_screen: bool,
 }
 
 fn legacy_setup_complete() -> bool {
     true
+}
+
+/// Plug-ins kept in the browser's Recent group.
+pub(crate) const MAX_RECENT_PLUGINS: usize = 8;
+
+/// Default and limits for the Devices strip under the clip editor.
+pub(crate) const DEVICES_UNDER_DEFAULT_HEIGHT: f32 = 230.0;
+pub(crate) const DEVICES_UNDER_MIN_HEIGHT: f32 = 120.0;
+pub(crate) const DEVICES_UNDER_MAX_HEIGHT: f32 = 600.0;
+
+fn default_devices_under_height() -> f32 {
+    DEVICES_UNDER_DEFAULT_HEIGHT
 }
 
 impl Default for AppSettings {
@@ -124,6 +149,10 @@ impl Default for AppSettings {
             sample_browser_open: false,
             favorite_samples: Vec::new(),
             reduce_motion: false,
+            devices_under_editor: false,
+            devices_under_height: DEVICES_UNDER_DEFAULT_HEIGHT,
+            favorite_plugins: Vec::new(),
+            recent_plugins: Vec::new(),
             show_start_screen: true,
         }
     }
@@ -187,6 +216,21 @@ impl AppSettings {
             .retain(|path| !path.as_os_str().is_empty());
         settings.favorite_samples.sort();
         settings.favorite_samples.dedup();
+        settings.devices_under_height = if settings.devices_under_height.is_finite() {
+            settings
+                .devices_under_height
+                .clamp(DEVICES_UNDER_MIN_HEIGHT, DEVICES_UNDER_MAX_HEIGHT)
+        } else {
+            defaults.devices_under_height
+        };
+        settings.favorite_plugins.retain(|id| !id.is_empty());
+        settings.favorite_plugins.sort();
+        settings.favorite_plugins.dedup();
+        let mut seen = std::collections::HashSet::new();
+        settings
+            .recent_plugins
+            .retain(|id| !id.is_empty() && seen.insert(id.clone()));
+        settings.recent_plugins.truncate(MAX_RECENT_PLUGINS);
         Some(settings)
     }
 
@@ -244,6 +288,10 @@ mod tests {
             favorite_samples: vec![PathBuf::from("fav.wav")],
             mixer_tab: true,
             reduce_motion: true,
+            devices_under_editor: true,
+            devices_under_height: 300.0,
+            favorite_plugins: vec!["org.overdaw.eq".to_owned()],
+            recent_plugins: vec!["org.overdaw.fm-keys".to_owned()],
             show_start_screen: false,
         };
         saved.save_to(&path).unwrap();
@@ -251,7 +299,7 @@ mod tests {
 
         std::fs::write(
             &path,
-            r#"{"metronome_gain": 7.0, "count_in_bars": 9, "ui_zoom": 9.0, "inspector_width": 10.0, "output_sample_rate": 12345, "output_buffer_size": 99999, "favorite_samples": ["b.wav", "a.wav", "b.wav", ""]}"#,
+            r#"{"metronome_gain": 7.0, "count_in_bars": 9, "ui_zoom": 9.0, "inspector_width": 10.0, "output_sample_rate": 12345, "output_buffer_size": 99999, "favorite_samples": ["b.wav", "a.wav", "b.wav", ""], "devices_under_height": 5000.0, "favorite_plugins": ["b", "a", "b", ""], "recent_plugins": ["x", "y", "x", "", "a", "b", "c", "d", "e", "f", "g"]}"#,
         )
         .unwrap();
         let loaded = AppSettings::load_from(&path).unwrap();
@@ -276,6 +324,20 @@ mod tests {
             loaded.favorite_samples,
             vec![PathBuf::from("a.wav"), PathBuf::from("b.wav")],
             "favorites are sorted/deduped and empties dropped"
+        );
+        assert!(
+            !loaded.devices_under_editor,
+            "older settings keep Devices in its tab"
+        );
+        assert_eq!(loaded.devices_under_height, DEVICES_UNDER_MAX_HEIGHT);
+        assert_eq!(
+            loaded.favorite_plugins,
+            vec!["a".to_owned(), "b".to_owned()]
+        );
+        assert_eq!(
+            loaded.recent_plugins,
+            ["x", "y", "a", "b", "c", "d", "e", "f"].map(str::to_owned),
+            "recents keep their order, drop repeats and empties, and stop at {MAX_RECENT_PLUGINS}"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
