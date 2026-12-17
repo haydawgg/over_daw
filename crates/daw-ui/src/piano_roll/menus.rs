@@ -231,13 +231,14 @@ impl PianoRollView {
             out.discrete_edited = true;
         }
         if add
-            && let Some(id) = project.add_note(
+            && let Some(id) = project.add_note_with_channel(
                 track_id,
                 clip_id,
                 60,
                 100,
                 0,
                 self.last_duration_ticks.min(length),
+                self.draw_channel(project, track_id, clip_id),
             )
         {
             focus_piano_roll(ui, editor_focus);

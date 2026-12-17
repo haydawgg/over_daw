@@ -743,6 +743,53 @@ fn delete_after_clicking_a_note_preserves_its_clip_and_other_notes() {
 }
 
 #[test]
+fn numeric_add_note_follows_the_selection_only_when_requested() {
+    for (follow, members, selected, expected) in [
+        (true, 0, true, Some(5)),
+        (false, 8, true, Some(5)),
+        (false, 0, true, None),
+        (true, 0, false, None),
+    ] {
+        let mut editor = Editor::new();
+        editor.view.show_note_editor = true;
+        editor.frame(vec![]);
+        editor.view.follow_note_channel = follow;
+        editor.project.tracks[0].patch.mpe.members = members;
+        let original = editor
+            .project
+            .add_note_with_channel(editor.track, editor.clip, 67, 100, 960, 240, Some(5))
+            .unwrap();
+        if selected {
+            editor.view.selected_notes.push(original);
+        }
+
+        let (_, frame) = editor.frame(vec![]);
+        let nodes = frame.platform_output.accesskit_update.unwrap().nodes;
+        let button = nodes
+            .iter()
+            .find_map(|(_, node)| {
+                node.label().filter(|name| *name == "Add Note")?;
+                node.bounds()
+            })
+            .expect("numeric Add Note button");
+        let result = editor.click(egui::pos2(
+            ((button.x0 + button.x1) / 2.) as f32,
+            ((button.y0 + button.y1) / 2.) as f32,
+        ));
+        assert!(result.discrete_edited && result.sequence_dirty);
+        let loaded = Project::from_json(&editor.project.to_json_pretty().unwrap()).unwrap();
+        let notes = &loaded.clip(editor.track, editor.clip).unwrap().notes;
+        assert_eq!(notes.len(), 2);
+        let added = notes.iter().find(|n| n.id != original).unwrap();
+        assert_eq!(editor.view.selected_notes, [added.id]);
+        assert_eq!(
+            added.channel, expected,
+            "follow={follow}, members={members}, selected={selected}"
+        );
+    }
+}
+
+#[test]
 fn note_editor_exposes_named_note_operations() {
     let mut editor = Editor::new();
     editor
