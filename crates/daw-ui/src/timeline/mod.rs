@@ -42,6 +42,11 @@ use menus::*;
 pub(crate) use paint::draw_waveform;
 use paint::*;
 
+/// Include the empty bars at the end of the ruler when navigating.
+pub(crate) fn canvas_bars(display_bars: u32) -> u32 {
+    display_bars.saturating_add(2).max(8)
+}
+
 pub(crate) const TRACK_ROW_HEIGHT: f32 = 56.0;
 /// Small, medium (default), and large track rows.
 const ROW_HEIGHTS: [f32; 3] = [40.0, TRACK_ROW_HEIGHT, 88.0];

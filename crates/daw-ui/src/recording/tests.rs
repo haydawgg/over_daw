@@ -2832,6 +2832,40 @@ fn section_edits_preserve_song_and_history_when_count_in_starts_mid_drag() {
 }
 
 #[test]
+fn go_to_bar_respects_the_take_from_count_in_through_finalization() {
+    let (mut app, _) = midi_test_app();
+    let ctx = egui::Context::default();
+    let locked = |app: &mut DawApp| {
+        assert!(!app.command_enabled(crate::CommandId::GoToBar, &ctx));
+        app.run_command(crate::CommandId::GoToBar, &ctx, 0.);
+        assert!(app.go_to_bar.is_none());
+    };
+    locked(&mut app);
+    app.recording.session.as_mut().unwrap().phase = RecordPhase::CountIn {
+        started_at: 0.0,
+        total_beats: 4,
+        start_tick: 0,
+        generation: 0,
+    };
+    locked(&mut app);
+    app.recording.session.as_mut().unwrap().phase = RecordPhase::PreRoll {
+        punch_in_tick: 960,
+        punch_out_tick: None,
+    };
+    locked(&mut app);
+    app.recording.session = None;
+    let (_tx, finished) = mpsc::channel();
+    app.recording.finalization = Some(RecordingFinalization {
+        generation: 0,
+        midi: StoppedMidi::default(),
+        finished,
+    });
+    locked(&mut app);
+    app.recording.finalization = None;
+    assert!(app.command_enabled(crate::CommandId::GoToBar, &ctx));
+}
+
+#[test]
 fn loop_and_tempo_stay_locked_while_a_take_records() {
     let mut app = DawApp::new();
     app.project = Project::demo_4bar();

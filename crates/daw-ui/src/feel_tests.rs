@@ -78,7 +78,7 @@ impl Window {
             .filter_map(|(_, node)| {
                 let b = node.bounds()?;
                 Some((
-                    node.label()?.to_owned(),
+                    node.label().or_else(|| node.value())?.to_owned(),
                     node.role(),
                     egui::Rect::from_min_max(
                         egui::pos2(b.x0 as f32, b.y0 as f32),
@@ -728,4 +728,92 @@ fn mixer_add_fx_reveals_the_selected_strips_rack() {
         assert!(w.app.clap.focus_add_insert.is_none());
         assert!(w.screen.intersects(w.find("Add Insert Effect…")));
     }
+}
+
+#[test]
+fn go_to_bar_seeks_offscreen_without_changing_the_edit_or_loop() {
+    let mut w = Window::new(1280., 800.);
+    w.app.timeline.pixels_per_beat = 120.;
+    w.app.keys.computer_keyboard_enabled = true;
+    w.settle();
+    let tick = 12 * 3840 + 2 * 960 + 240;
+    assert!(w.app.timeline.viewport_ticks.unwrap().1 < tick);
+    let mut engine = crate::edit::tests::attach_engine(&mut w.app);
+    let mut expected = w.app.project.clone();
+    let selected = (w.app.selected_track_id, w.app.selected_clip);
+    let mut keys = key_stroke(egui::Key::G);
+    for event in &mut keys {
+        if let egui::Event::Key { modifiers, .. } = event {
+            *modifiers = egui::Modifiers::COMMAND;
+        }
+    }
+    w.step(keys);
+    w.step(vec![egui::Event::Text("13:3:240".into())]);
+    assert_eq!(w.app.project, expected, "typing only previews the jump");
+    w.step(key_stroke(egui::Key::Enter));
+    w.settle();
+    assert_eq!(w.app.transport.playhead_tick, tick);
+    engine.render_interleaved_f32(&mut [0.; 256], 2);
+    let snap = w
+        .app
+        .audio
+        .engine
+        .as_ref()
+        .unwrap()
+        .telemetry
+        .read_and_reset_peaks();
+    assert_eq!(snap.playhead_tick, tick);
+    assert_eq!(snap.applied_seek_generation, 1);
+    let (start, end) = w.app.timeline.viewport_ticks.unwrap();
+    assert!(
+        (start..end).contains(&tick),
+        "{tick} outside {start}..{end}"
+    );
+    expected.transport.playhead_tick = tick;
+    assert_eq!(w.app.project, expected);
+    assert_eq!(selected, (w.app.selected_track_id, w.app.selected_clip));
+    assert!(!w.app.undo.history.can_undo());
+    assert!(w.app.keys.qwerty_held.is_empty());
+}
+
+#[test]
+fn go_to_bar_validates_cancels_and_runs_by_pointer_at_high_zoom() {
+    let mut w = Window::new(384., 216.);
+    let before = w.app.project.clone();
+    w.app.palette.open();
+    w.settle();
+    w.step(vec![egui::Event::Text("seek".into())]);
+    w.step(key_stroke(egui::Key::Enter));
+    w.settle();
+    assert!(!w.app.palette.is_open());
+    assert!(w.app.go_to_bar.is_some());
+    w.step(vec![egui::Event::Text("2.9".into())]);
+    assert!(
+        w.nodes
+            .iter()
+            .any(|(label, ..)| label == "Bar 2 has beats 1–4")
+    );
+    w.step(key_stroke(egui::Key::Enter));
+    assert!(w.app.go_to_bar.is_some());
+    assert_eq!(w.app.project, before);
+    w.step(key_stroke(egui::Key::Backspace));
+    w.step(vec![egui::Event::Text("3".into())]);
+    w.step(key_stroke(egui::Key::Escape));
+    assert!(w.app.go_to_bar.is_none());
+    assert_eq!(w.app.project, before);
+
+    w.app.run_command(crate::CommandId::GoToBar, &w.ctx, w.time);
+    w.settle();
+    w.step(vec![egui::Event::Text("2.3".into())]);
+    w.settle();
+    assert!(
+        w.nodes
+            .iter()
+            .any(|(label, ..)| label == "02:3:000  ·  00:03.000  ·  4/4")
+    );
+    let go = w.find("Go · Enter");
+    assert!(w.screen.contains_rect(go) && w.screen.contains_rect(w.find("Cancel")));
+    w.click_at(go.center());
+    assert!(w.app.go_to_bar.is_none());
+    assert_eq!(w.app.transport.playhead_tick, 3840 + 2 * 960);
 }

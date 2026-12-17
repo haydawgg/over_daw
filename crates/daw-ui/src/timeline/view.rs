@@ -410,8 +410,7 @@ impl TimelineView {
         let lane_height = self.row_height();
         let gutter_width = (ui.available_width() * 0.22).clamp(144.0, 190.0);
 
-        let canvas_bars = total_display_bars.saturating_add(2).max(8);
-        let canvas_ticks = meter.bar_tick(u64::from(canvas_bars));
+        let canvas_ticks = meter.bar_tick(u64::from(canvas_bars(total_display_bars)));
         let canvas_width =
             (canvas_ticks as f32 * self.pixels_per_beat / ticks_per_beat as f32).max(400.0);
         let px_per_tick = self.pixels_per_beat / (ticks_per_beat as f32);

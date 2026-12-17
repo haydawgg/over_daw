@@ -189,7 +189,7 @@ impl DawApp {
                         );
                         self.command_item(ui, Id::LoopSelection, ui_time);
                         ui.separator();
-                        for id in [Id::AddMarker, Id::PreviousMarker, Id::NextMarker] {
+                        for id in [Id::GoToBar, Id::AddMarker, Id::PreviousMarker, Id::NextMarker] {
                             self.command_item(ui, id, ui_time);
                         }
                         ui.separator();
@@ -832,6 +832,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn go_to_bar_opens_from_the_transport_menu_without_seeking() {
+        let mut header = Header::new(1600.);
+        let before = header.app.project.clone();
+        header.click("Transport");
+        header.click("Go to Bar…");
+        assert!(header.app.go_to_bar.is_some());
+        assert_eq!(header.app.project, before);
     }
 
     #[test]

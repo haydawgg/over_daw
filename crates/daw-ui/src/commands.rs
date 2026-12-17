@@ -71,6 +71,7 @@ commands! {
     NewPattern, General, "New Step Pattern";
     ConvertPattern, General, "Convert Step Pattern to MIDI";
     CreateClip, General, "Create MIDI Clip";
+    GoToBar, General, "Go to Bar…", cmd(Key::G);
     AddMarker, Arrangement, "Add Marker", plain(Key::M);
     VolumeAutomation, General, "Toggle Volume Automation";
     GhostNotes, General, "Toggle Ghost Notes";
@@ -215,6 +216,7 @@ impl CommandId {
             Self::InputSettings => &["mic", "microphone", "input"],
             Self::SampleBrowser => &["library", "samples"],
             Self::SetTempo => &["bpm", "tempo"],
+            Self::GoToBar => &["jump", "go to", "position", "seek", "locate"],
             Self::ShareMp3 => &["mp3", "share mp3"],
             Self::ExportAudio => &["render", "wav", "mixdown"],
             Self::ExportStems => &["separate tracks"],
@@ -313,6 +315,7 @@ impl DawApp {
             ClearRecent => !self.doc.recent.is_empty(),
             ActualSize => (ctx.zoom_factor() - 1.0).abs() > 0.001,
             SetTempo => !self.is_recording(),
+            GoToBar => self.recording.session.is_none() && !self.recording.is_finalizing(),
             DrumTrack => !self.undo.gesture_in_progress && !self.is_recording() && room,
             ScanPlugins => self.clap.scan_rx.is_none(),
             AddTrack | GroupBus => room && !self.undo.gesture_in_progress,
@@ -456,6 +459,7 @@ impl DawApp {
         let track = self.active_track_id();
         match id {
             FindCommand => self.palette.open(),
+            GoToBar => self.go_to_bar = Some(Default::default()),
             // Goes through the same unsaved-changes guard as closing the window.
             Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             NewProject => self.request_project_action(ProjectAction::New, time),

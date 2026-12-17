@@ -183,7 +183,20 @@ fn decode(value: &str) -> Result<Shortcut, String> {
 }
 
 impl Editor {
-    pub fn new(preferences: Preferences) -> Self {
+    pub fn new(mut preferences: Preferences) -> Self {
+        // An older preset can already assign Cmd/Ctrl+G. Don't let a new
+        // default invalidate the entire keymap (or steal that assignment).
+        for bindings in
+            std::iter::once(&mut preferences.current).chain(preferences.presets.values_mut())
+        {
+            if !bindings.contains_key(Id::GoToBar.code())
+                && bindings.values().flatten().any(|key| {
+                    decode(key).is_ok_and(|chord| Id::GoToBar.spec().keys.contains(&chord))
+                })
+            {
+                bindings.insert(Id::GoToBar.code().into(), None);
+            }
+        }
         let map = Keymap::parse(&preferences.current);
         let mut editor = Self {
             preferences,
@@ -661,6 +674,25 @@ mod tests {
 
     fn assign(editor: &mut Editor, id: Id, key: &str) {
         editor.change(id, Change::Assign(key.into())).unwrap();
+    }
+
+    #[test]
+    fn go_to_bar_preserves_legacy_custom_bindings_and_presets() {
+        let mut legacy = Preferences::default();
+        legacy
+            .current
+            .insert(Id::Capture.code().into(), Some("cmd+G".into()));
+        legacy
+            .current
+            .insert(Id::Mixer.code().into(), Some("F7".into()));
+        legacy.presets.insert("Live".into(), legacy.current.clone());
+        let mut editor = Editor::new(legacy);
+        assert!(editor.map.matches(Id::Capture, Key::G, Modifiers::COMMAND));
+        assert!(editor.map.matches(Id::Mixer, Key::F7, Modifiers::NONE));
+        assert!(editor.map.keys(Id::GoToBar).is_empty());
+        editor.load("Live").unwrap();
+        assert!(editor.map.matches(Id::Capture, Key::G, Modifiers::COMMAND));
+        assert!(editor.change(Id::GoToBar, Change::Reset).is_err());
     }
 
     #[test]
