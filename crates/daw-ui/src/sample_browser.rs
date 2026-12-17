@@ -541,12 +541,14 @@ impl DawApp {
         }
     }
 
-    pub(super) fn draw_sample_browser(&mut self, ui: &mut egui::Ui, ui_time: f64) {
+    /// Return whether the browser made a discrete frame edit (loading a track template).
+    pub(super) fn draw_sample_browser(&mut self, ui: &mut egui::Ui, ui_time: f64) -> bool {
         if !self.samples.open {
             self.samples.has_focus = false;
             self.timeline.browser_file_dragging = false;
-            return;
+            return false;
         }
+        let mut edited = false;
         // Focus follows pointer presses against last frame's panel rect.
         if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
             self.samples.has_focus = self.samples.panel_rect.contains(origin);
@@ -788,7 +790,7 @@ BrowserTab::Templates => {
             }
         });
     if let Some(path) = load_path {
-        self.add_track_from_template(&path, ui_time);
+        edited = self.add_track_from_template(&path, ui_time);
     }
 }
                 BrowserTab::Samples => {
@@ -909,6 +911,7 @@ BrowserTab::Templates => {
         // The timeline (drawn later this frame) highlights its drop lane
         // while a browser drag is in flight.
         self.timeline.browser_file_dragging = self.samples.dragging;
+        edited
     }
 }
 

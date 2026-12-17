@@ -889,3 +889,100 @@ fn go_to_bar_validates_cancels_and_runs_by_pointer_at_high_zoom() {
 }
 
 mod keyboard_layout;
+
+#[test]
+fn template_insertion_is_one_undoable_unsaved_edit_from_either_view() {
+    for from_library in [true, false] {
+        let mut w = Window::new(1280., 800.);
+        let dir = tempfile::tempdir().unwrap();
+        let mut template = w
+            .app
+            .project
+            .track_template(w.app.project.tracks[0].id)
+            .unwrap();
+        template.track.name = "Regression Pad".into();
+        crate::track_templates::save_template(dir.path(), &template).unwrap();
+        std::fs::write(
+            dir.path().join("Bad Template.overdaw-track.json"),
+            "not JSON",
+        )
+        .unwrap();
+        let fixtures = crate::track_templates::list_templates(dir.path());
+        w.app.timeline.track_templates = fixtures.clone();
+        w.app.samples.open = from_library;
+        if from_library {
+            w.app.samples.tab = crate::sample_browser::BrowserTab::Templates;
+        }
+        w.app.doc.saved = Some(w.app.project.clone());
+        w.app.update_dirty_state();
+        w.settle();
+        let count = w.app.project.tracks.len();
+        let history = w.app.undo.history.undo_len();
+
+        let click_template = |w: &mut Window, name: &str| {
+            if !from_library {
+                let heading = w.find("Arrangement").center();
+                let add = w
+                    .nodes
+                    .iter()
+                    .filter(|(s, role, _)| s == "Add" && *role == Role::Button)
+                    .min_by(|a, b| {
+                        (a.2.center().y - heading.y)
+                            .abs()
+                            .total_cmp(&(b.2.center().y - heading.y).abs())
+                    })
+                    .expect("arrangement add")
+                    .2;
+                w.click_at(add.center());
+                // Add refreshes from the user's template folder. Supply only the temporary fixtures.
+                w.app.timeline.track_templates = fixtures.clone();
+                w.settle();
+                let submenu = w
+                    .nodes
+                    .iter()
+                    .find(|(s, _, _)| s.starts_with("Track from Template"))
+                    .expect("template submenu")
+                    .2;
+                w.step(vec![egui::Event::PointerMoved(submenu.center())]);
+                w.settle();
+            }
+            let button = w.find(name).center();
+            w.click_at(button);
+            w.settle();
+            if !from_library {
+                w.step(key_stroke(egui::Key::Escape));
+                w.settle();
+            }
+        };
+
+        click_template(&mut w, "Bad Template");
+        assert_eq!(w.app.project.tracks.len(), count);
+        assert!(!w.app.doc.dirty);
+        assert_eq!(w.app.undo.history.undo_len(), history);
+
+        click_template(&mut w, "Regression Pad");
+        assert_eq!(w.app.project.tracks.len(), count + 1);
+        assert!(
+            w.app.doc.dirty,
+            "adding a template must trip the unsaved-changes guard"
+        );
+        assert_eq!(w.app.undo.history.undo_len(), history + 1);
+        w.step(modified_key(egui::Key::N, egui::Modifiers::COMMAND));
+        w.settle();
+        assert!(matches!(
+            w.app.files.pending_action,
+            Some(crate::ProjectAction::New)
+        ));
+        w.click_at(w.find("Cancel").center());
+        w.settle();
+        w.step(modified_key(egui::Key::Z, egui::Modifiers::COMMAND));
+        assert_eq!(w.app.project.tracks.len(), count);
+        assert!(!w.app.doc.dirty, "undo returns to the saved song");
+        w.step(modified_key(
+            egui::Key::Z,
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        ));
+        assert_eq!(w.app.project.tracks.len(), count + 1);
+        assert!(w.app.doc.dirty);
+    }
+}
