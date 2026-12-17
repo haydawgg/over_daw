@@ -243,22 +243,6 @@ pub struct TransportMasterUi<'a> {
     pub loudness_integrated: Option<f32>,
 }
 
-/// Center status-well toast between the readout capsule and Master.
-#[allow(
-    dead_code,
-    reason = "kept for caller compatibility; the status pill supersedes the transport toast"
-)]
-pub struct TransportToastUi {
-    /// Current status message, if any.
-    pub message: Option<String>,
-    /// Subtle context shown when idle (project / selection summary).
-    pub idle_context: String,
-    /// The message came from an undoable edit.
-    pub allow_undo: bool,
-    /// History currently has an undo step to offer.
-    pub can_undo: bool,
-}
-
 /// Transport button clicked while MIDI Learn is active.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum TransportLearnTarget {
@@ -829,9 +813,6 @@ impl TransportBar {
         viewport: Option<(u64, u64)>,
         record: TransportRecordUi<'_>,
         mut master: TransportMasterUi<'_>,
-        // Kept for caller compatibility; the unified status pill (status_bar.rs)
-        // now owns every toast/message, so the transport bar no longer renders one.
-        _toast: TransportToastUi,
         mut cmd_tx: Option<&mut EngineCommands>,
     ) -> TransportOutput {
         let mut out = TransportOutput::default();
@@ -2070,12 +2051,6 @@ mod tests {
                             clipped: &mut master_clipped,
                             loudness_short_term: None,
                             loudness_integrated: None,
-                        },
-                        TransportToastUi {
-                            message: None,
-                            idle_context: "test".to_owned(),
-                            allow_undo: false,
-                            can_undo: false,
                         },
                         Some(&mut commands),
                     );

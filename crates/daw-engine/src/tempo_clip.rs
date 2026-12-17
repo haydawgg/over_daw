@@ -52,7 +52,7 @@ pub fn direct_rate(
 }
 
 impl TempoClipRender {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn new(
         clip: &AudioClip,
         tempo: &TempoMap,
