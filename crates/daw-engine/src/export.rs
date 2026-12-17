@@ -1,5 +1,7 @@
 //! Faster-than-real-time offline WAV rendering using `AudioEngine` and `hound`.
 
+mod tags;
+
 use core::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -94,7 +96,7 @@ impl ExportFormat {
     }
 }
 
-/// Optional tags written by MP3 / OGG (and available to future native encoders).
+/// Optional title, artist, and album tags written by all export containers.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExportMetadata {
     #[serde(default)]
@@ -365,7 +367,7 @@ pub struct ExportOptions<'a> {
     /// Cooperative cancellation: when set, a running ffmpeg transcode is
     /// killed promptly instead of running to completion.
     pub cancel: Option<&'a AtomicBool>,
-    /// Tags written by MP3 / OGG exports.
+    /// Blank tags are omitted; nonblank tags are embedded in the selected container.
     pub metadata: Option<&'a ExportMetadata>,
 }
 
@@ -800,7 +802,13 @@ fn render_encoded(
             } else {
                 24
             };
-            encode_flac_file(&temporary_path, bits, &mut output, options.cancel)?;
+            encode_flac_file(
+                &temporary_path,
+                bits,
+                &mut output,
+                options.cancel,
+                options.metadata,
+            )?;
             output.commit(options.overwrite)?;
         }
         ExportFormat::Mp3 { .. } | ExportFormat::OggVorbis { .. } => {
@@ -888,6 +896,7 @@ fn encode_flac_file(
     bits: usize,
     output: &mut AtomicFile,
     cancel: Option<&AtomicBool>,
+    metadata: Option<&ExportMetadata>,
 ) -> Result<(), ExportError> {
     use std::io::Write;
 
@@ -939,11 +948,7 @@ fn encode_flac_file(
     let file = output.file_mut();
     let stream_start = file.stream_position().map_err(ExportError::Io)?;
     let mut out = std::io::BufWriter::with_capacity(1 << 16, file);
-    // "fLaC", then the last-metadata-block flag + STREAMINFO type (0) and
-    // its 24-bit length (34 bytes), then the placeholder body.
-    out.write_all(b"fLaC\x80\x00\x00\x22")
-        .and_then(|()| out.write_all(&[0_u8; 34]))
-        .map_err(ExportError::Io)?;
+    tags::write_flac_header(&mut out, metadata)?;
     let mut frame_sink = flacenc::bitsink::ByteSink::new();
     let encode_result = (|| -> Result<(), ExportError> {
         loop {
@@ -1050,18 +1055,10 @@ fn transcode_with_ffmpeg(
             ));
         }
     }
-    if let Some(metadata) = metadata {
-        for (key, value) in [
-            ("title", metadata.title.as_str()),
-            ("artist", metadata.artist.as_str()),
-            ("album", metadata.album.as_str()),
-        ] {
-            // NUL bytes would truncate the argv string on some platforms.
-            let value: String = value.chars().filter(|ch| *ch != '\0').collect();
-            if !value.trim().is_empty() {
-                command.arg("-metadata").arg(format!("{key}={value}"));
-            }
-        }
+    for tag in tags::fields(metadata) {
+        command
+            .arg("-metadata")
+            .arg(format!("{}={}", tag.name, tag.value));
     }
     match format {
         ExportFormat::Mp3 { .. } => {
@@ -1563,6 +1560,7 @@ fn render_to_wav_inner(
     drop(engine);
     while channels.clap_garbage_rx.pop().is_ok() {}
     drop(mounted_claps);
+    tags::write_wave(output.file_mut(), options.metadata)?;
     validate_destination(source_project, path, options.project_path)?;
     output.commit(options.overwrite)?;
 
@@ -4278,7 +4276,7 @@ mod tests {
 
             let out = dir.path().join(format!("out{bits}.flac"));
             let mut file = AtomicFile::create(&out).unwrap();
-            encode_flac_file(&wav, usize::from(bits), &mut file, None).unwrap();
+            encode_flac_file(&wav, usize::from(bits), &mut file, None, None).unwrap();
             file.commit(true).unwrap();
             let streamed = std::fs::read(&out).unwrap();
 
