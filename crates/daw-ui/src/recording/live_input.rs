@@ -141,7 +141,7 @@ impl DawApp {
     pub(super) fn capture_audio_input(&mut self) {
         let now_ns = monotonic_ns();
         let tempo = self.project.tempo_map();
-        let clock = self.latest_telemetry.as_ref().filter(|t| t.playing);
+        let clock = self.capture_clock(&tempo);
         let RecordingState {
             live_input,
             session,
@@ -186,7 +186,7 @@ impl DawApp {
                 let mut raw = Vec::new();
                 let raw_channels = input.drain_raw_into(&mut raw);
                 let elapsed =
-                    capture_elapsed_frames(clock, now_ns, &tempo, start_tick, take.sample_rate);
+                    capture_elapsed_frames(&clock, now_ns, &tempo, start_tick, take.sample_rate);
                 for destination in
                     std::iter::once(take).chain(extra_audio.iter_mut().map(|(_, take)| take))
                 {

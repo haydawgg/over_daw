@@ -485,6 +485,7 @@ impl AudioEngine {
             &track_peaks,
             timing,
             daw_core::TelemetryBlockExtras {
+                loop_wraps: self.sequencer.loop_wraps,
                 output_latency_frames: u32::try_from(self.output_latency_frames())
                     .unwrap_or(u32::MAX),
                 latency_capped: self.mixer.latency_capped() || self.mixer.master_latency_capped(),

@@ -759,6 +759,19 @@ impl TransportBar {
         }
     }
 
+    /// Always queue a fresh transport fence, even if already stopped.
+    /// The first frame after count-in may be the first UI poll of this pass.
+    pub(crate) fn begin_count_in(&mut self, tx: &mut EngineCommands, beats: u32) -> u64 {
+        self.requested_playing = Some(false);
+        self.pending_seek_generation = self.pending_seek_generation.saturating_add(1);
+        tx.send(Command::SetPlayingAcknowledged {
+            playing: false,
+            generation: self.pending_seek_generation,
+        });
+        tx.send(Command::StartCountIn { beats });
+        self.pending_seek_generation
+    }
+
     /// Toggles Play/Pause and dispatches the command to the audio engine.
     pub fn toggle_play(
         &mut self,

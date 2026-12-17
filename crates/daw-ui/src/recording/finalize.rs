@@ -45,8 +45,9 @@ impl DawApp {
         // as normal capture, even for a take shorter than a screen refresh.
         let now_ns = monotonic_ns();
         let tempo = self.project.tempo_map();
+        let capture_clock = self.capture_clock(&tempo);
         let elapsed_frames = |sample_rate: u32| {
-            if let Some(clock) = self.latest_telemetry.as_ref().filter(|t| t.playing) {
+            if let Some(clock) = &capture_clock {
                 capture_elapsed_frames(clock, now_ns, &tempo, start_tick, sample_rate)
             } else {
                 tempo

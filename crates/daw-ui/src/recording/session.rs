@@ -244,10 +244,35 @@ impl DawApp {
         (raw + *wrap_count * *loop_len_ticks).saturating_sub(*start_tick)
     }
 
-    /// Counts loop wraps from the playhead every frame while recording, so
-    /// silent passes between MIDI events are not undercounted. Audio loop
-    /// passes are stamped at the same moment.
+    pub(super) fn completed_take_loops(&self) -> Option<u64> {
+        let baseline = self.recording.wrap_origin?;
+        Some(self.latest_telemetry?.loop_wraps.saturating_sub(baseline))
+    }
+
+    /// Input can be drained for the first time after one or more wraps.
+    /// Preserve the full elapsed capture span instead of trimming to the
+    /// fraction of a loop visible in the latest cursor.
+    pub(super) fn capture_clock(&self, tempo: &TempoMap) -> Option<TelemetrySnapshot> {
+        let mut clock = self.latest_telemetry.filter(|t| t.playing)?;
+        let region = self.project.transport.loop_region;
+        if region.enabled
+            && region.is_valid()
+            && let Some(passes) = self.completed_take_loops()
+            && passes > 0
+        {
+            let len = tempo
+                .tick_to_sample(region.end_tick, clock.sample_rate)
+                .saturating_sub(tempo.tick_to_sample(region.start_tick, clock.sample_rate));
+            clock.playhead_sample = clock
+                .playhead_sample
+                .saturating_add(len.saturating_mul(passes));
+        }
+        Some(clock)
+    }
+
+    /// Stamp every rendered boundary, including complete loops between UI polls.
     pub(super) fn poll_loop_wraps(&mut self) {
+        let rendered = self.completed_take_loops();
         let playhead = self.transport.playhead_tick;
         let Some(session) = &mut self.recording.session else {
             return;
@@ -270,10 +295,13 @@ impl DawApp {
         else {
             return;
         };
-        if *loop_len_ticks > 0
-            && playhead < *last_raw_tick
-            && *last_raw_tick - playhead >= (*loop_len_ticks / 8).max(1)
-        {
+        let observed = rendered.unwrap_or_else(|| {
+            // No engine clock (e.g. an offline input session).
+            let crossed = playhead < *last_raw_tick
+                && *last_raw_tick - playhead >= (*loop_len_ticks / 8).max(1);
+            wrap_count.saturating_add(u64::from(crossed))
+        });
+        while *loop_len_ticks > 0 && *wrap_count < observed {
             *wrap_count += 1;
             if let Some(primary) = audio {
                 // A poll observes a wrap *after* draining input. The drain
@@ -296,7 +324,7 @@ impl DawApp {
                     }
                 };
                 audio_pass_frames.push(boundary(primary));
-                for (_, extra) in extra_audio {
+                for (_, extra) in extra_audio.iter_mut() {
                     extra.pass_frames.push(boundary(extra));
                 }
             }
