@@ -272,7 +272,7 @@ impl PianoRollView {
         ui.set_min_width(240.0);
         let has_selection = !self.selected_notes.is_empty();
         ui.horizontal(|ui|{
-            if ui.add_enabled(has_notes,egui::Button::new("Capture groove")).on_hover_text("Use the selection or clip as a 1/16 timing template across tracks. Quantize with Q on the 1/16 grid.").clicked(){
+            if ui.add_enabled(has_notes,egui::Button::new("Capture groove")).on_hover_text(Id::Quantize.hint(ui.ctx(), "Use the selection or clip as a 1/16 timing template across tracks. Quantize on the 1/16 grid")).clicked(){
                 self.capture_groove(project,track_id,clip_id);
                 out.status=Some("Groove captured. Quantize any clip on a 1/16 grid.".into());
             }

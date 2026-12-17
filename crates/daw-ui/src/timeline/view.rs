@@ -481,10 +481,11 @@ impl TimelineView {
                 )
             });
             ruler_viewport_rect = r_rect;
-            ruler_resp_opt = Some(r_resp.on_hover_text(
+            ruler_resp_opt = Some(r_resp.on_hover_text(Id::AddMarker.hint(
+                ui.ctx(),
                 "Click or drag to move the playhead · drag a loop edge to resize the loop
-Shift+drag: draw a new loop · right-click: add a marker (or press M)",
-            ));
+Shift+drag: draw a new loop · right-click: add a marker",
+            )));
         });
 
         let section_response = ui
@@ -727,6 +728,8 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
         let owns_shortcuts = !section_has_focus
             && editor_focus.owns_shortcuts(EditorFocus::Timeline, ui.ctx(), clip_has_focus);
         if owns_shortcuts {
+            // The app consumes Duplicate Track before drawing, while
+            // standalone timelines can still report the same request.
             if Id::DuplicateTrack.consume(ui.ctx())
                 && let Some(track) = *selected_track_id
             {

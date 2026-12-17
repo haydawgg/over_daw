@@ -189,9 +189,9 @@ impl PianoRollView {
                     (NoteTool::Erase, "Erase"),
                 ],
                 &[
-                    "Edit (1): click adds a note, drag empty grid to select, drag notes to move",
-                    "Draw (2): click or drag on empty grid draws a note; the drag sets its length",
-                    "Erase (3): click or drag across notes to delete them",
+                    &Id::EditTool.hint(ui.ctx(), "Edit: click adds a note, drag empty grid to select, drag notes to move"),
+                    &Id::DrawTool.hint(ui.ctx(), "Draw: click or drag on empty grid draws a note; the drag sets its length"),
+                    &Id::EraseTool.hint(ui.ctx(), "Erase: click or drag across notes to delete them"),
                 ],
                 theme::Size::Small,
             ) {

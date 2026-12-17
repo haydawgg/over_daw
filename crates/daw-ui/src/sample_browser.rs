@@ -801,14 +801,14 @@ BrowserTab::Templates => {
                     && crate::modal_focus::shortcuts_allowed(ui.ctx())
                     && !theme::slider_has_focus(ui.ctx())
                 {
-                    // Consume even repeats and empty-list nudges. Editors draw
-                    // after us and must not also move a track or transpose notes.
+                    // Consume every arrow, including repeats and empty lists.
+                    // Horizontal arrows must not nudge notes behind the browser.
                     let down = crate::key_pressed_once(ui, egui::Key::ArrowDown);
                     let up = crate::key_pressed_once(ui, egui::Key::ArrowUp);
                     ui.input_mut(|input| {
                         input.events.retain(|event| !matches!(event,
                             egui::Event::Key {
-                                key: egui::Key::ArrowUp | egui::Key::ArrowDown,
+                                key: egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::ArrowLeft | egui::Key::ArrowRight,
                                 pressed: true, modifiers, ..
                             } if !modifiers.ctrl && !modifiers.command
                         ));

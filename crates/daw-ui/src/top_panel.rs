@@ -216,9 +216,14 @@ impl DawApp {
                     } else {
                         menus(ui);
                     }
-                    ui.add_space(8.0);
-                    theme::divider_v(ui, 16.0);
-                    ui.add_space(4.0);
+                    let micro = width < 456.;
+                    if micro {
+                        ui.spacing_mut().item_spacing.x = 3.;
+                    } else {
+                        ui.add_space(8.0);
+                        theme::divider_v(ui, 16.0);
+                        ui.add_space(4.0);
+                    }
 
                     let tiny = width < 1000.;
                     if !tiny {
@@ -270,7 +275,7 @@ impl DawApp {
                     if let Some(draft) = &mut self.doc.title_draft {
                         let edit = ui.add(
                             egui::TextEdit::singleline(draft)
-                                .desired_width(if !quick_learn { 60.0 } else if tiny { 78.0 } else { 140.0 })
+                                .desired_width(if micro { 42.0 } else if !quick_learn { 60.0 } else if tiny { 78.0 } else { 140.0 })
                                 .font(theme::typography::body_medium()),
                         );
                         if !edit.has_focus() && !edit.lost_focus() {
@@ -288,7 +293,7 @@ impl DawApp {
                             self.doc.title_draft = None;
                         }
                     } else {
-                        let max_chars = if !quick_learn { 5 } else if tiny { 8 } else if compact || width < 1300.0 { 12 } else { 22 };
+                        let max_chars = if micro { 4 } else if !quick_learn { 5 } else if tiny { 8 } else if compact || width < 1300.0 { 12 } else { 22 };
                         let title: String = if self.project.name.chars().count() > max_chars {
                             let short: String =
                                 self.project.name.chars().take(max_chars - 2).collect();
@@ -344,7 +349,8 @@ impl DawApp {
                     let row = ui.max_rect();
                     let left_end = ui.cursor().left();
                     let view_labels = ["Arrange", "Mixer"];
-                    let view_w = theme::segmented_width(ui, &view_labels, theme::Size::Medium);
+                    let view_size = if micro { theme::Size::Small } else { theme::Size::Medium };
+                    let view_w = theme::segmented_width(ui, &view_labels, view_size);
                     let show_panel_icons = row.width() > 1180.;
                     // Right group: status/actions, panel toggles, then search. Widths
                     // follow the window only, so the view switch never shifts when the
@@ -380,7 +386,7 @@ impl DawApp {
                             &Id::Arrangement.hint(&ctx, "Arrangement with the clip editor or devices below"),
                             &Id::Mixer.hint(&ctx, "Mixing console"),
                         ],
-                        theme::Size::Medium,
+                        view_size,
                     ) {
                         if self.bottom_tab != BottomTab::Mixer {
                             self.last_pane_tab = self.bottom_tab;
@@ -395,7 +401,6 @@ impl DawApp {
                             (true, _) if self.audio.requested_output.safe_mode => "Safe mode",
                             (true, false) => "Audio & MIDI",
                             (true, true) => "Audio",
-                            (false, _) if width < 430. => "Audio",
                             (false, false) => "Audio Offline",
                             (false, true) => "Set up audio",
                         };
@@ -890,8 +895,8 @@ mod tests {
         header.app.timeline.auto_write_mode = crate::timeline::AutoWriteMode::Touch;
         // Content width excludes the two 12-point panel margins.
         for width in [
-            480, 540, 584, 633, 634, 644, 768, 833, 834, 914, 944, 960, 1024, 1144, 1205, 1280,
-            1324, 1384, 1424, 1600, 1920,
+            384, 400, 440, 479, 480, 540, 584, 633, 634, 644, 768, 833, 834, 914, 944, 960, 1024,
+            1144, 1205, 1280, 1324, 1384, 1424, 1600, 1920,
         ] {
             header.screen.max = egui::pos2(width as f32, width as f32 * 9.0 / 16.0);
             header.frame(vec![]);
