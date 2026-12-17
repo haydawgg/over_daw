@@ -165,35 +165,92 @@ impl Draft {
         });
     }
 
-    fn show_feedback(&mut self, ui: &mut egui::Ui, applied: &Choices, audio_error: Option<&str>) {
-        if self.choices.stale(applied) {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(
-                    role::SOLO,
-                    format!(
-                        "Audio path changed. Apply clears {:.2} ms. Recalibrate after applying.",
-                        self.choices.offset_ms
-                    ),
-                );
+    /// Keep one line above the action row, even when the user is scrolled
+    /// down to a device at the bottom of the form.
+    fn show_feedback(
+        &mut self,
+        ui: &mut egui::Ui,
+        applied: &Choices,
+        audio_error: Option<&str>,
+        locked: bool,
+        offline: bool,
+    ) {
+        let ms = self.choices.offset_ms;
+        let changed = self.choices != *applied;
+        let error = self.message.as_deref().or(audio_error);
+        let (text, color) = if self.choices.stale(applied) {
+            ui.horizontal(|ui| {
                 if ui.button("Keep as manual").clicked() {
                     self.choices.measured = None;
                 }
+                let warning =
+                    format!("Applying resets the {ms:.2} ms offset. Recalibrate afterward.");
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&warning).color(role::SOLO)).truncate(),
+                )
+                .on_hover_text(warning);
             });
-        } else if let Some(error) = self.message.as_deref().or(audio_error) {
-            ui.add(egui::Label::new(egui::RichText::new(error).color(role::SOLO)).truncate())
-                .on_hover_text(error);
+            return;
+        } else if locked {
+            ("Finish recording to apply changes".to_owned(), role::SOLO)
+        } else if let Some(message) = error {
+            let text = if changed {
+                format!("Pending changes · {message}")
+            } else {
+                message.to_owned()
+            };
+            (text, role::SOLO)
         } else if self.choices.measured.is_some() {
-            let ms = self.choices.offset_ms;
             let text = if applied.measured != self.choices.measured || applied.offset_ms != ms {
                 format!(
                     "Measured {ms:.2} ms  ·  Current {:.2} ms  ·  Apply to use for new recordings.",
                     applied.offset_ms
                 )
+            } else if changed {
+                format!("Pending changes  ·  Calibrated offset {ms:.2} ms")
             } else {
                 format!("Calibrated offset {ms:.2} ms")
             };
-            ui.colored_label(role::ONLINE, text);
-        }
+            (text, role::ONLINE)
+        } else if changed {
+            ("Pending changes".to_owned(), role::SOLO)
+        } else if !offline {
+            ("Using applied settings".to_owned(), palette::TEXT_MUTED)
+        } else {
+            return;
+        };
+        ui.add(egui::Label::new(egui::RichText::new(&text).color(color)).truncate())
+            .on_hover_text(text);
+    }
+
+    fn offline_output(&mut self, app: &mut DawApp, ui: &mut egui::Ui) {
+        let output = &self.choices.output;
+        let custom = output.backend.is_some()
+            || output.device.is_some()
+            || output.rate.is_some()
+            || output.buffer.is_some();
+        ui.horizontal_wrapped(|ui| {
+            theme::badge(ui, "Offline", role::SOLO);
+            if custom && ui.button("Use system output")
+                .on_hover_text("Reset backend, output, rate and buffer in this draft. Safe mode and inputs stay unchanged.")
+                .clicked() {
+                self.choices.output = Output {
+                    backend: None,
+                    device: None,
+                    rate: None,
+                    buffer: None,
+                    safe_mode: self.choices.output.safe_mode,
+                };
+                self.rescan(app);
+            }
+            ui.weak(if custom {
+                if app.audio.setup_complete { "Apply to connect." } else { "Continue to connect." }
+            } else if app.audio.setup_complete {
+                "Choose an output and Apply, or Reconnect."
+            } else {
+                "Choose an output, then Continue or work offline."
+            });
+        });
     }
 
     fn calibrate(&mut self, app: &mut DawApp) {
@@ -586,6 +643,7 @@ impl DawApp {
         if !open && self.audio.draft.is_none() {
             return;
         }
+        let opening = self.audio.draft.is_none();
         let mut d = self.audio.draft.take().unwrap_or_else(|| {
             let mut draft = Draft::new(self);
             if !self.recording.inputs_listed || self.audio.host.is_none() {
@@ -604,8 +662,13 @@ impl DawApp {
             d.stop_pair_tone(self);
         }
         if open {
-            let width = (size.x - 55.).clamp(320., 750.);
-            let height = (size.y - 42.).clamp(260., 535.);
+            let compact = size.x < 550. || size.y < 400.;
+            let mut frame = egui::Frame::window(&ctx.global_style());
+            if compact {
+                frame.inner_margin = egui::Margin::same(8);
+            }
+            let width = (size.x - if compact { 12. } else { 55. }).clamp(280., 750.);
+            let height = (size.y - if compact { 12. } else { 42. }).clamp(160., 535.);
             let locked = self.recording.session.is_some() || self.recording.is_finalizing();
             let mut apply = false;
             let mut reconnect = false;
@@ -618,16 +681,74 @@ impl DawApp {
             .open(&mut open)
             .default_pos(ctx.content_rect().center() - egui::vec2(width, height) * 0.5)
             .fixed_size(egui::vec2(width, height))
+            .frame(frame)
             .collapsible(false)
             .show(ctx, |ui| {
-                if d.calibration.is_some() {
-                    d.poll_calibration(self, ui);
+                let narrow = ui.available_width() < 340.;
+                if compact {
+                    ui.spacing_mut().item_spacing = egui::vec2(if narrow { 4. } else { 6. }, 4.);
+                    ui.spacing_mut().button_padding.x = if narrow { 4. } else { 8. };
+                }
+                if d.calibration.is_some() || d.calibration_setup {
+                    egui::ScrollArea::vertical()
+                        .id_salt("calibration")
+                        .min_scrolled_height(1.)
+                        .show(ui, |ui| {
+                            if d.calibration.is_some() {
+                                d.poll_calibration(self, ui);
+                            } else {
+                                d.show_calibration_setup(self, ui, locked);
+                            }
+                            reveal_focused_setting(ui);
+                        });
                     return;
                 }
-                if d.calibration_setup {
-                    d.show_calibration_setup(self, ui, locked);
-                    return;
-                }
+                // Keep the actions out of the scrolling content. A wrapped toolbar,
+                // error, or pending calibration must not push them off-screen.
+                let applied = Choices::current(self);
+                let changed = d.choices != applied;
+                let offline = self.audio.host.is_none();
+                let actions_height = ui.spacing().interact_size.y;
+                egui::Panel::bottom("audio_settings_actions")
+                    .frame(egui::Frame::NONE)
+                    .exact_size(actions_height)
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let can_apply = !locked && (first || changed || offline);
+                            let apply_label = if first { "Continue" } else { "Apply" };
+                            let button = theme::Button::primary(apply_label);
+                            let primary = ui.add_enabled(can_apply, if narrow { button.small() } else { button })
+                                .on_disabled_hover_text(if locked {
+                                    "Finish recording before applying changes"
+                                } else {
+                                    "No changes to apply"
+                                });
+                            if opening && first && can_apply
+                                && crate::modal_focus::window_owns_keys(ctx, crate::modal_focus::Window::Settings)
+                            {
+                                primary.request_focus();
+                            }
+                            apply = primary.clicked();
+                            let label = if first || changed { "Cancel" } else { "Done" };
+                            if ui.button(label).clicked() {
+                                close = true;
+                            }
+                            if first && offline && ui.button("Work offline")
+                                .on_hover_text("Edit without audio playback. Discard pending device changes.")
+                                .clicked()
+                            {
+                                self.audio.setup_complete = true;
+                                self.save_settings();
+                                close = true;
+                            }
+                            reconnect = ui.add_enabled(!locked && !changed, egui::Button::new("Reconnect"))
+                                .on_hover_text("Restart the applied audio output")
+                                .on_disabled_hover_text(if locked { "Finish recording first" } else { "Apply or cancel pending changes first" })
+                                .clicked();
+                        });
+                    });
+                let overflow = ui.available_width() < 460.;
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut d.midi_tab, false, "Audio");
                     if ui.selectable_value(&mut d.midi_tab, true, "MIDI").changed() {
@@ -637,42 +758,43 @@ impl DawApp {
                     if ui.button("Refresh").clicked() {
                         d.refresh(self);
                     }
-                    if ui.button("Release all notes").clicked() {
-                        self.panic_all_notes();
-                    }
-                    let clean = d.choices == Choices::current(self);
-                    if ui
-                        .add_enabled(clean, egui::Button::new("Diagnostics"))
-                        .clicked()
-                    {
-                        self.reliability.open = true;
-                        close = true;
+                    let mut tools = |ui: &mut egui::Ui| {
+                        if ui.button("Release all notes").clicked() {
+                            self.panic_all_notes();
+                        }
+                        if ui.add_enabled(!changed, egui::Button::new("Diagnostics")).clicked() {
+                            self.reliability.open = true;
+                            close = true;
+                        }
+                    };
+                    if overflow {
+                        ui.menu_button("More", tools);
+                    } else {
+                        tools(ui);
                     }
                 });
                 ui.separator();
-                // Keep feedback outside the device scroll area, even after a failed test.
-                let reserve = if d.message.is_some()
-                    || self.audio.error.is_some()
-                    || d.choices.measured.is_some()
-                {
-                    84.
-                } else {
-                    48.
-                };
-                let scroll_height = (ui.available_height() - reserve).max(100.);
+                let scroll_height = ui.available_height()
+                    - ui.spacing().interact_size.y
+                    - 2. * ui.spacing().item_spacing.y;
                 egui::ScrollArea::vertical()
                     .id_salt(("device_options", d.midi_tab))
-                    .max_height(scroll_height)
+                    .min_scrolled_height(1.)
+                    .max_height(scroll_height.max(1.))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if d.midi_tab {
                             self.midi_choices(ui, &mut d, now);
                         } else {
-                            if first {
-                                ui.weak("Test the active output or choose another device below.");
+                            if offline {
+                                d.offline_output(self, ui);
+                            } else {
+                                if first {
+                                    ui.weak("Test the active output or choose another device below.");
+                                }
+                                self.live_output(ui, &mut d, now, locked);
+                                ui.add_space(4.);
                             }
-                            self.live_output(ui, &mut d, now, locked);
-                            ui.add_space(4.);
                             if first {
                                 device_picker(
                                     ui,
@@ -710,47 +832,9 @@ impl DawApp {
                         if let Some(note) = &self.audio.backend_note {
                             ui.weak(note);
                         }
+                        reveal_focused_setting(ui);
                     });
-                ui.separator();
-                let applied = Choices::current(self);
-                d.show_feedback(ui, &applied, self.audio.error.as_deref());
-                let changed = d.choices != applied;
-                ui.horizontal_wrapped(|ui| {
-                    let can_apply = !locked && (first || changed || self.audio.host.is_none());
-                    // First launch with a working device: the main action is to
-                    // accept what was found, not to "apply" an unchanged form.
-                    let apply_label = if first { "Continue" } else { "Apply" };
-                    if ui
-                        .add_enabled(can_apply, theme::Button::primary(apply_label))
-                        .clicked()
-                    {
-                        apply = true;
-                    }
-                    let label = if first || changed { "Cancel" } else { "Done" };
-                    if ui.button(label).clicked() {
-                        close = true;
-                    }
-                    if first && self.audio.host.is_none() && ui.button("Work offline").clicked() {
-                        self.audio.setup_complete = true;
-                        self.save_settings();
-                        close = true;
-                    }
-                    let reconnect_button = egui::Button::new("Reconnect");
-                    if ui
-                        .add_enabled(!locked && !changed, reconnect_button)
-                        .on_hover_text("Restart the applied audio output")
-                        .clicked()
-                    {
-                        reconnect = true;
-                    }
-                    if locked {
-                        ui.weak("Finish recording to apply changes");
-                    } else if changed {
-                        ui.colored_label(role::SOLO, "Pending changes");
-                    } else if self.audio.host.is_some() {
-                        ui.weak("Using applied settings");
-                    }
-                });
+                d.show_feedback(ui, &applied, self.audio.error.as_deref(), locked, offline);
             });
             if apply || reconnect {
                 d.message = self.apply_audio_choices(&mut d, reconnect).err();
@@ -792,9 +876,6 @@ impl DawApp {
                     } else {
                         ui.weak("Output delay unavailable");
                     }
-                } else {
-                    theme::badge(ui, "Offline", role::SOLO);
-                    ui.weak("Select an output and click Apply.");
                 }
             });
             ui.horizontal(|ui| {
@@ -1241,6 +1322,19 @@ fn ports(ui: &mut egui::Ui, title: &str, available: &[String], enabled: &mut Vec
             }
         }
     });
+}
+
+/// Tab should reveal the selected device control, not scroll to another
+/// window or follow the pointer when the user manually scrolls away.
+fn reveal_focused_setting(ui: &egui::Ui) {
+    if let Some(id) = ui.memory(|memory| memory.focused())
+        && let Some(response) = ui.ctx().read_response(id)
+        && response.layer_id == ui.layer_id()
+        && response.gained_focus()
+        && ui.min_rect().contains(response.rect.center())
+    {
+        response.scroll_to_me(None);
+    }
 }
 
 fn card(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
