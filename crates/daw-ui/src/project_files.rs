@@ -1233,12 +1233,19 @@ impl DawApp {
         match result {
             Ok(()) => {
                 self.doc.remember_recent(&path);
+                let origin_changed = self.doc.path.as_ref() != Some(&path);
                 self.doc.path = Some(path.clone());
                 // Edits made while the file was being written stay dirty.
                 self.doc.dirty = crate::projects_differ_ignoring_runtime(&snapshot, &self.project);
                 self.doc.saved = Some(snapshot);
                 if !self.doc.dirty {
                     self.clear_recovery();
+                } else if origin_changed && let Some(recovery) = &mut self.files.recovery {
+                    // A snapshot taken during Save As can already contain
+                    // these edits but still point at the original song.
+                    // Keep the file until the next poll replaces it atomically.
+                    recovery.last_written = None;
+                    recovery.next_save = ui_time;
                 }
                 self.set_status(format!("Saved {}", path.display()), false, ui_time);
                 if before_action && self.doc.dirty && self.files.pending_action.is_some() {
@@ -1554,18 +1561,12 @@ impl DawApp {
         recovery.next_save = ui_time + 10.0;
         let path = recovery.path.clone();
         self.snapshot_clap_states_into_project();
+        if self.recovery_snapshot_matches_current() {
+            return true;
+        }
         let Some(recovery) = self.files.recovery.as_mut() else {
             return false;
         };
-        if recovery
-            .last_written
-            .as_ref()
-            .is_some_and(|last| !crate::projects_differ_ignoring_runtime(last, &self.project))
-        {
-            // Already on disk exactly as captured: confirmed persisted
-            // (provided the file is still there).
-            return recovery.path.exists();
-        }
         recovery.last_written = Some(self.project.clone());
         let mut backup_project = self.project.clone();
         backup_project.sanitize_floats_for_save();
@@ -1611,11 +1612,11 @@ impl DawApp {
         let Some(recovery) = self.files.recovery.as_ref() else {
             return false;
         };
-        recovery.path.exists()
-            && recovery
-                .last_written
-                .as_ref()
-                .is_some_and(|last| !crate::projects_differ_ignoring_runtime(last, &self.project))
+        recovery
+            .last_written
+            .as_ref()
+            .is_some_and(|last| !crate::projects_differ_ignoring_runtime(last, &self.project))
+            && recovery.path.is_file()
     }
 
     /// Forces a recovery snapshot of the current project now (bypassing
@@ -4462,6 +4463,68 @@ mod tests {
             Project::load_from_file(&old).unwrap().name,
             "Original edits"
         );
+    }
+
+    fn fresh_recovery(dir: &Path, path: &Path) -> Recovery {
+        Recovery {
+            previous: None,
+            previous_lock: None,
+            ..recovery_with_previous(dir, path.to_owned(), PathBuf::new())
+        }
+    }
+
+    #[test]
+    fn recovery_cache_follows_save_as_even_without_another_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.overdaw.json");
+        let copy = dir.path().join("copy.overdaw.json");
+        let snapshot = dir.path().join("session.json");
+        let mut app = DawApp::new();
+        app.files.recovery = Some(fresh_recovery(dir.path(), &snapshot));
+        app.project.name = "Original".to_owned();
+        app.save_project_as(original.clone(), false, false, 0.0);
+
+        app.files.background_saves = true;
+        app.save_project_as(copy.clone(), false, false, 0.1);
+        app.project.name = "Edited copy".to_owned();
+        app.update_dirty_state();
+        // The recovery writer sees the edit before Save As has picked up
+        // its completion, so the snapshot still points at the original.
+        assert!(app.write_recovery_now(0.2));
+        assert!(app.poll_pending_save(true, 0.3));
+        assert!(app.doc.dirty);
+        app.poll_recovery(0.4);
+        assert!(app.reap_recovery_writer(true, 0.5));
+        drop(app);
+
+        let mut restored = DawApp::new();
+        restored.files.recovery = Some(recovery_with_previous(
+            dir.path(),
+            dir.path().join("session-new.json"),
+            snapshot.clone(),
+        ));
+        restored.restore_recovery_snapshot(&snapshot, 1.0);
+        assert_eq!(restored.project.name, "Edited copy");
+        restored.save_project_or_pick(false, 1.1);
+        assert_eq!(Project::load_from_file(&original).unwrap().name, "Original");
+        assert_eq!(Project::load_from_file(&copy).unwrap().name, "Edited copy");
+    }
+
+    #[test]
+    fn recovery_cache_recreates_a_missing_snapshot_without_another_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = dir.path().join("session.json");
+        let mut app = DawApp::new();
+        app.files.recovery = Some(fresh_recovery(dir.path(), &snapshot));
+        app.project.name = "Unsaved edits".to_owned();
+        app.update_dirty_state();
+        assert!(app.write_recovery_now(0.0));
+        std::fs::remove_file(&snapshot).unwrap();
+
+        assert!(app.write_recovery_now(0.1));
+        let saved: RecoverySnapshot =
+            serde_json::from_slice(&std::fs::read(&snapshot).unwrap()).unwrap();
+        assert_eq!(saved.project.name, "Unsaved edits");
     }
 
     #[test]
