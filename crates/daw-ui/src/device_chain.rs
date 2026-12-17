@@ -688,6 +688,37 @@ impl DawApp {
         (gesture_active, discrete_edited)
     }
 
+    /// One insertion path for the rack, command palette and plug-in browser.
+    pub(super) fn insert_master_effect(
+        &mut self,
+        plugin: daw_engine::DiscoveredClapPlugin,
+        time: f64,
+    ) {
+        if !plugin.is_effect {
+            self.set_status("Choose a track for instruments", true, time);
+            return;
+        }
+        if self.project.master_effects.len() >= MAX_TRACK_EFFECTS {
+            self.set_status("Master effects full", true, time);
+            return;
+        }
+        self.edit(
+            crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
+            |app| {
+                app.project.master_effects.push(ClapPluginConfig {
+                    isolated: plugin.default_isolation(),
+                    bundle_path: plugin.path.to_string_lossy().into_owned(),
+                    plugin_id: plugin.id.clone(),
+                    plugin_name: plugin.name.clone(),
+                    ..Default::default()
+                });
+            },
+        );
+        if !self.undo.last_edit_rejected {
+            self.set_status(format!("Added {} to Master", plugin.name), false, time);
+        }
+    }
+
     /// Master-bus device chain: the insert effects on `MASTER_BUS_ID`,
     /// edited through the same cards/requests as a track chain but applied
     /// to `project.master_effects` (see [`Self::apply_master_chain_request`]).
@@ -914,21 +945,7 @@ impl DawApp {
                 let Some(plugin) = self.clap.discovered.get(discovered_idx).cloned() else {
                     return;
                 };
-                self.snapshot_clap_states_into_project();
-                let before = self.project.clone();
-                if self.project.master_effects.len() < MAX_TRACK_EFFECTS {
-                    self.project.master_effects.push(ClapPluginConfig {
-                        isolated: plugin.default_isolation(),
-                        bundle_path: plugin.path.to_string_lossy().into_owned(),
-                        plugin_id: plugin.id,
-                        plugin_name: plugin.name,
-                        ..Default::default()
-                    });
-                }
-                self.commit_edit(
-                    &before,
-                    crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
-                );
+                self.insert_master_effect(plugin, ui_time);
             }
             ChainRequest::OpenEditor(role_slot) => {
                 self.clap.editor_slot = Some((MASTER, role_slot));

@@ -14,6 +14,11 @@ impl Palette {
         self.query.is_some()
     }
 
+    pub(super) fn open_tracks(&mut self) {
+        self.open();
+        self.scope = Scope::Tracks;
+    }
+
     pub fn open(&mut self) {
         self.query = Some(String::new());
         self.selected = 0;
@@ -241,6 +246,12 @@ impl DawApp {
                 let Some(plugin) = self.clap.discovered.get(index).cloned() else {
                     return;
                 };
+                if self.master_selected() {
+                    if !instrument {
+                        self.insert_master_effect(plugin, time);
+                    }
+                    return;
+                }
                 let Some(track_id) = track else {
                     self.set_status("Select a track first", true, time);
                     return;
@@ -384,12 +395,21 @@ impl PaletteEntry {
         let PaletteAction::Command(id) = self.action else {
             return match self.action {
                 PaletteAction::JumpMarker(_) => "Stop recording first",
+                PaletteAction::AddPlugin(_, false) if app.master_selected() => {
+                    "Master effects full"
+                }
                 PaletteAction::AddPlugin(_, true) => "Select an instrument track",
                 PaletteAction::AddPlugin(_, false) => "Choose a free effect slot",
                 _ => "Unavailable",
             };
         };
         match id {
+            _ if app.master_selected() && id.requires_track() => "Master selected · Choose a track",
+            Capture if app.master_selected() => "Arm a track to capture MIDI",
+            EffectParameters if app.master_selected() && app.project.master_effects.is_empty() => {
+                "Add a Master effect"
+            }
+            EffectParameters if app.master_selected() => "First Master effect not loaded",
             ToggleReference | ClearReference => "Choose reference audio",
             ClearSolo => "No solo tracks",
             ClearRecent => "No recent projects",
@@ -686,7 +706,15 @@ impl DawApp {
         let mut entries: Vec<PaletteEntry> = CommandId::ALL
             .iter()
             .map(|&id| PaletteEntry {
-                label: id.spec().label.to_owned(),
+                label: if self.master_selected()
+                    && matches!(
+                        id,
+                        CommandId::VolumeAutomation | CommandId::EffectParameters
+                    ) {
+                    format!("{} · Master", id.spec().label)
+                } else {
+                    id.spec().label.to_owned()
+                },
                 badge: "CMD",
                 shortcut: id.shortcut(ctx),
                 enabled: self.command_enabled(id, ctx),
@@ -754,12 +782,20 @@ impl DawApp {
             }
             if plugin.is_effect {
                 entries.push(PaletteEntry {
-                    label: format!("Insert effect: {}", plugin.name),
+                    label: if self.master_selected() {
+                        format!("Insert effect: {} · Master", plugin.name)
+                    } else {
+                        format!("Insert effect: {}", plugin.name)
+                    },
                     badge: "FX",
                     shortcut: String::new(),
-                    enabled: track.is_some_and(|t| {
-                        !t.is_frozen() && t.clap_effects.len() < daw_core::MAX_TRACK_EFFECTS
-                    }),
+                    enabled: if self.master_selected() {
+                        self.project.master_effects.len() < daw_core::MAX_TRACK_EFFECTS
+                    } else {
+                        track.is_some_and(|t| {
+                            !t.is_frozen() && t.clap_effects.len() < daw_core::MAX_TRACK_EFFECTS
+                        })
+                    },
                     action: PaletteAction::AddPlugin(index, false),
                 });
             }
@@ -793,6 +829,92 @@ mod tests {
             assert_eq!(row.shortcut, id.shortcut(&ctx));
             assert_eq!(row.enabled, app.command_enabled(id, &ctx));
         }
+    }
+
+    #[test]
+    fn master_rejects_track_commands_instruments_and_overflowing_inserts() {
+        let mut app = DawApp::new();
+        let ctx = egui::Context::default();
+        app.bottom_tab = BottomTab::Devices;
+        app.selected_track_id = Some(daw_core::MASTER_BUS_ID);
+        assert_eq!(app.active_track_id(), None);
+        assert!(app.active_track_mut().is_none());
+        let tracks = app.project.tracks.clone();
+        for id in CommandId::ALL
+            .iter()
+            .copied()
+            .filter(|id| id.requires_track())
+        {
+            assert!(!app.command_enabled(id, &ctx), "{id:?}");
+            app.run_command(id, &ctx, 0.);
+        }
+        assert_eq!(app.project.tracks, tracks);
+        assert!(app.track_render.is_none());
+        assert!(app.files.picker.is_none());
+        app.run_command(CommandId::MasterDelay, &ctx, 0.);
+        let config = app.project.master_effects[0].clone();
+        app.project
+            .master_effects
+            .resize(daw_core::MAX_TRACK_EFFECTS, config.clone());
+        for entry in app.palette_entries(&ctx) {
+            if matches!(entry.action, PaletteAction::AddPlugin(..)) {
+                assert!(!entry.enabled, "{}", entry.label);
+            }
+        }
+        assert!(!app.command_enabled(CommandId::EffectParameters, &ctx));
+        let slot = (daw_core::MASTER_BUS_ID, ClapPluginRole::Effect(0));
+        app.clap.mounted.insert(
+            slot,
+            MountedClapRecord {
+                instance_id: 1,
+                config,
+                initial_state: None,
+            },
+        );
+        app.run_command(CommandId::EffectParameters, &ctx, 0.);
+        assert_eq!(app.clap.editor_slot, Some(slot));
+    }
+
+    #[test]
+    fn master_capture_keeps_the_phrase_until_a_track_is_armed() {
+        use daw_core::LiveMidiEvent;
+        let mut app = DawApp::new();
+        app.project = crate::demo::Starter::Song.project();
+        app.bottom_tab = BottomTab::Devices;
+        app.selected_track_id = Some(daw_core::MASTER_BUS_ID);
+        for track in &mut app.project.tracks {
+            track.armed = false;
+        }
+        let ctx = egui::Context::default();
+        app.retro.push(
+            LiveMidiEvent::NoteOn {
+                pitch: 64,
+                velocity: 100,
+            },
+            None,
+            0,
+            Some(0),
+        );
+        app.retro.push(
+            LiveMidiEvent::NoteOff { pitch: 64 },
+            None,
+            500_000_000,
+            Some(960),
+        );
+        assert!(!app.command_enabled(CommandId::Capture, &ctx));
+        let original = app.project.tracks.clone();
+        app.capture_retrospective_midi(0.);
+        assert_eq!(app.project.tracks, original);
+        assert!(app.retro.has_notes());
+        app.project.tracks[1].armed = true;
+        assert!(app.command_enabled(CommandId::Capture, &ctx));
+        app.run_command(CommandId::Capture, &ctx, 1.);
+        assert!(!app.retro.has_notes());
+        assert_eq!(app.project.tracks[0], original[0]);
+        assert_eq!(
+            app.project.tracks[1].clips.len(),
+            original[1].clips.len() + 1
+        );
     }
 
     fn entry(label: &str, badge: &'static str) -> PaletteEntry {

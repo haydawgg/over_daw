@@ -193,6 +193,22 @@ commands! {
 }
 
 impl CommandId {
+    /// Unlike editor-focus routing, this applies to every invocation surface.
+    pub(super) fn requires_track(self) -> bool {
+        is_track_command(self)
+            || matches!(
+                self,
+                DuplicateTrack
+                    | Rename
+                    | CreateClip
+                    | ImportAudio
+                    | InstrumentParameters
+                    | Freeze
+                    | Bounce
+                    | BounceInPlace
+            )
+    }
+
     pub(crate) fn aliases(self) -> &'static [&'static str] {
         match self {
             Self::AudioSettings => &["audio setup"],
@@ -284,6 +300,12 @@ impl DawApp {
         let track = || self.active_track_id().and_then(|id| self.project.track(id));
         let room = self.project.tracks.len() < daw_core::MAX_TRACKS;
         match id {
+            _ if self.master_selected() && id.requires_track() => false,
+            Capture if self.master_selected() => self
+                .project
+                .tracks
+                .iter()
+                .any(|t| t.armed && t.accepts_clips()),
             ToggleReference | ClearReference => self.reference_ready(),
             ClearSolo => self.project.tracks.iter().any(|t| t.solo && !t.is_return()),
             Undo => self.undo.history.can_undo(),
@@ -309,6 +331,13 @@ impl DawApp {
             InstrumentParameters => {
                 track().is_some_and(|t| t.clap_instrument.is_some() && !t.is_frozen())
             }
+            EffectParameters if self.master_selected() => {
+                !self.project.master_effects.is_empty()
+                    && self
+                        .clap
+                        .mounted
+                        .contains_key(&(daw_core::MASTER_BUS_ID, ClapPluginRole::Effect(0)))
+            }
             EffectParameters => {
                 track().is_some_and(|t| !t.clap_effects.is_empty() && !t.is_frozen())
             }
@@ -321,7 +350,7 @@ impl DawApp {
                     })
             }
             CreateClip => track().is_some_and(|t| t.accepts_clips() && !t.is_frozen()),
-            VolumeAutomation => track().is_some_and(|t| !t.is_frozen()),
+            VolumeAutomation => self.master_selected() || track().is_some_and(|t| !t.is_frozen()),
             DeleteTrack
                 if self
                     .selected_track_id
@@ -637,6 +666,17 @@ impl DawApp {
                     });
                 }
             }
+            VolumeAutomation if self.master_selected() => self.edit(edit::Sync::SEQUENCE, |app| {
+                let lane = &mut app.project.master_volume_automation;
+                lane.enabled = !lane.enabled;
+                if lane.enabled {
+                    app.timeline.show_master_automation = true;
+                    let lanes = &mut app.timeline.master_auto_lanes;
+                    if !lanes.contains(&timeline::AutoParam::Volume) {
+                        lanes.push(timeline::AutoParam::Volume);
+                    }
+                }
+            }),
             VolumeAutomation => self.edit(edit::Sync::TRACKS, |app| {
                 if let Some(track) = app.active_track_mut() {
                     track.volume_automation.enabled = !track.volume_automation.enabled;
@@ -649,6 +689,9 @@ impl DawApp {
                     }
                 }
             }),
+            EffectParameters if self.master_selected() => {
+                self.clap.editor_slot = Some((daw_core::MASTER_BUS_ID, ClapPluginRole::Effect(0)));
+            }
             InstrumentParameters | EffectParameters => {
                 if let Some(track_id) = track {
                     self.clap.editor_slot = Some((

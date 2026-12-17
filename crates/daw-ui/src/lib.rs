@@ -445,26 +445,26 @@ impl DawApp {
         }
     }
 
+    fn master_selected(&self) -> bool {
+        self.selected_track_id == Some(daw_core::MASTER_BUS_ID)
+    }
+
+    /// Master is a valid device destination, not a missing track selection.
+    /// Only absent/stale selections may fall back to the first track.
     fn active_track_id(&self) -> Option<u64> {
+        if self.master_selected() {
+            return None;
+        }
         self.selected_track_id
             .filter(|&id| self.project.track(id).is_some())
             .or_else(|| self.project.tracks.first().map(|t| t.id))
     }
 
     fn active_track_mut(&mut self) -> Option<&mut Track> {
-        if let Some(id) = self.selected_track_id
-            && self.project.track(id).is_some()
-        {
-            return self
-                .project
-                .track_mut(id)
-                .filter(|track| !track.is_frozen());
-        }
+        let id = self.active_track_id()?;
         self.project
-            .tracks
-            .first_mut()
+            .track_mut(id)
             .filter(|track| !track.is_frozen())
-            .map(|track| &mut **track)
     }
 
     /// End-of-frame check for widget edits made in place (timeline pencil,

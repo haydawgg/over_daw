@@ -474,3 +474,106 @@ fn recent_projects_can_be_opened_by_keyboard_at_high_zoom() {
     assert!(matches!(&window.app.files.pending_action,
         Some(crate::project_files::ProjectAction::Open(p)) if p == std::path::Path::new("Take6.overdaw.json")));
 }
+
+fn master_window() -> Window {
+    let mut window = Window::new(1280., 800.);
+    window.app.bottom_tab = BottomTab::Devices;
+    window.app.selected_track_id = Some(daw_core::MASTER_BUS_ID);
+    window.settle();
+    window
+}
+
+#[test]
+fn master_palette_automation_targets_the_bus_and_undo_restores_it() {
+    let mut window = master_window();
+    let original_tracks = window.app.project.tracks.clone();
+    window.app.timeline.master_auto_lanes.clear();
+    let mut keys = key_stroke(egui::Key::K);
+    for event in &mut keys {
+        if let egui::Event::Key { modifiers, .. } = event {
+            *modifiers = egui::Modifiers::COMMAND;
+        }
+    }
+    window.step(keys);
+    window.settle();
+    window.step(vec![egui::Event::Text("Toggle Volume Automation".into())]);
+    window.settle();
+    window.find("Run Toggle Volume Automation · Master");
+    window.step(key_stroke(egui::Key::Enter));
+    window.settle();
+    assert!(!window.app.palette.is_open());
+    assert!(window.app.project.master_volume_automation.enabled);
+    assert!(window.app.timeline.show_master_automation);
+    assert_eq!(
+        window.app.timeline.master_auto_lanes,
+        [crate::timeline::AutoParam::Volume]
+    );
+    assert_eq!(window.app.project.tracks, original_tracks);
+    window.app.perform_undo(window.time);
+    assert!(!window.app.project.master_volume_automation.enabled);
+    assert!(!window.app.undo.history.can_undo());
+}
+
+#[test]
+fn master_inspector_switches_to_an_explicit_track_before_track_edits() {
+    let mut window = master_window();
+    let label = "Master volume automation: Off";
+    window.click_at(window.find(label).center());
+    window.settle();
+    assert!(window.app.project.master_volume_automation.enabled);
+    assert!(!window.app.project.tracks[0].volume_automation.enabled);
+    window.click_at(window.find("Choose a track").center());
+    window.settle();
+    window.find("Run Track: Keys");
+    window.step(key_stroke(egui::Key::ArrowDown));
+    window.step(key_stroke(egui::Key::Enter));
+    window.settle();
+    let app = &mut window.app;
+    assert_eq!(app.active_track_id(), Some(app.project.tracks[1].id));
+    app.run_command(crate::CommandId::VolumeAutomation, &window.ctx, window.time);
+    assert!(app.project.tracks[1].volume_automation.enabled);
+    assert!(!app.project.tracks[0].volume_automation.enabled);
+    assert!(app.project.master_volume_automation.enabled);
+}
+
+#[test]
+fn master_wont_bounce_the_first_track_but_track_views_still_can() {
+    let mut window = master_window();
+    window.app.palette.open();
+    window.settle();
+    window.step(vec![egui::Event::Text("Bounce Track in Place".into())]);
+    window.settle();
+    window.find("Bounce Track in Place: Master selected · Choose a track");
+    window.step(key_stroke(egui::Key::Enter));
+    assert!(window.app.palette.is_open());
+    assert!(window.app.track_render.is_none());
+    let app = &mut window.app;
+    app.selected_track_id = Some(app.project.tracks[0].id);
+    for tab in [BottomTab::PianoRoll, BottomTab::Devices, BottomTab::Mixer] {
+        app.bottom_tab = tab;
+        assert!(app.command_enabled(crate::CommandId::BounceInPlace, &window.ctx));
+    }
+}
+
+#[test]
+fn master_palette_inserts_an_effect_on_the_bus_only() {
+    let mut window = master_window();
+    let original_tracks = window.app.project.tracks.clone();
+    window.app.palette.open();
+    window.settle();
+    window.step(vec![egui::Event::Text(
+        "Insert effect: OverDAW Reverb".into(),
+    )]);
+    window.settle();
+    window.find("Run Insert effect: OverDAW Reverb · Master");
+    window.step(key_stroke(egui::Key::Enter));
+    window.settle();
+    assert_eq!(window.app.project.master_effects.len(), 1);
+    assert_eq!(
+        window.app.project.master_effects[0].plugin_id,
+        daw_core::BUILTIN_REVERB_ID
+    );
+    assert_eq!(window.app.project.tracks, original_tracks);
+    window.app.perform_undo(window.time);
+    assert!(window.app.project.master_effects.is_empty());
+}

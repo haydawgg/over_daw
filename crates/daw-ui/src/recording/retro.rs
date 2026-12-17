@@ -33,6 +33,9 @@ impl DawApp {
                 })
             })
             .or_else(|| {
+                if self.master_selected() {
+                    return None;
+                }
                 self.project
                     .tracks
                     .iter()
@@ -40,7 +43,7 @@ impl DawApp {
                     .map(|t| t.id)
             })
         else {
-            self.set_status("No track available for the captured phrase", true, ui_time);
+            self.set_status("Arm or select a track to capture MIDI", true, ui_time);
             return;
         };
 
