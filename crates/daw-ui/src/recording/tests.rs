@@ -1434,6 +1434,96 @@ fn overdub_beyond_the_source_cycle_keeps_a_playable_linear_take() {
 }
 
 #[test]
+fn mid_loop_recording_keeps_notes_and_controllers_on_their_playable_pass() {
+    for origin in [0, 2_880] {
+        let mut app = DawApp::new();
+        let id = app.project.tracks[0].id;
+        app.project.tracks[0].armed = true;
+        app.project.transport.loop_region = daw_core::LoopRegion {
+            enabled: true,
+            start_tick: origin,
+            end_tick: origin + 960,
+        };
+        app.transport.playhead_tick = origin + 480;
+        app.project.transport.playhead_tick = app.transport.playhead_tick;
+        app.recording.count_in_bars = 0;
+        app.recording.midi_overdub = false;
+        let _engine = crate::edit::tests::attach_engine(&mut app);
+        app.start_recording(0.0);
+
+        // Hold one note through the wrap, bend at the seam, then play another.
+        app.transport.playhead_tick = origin + 600;
+        app.record_note_on(60, 100, 0);
+        app.transport.playhead_tick = origin;
+        app.poll_loop_wraps();
+        let rel = app.record_rel_tick(0);
+        app.record_midi_event(MidiSource::Local, LiveMidiEvent::PitchBend(500), rel);
+        app.transport.playhead_tick = origin + 60;
+        app.record_note_off(60, 0);
+        app.transport.playhead_tick = origin + 120;
+        app.record_note_on(62, 100, 0);
+        app.transport.playhead_tick = origin + 240;
+        assert!(app.finish_recording_as_edit(1.0));
+
+        let loaded = Project::from_json(&app.project.to_json_pretty().unwrap()).unwrap();
+        let clip = &loaded.track(id).unwrap().clips[0];
+        let playable: Vec<_> = clip
+            .effective_note_occurrences()
+            .into_iter()
+            .map(|(note, start, end)| (note.pitch, start, end))
+            .collect();
+        assert_eq!(playable, [(60, 0, 60), (62, 120, 240)]);
+        assert_eq!((clip.start_tick, clip.length_ticks), (origin, 960));
+        assert_eq!((clip.takes.len(), clip.active_take), (2, 1));
+        let first = &clip.takes[0].notes[0];
+        assert_eq!(
+            (first.pitch, first.start_tick, first.end_tick()),
+            (60, 600, 960)
+        );
+        assert!(clip.takes[0].control_events.is_empty());
+        assert_eq!(clip.control_events.len(), 1);
+        assert_eq!(clip.control_events[0].tick, 0);
+        let undone = app.undo.history.undo(&app.project).unwrap();
+        assert!(undone.track(id).unwrap().clips.is_empty());
+    }
+}
+
+#[test]
+fn mid_loop_overdub_ending_at_the_seam_stays_in_the_existing_clip() {
+    let (mut app, id) = midi_test_app();
+    let old = app.project.add_clip(id, "Verse", 0, 3_840).unwrap();
+    app.recording.midi_overdub = true;
+    app.project.transport.loop_region = daw_core::LoopRegion {
+        enabled: true,
+        start_tick: 0,
+        end_tick: 960,
+    };
+    let RecordPhase::Recording {
+        start_tick,
+        loop_len_ticks,
+        ..
+    } = &mut app.recording.session.as_mut().unwrap().phase
+    else {
+        unreachable!();
+    };
+    *start_tick = 480;
+    *loop_len_ticks = 960;
+    app.recording.punch_out_tick = Some(960);
+    app.transport.playhead_tick = 600;
+    app.record_note_on(64, 90, 0);
+    // The UI observes punch-out just after the wrap.
+    app.transport.playhead_tick = 20;
+    assert!(app.finish_recording_as_edit(1.0));
+    assert_eq!(app.project.track(id).unwrap().clips.len(), 1);
+    let clip = app.project.clip(id, old).unwrap();
+    assert!(clip.takes.is_empty());
+    assert_eq!(
+        (clip.notes[0].start_tick, clip.notes[0].end_tick()),
+        (600, 960)
+    );
+}
+
+#[test]
 fn sustained_midi_note_survives_both_sides_of_a_loop_seam() {
     let (mut app, id) = midi_test_app();
     let sig = app.project.transport.time_signature;
