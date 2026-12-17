@@ -53,9 +53,11 @@ fn arrangement_viewport_frame_perf() {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         let cache = AudioBufferCache::default();
-        let mut view = TimelineView::default();
-        view.pixels_per_beat = zoom;
-        view.pending_scroll_tick = Some(first_tick);
+        let mut view = TimelineView {
+            pixels_per_beat: zoom,
+            pending_scroll_tick: Some(first_tick),
+            ..TimelineView::default()
+        };
         let mut selected_track = Some(project.tracks[0].id);
         let mut selected_clip = None;
         let mut focus = EditorFocus::Timeline;
