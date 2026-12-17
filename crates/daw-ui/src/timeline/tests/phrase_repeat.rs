@@ -167,6 +167,50 @@ fn phrase_repeat_rejects_invalid_loops_and_limits_without_clamping() {
 }
 
 #[test]
+fn phrase_repeat_drag_previews_late_tempo_change_before_drop() {
+    let mut app = crate::DawApp::new();
+    app.project = crate::empty_project();
+    let t = app.project.tracks[0].id;
+    let id = app
+        .project
+        .add_audio_clip(t, "Hit", "hit.wav", 0, 960)
+        .unwrap();
+    app.project.tempo_points.push(daw_core::TempoPoint {
+        tick: 1920,
+        bpm: 60.,
+    });
+    app.project.transport.loop_region = daw_core::LoopRegion {
+        enabled: true,
+        start_tick: 0,
+        end_tick: 2880,
+    };
+    app.selected_track_id = Some(t);
+    app.selected_clip = Some(SelectedClip::Audio(id));
+    app.timeline.selection = vec![(t, SelectedClip::Audio(id))];
+    let before = app.project.clone();
+    // The first copy fits at the original tempo. Only the second changes length.
+    let cursor = drag_clips(&mut app, (0, 0.5), (0, 2.5), false, true);
+    assert_eq!(cursor, egui::CursorIcon::NotAllowed);
+    assert_eq!(app.project, before);
+    assert_eq!(app.undo.history.undo_len(), 0);
+    let ctx = egui::Context::default();
+    app.focus.editor = EditorFocus::Timeline;
+    assert!(!app.command_enabled(Id::RepeatToLoopEnd, &ctx));
+    assert!(Plan::new(&app.project, &app.timeline.selection, Extent::Drag(960)).is_ok());
+    // Musical-time audio keeps its beat length, so the same drop is valid.
+    let tempo = app.project.tempo_map();
+    app.project
+        .audio_clip_mut(t, id)
+        .unwrap()
+        .set_follow_tempo(true, &tempo);
+    assert!(app.command_enabled(Id::RepeatToLoopEnd, &ctx));
+    let cursor = drag_clips(&mut app, (0, 0.5), (0, 2.5), false, true);
+    assert_eq!(cursor, egui::CursorIcon::Copy);
+    assert_eq!(app.project.tracks[0].audio_clips.len(), 3);
+    assert_eq!(app.undo.history.undo_len(), 1);
+}
+
+#[test]
 fn phrase_repeat_includes_linked_mics_and_rejects_retimed_audio_that_would_drift() {
     let mut p = crate::empty_project();
     let a = p.tracks[0].id;
@@ -189,13 +233,15 @@ fn phrase_repeat_includes_linked_mics_and_rejects_retimed_audio_that_would_drift
             denominator: 4,
         },
     });
+    assert!(Plan::new(&p, &group, Extent::Drag(3840)).is_ok());
+    // Even if the selected mic follows the tempo, its linked partner may not.
+    p.tracks[0].audio_clips[0].follow_tempo = true;
+    assert_eq!(
+        Plan::new(&p, &group, Extent::Drag(11520)).unwrap_err(),
+        clipboard::REPEAT_TEMPO_MISMATCH
+    );
+    p.tracks[1].audio_clips[0].follow_tempo = true;
     let plan = Plan::new(&p, &group, Extent::Drag(11520)).unwrap();
-    let before = p.clone();
-    assert!(plan.commit(&mut p, &group, false).is_err());
-    assert_eq!(p, before);
-    for track in &mut p.tracks {
-        track.audio_clips[0].follow_tempo = true;
-    }
     plan.commit(&mut p, &group, false).unwrap();
     for row in &p.tracks {
         assert_eq!(row.audio_clips.len(), 4);
