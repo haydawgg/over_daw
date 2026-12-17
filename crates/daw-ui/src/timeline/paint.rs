@@ -1,5 +1,143 @@
 use super::*;
 
+use std::ops::Range;
+
+#[cfg(test)]
+mod tests;
+
+/// Leave room for short notes (which get a two-point minimum width), stroke
+/// caps and antialiasing. The painter still clips the exact original geometry.
+const LOOP_PAINT_PAD: f32 = 6.0;
+
+#[derive(Clone, Copy)]
+enum LoopPaint {
+    Segment,
+    Divider,
+}
+
+fn preview_tick_x(rect: egui::Rect, length: u64, tick: u64) -> f32 {
+    rect.left() + rect.width() * (tick as f32 / length.max(1) as f32)
+}
+
+/// Return indexes of the loop parts that can paint into this viewport. Find
+/// both ends in pixel space using the same rounded mapping as the painter, so
+/// large scroll offsets, tiny clips, and partial final repetitions keep their
+/// old geometry. No scan of an off-screen prefix or temporary expanded notes.
+fn visible_loop_parts(
+    rect: egui::Rect,
+    viewport: egui::Rect,
+    length: u64,
+    cycle: u64,
+    part: LoopPaint,
+) -> Range<u64> {
+    if length == 0
+        || cycle == 0
+        || !viewport.is_positive()
+        || rect.bottom() < viewport.top() - LOOP_PAINT_PAD
+        || rect.top() > viewport.bottom() + LOOP_PAINT_PAD
+    {
+        return 0..0;
+    }
+    let (start, cap, span) = match part {
+        LoopPaint::Segment => (0, daw_core::MAX_LOOP_ITERATIONS_PER_CLIP, 1),
+        LoopPaint::Divider => (1, daw_core::MAX_LOOP_ITERATIONS_PER_CLIP + 1, 0),
+    };
+    let end = length.div_ceil(cycle).min(cap);
+    if start >= end {
+        return 0..0;
+    }
+    if viewport.left() <= rect.left() && viewport.right() >= rect.right() {
+        return start..end;
+    }
+
+    let x_at = |tick| preview_tick_x(rect, length, tick);
+    let first = first_loop_index(start, end, |index| {
+        x_at((index + span).saturating_mul(cycle).min(length)) < viewport.left() - LOOP_PAINT_PAD
+    });
+    let last = first_loop_index(first, end, |index| {
+        x_at(index * cycle) <= viewport.right() + LOOP_PAINT_PAD
+    });
+    first..last
+}
+
+fn first_loop_index(mut lo: u64, mut hi: u64, before: impl Fn(u64) -> bool) -> u64 {
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if before(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// Paint the real clip pattern using its original order and pitch range, but
+/// only expand repetitions whose stroke can touch the visible lane.
+pub(super) fn draw_midi_preview(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    clip: &daw_core::Clip,
+    color: egui::Color32,
+) {
+    if rect.height() <= 4.0 || clip.notes.is_empty() {
+        return;
+    }
+    let pp = painter.with_clip_rect(rect);
+    if !pp.clip_rect().is_positive() {
+        return;
+    }
+    let (min_pitch, max_pitch) = clip.notes.iter().fold((127_u8, 0_u8), |(lo, hi), note| {
+        (lo.min(note.pitch), hi.max(note.pitch))
+    });
+    let span = f32::from((max_pitch.saturating_sub(min_pitch)).max(12));
+    let stroke = egui::Stroke::new(2.0, color);
+    let draw = |start, end, pitch| {
+        let x0 = preview_tick_x(rect, clip.length_ticks, start);
+        let x1 = preview_tick_x(rect, clip.length_ticks, end).max(x0 + 2.0);
+        let norm_y = 1.0 - f32::from(pitch - min_pitch) / span;
+        let y = rect.top() + norm_y * (rect.height() - 2.0);
+        pp.line_segment([egui::pos2(x0, y), egui::pos2(x1, y)], stroke);
+    };
+    if clip.looped {
+        let cycle = clip.loop_cycle_ticks();
+        let visible = visible_loop_parts(
+            rect,
+            pp.clip_rect(),
+            clip.length_ticks,
+            cycle,
+            LoopPaint::Segment,
+        );
+        for note in clip.notes.iter().filter(|note| note.start_tick < cycle) {
+            for index in visible.clone() {
+                let base = index * cycle;
+                let start = base.saturating_add(note.start_tick);
+                let end = start
+                    .saturating_add(note.duration_ticks)
+                    .min(base.saturating_add(cycle))
+                    .min(clip.length_ticks);
+                if end > start {
+                    draw(start, end, note.pitch);
+                }
+            }
+        }
+    } else {
+        for note in clip
+            .notes
+            .iter()
+            .filter(|note| note.start_tick < clip.length_ticks)
+        {
+            draw(
+                note.start_tick,
+                note.start_tick
+                    .saturating_add(note.duration_ticks)
+                    .min(clip.length_ticks),
+                note.pitch,
+            );
+        }
+    }
+}
+
 /// Renders downsampled min/max waveform peak columns inside `rect` without scanning PCM samples.
 pub fn draw_waveform_peaks(
     painter: &egui::Painter,
@@ -29,12 +167,11 @@ pub(super) fn draw_arranged_waveform(
         let cycle = clip.loop_cycle_ticks().max(1);
         let len = clip.length_ticks.max(1);
         let window = clip.source_duration_secs(tempo);
-        let mut seg_start = 0_u64;
-        let mut painted = 0_u64;
-        while seg_start < len && painted < daw_core::MAX_LOOP_ITERATIONS_PER_CLIP {
-            let seg_end = (seg_start + cycle).min(len);
-            let x0 = rect.left() + rect.width() * (seg_start as f32 / len as f32);
-            let x1 = rect.left() + rect.width() * (seg_end as f32 / len as f32);
+        for index in visible_loop_parts(rect, painter.clip_rect(), len, cycle, LoopPaint::Segment) {
+            let seg_start = index * cycle;
+            let seg_end = seg_start.saturating_add(cycle).min(len);
+            let x0 = preview_tick_x(rect, len, seg_start);
+            let x1 = preview_tick_x(rect, len, seg_end);
             let sub = egui::Rect::from_min_max(
                 egui::pos2(x0, rect.top()),
                 egui::pos2(x1.max(x0 + 1.0), rect.bottom()),
@@ -53,8 +190,6 @@ pub(super) fn draw_arranged_waveform(
                 clip.gain,
                 color,
             );
-            seg_start = seg_end;
-            painted += 1;
         }
         return;
     }
@@ -199,20 +334,20 @@ pub(super) fn paint_loop_dividers(
         return;
     }
     let stroke = egui::Stroke::new(1.0, theme::alpha(theme::palette::HIGHLIGHT, 80));
-    let mut boundary = cycle_ticks;
-    // Cap at the playback iteration budget: a crafted/huge length must
-    // never turn painting into an unbounded loop.
-    let mut painted = 0_u64;
-    while boundary < length_ticks && painted < daw_core::MAX_LOOP_ITERATIONS_PER_CLIP {
-        let x = cr.left() + cr.width() * (boundary as f32 / length_ticks as f32);
+    for index in visible_loop_parts(
+        cr,
+        painter.clip_rect(),
+        length_ticks,
+        cycle_ticks,
+        LoopPaint::Divider,
+    ) {
+        let x = preview_tick_x(cr, length_ticks, index * cycle_ticks);
         let mut y = cr.top() + 2.0;
         while y < cr.bottom() - 2.0 {
             let seg_end = (y + 4.0).min(cr.bottom() - 2.0);
             painter.line_segment([egui::pos2(x, y), egui::pos2(x, seg_end)], stroke);
             y += 7.0;
         }
-        boundary = boundary.saturating_add(cycle_ticks);
-        painted += 1;
     }
 }
 

@@ -596,61 +596,12 @@ impl TimelineView {
                     egui::pos2(cr.left() + 2.0, cr.top() + header_h + 2.0),
                     egui::pos2(cr.right() - 2.0, cr.bottom() - 3.0),
                 );
-                if preview_rect.height() > 4.0 && !clip.notes.is_empty() {
-                    let (min_p, max_p) = clip.notes.iter().fold((127_u8, 0_u8), |(lo, hi), n| {
-                        (lo.min(n.pitch), hi.max(n.pitch))
-                    });
-                    let span = f32::from((max_p.saturating_sub(min_p)).max(12));
-                    let clip_len_f = clip.length_ticks.max(1) as f32;
-                    let pp = lp.with_clip_rect(preview_rect);
-                    let draw_note = |start_t: u64, end_t: u64, pitch: u8| {
-                        let x0 = preview_rect.left()
-                            + preview_rect.width() * (start_t as f32 / clip_len_f);
-                        let x1 = (preview_rect.left()
-                            + preview_rect.width() * (end_t as f32 / clip_len_f))
-                            .max(x0 + 2.0);
-                        let norm_y = 1.0 - (f32::from(pitch - min_p) / span);
-                        let y = preview_rect.top() + norm_y * (preview_rect.height() - 2.0);
-                        pp.line_segment(
-                            [egui::pos2(x0, y), egui::pos2(x1, y)],
-                            egui::Stroke::new(
-                                2.0,
-                                lerp_color(track_accent, theme::palette::HIGHLIGHT, 0.72),
-                            ),
-                        );
-                    };
-                    if clip.looped {
-                        let cycle = clip.loop_cycle_ticks().max(1);
-                        for n in &clip.notes {
-                            if n.start_tick >= cycle {
-                                continue;
-                            }
-                            let mut iter_start = 0_u64;
-                            let mut painted = 0_u64;
-                            while iter_start < clip.length_ticks
-                                && painted < daw_core::MAX_LOOP_ITERATIONS_PER_CLIP
-                            {
-                                let s = iter_start + n.start_tick;
-                                let e = (s + n.duration_ticks)
-                                    .min(iter_start + cycle)
-                                    .min(clip.length_ticks);
-                                if e > s {
-                                    draw_note(s, e, n.pitch);
-                                }
-                                iter_start = iter_start.saturating_add(cycle);
-                                painted += 1;
-                            }
-                        }
-                    } else {
-                        for n in &clip.notes {
-                            if n.start_tick >= clip.length_ticks {
-                                continue;
-                            }
-                            let end_t = (n.start_tick + n.duration_ticks).min(clip.length_ticks);
-                            draw_note(n.start_tick, end_t, n.pitch);
-                        }
-                    }
-                }
+                draw_midi_preview(
+                    &lp,
+                    preview_rect,
+                    clip,
+                    lerp_color(track_accent, theme::palette::HIGHLIGHT, 0.72),
+                );
                 if clip.looped {
                     paint_loop_dividers(&lp, cr, clip.length_ticks, clip.loop_cycle_ticks());
                 }
