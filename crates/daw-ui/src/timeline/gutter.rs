@@ -13,8 +13,6 @@ impl TimelineView {
         let selected_clip = &mut *frame.selected_clip;
         let out = &mut *frame.out;
         let editor_focus = &mut *frame.editor_focus;
-        // Small rows put the name and buttons on one line.
-        let compact_rows = lane_height < 50.0;
         ui.set_width(gutter_width);
         ui.spacing_mut().item_spacing.y = 0.0;
 
@@ -46,9 +44,12 @@ impl TimelineView {
             let is_return = project.tracks[idx].is_return();
             let accent = crate::track_accent_color(&project.tracks[idx]);
             let is_selected = *selected_track_id == Some(track_id);
+            let row_height = self.track_height(&project.tracks[idx]);
+            // Small rows put the name and buttons on one line.
+            let compact_rows = row_height < 50.0;
 
             let (row_rect, row_resp) = ui.allocate_exact_size(
-                egui::vec2(gutter_width, lane_height),
+                egui::vec2(gutter_width, row_height),
                 egui::Sense::click_and_drag(),
             );
             if reveal && is_selected && !ui.clip_rect().contains_rect(row_rect) {
@@ -479,6 +480,7 @@ impl TimelineView {
             } else {
                 child.vertical(header_body);
             }
+            self.row_resize_handle(ui, project, idx, row_rect, out);
             // Automation sub-headers aligned with the sub-lane rows.
             if !project.tracks[idx].is_frozen() {
                 let lane_params: Vec<AutoParam> = self
@@ -678,7 +680,7 @@ impl TimelineView {
                                 * self.automation_lanes.get(&t.id).map_or(0, Vec::len) as f32
                                 + takes_extra
                         };
-                        acc += lane_height + extra;
+                        acc += self.track_height(t) + extra;
                     }
                     starts.push(acc);
                     let slot = starts
@@ -906,4 +908,94 @@ fn move_to_folder_menu(ui: &mut egui::Ui, project: &Project, idx: usize) -> Opti
         }
     });
     chosen
+}
+
+impl TimelineView {
+    /// The bottom edge of a track header: drag to resize that track's row,
+    /// Alt-drag to resize every track, double-click to return to the default
+    /// size. One undo step per drag.
+    fn row_resize_handle(
+        &mut self,
+        ui: &mut egui::Ui,
+        project: &mut Project,
+        idx: usize,
+        row_rect: egui::Rect,
+        out: &mut TimelineOutput,
+    ) {
+        let track_id = project.tracks[idx].id;
+        let handle = egui::Rect::from_min_max(
+            egui::pos2(row_rect.left(), row_rect.bottom() - 4.0),
+            row_rect.right_bottom(),
+        );
+        let resp = ui
+            .interact(
+                handle,
+                ui.scope_id().with(("row_resize", track_id)),
+                egui::Sense::click_and_drag(),
+            )
+            .on_hover_text(
+                "Drag to resize this track · Alt-drag resizes every track · double-click resets",
+            );
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Splitter,
+                true,
+                format!("Resize {}", project.tracks[idx].name),
+            )
+        });
+        let active =
+            resp.hovered() || resp.dragged() || self.height_drag.is_some_and(|d| d.0 == track_id);
+        if active {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            ui.painter().hline(
+                handle.x_range(),
+                row_rect.bottom() - 1.0,
+                egui::Stroke::new(2.0, role::ACCENT),
+            );
+        }
+        if resp.double_clicked() {
+            let all = ui.input(|i| i.modifiers.alt);
+            let mut changed = false;
+            for (i, track) in project.tracks.iter_mut().enumerate() {
+                if (all || i == idx) && track.lane_height.is_some() {
+                    track.lane_height = None;
+                    changed = true;
+                }
+            }
+            self.height_drag = None;
+            out.discrete_edited |= changed;
+            return;
+        }
+        if resp.drag_started() {
+            self.height_drag = Some((track_id, row_rect.height()));
+        }
+        let Some((drag_id, start_height)) = self.height_drag else {
+            return;
+        };
+        if drag_id != track_id {
+            return;
+        }
+        if resp.dragged() {
+            let delta = ui.input(|i| {
+                i.pointer
+                    .press_origin()
+                    .zip(i.pointer.latest_pos())
+                    .map_or(0.0, |(from, to)| to.y - from.y)
+            });
+            let height = (start_height + delta)
+                .round()
+                .clamp(daw_core::MIN_LANE_HEIGHT, daw_core::MAX_LANE_HEIGHT);
+            let all = ui.input(|i| i.modifiers.alt);
+            for (i, track) in project.tracks.iter_mut().enumerate() {
+                if (all || i == idx) && track.lane_height != Some(height) {
+                    track.lane_height = Some(height);
+                }
+            }
+            out.gesture_active = true;
+        }
+        if resp.drag_stopped() {
+            self.height_drag = None;
+            out.discrete_edited = true;
+        }
+    }
 }

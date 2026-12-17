@@ -340,6 +340,7 @@ impl DawApp {
             // These windows have explicit close controls only.
             Some(Window::Export | Window::MissingMedia) => return None,
             None if self.timeline.cancel_punch_drag() => {}
+            None if self.timeline.clear_range_selection() => {}
             None if self.midi_learn.mode => return Some(Escape::ExitLearn),
             None if self.recording.session.is_some() => return Some(Escape::CancelRecording),
             None => return Some(Escape::ReleaseNotes),

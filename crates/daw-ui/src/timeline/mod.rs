@@ -29,6 +29,8 @@ mod menus;
 mod navigation;
 mod paint;
 mod punch;
+mod range;
+pub(crate) use range::{EditMode, TimeRange};
 mod repeat;
 mod ruler;
 mod sections;
@@ -217,6 +219,14 @@ pub struct TimelineView {
     row_height_index: usize,
     /// Track whose header is being dragged to a new position.
     track_drag: Option<u64>,
+    /// Clips (drag clips, marquee) or Range (select a span of time).
+    pub(crate) edit_mode: EditMode,
+    /// The Range tool's selection.
+    pub(crate) range: Option<TimeRange>,
+    range_drag: Option<range::RangeDrag>,
+    /// Track whose bottom edge is being dragged to resize its row:
+    /// `(track id, row height when the drag began)`.
+    height_drag: Option<(u64, f32)>,
     /// Inline marker rename: `(marker_id, draft, focus already requested)`.
     marker_renaming: Option<(u64, String, bool)>,
     // All three refer to the marker that starts the section.
@@ -307,6 +317,10 @@ impl Default for TimelineView {
             track_templates: Vec::new(),
             row_height_index: 1,
             track_drag: None,
+            height_drag: None,
+            edit_mode: EditMode::Clips,
+            range: None,
+            range_drag: None,
             marker_renaming: None,
             selected_section: None,
             section_drag: None,
@@ -412,12 +426,20 @@ impl TimelineView {
         self.section_drag = None;
         self.section_menu = None;
         self.track_drag = None;
+        self.height_drag = None;
+        self.range = None;
+        self.range_drag = None;
         self.tempo_lane = TempoLane::default();
     }
 
-    /// Height of one track row (lane and header).
+    /// Default height of a track row (lane and header): View zoom's row size.
     pub(crate) fn row_height(&self) -> f32 {
         ROW_HEIGHTS[self.row_height_index]
+    }
+
+    /// Height of `track`'s row: its own size if resized, else the default.
+    pub(crate) fn track_height(&self, track: &daw_core::Track) -> f32 {
+        track.lane_height.unwrap_or_else(|| self.row_height())
     }
 }
 

@@ -230,6 +230,21 @@ impl TimelineView {
                     }
                 }
             });
+            ui.add_space(6.0);
+            let mut mode = self.edit_mode;
+            if theme::segmented_with_tips(
+                ui,
+                "arrangement_edit_mode",
+                &mut mode,
+                &[(EditMode::Clips, "Clips"), (EditMode::Range, "Range")],
+                &[
+                    "Clips: drag clips to move them, or drag empty space to select clips",
+                    "Range: drag across tracks to select a span of time to clear, cut, copy or loop",
+                ],
+                theme::Size::Small,
+            ) {
+                self.set_edit_mode(mode);
+            }
 
             ui.add_space(8.0);
             theme::divider_v(ui, 16.0);
@@ -754,7 +769,8 @@ Right-click: set a punch locator or add a marker",
             }
             let edit = crate::clipboard::edit_shortcuts(ui);
             let delete = Id::Delete.pressed(ui);
-            let has_selection = !self.selection.is_empty();
+            let has_range = self.active_range().is_some();
+            let has_selection = !self.selection.is_empty() || has_range;
             if edit.select_all {
                 actions.push(ClipAction::SelectAll);
             } else if has_selection && edit.cut {
@@ -785,12 +801,13 @@ Right-click: set a punch locator or add a marker",
                     self.renaming = Some((track.id, track.name.clone(), false));
                 }
             }
-            if let (Some(item), Some(track)) = (edit.paste, *selected_track_id) {
-                actions.push(ClipAction::Paste {
-                    track,
-                    tick: meter.floor(playhead_tick, self.snap),
-                    item,
-                });
+            // With a range, paste lands at its start on its top track.
+            let paste_at = match self.active_range() {
+                Some(range) => range.tracks.first().map(|&t| (t, range.start)),
+                None => selected_track_id.map(|t| (t, meter.floor(playhead_tick, self.snap))),
+            };
+            if let (Some(item), Some((track, tick))) = (edit.paste, paste_at) {
+                actions.push(ClipAction::Paste { track, tick, item });
             }
         }
         for action in actions {

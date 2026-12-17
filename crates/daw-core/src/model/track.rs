@@ -402,6 +402,10 @@ pub struct Track {
     /// Slash-separated arrangement path, independent of signal routing.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub folder: String,
+    /// Arrangement row height in UI points, set by dragging the track
+    /// header's bottom edge. `None` follows the global row size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane_height: Option<f32>,
     #[serde(default = "default_true")]
     pub monitor_input: bool,
     pub patch: SynthPatch,
@@ -518,6 +522,7 @@ impl Track {
             automation_mode: None,
             edit_group: 0,
             folder: String::new(),
+            lane_height: None,
             sends: Vec::new(),
             send_automation: Vec::new(),
             color: Some(color),
