@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 
-use crate::model::{Project, Track};
+use crate::model::{Project, SubmixOutput, Track};
 
 const DEFAULT_HISTORY_CAPACITY: usize = 100;
 
@@ -164,6 +164,9 @@ impl UndoHistory {
 /// Short description of what changed from `before` to `after`, for undo history labels.
 #[must_use]
 pub fn describe_change(before: &Project, after: &Project) -> String {
+    if created_submix(before, after) {
+        return "Create Submix".to_owned();
+    }
     if let Some(label) = count_change(before.tracks.len(), after.tracks.len(), "Track") {
         return label;
     }
@@ -222,6 +225,36 @@ pub fn describe_change(before: &Project, after: &Project) -> String {
         1 => changes.remove(0),
         _ => "Edit Several Tracks".to_owned(),
     }
+}
+
+// The routing edit appends one group and inserts it into two or more
+// existing paths. Distinguish it from adding an empty bus without changing
+// what is stored in the undo snapshots.
+fn created_submix(before: &Project, after: &Project) -> bool {
+    if after.tracks.len() != before.tracks.len() + 1 {
+        return false;
+    }
+    let bus = &after.tracks[before.tracks.len()];
+    if !bus.is_group() || before.track(bus.id).is_some() {
+        return false;
+    }
+    let target = SubmixOutput::of(bus);
+    let mut rerouted = 0;
+    for (old, new) in before.tracks.iter().zip(&after.tracks) {
+        if old.id != new.id {
+            return false;
+        }
+        if old.output_bus != new.output_bus || old.hardware_output != new.hardware_output {
+            if SubmixOutput::of(old) != target
+                || new.output_bus != Some(bus.id)
+                || new.hardware_output.is_some()
+            {
+                return false;
+            }
+            rerouted += 1;
+        }
+    }
+    rerouted >= 2
 }
 
 fn count_change(before: usize, after: usize, noun: &str) -> Option<String> {
