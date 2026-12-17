@@ -27,12 +27,12 @@ fn export(format: ExportFormat, path: &Path, metadata: Option<&ExportMetadata>) 
             ..ExportOptions::default()
         },
     )
-    .unwrap();
+    .expect("render demo through the offline export engine");
     assert!(summary.peak_amplitude > 0.01);
 }
 
 fn native_metadata(format: ExportFormat) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().expect("create isolated export directory");
     let render = |name: &str, tags: Option<&ExportMetadata>| {
         let path = dir.path().join(name).with_extension(format.extension());
         export(format, &path, tags);
@@ -48,8 +48,8 @@ fn native_metadata(format: ExportFormat) {
         }),
     );
     assert_eq!(
-        std::fs::read(&bare).unwrap(),
-        std::fs::read(&blanks).unwrap(),
+        std::fs::read(&bare).expect("read untagged export"),
+        std::fs::read(&blanks).expect("read export with blank tags"),
         "blank fields must not change the container"
     );
     let tagged = render(
@@ -60,12 +60,13 @@ fn native_metadata(format: ExportFormat) {
             album: "LP".into(),
         }),
     );
-    let bytes = std::fs::read(&tagged).unwrap();
+    let bytes = std::fs::read(&tagged).expect("read tagged export");
     if matches!(format, ExportFormat::Wav(_)) {
         // RIFF LIST/INFO children have a NUL-terminated payload and even-byte padding;
         // three-byte payloads get one extra pad byte not counted in the child length.
         assert_eq!(
-            u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize,
+            u32::from_le_bytes(bytes[4..8].try_into().expect("RIFF length has four bytes"))
+                as usize,
             bytes.len() - 8
         );
         let list =
@@ -77,7 +78,7 @@ fn native_metadata(format: ExportFormat) {
     } else {
         // Use a decoder independent of our writer to parse the Vorbis comment block.
         let stream = symphonia::core::io::MediaSourceStream::new(
-            Box::new(std::fs::File::open(&tagged).unwrap()),
+            Box::new(std::fs::File::open(&tagged).expect("open tagged FLAC for probing")),
             Default::default(),
         );
         let mut probe = symphonia::default::get_probe()
@@ -87,7 +88,7 @@ fn native_metadata(format: ExportFormat) {
                 &Default::default(),
                 &Default::default(),
             )
-            .unwrap();
+            .expect("probe the tagged FLAC container");
         let mut meta = probe.format.metadata();
         let revision = meta.skip_to_latest().expect("missing FLAC metadata");
         let tag = |name: &str| {
@@ -101,8 +102,8 @@ fn native_metadata(format: ExportFormat) {
         assert_eq!(tag("ARTIST").as_deref(), Some("AB"));
         assert_eq!(tag("ALBUM").as_deref(), Some("LP"));
     }
-    let original = decode_audio_file(&bare).unwrap();
-    let decoded = decode_audio_file(&tagged).unwrap();
+    let original = decode_audio_file(&bare).expect("decode untagged audio");
+    let decoded = decode_audio_file(&tagged).expect("decode tagged audio");
     assert_eq!(original.left_slice(), decoded.left_slice());
     assert_eq!(original.right_slice(), decoded.right_slice());
 }
