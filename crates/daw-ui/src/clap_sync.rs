@@ -256,6 +256,35 @@ impl DawApp {
         true
     }
 
+    /// The floating editor is drawn by position. Carry its instance
+    /// identity through each structural edit instead of retargeting knobs
+    /// to the next plug-in at that position.
+    pub(crate) fn editing_insert(&self) -> Option<(u64, u64)> {
+        let (track_id, ClapPluginRole::Effect(index)) = self.clap.editor_slot? else {
+            return None;
+        };
+        let chain = if track_id == daw_core::MASTER_BUS_ID {
+            &self.project.master_effects
+        } else {
+            &self.project.track(track_id)?.clap_effects
+        };
+        Some((track_id, chain.get(usize::from(index))?.uid))
+    }
+
+    pub(crate) fn restore_insert_editor(&mut self, editor: Option<(u64, u64)>) {
+        let Some((track_id, uid)) = editor else {
+            return;
+        };
+        let chain = if track_id == daw_core::MASTER_BUS_ID {
+            Some(&self.project.master_effects)
+        } else {
+            self.project.track(track_id).map(|t| &t.clap_effects)
+        };
+        self.clap.editor_slot = chain
+            .and_then(|chain| chain.iter().position(|cfg| cfg.uid == uid && uid != 0))
+            .map(|idx| (track_id, ClapPluginRole::Effect(idx as u8)));
+    }
+
     /// Removes one insert effect, remapping parameter-automation slots.
     /// Callers snapshot live CLAP state first (see `main.rs` handling).
     pub(crate) fn apply_fx_remove(&mut self, track_id: u64, fx_idx: usize) -> bool {
@@ -266,6 +295,7 @@ impl DawApp {
         {
             return false;
         }
+        let editor = self.editing_insert();
         let Some(track) = self.project.track_mut(track_id) else {
             return false;
         };
@@ -273,6 +303,7 @@ impl DawApp {
         // Lanes, modulator targets and MIDI mappings follow their plug-in
         // by uid; the removed insert's references are dropped.
         self.project.normalize_plugin_refs();
+        self.restore_insert_editor(editor);
         true
     }
 
@@ -293,6 +324,9 @@ impl DawApp {
         {
             return false;
         }
+        // Bind legacy slot-only references before changing either chain.
+        self.project.normalize_plugin_refs();
+        let mut editor = self.editing_insert();
         let Some(mut cfg) = self
             .project
             .track(src_track)
@@ -320,6 +354,7 @@ impl DawApp {
             let item = track.clap_effects.remove(src_idx);
             track.clap_effects.insert(to, item);
             self.project.normalize_plugin_refs();
+            self.restore_insert_editor(editor);
             return true;
         }
         let Some(dst_len) = self.project.track(dst_track).map(|t| t.clap_effects.len()) else {
@@ -328,18 +363,71 @@ impl DawApp {
         if dst_len >= daw_core::MAX_TRACK_EFFECTS {
             return false;
         }
-        // A copy, or an instance landing on another track, is a new
-        // identity there: none of the destination's references point at it.
-        cfg.uid = 0;
-        if !clone && !self.apply_fx_remove(src_track, src_idx) {
-            return false;
+        let mut lanes = Vec::new();
+        if clone {
+            // Copies never steal a source instance's editor or its controls.
+            cfg.uid = 0;
+        } else {
+            let src = self.project.track(src_track).unwrap();
+            let dst = self.project.track(dst_track).unwrap();
+            // Modulators belong to their track and may also drive other
+            // inserts. Refuse rather than deleting or splitting those links.
+            let local_control = src
+                .modulators
+                .iter()
+                .flat_map(|m| &m.targets)
+                .any(|target| target.plugin_uid == cfg.uid);
+            if local_control {
+                self.set_status("This insert has track modulation. Alt-drag to copy it, or unlink its modulation before moving.",true,self.last_ui_time);
+                return false;
+            }
+            let lane_count = src
+                .param_automation
+                .iter()
+                .filter(|lane| lane.plugin_uid == cfg.uid)
+                .count();
+            if dst.param_automation.len() + lane_count > daw_core::MAX_PARAM_LANES
+                || dst
+                    .clap_instrument
+                    .iter()
+                    .chain(&dst.clap_effects)
+                    .any(|other| other.uid == cfg.uid)
+            {
+                self.set_status("Cannot preserve this insert's controls on the destination. Alt-drag to copy instead.",true,self.last_ui_time);
+                return false;
+            }
+            let src = self.project.track_mut(src_track).unwrap();
+            src.clap_effects.remove(src_idx);
+            src.param_automation.retain(|lane| {
+                if lane.plugin_uid == cfg.uid {
+                    lanes.push(lane.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for mapping in &mut self.project.midi_mappings {
+                if let daw_core::MidiLearnTarget::ClapParam {
+                    track_id,
+                    plugin_uid,
+                    ..
+                } = &mut mapping.target
+                    && *track_id == src_track
+                    && *plugin_uid == cfg.uid
+                {
+                    *track_id = dst_track;
+                }
+            }
+            if editor == Some((src_track, cfg.uid)) {
+                editor = Some((dst_track, cfg.uid));
+            }
         }
-        let Some(track) = self.project.track_mut(dst_track) else {
-            return false;
-        };
+        let track = self.project.track_mut(dst_track).unwrap();
         let at = dst_idx.min(track.clap_effects.len());
         track.clap_effects.insert(at, cfg);
+        track.param_automation.extend(lanes);
         self.project.normalize_plugin_refs();
+        self.restore_insert_editor(editor);
         true
     }
 

@@ -44,7 +44,9 @@ impl DawApp {
             self.track_render = None;
             self.undo.gesture_in_progress = false;
             self.release_all_live_inputs();
+            let editor = self.editing_insert();
             self.project = prev;
+            self.restore_insert_editor(editor);
             self.update_dirty_state();
             self.sync_project_to_engine(false, Some(ui_time));
             self.set_status(format!("Undid: {label}"), false, ui_time);
@@ -66,7 +68,9 @@ impl DawApp {
             self.track_render = None;
             self.undo.gesture_in_progress = false;
             self.release_all_live_inputs();
+            let editor = self.editing_insert();
             self.project = next;
+            self.restore_insert_editor(editor);
             self.update_dirty_state();
             self.sync_project_to_engine(false, Some(ui_time));
             self.set_status(format!("Redid: {label}"), false, ui_time);
@@ -103,7 +107,9 @@ impl DawApp {
                 self.undo.gesture_in_progress = false;
                 self.release_all_live_inputs();
             }
+            let editor = self.editing_insert();
             self.project = next;
+            self.restore_insert_editor(editor);
             moved += 1;
         }
         if moved > 0 {
