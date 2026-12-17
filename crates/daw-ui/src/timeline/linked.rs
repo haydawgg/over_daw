@@ -40,6 +40,9 @@ pub(super) fn link_selection(p: &Project, group: &mut Vec<ClipRef>) -> bool {
         let (t, c) = group[i];
         if let SelectedClip::Audio(id) = c {
             let Some(linked) = members(p, t, id) else {
+                // Never expose a partially expanded group, even to a caller
+                // that uses the selection only to draw a preview.
+                group.truncate(original_len);
                 return false;
             };
             for (t, id) in linked {
@@ -51,6 +54,13 @@ pub(super) fn link_selection(p: &Project, group: &mut Vec<ClipRef>) -> bool {
         }
     }
     true
+}
+
+pub(super) fn has_linked_audio(project: &Project, group: &[ClipRef]) -> bool {
+    group.iter().any(|(track, c)| {
+        matches!(c, SelectedClip::Audio(_))
+            && project.track(*track).is_some_and(|t| t.edit_group != 0)
+    })
 }
 
 pub(super) const LINK_WARNING: &str = "Linked audio needs one matching, unfrozen clip and take on every track. Check Edit group in the inspector.";
@@ -163,8 +173,18 @@ pub(super) fn linked_split(
     let mut trial = p.clone();
     let mut pieces = Vec::with_capacity(ids.len());
     for (track, clip) in ids {
-        let right = SelectedClip::Audio(clip).split(&mut trial, track, tick)?;
-        pieces.push((track, right));
+        // A split inside a repeat can return a partial cycle and a
+        // looped remainder. Both are to the right of the cut.
+        let right = trial.split_audio_clip(track, clip, tick)?;
+        if right.len() < 2 {
+            return None;
+        }
+        pieces.extend(
+            right
+                .into_iter()
+                .skip(1)
+                .map(|id| (track, SelectedClip::Audio(id))),
+        );
     }
     *p = trial;
     // `members` lists the grabbed clip first.
@@ -488,5 +508,139 @@ mod tests {
             Some(true)
         );
         assert_eq!(offsets(&p), vec![0.5, 0.0]);
+    }
+    #[test]
+    fn off_cycle_split_selects_all_linked_remainders() {
+        let (mut p, tracks, ids) = linked_pair();
+        for (&t, id) in tracks.iter().zip(ids) {
+            let clip = p.audio_clip_mut(t, id).unwrap();
+            clip.looped = true;
+            clip.loop_length_ticks = Some(960);
+            clip.source_window_secs = Some(0.5);
+        }
+        let mut view = TimelineView::default();
+        let clip = SelectedClip::Audio(ids[0]);
+        view.selection = vec![(tracks[0], clip)];
+        run_action(&mut view, &mut p, ClipAction::Split, tracks[0], clip, 1440);
+        let right = view.selection[0].1;
+        run_action(&mut view, &mut p, ClipAction::Delete, tracks[0], right, 0);
+        assert_eq!(audio_spans(&p, tracks[0]), vec![(960, 480)]);
+        assert_eq!(audio_spans(&p, tracks[0]), audio_spans(&p, tracks[1]));
+    }
+    #[test]
+    fn refuse_incomplete_linked_edits_in_either_selection_order() {
+        for reverse in [false, true] {
+            for action in [ClipAction::Delete, ClipAction::Cut, ClipAction::Duplicate] {
+                let (mut p, tracks, ids) = linked_pair();
+                let lonely = p
+                    .add_audio_clip(tracks[0], "later", "later.wav", 5760, 960)
+                    .unwrap();
+                let mut view = TimelineView::default();
+                let clip = SelectedClip::Audio(ids[0]);
+                view.selection = vec![(tracks[0], clip), (tracks[0], SelectedClip::Audio(lonely))];
+                if reverse {
+                    view.selection.reverse();
+                }
+                let before = p.clone();
+                let selection = view.selection.clone();
+                let result = run_action(&mut view, &mut p, action, tracks[0], clip, 0);
+                assert_eq!(result.status.as_deref(), Some(LINK_WARNING));
+                assert!(p == before && selection == view.selection);
+                assert!(!result.sequence_dirty && !result.audio_clips_dirty);
+            }
+        }
+    }
+    #[test]
+    fn vertical_nudge_cannot_reroute_linked_mics() {
+        let mut p = crate::empty_project();
+        let tracks = [
+            p.tracks[0].id,
+            p.add_track("Room").unwrap(),
+            p.add_track("Vocal").unwrap(),
+        ];
+        let mut ids = vec![];
+        for &t in &tracks[0..2] {
+            p.track_mut(t).unwrap().edit_group = 1;
+            ids.push(
+                p.add_audio_clip(t, "drums", format!("{t}.wav"), 960, 3840)
+                    .unwrap(),
+            );
+        }
+        let mut view = TimelineView::default();
+        let clip = SelectedClip::Audio(ids[0]);
+        view.selection = vec![(tracks[0], clip)];
+        let (mut selected_track, mut selected_clip) = (Some(tracks[0]), Some(clip));
+        let mut out = TimelineOutput::default();
+        let meter = p.signature_map();
+        let ctx = egui::Context::default();
+        let mut frame = ctx.run_ui(
+            egui::RawInput {
+                events: vec![
+                    egui::Event::ModifiersChanged(egui::Modifiers::ALT),
+                    egui::Event::Key {
+                        key: egui::Key::ArrowDown,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::ALT,
+                    },
+                ],
+                focused: true,
+                ..Default::default()
+            },
+            |ui| {
+                view.navigate_clips(
+                    ui,
+                    &mut p,
+                    &mut selected_track,
+                    &mut selected_clip,
+                    0,
+                    &meter,
+                    &mut out,
+                )
+            },
+        );
+        frame.textures_delta.clear();
+        assert!(out.status.is_some());
+        assert_eq!(audio_spans(&p, tracks[0]), vec![(960, 3840)]);
+        assert_eq!(audio_spans(&p, tracks[1]), vec![(960, 3840)]);
+        assert!(audio_spans(&p, tracks[2]).is_empty());
+    }
+    #[test]
+    fn join_with_different_mutes_cannot_change_audible_notes() {
+        for first_muted in [true, false] {
+            let mut p = crate::empty_project();
+            let t = p.tracks[0].id;
+            let a = p.add_clip(t, "A", 0, 960).unwrap();
+            let b = p.add_clip(t, "B", 960, 960).unwrap();
+            p.add_note(t, a, 60, 100, 0, 240).unwrap();
+            p.add_note(t, b, 64, 100, 0, 240).unwrap();
+            let mut view = TimelineView::default();
+            let muted = SelectedClip::Midi(if first_muted { a } else { b });
+            view.selection = vec![(t, muted)];
+            run_action(&mut view, &mut p, ClipAction::ToggleMute, t, muted, 0);
+            let ons = |p: &Project| {
+                p.compile_sequence()
+                    .events
+                    .into_iter()
+                    .filter(|e| e.track_id == t && e.velocity > 0)
+                    .map(|e| (e.tick, e.pitch))
+                    .collect::<Vec<_>>()
+            };
+            let before = ons(&p);
+            assert!(p.join_clips(t, &[a, b]).is_none());
+            view.selection = vec![(t, SelectedClip::Midi(a)), (t, SelectedClip::Midi(b))];
+            let out = run_action(
+                &mut view,
+                &mut p,
+                ClipAction::Join,
+                t,
+                SelectedClip::Midi(a),
+                0,
+            );
+            assert!(out.status.unwrap().contains("mute"));
+            assert_eq!(ons(&p), before);
+            assert_eq!(view.selection.len(), 2);
+        }
     }
 }

@@ -607,7 +607,8 @@ impl Project {
             .filter(|clip| clip_ids.contains(&clip.id))
             .cloned()
             .collect();
-        if picked.len() < 2 {
+        // A single resulting clip cannot preserve two different mute states.
+        if picked.len() < 2 || picked.iter().any(|clip| clip.muted != picked[0].muted) {
             return None;
         }
         picked.sort_by_key(|clip| (clip.start_tick, clip.id));

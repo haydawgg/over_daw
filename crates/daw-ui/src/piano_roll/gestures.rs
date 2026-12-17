@@ -1009,6 +1009,7 @@ impl PianoRollView {
                             *auditioned_pitch = next_audition_pitch;
                         }
 
+                        let mut moves = Vec::new();
                         for &(nid, orig_start, orig_pitch) in initial_positions.iter() {
                             let new_start = (orig_start as i64 + delta_ticks).max(0) as u64;
                             let orig_row = pitch_row(orig_pitch, &self.visible_pitches) as i32;
@@ -1031,9 +1032,27 @@ impl PianoRollView {
                                 }
                                 None => raw_pitch,
                             };
+                            let old = project
+                                .clip(track_id, clip_id)
+                                .filter(|c| !c.control_events.is_empty())
+                                .and_then(|c| c.notes.iter().find(|n| n.id == nid))
+                                .copied();
                             if project.move_note(track_id, clip_id, nid, new_start, new_pitch) {
                                 out.sequence_dirty = true;
+                                if let Some(note) = old {
+                                    moves.push((
+                                        note,
+                                        MidiNote {
+                                            start_tick: new_start,
+                                            pitch: new_pitch,
+                                            ..note
+                                        },
+                                    ));
+                                }
                             }
+                        }
+                        if let Some(clip) = project.clip_mut(track_id, clip_id) {
+                            move_poly_pressure(clip, &moves);
                         }
                     }
                 }
