@@ -106,10 +106,13 @@ pub(crate) fn journal_parts_for(first: &Path) -> Vec<PathBuf> {
             else {
                 continue;
             };
-            let Some((num, _)) = rest.split_once(".wav") else {
+            let Some(num) = rest.strip_suffix(".wav") else {
                 continue;
             };
-            if let Ok(index) = num.parse::<usize>() {
+            if let Ok(index) = num.parse::<usize>()
+                && index >= 2
+                && journal_part_path(first, index) == path
+            {
                 numbered.push((index, path));
             }
         }

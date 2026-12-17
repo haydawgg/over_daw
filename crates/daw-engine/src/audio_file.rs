@@ -361,6 +361,44 @@ impl DecodeSink {
         }
     }
 
+    /// Bound the *synthesized gap*, not valid decoded audio on long clips.
+    /// Never allocate packet-sized silence, including for a disk-backed clip.
+    fn push_gap(
+        &mut self,
+        gap: u64,
+        concealed: &mut usize,
+        declared_frames: Option<u64>,
+    ) -> Result<(), AudioDecodeError> {
+        let counts = usize::try_from(gap).ok().and_then(|gap| {
+            Some((
+                gap,
+                self.frames().checked_add(gap)?,
+                concealed.checked_add(gap)?,
+            ))
+        });
+        let Some((gap, end, total)) = counts.filter(|&(_, end, total)| {
+            total <= MEMORY_DECODE_MAX_FRAMES
+                && (!matches!(self, Self::Memory { .. }) || end <= MEMORY_DECODE_MAX_FRAMES)
+                && declared_frames.is_none_or(|declared| {
+                    end as u64 <= declared.saturating_add(EOF_FRAME_TOLERANCE)
+                })
+        }) else {
+            return Err(AudioDecodeError::Decode(
+                "Damaged audio packet exceeds the clip's recovery bounds".into(),
+            ));
+        };
+        const ZERO: [f32; 4096] = [0.0; 4096];
+        let mut remaining = gap;
+        while remaining > 0 {
+            let chunk = remaining.min(ZERO.len());
+            self.push_batch(&ZERO[..chunk], &ZERO[..chunk])?;
+            remaining -= chunk;
+        }
+        debug_assert_eq!(self.frames(), end);
+        *concealed = total;
+        Ok(())
+    }
+
     fn push_batch(&mut self, left: &[f32], right: &[f32]) -> Result<(), AudioDecodeError> {
         match self {
             Self::Memory {
@@ -477,6 +515,7 @@ fn decode_media_source(
         .make(&codec_params, &DecoderOptions::default())
         .map_err(|err| AudioDecodeError::Decode(err.to_string()))?;
 
+    let mut concealed = 0_usize;
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
     // (sample_rate, channel_count) of the first decoded frame; chained
     // streams (ResetRequired) must keep compatible parameters.
@@ -515,18 +554,12 @@ fn decode_media_source(
                 // would shift all later audio earlier). Only possible once
                 // the stream parameters are known; before that the file's
                 // shape is unknown, so fail loudly.
-                let frames = packet.dur() as usize;
+                let frames = packet.dur();
                 if frames == 0 || stream_params.is_none() {
                     return Err(AudioDecodeError::Decode(err.to_string()));
                 }
-                check_frames(sink.frames().saturating_add(frames) as u64)?;
-                if !is_mapped && frames > MEMORY_DECODE_MAX_FRAMES.saturating_sub(sink.frames()) {
-                    return Err(AudioDecodeError::Decode(
-                        "Clip exceeds the 512 MiB decoded audio limit".into(),
-                    ));
-                }
-                let silence = vec![0.0_f32; frames];
-                sink.push_batch(&silence, &silence)?;
+                check_frames((sink.frames() as u64).saturating_add(frames))?;
+                sink.push_gap(frames, &mut concealed, codec_params.n_frames)?;
                 continue;
             }
             Err(SymphoniaError::IoError(err))
@@ -1492,6 +1525,80 @@ mod tests {
     use core::f32::consts::TAU;
 
     use super::*;
+
+    #[test]
+    fn missing_packet_concealment_preserves_the_position_of_following_audio() {
+        let mut sink = DecodeSink::Memory {
+            left: vec![0.5],
+            right: vec![-0.5],
+        };
+        let mut concealed = 0;
+        sink.push_gap(5_001, &mut concealed, Some(5_003)).unwrap();
+        sink.push_batch(&[0.25], &[-0.25]).unwrap();
+        assert_eq!(concealed, 5_001);
+        assert_eq!(sink.frames(), 5_003);
+        let DecodeSink::Memory { left, right } = sink else {
+            unreachable!()
+        };
+        assert!(
+            left[1..5_002]
+                .iter()
+                .chain(&right[1..5_002])
+                .all(|&v| v == 0.)
+        );
+        assert_eq!((left[5_002], right[5_002]), (0.25, -0.25));
+    }
+
+    #[test]
+    fn missing_packet_concealment_keeps_mapped_audio_in_sync() {
+        use std::io::Write as _;
+        let (left, left_guard) = tempfile::NamedTempFile::new().unwrap().into_parts();
+        let (right, right_guard) = tempfile::NamedTempFile::new().unwrap().into_parts();
+        let mut sink = DecodeSink::Mapped {
+            left_writer: std::io::BufWriter::new(left),
+            right_writer: std::io::BufWriter::new(right),
+            left_guard,
+            right_guard,
+            frames: 0,
+        };
+        let mut concealed = 0;
+        sink.push_batch(&[0.25], &[-0.25]).unwrap();
+        sink.push_gap(4_099, &mut concealed, Some(4_101)).unwrap();
+        sink.push_batch(&[0.5], &[-0.5]).unwrap();
+        assert_eq!((sink.frames(), concealed), (4_101, 4_099));
+        let DecodeSink::Mapped {
+            mut left_writer,
+            mut right_writer,
+            left_guard,
+            right_guard,
+            ..
+        } = sink
+        else {
+            unreachable!()
+        };
+        left_writer.flush().unwrap();
+        right_writer.flush().unwrap();
+        drop((left_writer, right_writer));
+        for (path, sign) in [(left_guard, 1.0_f32), (right_guard, -1.0_f32)] {
+            let bytes = std::fs::read(path).unwrap();
+            assert_eq!(bytes.len(), 4_101 * 4);
+            assert_eq!(&bytes[..4], &(0.25 * sign).to_le_bytes());
+            assert!(bytes[4..4_100 * 4].iter().all(|&b| b == 0));
+            assert_eq!(&bytes[4_100 * 4..], &(0.5 * sign).to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn missing_packet_budget_cannot_partially_extend_a_recording() {
+        let mut sink = DecodeSink::Memory {
+            left: vec![0.5],
+            right: vec![-0.5],
+        };
+        let mut concealed = MEMORY_DECODE_MAX_FRAMES - 1;
+        assert!(sink.push_gap(2, &mut concealed, None).is_err());
+        assert_eq!(sink.frames(), 1);
+        assert_eq!(concealed, MEMORY_DECODE_MAX_FRAMES - 1);
+    }
 
     fn make_test_wav_bytes(sr: u32, frames: usize) -> Vec<u8> {
         let mut wav_bytes = Vec::new();

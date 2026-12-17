@@ -72,6 +72,11 @@ On Windows, install them with:
 .\scripts\install-free-clap-plugins.ps1 -OpenLinks   # open download pages for Vital, u-he, BlauKraut, Full Bucket
 ```
 
+The installer verifies the release asset's SHA-256 (or a checksum pinned in
+the manifest) before extracting a ZIP or running an installer. If neither is
+available, it skips the package and reports why; an existing install is left
+alone.
+
 The script downloads each plug-in from its official GitHub release and copies it to
 `%LOCALAPPDATA%\Programs\Common\CLAP`. That folder needs no admin rights, and OverDAW scans it
 along with `C:\Program Files\Common Files\CLAP`. Afterwards, press **Scan** in the Plug-ins section.
