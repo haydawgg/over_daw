@@ -76,6 +76,7 @@ impl DawApp {
             );
             return;
         }
+        self.stop_take_preview();
         let (midi, audio_tracks) = armed_inputs(&self.project, target_track);
         let mut takes = Vec::new();
         if !audio_tracks.is_empty() {

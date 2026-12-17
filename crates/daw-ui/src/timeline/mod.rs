@@ -22,6 +22,7 @@ mod canvas;
 mod drag;
 mod geometry;
 mod linked;
+pub(crate) use linked::members as linked_audio_members;
 use linked::*;
 mod gutter;
 mod menus;

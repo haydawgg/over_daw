@@ -389,8 +389,8 @@ impl DawApp {
                 MediaUse::Preview => {
                     if self.samples.preview_pending.as_deref() == Some(path.as_path()) {
                         self.samples.preview_pending = None;
-                        self.samples.previewing = Some(path.clone());
                         self.send_command(Command::PreviewAudio(Some(Arc::clone(&buffer))));
+                        self.samples.previewing = Some(path.clone());
                     }
                     // Audition buffers never enter the session cache.
                     continue;

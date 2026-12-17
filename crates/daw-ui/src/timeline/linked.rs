@@ -2,7 +2,7 @@
 //! clips overlap or a member is frozen. The caller commits one frame edit.
 use super::*;
 
-pub(super) fn members(p: &Project, track: u64, id: u64) -> Option<Vec<(u64, u64)>> {
+pub(crate) fn members(p: &Project, track: u64, id: u64) -> Option<Vec<(u64, u64)>> {
     let source = p.track(track)?;
     let clip = p.audio_clip(track, id)?;
     let mut result = vec![(track, id)];

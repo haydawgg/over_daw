@@ -1,4 +1,6 @@
 //! Session tools accessible from View and the command palette.
+mod take_compare;
+
 use crate::{BottomTab, DawApp, SelectedClip, edit::Sync};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -29,6 +31,7 @@ pub(crate) struct Studio {
     name: String,
     section: String,
     pub last_takes: Vec<String>,
+    pub(crate) take_preview: Option<take_compare::Preview>,
     target: f32,
     notice: String,
     measured: BTreeMap<u64, (daw_engine::clap_host::ProcessingStats, f64)>,
@@ -41,18 +44,24 @@ impl Studio {
             ..Self::default()
         }
     }
+    pub(crate) fn show_takes(&mut self) {
+        self.open = true;
+        self.tab = 1;
+        self.notice.clear();
+    }
+
     pub fn recorded(&mut self, name: String, secs: f64, dropped: u64, errors: u64) {
         self.last_takes.push(format!(
             "{name}   {secs:.2} s   ·   {dropped} lost frames   ·   {errors} stream errors"
         ));
         if dropped > 0 || errors > 0 {
-            self.open = true;
-            self.tab = 1;
+            self.show_takes();
         }
     }
 }
 impl DawApp {
     pub(crate) fn draw_studio(&mut self, ctx: &egui::Context) {
+        self.check_take_preview();
         if !self.studio.open {
             return;
         }
@@ -97,6 +106,7 @@ impl DawApp {
                 }
             });
         self.studio.open = open;
+        self.check_take_preview();
     }
 
     fn jump_to(&mut self, tick: u64) {
@@ -248,6 +258,7 @@ impl DawApp {
     }
 
     fn take_report(&mut self, ui: &mut egui::Ui, unlocked: bool) {
+        self.take_comparison(ui, unlocked);
         ui.heading("Latest recording");
         if self.studio.last_takes.is_empty() {
             ui.weak("No audio recorded in this session.");

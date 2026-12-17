@@ -2,6 +2,8 @@
 //! the same control, and switching views never moves the transport or slides the
 //! console sideways.
 
+mod take_compare;
+
 use eframe::egui;
 use egui::accesskit::Role;
 
