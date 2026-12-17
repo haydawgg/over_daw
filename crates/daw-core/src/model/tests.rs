@@ -49,6 +49,8 @@ fn trim_fixture() -> Clip {
         length_ticks: 3_840,
         notes: vec![note(10, 60, 0, 1_920), note(11, 64, 1_920, 960)],
         trimmed_notes: Vec::new(),
+        trimmed_control_events: Vec::new(),
+        trimmed_takes: Vec::new(),
         offset_ticks: 0,
         control_events: Vec::new(),
         looped: false,
@@ -245,7 +247,7 @@ fn control_points_trim_join_and_sanitize_with_notes() {
         ]
     );
 
-    // Inward left trim drops points before the cut and shifts the rest.
+    // Inward left trim hides points before the cut and shifts the rest.
     project.clip_mut(track, clip).unwrap().trim_left(960 + 960);
     assert_eq!(
         points(&project),
@@ -254,18 +256,19 @@ fn control_points_trim_join_and_sanitize_with_notes() {
             (960, MidiControlKind::ControlChange(1), 90),
         ]
     );
-    // Extending left shifts points right, staying aligned with notes.
+    // Extending left restores the original pitch bend and shifts points right, staying aligned with notes.
     project.clip_mut(track, clip).unwrap().trim_left(960);
     assert_eq!(
         points(&project),
         vec![
+            (0, MidiControlKind::PitchBend, -4096),
             (960, MidiControlKind::ControlChange(64), 127),
             (1_920, MidiControlKind::ControlChange(1), 90),
         ]
     );
     assert!(project.move_control_point(track, clip, sustain, 480, 0));
     assert_eq!(
-        points(&project)[0],
+        points(&project)[1],
         (480, MidiControlKind::ControlChange(64), 0)
     );
     assert_eq!(project.delete_control_points(track, clip, &[sustain]), 1);
@@ -286,6 +289,7 @@ fn control_points_trim_join_and_sanitize_with_notes() {
     assert_eq!(
         joined_points,
         vec![
+            (0, MidiControlKind::PitchBend, -4096),
             (1_920, MidiControlKind::ControlChange(1), 90),
             (4_080, MidiControlKind::PitchBend, 8191),
         ]
@@ -1388,33 +1392,119 @@ fn switching_takes_does_not_resurrect_the_previous_hidden_head() {
     project.tracks[0].clips = vec![clip];
     let clip_id = project.tracks[0].clips[0].id;
     assert!(project.set_midi_clip_take(track, clip_id, 1));
-    assert!(
-        project.tracks[0].clips[0].trimmed_notes.is_empty(),
+    let clip = &mut project.tracks[0].clips[0];
+    assert_eq!(clip.trimmed_notes.len(), 1);
+    assert_eq!(
+        clip.trimmed_notes[0].pitch, 67,
         "B must not inherit A's hidden notes"
     );
+    assert_eq!(clip.offset_ticks, 960);
+    clip.trim_left(2_400);
+    assert_eq!(sounding(clip), vec![(67, 2400, 1440)]);
+    clip.trim_left(1920);
+    assert!(clip.trimmed_notes.is_empty());
+    assert_eq!(sounding(clip), vec![(67, 1920, 1920)]);
+    assert!(project.set_midi_clip_take(track, clip_id, 0));
     assert_eq!(
-        project.tracks[0].clips[0].offset_ticks, 0,
-        "B must not inherit A's source offset"
+        sounding(&project.tracks[0].clips[0]),
+        sounding(&trim_fixture())
     );
+}
 
-    // Extending the left edge again must not inject A's note into B, nor
-    // turn B's leading edge into a phantom hidden head.
-    project.tracks[0].clips[0].trim_left(2_400);
-    let clip = &project.tracks[0].clips[0];
-    assert!(
-        clip.trimmed_notes.is_empty(),
-        "B must not gain a phantom hidden head"
-    );
-    assert!(
-        clip.notes.iter().all(|note| note.pitch != 60),
-        "old take's hidden head came back"
-    );
-    let b_note = clip.notes.iter().find(|note| note.pitch == 67).unwrap();
+#[test]
+fn left_trim_restores_channel_controls_and_alternate_takes_after_reload() {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    let mut clip = trim_fixture();
+    let sustain = MidiControlKind::ControlChange(64);
+    let point = |id, tick, kind, value, channel| MidiControlPoint {
+        id,
+        tick,
+        kind,
+        value,
+        channel: Some(channel),
+    };
+    clip.control_events = vec![
+        point(10001, 0, sustain, 127, 2),
+        point(10002, 960, sustain, 0, 2),
+    ];
+    clip.takes = vec![
+        MidiTake {
+            name: "A".into(),
+            notes: clip.notes.clone(),
+            control_events: clip.control_events.clone(),
+        },
+        MidiTake {
+            name: "B".into(),
+            notes: vec![MidiNote {
+                id: 10003,
+                pitch: 67,
+                channel: Some(4),
+                ..clip.notes[0]
+            }],
+            control_events: vec![point(10004, 120, MidiControlKind::PitchBend, -1024, 4)],
+        },
+    ];
+    clip.trim_left(2400);
+    assert_eq!(clip.control_events.len(), 1);
+    assert_eq!(clip.control_events[0].tick, 480);
+    project.tracks[0].clips = vec![clip];
+    let mut project = Project::from_json(&project.to_json_pretty().unwrap()).unwrap();
+    let id = project.tracks[0].clips[0].id;
+    assert!(project.set_midi_clip_take(track, id, 1));
+    let b = &mut project.tracks[0].clips[0];
+    b.trim_left(2640);
+    b.trim_left(1920);
+    assert_eq!(sounding(b), vec![(67, 1920, 1920)]);
+    assert_eq!(b.notes[0].channel, Some(4));
+    assert_eq!(b.control_events.len(), 1);
     assert_eq!(
-        clip.start_tick + b_note.start_tick,
-        2_880,
-        "take B's note must stay on its timeline position"
+        (
+            b.control_events[0].kind,
+            b.control_events[0].value,
+            b.control_events[0].tick,
+            b.control_events[0].channel
+        ),
+        (MidiControlKind::PitchBend, -1024, 120, Some(4))
     );
+    assert!(project.set_midi_clip_take(track, id, 0));
+    let a = &project.tracks[0].clips[0];
+    assert_eq!(
+        a.control_events
+            .iter()
+            .map(|c| (c.tick, c.value, c.channel))
+            .collect::<Vec<_>>(),
+        vec![(0, 127, Some(2)), (960, 0, Some(2))]
+    );
+    let sequence = project.compile_sequence();
+    let pedal: Vec<_> = sequence
+        .control_events
+        .iter()
+        .filter(|event| event.kind == sustain && event.channel == Some(2))
+        .map(|event| (event.tick, event.value))
+        .collect();
+    assert_eq!(pedal, vec![(1920, 127), (2880, 0)]);
+    assert!(a.trimmed_control_events.is_empty() && a.trimmed_takes.is_empty());
+}
+
+#[test]
+fn hidden_controls_remap_on_copy_and_never_reappear_after_clear() {
+    let mut p = Project::demo_4bar();
+    let track = p.tracks[0].id;
+    let clip = p.add_clip(track, "Sustain", 0, 1920).unwrap();
+    let pedal = p
+        .add_control_point(track, clip, MidiControlKind::ControlChange(64), 0, 127)
+        .unwrap();
+    p.clip_mut(track, clip).unwrap().trim_left(480);
+    let mut copy = p.clip(track, clip).unwrap().clone();
+    copy.reassign_note_ids(|| p.allocate_id());
+    copy.trim_left(0);
+    assert_ne!(copy.control_events[0].id, pedal);
+    assert_eq!(copy.control_events[0].tick, 0);
+    assert!(p.clear_clip(track, clip));
+    let cleared = p.clip_mut(track, clip).unwrap();
+    cleared.trim_left(0);
+    assert!(cleared.control_events.is_empty());
 }
 
 #[test]
@@ -1954,6 +2044,8 @@ fn compile_sequence_enforces_clip_bounds_and_tags_ids() {
     let clip_ok = Clip {
         pattern: None,
         trimmed_notes: Vec::new(),
+        trimmed_control_events: Vec::new(),
+        trimmed_takes: Vec::new(),
         offset_ticks: 0,
         id: 10,
         name: "Bounded".to_owned(),
@@ -2015,6 +2107,8 @@ fn compile_sequence_enforces_clip_bounds_and_tags_ids() {
     let clip_empty = Clip {
         pattern: None,
         trimmed_notes: Vec::new(),
+        trimmed_control_events: Vec::new(),
+        trimmed_takes: Vec::new(),
         offset_ticks: 0,
         id: 11,
         name: "Zero".to_owned(),

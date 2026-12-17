@@ -159,6 +159,7 @@ impl Clip {
             }) != p.duration()
             || self.offset_ticks != 0
             || !self.trimmed_notes.is_empty()
+            || !self.trimmed_control_events.is_empty()
             || !self.takes.is_empty()
             || !self.control_events.is_empty()
         {

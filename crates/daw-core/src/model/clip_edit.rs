@@ -19,6 +19,8 @@ impl Project {
         track.clips.push(Clip {
             pattern: None,
             trimmed_notes: Vec::new(),
+            trimmed_control_events: Vec::new(),
+            trimmed_takes: Vec::new(),
             offset_ticks: 0,
             id: clip_id,
             name: name.into(),
@@ -299,12 +301,18 @@ impl Project {
         clip.takes[outgoing].notes = clip.notes.clone();
         clip.takes[outgoing].control_events = clip.control_events.clone();
         clip.active_take = index;
-        // The hidden head belongs to the outgoing take's content. Carrying it
-        // across would inject the old take's notes into the new one when the
-        // left edge is extended again. The source offset goes with it: take
-        // notes are clip-local, so a stale offset would slide them earlier.
-        clip.trimmed_notes.clear();
-        clip.offset_ticks = 0;
+        // Each take owns its hidden prefix. Swap it along with the visible
+        // data while keeping the common timeline-to-source offset.
+        if clip.offset_ticks > 0 {
+            clip.trimmed_takes
+                .resize_with(clip.takes.len(), MidiTake::default);
+            let prefix = &mut clip.trimmed_takes[outgoing];
+            prefix.notes = std::mem::take(&mut clip.trimmed_notes);
+            prefix.control_events = std::mem::take(&mut clip.trimmed_control_events);
+            let selected = std::mem::take(&mut clip.trimmed_takes[index]);
+            clip.trimmed_notes = selected.notes;
+            clip.trimmed_control_events = selected.control_events;
+        }
         let take = clip.takes[index].clone();
         clip.notes = take.notes;
         clip.control_events = take.control_events;

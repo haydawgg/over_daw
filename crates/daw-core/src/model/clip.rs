@@ -89,7 +89,7 @@ pub struct MidiControlPoint {
 }
 
 /// One alternate recorded pass of a MIDI clip (comping lane).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MidiTake {
     pub name: String,
     pub notes: Vec<MidiNote>,
@@ -119,6 +119,13 @@ pub struct Clip {
     pub notes: Vec<MidiNote>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trimmed_notes: Vec<MidiNote>,
+    /// Controller points hidden to the left, in source coordinates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trimmed_control_events: Vec<MidiControlPoint>,
+    /// Hidden prefixes in the same order as `takes`. The active index is
+    /// empty: its prefix lives on the clip and travels with it on a switch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trimmed_takes: Vec<MidiTake>,
     #[serde(default)]
     pub offset_ticks: u64,
     /// Expressive controller events (sustain, mod wheel, pitch bend, …) in clip-local ticks.
@@ -411,10 +418,14 @@ impl Clip {
         for note in self.notes.iter_mut().chain(&mut self.trimmed_notes) {
             note.id = *ids.entry(note.id).or_insert_with(&mut allocate);
         }
-        for point in &mut self.control_events {
+        for point in self
+            .control_events
+            .iter_mut()
+            .chain(&mut self.trimmed_control_events)
+        {
             point.id = *ids.entry(point.id).or_insert_with(&mut allocate);
         }
-        for take in &mut self.takes {
+        for take in self.takes.iter_mut().chain(&mut self.trimmed_takes) {
             for note in &mut take.notes {
                 note.id = *ids.entry(note.id).or_insert_with(&mut allocate);
             }
@@ -432,19 +443,25 @@ impl Clip {
             // should prefer `Project::trim_clip_left` so IDs come from the
             // global allocator instead.
             let mut nid = 1_u64;
-            for note in self
-                .notes
-                .iter()
-                .chain(self.trimmed_notes.iter())
-                .chain(self.takes.iter().flat_map(|take| take.notes.iter()))
-            {
-                nid = nid.max(note.id.saturating_add(1));
-            }
-            for point in self.control_events.iter().chain(
+            for note in self.notes.iter().chain(self.trimmed_notes.iter()).chain(
                 self.takes
                     .iter()
-                    .flat_map(|take| take.control_events.iter()),
+                    .chain(&self.trimmed_takes)
+                    .flat_map(|take| take.notes.iter()),
             ) {
+                nid = nid.max(note.id.saturating_add(1));
+            }
+            for point in self
+                .control_events
+                .iter()
+                .chain(&self.trimmed_control_events)
+                .chain(
+                    self.takes
+                        .iter()
+                        .chain(&self.trimmed_takes)
+                        .flat_map(|take| take.control_events.iter()),
+                )
+            {
                 nid = nid.max(point.id.saturating_add(1));
             }
             let mut allocate = || {
@@ -464,80 +481,37 @@ impl Clip {
             return false;
         }
         let end = self.start_tick.saturating_add(self.length_ticks);
-        // Signed clip-relative move of the left edge, for the alternate takes.
-        let take_shift = i128::from(next) - i128::from(self.start_tick);
         let shift = self.start_tick.saturating_sub(next);
         let leading_silence = shift.saturating_sub(self.offset_ticks);
         let offset = self
             .offset_ticks
             .saturating_add(next.saturating_sub(self.start_tick))
             .saturating_sub(shift);
-        let old_offset = self.offset_ticks;
-        let mut source = std::mem::take(&mut self.trimmed_notes);
-        for note in &mut source {
-            note.start_tick = note.start_tick.saturating_add(leading_silence);
-        }
-        for mut note in self.notes.drain(..) {
-            note.start_tick = note
-                .start_tick
-                .saturating_add(self.offset_ticks)
-                .saturating_add(leading_silence);
-            if let Some(prefix) = source
-                .iter_mut()
-                .find(|p| p.id == note.id && p.end_tick() == note.start_tick)
-            {
-                prefix.duration_ticks = prefix.duration_ticks.saturating_add(note.duration_ticks);
-                prefix.pitch = note.pitch;
-                prefix.velocity = note.velocity;
+        let trim = MidiTrim {
+            old_offset: self.offset_ticks,
+            offset,
+            leading_silence,
+        };
+        trim.notes(&mut self.notes, &mut self.trimmed_notes);
+        trim.controls(&mut self.control_events, &mut self.trimmed_control_events);
+        self.trimmed_takes
+            .resize_with(self.takes.len(), MidiTake::default);
+        for (i, (take, prefix)) in self
+            .takes
+            .iter_mut()
+            .zip(&mut self.trimmed_takes)
+            .enumerate()
+        {
+            if i == self.active_take {
+                take.notes.clone_from(&self.notes);
+                take.control_events.clone_from(&self.control_events);
             } else {
-                // The visible part was moved away from its hidden head: the two are no longer
-                // one note, and keeping both would duplicate the ID. The head goes.
-                source.retain(|p| p.id != note.id);
-                source.push(note);
+                trim.notes(&mut take.notes, &mut prefix.notes);
+                trim.controls(&mut take.control_events, &mut prefix.control_events);
             }
         }
-        for note in source {
-            let note_end = note.end_tick();
-            if note.start_tick < offset {
-                self.trimmed_notes.push(MidiNote {
-                    duration_ticks: note_end.min(offset) - note.start_tick,
-                    ..note
-                });
-            }
-            if note_end > offset {
-                self.notes.push(MidiNote {
-                    start_tick: note.start_tick.saturating_sub(offset),
-                    duration_ticks: note_end - note.start_tick.max(offset),
-                    ..note
-                });
-            }
-        }
-        // Controller points ride the same content-space shift as visible notes:
-        // points falling into the newly hidden region are dropped.
-        let mut kept_controls = Vec::new();
-        for mut point in std::mem::take(&mut self.control_events) {
-            let content_tick = point
-                .tick
-                .saturating_add(old_offset)
-                .saturating_add(leading_silence);
-            if content_tick >= offset {
-                point.tick = content_tick - offset;
-                kept_controls.push(point);
-            }
-        }
-        kept_controls.sort_by_key(|p| (p.tick, p.kind.order_key()));
-        self.control_events = kept_controls;
-        // Alternate takes ride the same edge move (destructively: they keep
-        // no hidden head), so comping still works after a left trim instead
-        // of every take being discarded. The active take mirrors the clip.
-        let new_length = end.saturating_sub(next).max(1);
-        for take in &mut self.takes {
-            take.notes = shift_take_notes(&take.notes, take_shift, new_length);
-            take.control_events = shift_take_controls(&take.control_events, take_shift, new_length);
-        }
-        if let Some(active) = self.takes.get_mut(self.active_take) {
-            active.notes = self.notes.clone();
-            active.control_events = self.control_events.clone();
+        if offset == 0 {
+            self.trimmed_takes.clear();
         }
         self.offset_ticks = offset;
         self.start_tick = next;
@@ -1063,41 +1037,86 @@ pub struct WarpMarker {
     pub offset_ticks: u64,
 }
 
-/// Take notes after the clip's left edge moved by `shift` ticks (positive =
-/// trimmed inward), clipped to `[0, length)` of the new clip.
-fn shift_take_notes(notes: &[MidiNote], shift: i128, length: u64) -> Vec<MidiNote> {
-    notes
-        .iter()
-        .filter_map(|note| {
-            let start = i128::from(note.start_tick) - shift;
-            let end = start + i128::from(note.duration_ticks);
-            let from = start.max(0);
-            let to = end.min(i128::from(length));
-            (from < to).then(|| MidiNote {
-                start_tick: u64::try_from(from).unwrap_or(0),
-                duration_ticks: u64::try_from(to - from).unwrap_or(0),
-                ..*note
-            })
-        })
-        .collect()
+/// One edge move, applied independently to the active and alternate takes.
+/// Visible events are local to the new edge. Hidden events remain source-relative.
+#[derive(Clone, Copy)]
+struct MidiTrim {
+    old_offset: u64,
+    offset: u64,
+    leading_silence: u64,
 }
 
-/// Take controller points after the clip's left edge moved by `shift`.
-fn shift_take_controls(
-    points: &[MidiControlPoint],
-    shift: i128,
-    length: u64,
-) -> Vec<MidiControlPoint> {
-    points
-        .iter()
-        .filter_map(|point| {
-            let tick = i128::from(point.tick) - shift;
-            (tick >= 0 && tick < i128::from(length)).then(|| MidiControlPoint {
-                tick: u64::try_from(tick).unwrap_or(0),
-                ..*point
-            })
-        })
-        .collect()
+impl MidiTrim {
+    fn notes(self, visible: &mut Vec<MidiNote>, hidden: &mut Vec<MidiNote>) {
+        let Self {
+            old_offset,
+            offset,
+            leading_silence,
+        } = self;
+        let mut source = std::mem::take(hidden);
+        // Look up only the hidden halves by ID. Repeatedly searching all
+        // visible notes here would make dense multi-take edge drags quadratic.
+        let mut heads = std::collections::HashMap::with_capacity(source.len());
+        for (index, note) in source.iter_mut().enumerate() {
+            note.start_tick = note.start_tick.saturating_add(leading_silence);
+            heads.insert(note.id, index);
+        }
+        for mut note in visible.drain(..) {
+            note.start_tick = note
+                .start_tick
+                .saturating_add(old_offset)
+                .saturating_add(leading_silence);
+            if let Some(index) = heads.remove(&note.id) {
+                let prefix = &mut source[index];
+                if prefix.end_tick() == note.start_tick {
+                    prefix.duration_ticks =
+                        prefix.duration_ticks.saturating_add(note.duration_ticks);
+                    prefix.pitch = note.pitch;
+                    prefix.velocity = note.velocity;
+                    prefix.channel = note.channel;
+                } else {
+                    // A moved attack is no longer attached to its old head.
+                    *prefix = note;
+                }
+            } else {
+                source.push(note);
+            }
+        }
+        for note in source {
+            let note_end = note.end_tick();
+            if note.start_tick < offset {
+                hidden.push(MidiNote {
+                    duration_ticks: note_end.min(offset) - note.start_tick,
+                    ..note
+                });
+            }
+            if note_end > offset {
+                visible.push(MidiNote {
+                    start_tick: note.start_tick.saturating_sub(offset),
+                    duration_ticks: note_end - note.start_tick.max(offset),
+                    ..note
+                });
+            }
+        }
+    }
+
+    fn controls(self, visible: &mut Vec<MidiControlPoint>, hidden: &mut Vec<MidiControlPoint>) {
+        let mut source = std::mem::take(hidden);
+        source.extend(visible.drain(..).map(|mut point| {
+            point.tick = point.tick.saturating_add(self.old_offset);
+            point
+        }));
+        for mut point in source {
+            point.tick = point.tick.saturating_add(self.leading_silence);
+            if point.tick < self.offset {
+                hidden.push(point);
+            } else {
+                point.tick -= self.offset;
+                visible.push(point);
+            }
+        }
+        visible.sort_by_key(|p| (p.tick, p.kind.order_key(), p.channel));
+    }
 }
 
 /// `clip`'s warp markers whose song tick lies strictly inside `(from, to)`,

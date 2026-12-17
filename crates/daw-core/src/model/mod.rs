@@ -276,10 +276,14 @@ impl Project {
                 for note in clip.notes.iter().chain(&clip.trimmed_notes) {
                     max_id = max_id.max(note.id);
                 }
-                for point in &clip.control_events {
+                for point in clip
+                    .control_events
+                    .iter()
+                    .chain(&clip.trimmed_control_events)
+                {
                     max_id = max_id.max(point.id);
                 }
-                for take in &clip.takes {
+                for take in clip.takes.iter().chain(&clip.trimmed_takes) {
                     for note in &take.notes {
                         max_id = max_id.max(note.id);
                     }
@@ -454,6 +458,8 @@ impl Project {
         let clip = Clip {
             pattern: None,
             trimmed_notes: Vec::new(),
+            trimmed_control_events: Vec::new(),
+            trimmed_takes: Vec::new(),
             offset_ticks: 0,
             id: clip_id,
             name: "4-Bar Synth Groove".to_owned(),

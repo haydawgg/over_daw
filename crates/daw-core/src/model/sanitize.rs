@@ -258,10 +258,14 @@ impl Project {
                 for note in clip.notes.iter().chain(&clip.trimmed_notes) {
                     max_id = max_id.max(note.id);
                 }
-                for point in &clip.control_events {
+                for point in clip
+                    .control_events
+                    .iter()
+                    .chain(&clip.trimmed_control_events)
+                {
                     max_id = max_id.max(point.id);
                 }
-                for take in &clip.takes {
+                for take in clip.takes.iter().chain(&clip.trimmed_takes) {
                     for note in &take.notes {
                         max_id = max_id.max(note.id);
                     }
@@ -1098,22 +1102,16 @@ fn repair_control_points(points: &mut Vec<MidiControlPoint>, ids: &mut IdRepaire
     points.sort_by_key(|point| (point.tick, point.kind.order_key(), point.channel));
 }
 
-fn repair_midi_clip(clip: &mut Clip, ids: &mut IdRepairer) {
-    ids.repair(&mut clip.id);
-    clip.length_ticks = clip.length_ticks.max(1);
-    if clip.color.is_some_and(|c| c >= TRACK_COLOR_COUNT) {
-        clip.color = None;
-    }
-    clip.loop_length_ticks = clip.loop_length_ticks.filter(|&cycle| cycle > 0);
+fn repair_notes(visible: &mut [MidiNote], hidden: &mut [MidiNote], ids: &mut IdRepairer) {
     // Trimmed-note halves share their visible note's ID: follow its repair.
     let mut repaired = std::collections::HashMap::new();
-    for note in &mut clip.notes {
+    for note in visible {
         let old = note.id;
         ids.repair(&mut note.id);
         repaired.insert(old, note.id);
         clamp_note(note);
     }
-    for note in &mut clip.trimmed_notes {
+    for note in hidden {
         if let Some(id) = repaired.remove(&note.id) {
             note.id = id;
         } else {
@@ -1121,6 +1119,17 @@ fn repair_midi_clip(clip: &mut Clip, ids: &mut IdRepairer) {
         }
         clamp_note(note);
     }
+}
+
+fn repair_midi_clip(clip: &mut Clip, ids: &mut IdRepairer) {
+    ids.repair(&mut clip.id);
+    clip.length_ticks = clip.length_ticks.max(1);
+    if clip.color.is_some_and(|c| c >= TRACK_COLOR_COUNT) {
+        clip.color = None;
+    }
+    clip.loop_length_ticks = clip.loop_length_ticks.filter(|&cycle| cycle > 0);
+    repair_notes(&mut clip.notes, &mut clip.trimmed_notes, ids);
+    repair_control_points(&mut clip.trimmed_control_events, ids);
     repair_control_points(&mut clip.control_events, ids);
     // The active take is a mirror of the clip's own notes and
     // controls and shares their IDs by design; it is
@@ -1129,13 +1138,19 @@ fn repair_midi_clip(clip: &mut Clip, ids: &mut IdRepairer) {
     // valid take clip as corrupt and dirty it on each open).
     clip.active_take = clip.active_take.min(clip.takes.len().saturating_sub(1));
     let active = clip.active_take;
+    clip.trimmed_takes.truncate(clip.takes.len());
+    if let Some(prefix) = clip.trimmed_takes.get_mut(active) {
+        *prefix = MidiTake::default();
+    }
     for (take_idx, take) in clip.takes.iter_mut().enumerate() {
         if take_idx == active {
             continue;
         }
-        for note in &mut take.notes {
-            ids.repair(&mut note.id);
-            clamp_note(note);
+        if let Some(prefix) = clip.trimmed_takes.get_mut(take_idx) {
+            repair_notes(&mut take.notes, &mut prefix.notes, ids);
+            repair_control_points(&mut prefix.control_events, ids);
+        } else {
+            repair_notes(&mut take.notes, &mut [], ids);
         }
         repair_control_points(&mut take.control_events, ids);
     }
