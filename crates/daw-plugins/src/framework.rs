@@ -214,6 +214,8 @@ pub trait Kernel: Send + Sized + 'static {
     /// CC 121 when the host resets all controllers / notes (so kernels
     /// with internal pedal state, e.g. GmPlayer, can clear it).
     fn control_change(&mut self, _cc: u8, _value: u8) {}
+    /// Patch selection for instruments with a MIDI program table.
+    fn program_change(&mut self, _program: u8) {}
     /// Copies the current effective parameter values into kernel-local
     /// state. Called before the event loop and after every parameter
     /// event, so events handled at sample 0 (and freshly loaded presets)
@@ -414,7 +416,7 @@ pub struct BuiltinProcessor<'a, K> {
     /// Sustain pedal (CC 64) state: while `damper` is down, note-offs are
     /// latched into `sustained` instead of reaching the kernel.
     damper: bool,
-    sustained: [bool; 128],
+    sustained: Sustained,
     params: [f32; MAX_PARAMS],
     /// Non-destructive host modulation offsets (PARAM_MOD), indexed like params.
     mod_offsets: [f32; MAX_PARAMS],
@@ -766,7 +768,7 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
             host_tail,
             reported_tail: 0,
             damper: false,
-            sustained: [false; 128],
+            sustained: [None; 128],
             params: [0.0; MAX_PARAMS],
             mod_offsets: [0.0; MAX_PARAMS],
             effective_params: [0.0; MAX_PARAMS],
@@ -966,7 +968,7 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
     fn reset(&mut self) {
         self.mod_offsets.fill(0.0);
         self.damper = false;
-        self.sustained.fill(false);
+        self.sustained.fill(None);
         self.kernel.reset();
     }
 }
@@ -1006,38 +1008,80 @@ fn compute_effective<K: Kernel>(
     }
 }
 
-/// Note-off through the sustain pedal: while the damper is down the key
-/// is latched in `sustained` and released when the pedal comes up.
+/// One deferred note-off per voice, not per pitch. This exceeds the
+/// polyphony of our ID-aware kernels and never grows in the callback.
+type Sustained = [Option<(u8, Option<u32>)>; 128];
+
 fn dispatch_note_off<K: Kernel>(
     kernel: &mut K,
     damper: &mut bool,
-    sustained: &mut [bool; 128],
+    sustained: &mut Sustained,
     key: u8,
     note_id: Option<u32>,
 ) {
     let key = key.min(127);
     if *damper && !kernel.handles_sustain() {
-        // The latch is per key; when the pedal lifts, every voice on the
-        // key is released. This preserves overlap until the pedal-up.
-        sustained[usize::from(key)] = true;
-    } else {
-        kernel.note_off_with_id(key, note_id);
+        let release = Some((key, note_id));
+        if sustained.contains(&release) {
+            return;
+        }
+        if let Some(slot) = sustained.iter_mut().find(|s| s.is_none()) {
+            *slot = release;
+            return;
+        }
+        // A long pedal run may have accumulated IDs of stolen voices.
+        // Release now rather than lose an off when no slot is free.
     }
+    kernel.note_off_with_id(key, note_id);
 }
 
-/// Releases every pedal-latched key (pedal up transition).
-fn release_sustained<K: Kernel>(kernel: &mut K, sustained: &mut [bool; 128]) {
-    for (key, latched) in sustained.iter_mut().enumerate() {
-        if *latched {
-            *latched = false;
-            kernel.note_off_with_id(key as u8, None);
+fn dispatch_note_on<K: Kernel>(
+    kernel: &mut K,
+    damper: bool,
+    sustained: &mut Sustained,
+    key: u8,
+    velocity: f32,
+    note_id: Option<u32>,
+) {
+    if damper && !kernel.handles_sustain() {
+        for slot in sustained.iter_mut() {
+            if *slot == Some((key, note_id)) {
+                // A real retrigger of the same ID replaces its pending off.
+                *slot = None;
+            } else if *slot == Some((key, None)) {
+                // A wildcard release must never cut a newer identified voice.
+                kernel.note_off_with_id(key, None);
+                *slot = None;
+            }
+        }
+    }
+    kernel.note_on_with_id(key, velocity, note_id);
+}
+
+fn release_sustained<K: Kernel>(kernel: &mut K, sustained: &mut Sustained) {
+    for slot in sustained {
+        if let Some((key, id)) = slot.take() {
+            kernel.note_off_with_id(key, id);
         }
     }
 }
 
-fn clear_pedal(damper: &mut bool, sustained: &mut [bool; 128]) {
+fn clear_pedal(damper: &mut bool, sustained: &mut Sustained) {
     *damper = false;
-    sustained.fill(false);
+    sustained.fill(None);
+}
+
+fn dispatch_choke<K: Kernel>(
+    kernel: &mut K,
+    effective_params: &[f32],
+    damper: &mut bool,
+    sustained: &mut Sustained,
+) {
+    clear_pedal(damper, sustained);
+    kernel.choke();
+    // A choke can invalidate the cached patch. Restore the host parameters
+    // before any same-sample chased program, controller or note events.
+    kernel.sync_params(effective_params);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1048,7 +1092,7 @@ fn handle_event<K: Kernel>(
     mod_offsets: &mut [f32; MAX_PARAMS],
     effective_params: &mut [f32; MAX_PARAMS],
     damper: &mut bool,
-    sustained: &mut [bool; 128],
+    sustained: &mut Sustained,
     event: &UnknownEvent,
 ) {
     {
@@ -1061,9 +1105,14 @@ fn handle_event<K: Kernel>(
                         Match::All => None,
                     };
                     if note.velocity() > 0.0 {
-                        // A re-struck key is no longer pedal-latched.
-                        sustained[usize::from(key)] = false;
-                        kernel.note_on_with_id(key, note.velocity() as f32, note_id);
+                        dispatch_note_on(
+                            kernel,
+                            *damper,
+                            sustained,
+                            key,
+                            note.velocity() as f32,
+                            note_id,
+                        );
                     } else {
                         dispatch_note_off(kernel, damper, sustained, key, note_id);
                     }
@@ -1090,8 +1139,7 @@ fn handle_event<K: Kernel>(
                 }
             }
             Some(CoreEventSpace::NoteChoke(_)) => {
-                clear_pedal(damper, sustained);
-                kernel.choke();
+                dispatch_choke(kernel, effective_params, damper, sustained);
             }
             Some(CoreEventSpace::ParamValue(_)) => {
                 apply_param_events(shared, [event], &K::INFO, Some(params));
@@ -1115,10 +1163,17 @@ fn handle_event<K: Kernel>(
                 match status & 0xF0 {
                     0x90 if data2 > 0 => {
                         let key = data1 & 0x7F;
-                        sustained[usize::from(key)] = false;
-                        kernel.note_on_with_id(key, f32::from(data2) / 127.0, None);
+                        dispatch_note_on(
+                            kernel,
+                            *damper,
+                            sustained,
+                            key,
+                            f32::from(data2) / 127.0,
+                            None,
+                        );
                     }
                     0x80 | 0x90 => dispatch_note_off(kernel, damper, sustained, data1 & 0x7F, None),
+                    0xC0 => kernel.program_change(data1 & 0x7f),
                     0xE0 => {
                         let bend = (i32::from(data2 & 0x7F) << 7 | i32::from(data1 & 0x7F)) - 8192;
                         kernel.pitch_bend(bend as f32 / 8192.0 * PITCH_BEND_RANGE);
@@ -1144,17 +1199,16 @@ fn handle_event<K: Kernel>(
                         kernel.pitch_bend(0.0);
                     }
                     0xB0 if data1 == 120 => {
-                        clear_pedal(damper, sustained);
-                        kernel.choke();
+                        dispatch_choke(kernel, effective_params, damper, sustained);
                     }
                     0xB0 if data1 == 123 => {
                         clear_pedal(damper, sustained);
                         kernel.control_change(121, 0);
                         (0..128).for_each(|key| kernel.note_off_with_id(key, None));
                     }
-                    0xB0 if matches!(data1, 1 | 7 | 10 | 11) => {
-                        // Standard performance controllers (mod wheel,
-                        // volume, pan, expression): forward to the kernel
+                    0xB0 if matches!(data1, 0 | 1 | 7 | 10 | 11 | 32) => {
+                        // Bank select and standard performance controllers
+                        // (mod, volume, pan, expression): forward to the kernel
                         // instead of dropping them on the floor.
                         kernel.control_change(data1, data2 & 0x7F);
                     }
@@ -1279,6 +1333,109 @@ mod tests {
     }
 
     #[test]
+    fn gm_program_chased_after_a_choke_survives_the_next_render() {
+        use crate::gm_player::GmPlayer;
+        use clack_plugin::events::{Event, event_types::MidiEvent};
+        let render = |preset: f32, program: Option<u8>| {
+            let mut player = GmPlayer::new(48_000.0, 256);
+            player.load_extra(&[]);
+            let shared = SharedParams::new(GmPlayer::INFO.params);
+            let mut params = [0.0; MAX_PARAMS];
+            params[0] = preset;
+            let mut effective = params;
+            player.sync_params(&effective);
+            let mut left = [0.; 256];
+            let mut right = [0.; 256];
+            assert_no_alloc::assert_no_alloc(|| {
+                for data in std::iter::once([0xb0, 120, 0]).chain(program.map(|p| [0xc0, p, 0])) {
+                    handle_event(
+                        &mut player,
+                        &shared,
+                        &mut params,
+                        &mut [0.; MAX_PARAMS],
+                        &mut effective,
+                        &mut false,
+                        &mut [None; 128],
+                        MidiEvent::new(0, 0, data).as_unknown(),
+                    );
+                }
+                player.render(&params, &mut left, &mut right);
+                player.note_on(60, 0.8);
+                player.render(&params, &mut left, &mut right);
+            });
+            left
+        };
+        // With a local GM SoundFont this compares actual audio; without one
+        // both paths still exercise the allocation-free event dispatcher.
+        let reference = render(40., None);
+        let changed = render(0., Some(40));
+        assert!(
+            changed == reference,
+            "the stale host patch overrode the MIDI program"
+        );
+    }
+
+    #[test]
+    fn pedal_up_releases_only_the_older_fm_key_after_an_id_restrike() {
+        use crate::keys::FmKeys;
+        use clack_plugin::events::{
+            Event, Pckn,
+            event_types::{MidiEvent, NoteOffEvent, NoteOnEvent},
+        };
+        let mut keys = FmKeys::new(48_000.0, 512);
+        let shared = SharedParams::new(FmKeys::INFO.params);
+        let mut damper = false;
+        let mut sustained = [None; 128];
+        let mut params = [0.0; MAX_PARAMS];
+        for (p, s) in params.iter_mut().zip(FmKeys::INFO.params) {
+            *p = s.default as f32;
+        }
+        let mut left = [0.0; 512];
+        let mut right = [0.0; 512];
+        let pckn = |id: u32| Pckn::new(0_u16, 0_u16, 60_u16, id);
+        let mut event_params = params;
+        let mut send = |keys: &mut FmKeys, event: &UnknownEvent| {
+            assert_no_alloc::assert_no_alloc(|| {
+                handle_event(
+                    keys,
+                    &shared,
+                    &mut event_params,
+                    &mut [0.0; MAX_PARAMS],
+                    &mut [0.0; MAX_PARAMS],
+                    &mut damper,
+                    &mut sustained,
+                    event,
+                )
+            });
+        };
+        send(
+            &mut keys,
+            MidiEvent::new(0, 0, [0xb0, 64, 127]).as_unknown(),
+        );
+        send(&mut keys, NoteOnEvent::new(0, pckn(17), 0.8).as_unknown());
+        keys.render(&params, &mut left, &mut right);
+        send(&mut keys, NoteOffEvent::new(0, pckn(17), 0.0).as_unknown());
+        send(&mut keys, NoteOnEvent::new(0, pckn(18), 0.8).as_unknown());
+        send(&mut keys, MidiEvent::new(0, 0, [0xb0, 64, 0]).as_unknown());
+        let mut peak = |keys: &mut FmKeys| {
+            for _ in 0..150 {
+                left.fill(0.0);
+                right.fill(0.0);
+                keys.render(&params, &mut left, &mut right);
+            }
+            left.iter()
+                .chain(&right)
+                .fold(0.0_f32, |p, s| p.max(s.abs()))
+        };
+        assert!(peak(&mut keys) > 0.001, "the newer key is still down");
+        send(&mut keys, NoteOffEvent::new(0, pckn(18), 0.0).as_unknown());
+        assert!(
+            peak(&mut keys) < 0.0001,
+            "pedal-up lost the older ID and left it sounding"
+        );
+    }
+
+    #[test]
     fn sustain_pedal_holds_fm_keys_until_pedal_up() {
         use crate::keys::FmKeys;
 
@@ -1289,7 +1446,7 @@ mod tests {
             .collect();
         let mut keys = FmKeys::new(48_000.0, 512);
         let mut damper = false;
-        let mut sustained = [false; 128];
+        let mut sustained = [None; 128];
         let mut left = vec![0.0_f32; 512];
         let mut right = vec![0.0_f32; 512];
         let render_peak = |keys: &mut FmKeys, left: &mut [f32], right: &mut [f32]| {
@@ -1308,7 +1465,7 @@ mod tests {
         // CC 64 down (127): the note-off latches instead of releasing.
         damper = true;
         dispatch_note_off(&mut keys, &mut damper, &mut sustained, 60, None);
-        assert!(sustained[60]);
+        assert!(sustained.contains(&Some((60, None))));
         assert!(
             render_peak(&mut keys, &mut left, &mut right) > 0.01,
             "held by the pedal"
@@ -1318,7 +1475,7 @@ mod tests {
         damper = false;
         assert!(!damper);
         release_sustained(&mut keys, &mut sustained);
-        assert!(!sustained[60]);
+        assert!(sustained.iter().all(Option::is_none));
         for _ in 0..200 {
             render_peak(&mut keys, &mut left, &mut right);
         }

@@ -494,17 +494,11 @@ impl PianoRollView {
         let Some(mut kind) = lane.kind() else {
             return;
         };
-        let isolate = self.follow_note_channel
-            || lane == ControllerLane::KeyPressure
-            || project
-                .track(track_id)
-                .is_some_and(|t| t.patch.mpe.members > 0);
+        let isolate =
+            self.follows_channel(project, track_id) || lane == ControllerLane::KeyPressure;
         let mut channel = None;
         if isolate {
-            let note = project
-                .clip(track_id, clip_id)
-                .and_then(|c| c.notes.iter().find(|n| self.selected_notes.contains(&n.id)));
-            let Some(note) = note else {
+            let Some(note) = self.expression_note(project, track_id, clip_id) else {
                 ui.painter_at(lane_rect).text(
                     lane_rect.center(),
                     egui::Align2::CENTER_CENTER,

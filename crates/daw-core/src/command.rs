@@ -195,6 +195,7 @@ impl ControlChaseIndex {
                 MidiControlKind::PitchBend => 128,
                 MidiControlKind::ChannelPressure => 129,
                 MidiControlKind::PolyPressure(pitch) => 130 + u16::from(pitch.min(127)),
+                MidiControlKind::ProgramChange => 258,
             };
             (ev.track_id, kind, ev.channel)
         };
