@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{DawApp, empty_project, first_selected_clip};
 
+mod mix_version;
+
 const AUDIO_EXTENSIONS: &[&str] = &["wav", "flac", "mp3", "ogg"];
 
 #[derive(Debug)]
@@ -242,6 +244,7 @@ pub(crate) struct ExportDialog {
 pub(crate) enum ExportState {
     #[default]
     Idle,
+    FindingVersion(Receiver<std::io::Result<PathBuf>>),
     Rendering(Receiver<Result<ExportSummary, ExportError>>),
     Finished(Result<ExportSummary, ExportError>),
 }
@@ -454,7 +457,22 @@ impl ExportDialog {
                             "File"
                         },
                     );
-                    ui.add(egui::Label::new(egui::RichText::new(&full).monospace()).truncate())
+                    // In a deep folder, keep the new version number visible
+                    // rather than cutting off the filename at the right edge.
+                    let font = egui::TextStyle::Monospace.resolve(ui.style());
+                    let text = if self.mode == ExportMode::MasterMix
+                        && ui
+                            .painter()
+                            .layout_no_wrap(full.clone(), font, egui::Color32::PLACEHOLDER)
+                            .size()
+                            .x
+                            > ui.available_width()
+                    {
+                        format!("…{}{}", std::path::MAIN_SEPARATOR, media_name(path))
+                    } else {
+                        full.clone()
+                    };
+                    ui.add(egui::Label::new(egui::RichText::new(text).monospace()).truncate())
                         .on_hover_text(full);
                 });
             } else {
@@ -482,7 +500,13 @@ impl ExportDialog {
             if !self.existing_mix {
                 return false;
             }
+            let mut version = false;
             ui.horizontal(|ui| {
+                version = ui.add(
+                    crate::theme::Button::new("Use next version")
+                        .small()
+                        .tooltip("Choose a free numbered filename in this folder. Review it before exporting."),
+                ).clicked();
                 ui.checkbox(&mut self.overwrite_mix, "Replace existing file");
                 if complete {
                     return;
@@ -491,6 +515,9 @@ impl ExportDialog {
                 ui.add(egui::Label::new(egui::RichText::new(&note).color(warn)).truncate())
                     .on_hover_text(path.display().to_string());
             });
+            if version {
+                self.find_mix_version(ui.ctx().clone());
+            }
             return !self.overwrite_mix;
         }
         let existing = existing_stems(&items);
@@ -2439,6 +2466,7 @@ impl DawApp {
         use crate::theme::{self, Button, OnStyle, role};
         let picker_open = self.files.active_picker.is_some() || self.files.picker.is_some();
         let export = &mut self.files.export;
+        export.poll_mix_version();
         if !export.open {
             return;
         }
@@ -2446,7 +2474,8 @@ impl DawApp {
         let mut start = None;
         let mut show_folder = false;
         let running = export.is_running();
-        let waiting = picker_open || export.start_after_pick;
+        let finding_version = matches!(export.state, ExportState::FindingVersion(_));
+        let waiting = picker_open || export.start_after_pick || finding_version;
         let height = (ctx.content_rect().height() - 28.).clamp(210., 620.);
         egui::Window::new("Export Audio")
             .id(crate::modal_focus::Window::Export.id())
@@ -2781,6 +2810,13 @@ impl DawApp {
                     export.draw_progress(ui);
                     return;
                 }
+                if finding_version {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Finding the next available version…");
+                    });
+                    return;
+                }
 
                 ui.add_enabled_ui(!waiting, |ui| {
                     let format = export.config.effective_format();
@@ -2886,6 +2922,7 @@ impl DawApp {
             });
         export.open = open;
         if !open {
+            export.poll_mix_version();
             export.ffmpeg_available = None;
             export.start_after_pick = false;
             export.approved_stems = None;
@@ -4091,6 +4128,57 @@ mod tests {
     }
 
     #[test]
+    fn export_next_version_keeps_settings_and_protects_a_late_arrival() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir
+            .path()
+            .join("Working bounces for the album with a deliberately long folder name");
+        std::fs::create_dir(&folder).unwrap();
+        let mix = folder.join("Song.wav");
+        let second = folder.join("Song v2.wav");
+        let third = folder.join("Song v3.wav");
+        std::fs::write(&mix, b"original").unwrap();
+        std::fs::write(&second, b"previous").unwrap();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut app = DawApp::new();
+        app.run_command(crate::CommandId::ExportAudio, &ctx, 0.);
+        app.files.export.choose_preset(ExportPreset::Wav);
+        app.files.export.config.range = ExportRange::LoopRegion;
+        app.files.export.metadata.artist = "The Session".into();
+        let settings = app.files.export.config;
+        export_control(&mut app, &ctx, "Choose destination…", true);
+        export_picker_result(&mut app, &ctx, Some(mix.clone()));
+        assert!(app.files.export.overwrite_mix);
+        export_control(&mut app, &ctx, "Use next version", true);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.files.export.destination.as_ref() != Some(&third) {
+            assert!(std::time::Instant::now() < deadline, "no new filename");
+            app.files.export.poll_mix_version();
+            std::thread::yield_now();
+        }
+        let visible_name = format!("…{}Song v3.wav", std::path::MAIN_SEPARATOR);
+        export_control(&mut app, &ctx, &visible_name, false);
+        let export = &app.files.export;
+        assert!(!export.overwrite_mix && !export.existing_mix);
+        assert!(!export.is_running() && !app.files.modal_open() && !third.exists());
+        assert_eq!(export.config, settings);
+        assert_eq!(export.metadata.artist, "The Session");
+
+        std::fs::write(&third, b"late").unwrap();
+        export_control(&mut app, &ctx, "Export", true);
+        assert!(matches!(
+            app.files.export.state,
+            ExportState::Finished(Err(ExportError::DestinationExists))
+        ));
+        export_control(&mut app, &ctx, "Use next version", false);
+        assert_eq!(std::fs::read(mix).unwrap(), b"original");
+        assert_eq!(std::fs::read(second).unwrap(), b"previous");
+        assert_eq!(std::fs::read(third).unwrap(), b"late");
+    }
+
+    #[test]
     fn export_suffix_collision_can_choose_another_file_or_approve_once() {
         let dir = tempfile::tempdir().unwrap();
         let mix = dir.path().join("mix.wav");
@@ -4346,7 +4434,9 @@ mod tests {
                 .any(|(_, n)| n.label() == Some("Export…") && n.is_disabled())
         );
         app.files.export.start_after_pick = false;
-        let destination = std::env::temp_dir().join("Mixes").join("Demo.wav");
+        // This frame only displays a destination; use a CI-independent path
+        // that fits the label. The next-version test covers long paths.
+        let destination = PathBuf::from("Mixes").join("Demo.wav");
         app.files.export.destination = Some(destination.clone());
         let nodes = draw(&mut app);
         assert!(
