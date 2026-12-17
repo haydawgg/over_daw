@@ -1077,6 +1077,7 @@ impl DawApp {
         self.timeline.reset_project_state();
         self.studio.last_takes.clear();
         self.mixer = Default::default();
+        self.submix_prompt = None;
         self.doc.path = path;
         self.doc.saved = (!dirty).then(|| self.project.clone());
         self.doc.dirty = dirty;

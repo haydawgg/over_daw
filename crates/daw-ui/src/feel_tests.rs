@@ -3,6 +3,7 @@
 //! console sideways.
 
 mod keyboard_focus;
+mod submix;
 mod take_compare;
 
 use eframe::egui;

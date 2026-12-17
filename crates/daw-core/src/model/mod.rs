@@ -23,6 +23,7 @@ mod persistence;
 mod production;
 pub use production::*;
 mod routing;
+pub use routing::{SubmixError, SubmixOutput};
 mod sanitize;
 mod sections;
 pub use sections::SongSection;

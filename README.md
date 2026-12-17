@@ -97,6 +97,16 @@ Click the song overview in the transport to seek or drag the outlined
 window to scroll without changing playback. Use the View menu for the
 full-width overview when space is tight.
 
+## Mixing several channels together
+
+In **Mixer → Create Submix…**, pick at least two channels with the same
+output, name the bus, then choose **Create Submix**. You can also find
+the action in command search. The new fader starts at 0 dB and feeds the
+original output, whether that's Master, another bus or a direct hardware
+pair. Individual faders, inserts, sends and automation stay in place.
+The mixer reveals the new fader, and **Undo** restores the prior routes
+and removes the bus together. Stop playback or recording before creating it.
+
 ## Mixing one return at a time
 
 In **Mixer**, choose **Sends on Faders** and pick a return. Each fader now
