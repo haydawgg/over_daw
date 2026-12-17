@@ -3500,3 +3500,56 @@ fn recording_stops_and_keeps_the_take_when_unwritten_audio_passes_the_limit() {
     let clips = &app.project.track(track_id).unwrap().audio_clips;
     assert_eq!(clips.len(), 1, "the captured audio is kept");
 }
+
+#[test]
+fn parked_finalizer_handoff_retains_written_prefix_and_unsent_tail() {
+    for (publish, fail_after_queue) in [(true, false), (false, false), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = DawApp::new();
+        app.doc.path = Some(dir.path().join("mix.json"));
+        let mut take = AudioTake {
+            sample_rate: 48_000,
+            journal: Some(TakeJournal::start(dir.path(), "Guitar", 48000).unwrap()),
+            ..Default::default()
+        };
+        if fail_after_queue {
+            take.journal.as_ref().unwrap().fail_writes_at(100);
+        }
+        take.append_interleaved(&vec![0.25; 4800 * 2]);
+        let _ = take.sync_journal();
+        assert!(take.samples.is_empty());
+        take.append_interleaved(&vec![0.75; 1200 * 2]);
+        assert_eq!(take.captured_frames(), 6000);
+        let stopped = StoppedTake {
+            track_id: app.project.tracks[0].id,
+            audio: take,
+            pass_frames: Vec::new(),
+            destination: None,
+        };
+        let settings = FinalizeSettings {
+            start_tick: 0,
+            offset_ms: 0.0,
+            loop_span: None,
+            input_counters: None,
+            project_path: None,
+            max_frames: None,
+        };
+        let result = finalize_take(stopped, &settings, publish).unwrap();
+        app.recording.unsaved_takes.push(result.take);
+        let saved = dir.path().join("saved.wav");
+        for _ in 0..200 {
+            if app.commit_unsaved_take_to(&saved, false, 0.0) {
+                break;
+            }
+            assert!(!saved.exists());
+            assert_eq!(app.recording.unsaved_takes.len(), 1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.recording.unsaved_takes.is_empty());
+        let frames = hound::WavReader::open(&saved).unwrap().duration();
+        assert_eq!(frames, 6000);
+        let samples = read_parked_take(&saved).unwrap();
+        assert_eq!(samples[..4800 * 2], vec![0.25; 4800 * 2]);
+        assert_eq!(samples[4800 * 2..], vec![0.75; 1200 * 2]);
+    }
+}

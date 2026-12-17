@@ -395,6 +395,13 @@ fn apply_drained_raw(
 /// tests and for the rare case where the journal could not be started.
 pub(super) enum ParkedSamples {
     Memory(Vec<f32>),
+    /// A detached or failed journal must keep both its ordered parts
+    /// and its unsent samples. Never adopt a prefix as a whole take.
+    Pending {
+        tail: Vec<f32>,
+        expected: usize,
+        offset_ms: f32,
+    },
     /// On-disk take plus the record offset still to apply when it is read
     /// back (`0.0` when the parked file already has the offset applied).
     File {
@@ -444,7 +451,9 @@ impl ParkedSamples {
     #[cfg(test)]
     pub(super) fn resident_bytes(&self) -> usize {
         match self {
-            Self::Memory(samples) => samples.len() * size_of::<f32>(),
+            Self::Memory(samples) | Self::Pending { tail: samples, .. } => {
+                samples.len() * size_of::<f32>()
+            }
             Self::File { .. } => 0,
         }
     }
