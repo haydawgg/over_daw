@@ -3907,3 +3907,5 @@ fn audio_passes_survive_a_missed_ui_poll_and_reload() {
         assert_eq!(clip.takes[1].offset_secs, 0.5);
     }
 }
+
+mod deferred_save;
