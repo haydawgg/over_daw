@@ -186,12 +186,68 @@ pub(crate) struct FinishedJournal {
     /// Leases for every part (shared with the writer): dropping this
     /// finished journal is what unlocks the parts for recovery.
     _leases: Arc<std::sync::Mutex<Vec<Arc<JournalLease>>>>,
+    // A timeout or unavailable finalizer must not join on the UI thread.
+    // Keep the writer's final part list and any I/O salvage until retry.
+    deferred: Option<(Arc<Shared>, Option<std::thread::JoinHandle<()>>)>,
 }
 
 impl FinishedJournal {
+    /// Before checking destination collisions, learn about parts rolled
+    /// after parking. Never read an unsealed part or wait for a stalled disk.
+    pub(crate) fn poll_sealed(&mut self) -> bool {
+        let Some((shared, writer)) = &self.deferred else {
+            return true;
+        };
+        if writer.as_ref().is_some_and(|writer| !writer.is_finished()) {
+            return false;
+        }
+        self.parts = shared
+            .parts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        true
+    }
+
+    /// The three regions are disjoint: patched WAV, failed writer queue,
+    /// then UI backlog. Borrow them so a failed retry consumes nothing.
+    pub(crate) fn restore_parked(&mut self, tail: &[f32], expected: usize) -> Option<Vec<f32>> {
+        if !self.poll_sealed() {
+            return None;
+        }
+        let (prefix, salvage) = match &self.deferred {
+            Some((shared, _)) => (
+                usize::try_from(shared.patched.load(Ordering::Acquire)).ok()?,
+                Some(
+                    shared
+                        .salvage
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                ),
+            ),
+            None => (usize::try_from(self.file_prefix_samples?).ok()?, None),
+        };
+        let salvage = salvage.as_deref().map_or(&[][..], Vec::as_slice);
+        if prefix.checked_add(salvage.len())?.checked_add(tail.len())? != expected {
+            return None;
+        }
+        let mut samples = read_journal_prefix(&self.parts, prefix).ok()?;
+        samples.extend_from_slice(salvage);
+        samples.extend_from_slice(tail);
+        Some(samples)
+    }
+
     /// Only after permanent publication or explicit discard. If removal
     /// fails, the journal stays available to recovery.
-    pub(crate) fn remove(self) {
+    pub(crate) fn remove(mut self) {
+        if let Some((shared, _)) = &self.deferred {
+            shared.close.store(CLOSE_DELETE, Ordering::Release);
+            self.parts = shared
+                .parts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+        }
         for part in &self.parts {
             let _ = std::fs::remove_file(part);
         }
@@ -892,10 +948,10 @@ impl TakeJournal {
                  the take was parked and the writer was detached"
                     .to_owned()
             });
-            // Detach: the writer keeps finishing the journal (CLOSE_KEEP)
-            // in the background; dropping the handle never blocks.
-            drop(self.writer.take());
+            // The writer finishes in the background; retry checks the handle
+            // without joining, so a stalled writer never blocks the UI.
             return FinishedJournal {
+                deferred: Some((Arc::clone(&self.shared), self.writer.take())),
                 path: self.path.clone(),
                 parts: self.parts_snapshot(),
                 durable_samples: self.shared.durable.load(Ordering::Acquire),
@@ -921,8 +977,8 @@ impl TakeJournal {
                      the take was parked and the writer was detached"
                         .to_owned()
                 });
-                drop(writer);
                 return FinishedJournal {
+                    deferred: Some((Arc::clone(&self.shared), Some(writer))),
                     path: self.path.clone(),
                     parts: self.parts_snapshot(),
                     durable_samples: self.shared.durable.load(Ordering::Acquire),
@@ -952,19 +1008,20 @@ impl TakeJournal {
             parts: self.parts_snapshot(),
             durable_samples: self.shared.durable.load(Ordering::Acquire),
             complete,
-            file_prefix_samples: self.reclaimed.then_some(self.sent as u64),
+            file_prefix_samples: (!complete).then(|| self.shared.patched.load(Ordering::Acquire)),
+            deferred: None,
             error,
             _leases: Arc::clone(&self.shared.leases),
         }
     }
 
     /// Keeps the queue's recoverable prefix without waiting on the writer.
-    /// The caller retains the complete in-memory samples and the lease.
+    /// The caller retains the unsent tail; a later retry combines both.
     pub(crate) fn keep_queued(mut self) -> FinishedJournal {
         self.shared.close.store(CLOSE_KEEP, Ordering::Release);
         self.tx = None;
-        self.writer.take();
         FinishedJournal {
+            deferred: Some((Arc::clone(&self.shared), self.writer.take())),
             path: self.path.clone(),
             parts: self.parts_snapshot(),
             durable_samples: self.shared.durable.load(Ordering::Acquire),
@@ -1408,7 +1465,9 @@ mod tests {
             .collect();
         assert!(journal.sync(&take).is_none());
         let mut pending = std::mem::take(&mut journal.test_pending);
-        let finished = journal.finish_keep_timeout(&mut pending, Duration::from_millis(50));
+        let mut finished = journal.finish_keep_timeout(&mut pending, Duration::from_millis(50));
+        // Neither a missing prefix nor backlog alone can be offered as complete.
+        assert!(finished.restore_parked(&pending, take.len()).is_none());
         assert!(!finished.complete);
         assert!(
             finished

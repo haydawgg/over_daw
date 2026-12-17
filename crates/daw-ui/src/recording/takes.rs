@@ -220,6 +220,18 @@ impl DawApp {
         // Parked audio is not part of the project yet. Replacing its
         // source would let successful adoption delete the new WAV during
         // cleanup, or overwrite another pending take before its turn.
+        if self.recording.unsaved_takes.iter_mut().any(|take| {
+            take.recovery
+                .as_mut()
+                .is_some_and(|journal| !journal.poll_sealed())
+        }) {
+            self.set_status(
+                "Recording audio is still flushing. Retry when the writer finishes.",
+                true,
+                ui_time,
+            );
+            return false;
+        }
         let in_use = self.recording.unsaved_takes.iter().any(|take| {
             let matches = |source: &Path| {
                 daw_core::file_io::paths_refer_to_same_file(path, source).unwrap_or(true)
@@ -306,6 +318,24 @@ impl DawApp {
         let (samples, journal_path) = match &take.source {
             ParkedSamples::Memory(samples) => {
                 (std::borrow::Cow::Borrowed(samples.as_slice()), None)
+            }
+            ParkedSamples::Pending {
+                tail,
+                expected,
+                offset_ms,
+            } => {
+                let Some(mut samples) = take
+                    .recovery
+                    .as_mut()
+                    .and_then(|j| j.restore_parked(tail, *expected))
+                else {
+                    return Err(Box::new(take));
+                };
+                apply_record_offset(&mut samples, *offset_ms, take.sample_rate);
+                if let Some(limit) = take.max_frames {
+                    samples.truncate(limit.saturating_mul(2));
+                }
+                (std::borrow::Cow::Owned(samples), None)
             }
             ParkedSamples::File { path, offset_ms } => match read_parked_take(path) {
                 Ok(mut samples) => {

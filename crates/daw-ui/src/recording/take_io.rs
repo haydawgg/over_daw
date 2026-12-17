@@ -106,6 +106,9 @@ pub(super) fn finalize_take(
             } else {
                 journal.parts.as_slice()
             };
+            if prefix.checked_add(samples.len())? != total_frames_before.checked_mul(2)? {
+                return None;
+            }
             let mut all = crate::recording_journal::read_journal_prefix(parts, prefix).ok()?;
             all.append(&mut samples);
             apply_record_offset(&mut all, offset_ms, sample_rate);
@@ -191,16 +194,21 @@ pub(super) fn finalize_take(
     } else if let Some(rebuilt) = rebuilt {
         ParkedSamples::Memory(rebuilt)
     } else if let Some(journal) = &recovery {
-        // Parked as the journal file (durable prefix; on a stalled-disk
-        // timeout the unsent tail beyond the writer queue is the part
-        // that cannot be recovered — the warning above says so).
-        ParkedSamples::File {
-            path: journal
-                .parts
-                .first()
-                .cloned()
-                .unwrap_or_else(|| journal.path.clone()),
-            offset_ms,
+        if !journal.complete {
+            ParkedSamples::Pending {
+                tail: samples,
+                expected: total_frames_before.saturating_mul(2),
+                offset_ms,
+            }
+        } else {
+            ParkedSamples::File {
+                path: journal
+                    .parts
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| journal.path.clone()),
+                offset_ms,
+            }
         }
     } else {
         ParkedSamples::Memory(samples)
