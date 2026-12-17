@@ -48,6 +48,7 @@ mod plugin_worker;
 #[cfg(test)]
 mod production_session;
 mod project_files;
+mod punch;
 mod recording;
 mod recording_journal;
 mod reference;

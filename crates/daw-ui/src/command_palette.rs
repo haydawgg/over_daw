@@ -418,6 +418,12 @@ impl PaletteEntry {
             ActualSize => "Already at 100%",
             SetTempo | ToggleLoop => "Stop recording first",
             GoToBar => "Wait for the take to finish",
+            TogglePunch | PunchSelection | PunchInPlayhead | PunchOutPlayhead
+                if app.recording.timing_locked() =>
+            {
+                crate::punch::LOCKED
+            }
+            PunchSelection => crate::punch::NO_SELECTION,
             ScanPlugins => "Scan in progress",
             InstrumentParameters => "Select a live instrument",
             EffectParameters => "Select a live effect",

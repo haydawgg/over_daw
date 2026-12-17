@@ -19,8 +19,8 @@ impl TimelineView {
         let mut out = TimelineOutput::default();
         let recording_preview = recording.and_then(|state| state.session.as_ref());
         // A take owns its position from count-in/pre-roll until the last file lands.
-        let section_time_locked = recording_preview.is_some()
-            || recording.is_some_and(crate::recording::RecordingState::is_finalizing);
+        let section_time_locked =
+            recording.is_some_and(crate::recording::RecordingState::timing_locked);
         let pane_top = ui.cursor().top();
         let meter = project.signature_map();
         let tempo = project.tempo_map();
@@ -485,7 +485,8 @@ impl TimelineView {
             ruler_resp_opt = Some(r_resp.on_hover_text(Id::AddMarker.hint(
                 ui.ctx(),
                 "Click or drag to move the playhead · drag a loop edge to resize the loop
-Shift+drag: draw a new loop · right-click: add a marker",
+Shift+drag: draw a loop · Ctrl/⌘+Shift+drag: draw a punch range
+Right-click: set a punch locator or add a marker",
             )));
         });
 

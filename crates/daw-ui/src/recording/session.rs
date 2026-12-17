@@ -347,6 +347,22 @@ impl DawApp {
             self.remember_played_midi(event, MidiSource::Local, at_ns, &tempo, &[]);
             return;
         }
+        // A rendered block can cross Punch In before that part of the block is
+        // audible. Do not turn a locally played pickup into a note at tick zero.
+        if self.project.transport.punch_region.punch_in
+            && let Some(RecordSession {
+                phase:
+                    RecordPhase::Recording {
+                        start_tick,
+                        wrap_count: 0,
+                        ..
+                    },
+                ..
+            }) = self.recording.session.as_ref()
+            && self.tick_at_ns(at_ns) < *start_tick
+        {
+            return;
+        }
         let rel = self.record_rel_tick(at_ns);
         self.record_midi_event(MidiSource::Local, event, rel);
     }

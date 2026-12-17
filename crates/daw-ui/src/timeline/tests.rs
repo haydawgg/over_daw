@@ -2552,3 +2552,115 @@ fn drag_copy_preserves_existing_automation_and_respects_follow_setting() {
         before.tracks[0].volume_automation
     );
 }
+
+#[test]
+fn punch_ruler_preview_cancel_resize_and_undo_leave_loop_and_playhead_alone() {
+    let mut app = crate::DawApp::new();
+    app.project = Project::demo_4bar();
+    app.timeline.fit_starter = false;
+    app.timeline.pixels_per_beat = 60.;
+    app.timeline.snap = GridDivision::Beat;
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut draw = |app: &mut crate::DawApp, events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1340., 900.),
+                )),
+                ..Default::default()
+            },
+            |ui| eframe::App::ui(app, ui, &mut frame),
+        );
+        output.textures_delta.clear();
+    };
+    draw(&mut app, vec![]);
+    draw(&mut app, vec![]);
+    let (bounds, origin, h_offset) = app.timeline.zoom_anchor.unwrap();
+    let px = app.timeline.pixels_per_beat;
+    let at = |beat: f32, y: f32| egui::pos2(origin - h_offset + px * beat + 1., bounds.top() + y);
+    let start = at(1., 9.);
+    let end = at(3., 9.);
+    let handle = at(3., 13.);
+    let moved = at(5., 13.);
+    let range = app.project.transport.loop_region;
+    let playhead = app.transport.playhead_tick;
+    let project_before = app.project.transport.punch_region;
+    let history = app.undo.history.undo_len();
+    let chord = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+    let press = |pos, pressed, modifiers| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers,
+    };
+    let escape = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for cancelled in [true, false] {
+        draw(
+            &mut app,
+            vec![
+                egui::Event::ModifiersChanged(chord),
+                egui::Event::PointerMoved(start),
+            ],
+        );
+        draw(&mut app, vec![press(start, true, chord)]);
+        draw(&mut app, vec![egui::Event::PointerMoved(end)]);
+        assert_eq!(app.project.transport.punch_region, project_before);
+        if cancelled {
+            draw(
+                &mut app,
+                vec![
+                    egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+                    escape.clone(),
+                ],
+            );
+        }
+        draw(
+            &mut app,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+                press(end, false, egui::Modifiers::NONE),
+            ],
+        );
+        if cancelled {
+            assert_eq!(app.project.transport.punch_region, project_before);
+            assert_eq!(app.undo.history.undo_len(), history);
+        }
+    }
+    let ppq = u64::from(daw_core::PPQ);
+    assert_eq!(
+        app.project.transport.punch_region,
+        crate::punch::both(ppq, 3 * ppq)
+    );
+    assert_eq!(app.undo.history.undo_len(), history + 1);
+    draw(&mut app, vec![egui::Event::PointerMoved(handle)]);
+    draw(&mut app, vec![press(handle, true, egui::Modifiers::NONE)]);
+    draw(&mut app, vec![egui::Event::PointerMoved(moved)]);
+    draw(&mut app, vec![press(moved, false, egui::Modifiers::NONE)]);
+    assert_eq!(
+        app.project.transport.punch_region,
+        crate::punch::both(ppq, 5 * ppq)
+    );
+    assert_eq!(app.undo.history.undo_len(), history + 2);
+    app.perform_undo(0.);
+    assert_eq!(
+        app.project.transport.punch_region,
+        crate::punch::both(ppq, 3 * ppq)
+    );
+    assert_eq!(app.project.transport.loop_region, range);
+    assert_eq!(app.transport.playhead_tick, playhead);
+    app.perform_redo(0.);
+    assert_eq!(
+        app.project.transport.punch_region,
+        crate::punch::both(ppq, 5 * ppq)
+    );
+}

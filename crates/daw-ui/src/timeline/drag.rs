@@ -11,6 +11,10 @@ pub(super) enum TimelineDrag {
     LoopNew {
         anchor: u64,
     },
+    PunchNew {
+        anchor: u64,
+    },
+    PunchEdge(crate::punch::Edge),
     Moving {
         track_id: u64,
         clip: SelectedClip,

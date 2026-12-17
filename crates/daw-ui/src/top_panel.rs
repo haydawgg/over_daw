@@ -188,6 +188,20 @@ impl DawApp {
                             ui_time,
                         );
                         self.command_item(ui, Id::LoopSelection, ui_time);
+                        ui.menu_button("Auto Punch", |ui| {
+                            self.command_toggle(
+                                ui,
+                                Id::TogglePunch,
+                                crate::punch::active(self.project.transport.punch_region),
+                                ui_time,
+                            );
+                            for id in [Id::PunchSelection, Id::PunchInPlayhead, Id::PunchOutPlayhead] {
+                                self.command_item(ui, id, ui_time);
+                            }
+                            if self.recording.timing_locked() {
+                                ui.weak(crate::punch::LOCKED);
+                            }
+                        });
                         ui.separator();
                         for id in [Id::GoToBar, Id::AddMarker, Id::PreviousMarker, Id::NextMarker] {
                             self.command_item(ui, id, ui_time);
@@ -502,6 +516,8 @@ impl DawApp {
                 let capture_ready = self.command_enabled(Id::Capture, &ctx);
                 let count_in_beats_left = self.count_in_beats_left(ui_time);
                 let count_in_before = self.recording.count_in_bars;
+                let pre_roll_before = self.recording.pre_roll_bars;
+                let punch_locked = self.recording.timing_locked();
                 let count_in_flash = self.count_in_flash(ui_time);
                 let (toast_message, toast_allow_undo) = self.toast_state();
                 let toast_idle_context = {
@@ -574,6 +590,7 @@ impl DawApp {
                         count_in_bars: &mut self.recording.count_in_bars,
                         pre_roll_bars: &mut self.recording.pre_roll_bars,
                         punch_region: &mut punch_region,
+                        punch_locked,
                         loop_region,
                         record_audio: &mut record_audio,
                         target_id,
@@ -632,7 +649,9 @@ impl DawApp {
                     self.clear_toast();
                     self.perform_undo(ui_time);
                 }
-                if punch_region != self.project.transport.punch_region {
+                if !self.recording.timing_locked()
+                    && punch_region != self.project.transport.punch_region
+                {
                     self.project.transport.punch_region = punch_region;
                     edits.discrete = true;
                 }
@@ -652,6 +671,7 @@ impl DawApp {
                 }
                 if transport_out.metronome_changed
                     || count_in_before != self.recording.count_in_bars
+                    || pre_roll_before != self.recording.pre_roll_bars
                 {
                     self.save_settings();
                 }
