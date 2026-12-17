@@ -58,6 +58,7 @@ impl PianoRollView {
                 out.audition_events.push((tid, false, pitch, 0));
             }
             self.active_clip_key = clip_key;
+            self.deselected_channel = None;
             self.selected_notes.clear();
             self.pending_center_scroll = None;
             self.pending_scroll = (None, None);
@@ -69,6 +70,8 @@ impl PianoRollView {
                     .is_some_and(|cfg| {
                         cfg.plugin_id == "org.overdaw.drums"
                             || cfg.plugin_id == daw_plugins::DRUM_RACK_ID
+                            || (cfg.plugin_id == daw_plugins::GM_PLAYER_ID
+                                && daw_plugins::gm_state_params(&cfg.state_blob).1)
                     })
             {
                 self.pitch_view_mode = PitchViewMode::DrumKit;
@@ -364,10 +367,11 @@ impl PianoRollView {
                                 } else {
                                     meter.floor(playhead_tick,self.snap).saturating_sub(clip_start_tick)
                                 };
+                                let channel = self.draw_channel(project, track_id, clip_id);
                                 let ids = insert_chord(
                                     project,
-                                    track_id,
-                                    clip_id,
+                                    (track_id, clip_id),
+                                    channel,
                                     root_pc,
                                     option,
                                     start_tick,

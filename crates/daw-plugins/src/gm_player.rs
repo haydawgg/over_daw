@@ -467,7 +467,8 @@ impl GmPlayer {
         let chorus_cc = (params[CHORUS].clamp(0.0, 1.0) * 127.0).round() as i32;
 
         if drum_mode != self.last_drum_mode {
-            synth.note_off_all(true);
+            synth.reset();
+            self.active_ids.fill(0);
             self.last_drum_mode = drum_mode;
             self.last_program = -1;
             self.last_bank = -1;
@@ -528,8 +529,9 @@ impl Kernel for GmPlayer {
 
     fn reset(&mut self) {
         if let Some(synth) = &mut self.synth {
-            synth.note_off_all(true);
-            synth.reset_all_controllers();
+            // Clear buffered audio, pedals, bend, bank, volume and pan. The
+            // cached parameter values below must be resynced on the next span.
+            synth.reset();
         }
         self.last_program = -1;
         self.last_bank = -1;
@@ -628,9 +630,12 @@ impl Kernel for GmPlayer {
         }
     }
 
-    fn choke(&mut self) {
+    fn program_change(&mut self, program: u8) {
+        let ch = self.channel();
         if let Some(synth) = &mut self.synth {
-            synth.note_off_all(true);
+            // The parameter cache tracks host automation, not MIDI. A
+            // subsequent render must not immediately undo this patch.
+            synth.process_midi_message(ch, 0xc0, i32::from(program.min(127)), 0);
         }
     }
 
@@ -773,6 +778,37 @@ mod tests {
             SoundFontLoadError::Parse
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn gm_choke_clears_pending_ids_and_controller_state_before_retrigger() {
+        let mut player = GmPlayer::new(48_000.0, 256);
+        player.load_extra(&[]);
+        let params = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        player.sync_params(&params);
+        player.note_on_with_id(60, 0.9, Some(1));
+        player.control_change(64, 127);
+        player.control_change(7, 0);
+        player.pitch_bend(1.0);
+        assert_no_alloc(|| player.choke());
+        assert_eq!(player.active_ids[60], 0);
+        player.sync_params(&params);
+        player.note_on_with_id(60, 0.9, Some(2));
+        if player.synth.is_some() {
+            let mut l = [0.0; 256];
+            let mut r = [0.0; 256];
+            let mut peak = 0.0_f32;
+            for _ in 0..16 {
+                player.render(&params, &mut l, &mut r);
+                peak = l.iter().chain(&r).fold(peak, |p, s| p.max(s.abs()));
+            }
+            assert!(
+                peak > 0.0001,
+                "old channel volume must not mute the new voice"
+            );
+        }
+        player.note_off_with_id(60, Some(2));
+        assert_eq!(player.active_ids[60], 0);
     }
 
     #[test]

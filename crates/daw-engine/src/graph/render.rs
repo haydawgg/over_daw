@@ -187,6 +187,25 @@ impl NoteSink for TrackMixer {
             .queue_bend_with_range(track_id, channel, bend, range);
     }
 
+    fn program_change(&mut self, track_id: u64, program: u8, channel: Option<u8>) {
+        let Some(slot) = self.find_slot_mut(track_id) else {
+            return;
+        };
+        let channel = channel.unwrap_or(slot.midi_out_channel).min(15);
+        self.queue_source_midi_out(
+            track_id,
+            Some(channel),
+            0xc0,
+            program,
+            0,
+            NoteSource::Sequencer,
+        );
+        // Program change has no CLAP-note equivalent. The existing raw MIDI
+        // queue targets MIDI-capable in-process instruments, including GM.
+        self.clap_rack
+            .queue_live_midi(track_id, [0xc0 | channel, program, 0]);
+    }
+
     fn channel_pressure(
         &mut self,
         track_id: u64,

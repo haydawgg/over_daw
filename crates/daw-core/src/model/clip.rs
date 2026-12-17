@@ -35,6 +35,8 @@ pub enum MidiControlKind {
     ChannelPressure,
     /// Polyphonic key pressure for one pitch (`0..=127`).
     PolyPressure(u8),
+    /// A timed MIDI patch selection, preserving the source channel.
+    ProgramChange,
 }
 
 impl MidiControlKind {
@@ -47,17 +49,20 @@ impl MidiControlKind {
             Self::PitchBend => 120,
             Self::ChannelPressure => 121,
             Self::PolyPressure(pitch) => 122 + u16::from(pitch.min(127)),
+            // Bank-select CCs must be applied before a same-tick program.
+            Self::ProgramChange => 250,
         }
     }
 
-    /// Clamps `value` into this kind's valid range (CC and pressure
+    /// Clamps `value` into this kind's valid range (CC, program and pressure
     /// `0..=127`, bend `-8192..=8191`).
     #[must_use]
     pub fn clamp_value(self, value: i16) -> i16 {
         match self {
-            Self::ControlChange(_) | Self::ChannelPressure | Self::PolyPressure(_) => {
-                value.clamp(0, 127)
-            }
+            Self::ControlChange(_)
+            | Self::ChannelPressure
+            | Self::PolyPressure(_)
+            | Self::ProgramChange => value.clamp(0, 127),
             Self::PitchBend => value.clamp(-8192, 8191),
         }
     }
@@ -69,7 +74,7 @@ impl MidiControlKind {
         match self {
             Self::ControlChange(cc) => cc <= 119,
             Self::PolyPressure(pitch) => pitch <= 127,
-            Self::PitchBend | Self::ChannelPressure => true,
+            Self::PitchBend | Self::ChannelPressure | Self::ProgramChange => true,
         }
     }
 }
@@ -80,7 +85,7 @@ pub struct MidiControlPoint {
     pub id: u64,
     pub tick: u64, // clip-local tick
     pub kind: MidiControlKind,
-    /// `0..=127` for CC and pressure, `-8192..=8191` for PitchBend.
+    /// `0..=127` for CC, program and pressure, `-8192..=8191` for PitchBend.
     pub value: i16,
     /// Explicit MIDI channel (`0..=15`) this point was recorded on, or
     /// `None` to follow the track's configured MIDI channel.

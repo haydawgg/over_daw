@@ -385,8 +385,8 @@ fn insert_chord_creates_notes_with_expected_pitches_and_duration() {
     let mut editor = Editor::new();
     let ids = insert_chord(
         &mut editor.project,
-        editor.track,
-        editor.clip,
+        (editor.track, editor.clip),
+        None,
         0,
         ChordKind::Major,
         480,
@@ -413,8 +413,8 @@ fn insert_chord_truncates_duration_at_clip_end() {
     // Clip is 3840 ticks; a bar starting 240 ticks before the end keeps 240.
     let ids = insert_chord(
         &mut editor.project,
-        editor.track,
-        editor.clip,
+        (editor.track, editor.clip),
+        None,
         0,
         ChordKind::Minor7,
         3_600,
@@ -446,8 +446,8 @@ fn insert_chord_on_looped_clip_clamps_to_the_loop_cycle() {
     );
     let ids = insert_chord(
         &mut editor.project,
-        editor.track,
-        editor.clip,
+        (editor.track, editor.clip),
+        None,
         0,
         ChordKind::Major,
         1_800,
@@ -462,8 +462,8 @@ fn insert_chord_on_looped_clip_clamps_to_the_loop_cycle() {
     assert!(
         insert_chord(
             &mut editor.project,
-            editor.track,
-            editor.clip,
+            (editor.track, editor.clip),
+            None,
             0,
             ChordKind::Major,
             1_920,
@@ -475,8 +475,8 @@ fn insert_chord_on_looped_clip_clamps_to_the_loop_cycle() {
     assert!(
         insert_chord(
             &mut editor.project,
-            editor.track,
-            editor.clip,
+            (editor.track, editor.clip),
+            None,
             0,
             ChordKind::Major,
             2_400,
@@ -502,8 +502,8 @@ fn insert_chord_past_clip_end_or_zero_duration_inserts_nothing() {
     assert!(
         insert_chord(
             &mut editor.project,
-            editor.track,
-            editor.clip,
+            (editor.track, editor.clip),
+            None,
             0,
             ChordKind::Major,
             3_840,
@@ -514,8 +514,8 @@ fn insert_chord_past_clip_end_or_zero_duration_inserts_nothing() {
     assert!(
         insert_chord(
             &mut editor.project,
-            editor.track,
-            editor.clip,
+            (editor.track, editor.clip),
+            None,
             0,
             ChordKind::Major,
             4_800,
@@ -526,8 +526,8 @@ fn insert_chord_past_clip_end_or_zero_duration_inserts_nothing() {
     assert!(
         insert_chord(
             &mut editor.project,
-            editor.track,
-            editor.clip,
+            (editor.track, editor.clip),
+            None,
             0,
             ChordKind::Major,
             0,
@@ -2121,4 +2121,137 @@ fn arrow_moves_keep_group_spacing_and_carry_per_key_pressure() {
         );
         assert_eq!(c.control_events[0].tick, c.notes[0].start_tick + 10);
     }
+}
+
+#[test]
+fn drawing_follows_the_selected_note_only_when_requested_or_in_mpe() {
+    for (follow, members, expected) in [(false, 0, None), (true, 0, Some(4)), (false, 8, Some(4))] {
+        let mut editor = Editor::new();
+        editor.project.tracks[0].patch.mpe.members = members;
+        editor.view.tool = NoteTool::Draw;
+        editor.view.follow_note_channel = follow;
+        let id = editor
+            .project
+            .add_note_with_channel(editor.track, editor.clip, 60, 90, 0, 240, Some(4))
+            .unwrap();
+        editor.frame(vec![]);
+        editor.view.selected_notes = vec![id];
+        let (rect, offset) = editor.view.last_viewport.unwrap();
+        let pos = egui::pos2(
+            rect.left() - offset.x + editor.view.pixels_per_beat * 2.0,
+            rect.center().y,
+        );
+        let out = editor.click(pos);
+        assert!(out.sequence_dirty);
+        let notes = &editor.project.tracks[0].clips[0].notes;
+        assert_eq!(notes.len(), 2);
+        assert_eq!(
+            notes[1].channel, expected,
+            "follow={follow} members={members}"
+        );
+    }
+}
+
+#[test]
+fn drum_paint_keeps_the_selected_channel_for_the_whole_drag() {
+    let (mut app, ctx, track, clip) = drum_paint_app();
+    let id = app
+        .project
+        .add_note_with_channel(track, clip, 36, 80, 0, 120, Some(9))
+        .unwrap();
+    app.piano_roll.follow_note_channel = true;
+    drum_frame(&mut app, &ctx, track, clip, vec![]);
+    drum_frame(&mut app, &ctx, track, clip, vec![]);
+    app.piano_roll.selected_notes = vec![id];
+    paint_drag(&mut app, &ctx, track, clip, 480.0, 1_440.0);
+    let notes = clip_notes(&app, track, clip);
+    assert_eq!(notes.len(), 6);
+    assert!(notes.iter().all(|note| note.channel == Some(9)));
+}
+
+#[test]
+fn edit_double_click_uses_the_mpe_channel_selected_before_the_first_click() {
+    let mut editor = Editor::new();
+    editor.project.tracks[0].patch.mpe.members = 8;
+    let id = editor
+        .project
+        .add_note_with_channel(editor.track, editor.clip, 60, 90, 0, 240, Some(3))
+        .unwrap();
+    editor.frame(vec![]);
+    editor.view.selected_notes = vec![id];
+    let (rect, offset) = editor.view.last_viewport.unwrap();
+    let pos = egui::pos2(
+        rect.left() - offset.x + editor.view.pixels_per_beat * 2.0,
+        rect.center().y,
+    );
+    editor.double_click(pos);
+    assert_eq!(editor.project.tracks[0].clips[0].notes[1].channel, Some(3));
+}
+
+#[test]
+fn imported_kit_opens_with_drum_rows_and_keeps_its_patch_when_available() {
+    // Channel 10, kit 8, kick drum held for 480 ticks.
+    let bytes = b"MThd\0\0\0\x06\0\0\0\x01\x03\xc0MTrk\0\0\0\x0c\
+        \0\xc9\x08\0\x99\x24\x60\x83\x60\xff\x2f\0";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kit.mid");
+    std::fs::write(&path, bytes).unwrap();
+    let mut app = DawApp::new();
+    let count = app.project.tracks.len();
+    app.import_midi(&path, 0.);
+    assert_eq!(app.project.tracks.len(), count + 1);
+    let track = &app.project.tracks[count];
+    let config = track.clap_instrument.as_ref().expect("percussion player");
+    if config.plugin_id == daw_plugins::GM_PLAYER_ID {
+        let (program, drums, ..) = daw_plugins::gm_state_params(&config.state_blob);
+        assert!(drums);
+        assert_eq!(program, 8);
+    } else {
+        assert_eq!(config.plugin_id, "org.overdaw.drums");
+    }
+    let mut editor = Editor::new();
+    editor.track = track.id;
+    editor.clip = track.clips[0].id;
+    editor.project = app.project.clone();
+    editor.frame(vec![]);
+    assert_eq!(editor.view.pitch_view_mode, PitchViewMode::DrumKit);
+}
+
+#[test]
+fn insert_chord_menu_follows_the_selected_channel() {
+    let mut editor = Editor::new();
+    editor.view.follow_note_channel = true;
+    let id = editor
+        .project
+        .add_note_with_channel(editor.track, editor.clip, 72, 90, 2000, 240, Some(6))
+        .unwrap();
+    let (_, frame) = editor.frame(vec![]);
+    editor.view.selected_notes = vec![id];
+    let nodes = frame.platform_output.accesskit_update.unwrap().nodes;
+    let r = nodes
+        .iter()
+        .find_map(|(_, n)| {
+            n.label().filter(|name| *name == "Chord")?;
+            n.bounds()
+        })
+        .unwrap();
+    editor.click(egui::pos2(
+        ((r.x0 + r.x1) * 0.5) as f32,
+        ((r.y0 + r.y1) * 0.5) as f32,
+    ));
+    let (_, frame) = editor.frame(vec![]);
+    let pos = frame
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Major" => {
+                Some(t.pos + t.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+        .unwrap();
+    editor.click(pos);
+    let notes = &editor.project.tracks[0].clips[0].notes;
+    assert_eq!(notes.len(), 4);
+    assert!(notes.iter().all(|note| note.channel == Some(6)));
 }

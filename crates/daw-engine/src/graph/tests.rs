@@ -1067,6 +1067,52 @@ fn multi_port_midi_routes_to_matching_armed_tracks() {
 }
 
 #[test]
+fn imported_programs_precede_notes_and_chase_the_latest_patch_on_seek() {
+    // Format 0, PPQ 960, channel 3: bank 3, strings, note, pad at 480, end at 960.
+    let bytes = b"MThd\0\0\0\x06\0\0\0\x01\x03\xc0MTrk\0\0\0\x14\
+        \0\xb2\0\x03\0\xc2\x28\0\x92\x3c\x60\x83\x60\xc2\x30\x83\x60\xff\x2f\0";
+    let mut project = Project::default();
+    project.tracks.clear();
+    let track_id = project.import_midi(daw_core::import_midi_bytes(bytes).unwrap())[0];
+    let (mut engine, mut channels) = AudioEngine::from_project_live(48_000, &project);
+    channels
+        .cmd_tx
+        .push(Command::SetTrackMidiOutput {
+            track_id,
+            port_index: Some(0),
+            channel: 7,
+        })
+        .unwrap();
+    channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+    let mut buffer = [0.0; 512];
+    assert_no_alloc(|| engine.render_interleaved_f32(&mut buffer, 2));
+    let events = drain_midi_out_packets(&mut channels);
+    assert!(
+        events.starts_with(&[
+            (0, [0xb2, 0, 3], 3),
+            (0, [0xc2, 40, 0], 2),
+            (0, [0x92, 60, 96], 3)
+        ]),
+        "{events:?}"
+    );
+    channels
+        .cmd_tx
+        .push(Command::SeekTick {
+            tick: 720,
+            generation: 1,
+        })
+        .unwrap();
+    assert_no_alloc(|| engine.render_interleaved_f32(&mut buffer, 2));
+    let events = drain_midi_out_packets(&mut channels);
+    let programs: Vec<_> = events
+        .iter()
+        .filter(|(_, msg, _)| msg[0] & 0xf0 == 0xc0)
+        .copied()
+        .collect();
+    assert_eq!(programs, [(0, [0xc2, 48, 0], 2)]);
+}
+
+#[test]
 fn sequencer_notes_queue_hardware_midi_output_packets() {
     let project = Project::demo_4bar();
     let track = project.tracks[0].id;

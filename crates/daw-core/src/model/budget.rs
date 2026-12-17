@@ -7,8 +7,21 @@ impl Project {
     /// allocating them. Rejects projects whose tiling would hang or exhaust
     /// memory when the sequence or audio schedule is prepared.
     pub fn validate_loop_budgets(&self) -> Result<(), String> {
-        let mut note_events: u128 = 0;
-        let mut control_events: u128 = 0;
+        self.validate_with_midi_events(0, 0)
+    }
+
+    /// An imported clip is unlooped. Count its events against the project
+    /// before adopting any tracks, meter or tempo changes.
+    pub(super) fn validate_with_midi_events(
+        &self,
+        mut note_events: u128,
+        mut control_events: u128,
+    ) -> Result<(), String> {
+        if note_events > MAX_COMPILED_NOTE_EVENTS as u128
+            || control_events > MAX_COMPILED_CONTROL_EVENTS as u128
+        {
+            return Err("import exceeds the MIDI event budget".to_owned());
+        }
         let mut audio_entries: u128 = 0;
         let max_iterations = u128::from(MAX_LOOP_ITERATIONS_PER_CLIP);
 

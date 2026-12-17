@@ -145,8 +145,8 @@ pub(super) fn editable_clip_ticks(clip: &daw_core::Clip) -> u64 {
 /// `clip_mut`, which refuses frozen tracks.
 pub(super) fn insert_chord(
     project: &mut Project,
-    track_id: u64,
-    clip_id: u64,
+    (track_id, clip_id): (u64, u64),
+    channel: Option<u8>,
     root_pc: u8,
     kind: ChordKind,
     start_tick: u64,
@@ -167,7 +167,9 @@ pub(super) fn insert_chord(
     }
     let mut ids = Vec::new();
     for pitch in chord_pitches(root_pc, kind) {
-        if let Some(id) = project.add_note(track_id, clip_id, pitch, 100, start_tick, duration) {
+        if let Some(id) = project
+            .add_note_with_channel(track_id, clip_id, pitch, 100, start_tick, duration, channel)
+        {
             ids.push(id);
         }
     }

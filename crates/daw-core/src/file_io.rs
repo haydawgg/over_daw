@@ -1,8 +1,29 @@
 //! File operations shared by project saves and offline renders.
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+
+/// Bound the actual read as well as checking the size of the open file:
+/// a file can grow while we read it. Never parse a truncated prefix.
+pub(crate) fn read_limited(path: &Path, limit: u64, kind: &str) -> io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{kind} file exceeds the {limit}-byte size limit"),
+        )
+    };
+    if file.metadata()?.len() > limit {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
 
 /// A file staged in the same directory as its destination. Dropping it cancels the write.
 pub struct AtomicFile {
@@ -392,5 +413,17 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names.len(), 3, "{names:?}");
+    }
+    #[test]
+    fn bounded_files_accept_the_limit_but_never_return_an_oversized_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("fixture");
+        std::fs::write(&p, b"01234567").unwrap();
+        assert_eq!(read_limited(&p, 8, "project").unwrap(), b"01234567");
+        for kind in ["project", "MIDI"] {
+            let err = read_limited(&p, 7, kind).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains(kind));
+        }
     }
 }

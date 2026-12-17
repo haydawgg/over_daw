@@ -2,6 +2,10 @@
 
 use super::*;
 
+// Independent of playback budgets: leave room for recorded takes,
+// hidden clip material and embedded plug-in state in repairable projects.
+const MAX_PROJECT_BYTES: u64 = 256 * 1024 * 1024;
+
 impl Project {
     /// Serializes this project to pretty-printed JSON. A sanitized clone
     /// is serialized so non-finite floats can never be written as `null`
@@ -93,6 +97,13 @@ impl Project {
         let json = self
             .to_json_pretty()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        // Never publish a file this build would refuse to reopen.
+        if json.len() as u64 > MAX_PROJECT_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "project exceeds the 256 MiB file limit; existing file left unchanged",
+            ));
+        }
         crate::file_io::write_atomically(path, json.as_bytes(), overwrite)
     }
 
@@ -103,7 +114,9 @@ impl Project {
 
     /// Like [`Self::load_from_file`], but also returns repair notes.
     pub fn load_from_file_with_report(path: &Path) -> std::io::Result<(Self, Vec<String>)> {
-        let json = std::fs::read_to_string(path)?;
+        let bytes = crate::file_io::read_limited(path, MAX_PROJECT_BYTES, "project")?;
+        let json = String::from_utf8(bytes)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
         Self::from_json_with_report(&json)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
@@ -119,7 +132,15 @@ impl Project {
             .iter()
             .map(|track| track.notes.len() as u128)
             .fold(0, u128::saturating_add);
-        if !self.note_events_fit(imported_notes.saturating_mul(2)) {
+        let imported_controls = imported
+            .tracks
+            .iter()
+            .map(|track| track.control_events.len() as u128)
+            .sum();
+        if self
+            .validate_with_midi_events(imported_notes.saturating_mul(2), imported_controls)
+            .is_err()
+        {
             return Vec::new();
         }
         // Existing audio is musical content too: adopting the imported tempo
@@ -156,6 +177,19 @@ impl Project {
             let Some(tid) = self.add_track(imp_track.name) else {
                 break;
             };
+            // Preserve the track channel for new notes and hardware routing,
+            // including GM percussion (channel 10). Leave mixed clips alone.
+            let mut channels = imp_track
+                .notes
+                .iter()
+                .map(|note| note.channel)
+                .chain(imp_track.control_events.iter().map(|point| point.channel));
+            if let Some(Some(channel)) = channels.next()
+                && channels.all(|ch| ch == Some(channel))
+                && let Some(track) = self.track_mut(tid)
+            {
+                track.midi_output_channel = channel.min(15);
+            }
             let clip_len =
                 meter.bar_tick(meter.bar_index(imp_track.length_ticks.saturating_sub(1)) + 1);
             if let Some(cid) = self.add_clip(tid, "MIDI Import", 0, clip_len) {

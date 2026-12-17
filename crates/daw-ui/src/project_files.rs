@@ -15,6 +15,51 @@ use crate::{DawApp, empty_project, first_selected_clip};
 
 const AUDIO_EXTENSIONS: &[&str] = &["wav", "flac", "mp3", "ogg"];
 
+/// Use local instruments only. Return whether GM patches had to fall back;
+/// the program events still belong to the clip and export either way.
+fn assign_midi_instruments(
+    project: &mut Project,
+    tracks: &[u64],
+    soundfont: Option<&Path>,
+) -> bool {
+    let mut fallback = false;
+    for &id in tracks {
+        let Some(track) = project.track(id) else {
+            continue;
+        };
+        let drums = track.midi_output_channel == 9;
+        let program = track
+            .clips
+            .iter()
+            .flat_map(|clip| &clip.control_events)
+            .find(|p| p.kind == daw_core::MidiControlKind::ProgramChange);
+        if !drums && program.is_none() {
+            continue;
+        }
+        let mut config = if let Some(path) = soundfont {
+            // Do not anticipate a later patch change at the beginning of the song.
+            let initial = program.filter(|p| p.tick == 0).map_or(0, |p| p.value as u8);
+            daw_transcribe::gm_player_config(path, initial, drums, None)
+        } else {
+            fallback |= program.is_some();
+            if !drums {
+                continue;
+            }
+            daw_core::ClapPluginConfig {
+                bundle_path: daw_core::BUILTIN_CLAP_BUNDLE.into(),
+                plugin_id: "org.overdaw.drums".into(),
+                plugin_name: "OverDAW Drums".into(),
+                ..Default::default()
+            }
+        };
+        config.uid = project.allocate_id();
+        if let Some(track) = project.track_mut(id) {
+            track.clap_instrument = Some(config);
+        }
+    }
+    fallback
+}
+
 #[derive(Debug)]
 pub(crate) enum FilePicker {
     OpenProject,
@@ -2409,6 +2454,11 @@ impl DawApp {
                 let before = self.project.clone();
                 let tracks = self.project.import_midi(imported);
                 if let Some(&first) = tracks.first() {
+                    let fallback = assign_midi_instruments(
+                        &mut self.project,
+                        &tracks,
+                        daw_plugins::find_available_soundfont().as_deref(),
+                    );
                     if !self.commit_edit(&before, crate::edit::Sync::NONE) {
                         // Rejected (too large to save); the reason is shown.
                         return;
@@ -2417,15 +2467,17 @@ impl DawApp {
                     self.selected_clip = first_selected_clip(&self.project, Some(first));
                     self.sync_project_to_engine(false, Some(ui_time));
                     self.set_status(
-                        format!("Imported {} of {requested} MIDI tracks", tracks.len()),
-                        tracks.len() != requested,
+                        format!("Imported {} of {requested} MIDI tracks{}", tracks.len(), if fallback {
+                            ". No local SoundFont: using fallback sounds; MIDI programs preserved."
+                        } else { "" }),
+                        tracks.len() != requested || fallback,
                         ui_time,
                     );
                 } else {
                     self.project = before;
                     self.set_status(
                         "No MIDI tracks imported: the file is empty, the track limit was \
-                         reached, or the notes would make the project too large to save.",
+                         reached, or the notes or controllers exceed the playback budget.",
                         true,
                         ui_time,
                     );

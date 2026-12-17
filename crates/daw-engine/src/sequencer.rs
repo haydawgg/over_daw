@@ -71,6 +71,9 @@ pub trait NoteSink {
     ) {
     }
 
+    /// MIDI patch selection (sinks without program support may ignore it).
+    fn program_change(&mut self, _track_id: u64, _program: u8, _channel: Option<u8>) {}
+
     /// Sequencer/live pitch bend (`-8192..=8191`). Default: ignored.
     fn pitch_bend(
         &mut self,
@@ -133,7 +136,7 @@ pub struct Sequencer {
     /// Preallocated latest-per-key control events collected during a chase
     /// (reverse scan), fired in forward order afterwards. Capacity covers
     /// the maximum distinct keys from a sanitized project (`MAX_TRACKS`
-    /// tracks × 130 kinds), so chasing never allocates.
+    /// tracks × 131 kinds), so chasing never allocates.
     chase_scratch: Vec<ControlEvent>,
     /// Checkpointed controller-chase index of the current prepared sequence
     /// (stale after a legacy unprepared swap; see `ControlChaseIndex::covers`).
@@ -174,7 +177,7 @@ impl Sequencer {
                 end_tick: loop_end_tick,
                 ..loop_region
             },
-            chase_scratch: Vec::with_capacity(daw_core::MAX_TRACKS * 130),
+            chase_scratch: Vec::with_capacity(daw_core::MAX_TRACKS * 131),
             playhead_sample: 0,
             next_event_idx: 0,
             next_control_idx: 0,
@@ -761,13 +764,13 @@ impl Sequencer {
         } else {
             // Legacy (unprepared) sequence: reverse scan. The first event met
             // per (track, kind, channel) is the latest. Seen-set is a fixed
-            // per-track bitset (CC 0..=127 + pitch bend + channel pressure =
-            // 130 kinds (poly pressure is never chased), times 17
+            // per-track bitset (CC 0..=127 + bend + channel pressure + program =
+            // 131 kinds (poly pressure is never chased), times 17
             // channel slots: default plus 0..=15, <= MAX_TRACKS tracks) on the
             // stack — linear in event count, zero allocation. Latest events
             // are collected (reverse order) into the preallocated scratch,
             // then fired in forward tick order.
-            const KIND_COUNT: usize = 130;
+            const KIND_COUNT: usize = 131;
             const CHANNEL_SLOTS: usize = 17;
             const MASK_WORDS: usize = (KIND_COUNT * CHANNEL_SLOTS).div_ceil(64);
             let mut seen: [(u64, [u64; MASK_WORDS]); daw_core::MAX_TRACKS] =
@@ -783,6 +786,7 @@ impl Sequencer {
                     MidiControlKind::ControlChange(cc) => usize::from(cc),
                     MidiControlKind::PitchBend => 128,
                     MidiControlKind::ChannelPressure => 129,
+                    MidiControlKind::ProgramChange => 130,
                     MidiControlKind::PolyPressure(_) => continue,
                 };
                 let channel_slot = ev
@@ -862,6 +866,9 @@ impl Sequencer {
 /// Fires one sequencer controller event into `sink` (allocation-free).
 fn fire_control_event(ev: ControlEvent, sink: &mut impl NoteSink) {
     match ev.kind {
+        MidiControlKind::ProgramChange => {
+            sink.program_change(ev.track_id, ev.value.clamp(0, 127) as u8, ev.channel)
+        }
         MidiControlKind::ControlChange(cc) => {
             sink.control_change(
                 ev.track_id,
