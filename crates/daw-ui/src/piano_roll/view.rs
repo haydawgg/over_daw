@@ -688,6 +688,9 @@ impl PianoRollView {
                 &gutter_resp,
                 scroll_offset.y,
                 &drum_names,
+                project
+                    .clip(track_id, clip_id)
+                    .map_or(&[], |c| c.notes.as_slice()),
                 &mut out,
             );
         }

@@ -83,6 +83,157 @@ impl Editor {
     }
 }
 
+fn gutter_pos(view: &PianoRollView, pitch: u8) -> egui::Pos2 {
+    let (rect, offset) = view.last_viewport.unwrap();
+    let row = view.row_of_pitch(pitch).unwrap() as f32;
+    egui::pos2(
+        rect.left() - 36.0,
+        rect.top() - offset.y + (row + 0.5) * view.row_height,
+    )
+}
+
+fn gutter_button(pos: egui::Pos2, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers,
+    }
+}
+
+#[test]
+fn gutter_selects_only_this_pitch_in_this_clip_then_quantizes_offscreen_hits() {
+    let (mut app, ctx, track, clip) = drum_paint_app();
+    app.project.clip_mut(track, clip).unwrap().length_ticks = 19_200;
+    let hit = app.project.add_note(track, clip, 42, 80, 250, 100).unwrap();
+    let kick = app.project.add_note(track, clip, 36, 95, 250, 100).unwrap();
+    let late = app
+        .project
+        .add_note(track, clip, 42, 90, 15_410, 100)
+        .unwrap();
+    let other = app.project.add_clip(track, "ghost", 0, 3840).unwrap();
+    app.project
+        .add_note(track, other, 42, 100, 250, 100)
+        .unwrap();
+    app.piano_roll.show_ghosts = true;
+    app.piano_roll.drum_step_mode = true;
+    drum_frame(&mut app, &ctx, track, clip, vec![]);
+    let hat = gutter_pos(&app.piano_roll, 42);
+    drum_frame(
+        &mut app,
+        &ctx,
+        track,
+        clip,
+        vec![egui::Event::PointerMoved(hat)],
+    );
+    assert!(
+        app.piano_roll
+            .hover_hint
+            .unwrap()
+            .contains("select the row")
+    );
+    app.focus.editor = EditorFocus::Timeline;
+    app.piano_roll.selected_notes = vec![kick];
+    for pressed in [true, false] {
+        let out = drum_frame(
+            &mut app,
+            &ctx,
+            track,
+            clip,
+            vec![gutter_button(hat, pressed, egui::Modifiers::COMMAND)],
+        );
+        if pressed {
+            assert_eq!(out.status.as_deref(), Some("2 notes selected"));
+        }
+        assert!(out.audition_events.is_empty());
+        assert!(!out.sequence_dirty && !out.gesture_active && !out.discrete_edited);
+    }
+    assert_eq!(app.focus.editor, EditorFocus::PianoRoll);
+    assert_eq!(app.piano_roll.selected_notes, [hit, late]);
+    assert_eq!(app.undo.history.undo_len(), 0);
+
+    let out = drum_frame(
+        &mut app,
+        &ctx,
+        track,
+        clip,
+        vec![egui::Event::Key {
+            key: egui::Key::Q,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(out.sequence_dirty && out.discrete_edited);
+    let starts: Vec<_> = clip_notes(&app, track, clip)
+        .iter()
+        .map(|n| n.start_tick)
+        .collect();
+    assert_eq!(starts, [240, 250, 15_360]);
+    assert_eq!(clip_notes(&app, track, other)[0].start_tick, 250);
+    assert_eq!(app.undo.history.undo_len(), 1);
+}
+
+#[test]
+fn gutter_shift_toggles_whole_folded_rows_not_individual_notes() {
+    let mut editor = Editor::new();
+    let (t, c) = (editor.track, editor.clip);
+    let a = editor.project.add_note(t, c, 60, 90, 0, 120).unwrap();
+    let b = editor.project.add_note(t, c, 60, 90, 240, 120).unwrap();
+    let other = editor.project.add_note(t, c, 72, 90, 480, 120).unwrap();
+    editor.view.pitch_view_mode = PitchViewMode::FoldUsed;
+    editor.frame(vec![]);
+    editor.view.selected_notes = vec![a, other];
+    let pos = gutter_pos(&editor.view, 60);
+    let mods = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+    for expected in [vec![a, b, other], vec![other]] {
+        editor.frame(vec![egui::Event::PointerMoved(pos)]);
+        let (out, _) = editor.frame(vec![
+            gutter_button(pos, true, mods),
+            gutter_button(pos, false, mods),
+        ]);
+        assert!(out.audition_events.is_empty());
+        assert_eq!(editor.view.selected_notes, expected);
+    }
+    // The space below the last folded row isn't a key.
+    let blank = pos + egui::vec2(0., 40.);
+    editor.frame(vec![egui::Event::PointerMoved(blank)]);
+    editor.frame(vec![gutter_button(blank, true, egui::Modifiers::COMMAND)]);
+    assert_eq!(editor.view.selected_notes, [other]);
+}
+
+#[test]
+fn gutter_does_not_switch_between_selecting_and_auditioning_mid_press() {
+    let mut editor = Editor::new();
+    let (t, c) = (editor.track, editor.clip);
+    let id = editor.project.add_note(t, c, 61, 80, 0, 120).unwrap();
+    editor.frame(vec![]);
+    let a = gutter_pos(&editor.view, 61);
+    let b = gutter_pos(&editor.view, 60);
+    let none = egui::Modifiers::NONE;
+    editor.frame(vec![egui::Event::PointerMoved(a)]);
+    for event in [
+        gutter_button(a, true, egui::Modifiers::COMMAND),
+        egui::Event::PointerMoved(b),
+        gutter_button(b, false, none),
+    ] {
+        let (out, _) = editor.frame(vec![event]);
+        assert!(out.audition_events.is_empty());
+        assert_eq!(editor.view.selected_notes, [id]);
+    }
+    let (on, _) = editor.frame(vec![gutter_button(b, true, none)]);
+    let (glide, _) = editor.frame(vec![egui::Event::PointerMoved(a)]);
+    let (off, _) = editor.frame(vec![gutter_button(a, false, none)]);
+    assert_eq!(on.audition_events, [(t, true, 60, 105)]);
+    assert_eq!(
+        glide.audition_events,
+        [(t, false, 60, 0), (t, true, 61, 105)]
+    );
+    assert_eq!(off.audition_events, [(t, false, 61, 0)]);
+    assert_eq!(editor.view.selected_notes, [id]);
+}
+
 #[test]
 fn opening_or_resizing_a_clip_frames_both_extreme_notes() {
     let mut editor = Editor::new();
