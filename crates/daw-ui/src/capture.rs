@@ -39,6 +39,9 @@ pub(crate) enum Scenario {
     Shortcuts,
     /// Help ▸ Quick Guide over the demo.
     Guide,
+    /// The demo with the Range tool selecting bars 2–3 on two tracks, and
+    /// the bass row made taller.
+    Range,
     Bindings,
     Steps,
     Correction,
@@ -95,6 +98,7 @@ impl Capture {
             Ok("bindings") => Scenario::Bindings,
             Ok("shortcuts") => Scenario::Shortcuts,
             Ok("guide") => Scenario::Guide,
+            Ok("range") => Scenario::Range,
             Ok("panels") => Scenario::Panels,
             Ok("recording") => Scenario::Recording,
             Ok("recorded") => Scenario::Recorded,
@@ -277,6 +281,20 @@ impl DawApp {
             }
             Scenario::Shortcuts => self.layout.show_shortcuts = true,
             Scenario::Guide => self.layout.show_guide = true,
+            Scenario::Range => {
+                let bar = self.project.transport.time_signature.ticks_per_bar();
+                let ids: Vec<u64> = self.project.tracks.iter().map(|t| t.id).collect();
+                if let Some(track) = ids.get(2).and_then(|&id| self.project.track_mut(id)) {
+                    track.lane_height = Some(96.0);
+                }
+                self.timeline
+                    .set_edit_mode(crate::timeline::EditMode::Range);
+                self.timeline.range = Some(crate::timeline::TimeRange {
+                    start: bar,
+                    end: bar * 3,
+                    tracks: ids.iter().take(2).copied().collect(),
+                });
+            }
             Scenario::Panels => {
                 self.layout.show_keyboard_panel = true;
                 self.files.export.open = true;

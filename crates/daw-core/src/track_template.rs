@@ -94,6 +94,7 @@ fn strip_for_template(track: &mut Track) {
     track.output_bus = None;
     track.edit_group = 0;
     track.folder.clear();
+    track.lane_height = None;
     track.sends.clear();
     for plugin in track
         .clap_instrument

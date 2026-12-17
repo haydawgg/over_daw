@@ -32,6 +32,12 @@ impl TimelineView {
         playhead: u64,
         out: &mut TimelineOutput,
     ) {
+        if self
+            .apply_range_action(ui, project, &action, selected_clip, out)
+            .is_some()
+        {
+            return;
+        }
         let meter = project.signature_map();
         let mut group = self.selection.clone();
         // Edits that change clips reach every linked take in an Edit group,
@@ -415,7 +421,14 @@ impl TimelineView {
                 }
             }
             ClipAction::InsertSilence | ClipAction::DeleteTime | ClipAction::DuplicateTime => {
-                let region = project.transport.loop_region;
+                // The Range tool's span, else the loop.
+                let mut region = project.transport.loop_region;
+                if let Some(range) = self.active_range() {
+                    region.start_tick = range.start;
+                    region.end_tick = range.end;
+                    region.enabled = true;
+                }
+                let from_range = self.active_range().is_some();
                 if region.enabled && region.is_valid() {
                     let applied = match action {
                         ClipAction::InsertSilence => {
@@ -431,13 +444,17 @@ impl TimelineView {
                         out.audio_clips_dirty = true;
                         out.full_engine_sync = true;
                         out.discrete_edited = true;
+                        let what = if from_range { "range" } else { "loop" };
                         out.status = Some(match action {
                             ClipAction::InsertSilence => {
-                                "Inserted loop length of silence".to_owned()
+                                format!("Inserted {what} length of silence")
                             }
-                            ClipAction::DeleteTime => "Deleted loop time (ripple)".to_owned(),
-                            _ => "Duplicated loop section".to_owned(),
+                            ClipAction::DeleteTime => format!("Deleted {what} time (ripple)"),
+                            _ => format!("Duplicated {what} section"),
                         });
+                        if from_range {
+                            self.clear_range_selection();
+                        }
                     } else {
                         out.status = Some(
                             "Section edit refused: a looped clip expands too far to edit safely"
@@ -664,7 +681,14 @@ impl TimelineView {
                     )
             }
             Id::InsertSilence | Id::DeleteTime | Id::DuplicateTime => {
-                project.transport.loop_region.enabled && project.transport.loop_region.is_valid()
+                self.active_range().is_some()
+                    || (project.transport.loop_region.enabled
+                        && project.transport.loop_region.is_valid())
+            }
+            Id::Copy | Id::Cut | Id::Delete | Id::LoopSelection
+                if self.active_range().is_some() =>
+            {
+                true
             }
             Id::RepeatToLoopEnd => self.loop_repeat_count(project, primary).is_ok(),
             Id::Join => joinable_midi_clips(group).is_some(),

@@ -651,3 +651,94 @@ mod keep_ranges_tests {
         );
     }
 }
+
+/// A clip that lies wholly inside a range after [`Project::split_range`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangePiece {
+    Midi { track_id: u64, clip_id: u64 },
+    Audio { track_id: u64, clip_id: u64 },
+}
+
+impl Project {
+    /// Cuts every clip on `track_ids` that crosses `start` or `end`, then
+    /// returns the clips lying wholly inside `start..end`. Frozen and unknown
+    /// tracks are skipped. Returns nothing (and changes nothing) for an
+    /// empty range.
+    pub fn split_range(&mut self, track_ids: &[u64], start: u64, end: u64) -> Vec<RangePiece> {
+        let mut pieces = Vec::new();
+        if start >= end {
+            return pieces;
+        }
+        for &track_id in track_ids {
+            if self.track(track_id).is_none_or(Track::is_frozen) {
+                continue;
+            }
+            for cut in [start, end] {
+                // A split replaces the clip list, so find crossings again
+                // after each one (looped audio can split into several pieces).
+                while let Some(id) = self.track(track_id).and_then(|t| {
+                    t.clips
+                        .iter()
+                        .find(|c| c.start_tick < cut && cut < c.start_tick + c.length_ticks)
+                        .map(|c| c.id)
+                }) {
+                    if self.split_midi_clip(track_id, id, cut).is_none() {
+                        break;
+                    }
+                }
+                while let Some(id) = self.track(track_id).and_then(|t| {
+                    t.audio_clips
+                        .iter()
+                        .find(|c| c.start_tick < cut && cut < c.end_tick())
+                        .map(|c| c.id)
+                }) {
+                    if self.split_audio_clip(track_id, id, cut).is_none() {
+                        break;
+                    }
+                }
+            }
+            let Some(track) = self.track(track_id) else {
+                continue;
+            };
+            pieces.extend(
+                track
+                    .clips
+                    .iter()
+                    .filter(|c| c.start_tick >= start && c.start_tick + c.length_ticks <= end)
+                    .map(|c| RangePiece::Midi {
+                        track_id,
+                        clip_id: c.id,
+                    }),
+            );
+            pieces.extend(
+                track
+                    .audio_clips
+                    .iter()
+                    .filter(|c| c.start_tick >= start && c.end_tick() <= end)
+                    .map(|c| RangePiece::Audio {
+                        track_id,
+                        clip_id: c.id,
+                    }),
+            );
+        }
+        pieces
+    }
+
+    /// Removes everything on `track_ids` between `start` and `end`, cutting
+    /// clips that cross the edges so the music outside the range stays put.
+    /// Automation and other tracks are untouched. Returns whether anything
+    /// was removed.
+    pub fn clear_range(&mut self, track_ids: &[u64], start: u64, end: u64) -> bool {
+        let pieces = self.split_range(track_ids, start, end);
+        let mut removed = false;
+        for piece in pieces {
+            removed |= match piece {
+                RangePiece::Midi { track_id, clip_id } => self.delete_clip(track_id, clip_id),
+                RangePiece::Audio { track_id, clip_id } => {
+                    self.delete_audio_clip(track_id, clip_id)
+                }
+            };
+        }
+        removed
+    }
+}

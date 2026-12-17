@@ -49,7 +49,7 @@ impl TimelineView {
                     && !daw_core::Track::solo_audible(&project.tracks[track_idx], &project.tracks));
 
             let (lane_rect, lane_resp) = ui.allocate_exact_size(
-                egui::vec2(canvas_width, lane_height),
+                egui::vec2(canvas_width, self.track_height(&project.tracks[track_idx])),
                 egui::Sense::click_and_drag(),
             );
             let lane_label = format!("{} lane", project.tracks[track_idx].name);
@@ -123,6 +123,24 @@ impl TimelineView {
                 *selected_clip = Some(pill_clip);
                 self.selection = vec![(pill_track, pill_clip)];
                 self.take_menu = Some((pill_track, pill_clip));
+            } else if self.edit_mode == EditMode::Range
+                && lane_resp.drag_started()
+                && let Some(pos) = ui
+                    .input(|i| i.pointer.press_origin())
+                    .or_else(|| lane_resp.interact_pointer_pos())
+            {
+                // Range tool: any drag on a lane selects time, over clips too.
+                *editor_focus = EditorFocus::Timeline;
+                ui.ctx().memory_mut(|m| m.stop_text_input());
+                *selected_track_id = Some(track_id);
+                *selected_clip = None;
+                let tick = meter.snap(pointer_tick(pos, lane_rect, px_per_tick), self.snap);
+                self.begin_range(track_id, tick);
+            } else if self.edit_mode == EditMode::Range && lane_resp.clicked() {
+                // A click drops the range and selects the track.
+                *editor_focus = EditorFocus::Timeline;
+                *selected_track_id = Some(track_id);
+                self.clear_range_selection();
             } else if lane_resp.drag_started()
                 && let Some(pos) = ui
                     .input(|i| i.pointer.press_origin())
@@ -1200,6 +1218,8 @@ impl TimelineView {
         }
 
         self.handle_lane_drag(ui, frame, grid, tempo, audio_cache, &lane_rects);
+        self.update_range_drag(ui, frame.project, &lane_rects, px_per_tick, frame.out);
+        self.paint_range(ui, &lane_rects, px_per_tick);
         let project = &*frame.project;
         // Loop boundaries across all lanes: dashed amber edges only. The
         // ruler carries the filled band; a wash over the lanes tinted every

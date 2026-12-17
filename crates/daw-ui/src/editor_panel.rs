@@ -256,7 +256,14 @@ impl DawApp {
             } else {
                 0.0
             };
-            let fit_h = 112.0 + crate::timeline::sections_lane_height(&self.project) + rows * self.timeline.row_height() + sublane_h + master_sublane_h
+            let rows_h: f32 = self
+                .project
+                .tracks
+                .iter()
+                .take(rows as usize)
+                .map(|track| self.timeline.track_height(track))
+                .sum();
+            let fit_h = 112.0 + crate::timeline::sections_lane_height(&self.project) + rows_h + sublane_h + master_sublane_h
                 + if self.timeline.tempo_lane.visible { tempo_lane::HEIGHT } else { 0.0 }
                 + if self.project.tempo_points.is_empty() { 0.0 } else { 12.0 };
             let timeline_h = self
