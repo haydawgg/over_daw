@@ -8,6 +8,7 @@ license.workspace = true
 hound.workspace = true
 daw-core.workspace = true
 daw-engine.workspace = true
+daw-mcp.workspace = true
 daw-plugins.workspace = true
 eframe.workspace = true
 egui.workspace = true

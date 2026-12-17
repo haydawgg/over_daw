@@ -1,0 +1,410 @@
+//! Built-in and discovered CLAP/VST3/AU plug-in resolution, preset loading,
+//! and parameter introspection/mutation helpers.
+
+use daw_core::ClapPluginConfig;
+use daw_engine::DiscoveredClapPlugin;
+use daw_engine::clap_host::BUILTIN_BUNDLE_PATH;
+use daw_plugins::{
+    Chorus, Compressor, Delay, DrumRack, Drums, Eq, FmKeys, GM_PLAYER_ID, GmPlayer, Kernel,
+    Limiter, ParamSpec, PluginInfo, Reverb, Sampler, Saturator, Unit, merge_preset_state,
+    preset_state, presets::factory_presets_for,
+};
+use serde::Serialize;
+use serde_json::{Map, Value};
+
+const ODP1_MAGIC: &[u8; 4] = b"ODP1";
+
+/// Serializable parameter descriptor returned to MCP clients.
+#[derive(Debug, Clone, Serialize)]
+pub struct ParamDto {
+    pub id: u32,
+    pub name: String,
+    pub min: f64,
+    pub max: f64,
+    pub default: f64,
+    pub value: f64,
+    pub stepped: bool,
+    pub readonly: bool,
+    pub unit: String,
+    pub display: String,
+}
+
+/// Summary of one available plug-in (built-in or third-party).
+#[derive(Debug, Clone, Serialize)]
+pub struct PluginCatalogEntry {
+    pub plugin_id: String,
+    pub name: String,
+    pub bundle_path: String,
+    pub builtin: bool,
+    pub is_instrument: bool,
+    pub is_effect: bool,
+    pub has_sidechain: bool,
+    pub vendor: Option<String>,
+    pub factory_presets: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<ParamDto>,
+}
+
+/// Returns static metadata for every built-in OverDAW plug-in.
+#[must_use]
+pub fn all_builtin_infos() -> [&'static PluginInfo; 12] {
+    [
+        &Drums::INFO,
+        &DrumRack::INFO,
+        &FmKeys::INFO,
+        &Sampler::INFO,
+        &GmPlayer::INFO,
+        &Chorus::INFO,
+        &Compressor::INFO,
+        &Delay::INFO,
+        &Eq::INFO,
+        &Limiter::INFO,
+        &Reverb::INFO,
+        &Saturator::INFO,
+    ]
+}
+
+/// Looks up built-in `PluginInfo` by ID or common alias (`"drums"`, `"fm-keys"`, `"eq"`, etc.).
+#[must_use]
+pub fn find_builtin_info(query: &str) -> Option<&'static PluginInfo> {
+    let norm = query.trim().to_ascii_lowercase();
+    let canonical = match norm.as_str() {
+        "drums" | "overdaw drums" | "drum" => daw_plugins::DRUMS_ID,
+        "drum-rack" | "drum_rack" | "drum rack" | "overdaw drum rack" | "rack" => {
+            daw_plugins::DRUM_RACK_ID
+        }
+        "fm-keys" | "fm_keys" | "fm keys" | "keys" | "ep" | "overdaw fm keys" => {
+            "org.overdaw.fm-keys"
+        }
+        "sampler" | "overdaw sampler" => daw_plugins::SAMPLER_ID,
+        "gm-player" | "gm_player" | "gm" | "soundfont" => GM_PLAYER_ID,
+        "chorus" | "overdaw chorus" => "org.overdaw.chorus",
+        "compressor" | "comp" | "overdaw compressor" => daw_plugins::COMPRESSOR_ID,
+        "delay" | "overdaw delay" => daw_plugins::DELAY_ID,
+        "eq" | "overdaw eq" => daw_plugins::EQ_ID,
+        "limiter" | "overdaw limiter" => daw_plugins::LIMITER_ID,
+        "reverb" | "overdaw reverb" => daw_plugins::REVERB_ID,
+        "saturator" | "sat" | "overdaw saturator" => daw_plugins::SATURATOR_ID,
+        _ => norm.as_str(),
+    };
+    all_builtin_infos().into_iter().find(|info| {
+        info.id.eq_ignore_ascii_case(canonical) || info.name.eq_ignore_ascii_case(query.trim())
+    })
+}
+
+/// Builds a combined plug-in catalog covering built-ins (with presets & params) and discovered third-party plug-ins.
+#[must_use]
+pub fn build_plugin_catalog(discovered: &[DiscoveredClapPlugin]) -> Vec<PluginCatalogEntry> {
+    let mut entries = Vec::new();
+    for info in all_builtin_infos() {
+        let is_instrument = matches!(
+            info.id,
+            daw_plugins::DRUMS_ID
+                | daw_plugins::DRUM_RACK_ID
+                | "org.overdaw.fm-keys"
+                | daw_plugins::SAMPLER_ID
+                | GM_PLAYER_ID
+        );
+        let has_sidechain = info.id == daw_plugins::COMPRESSOR_ID;
+        entries.push(PluginCatalogEntry {
+            plugin_id: info.id.to_owned(),
+            name: info.name.to_owned(),
+            bundle_path: BUILTIN_BUNDLE_PATH.to_owned(),
+            builtin: true,
+            is_instrument,
+            is_effect: !is_instrument,
+            has_sidechain,
+            vendor: Some(daw_plugins::VENDOR.to_owned()),
+            factory_presets: factory_presets_for(info.id)
+                .into_iter()
+                .map(|p| p.name.to_owned())
+                .collect(),
+            params: info
+                .params
+                .iter()
+                .map(|spec| param_dto_from_spec(spec, spec.default))
+                .collect(),
+        });
+    }
+    for d in discovered {
+        if find_builtin_info(&d.id).is_some() {
+            continue;
+        }
+        entries.push(PluginCatalogEntry {
+            plugin_id: d.id.clone(),
+            name: d.name.clone(),
+            bundle_path: d.path.display().to_string(),
+            builtin: false,
+            is_instrument: d.is_instrument,
+            is_effect: d.is_effect,
+            has_sidechain: d.has_sidechain,
+            vendor: d.vendor.clone(),
+            factory_presets: Vec::new(),
+            params: Vec::new(),
+        });
+    }
+    entries
+}
+
+/// Resolves a plug-in query (built-in alias, ID, or discovered third-party ID/name) to a [`ClapPluginConfig`].
+pub fn resolve_plugin_config(
+    query: &str,
+    discovered: &[DiscoveredClapPlugin],
+    prefer_instrument: Option<bool>,
+) -> Result<ClapPluginConfig, String> {
+    if let Some(info) = find_builtin_info(query) {
+        let state_blob = preset_state(info.id, &[]).unwrap_or_default().into();
+        return Ok(ClapPluginConfig {
+            bundle_path: BUILTIN_BUNDLE_PATH.to_owned(),
+            plugin_id: info.id.to_owned(),
+            plugin_name: info.name.to_owned(),
+            bypassed: false,
+            isolated: false,
+            state_blob,
+            sidechain_track_id: None,
+            uid: 0,
+        });
+    }
+    let needle = query.trim().to_ascii_lowercase();
+    let role_matches = |d: &DiscoveredClapPlugin| match prefer_instrument {
+        Some(true) => d.is_instrument,
+        Some(false) => d.is_effect,
+        None => true,
+    };
+    let found = discovered
+        .iter()
+        .find(|d| d.id.eq_ignore_ascii_case(query.trim()) && role_matches(d))
+        .or_else(|| {
+            discovered
+                .iter()
+                .find(|d| d.name.eq_ignore_ascii_case(query.trim()) && role_matches(d))
+        })
+        .or_else(|| {
+            discovered
+                .iter()
+                .find(|d| d.name.to_ascii_lowercase().contains(&needle) && role_matches(d))
+        })
+        .ok_or_else(|| {
+            format!("plug-in {query:?} not found (call list_plugins to inspect available plug-ins)")
+        })?;
+
+    Ok(ClapPluginConfig {
+        bundle_path: found.path.display().to_string(),
+        plugin_id: found.id.clone(),
+        plugin_name: found.name.clone(),
+        bypassed: false,
+        isolated: found.default_isolation(),
+        state_blob: Vec::new().into(),
+        sidechain_track_id: None,
+        uid: 0,
+    })
+}
+
+/// Applies a built-in factory preset by name (case-insensitive) while preserving any `ODX1` extra payload.
+pub fn apply_builtin_preset(
+    plugin_id: &str,
+    preset_name: &str,
+    existing_blob: &[u8],
+) -> Result<Vec<u8>, String> {
+    let presets = factory_presets_for(plugin_id);
+    if presets.is_empty() {
+        return Err(format!("no built-in factory presets for {plugin_id:?}"));
+    }
+    let preset = presets
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(preset_name.trim()))
+        .ok_or_else(|| {
+            let names: Vec<&str> = presets.iter().map(|p| p.name).collect();
+            format!(
+                "unknown preset {preset_name:?} for {plugin_id}; available: {}",
+                names.join(", ")
+            )
+        })?;
+    let raw = preset_state(plugin_id, preset.params)
+        .ok_or_else(|| format!("failed to build preset {preset_name:?}"))?;
+    Ok(merge_preset_state(existing_blob, &raw))
+}
+
+/// Parses parameter values out of an `ODP1` state blob.
+#[must_use]
+pub fn parse_odp1_values(blob: &[u8]) -> Vec<(u32, f64)> {
+    if blob.len() < 8 || &blob[..4] != ODP1_MAGIC {
+        return Vec::new();
+    }
+    let count = u32::from_le_bytes(blob[4..8].try_into().unwrap_or([0; 4])) as usize;
+    let mut out = Vec::with_capacity(count.min(256));
+    for i in 0..count {
+        let offset = 8 + i * 12;
+        if offset + 12 > blob.len() {
+            break;
+        }
+        let id = u32::from_le_bytes(blob[offset..offset + 4].try_into().unwrap_or([0; 4]));
+        let val = f64::from_le_bytes(blob[offset + 4..offset + 12].try_into().unwrap_or([0; 8]));
+        out.push((id, val));
+    }
+    out
+}
+
+/// Returns parameter descriptors + current values for a built-in plug-in's saved `state_blob`.
+#[must_use]
+pub fn inspect_builtin_params(plugin_id: &str, state_blob: &[u8]) -> Option<Vec<ParamDto>> {
+    let info = find_builtin_info(plugin_id)?;
+    let saved = parse_odp1_values(state_blob);
+    Some(
+        info.params
+            .iter()
+            .map(|spec| {
+                let value = saved
+                    .iter()
+                    .find(|(id, _)| *id == spec.id)
+                    .map_or(spec.default, |(_, v)| *v);
+                param_dto_from_spec(spec, value)
+            })
+            .collect(),
+    )
+}
+
+/// Resolves a map of `{ "param_name_or_id": f64 }` against a list of parameter descriptors.
+pub fn resolve_param_updates(
+    params: &[ParamDto],
+    updates: &Map<String, Value>,
+) -> Result<Vec<(u32, f64)>, String> {
+    let mut resolved = Vec::with_capacity(updates.len());
+    for (key, val) in updates {
+        let num = val
+            .as_f64()
+            .ok_or_else(|| format!("parameter {key:?} value must be a number"))?;
+        if !num.is_finite() {
+            return Err(format!("parameter {key:?} value must be finite"));
+        }
+        let norm_key = normalize_param_key(key);
+        let spec = if let Ok(id) = key.trim().parse::<u32>() {
+            params.iter().find(|p| p.id == id)
+        } else {
+            params
+                .iter()
+                .find(|p| normalize_param_key(&p.name) == norm_key)
+                .or_else(|| {
+                    params
+                        .iter()
+                        .find(|p| normalize_param_key(&p.name).contains(&norm_key))
+                })
+        }
+        .ok_or_else(|| {
+            let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+            format!("unknown parameter {key:?}; available: {}", names.join(", "))
+        })?;
+        if spec.readonly {
+            return Err(format!("parameter {:?} is read-only", spec.name));
+        }
+        let clamped = num.clamp(spec.min, spec.max);
+        let final_val = if spec.stepped {
+            clamped.round()
+        } else {
+            clamped
+        };
+        resolved.push((spec.id, final_val));
+    }
+    Ok(resolved)
+}
+
+/// Rebuilds a built-in `ODP1` state blob with `updates` merged over `existing_blob`, preserving `ODX1` payloads.
+pub fn update_builtin_state_blob(
+    plugin_id: &str,
+    existing_blob: &[u8],
+    updates: &[(u32, f64)],
+) -> Option<Vec<u8>> {
+    let info = find_builtin_info(plugin_id)?;
+    let saved = parse_odp1_values(existing_blob);
+    let merged: Vec<(u32, f64)> = info
+        .params
+        .iter()
+        .map(|spec| {
+            let cur = saved
+                .iter()
+                .find(|(id, _)| *id == spec.id)
+                .map_or(spec.default, |(_, v)| *v);
+            let next = updates
+                .iter()
+                .rev()
+                .find(|(id, _)| *id == spec.id)
+                .map_or(cur, |(_, v)| *v);
+            (spec.id, next)
+        })
+        .collect();
+    // Deduplicate/clamp via preset_state, then preserve any existing ODX1 extra payload.
+    let raw = preset_state(plugin_id, &merged)?;
+    Some(merge_preset_state(existing_blob, &raw))
+}
+
+fn normalize_param_key(s: &str) -> String {
+    s.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
+fn param_dto_from_spec(spec: &ParamSpec, value: f64) -> ParamDto {
+    let clamped = if value.is_finite() {
+        value.clamp(spec.min, spec.max)
+    } else {
+        spec.default
+    };
+    let final_val = if spec.stepped {
+        clamped.round()
+    } else {
+        clamped
+    };
+    let unit = match spec.unit {
+        Unit::Percent => "%",
+        Unit::Decibels => "dB",
+        Unit::Hertz => "Hz",
+        Unit::Milliseconds => "ms",
+        Unit::Seconds => "s",
+        Unit::Ratio => ":1",
+        Unit::Multiplier => "x",
+        Unit::Cents => "cents",
+        Unit::GmProgram => "GM Program",
+        Unit::Plain => "",
+    };
+    ParamDto {
+        id: spec.id,
+        name: spec.name.to_owned(),
+        min: spec.min,
+        max: spec.max,
+        default: spec.default,
+        value: final_val,
+        stepped: spec.stepped,
+        readonly: false,
+        unit: unit.to_owned(),
+        display: format!("{final_val:.2} {unit}").trim().to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_builtin_aliases_presets_and_param_updates() {
+        let cfg = resolve_plugin_config("drums", &[], Some(true)).unwrap();
+        assert_eq!(cfg.plugin_id, daw_plugins::DRUMS_ID);
+
+        let preset_blob =
+            apply_builtin_preset(&cfg.plugin_id, "Punchy 808", &cfg.state_blob).unwrap();
+        let params = inspect_builtin_params(&cfg.plugin_id, &preset_blob).unwrap();
+        let kick_tune = params.iter().find(|p| p.name == "Kick Tune").unwrap();
+        assert!((kick_tune.value - 42.0).abs() < 1e-6);
+
+        let mut map = Map::new();
+        map.insert("kick_tune".to_owned(), Value::from(48.0));
+        map.insert("Drive".to_owned(), Value::from(0.5));
+        let updates = resolve_param_updates(&params, &map).unwrap();
+        let updated_blob =
+            update_builtin_state_blob(&cfg.plugin_id, &preset_blob, &updates).unwrap();
+        let after = inspect_builtin_params(&cfg.plugin_id, &updated_blob).unwrap();
+        assert!((after.iter().find(|p| p.name == "Kick Tune").unwrap().value - 48.0).abs() < 1e-6);
+        assert!((after.iter().find(|p| p.name == "Drive").unwrap().value - 0.5).abs() < 1e-6);
+    }
+}

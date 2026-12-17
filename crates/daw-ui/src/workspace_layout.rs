@@ -136,6 +136,8 @@ impl DawApp {
             sample_folders: self.samples.folders.clone(),
             sample_browser_open: self.samples.open,
             favorite_samples: self.samples.favorites.clone(),
+            coproducer_enabled: self.coproducer.enabled,
+            coproducer_follow_ai: self.coproducer.follow_ai,
         }
     }
 

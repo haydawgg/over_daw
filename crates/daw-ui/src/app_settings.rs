@@ -80,6 +80,16 @@ pub(crate) struct AppSettings {
     /// Starred sample-browser files, deduped on load.
     #[serde(default)]
     pub favorite_samples: Vec<PathBuf>,
+    /// Live Co-Producer MCP server enabled on desktop launch.
+    #[serde(default = "default_true")]
+    pub coproducer_enabled: bool,
+    /// Auto-select tracks and clips modified by the Co-Producer agent.
+    #[serde(default = "default_true")]
+    pub coproducer_follow_ai: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn legacy_setup_complete() -> bool {
@@ -118,6 +128,8 @@ impl Default for AppSettings {
             sample_folders: Vec::new(),
             sample_browser_open: false,
             favorite_samples: Vec::new(),
+            coproducer_enabled: true,
+            coproducer_follow_ai: true,
         }
     }
 }
@@ -236,6 +248,8 @@ mod tests {
             sample_browser_open: true,
             favorite_samples: vec![PathBuf::from("fav.wav")],
             mixer_tab: true,
+            coproducer_enabled: false,
+            coproducer_follow_ai: false,
         };
         saved.save_to(&path).unwrap();
         assert_eq!(AppSettings::load_from(&path), Some(saved));

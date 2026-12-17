@@ -258,10 +258,25 @@ impl DawApp {
                     let view_w = theme::segmented_width(ui, &view_labels, theme::Size::Medium);
                     let show_panel_icons = row.width() > 1000.;
                     // Right group: status/actions, panel toggles, then search.
-                    let actions_w = if narrow { 236. } else { 300. };
+                    let full_ai = row.width() >= 1760.0;
+                    let actions_w = if narrow {
+                        278.
+                    } else if full_ai {
+                        396.
+                    } else {
+                        346.
+                    };
                     let icons_w = if show_panel_icons { 116. } else { 0. };
                     let room = row.right() - left_end - actions_w - icons_w - view_w - 40.0;
-                    let search_w = if room >= 360.0 { 220.0 } else if room >= 60.0 { 24.0 } else { 0.0 };
+                    let search_w = if room >= 490.0 {
+                        220.0
+                    } else if room >= 350.0 {
+                        165.0
+                    } else if room >= 60.0 {
+                        24.0
+                    } else {
+                        0.0
+                    };
                     let right_start = row.right() - actions_w - icons_w - search_w - 12.0;
                     let ideal = row.center().x - view_w / 2.0;
                     let view_left = if ideal >= left_end + 12.0 && ideal + view_w <= right_start - 12.0 {
@@ -323,6 +338,26 @@ impl DawApp {
                             .clicked()
                         {
                             self.run_command(Id::MidiLearn, &ctx, ui_time);
+                        }
+                        if ui
+                            .add(
+                                Button::new(if full_ai { "Co-Producer" } else { "AI" })
+                                    .pill()
+                                    .leading_dot(if !self.coproducer.enabled {
+                                        theme::palette::TEXT_FAINT
+                                    } else if self.coproducer.read_only {
+                                        role::SOLO
+                                    } else if self.coproducer.is_running() {
+                                        role::ONLINE
+                                    } else {
+                                        role::DANGER
+                                    })
+                                    .toggled(self.coproducer.panel_open, role::ACCENT, OnStyle::Tint)
+                                    .tooltip("Live Co-Producer MCP server settings, stdio bridge config, and activity"),
+                            )
+                            .clicked()
+                        {
+                            self.coproducer.panel_open = !self.coproducer.panel_open;
                         }
                         if ui
                             .add(
