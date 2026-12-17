@@ -1,5 +1,5 @@
 {
-  "about": "Free CLAP plug-ins that work in OverDAW. Read by scripts/install-free-clap-plugins.ps1. Binaries are not stored in this repository; the script downloads each one from its author's official release. Assets GitHub publishes no digest for are pinned in a plug-in's \"sha256\" map (asset file name to SHA-256); the script verifies against it and warns when neither exists.",
+  "about": "Free CLAP plug-ins that work in OverDAW. Read by scripts/install-free-clap-plugins.ps1. Binaries are not stored in this repository; the script downloads each one from its author's official release. Assets GitHub publishes no digest for are pinned in a plug-in's \"sha256\" map (asset file name to SHA-256); the script verifies against it and refuses to install when neither exists.",
   "plugins": [
     {
       "id": "surge-xt",
