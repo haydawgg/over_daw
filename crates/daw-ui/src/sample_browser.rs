@@ -436,6 +436,12 @@ impl DawApp {
                 return;
             }
             let Some(tid) = self.active_track_id() else {
+                let message = if self.master_selected() {
+                    format!("Select a track to load {}", plugin.name)
+                } else {
+                    format!("Add a track to load {}", plugin.name)
+                };
+                self.set_status(message, true, ui_time);
                 return;
             };
             let cfg = daw_core::ClapPluginConfig {
