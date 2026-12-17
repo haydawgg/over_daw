@@ -908,7 +908,17 @@ impl DawApp {
                         });
                     }
                     // Pre-fader utility: input trim, phase invert, stereo width.
+                    // Rarely touched, so it stays folded unless a value differs
+                    // from the default (then it opens to show why the track sounds
+                    // different).
                     let mut utility_changed = false;
+                    let utility_set = track.input_trim_db != 0.0
+                        || track.stereo_width != 1.0
+                        || track.phase_invert;
+                    egui::CollapsingHeader::new("Trim, Width & Polarity")
+                        .id_salt(("inspector_utility", generation, tid))
+                        .default_open(utility_set)
+                        .show(ui, |ui| {
                     // Same shape as Volume and Pan: caption, slider, editable value box.
                     ui.horizontal(|ui| {
                         theme::caption_fixed(ui, "Trim");
@@ -1005,6 +1015,7 @@ impl DawApp {
                             synth_discrete = true;
                         }
                     });
+                        });
                     if utility_changed {
                         pending_cmds.push(Command::SetTrackUtility {
                             track_id: tid,
@@ -1561,16 +1572,12 @@ fn track_edit_options(
                     .char_limit(96)
                     .desired_width(ui.available_width()),
             )
-            .on_hover_text("Separate nested folders with / and fold them in View > Studio.");
+            .on_hover_text(
+                "Separate nested folders with /. Or right-click a track: Move to Folder.",
+            );
         *synth_gesture |= path.has_focus();
         if path.lost_focus() {
-            track.folder = track
-                .folder
-                .split('/')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("/");
+            track.folder = crate::timeline::normalize_folder(&track.folder);
         }
     });
     if track.accepts_clips() {

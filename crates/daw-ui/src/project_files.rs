@@ -4173,7 +4173,9 @@ mod tests {
         let mut app = DawApp::new();
         let first = app.project.tracks[0].id;
         let second = app.project.add_track("Track 1").unwrap();
+        // A rename can repeat a name even though new tracks never do.
         app.project.track_mut(first).unwrap().name = "Track 1".to_owned();
+        app.project.track_mut(second).unwrap().name = "Track 1".to_owned();
         app.files.export.destination = Some(PathBuf::from("/tmp/stems"));
         app.files.export.stem_selection.insert(first);
         app.files.export.stem_selection.insert(second);

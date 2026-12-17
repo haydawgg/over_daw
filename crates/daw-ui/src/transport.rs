@@ -158,6 +158,39 @@ pub struct TransportRecordUi<'a> {
     pub learn_badges: [Option<String>; 3],
 }
 
+/// Short tags for the record-options button, most important first (punch
+/// changes what is kept; count-in only delays the start). Painted right to
+/// left, dropping any that do not fit.
+fn record_option_tags(record: &TransportRecordUi<'_>) -> Vec<&'static str> {
+    let mut tags = Vec::new();
+    if crate::punch::active(*record.punch_region) {
+        tags.push("PUNCH");
+    }
+    let taking = record.session.is_some() || record.recording;
+    match *record.count_in_bars {
+        _ if taking => {}
+        0 => {}
+        1 => tags.push("COUNT 1"),
+        _ => tags.push("COUNT 2"),
+    }
+    tags
+}
+
+/// Tooltip lines spelling out the tags in full.
+fn record_option_details(record: &TransportRecordUi<'_>, meter: &SignatureMap) -> String {
+    let mut details = String::new();
+    match *record.count_in_bars {
+        0 => {}
+        1 => details.push_str("\nCount-in: 1 bar"),
+        bars => details.push_str(&format!("\nCount-in: {bars} bars")),
+    }
+    if crate::punch::active(*record.punch_region) {
+        details.push('\n');
+        details.push_str(&crate::punch::label(*record.punch_region, meter));
+    }
+    details
+}
+
 /// The destination is also the recording-options button. Its fixed footprint
 /// keeps the next control still for long names, multi-arm and count-in.
 fn destination_button(
@@ -165,6 +198,7 @@ fn destination_button(
     width: f32,
     record: &TransportRecordUi<'_>,
     tracks: &[daw_core::Shared<daw_core::Track>],
+    meter: &SignatureMap,
 ) -> egui::Response {
     let armed = record.armed_track_name.as_deref();
     let name = armed
@@ -190,7 +224,8 @@ fn destination_button(
             .fixed_width(width)
             .accessible_label(format!("Recording options: {label} · {name}"))
             .tooltip(format!(
-                "{label} · {name}\nRecording options: source, count-in, and metronome level"
+                "{label} · {name}{}\nRecording options: source, count-in, punch, and metronome level",
+                record_option_details(record, meter)
             )),
     );
     let rect = response.rect;
@@ -207,6 +242,31 @@ fn destination_button(
         egui::FontId::new(10.0, theme::semibold()),
         color,
     );
+    // Count-in and punch change what Record does, so their state shows on
+    // the button instead of only inside the options popover.
+    let label_right = left
+        + painter
+            .layout_no_wrap(
+                label.to_owned(),
+                egui::FontId::new(10.0, theme::semibold()),
+                color,
+            )
+            .size()
+            .x;
+    let mut tag_right = rect.right() - 22.0;
+    for tag in record_option_tags(record) {
+        let galley = painter.layout_no_wrap(
+            tag.to_owned(),
+            egui::FontId::new(9.0, theme::semibold()),
+            role::ACCENT,
+        );
+        let tag_left = tag_right - galley.size().x;
+        if tag_left < label_right + 6.0 {
+            break;
+        }
+        painter.galley(egui::pos2(tag_left, rect.top() + 3.0), galley, role::ACCENT);
+        tag_right = tag_left - 5.0;
+    }
     let mut job = egui::text::LayoutJob::simple_singleline(
         name.to_owned(),
         egui::FontId::proportional(12.0),
@@ -284,7 +344,7 @@ pub struct TransportBar {
     taps: Vec<f64>,
     pub(crate) focus_tempo: bool,
     /// Show the position as minutes:seconds instead of bar:beat:tick.
-    show_clock: bool,
+    pub(crate) show_clock: bool,
     /// Section spans to draw on the overview (set by the app each frame).
     pub sections: Vec<daw_core::SongSection>,
     pub show_overview: bool,
@@ -1009,7 +1069,7 @@ impl TransportBar {
 
                         // Hairline separating the record action from its options.
                         theme::divider_v(ui, 18.0);
-                        destination_button(ui, destination_w, &record, tracks)
+                        destination_button(ui, destination_w, &record, tracks, &meter)
                     },
                 )
                 .inner;
@@ -1038,7 +1098,7 @@ impl TransportBar {
             if !compact && ui
                 .add_enabled(
                     record.capture_ready && !recording,
-                    Button::new("Capture")
+                    Button::new("Capture MIDI")
                         .small()
                         .tooltip(
                             "Keep your recent phrase on the instruments you played, including notes held across a loop",

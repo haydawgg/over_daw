@@ -34,6 +34,7 @@ mod engine_sync;
 #[cfg(test)]
 mod feel_tests;
 mod go_to_bar;
+mod guide;
 mod history;
 mod keyboard_input;
 mod media;
@@ -461,6 +462,7 @@ impl DawApp {
                 tip_index: 0,
                 window_title: "OverDAW — Untitled".to_owned(),
                 show_shortcuts: false,
+                show_guide: false,
                 show_audio_settings: false,
                 show_synth_panel: true,
                 show_mixer_inspector: false,
@@ -791,6 +793,7 @@ impl eframe::App for DawApp {
         // drain again so Touch/Latch writes from its sliders land same-frame.
         self.drain_auto_write_requests(ui_time, frame_before.as_ref());
         self.draw_shortcuts_window(&ctx);
+        self.draw_guide_window(&ctx, ui_time);
         if self
             .capture
             .as_ref()

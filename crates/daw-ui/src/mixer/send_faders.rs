@@ -466,6 +466,9 @@ mod tests {
         assert!(!panel.labels.iter().any(|(s, _)| s == "Sends on Faders"));
         let a = panel.project.add_return_track("Cue").unwrap();
         let b = panel.project.add_return_track("Cue").unwrap();
+        // New tracks are numbered, but a rename can still repeat a name;
+        // the picker must tell them apart by position.
+        panel.project.track_mut(b).unwrap().name = "Cue".to_owned();
         let before = panel.project.clone();
         for (label, id) in [("1 · Cue", a), ("2 · Cue", b)] {
             panel.click("Sends on Faders");

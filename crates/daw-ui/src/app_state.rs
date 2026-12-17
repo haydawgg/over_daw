@@ -174,6 +174,8 @@ pub(crate) struct Layout {
     pub(crate) window_title: String,
     /// Keyboard Shortcuts window (F1).
     pub(crate) show_shortcuts: bool,
+    /// Help ▸ Quick Guide window.
+    pub(crate) show_guide: bool,
     pub(crate) show_audio_settings: bool,
     pub(crate) show_synth_panel: bool,
     /// Inspector in the Mixer view, kept apart so the strips get the width by

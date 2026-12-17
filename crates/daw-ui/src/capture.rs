@@ -37,6 +37,8 @@ pub(crate) enum Scenario {
     Palette,
     /// Generated shortcut reference over the demo.
     Shortcuts,
+    /// Help ▸ Quick Guide over the demo.
+    Guide,
     Bindings,
     Steps,
     Correction,
@@ -92,6 +94,7 @@ impl Capture {
             Ok("steps") => Scenario::Steps,
             Ok("bindings") => Scenario::Bindings,
             Ok("shortcuts") => Scenario::Shortcuts,
+            Ok("guide") => Scenario::Guide,
             Ok("panels") => Scenario::Panels,
             Ok("recording") => Scenario::Recording,
             Ok("recorded") => Scenario::Recorded,
@@ -273,6 +276,7 @@ impl DawApp {
                 self.shortcuts.customize = true;
             }
             Scenario::Shortcuts => self.layout.show_shortcuts = true,
+            Scenario::Guide => self.layout.show_guide = true,
             Scenario::Panels => {
                 self.layout.show_keyboard_panel = true;
                 self.files.export.open = true;

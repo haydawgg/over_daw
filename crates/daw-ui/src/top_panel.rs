@@ -137,6 +137,7 @@ impl DawApp {
                         self.command_toggle(ui, Id::Inspector, inspector_open, ui_time);
                         self.command_item(ui,Id::Studio,ui_time);
                         self.command_toggle(ui, Id::Overview, self.transport.show_overview, ui_time);
+                        self.command_toggle(ui, Id::ClockTime, self.transport.show_clock, ui_time);
                         self.command_toggle(ui, Id::SampleBrowser, self.samples.open, ui_time);
                         self.command_toggle(ui, Id::KeyboardPanel, self.layout.show_keyboard_panel, ui_time);
                         self.command_toggle(ui, Id::Tips, !self.layout.tips_dismissed, ui_time);
@@ -228,6 +229,7 @@ impl DawApp {
                     });
                     ui.menu_button("Help", |ui| {
                         ui.set_min_width(220.0);
+                        self.command_item(ui, Id::Guide, ui_time);
                         self.command_item(ui, Id::FindCommand, ui_time);
                         self.command_item(ui, Id::Shortcuts, ui_time);
                         self.command_item(ui, Id::Reliability, ui_time);
@@ -385,7 +387,14 @@ impl DawApp {
                     // project name changes length.
                     let quick_export = width >= 620.0;
                     let actions_w = if !quick_learn { 116. } else if !quick_export { 182. } else if narrow { 255. } else { 300. };
-                    let icons_w = if show_panel_icons { 116. } else { 0. };
+                    // The sample browser is the main way to bring sounds in, so it
+                    // carries a word, not just an icon, whenever the row has room.
+                    let label_browser = row.width() >= 1400.0;
+                    let icons_w = match (show_panel_icons, label_browser) {
+                        (false, _) => 0.,
+                        (true, false) => 116.,
+                        (true, true) => 176.,
+                    };
                     let search_w = if row.width() >= 1400.0 {
                         220.0
                     } else if row.width() >= 1120.0 {
@@ -484,7 +493,11 @@ impl DawApp {
                             }
                             if ui
                                 .add(
-                                    Button::icon(Icon::Music)
+                                    if label_browser {
+                                        Button::new("Browser").with_icon(Icon::Music)
+                                    } else {
+                                        Button::icon(Icon::Music)
+                                    }
                                         .kind(Kind::Ghost)
                                         .toggled(self.samples.open, role::ACCENT, OnStyle::Tint)
                                         .accessible_label("Sample Browser")

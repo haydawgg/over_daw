@@ -7,6 +7,18 @@ use daw_core::SongSection;
 
 /// Height of the Sections lane.
 pub(crate) const SECTIONS_HEIGHT: f32 = 26.0;
+/// The lane before any section exists: just tall enough for its + button,
+/// so projects that never use sections give the space back to tracks.
+pub(crate) const SECTIONS_EMPTY_HEIGHT: f32 = 20.0;
+
+/// Height of the Sections lane for `project`.
+pub(crate) fn sections_lane_height(project: &daw_core::Project) -> f32 {
+    if project.markers.is_empty() {
+        SECTIONS_EMPTY_HEIGHT
+    } else {
+        SECTIONS_HEIGHT
+    }
+}
 
 pub(super) const LOCK_HINT: &str = "Finish recording to jump, loop or move music.";
 
@@ -489,7 +501,9 @@ impl TimelineView {
         // Paint.
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, theme::palette::BG0);
-        if blocks.is_empty() {
+        // The empty-lane hint shows on hover only, so it guides without
+        // nagging projects that don't use sections.
+        if blocks.is_empty() && response.hovered() {
             painter.text(
                 egui::pos2(rect.left() + 8.0, rect.center().y),
                 egui::Align2::LEFT_CENTER,
