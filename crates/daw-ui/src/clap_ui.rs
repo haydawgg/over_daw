@@ -1284,10 +1284,18 @@ impl DawApp {
         if let Some(index) = preset_apply_index {
             let factory_count = self.clap.factory_presets.len();
             let blob = if index < factory_count {
-                self.clap
-                    .factory_presets
-                    .get(index)
-                    .map(|preset| preset.state_blob.clone())
+                if plugin_id == daw_plugins::DELAY_ID
+                    && self.project.track(track_id).is_some_and(|t| t.is_return())
+                {
+                    daw_plugins::host_api::builtin_presets_for(&plugin_id)
+                        .get(index)
+                        .and_then(|p| delay_return_preset(p.params))
+                } else {
+                    self.clap
+                        .factory_presets
+                        .get(index)
+                        .map(|preset| preset.state_blob.clone())
+                }
             } else {
                 self.clap
                     .user_presets
@@ -1635,6 +1643,7 @@ pub(crate) fn switch_param_lane_off(
 /// Which built-in face (if any) a plug-in id gets in the device chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BuiltinKind {
+    Delay,
     Eq,
     Compressor,
     Limiter,
@@ -1647,6 +1656,7 @@ pub(crate) enum BuiltinKind {
 pub(crate) fn builtin_kind(plugin_id: &str) -> BuiltinKind {
     match plugin_id {
         daw_plugins::EQ_ID => BuiltinKind::Eq,
+        daw_plugins::DELAY_ID => BuiltinKind::Delay,
         daw_plugins::COMPRESSOR_ID => BuiltinKind::Compressor,
         daw_plugins::LIMITER_ID => BuiltinKind::Limiter,
         daw_plugins::DRUMS_ID => BuiltinKind::Drums,
@@ -1654,6 +1664,18 @@ pub(crate) fn builtin_kind(plugin_id: &str) -> BuiltinKind {
         daw_plugins::SAMPLER_ID => BuiltinKind::Sampler,
         _ => BuiltinKind::Other,
     }
+}
+
+/// A Delay factory sound on a send should never double the original dry signal.
+/// User-saved presets and manual Mix changes still recall exactly as authored.
+pub(super) fn delay_return_preset(params: &[(u32, f64)]) -> Option<Vec<u8>> {
+    let mut wet = params.to_vec();
+    for (id, value) in &mut wet {
+        if *id == daw_plugins::host_api::delay::MIX {
+            *value = 1.;
+        }
+    }
+    daw_plugins::preset_state(daw_plugins::DELAY_ID, &wet)
 }
 
 /// Display name of a CLAP plug-in (its name, else its id).
