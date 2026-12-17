@@ -15,7 +15,7 @@ Start with the 15-second [workflow](performance.mp4). The track feeds a delay re
 
 - [Pass 1](pass1.mp4), 0 and 4 s: a negative zero on Duck and a stale disabled Time thumb when the text changed to 468.8 ms. [Pass 2](pass2.mp4) uses the actual synced value and formats zero consistently. The first 74,400 audio frames cancel exactly. The slightly wider column gap moves the same pointer input to a different Duck value during the drag (difference peak −54.56 dBFS, RMS −79.02 dBFS).
 - [Pass 2 at 960×540](pass2-small.mp4), 0.72 s: the row holding Sync and the reduction meter scrolled away. The [corrected view](compact.mp4) shortens the ruler and puts reduction on the timing row. The two final compact renders produced identical audio.
-- These three diagnostic clips are intermediate builds. The baseline uses `b51f448` with capture instrumentation only. The final after/workflow/panel/recording/compact/zoom clips use the submitted code (`3e6cf07`; subsequent changes here are documentation and evidence only).
+- These three diagnostic clips are intermediate builds. The baseline uses `b51f448` with capture instrumentation only. The final after/workflow/panel/recording/compact/zoom clips use the submitted code (`01c68f0`; subsequent changes here are documentation and evidence only).
 
 ### Audio checks
 
@@ -33,7 +33,7 @@ LUFS uses daw-engine's loudness implementation. Before and after null for exactl
 
 ### Reproduce the sequence
 
-This is the desktop app under headless Weston, Mesa software rendering. The white pointer shows injected native egui input. Only the developer capture scenario replaces physical devices: a deterministic 60 Hz clock advances the actual live graph 800 stereo frames per picture in chunks of at most 128 frames. The **Audio Offline** badge reflects the lack of a physical output, not a dubbed soundtrack. Capture can take longer than real time. The fixture loads OverDAW's own starter demo and opens Devices with an 85% send from track 1 to a Delay return, master 60%, 120 BPM/4:4 to 96 BPM/3:4 at tick 7680, loop ending at 15360. No external song or plug-in is required.
+This is the desktop app under headless Weston, Mesa software rendering. The white pointer shows injected native egui input. Only the developer capture scenario replaces physical devices: a deterministic 60 Hz clock advances the actual live graph 800 stereo frames per picture in chunks of at most 128 frames. The **Audio Offline** badge reflects the lack of a physical output, not a dubbed soundtrack. Capture can take longer than real time. The fixture loads OverDAW's own starter demo and opens Devices with an 85% send from track 1 to a Delay return, master 60%, 120 BPM/4:4 to 96 BPM/3:4 at tick 7680, loop ending at 15360. No external song or plug-in is required. Transport readouts follow the UI refresh: allow a frame (16.7 ms) either side of an audio boundary.
 
 With FFmpeg on Linux and a display at least as large as the requested frame, from the repository root:
 
@@ -68,4 +68,4 @@ The text files are event lists: zero-based frame, logical x, logical y, action. 
 | 128 | 34.96 → 30.75 | 1.31 → 1.15% | 4.70 → 8.73 | 4 → 2 |
 | 256 | 54.53 → 62.44 | 1.02 → 1.17% | 2.58 → 38.25 | 0 → 3 |
 
-Results were noisy: a second A/B/B/A pinned to one busy core measured up to 74.71 ms after and 46.85 ms before, with 290 and 176 late callbacks across sizes respectively. This is not a speedup claim. At 1080p, after five warm-up frames, app UI work excluding framebuffer readback, audio rendering and encoding had median/p95/max of 1.043/2.683/226.378 ms before and 1.150/1.888/13.519 ms after. These are not display frame times. A stereo instance preallocates an extra 364,800 bytes at 48 kHz for the slowest quarter note.
+Results were noisy: a second A/B/B/A pinned to one busy core measured up to 74.71 ms after and 46.85 ms before, with 290 and 176 late callbacks across sizes respectively. This is not a speedup claim. At 1080p, after five warm-up frames, app UI work excluding framebuffer readback, audio rendering and encoding had median/p95/max of 1.043/2.683/226.378 ms before and 1.057/1.882/48.284 ms after. These are not display frame times. A stereo instance preallocates an extra 364,800 bytes at 48 kHz for the slowest quarter note.
