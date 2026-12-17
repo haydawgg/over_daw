@@ -1,6 +1,27 @@
 use super::*;
 
 impl PianoRollView {
+    /// Shift completes a partial row, or removes the row if it is already
+    /// fully selected. Rebuild in clip order, without duplicate or stale IDs.
+    fn select_pitch_row(&mut self, notes: &[MidiNote], pitch: u8, toggle: bool) {
+        let selected: std::collections::HashSet<_> = self.selected_notes.iter().copied().collect();
+        let include_row = !toggle
+            || notes
+                .iter()
+                .any(|n| n.pitch == pitch && !selected.contains(&n.id));
+        self.selected_notes = notes
+            .iter()
+            .filter(|n| {
+                if n.pitch == pitch {
+                    include_row
+                } else {
+                    toggle && selected.contains(&n.id)
+                }
+            })
+            .map(|n| n.id)
+            .collect();
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn paint_and_handle_pitch_gutter(
         &mut self,
@@ -11,6 +32,7 @@ impl PianoRollView {
         gutter_resp: &egui::Response,
         scroll_y: f32,
         drum_names: &[String],
+        notes: &[MidiNote],
         out: &mut PianoRollOutput,
     ) {
         let gp = ui.painter_at(gutter_rect);
@@ -18,9 +40,66 @@ impl PianoRollView {
 
         let grid_top = gutter_rect.top() - scroll_y;
 
-        let pointer_down = gutter_resp.is_pointer_button_down_on()
-            || (gutter_resp.dragged() && ui.input(|i| i.pointer.primary_down()));
-        if pointer_down && let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+        // Unlike audition glissandos, row picks must not clamp a click on
+        // blank space below a folded keyboard to its last pitch.
+        let pitch_at = |pos: egui::Pos2| {
+            let row = ((pos.y - grid_top) / self.row_height) as usize;
+            self.visible_pitches.get(row).copied()
+        };
+        if let Some(pitch) = gutter_resp.hover_pos().and_then(pitch_at) {
+            let hint = if ui.ctx().os().is_mac() {
+                "Click to audition · ⌘+click to select the row · Shift+⌘+click to toggle it"
+            } else {
+                "Click to audition · Ctrl+click to select the row · Ctrl+Shift+click to toggle it"
+            };
+            self.hover_hint = Some(hint);
+            gutter_resp.clone().on_hover_ui_at_pointer(|ui| {
+                let count = notes.iter().filter(|n| n.pitch == pitch).count();
+                ui.strong(format!(
+                    "{} · {} in clip",
+                    pitch_name_for_scale(pitch, self.scale),
+                    clipboard::count_label(count, "note")
+                ));
+                ui.label(hint);
+            });
+        }
+
+        // Read modifiers from the press itself, even if button-up arrived
+        // in the same frame. Never turn a held row selection into an audition.
+        let press = if gutter_resp.is_pointer_button_down_on() || gutter_resp.clicked() {
+            ui.input(|i| {
+                i.events.iter().find_map(|event| match event {
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers,
+                    } if gutter_rect.contains(*pos) => Some((*pos, *modifiers)),
+                    _ => None,
+                })
+            })
+        } else {
+            None
+        };
+        if let Some((pos, modifiers)) = press
+            && modifiers.command
+            && !modifiers.alt
+        {
+            if let Some(pitch) = pitch_at(pos) {
+                focus_piano_roll(ui, editor_focus);
+                self.flush_pending_click_audition(out);
+                self.select_pitch_row(notes, pitch, modifiers.shift);
+                out.status = Some(format!(
+                    "{} selected",
+                    clipboard::count_label(self.selected_notes.len(), "note")
+                ));
+                ui.ctx().request_repaint();
+            }
+        } else if (press.is_some() || matches!(self.drag, PianoDrag::AuditioningKey { .. }))
+            && (gutter_resp.is_pointer_button_down_on() || gutter_resp.dragged())
+            && ui.input(|i| i.pointer.primary_down())
+            && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+        {
             focus_piano_roll(ui, editor_focus);
             self.flush_pending_click_audition(out);
             let pitch = y_to_pitch(grid_top, pos.y, self.row_height, &self.visible_pitches);
