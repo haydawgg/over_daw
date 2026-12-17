@@ -280,7 +280,8 @@ pub fn run_requested() -> Option<io::Result<()>> {
                 let finished = std::sync::Arc::clone(&finished);
                 std::thread::spawn(move || {
                     let mut last_written: Option<(u64, u64, u64)> = None;
-                    while !finished.load(Ordering::Relaxed) {
+                    loop {
+                        let stopping = finished.load(Ordering::Acquire);
                         let total_now = total.load(Ordering::Relaxed);
                         let seen = (
                             done.load(Ordering::Relaxed),
@@ -295,7 +296,10 @@ pub fn run_requested() -> Option<io::Result<()>> {
                                 last_written = Some(seen);
                             }
                         }
-                        std::thread::sleep(Duration::from_millis(100));
+                        if stopping {
+                            break;
+                        }
+                        std::thread::park_timeout(Duration::from_millis(100));
                     }
                 })
             });
@@ -442,7 +446,7 @@ pub fn run_requested() -> Option<io::Result<()>> {
                         let base = completed;
                         let base_rendered = completed_rendered;
                         std::thread::spawn(move || {
-                            while !stop.load(Ordering::Relaxed) {
+                            while !stop.load(Ordering::Acquire) {
                                 done.store(
                                     base + stem_done.load(Ordering::Relaxed),
                                     Ordering::Relaxed,
@@ -451,7 +455,7 @@ pub fn run_requested() -> Option<io::Result<()>> {
                                     base_rendered + stem_rendered.load(Ordering::Relaxed),
                                     Ordering::Relaxed,
                                 );
-                                std::thread::sleep(Duration::from_millis(50));
+                                std::thread::park_timeout(Duration::from_millis(50));
                             }
                         })
                     };
@@ -474,7 +478,10 @@ pub fn run_requested() -> Option<io::Result<()>> {
                         stem_options,
                         &[*track_id],
                     );
-                    stem_finished.store(true, Ordering::Relaxed);
+                    // Don't make each short stem wait for the remainder of
+                    // the progress poll interval before the next can start.
+                    stem_finished.store(true, Ordering::Release);
+                    forwarder.thread().unpark();
                     let _ = forwarder.join();
                     match result {
                         Ok(summary) => {
@@ -524,8 +531,10 @@ pub fn run_requested() -> Option<io::Result<()>> {
                     ),
                 }
             };
-            finished.store(true, Ordering::Relaxed);
+            finished.store(true, Ordering::Release);
             if let Some(heartbeat) = heartbeat {
+                // Publish the final counters without another polling delay.
+                heartbeat.thread().unpark();
                 let _ = heartbeat.join();
             }
             let result = match rendered {
