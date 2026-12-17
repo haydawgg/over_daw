@@ -30,16 +30,16 @@ pub(crate) struct CommandSpec {
 
 // Generate both the ordered catalog and an exhaustive lookup from one declaration.
 macro_rules! commands {
-    ($($id:ident, $group:ident, $label:literal $(, $key:expr)*;)+) => {
+    ($($(#[$meta:meta])* $id:ident, $group:ident, $label:literal $(, $key:expr)*;)+) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-        pub(crate) enum CommandId { $($id,)+ }
+        pub(crate) enum CommandId { $($(#[$meta])* $id,)+ }
 
         impl CommandId {
-            pub const ALL: &'static [Self] = &[$(Self::$id,)+];
-            pub fn code(self) -> &'static str { match self { $(Self::$id => stringify!($id),)+ } }
+            pub const ALL: &'static [Self] = &[$($(#[$meta])* Self::$id,)+];
+            pub fn code(self) -> &'static str { match self { $($(#[$meta])* Self::$id => stringify!($id),)+ } }
             pub fn spec(self) -> CommandSpec {
                 match self {
-                    $(Self::$id => { const KEYS: &[Shortcut] = &[$($key,)*]; CommandSpec { label: $label, group: Group::$group, keys: KEYS } },)+
+                    $($(#[$meta])* Self::$id => { const KEYS: &[Shortcut] = &[$($key,)*]; CommandSpec { label: $label, group: Group::$group, keys: KEYS } },)+
                 }
             }
         }
@@ -88,6 +88,7 @@ commands! {
     OpenDemo, General, "Open Demo";
     StartScreen, General, "Start Screen…";
     ImportAudio, General, "Import Audio";
+    #[cfg(feature = "youtube")]
     ImportYouTube, General, "Import YouTube Audio as MP3";
     ImportMidi, General, "Import MIDI";
     ExportAudio, General, "Export Audio";
@@ -112,7 +113,10 @@ commands! {
     Shortcuts, General, "Keyboard Shortcuts", plain(Key::F1);
     SampleBrowser, General, "Toggle Sample Browser";
     CollectMedia, General, "Collect All Media…";
+    #[cfg(feature = "youtube")]
     AudioToMidi, General, "Import Audio / YouTube to MIDI…";
+    #[cfg(not(feature = "youtube"))]
+    AudioToMidi, General, "Import Audio to MIDI…";
     Freeze, General, "Freeze / Unfreeze Track";
     Bounce, General, "Bounce Track to Audio on New Track";
     BounceInPlace, General, "Bounce Track in Place";
@@ -242,6 +246,7 @@ impl CommandId {
             CollectMedia => "Collect All Media & Save…",
             ImportMidi => "Import MIDI…",
             ImportAudio => "Import Audio…",
+            #[cfg(feature = "youtube")]
             ImportYouTube => "Import YouTube Audio…",
             AudioSettings => "Audio & MIDI Settings…",
             ExportMidi => "Export MIDI…",
@@ -743,6 +748,7 @@ impl DawApp {
             OpenDemo => self.request_project_action(ProjectAction::Demo, time),
             StartScreen => self.layout.show_start = true,
             ImportAudio => self.files.picker = Some(FilePicker::ImportAudio),
+            #[cfg(feature = "youtube")]
             ImportYouTube => self.youtube_import.show(),
             ImportMidi => self.files.picker = Some(FilePicker::ImportMidi),
             ExportMidi => self.files.picker = Some(FilePicker::ExportMidi),

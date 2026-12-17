@@ -73,6 +73,7 @@ mod track_templates;
 mod transport;
 mod tuner;
 mod workspace_layout;
+#[cfg(feature = "youtube")]
 mod youtube_import;
 
 use std::path::PathBuf;
@@ -262,6 +263,7 @@ struct DawApp {
     track_render: Option<track_render::TrackRenderJob>,
     clip_process: Option<clip_process::ClipProcessJob>,
     audio_to_midi: audio_to_midi::AudioToMidiPanel,
+    #[cfg(feature = "youtube")]
     youtube_import: youtube_import::YouTubeImport,
 
     latest_telemetry: Option<TelemetrySnapshot>,
@@ -306,6 +308,7 @@ impl Drop for DawApp {
         // Stop the import worker (and any yt-dlp/ffmpeg child) before the
         // process exits; its temp dir is cleaned by the worker's own guards.
         self.audio_to_midi.abandon();
+        #[cfg(feature = "youtube")]
         self.youtube_import.abandon();
         self.retire_all_clap_nodes(CLAP_TEARDOWN_TIMEOUT);
         self.audio.host = None;
@@ -314,6 +317,29 @@ impl Drop for DawApp {
         self.audio.engine = None;
         self.clap.mounted.clear();
         self.clap.instances.clear();
+    }
+}
+
+// Builds without the `youtube` feature have no YouTube download dialog.
+#[cfg(feature = "youtube")]
+impl DawApp {
+    fn youtube_import_open(&self) -> bool {
+        self.youtube_import.open
+    }
+
+    fn youtube_import_running(&self) -> bool {
+        self.youtube_import.is_running()
+    }
+}
+
+#[cfg(not(feature = "youtube"))]
+impl DawApp {
+    fn youtube_import_open(&self) -> bool {
+        false
+    }
+
+    fn youtube_import_running(&self) -> bool {
+        false
     }
 }
 
@@ -402,6 +428,7 @@ impl DawApp {
             track_render: None,
             clip_process: None,
             audio_to_midi: audio_to_midi::AudioToMidiPanel::default(),
+            #[cfg(feature = "youtube")]
             youtube_import: youtube_import::YouTubeImport::default(),
             latest_telemetry: None,
             retired_garbage_count: 0,
@@ -597,11 +624,12 @@ impl eframe::App for DawApp {
         self.poll_track_render(ui_time);
         self.poll_clip_process(ui_time);
         self.poll_audio_to_midi(ui_time);
+        #[cfg(feature = "youtube")]
         self.poll_youtube_import(ui_time);
         if self.track_render.is_some()
             || self.clip_process.is_some()
             || self.audio_to_midi.is_running()
-            || self.youtube_import.is_running()
+            || self.youtube_import_running()
             || self.audio_to_midi.sf_download_active()
         {
             // Worker threads don't wake the UI, so check back for their results.
@@ -742,6 +770,7 @@ impl eframe::App for DawApp {
         self.flush_queued_sync();
 
         self.draw_audio_to_midi_panel(&ctx, ui_time);
+        #[cfg(feature = "youtube")]
         self.draw_youtube_import(&ctx, ui_time);
         self.draw_reliability(&ctx);
         self.draw_studio(&ctx);

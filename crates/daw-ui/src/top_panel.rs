@@ -76,7 +76,16 @@ impl DawApp {
                             self.command_item(ui, id, ui_time);
                         }
                         ui.separator();
-                        for id in [Id::ImportMidi, Id::ImportAudio, Id::ImportYouTube, Id::AudioToMidi, Id::ExportMidi, Id::ExportAudio, Id::ExportStems] {
+                        for id in [
+                            Id::ImportMidi,
+                            Id::ImportAudio,
+                            #[cfg(feature = "youtube")]
+                            Id::ImportYouTube,
+                            Id::AudioToMidi,
+                            Id::ExportMidi,
+                            Id::ExportAudio,
+                            Id::ExportStems,
+                        ] {
                             self.command_item(ui, id, ui_time);
                         }
                         ui.separator();
