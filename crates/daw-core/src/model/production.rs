@@ -21,6 +21,23 @@ struct Strip {
     sends: Vec<TrackSend>,
 }
 
+impl MixSnapshot {
+    pub(super) fn sanitize_floats_for_save(&mut self) -> usize {
+        use super::sanitize::finite32;
+        let mut repaired = usize::from(finite32(&mut self.master, default_master_volume()));
+        for strip in &mut self.strips {
+            repaired += usize::from(finite32(&mut strip.level, 0.8));
+            repaired += usize::from(finite32(&mut strip.pan, 0.0));
+            repaired += usize::from(finite32(&mut strip.trim, 0.0));
+            repaired += usize::from(finite32(&mut strip.width, 1.0));
+            for send in &mut strip.sends {
+                repaired += usize::from(finite32(&mut send.level, 0.0));
+            }
+        }
+        repaired
+    }
+}
+
 impl Project {
     pub fn capture_mix(&mut self, slot: usize) {
         let Some(target) = self.mixes.get_mut(slot) else {

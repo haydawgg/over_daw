@@ -821,7 +821,25 @@ impl DawApp {
         }
     }
 
+    // Mix and stem workers protect the project they were launched with,
+    // not a replacement. Cancel is asynchronous: wait for the completion
+    // channel, not the button press, before changing the active document.
+    fn export_blocks_project_change(&mut self, ui_time: f64) -> bool {
+        if !self.files.export.is_running() {
+            return false;
+        }
+        self.set_status(
+            "Finish or cancel the export before switching projects",
+            false,
+            ui_time,
+        );
+        true
+    }
+
     pub(crate) fn request_project_action(&mut self, action: ProjectAction, ui_time: f64) {
+        if self.export_blocks_project_change(ui_time) {
+            return;
+        }
         // An active or parked recording take blocks project replacement
         // even on a clean project — recording sets neither dirty nor gesture.
         if self.doc.dirty
@@ -839,6 +857,10 @@ impl DawApp {
     }
 
     fn apply_project_action(&mut self, action: ProjectAction, ui_time: f64) {
+        // Also cover deferred actions after a guarded save.
+        if self.export_blocks_project_change(ui_time) {
+            return;
+        }
         match action {
             ProjectAction::New => {
                 self.replace_project(empty_project(), None, false, ui_time);
@@ -918,15 +940,7 @@ impl DawApp {
         self.recording.session = None;
         self.clap.editor_slot = None;
         self.files.show_missing_media = false;
-        if !self.files.export.is_running() {
-            self.files.export = ExportDialog::default();
-        } else {
-            // The render itself is bound to its origin project (cloned at
-            // launch); drop the dialog's destination/overwrite so the new
-            // project can't inherit them when the render finishes.
-            self.files.export.destination = None;
-            self.files.export.overwrite_mix = false;
-        }
+        self.files.export = ExportDialog::default();
         self.media_loader.reset();
         self.track_render = None;
         // Transient gesture state belonging to the old project must not
@@ -2025,6 +2039,9 @@ impl DawApp {
     /// fails the old file stays on disk for the next launch and the user
     /// is warned, without the modal reopening.
     fn restore_recovery_snapshot(&mut self, path: &Path, ui_time: f64) {
+        if self.export_blocks_project_change(ui_time) {
+            return;
+        }
         let result = std::fs::read(path).and_then(|data| {
             serde_json::from_slice::<RecoverySnapshot>(&data).map_err(std::io::Error::other)
         });
@@ -3005,6 +3022,15 @@ impl DawApp {
     }
 
     fn start_wav_export(&mut self, allow_missing_media: bool, ctx: egui::Context) {
+        // A picker callback can arrive after a replacement was requested.
+        // Never displace an existing job or race a pending switch.
+        if self.files.export.is_running()
+            || self.files.pending_action.is_some()
+            || self.guard_save_pending()
+            || self.files.closing
+        {
+            return;
+        }
         self.flush_midi_learn_gesture();
         let Some(path) = self.files.export.destination.clone() else {
             return;
@@ -3941,6 +3967,77 @@ mod tests {
             Err(ExportError::DestinationExists)
         ));
         assert!(export.approved_stems.is_none());
+    }
+
+    #[test]
+    fn safe_export_keeps_its_project_until_the_worker_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = DawApp::new();
+        let other = dir.path().join("other.overdaw.json");
+        empty_project().save_to_file(&other).unwrap();
+        app.replace_project(Project::demo_4bar(), None, false, 0.);
+        let generation = app.doc.generation;
+        let dest = dir.path().join("mix.wav");
+        app.files.export.choose_preset(ExportPreset::Wav);
+        app.files.export.destination = Some(dest.clone());
+        // Use the real renderer and job channel. A libtest executable
+        // cannot relaunch itself as the desktop --render-wav worker.
+        let (tx, rx) = mpsc::channel();
+        app.files.export.bound_generation = generation;
+        app.files.export.state = ExportState::Rendering(rx);
+        let project = app.project.clone();
+        let config = app.files.export.config;
+        let output = dest.clone();
+        let render = std::thread::spawn(move || {
+            tx.send(daw_engine::export_project_to_audio(
+                &project,
+                &output,
+                config,
+                daw_engine::ExportOptions::default(),
+            ))
+            .unwrap();
+        });
+
+        // Hiding the dialog, or asking for cancellation before the worker
+        // acknowledges it, must not release the project lock early.
+        app.files.export.open = false;
+        app.request_project_action(ProjectAction::Open(other.clone()), 0.1);
+        let held = app.doc.generation == generation && app.files.pending_action.is_none();
+        let switch_notice = app.toast_state().0;
+        app.files
+            .export
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        app.request_project_action(ProjectAction::New, 0.15);
+        render.join().unwrap();
+        app.poll_file_jobs(&ctx, 0.2);
+        assert_eq!(app.doc.generation, generation);
+        assert!(held, "the old job must never run across a project switch");
+        assert!(switch_notice.unwrap().contains("cancel the export"));
+        assert!(app.toast_state().0.unwrap().starts_with("Exported "));
+        assert!(matches!(
+            app.files.export.state,
+            ExportState::Finished(Ok(_))
+        ));
+        assert!(dest.is_file());
+        app.request_project_action(ProjectAction::Open(other.clone()), 0.3);
+        assert_eq!(app.doc.path, Some(other));
+        assert!(app.files.export.destination.is_none());
+    }
+
+    #[test]
+    fn safe_export_does_not_start_during_an_unsaved_changes_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = DawApp::new();
+        app.project.name = "Working copy".into();
+        app.update_dirty_state();
+        app.request_project_action(ProjectAction::New, 0.0);
+        assert!(app.files.pending_action.is_some());
+        app.files.export.destination = Some(dir.path().join("bounce.wav"));
+        app.start_wav_export(false, egui::Context::default());
+        assert!(!app.files.export.is_running());
+        assert!(app.files.pending_action.is_some());
     }
 
     #[test]

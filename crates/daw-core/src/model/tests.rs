@@ -5932,3 +5932,93 @@ fn time_edits_leave_lanes_they_cannot_reshape_alone() {
     );
     assert_eq!(view.pan_automation.points.len(), 2);
 }
+
+#[test]
+fn safe_save_repairs_both_mix_memories_and_recording_gaps() {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    let send = project.add_return_track("Room").unwrap();
+    assert!(project.set_send_level(track, send, 0.35));
+    let clean = project.clone();
+    project.master_volume = f32::NAN;
+    let strip = project.track_mut(track).unwrap();
+    strip.volume = f32::INFINITY;
+    strip.pan = f32::NAN;
+    strip.input_trim_db = f32::NEG_INFINITY;
+    strip.stereo_width = f32::NAN;
+    strip.sends[0].level = f32::NAN;
+    project.capture_mix(0);
+    project.capture_mix(1);
+    // Only the saved memories are bad; live levels are back to normal.
+    project.master_volume = clean.master_volume;
+    project.tracks = clean.tracks;
+    let id = project
+        .add_audio_clip(track, "Mic", "mic.wav", 0, 1920)
+        .unwrap();
+    let audio = project.audio_clip_mut(track, id).unwrap();
+    audio.recording_gaps = vec![(0.1, 0.2), (f64::NAN, 0.4), (0.5, f64::INFINITY)];
+    let mut frozen = audio.clone();
+    frozen.id = project.allocate_id();
+    project.track_mut(track).unwrap().frozen = Some(frozen);
+
+    let mut restored = Project::from_json(&project.to_json_pretty().unwrap()).unwrap();
+    for slot in 0..2 {
+        restored.recall_mix(slot);
+        let row = restored.track(track).unwrap();
+        assert_eq!(restored.master_volume, default_master_volume());
+        assert_eq!(
+            (row.volume, row.pan, row.input_trim_db, row.stereo_width),
+            (0.8, 0., 0., 1.)
+        );
+        assert!(row.sends.is_empty());
+        for clip in row.audio_clips.iter().chain(&row.frozen) {
+            assert_eq!(clip.recording_gaps, vec![(0.1, 0.2)]);
+        }
+    }
+    // The serializer repaired its copy, not the open project. The
+    // recovery writer calls the same pass directly before serialization.
+    assert_eq!(project.sanitize_floats_for_save(), 16);
+    assert_eq!(project.sanitize_floats_for_save(), 0);
+}
+
+#[test]
+fn safe_loop_speed_preserves_late_entries_and_their_expression() {
+    for (cycle, start, num, den, expected) in [
+        (960, 720, 1, 2, 360),
+        (960, 720, 2, 1, 1440),
+        (961, 960, 1, 2, 479),
+    ] {
+        let mut p = Project::demo_4bar();
+        let track = p.tracks[0].id;
+        p.tracks[0].clips.clear();
+        let clip = p.add_clip(track, "Offbeat", 0, cycle).unwrap();
+        let note = p.add_note(track, clip, 70, 90, start, 80).unwrap();
+        p.add_control_point(track, clip, MidiControlKind::PolyPressure(70), start, 80)
+            .unwrap();
+        assert!(p.set_clip_looped(track, clip, true));
+        assert!(p.resize_clip(track, clip, cycle * 3));
+        let explicit = [note];
+        let ids = if num == 2 { &explicit[..] } else { &[] };
+        assert_eq!(p.scale_notes_time(track, clip, ids, num, den), 1);
+        let new_cycle = cycle * num / den;
+        let seq = p.compile_sequence();
+        let onsets: Vec<_> = seq
+            .events
+            .iter()
+            .filter(|e| e.track_id == track && e.kind == NoteEventKind::NoteOn)
+            .map(|e| e.tick)
+            .collect();
+        assert_eq!(
+            onsets,
+            [expected, expected + new_cycle, expected + 2 * new_cycle]
+        );
+        let controllers: Vec<_> = seq
+            .control_events
+            .iter()
+            .filter(|e| e.track_id == track)
+            .map(|e| e.tick)
+            .collect();
+        assert_eq!(controllers, onsets);
+        assert_eq!(p.clip(track, clip).unwrap().length_ticks, new_cycle * 3);
+    }
+}

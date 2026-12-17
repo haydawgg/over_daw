@@ -205,14 +205,23 @@ impl DawApp {
         let frame_before = self.undo.frame_before.take();
         if let Some(before) = &frame_before {
             self.guard_frame_edits(before);
-            // A note or clip edit while Latch is still writing splits the
-            // write around it, the same as an explicit edit does.
+            // A held Latch fader and a discrete keyboard edit can share
+            // a frame. Commit the write so far, then the edit. A new
+            // gesture starts *after* the edit so release cannot replay
+            // the old pre-fader snapshot. A release alone still belongs
+            // to the original gesture (some controls report it as discrete).
             if discrete
-                && !gesture
-                && !self.undo.gesture_in_progress
+                && self.auto_write.writing()
+                && (gesture || !self.undo.gesture_in_progress)
                 && crate::projects_differ_ignoring_runtime(before, &self.project)
             {
                 self.checkpoint_auto_write(before);
+                if gesture {
+                    self.undo.history.cancel_gesture();
+                    self.undo.history.record_snapshot(before);
+                    self.undo.history.begin_gesture(&self.project);
+                    self.update_dirty_state();
+                }
             }
         }
         if crate::commit_frame_undo(

@@ -1381,6 +1381,47 @@ mod tests {
     }
 
     #[test]
+    fn safe_undo_splits_note_delete_while_latch_fader_is_held() {
+        let (mut app, track) = playing_app(AutoWriteMode::Latch);
+        let clip = app.project.add_clip(track, "Beat", 0, 1920).unwrap();
+        let note = app.project.add_note(track, clip, 65, 90, 0, 120).unwrap();
+        app.undo.frame_before = Some(app.project.clone());
+        app.note_auto_write(track, AutoLaneKind::Pan, 0.25, 0.0);
+        app.commit_frame_edits(true, false);
+        app.transport.playhead_tick = 480;
+        app.note_auto_write(track, AutoLaneKind::Pan, -0.25, 0.01);
+        let first = pan_ticks(&app, track);
+        assert!(!first.is_empty());
+
+        // Delete is a discrete editor edit while the pointer still owns
+        // the live gesture. Latch continues writing after pointer release.
+        app.undo.frame_before = Some(app.project.clone());
+        assert_eq!(app.project.delete_notes(track, clip, &[note]), 1);
+        app.commit_frame_edits(true, true);
+        app.commit_frame_edits(false, false);
+        app.transport.playhead_tick = 960;
+        app.poll_auto_write(0.1, false);
+        app.project.transport.playing = false;
+        app.poll_auto_write(0.2, false);
+        let last = pan_ticks(&app, track);
+        assert_ne!(last, first);
+        app.perform_undo(1.);
+        assert_eq!(pan_ticks(&app, track), first);
+        assert!(app.project.clip(track, clip).unwrap().notes.is_empty());
+        app.perform_undo(1.1);
+        assert_eq!(app.project.clip(track, clip).unwrap().notes[0].id, note);
+        assert_eq!(pan_ticks(&app, track), first);
+        app.perform_undo(1.2);
+        assert!(pan_ticks(&app, track).is_empty());
+        assert!(!app.undo.history.can_undo());
+        for i in 0..3 {
+            app.perform_redo(2.0 + f64::from(i));
+        }
+        assert_eq!(pan_ticks(&app, track), last);
+        assert!(app.project.clip(track, clip).unwrap().notes.is_empty());
+    }
+
+    #[test]
     fn a_piano_roll_or_arrangement_edit_during_a_latch_write_keeps_undo_in_order() {
         let (mut app, track) = playing_app(AutoWriteMode::Latch);
         app.transport.playhead_tick = 0;
