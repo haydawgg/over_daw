@@ -516,6 +516,7 @@ impl DawApp {
             return Ok(());
         }
         self.panic_all_notes();
+        self.midi_learn.high_ccs.clear();
         for port in self.midi.enabled_ports.clone() {
             if !inputs.contains(&port) {
                 self.midi.set_port_enabled(&port, false);

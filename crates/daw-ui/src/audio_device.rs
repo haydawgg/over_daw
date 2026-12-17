@@ -180,6 +180,7 @@ impl DawApp {
 
         armed_track_id.store(0, Ordering::Relaxed);
 
+        self.midi_learn.high_ccs.clear();
         self.midi.attach(midi_in_txs);
         // A prior output host belongs to the old engine queue; replace it.
         self.midi_out.host = Some(daw_engine::MidiOutputHost::new(midi_out_rx));

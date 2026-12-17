@@ -304,27 +304,42 @@ impl DawApp {
         self.project.midi_mappings.truncate(MAX_MIDI_MAPPINGS);
         self.commit_edit(&before, crate::edit::Sync::NONE);
         self.sync_consumed_midi_ccs();
+        // Learning is not a press. Rearm the new mapping independently
+        // of the previous owner's button state.
+        if let daw_core::LiveMidiEvent::ControlChange { cc, .. } = event.event {
+            self.midi_learn
+                .high_ccs
+                .retain(|&(_, channel, id)| (channel, id) != (event.channel, cc));
+        }
         self.midi_learn.target = None;
         self.set_status("MIDI mapping learned", false, ui_time);
         true
     }
 
-    /// Applies every matching mapping for one hardware event.
-    pub(crate) fn apply_midi_mappings(&mut self, event: &TaggedMidiEvent, ui_time: f64) {
+    /// Applies every matching mapping for one hardware event. Returns true
+    /// when a learned controller owns the CC instead of the musical input.
+    pub(crate) fn apply_midi_mappings(&mut self, event: &TaggedMidiEvent, ui_time: f64) -> bool {
         self.poll_midi_learn_gesture(ui_time);
         if self.project.midi_mappings.is_empty() {
-            return;
+            return false;
         }
         let (value, rising) = match event.event {
-            daw_core::LiveMidiEvent::ControlChange { value, .. } => {
-                (f32::from(value) / 127.0, value >= 64)
+            daw_core::LiveMidiEvent::ControlChange { cc, value } => {
+                let key = (event.port_index, event.channel, cc);
+                let rising = if value >= 64 {
+                    self.midi_learn.high_ccs.insert(key)
+                } else {
+                    self.midi_learn.high_ccs.remove(&key);
+                    false
+                };
+                (f32::from(value) / 127.0, rising)
             }
             daw_core::LiveMidiEvent::NoteOn { velocity, .. } => {
                 (f32::from(velocity) / 127.0, velocity > 0)
             }
-            _ => return,
+            _ => return false,
         };
-        let mappings: Vec<MidiMapping> = self
+        let mut mappings: Vec<MidiMapping> = self
             .project
             .midi_mappings
             .iter()
@@ -345,7 +360,22 @@ impl DawApp {
             .cloned()
             .collect();
         if mappings.is_empty() {
-            return;
+            return false;
+        }
+        let consumed = matches!(event.event, daw_core::LiveMidiEvent::ControlChange { .. });
+        // Do not open a project gesture for the release or repeat of a
+        // switch. Continuous mappings sharing this CC still get every value.
+        if !rising {
+            mappings.retain(|m| {
+                !matches!(
+                    m.target,
+                    MidiLearnTarget::TransportPlay
+                        | MidiLearnTarget::TransportStop
+                        | MidiLearnTarget::TransportRecord
+                        | MidiLearnTarget::TrackMute { .. }
+                        | MidiLearnTarget::TrackSolo { .. }
+                )
+            });
         }
         // One undo step per knob sweep, not per CC message: opening the
         // param gesture records the pre-sweep snapshot through the edit
@@ -378,6 +408,7 @@ impl DawApp {
         if changed && mutates_project {
             self.midi_learn.gesture_last = Some(ui_time);
         }
+        consumed
     }
 
     /// Closes an open MIDI Learn CC gesture, keeping its single undo step.
@@ -704,6 +735,49 @@ mod tests {
         assert!((undone.track(track).unwrap().volume - 0.8).abs() < 1e-4);
         let undone = app.undo.history.undo(&undone).unwrap();
         assert!(undone.midi_mappings.is_empty(), "mapping removed too");
+    }
+
+    #[test]
+    fn learned_buttons_trigger_once_per_press_while_pan_keeps_moving() {
+        let mut app = DawApp::new();
+        let id = app.project.tracks[0].id;
+        for target in [
+            MidiLearnTarget::TrackMute { track_id: id },
+            MidiLearnTarget::TrackSolo { track_id: id },
+            MidiLearnTarget::TrackPan { track_id: id },
+        ] {
+            app.project.midi_mappings.push(MidiMapping {
+                source: MidiControlSource {
+                    channel: 0,
+                    kind: MidiLearnSourceKind::Cc(20),
+                },
+                target,
+                min: 0.,
+                max: 1.,
+                invert: false,
+            });
+        }
+        let cc = |port_index, value| TaggedMidiEvent {
+            port_index,
+            channel: 0,
+            event: daw_core::LiveMidiEvent::ControlChange { cc: 20, value },
+        };
+        for (value, on) in [
+            (63, false),
+            (64, true),
+            (65, true),
+            (90, true),
+            (127, true),
+            (0, true),
+            (64, false),
+        ] {
+            assert!(app.apply_midi_mappings(&cc(0, value), 0.1));
+            let track = app.project.track(id).unwrap();
+            assert_eq!((track.muted, track.solo), (on, on));
+            assert!((track.pan - (f32::from(value) / 127. * 2. - 1.)).abs() < 1e-5);
+        }
+        assert!(app.apply_midi_mappings(&cc(1, 127), 0.1));
+        assert!(app.project.track(id).unwrap().muted);
     }
 
     #[test]

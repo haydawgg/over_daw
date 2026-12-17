@@ -2959,6 +2959,97 @@ fn armed_midi_tracks_record_independent_ports_channels_and_controllers() {
 }
 
 #[test]
+fn a_record_button_sweep_does_not_stop_the_take() {
+    let mut app = DawApp::new();
+    app.project.tracks[0].armed = true;
+    app.recording.count_in_bars = 0;
+    let _engine = crate::edit::tests::attach_engine(&mut app);
+    app.project.midi_mappings.push(daw_core::MidiMapping {
+        source: daw_core::MidiControlSource {
+            channel: 0,
+            kind: daw_core::MidiLearnSourceKind::Cc(20),
+        },
+        target: daw_core::MidiLearnTarget::TransportRecord,
+        min: 0.,
+        max: 1.,
+        invert: false,
+    });
+    for (value, on) in [
+        (63, false),
+        (64, true),
+        (65, true),
+        (90, true),
+        (127, true),
+        (0, true),
+        (64, false),
+    ] {
+        app.process_recording_batch(
+            &mut [(
+                tagged(0, 0, LiveMidiEvent::ControlChange { cc: 20, value }),
+                0,
+            )],
+            0.1,
+        );
+        assert_eq!(app.recording.session.is_some(), on);
+    }
+}
+
+#[test]
+fn learned_pan_is_not_recorded_but_notes_and_other_channels_are() {
+    let mut app = DawApp::new();
+    let id = app.project.tracks[0].id;
+    app.project.track_mut(id).unwrap().armed = true;
+    app.midi.host = None;
+    app.midi.enabled_ports = vec!["A".into()];
+    app.recording.count_in_bars = 0;
+    app.recording.midi_overdub = false;
+    let _engine = crate::edit::tests::attach_engine(&mut app);
+    app.project.midi_mappings.push(daw_core::MidiMapping {
+        source: daw_core::MidiControlSource {
+            channel: 0,
+            kind: daw_core::MidiLearnSourceKind::Cc(1),
+        },
+        target: daw_core::MidiLearnTarget::TrackPan { track_id: id },
+        min: 0.,
+        max: 1.,
+        invert: false,
+    });
+    app.start_recording(0.);
+    set_midi_clock(&mut app, 960);
+    let cc = LiveMidiEvent::ControlChange { cc: 1, value: 127 };
+    app.process_recording_batch(
+        &mut [
+            (
+                tagged(
+                    0,
+                    0,
+                    LiveMidiEvent::NoteOn {
+                        pitch: 60,
+                        velocity: 100,
+                    },
+                ),
+                500_000_000,
+            ),
+            (tagged(0, 0, cc), 600_000_000),
+            (tagged(0, 1, cc), 650_000_000),
+            (
+                tagged(0, 0, LiveMidiEvent::NoteOff { pitch: 60 }),
+                750_000_000,
+            ),
+        ],
+        0.1,
+    );
+    assert!(app.finish_recording_as_edit(0.2));
+    let project = Project::from_json(&app.project.to_json_pretty().unwrap()).unwrap();
+    let track = project.track(id).unwrap();
+    assert_eq!(track.pan, 1.);
+    assert_eq!(track.clips[0].notes.len(), 1);
+    let events = &track.clips[0].control_events;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].channel, Some(1));
+}
+
+#[test]
 fn recorded_channel_and_poly_pressure_survive_save_and_reload() {
     let mut app = DawApp::new();
     let keys = app.project.tracks[0].id;
