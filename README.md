@@ -87,6 +87,18 @@ Click the song overview in the transport to seek or drag the outlined
 window to scroll without changing playback. Use the View menu for the
 full-width overview when space is tight.
 
+## Mixing one return at a time
+
+In **Mixer**, choose **Sends on Faders** and pick a return. Each fader now
+sets how much of that track reaches the chosen return. Drag it or click
+the percentage to type a level. The return meter stays visible as you
+scroll. **Main Mix** brings back the volume controls.
+
+Use **Post** for reverb that follows a track's volume, or switch to **Pre**
+for an independent headphone level. You can choose Pre before raising
+the send from zero. Right-click a fader for automation or MIDI Learn.
+If the picker isn't visible yet, add a reverb or delay return first.
+
 ## Testing
 
 CI runs the same steps on Linux, Windows and macOS:

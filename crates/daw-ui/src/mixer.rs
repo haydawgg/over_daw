@@ -9,6 +9,8 @@ use eframe::egui;
 
 use crate::theme::{self, Button, Icon, OnStyle, palette, role};
 
+mod send_faders;
+
 const CLIP_THRESHOLD: f32 = 0.999;
 
 /// User-facing label for a direct stereo hardware output pair.
@@ -150,6 +152,8 @@ pub struct MixerView {
     loudness_short_term: Option<f32>,
     loudness_momentary: Option<f32>,
     show_fx_in_compact: bool,
+    /// View-only: faders edit sends to this return instead of the main mix.
+    send_return: Option<u64>,
     /// Measured height of everything in a track strip except the fader, indexed by
     /// `show_fx`. A guess drifts whenever a control or font changes and clips the
     /// strip's bottom controls, so it is measured from the last frame instead.
@@ -274,9 +278,17 @@ impl MixerView {
         let any_clipped =
             self.master_meter.clipped || self.track_meters.values().any(|m| m.clipped);
 
-        if compact || any_clipped {
-            ui.horizontal(|ui| {
+        self.send_return = self
+            .send_return
+            .filter(|&id| project.track(id).is_some_and(daw_core::Track::is_return));
+        let has_returns = project.return_count() != 0;
+        if compact || any_clipped || has_returns {
+            ui.horizontal_wrapped(|ui| {
+                if has_returns {
+                    self.send_picker(ui, project);
+                }
                 if compact
+                    && self.send_return.is_none()
                     && ui
                         .add(
                             Button::new("Effects")
@@ -304,6 +316,18 @@ impl MixerView {
                 }
             });
             ui.add_space(4.0);
+        }
+
+        if let Some(return_id) = self.send_return {
+            self.send_bank(
+                ui,
+                project,
+                return_id,
+                selected_track_id,
+                &mut out,
+                &learn_badges,
+            );
+            return out;
         }
 
         let master_strip_w = if compact { 156.0_f32 } else { 184.0_f32 };
