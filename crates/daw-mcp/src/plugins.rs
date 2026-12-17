@@ -380,7 +380,9 @@ fn param_dto_from_spec(spec: &ParamSpec, value: f64) -> ParamDto {
         readonly: false,
         unit: unit.to_owned(),
         display: if spec.unit == Unit::DelayDivision {
-            daw_plugins::host_api::delay::DIVISIONS[final_val as usize].0.to_owned()
+            daw_plugins::host_api::delay::DIVISIONS[final_val as usize]
+                .0
+                .to_owned()
         } else {
             format!("{final_val:.2} {unit}").trim().to_owned()
         },

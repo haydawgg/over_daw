@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -27,6 +27,27 @@ const DISPATCH_TIMEOUT: Duration = Duration::from_secs(60);
 pub struct LiveRpcEnvelope {
     pub request: JsonRpcRequest,
     pub reply_tx: mpsc::Sender<Option<JsonRpcResponse>>,
+    deadline: Instant,
+    claimed: Arc<AtomicBool>,
+    server_stopped: Arc<AtomicBool>,
+}
+
+impl LiveRpcEnvelope {
+    /// Cheap check before scheduling slow preparation. Only try_start grants
+    /// permission to actually execute the request.
+    #[must_use]
+    pub fn is_pending(&self) -> bool {
+        !self.server_stopped.load(Ordering::Acquire)
+            && Instant::now() < self.deadline
+            && !self.claimed.load(Ordering::Acquire)
+    }
+
+    /// Call once immediately before execution, or after side-effect-free worker
+    /// preparation just before committing. Drop the envelope if this returns false.
+    #[must_use]
+    pub fn try_start(&self) -> bool {
+        self.is_pending() && !self.claimed.swap(true, Ordering::AcqRel)
+    }
 }
 
 /// Running loopback Streamable HTTP MCP server owned by the desktop app.
@@ -51,7 +72,7 @@ impl LiveHttpServer {
         let listener = TcpListener::bind(bind_addr)?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
-        let token = generate_session_token();
+        let token = generate_session_token()?;
 
         if let Some(path) = &discovery_path {
             let started_epoch_secs = SystemTime::now()
@@ -127,8 +148,16 @@ fn accept_loop(
                 let token = token.clone();
                 let rpc_tx = rpc_tx.clone();
                 let wake_ui = Arc::clone(&wake_ui);
+                let stop = Arc::clone(&stop);
                 let _ = thread::spawn(move || {
-                    let _ = handle_http_connection(stream, &token, &rpc_tx, &*wake_ui);
+                    let _ = handle_http_connection(
+                        stream,
+                        &token,
+                        &rpc_tx,
+                        &*wake_ui,
+                        stop,
+                        DISPATCH_TIMEOUT,
+                    );
                 });
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -154,6 +183,8 @@ fn handle_http_connection(
     expected_token: &str,
     rpc_tx: &mpsc::Sender<LiveRpcEnvelope>,
     wake_ui: &(dyn Fn() + Send + Sync),
+    server_stopped: Arc<AtomicBool>,
+    dispatch_timeout: Duration,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(HTTP_IO_TIMEOUT))?;
     stream.set_write_timeout(Some(HTTP_IO_TIMEOUT))?;
@@ -180,7 +211,7 @@ fn handle_http_connection(
                 .or_else(|| h.strip_prefix("bearer "))
         })
         .map(str::trim);
-    if provided_token != Some(expected_token) {
+    if server_stopped.load(Ordering::Acquire) || provided_token != Some(expected_token) {
         return write_http_response(
             &mut stream,
             401,
@@ -248,10 +279,15 @@ fn handle_http_connection(
 
             let req_id = rpc.id.clone().unwrap_or(Value::Null);
             let (reply_tx, reply_rx) = mpsc::channel();
+            let deadline = Instant::now() + dispatch_timeout;
+            let claimed = Arc::new(AtomicBool::new(false));
             if rpc_tx
                 .send(LiveRpcEnvelope {
                     request: rpc,
                     reply_tx,
+                    deadline,
+                    claimed: Arc::clone(&claimed),
+                    server_stopped,
                 })
                 .is_err()
             {
@@ -266,7 +302,7 @@ fn handle_http_connection(
                 );
             }
             wake_ui();
-            match reply_rx.recv_timeout(DISPATCH_TIMEOUT) {
+            match reply_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(Some(resp)) => {
                     let bytes = serde_json::to_vec(&resp).unwrap_or_default();
                     write_http_response(&mut stream, 200, "OK", "application/json", &bytes)
@@ -274,20 +310,35 @@ fn handle_http_connection(
                 Ok(None) => {
                     write_http_response(&mut stream, 202, "Accepted", "application/json", b"")
                 }
-                Err(_) => {
-                    let resp = JsonRpcResponse::err(
-                        req_id,
-                        -32603,
-                        "timed out waiting for OverDAW UI frame",
-                    );
+                Err(err) => {
+                    // Exactly one of cancellation and try_start can claim the request.
+                    // A started edit may finish even if its reply never arrives.
+                    let (status, reason, code, message) = if claimed.swap(true, Ordering::AcqRel) {
+                        (
+                            200,
+                            "OK",
+                            -32003,
+                            "OverDAW request already started and may still be in progress. \
+                             Outcome unknown. Check the project before retrying.",
+                        )
+                    } else if err == mpsc::RecvTimeoutError::Timeout || Instant::now() >= deadline {
+                        (
+                            504,
+                            "Gateway Timeout",
+                            -32002,
+                            "OverDAW request timed out and was cancelled before execution.",
+                        )
+                    } else {
+                        (
+                            503,
+                            "Service Unavailable",
+                            -32603,
+                            "OverDAW live UI loop unavailable. Request cancelled before execution.",
+                        )
+                    };
+                    let resp = JsonRpcResponse::err(req_id, code, message);
                     let bytes = serde_json::to_vec(&resp).unwrap_or_default();
-                    write_http_response(
-                        &mut stream,
-                        504,
-                        "Gateway Timeout",
-                        "application/json",
-                        &bytes,
-                    )
+                    write_http_response(&mut stream, status, reason, "application/json", &bytes)
                 }
             }
         }
@@ -439,8 +490,7 @@ fn write_http_response(
     stream.flush()
 }
 
-/// Runs the `stdio` JSON-RPC MCP bridge (`daw-ui --mcp-stdio`), forwarding live
-/// tool & resource requests to the running OverDAW GUI discovered via `discovery_path`.
+/// Runs the stdio JSON-RPC MCP bridge, pinning the GUI on the first live request.
 pub fn run_stdio_bridge(discovery_path: Option<&Path>) -> io::Result<()> {
     let owned_default;
     let discovery_path = match discovery_path {
@@ -451,11 +501,15 @@ pub fn run_stdio_bridge(discovery_path: Option<&Path>) -> io::Result<()> {
         }
     };
 
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
-    let mut writer = stdout.lock();
+    serve_stdio(discovery_path, io::stdin().lock(), io::stdout().lock())
+}
 
+fn serve_stdio(
+    discovery_path: Option<&Path>,
+    mut reader: impl BufRead,
+    mut writer: impl Write,
+) -> io::Result<()> {
+    let mut target = StdioTarget::Unbound;
     let mut line = String::new();
     loop {
         line.clear();
@@ -476,8 +530,6 @@ pub fn run_stdio_bridge(discovery_path: Option<&Path>) -> io::Result<()> {
                 continue;
             }
         };
-        let req_id = req.id.clone();
-        let method = req.method.clone();
         let rpc = match handle_stateless(req) {
             Ok(None) => continue,
             Ok(Some(resp)) => {
@@ -489,7 +541,7 @@ pub fn run_stdio_bridge(discovery_path: Option<&Path>) -> io::Result<()> {
             Err(rpc) => rpc,
         };
 
-        let resp = forward_to_live_gui(discovery_path, trimmed, req_id, &method, &rpc);
+        let resp = forward_to_live_gui(&mut target, discovery_path, trimmed, rpc);
         serde_json::to_writer(&mut writer, &resp)?;
         writer.write_all(b"\n")?;
         writer.flush()?;
@@ -497,14 +549,42 @@ pub fn run_stdio_bridge(discovery_path: Option<&Path>) -> io::Result<()> {
     Ok(())
 }
 
+enum StdioTarget {
+    Unbound,
+    Pinned(DiscoveryInfo),
+    Changed,
+}
+
+impl StdioTarget {
+    fn resolve(&mut self, path: &Path) -> Result<DiscoveryInfo, &'static str> {
+        match (&*self, read_discovery_file(path)) {
+            (Self::Unbound, Ok(info)) => {
+                *self = Self::Pinned(info.clone());
+                Ok(info)
+            }
+            (Self::Unbound, Err(_)) => Err(
+                "OverDAW desktop window is not running (or Co-Producer MCP is disabled). \
+                 Open OverDAW and turn on Co-Producer in the top bar.",
+            ),
+            (Self::Pinned(pinned), Ok(info)) if *pinned == info => Ok(info),
+            _ => {
+                // A window or project switch invalidates this whole stdio session.
+                *self = Self::Changed;
+                Err("The OverDAW window or project changed or disconnected. \
+                     Reconnect the MCP bridge and inspect the project before continuing.")
+            }
+        }
+    }
+}
+
 fn forward_to_live_gui(
+    target: &mut StdioTarget,
     discovery_path: Option<&Path>,
     raw_json: &str,
-    req_id: Option<Value>,
-    method: &str,
-    _rpc: &JsonRpcRequest,
+    rpc: JsonRpcRequest,
 ) -> JsonRpcResponse {
-    let id = req_id.unwrap_or(Value::Null);
+    let id = rpc.id.unwrap_or(Value::Null);
+    let method = rpc.method.as_str();
     let Some(path) = discovery_path else {
         return tool_or_rpc_error(
             id,
@@ -512,16 +592,9 @@ fn forward_to_live_gui(
             "Could not locate OverDAW data directory for live-mcp.json.",
         );
     };
-    let info = match read_discovery_file(path) {
+    let info = match target.resolve(path) {
         Ok(info) => info,
-        Err(_) => {
-            return tool_or_rpc_error(
-                id,
-                method,
-                "OverDAW desktop window is not running (or Co-Producer MCP is disabled). \
-                 Open OverDAW and turn on Co-Producer in the top bar.",
-            );
-        }
+        Err(message) => return tool_or_rpc_error(id, method, message),
     };
     match post_mcp_http(info.port, &info.token, raw_json.as_bytes()) {
         Ok((status, body)) if (200..300).contains(&status) => {
@@ -607,6 +680,163 @@ mod tests {
     use crate::tools::tests::TestHost;
     use std::sync::Mutex;
 
+    const CREATE_TRACK: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_track","arguments":{"name":"New track","plugin":"drums"}}}"#;
+
+    #[test]
+    fn stdio_refuses_to_edit_a_second_window_until_reconnected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live-mcp.json");
+        let (tx, rx) = mpsc::channel();
+        let first = LiveHttpServer::start(None, Some(path.clone()), tx, Arc::new(|| {})).unwrap();
+        let (tx, second_rx) = mpsc::channel();
+        let second_path = path.clone();
+        let ui = thread::spawn(move || {
+            let env = rx.recv_timeout(HTTP_IO_TIMEOUT).unwrap();
+            assert!(env.try_start());
+            let resp = handle_request(&mut TestHost::default(), env.request);
+            // Publish window B before the bridge can send its next request.
+            let second =
+                LiveHttpServer::start(None, Some(second_path), tx, Arc::new(|| {})).unwrap();
+            env.reply_tx.send(resp).unwrap();
+            (second, rx)
+        });
+        let overview = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_session_overview","arguments":{}}}"#;
+        let input = format!("{overview}\n{CREATE_TRACK}\n");
+        let mut output = Vec::new();
+        serve_stdio(Some(&path), input.as_bytes(), &mut output).unwrap();
+        let (second, first_rx) = ui.join().unwrap();
+        let responses: Vec<Value> = serde_json::Deserializer::from_slice(&output)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(responses[0]["result"]["isError"], false);
+        assert_eq!(responses[1]["result"]["isError"], true);
+        assert!(
+            responses[1]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Reconnect")
+        );
+        assert!(first_rx.try_recv().is_err());
+        assert!(second_rx.try_recv().is_err());
+        assert_ne!(first.port(), second.port());
+        assert_eq!(
+            StdioTarget::Unbound.resolve(&path).unwrap().port,
+            second.port()
+        );
+    }
+
+    #[test]
+    fn restart_rotates_credentials_and_invalidates_pinned_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live-mcp.json");
+        let (tx, _rx) = mpsc::channel();
+        let start = || {
+            LiveHttpServer::start(None, Some(path.clone()), tx.clone(), Arc::new(|| {})).unwrap()
+        };
+        let server = start();
+        let mut target = StdioTarget::Unbound;
+        let old = target.resolve(&path).unwrap();
+        assert_eq!(target.resolve(&path).unwrap(), old);
+        drop(server);
+        let restarted = start();
+        assert_ne!(restarted.token(), old.token);
+        let ping = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        assert_eq!(
+            post_mcp_http(restarted.port(), &old.token, ping).unwrap().0,
+            401
+        );
+        assert_eq!(
+            post_mcp_http(restarted.port(), restarted.token(), ping)
+                .unwrap()
+                .0,
+            200
+        );
+        // Even with port and PID reuse the new token must force reconnection.
+        let mut rotated = old.clone();
+        rotated.token = restarted.token().to_owned();
+        write_discovery_file(&path, &rotated).unwrap();
+        assert!(target.resolve(&path).is_err());
+        write_discovery_file(&path, &old).unwrap();
+        assert!(target.resolve(&path).is_err());
+    }
+
+    // Use the production HTTP handler with a short deadline to exercise queue races.
+    fn post_edit(tx: mpsc::Sender<LiveRpcEnvelope>, timeout: Duration) -> (u16, JsonRpcResponse) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let worker = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_http_connection(
+                stream,
+                "test",
+                &tx,
+                &|| {},
+                Arc::new(AtomicBool::new(false)),
+                timeout,
+            )
+            .unwrap();
+        });
+        let (status, body) = post_mcp_http(port, "test", CREATE_TRACK.as_bytes()).unwrap();
+        worker.join().unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[test]
+    fn late_poll_skips_expired_edit_and_retry_executes_once() {
+        let (tx, rx) = mpsc::channel();
+        let (status, response) = post_edit(tx.clone(), Duration::ZERO);
+        assert_eq!(status, 504);
+        let error = response.error.unwrap();
+        assert_eq!(error.code, -32002);
+        assert!(error.message.contains("cancelled"));
+        let retry = thread::spawn(move || post_edit(tx, HTTP_IO_TIMEOUT));
+        let mut host = TestHost::default();
+        let before = host.project.tracks.len();
+        let expired = rx.recv_timeout(HTTP_IO_TIMEOUT).unwrap();
+        assert!(expired.claimed.load(Ordering::Acquire));
+        assert!(!expired.try_start());
+        let env = rx.recv_timeout(HTTP_IO_TIMEOUT).unwrap();
+        assert!(env.try_start());
+        assert!(!env.try_start());
+        env.reply_tx
+            .send(handle_request(&mut host, env.request))
+            .unwrap();
+        let (status, response) = retry.join().unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(response.result.unwrap()["isError"], false);
+        assert_eq!(host.project.tracks.len(), before + 1);
+    }
+
+    #[test]
+    fn timeout_after_start_reports_unknown_outcome() {
+        let (tx, rx) = mpsc::channel();
+        let client = thread::spawn(move || post_edit(tx, Duration::from_secs(1)));
+        let env = rx.recv_timeout(HTTP_IO_TIMEOUT).unwrap();
+        assert!(env.try_start());
+        let (status, response) = client.join().unwrap();
+        assert_eq!(status, 200);
+        let error = response.error.unwrap();
+        assert_eq!(error.code, -32003);
+        assert!(error.message.contains("in progress"));
+        assert!(env.reply_tx.send(None).is_err());
+    }
+
+    #[test]
+    fn deferred_commit_cannot_start_after_server_shutdown() {
+        let (tx, rx) = mpsc::channel();
+        let server = LiveHttpServer::start(None, None, tx, Arc::new(|| {})).unwrap();
+        let port = server.port();
+        let token = server.token().to_owned();
+        let client =
+            thread::spawn(move || post_mcp_http(port, &token, CREATE_TRACK.as_bytes()).unwrap());
+        let env = rx.recv_timeout(HTTP_IO_TIMEOUT).unwrap();
+        drop(server);
+        assert!(!env.try_start());
+        drop(env);
+        assert_eq!(client.join().unwrap().0, 503);
+    }
+
     #[test]
     fn live_http_server_authenticates_and_forwards_mcp_calls() {
         let dir = tempfile::tempdir().unwrap();
@@ -617,6 +847,9 @@ mod tests {
 
         let ui_thread = thread::spawn(move || {
             while let Ok(env) = rx.recv() {
+                if !env.try_start() {
+                    continue;
+                }
                 let mut h = host_worker.lock().unwrap();
                 let resp = handle_request(&mut *h, env.request);
                 let _ = env.reply_tx.send(resp);
@@ -668,6 +901,7 @@ mod tests {
         let (tx, rx) = mpsc::channel::<LiveRpcEnvelope>();
         let ui_thread = thread::spawn(move || {
             if let Ok(env) = rx.recv() {
+                assert!(env.try_start());
                 let mut h = TestHost::default();
                 let resp = handle_request(&mut h, env.request);
                 let _ = env.reply_tx.send(resp);

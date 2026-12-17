@@ -59,10 +59,19 @@ impl From<std::io::Error> for AudioDecodeError {
 
 /// Decodes a WAV, FLAC, MP3, or OGG Vorbis file on disk into an immutable stereo buffer.
 pub fn decode_audio_file(path: &Path) -> Result<Arc<DecodedAudio>, AudioDecodeError> {
+    decode_audio_file_limited(path, usize::MAX)
+}
+
+/// Enforce a caller's decoded frame budget even for streams with a missing or
+/// inaccurate frame count. Used for short sampler inputs, not timeline clips.
+pub fn decode_audio_file_limited(
+    path: &Path,
+    max_frames: usize,
+) -> Result<Arc<DecodedAudio>, AudioDecodeError> {
     let file = std::fs::File::open(path)?;
     let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
     let ext = path.extension().and_then(|s| s.to_str());
-    decode_media_source(mss, ext)
+    decode_media_source(mss, ext, max_frames)
 }
 
 /// Decodes raw audio bytes in memory (WAV, FLAC, MP3, OGG Vorbis) into an immutable stereo buffer.
@@ -73,7 +82,7 @@ pub fn decode_audio_bytes(
     let cursor = Cursor::new(bytes);
     let source: Box<dyn MediaSource> = Box::new(cursor);
     let mss = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
-    decode_media_source(mss, extension_hint)
+    decode_media_source(mss, extension_hint, usize::MAX)
 }
 
 /// How far short of the container's declared frame count an EOF may fall
@@ -389,6 +398,7 @@ impl DecodeSink {
 fn decode_media_source(
     mss: MediaSourceStream,
     extension_hint: Option<&str>,
+    max_frames: usize,
 ) -> Result<Arc<DecodedAudio>, AudioDecodeError> {
     let mut hint = Hint::new();
     if let Some(ext) = extension_hint {
@@ -418,6 +428,15 @@ fn decode_media_source(
     // Long clips decode onto disk and are memory-mapped: no 512 MiB heap
     // cap, and playback pages in only what it touches.
     let expected_frames = codec_params.n_frames.unwrap_or(0);
+    let check_frames = |total: u64| {
+        if total > max_frames as u64 {
+            return Err(AudioDecodeError::Decode(format!(
+                "sample exceeds the {max_frames} frame limit"
+            )));
+        }
+        Ok(())
+    };
+    check_frames(expected_frames)?;
     let use_mapped = expected_frames > MAPPED_DECODE_THRESHOLD_FRAMES;
     // Unique per decode (never shared with another handle): see
     // `mapped_temp_paths`.
@@ -500,6 +519,7 @@ fn decode_media_source(
                 if frames == 0 || stream_params.is_none() {
                     return Err(AudioDecodeError::Decode(err.to_string()));
                 }
+                check_frames(sink.frames().saturating_add(frames) as u64)?;
                 if !is_mapped && frames > MEMORY_DECODE_MAX_FRAMES.saturating_sub(sink.frames()) {
                     return Err(AudioDecodeError::Decode(
                         "Clip exceeds the 512 MiB decoded audio limit".into(),
@@ -543,6 +563,7 @@ fn decode_media_source(
             continue;
         }
 
+        check_frames(sink.frames().saturating_add(n_frames) as u64)?;
         if !is_mapped && n_frames > MEMORY_DECODE_MAX_FRAMES.saturating_sub(sink.frames()) {
             return Err(AudioDecodeError::Decode(
                 "Clip exceeds the 512 MiB decoded audio limit".into(),
@@ -1788,6 +1809,13 @@ mod tests {
         let tmp_path =
             std::env::temp_dir().join(format!("overdaw_decode_test_{}.wav", std::process::id()));
         std::fs::write(&tmp_path, &wav_bytes).unwrap();
+        assert!(decode_audio_file_limited(&tmp_path, frames - 1).is_err());
+        assert_eq!(
+            decode_audio_file_limited(&tmp_path, frames)
+                .unwrap()
+                .frame_count(),
+            frames
+        );
         let file_decoded = decode_audio_file(&tmp_path).unwrap();
         assert_eq!(file_decoded.frame_count(), frames);
 

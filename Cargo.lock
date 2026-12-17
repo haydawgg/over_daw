@@ -1222,6 +1222,7 @@ dependencies = [
  "daw-core",
  "daw-engine",
  "daw-plugins",
+ "getrandom 0.4.3",
  "serde",
  "serde_json",
  "tempfile",

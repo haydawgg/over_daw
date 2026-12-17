@@ -10,10 +10,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc;
 
+use crate::plugin_worker::{self, McpBounce};
 use daw_core::{DecodedAudio, MASTER_BUS_ID, Project};
 use daw_engine::DiscoveredClapPlugin;
 use daw_engine::clap_host::{ClapPluginRole, ClapTrackCommand};
-use daw_mcp::analysis::bounce_and_analyze_project;
+mod samples;
 use daw_mcp::default_discovery_path;
 use daw_mcp::plugins::{ParamDto, inspect_builtin_params, update_builtin_state_blob};
 use daw_mcp::protocol::{handle_request, tool_call_response};
@@ -23,6 +24,7 @@ use daw_mcp::tools::{
 };
 use daw_mcp::transport::{LiveHttpServer, LiveRpcEnvelope};
 use eframe::egui;
+use samples::PendingSamples;
 use serde_json::{Map, Value, json};
 
 use crate::{BottomTab, DawApp, SelectedClip, edit, theme};
@@ -37,6 +39,9 @@ pub(crate) struct CoProducerState {
     pub(crate) last_error: Option<String>,
     pub(crate) activity_log: VecDeque<String>,
     server: Option<LiveHttpServer>,
+    generation: u64,
+    samples: Option<PendingSamples>,
+    bounce: Option<std::thread::JoinHandle<()>>,
     rpc_rx: Option<mpsc::Receiver<LiveRpcEnvelope>>,
 }
 
@@ -50,6 +55,9 @@ impl CoProducerState {
             last_error: None,
             activity_log: VecDeque::new(),
             server: None,
+            generation: 0,
+            samples: None,
+            bounce: None,
             rpc_rx: None,
         }
     }
@@ -76,9 +84,22 @@ impl CoProducerState {
 
 impl DawApp {
     pub(crate) fn ensure_coproducer_server(&mut self, ctx: &egui::Context) {
+        self.ensure_coproducer_at(ctx, default_discovery_path);
+    }
+
+    fn ensure_coproducer_at(
+        &mut self,
+        ctx: &egui::Context,
+        discovery: impl FnOnce() -> Option<std::path::PathBuf>,
+    ) {
         if !self.coproducer.enabled {
             self.stop_coproducer_server();
             return;
+        }
+        // Endpoint credentials belong to one open project. A switched document
+        // cannot receive an earlier client's requests, including prepared edits.
+        if self.coproducer.generation != self.doc.generation {
+            self.stop_coproducer_server();
         }
         if self.coproducer.server.is_some() {
             return;
@@ -86,9 +107,10 @@ impl DawApp {
         let (tx, rx) = mpsc::channel();
         let wake_ctx = ctx.clone();
         let wake = Arc::new(move || wake_ctx.request_repaint());
-        match LiveHttpServer::start(None, default_discovery_path(), tx, wake) {
+        match LiveHttpServer::start(None, discovery(), tx, wake) {
             Ok(server) => {
                 self.coproducer.last_error = None;
+                self.coproducer.generation = self.doc.generation;
                 self.coproducer.rpc_rx = Some(rx);
                 self.coproducer.server = Some(server);
             }
@@ -103,42 +125,98 @@ impl DawApp {
     pub(crate) fn stop_coproducer_server(&mut self) {
         self.coproducer.server = None;
         self.coproducer.rpc_rx = None;
+        self.coproducer.samples = None;
     }
 
     pub(crate) fn poll_coproducer(&mut self, ctx: &egui::Context, ui_time: f64) {
-        // Keep desktop server lifecycle in step with the toggle; unit tests leave
-        // `enabled == false` unless explicitly started.
-        if self.coproducer.enabled && self.coproducer.server.is_none() {
-            self.ensure_coproducer_server(ctx);
-        } else if !self.coproducer.enabled && self.coproducer.server.is_some() {
-            self.stop_coproducer_server();
-        }
-
-        let mut pending = Vec::new();
-        if let Some(rx) = &self.coproducer.rpc_rx {
-            while let Ok(env) = rx.try_recv() {
-                pending.push(env);
-            }
-        }
-        if pending.is_empty() {
+        self.ensure_coproducer_server(ctx);
+        if !self.coproducer.is_running() {
             return;
         }
-        for env in pending {
-            if env.request.method == "tools/call"
-                && env.request.params.get("name").and_then(Value::as_str)
-                    == Some("bounce_and_analyze")
-            {
-                self.spawn_coproducer_bounce(ctx, env);
-                continue;
+
+        // Keep requests ordered while the sampler works. A single request per
+        // frame bounds dispatch and lets the DAW service input and recording.
+        if let Some(pending) = self.coproducer.samples.take() {
+            let decoded = match pending.result.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.coproducer.samples = Some(pending);
+                    return;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => Err("Sample worker stopped".into()),
+            };
+            ctx.request_repaint();
+            if !pending.env.try_start() {
+                return;
             }
-            let mut adapter = DawAppMcpAdapter { app: self, ui_time };
-            let resp = handle_request(&mut adapter, env.request);
-            let _ = env.reply_tx.send(resp);
+            match self.coproducer_mutation_guard().and(decoded) {
+                Ok(samples) => {
+                    for (path, audio) in samples {
+                        self.audio_cache.insert(path, audio);
+                    }
+                    self.execute_coproducer(pending.env, ui_time);
+                }
+                Err(err) => reject(pending.env, err),
+            }
+            return;
         }
+
+        let Some(env) = self
+            .coproducer
+            .rpc_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        else {
+            return;
+        };
         ctx.request_repaint();
+        let tool = (env.request.method == "tools/call")
+            .then(|| env.request.params["name"].as_str())
+            .flatten();
+        if let Some(name @ ("load_drum_rack_pad" | "batch")) = tool {
+            if !env.is_pending() {
+                return;
+            }
+            match self.prepare_samples(ctx, name, &env.request.params["arguments"]) {
+                Ok(Some(result)) => {
+                    self.coproducer.samples = Some(PendingSamples { env, result });
+                    return;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    reject(env, err);
+                    return;
+                }
+            }
+        }
+        if !env.try_start() {
+            return;
+        }
+        if tool == Some("bounce_and_analyze") {
+            self.spawn_coproducer_bounce(ctx, env);
+        } else {
+            self.execute_coproducer(env, ui_time);
+        }
+    }
+
+    fn execute_coproducer(&mut self, env: LiveRpcEnvelope, ui_time: f64) {
+        let mut adapter = DawAppMcpAdapter { app: self, ui_time };
+        let resp = handle_request(&mut adapter, env.request);
+        let _ = env.reply_tx.send(resp);
     }
 
     fn spawn_coproducer_bounce(&mut self, ctx: &egui::Context, env: LiveRpcEnvelope) {
+        if let Err(err) = self.coproducer_mutation_guard() {
+            return reject(env, err);
+        }
+        if self
+            .coproducer
+            .bounce
+            .as_ref()
+            .is_some_and(|job| !job.is_finished())
+        {
+            return reject(env, "A Co-Producer bounce is already running".into());
+        }
         let id = env.request.id.clone().unwrap_or(Value::Null);
         let args_obj: Map<String, Value> = match env.request.params.get("arguments") {
             None | Some(Value::Null) => Map::new(),
@@ -152,9 +230,15 @@ impl DawApp {
             }
         };
 
-        self.snapshot_clap_states_into_project();
-        let project = self.project.clone();
-        let project_path = self.doc.path.clone();
+        let failures = self.snapshot_all_clap_states_into_project();
+        if let Some(err) = crate::clap_sync::snapshot_abort_message(&failures) {
+            return reject(env, err);
+        }
+        let job = McpBounce {
+            project: self.project.clone(),
+            origin: self.doc.path.clone(),
+            args: args_obj,
+        };
         self.coproducer
             .record_activity("Co-Producer: bounce_and_analyze");
         let wake_ctx = ctx.clone();
@@ -162,19 +246,20 @@ impl DawApp {
         let reply_tx = env.reply_tx;
         let err_id = id.clone();
 
-        if let Err(err) = std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name("overdaw-mcp-bounce".into())
             .spawn(move || {
-                let result =
-                    bounce_and_analyze_project(&project, project_path.as_deref(), &args_obj);
+                let result = plugin_worker::mcp_bounce(job);
                 let _ = reply_tx.send(Some(tool_call_response(id, result)));
                 wake_ctx.request_repaint();
-            })
-        {
-            let _ = err_reply_tx.send(Some(tool_call_response(
-                err_id,
-                Err(format!("failed to start offline bounce thread: {err}")),
-            )));
+            }) {
+            Ok(handle) => self.coproducer.bounce = Some(handle),
+            Err(err) => {
+                let _ = err_reply_tx.send(Some(tool_call_response(
+                    err_id,
+                    Err(format!("failed to start offline bounce thread: {err}")),
+                )));
+            }
         }
     }
 
@@ -266,7 +351,7 @@ impl DawApp {
                         }
                     });
                     ui.small(format!("Loopback URL: {url}"));
-                    ui.small("Stdio command: daw-ui --mcp-stdio (auto-discovers this window)");
+                    ui.small("Stdio connects to the last enabled window. Reconnect after switching projects.");
                 }
 
                 ui.separator();
@@ -290,7 +375,7 @@ impl DawApp {
         if self.coproducer.read_only {
             return Err("Co-Producer is currently in Read-Only Lock mode".to_owned());
         }
-        if self.recording.session.is_some() || self.recording.is_finalizing() {
+        if self.recording.timing_locked() {
             return Err("User is currently recording; retry after recording finishes".to_owned());
         }
         if self.undo.gesture_in_progress || self.undo.param_gesture.is_some() {
@@ -301,6 +386,13 @@ impl DawApp {
         }
         Ok(())
     }
+}
+
+fn reject(env: LiveRpcEnvelope, message: String) {
+    let id = env.request.id.unwrap_or(Value::Null);
+    let _ = env
+        .reply_tx
+        .send(Some(tool_call_response(id, Err(message))));
 }
 
 pub(crate) struct DawAppMcpAdapter<'a> {
@@ -545,6 +637,7 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
     }
 
     fn run_transport(&mut self, cmd: TransportCommand) -> Result<Value, String> {
+        self.app.coproducer_mutation_guard()?;
         match cmd {
             TransportCommand::Play => {
                 if self.app.playback_blocked_over_budget() {
@@ -589,7 +682,6 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
                     .issue_seek_tick(tick, &mut self.app.project.transport, tx);
             }
             TransportCommand::SetLoopEnabled(enabled) => {
-                self.app.coproducer_mutation_guard()?;
                 self.app.edit(edit::Sync::NONE, |app| {
                     app.project.transport.loop_region.enabled = enabled;
                     app.send_command(daw_core::Command::SetLoopEnabled(enabled));
@@ -635,15 +727,16 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
     }
 
     fn decode_sample_file(&mut self, path: &Path) -> Result<Arc<DecodedAudio>, String> {
-        if let Some(decoded) = self.app.audio_cache.get_cached(path) {
-            return Ok(Arc::clone(decoded));
-        }
-        let decoded = daw_engine::decode_audio_file(path)
-            .map_err(|err| format!("failed to decode sample {}: {err}", path.display()))?;
+        self.app.coproducer_mutation_guard()?;
         self.app
             .audio_cache
-            .insert(path.to_path_buf(), Arc::clone(&decoded));
-        Ok(decoded)
+            .get_cached(path)
+            .cloned()
+            .ok_or_else(|| format!("Sample has not been prepared: {}", path.display()))
+    }
+
+    fn bounce_and_analyze(&mut self, _: &Map<String, Value>) -> Result<Value, String> {
+        Err("Desktop bounces require the supervised render worker".into())
     }
 
     fn search_samples(&self, args: &Map<String, Value>) -> Result<Value, String> {
@@ -898,104 +991,125 @@ mod tests {
         std::fs::write(path, bytes).unwrap();
     }
 
-    #[test]
-    fn live_adapter_set_params_and_drum_rack_and_async_bounce_round_trip() {
-        let mut app = DawApp::new();
-        let ctx = egui::Context::default();
-        crate::theme::install(&ctx);
-
-        let dir = tempfile::tempdir().unwrap();
-        let snare = dir.path().join("snappy_snare.wav");
-        let left: Vec<f32> = (0..2205)
-            .map(|i| {
-                let t = i as f32 / 44_100.0;
-                (-t * 25.0).exp() * (2.0 * std::f32::consts::PI * 220.0 * t).sin() * 0.8
-            })
-            .collect();
-        write_wav(&snare, 44_100, &left);
-        app.samples.folders = vec![dir.path().to_path_buf()];
-
-        {
-            let mut adapter = DawAppMcpAdapter {
-                app: &mut app,
-                ui_time: 1.0,
-            };
-            let found = call_tool_with_discovery(
-                &mut adapter,
-                "search_samples",
-                &json!({ "query": "snare" }),
-            )
-            .unwrap();
-            assert_eq!(found["count"], 1);
-
-            call_tool_with_discovery(
-                &mut adapter,
-                "batch",
-                &json!({
-                    "actions": [
-                        { "tool": "set_tempo_meter_loop", "args": { "bpm": 124.0, "loop_bars": 1, "loop_enabled": true } },
-                        { "tool": "create_track", "args": { "name": "Rack", "plugin": "drum-rack" } },
-                        { "tool": "load_drum_rack_pad", "args": { "track": "Rack", "pad": "snare", "sample_path": snare.display().to_string() } },
-                        { "tool": "upsert_drum_pattern", "args": { "track": "Rack", "lanes": { "snare": "....x.......x..." } } }
-                    ]
-                }),
-            )
-            .unwrap();
-            call_tool_with_discovery(
-                &mut adapter,
-                "set_plugin_params",
-                &json!({ "track": "Rack", "params": { "Master": 0.8 } }),
-            )
-            .ok();
-        }
-        assert!(app.audio_cache.get_cached(&snare).is_some());
-
-        // Also verify non-blocking HTTP bounce_and_analyze path in poll_coproducer.
-        let disc = dir.path().join("live-bounce.json");
-        let (tx, rx) = mpsc::channel();
-        let wake_ctx = ctx.clone();
-        let server = LiveHttpServer::start(
-            None,
-            Some(disc),
-            tx,
-            Arc::new(move || wake_ctx.request_repaint()),
-        )
-        .unwrap();
+    fn submit(app: &DawApp, tool: &str, args: Value) -> std::thread::JoinHandle<(u16, Vec<u8>)> {
+        let server = app.coproducer.server.as_ref().unwrap();
         let port = server.port();
         let token = server.token().to_owned();
-        app.coproducer.enabled = true;
-        app.coproducer.rpc_rx = Some(rx);
-        app.coproducer.server = Some(server);
-
-        let bounce_wav = dir.path().join("live_mix.wav");
-        let rpc = json!({
-            "jsonrpc": "2.0",
-            "id": 12,
-            "method": "tools/call",
-            "params": {
-                "name": "bounce_and_analyze",
-                "arguments": { "range": "loop", "output_path": bounce_wav.display().to_string() }
-            }
-        });
-        let client = std::thread::spawn(move || {
+        let rpc = json!({"jsonrpc":"2.0","id":12,"method":"tools/call",
+            "params":{"name":tool,"arguments":args}});
+        std::thread::spawn(move || {
             daw_mcp::transport::post_mcp_http(port, &token, rpc.to_string().as_bytes()).unwrap()
-        });
+        })
+    }
 
+    fn pump_until(app: &mut DawApp, ctx: &egui::Context, done: impl Fn(&DawApp) -> bool) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !client.is_finished() && std::time::Instant::now() < deadline {
-            app.poll_coproducer(&ctx, 2.0);
+        while !done(app) {
+            assert!(std::time::Instant::now() < deadline);
+            app.poll_coproducer(ctx, 2.);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    fn finish(
+        app: &mut DawApp,
+        ctx: &egui::Context,
+        client: std::thread::JoinHandle<(u16, Vec<u8>)>,
+    ) -> Value {
+        pump_until(app, ctx, |_| client.is_finished());
         let (status, body) = client.join().unwrap();
         assert_eq!(status, 200);
-        let resp: daw_mcp::protocol::JsonRpcResponse = serde_json::from_slice(&body).unwrap();
-        let result = resp.result.unwrap();
-        assert_eq!(result["isError"], false);
-        let parsed: Value =
-            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert!(parsed["mix"]["peak_amplitude"].as_f64().unwrap() > 0.05);
+        serde_json::from_slice::<Value>(&body).unwrap()["result"].clone()
+    }
 
-        app.stop_coproducer_server();
-        app.coproducer.enabled = false;
+    #[test]
+    fn locked_restart_rejects_bounce_before_launch_and_keeps_overview_available() {
+        let mut app = DawApp::new();
+        assert!(!app.coproducer.enabled);
+        app.coproducer.enabled = true;
+        app.coproducer.read_only = true;
+        let mut app = DawApp::from_settings(app.current_settings(), Vec::new());
+        let ctx = egui::Context::default();
+        app.ensure_coproducer_at(&ctx, || None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing.wav");
+        std::fs::write(&path, b"keep").unwrap();
+        let client = submit(
+            &app,
+            "bounce_and_analyze",
+            json!({"output_path":path,"overwrite":true}),
+        );
+        let result = finish(&mut app, &ctx, client);
+        assert_eq!(result["isError"], true);
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Read-Only")
+        );
+        assert!(app.coproducer.bounce.is_none());
+        assert_eq!(std::fs::read(path).unwrap(), b"keep");
+        let client = submit(&app, "get_session_overview", json!({}));
+        assert_eq!(finish(&mut app, &ctx, client)["isError"], false);
+    }
+
+    #[test]
+    fn sample_batch_prepares_off_thread_and_rechecks_lock_and_document() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let snare = dir.path().join("snappy_snare.wav");
+        write_wav(&snare, 44_100, &[0.1; 2205]);
+        let mut app = DawApp::new();
+        let before = app.project.clone();
+        app.samples.folders = vec![dir.path().to_path_buf()];
+        app.coproducer.enabled = true;
+        app.ensure_coproducer_at(&ctx, || None);
+        let batch = json!({"actions":[
+            {"tool":"create_track","args":{"name":"Rack","plugin":"drum-rack"}},
+            {"tool":"load_drum_rack_pad","args":{"track":"Rack","pad":"snare","sample_path":snare}},
+            {"tool":"upsert_drum_pattern","args":{"track":"Rack","lanes":{"snare":"....x.......x..."}}}
+        ]});
+        app.coproducer.read_only = true;
+        assert!(app.prepare_samples(&ctx, "batch", &batch).is_err());
+        assert!(
+            app.prepare_samples(&ctx, "load_drum_rack_pad", &batch["actions"][1]["args"])
+                .is_err()
+        );
+        app.coproducer.read_only = false;
+        let client = submit(&app, "batch", batch.clone());
+        pump_until(&mut app, &ctx, |app| app.coproducer.samples.is_some());
+        app.coproducer.read_only = true;
+        assert_eq!(finish(&mut app, &ctx, client)["isError"], true);
+        assert_eq!(app.project, before);
+        assert!(app.audio_cache.get_cached(&snare).is_none());
+        app.coproducer.read_only = false;
+        let old = app.coproducer.token().unwrap().to_owned();
+        let client = submit(&app, "batch", batch.clone());
+        pump_until(&mut app, &ctx, |app| app.coproducer.samples.is_some());
+        app.doc.generation += 1;
+        app.ensure_coproducer_at(&ctx, || None);
+        assert_ne!(app.coproducer.token().unwrap(), old);
+        assert_eq!(client.join().unwrap().0, 503);
+        assert!(app.coproducer.samples.is_none());
+        assert_eq!(app.project, before);
+
+        let client = submit(&app, "search_samples", json!({"query":"snare"}));
+        let found = finish(&mut app, &ctx, client);
+        assert_eq!(
+            serde_json::from_str::<Value>(found["content"][0]["text"].as_str().unwrap()).unwrap()["count"],
+            1
+        );
+        let client = submit(&app, "batch", batch);
+        let result = finish(&mut app, &ctx, client);
+        assert_eq!(result["isError"], false, "{result}");
+        assert!(app.audio_cache.get_cached(&snare).is_some());
+        assert_eq!(app.undo.history.undo_len(), 1);
+        let client = submit(
+            &app,
+            "set_plugin_params",
+            json!({"track":"Rack","params":{"Master":0.8}}),
+        );
+        let result = finish(&mut app, &ctx, client);
+        assert_eq!(result["isError"], false, "{result}");
     }
 }

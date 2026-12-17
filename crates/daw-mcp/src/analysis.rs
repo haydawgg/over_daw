@@ -2,16 +2,17 @@
 //! balance, and per-track sanity diagnostics for `bounce_and_analyze`.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use daw_core::{DecodedAudio, Project};
+use daw_engine::export::validate_export_destination;
 use daw_engine::fft::fft_magnitudes;
 use daw_engine::loudness::LoudnessMeter;
 use daw_engine::{
-    ExportConfig, ExportOptions, ExportRange, WavFormat, decode_audio_file,
-    export_project_to_wav_with_options, export_tracks_to_wav,
+    ExportConfig, ExportError, ExportOptions, ExportRange, ExportSummary, WavFormat,
+    decode_audio_file, export_project_to_wav_with_options, export_tracks_to_wav,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -62,12 +63,104 @@ pub struct TrackAnalysisDto {
     pub silent_warning: bool,
 }
 
+fn custom_wav_path(
+    project: &Project,
+    project_path: Option<&Path>,
+    args: &Map<String, Value>,
+) -> Result<Option<PathBuf>, String> {
+    if args.get("overwrite").is_some_and(|value| value != false) {
+        return Err("bounce does not support overwrite; choose a new .wav path".into());
+    }
+    let Some(value) = args.get("output_path") else {
+        return Ok(None);
+    };
+    let path = value
+        .as_str()
+        .map(PathBuf::from)
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+        })
+        .ok_or("output_path must be a new .wav file")?;
+    validate_export_destination(project, &path, project_path)
+        .map_err(|err| format!("invalid bounce destination: {err}"))?;
+    if path
+        .try_exists()
+        .map_err(|err| format!("cannot check bounce destination: {err}"))?
+    {
+        return Err(ExportError::DestinationExists.to_string());
+    }
+    Ok(Some(path))
+}
+
+/// The supervising process owns this directory until its child exits, so
+/// a failed plug-in or a forced timeout cannot leave render staging behind.
+pub fn bounce_workspace(
+    project: &Project,
+    origin: Option<&Path>,
+    args: &Map<String, Value>,
+) -> Result<tempfile::TempDir, String> {
+    make_workspace(custom_wav_path(project, origin, args)?.as_deref())
+}
+
+fn make_workspace(custom_output: Option<&Path>) -> Result<tempfile::TempDir, String> {
+    // Stage beside the destination for no-clobber publication on the same
+    // filesystem. Only this job's private directory is cleaned up on error.
+    let mut scratch = tempfile::Builder::new();
+    scratch.prefix("overdaw-bounce-").rand_bytes(20);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        scratch.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    match custom_output.and_then(Path::parent) {
+        Some(parent) => scratch.tempdir_in(parent),
+        None => scratch.tempdir(),
+    }
+    .map_err(|err| format!("failed to create bounce directory: {err}"))
+}
+
 /// Renders `project` offline and returns loudness, headroom, spectral balance,
-/// per-track diagnostics, and the rendered WAV path.
+/// per-track diagnostics, and the rendered WAV path. Successful default WAVs
+/// remain in the system temp directory until the client or OS removes them.
+/// Only measured tracks appear in `tracks`. See `stem_failures` for the rest
+/// of the attempted stems.
 pub fn bounce_and_analyze_project(
     project: &Project,
     project_path: Option<&Path>,
     args: &Map<String, Value>,
+) -> Result<Value, String> {
+    bounce_with_stem_renderer(project, project_path, args, None, export_tracks_to_wav)
+}
+
+/// Render in a fresh directory reserved by the supervising desktop process.
+pub fn bounce_in_worker(
+    project: &Project,
+    project_path: Option<&Path>,
+    args: &Map<String, Value>,
+    workspace: &Path,
+) -> Result<Value, String> {
+    bounce_with_stem_renderer(
+        project,
+        project_path,
+        args,
+        Some(workspace),
+        export_tracks_to_wav,
+    )
+}
+
+fn bounce_with_stem_renderer(
+    project: &Project,
+    project_path: Option<&Path>,
+    args: &Map<String, Value>,
+    workspace: Option<&Path>,
+    render_stem: impl Fn(
+        &Project,
+        &Path,
+        ExportConfig,
+        ExportOptions<'_>,
+        &[u64],
+    ) -> Result<ExportSummary, ExportError>,
 ) -> Result<Value, String> {
     project
         .validate_loop_budgets()
@@ -110,16 +203,7 @@ pub fn bounce_and_analyze_project(
         .get("analyze_tracks")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let custom_output = args
-        .get("output_path")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let overwrite = args
-        .get("overwrite")
-        .and_then(Value::as_bool)
-        .unwrap_or(custom_output.is_none());
+    let custom_output = custom_wav_path(project, project_path, args)?;
     let format = match args.get("format").and_then(Value::as_str) {
         Some(f) if f.eq_ignore_ascii_case("pcm16") => WavFormat::Pcm16,
         Some(f) if f.eq_ignore_ascii_case("pcm24") => WavFormat::Pcm24,
@@ -138,8 +222,17 @@ pub fn bounce_and_analyze_project(
         }
     };
 
-    let wav_path =
-        custom_output.unwrap_or_else(|| std::env::temp_dir().join("overdaw-coproducer-bounce.wav"));
+    let owned;
+    let scratch = match workspace {
+        Some(path) => path,
+        None => {
+            owned = make_workspace(custom_output.as_deref())?;
+            owned.path()
+        }
+    };
+    let wav_path = custom_output.unwrap_or_else(|| scratch.with_extension("wav"));
+    let wav_path = wav_path.to_str().ok_or("bounce path is not valid UTF-8")?;
+    let staged_mix = scratch.join("mix.wav");
     let config = ExportConfig {
         sample_rate,
         format,
@@ -157,60 +250,45 @@ pub fn bounce_and_analyze_project(
 
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_watchdog = Arc::clone(&cancel);
-    let done = Arc::new(AtomicBool::new(false));
-    let done_watchdog = Arc::clone(&done);
+    // Every exit drops the sender and wakes the watchdog, including errors.
+    let (_done, timeout) = mpsc::channel::<()>();
     std::thread::spawn(move || {
-        let step = Duration::from_millis(100);
-        let mut elapsed = Duration::ZERO;
-        while elapsed < Duration::from_secs(BOUNCE_TIMEOUT_SECS) {
-            if done_watchdog.load(Ordering::Acquire) {
-                return;
-            }
-            std::thread::sleep(step);
-            elapsed += step;
+        if matches!(
+            timeout.recv_timeout(Duration::from_secs(BOUNCE_TIMEOUT_SECS)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ) {
+            cancel_watchdog.store(true, Ordering::Release);
         }
-        cancel_watchdog.store(true, Ordering::Release);
     });
+    let check_cancelled = || {
+        if cancel.load(Ordering::Acquire) {
+            Err(ExportError::Cancelled.to_string())
+        } else {
+            Ok(())
+        }
+    };
 
     let options = ExportOptions {
-        overwrite,
+        overwrite: false,
         allow_missing_media: true,
         project_path,
         cancel: Some(&cancel),
         ..Default::default()
     };
-
-    let render_res = export_project_to_wav_with_options(project, &wav_path, config, options);
-    let summary = match render_res {
-        Ok(s) => s,
-        Err(err) => {
-            done.store(true, Ordering::Release);
-            return Err(format!("bounce failed: {err}"));
-        }
-    };
-
-    let decoded = decode_audio_file(&wav_path).map_err(|err| {
-        done.store(true, Ordering::Release);
-        format!("failed to decode bounced WAV: {err}")
-    })?;
+    let summary = export_project_to_wav_with_options(project, &staged_mix, config, options)
+        .map_err(|err| format!("bounce failed: {err}"))?;
+    check_cancelled()?;
+    let decoded = decode_audio_file(&staged_mix)
+        .map_err(|err| format!("failed to decode bounced WAV: {err}"))?;
     let mix = analyze_decoded_audio(&decoded, Some(summary.peak_amplitude));
+    drop(decoded);
 
     let mut track_reports = Vec::new();
+    let mut stem_failures = Vec::new();
     if analyze_tracks {
-        let stem_dir = tempfile::tempdir().map_err(|err| {
-            done.store(true, Ordering::Release);
-            format!("failed to create stem analysis directory: {err}")
-        })?;
         let stem_cfg = ExportConfig {
             format: WavFormat::Float32,
             ..config
-        };
-        let stem_opts = ExportOptions {
-            overwrite: true,
-            allow_missing_media: true,
-            project_path,
-            cancel: Some(&cancel),
-            ..Default::default()
         };
         for track in project
             .tracks
@@ -218,41 +296,48 @@ pub fn bounce_and_analyze_project(
             .filter(|t| !t.is_group() && !t.is_return())
             .take(MAX_STEM_ANALYSIS_TRACKS)
         {
-            let has_content = !track.clips.is_empty() || !track.playback_audio_clips().is_empty();
-            let stem_path = stem_dir.path().join(format!("track-{}.wav", track.id));
-            match export_tracks_to_wav(project, &stem_path, stem_cfg, stem_opts, &[track.id]) {
-                Ok(stem_summary) => {
-                    if let Ok(stem_audio) = decode_audio_file(&stem_path) {
-                        let (peak_amp, rms_amp) = peak_and_rms(&stem_audio);
-                        let peak = stem_summary.peak_amplitude.max(peak_amp);
-                        let silent_warning =
-                            !track.muted && has_content && peak < SILENCE_PEAK_THRESHOLD;
-                        track_reports.push(TrackAnalysisDto {
-                            track_id: track.id,
-                            name: track.name.clone(),
-                            muted: track.muted,
-                            has_content,
-                            peak_dbfs: amp_to_db(peak),
-                            rms_dbfs: amp_to_db(rms_amp),
-                            silent_warning,
-                        });
+            check_cancelled()?;
+            let stem_path = scratch.join(format!("track-{}.wav", track.id));
+            let failure = |stage: &str, error: String| {
+                json!({
+                    "track_id": track.id, "name": track.name, "stage": stage, "error": error
+                })
+            };
+            let stem_summary =
+                match render_stem(project, &stem_path, stem_cfg, options, &[track.id]) {
+                    Ok(summary) => summary,
+                    Err(ExportError::Cancelled) => return Err(ExportError::Cancelled.to_string()),
+                    Err(err) => {
+                        stem_failures.push(failure("render", err.to_string()));
+                        continue;
                     }
+                };
+            check_cancelled()?;
+            // The decoder owns the samples. Free the stem's disk space before
+            // rendering the next track, even when this one cannot be decoded.
+            let decoded = decode_audio_file(&stem_path);
+            let _ = std::fs::remove_file(&stem_path);
+            let stem_audio = match decoded {
+                Ok(audio) => audio,
+                Err(err) => {
+                    stem_failures.push(failure("decode", err.to_string()));
+                    continue;
                 }
-                Err(_) => {
-                    track_reports.push(TrackAnalysisDto {
-                        track_id: track.id,
-                        name: track.name.clone(),
-                        muted: track.muted,
-                        has_content,
-                        peak_dbfs: -120.0,
-                        rms_dbfs: -120.0,
-                        silent_warning: !track.muted && has_content,
-                    });
-                }
-            }
+            };
+            let has_content = !track.clips.is_empty() || !track.playback_audio_clips().is_empty();
+            let (peak_amp, rms_amp) = peak_and_rms(&stem_audio);
+            let peak = stem_summary.peak_amplitude.max(peak_amp);
+            track_reports.push(TrackAnalysisDto {
+                track_id: track.id,
+                name: track.name.clone(),
+                muted: track.muted,
+                has_content,
+                peak_dbfs: amp_to_db(peak),
+                rms_dbfs: amp_to_db(rms_amp),
+                silent_warning: !track.muted && has_content && peak < SILENCE_PEAK_THRESHOLD,
+            });
         }
     }
-    done.store(true, Ordering::Release);
 
     let mut diagnostics = Vec::new();
     if mix.clipped {
@@ -276,12 +361,21 @@ pub fn bounce_and_analyze_project(
         }
     }
 
+    // A racing writer can still claim the name after preflight. Never
+    // replace it or remove anything at the caller's destination on error.
+    check_cancelled()?;
+    tempfile::TempPath::try_from_path(staged_mix)
+        .and_then(|path| path.persist_noclobber(wav_path).map_err(|err| err.error))
+        .map_err(|err| format!("failed to publish bounce: {err}"))?;
+    daw_core::file_io::sync_parent_dir(Path::new(wav_path));
+
     Ok(json!({
-        "wav_path": wav_path.display().to_string(),
+        "wav_path": wav_path,
         "range": range.label(),
         "latency_capped": summary.latency_capped,
         "mix": mix,
         "tracks": track_reports,
+        "stem_failures": stem_failures,
         "diagnostics": diagnostics,
     }))
 }
@@ -466,6 +560,160 @@ mod tests {
     use super::*;
     use crate::tools::call_tool_with_discovery;
     use crate::tools::tests::TestHost;
+    use std::fs;
+
+    fn short_loop() -> Project {
+        let mut project = Project::demo_4bar();
+        project.transport.loop_region.enabled = true;
+        project.transport.loop_region.end_tick = 480;
+        project
+    }
+
+    #[test]
+    fn rejects_overwrite_non_wav_and_protected_destinations() {
+        let project = short_loop();
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing.wav");
+        let protected = dir.path().join("protected.wav");
+        let other = dir.path().join("notes.txt");
+        fs::write(&existing, b"KEEP").unwrap();
+        for args in [
+            json!({"output_path": existing, "overwrite": true}),
+            json!({"output_path": existing}),
+            json!({"output_path": other}),
+            json!({"output_path": protected}),
+            json!({"output_path": ""}),
+            json!({"output_path": 42}),
+        ] {
+            bounce_and_analyze_project(&project, Some(&protected), args.as_object().unwrap())
+                .unwrap_err();
+        }
+        assert_eq!(fs::read(existing).unwrap(), b"KEEP");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn publication_preserves_a_destination_claimed_during_analysis() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("mix.WAV");
+        let args = json!({"output_path": wav, "tail_secs": 0});
+        let result = bounce_with_stem_renderer(
+            &short_loop(),
+            None,
+            args.as_object().unwrap(),
+            None,
+            |project, path, config, options, ids| {
+                assert!(!options.overwrite);
+                assert!(!wav.exists());
+                fs::write(&wav, b"KEEP").unwrap();
+                export_tracks_to_wav(project, path, config, options, ids)
+            },
+        );
+        assert!(result.unwrap_err().contains("publish"));
+        assert_eq!(fs::read(wav).unwrap(), b"KEEP");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn concurrent_default_bounces_retain_their_own_audio_and_reports() {
+        let render = |muted| {
+            let mut project = short_loop();
+            project.tracks[0].muted = muted;
+            let args = json!({"tail_secs": 0, "analyze_tracks": false});
+            let report =
+                bounce_and_analyze_project(&project, None, args.as_object().unwrap()).unwrap();
+            let wav =
+                tempfile::TempPath::try_from_path(report["wav_path"].as_str().unwrap()).unwrap();
+            (wav, report)
+        };
+        let audible = std::thread::spawn(move || render(false));
+        let silent = render(true);
+        let audible = audible.join().unwrap();
+        assert_ne!(audible.0.as_os_str(), silent.0.as_os_str());
+        for (muted, (path, report)) in [(false, audible), (true, silent)] {
+            assert_eq!(path.extension().unwrap(), "wav");
+            let audio = decode_audio_file(&path).unwrap();
+            let (peak, _) = peak_and_rms(&audio);
+            assert_eq!(peak < SILENCE_PEAK_THRESHOLD, muted);
+            assert_eq!(
+                peak,
+                report["mix"]["peak_amplitude"].as_f64().unwrap() as f32
+            );
+        }
+    }
+
+    #[test]
+    fn failed_stems_are_distinct_from_silence_and_successful_measurements() {
+        let mut project = short_loop();
+        let failed_id = project.tracks[0].id;
+        let corrupt_id = project.add_track("Corrupt").unwrap();
+        let measured_id = project.add_track("Measured").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let args = json!({"output_path": dir.path().join("mix.wav"), "tail_secs": 0});
+        let report = bounce_with_stem_renderer(
+            &project,
+            None,
+            args.as_object().unwrap(),
+            None,
+            |project, path, config, options, ids| {
+                if ids == [failed_id] {
+                    return Err(ExportError::LatencyChanged);
+                }
+                let summary = export_tracks_to_wav(project, path, config, options, ids)?;
+                if ids == [corrupt_id] {
+                    fs::write(path, b"invalid audio")?;
+                }
+                Ok(summary)
+            },
+        )
+        .unwrap();
+        assert!(report["mix"]["peak_amplitude"].as_f64().unwrap() > 0.0);
+        assert_eq!(report["tracks"].as_array().unwrap().len(), 1);
+        assert_eq!(report["tracks"][0]["track_id"], measured_id);
+        let failures = report["stem_failures"].as_array().unwrap();
+        assert_eq!(failures.len(), 2);
+        for (failure, (id, stage)) in failures
+            .iter()
+            .zip([(failed_id, "render"), (corrupt_id, "decode")])
+        {
+            assert_eq!(failure["track_id"], id);
+            assert_eq!(failure["stage"], stage);
+            assert!(!failure["error"].as_str().unwrap().is_empty());
+            assert!(failure.get("peak_dbfs").is_none());
+            assert!(failure.get("silent_warning").is_none());
+        }
+        assert!(
+            !report["diagnostics"]
+                .to_string()
+                .contains("rendered silent")
+        );
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn stem_cancellation_aborts_and_cleans_up_the_unpublished_mix() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = json!({"output_path": dir.path().join("mix.wav"), "tail_secs": 0});
+        for watchdog in [false, true] {
+            let result = bounce_with_stem_renderer(
+                &short_loop(),
+                None,
+                args.as_object().unwrap(),
+                None,
+                |_, path, _, options, _| {
+                    assert!(path.with_file_name("mix.wav").is_file());
+                    if watchdog {
+                        options.cancel.unwrap().store(true, Ordering::Release);
+                        Err(ExportError::LatencyChanged)
+                    } else {
+                        Err(ExportError::Cancelled)
+                    }
+                },
+            );
+            assert!(result.unwrap_err().contains("cancelled"));
+            assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        }
+    }
 
     #[test]
     fn bounce_and_analyze_renders_beat_and_reports_lufs_and_spectrum() {

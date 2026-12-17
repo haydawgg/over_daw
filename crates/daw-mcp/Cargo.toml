@@ -2,12 +2,14 @@
 name = "daw-mcp"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
 daw-core.workspace = true
 daw-engine.workspace = true
 daw-plugins.workspace = true
+getrandom = "0.4"
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

@@ -96,7 +96,7 @@ pub fn parse_pitch(value: &Value) -> Result<u8, String> {
 /// - Object: `{ "ticks": u64 }` or `{ "bar": 1.., "beat": 1.., "sixteenth": 1.. }` / `{ "tick": 0.. }`
 /// - String:
 ///   - `"960t"` / `"960 ticks"` -> raw ticks
-///   - `"1.1.1"` (`bar.beat.sixteenth`, all 1-based)
+///   - `"1.1.1"` or `"1.1.2+7t"` (1-based `bar.beat.sixteenth` plus optional ticks)
 ///   - `"01:1:000"` (`bar:beat:tick`, 1-based bar/beat, 0-based tick)
 ///   - `"4 bars"` / `"2 beats"`
 pub fn parse_position(value: &Value, meter: &SignatureMap) -> Result<u64, String> {
@@ -182,9 +182,21 @@ fn parse_position_str(raw: &str, meter: &SignatureMap) -> Result<u64, String> {
                 .saturating_add(sub_tick));
         }
     }
-    if s.contains('.') && !s.parse::<f64>().is_ok() {
-        let parts: Vec<&str> = s.split('.').collect();
+    if s.contains('.') && s.parse::<f64>().is_err() {
+        let parts: Vec<&str> = lower.split('.').collect();
         if (2..=3).contains(&parts.len()) {
+            let sub = parts.get(2).copied().unwrap_or("1");
+            let (sixteenth, remainder) = if let Some((pos, suffix)) = sub.split_once('+') {
+                let ticks = suffix
+                    .strip_suffix('t')
+                    .filter(|digits| digits.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|digits| digits.parse::<u64>().ok())
+                    .filter(|&ticks| ticks < TICKS)
+                    .ok_or_else(|| format!("invalid tick remainder in {raw:?}"))?;
+                (pos, ticks)
+            } else {
+                (sub, 0)
+            };
             let bar: u64 = parts[0]
                 .trim()
                 .parse()
@@ -193,14 +205,10 @@ fn parse_position_str(raw: &str, meter: &SignatureMap) -> Result<u64, String> {
                 .trim()
                 .parse()
                 .map_err(|_| format!("invalid beat in {raw:?}"))?;
-            let sixteenth: u64 = if parts.len() == 3 {
-                parts[2]
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("invalid sixteenth in {raw:?}"))?
-            } else {
-                1
-            };
+            let sixteenth: u64 = sixteenth
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid sixteenth in {raw:?}"))?;
             if bar == 0 || beat == 0 || sixteenth == 0 {
                 return Err(format!("bar.beat.sixteenth values are 1-based in {raw:?}"));
             }
@@ -208,7 +216,8 @@ fn parse_position_str(raw: &str, meter: &SignatureMap) -> Result<u64, String> {
             let sig = meter.at(bar_start);
             return Ok(bar_start
                 .saturating_add((beat - 1).saturating_mul(sig.ticks_per_beat()))
-                .saturating_add((sixteenth - 1).saturating_mul(TICKS)));
+                .saturating_add((sixteenth - 1).saturating_mul(TICKS))
+                .saturating_add(remainder));
         }
     }
     if let Ok(beats) = s.parse::<f64>() {
@@ -224,8 +233,9 @@ fn parse_position_str(raw: &str, meter: &SignatureMap) -> Result<u64, String> {
 /// - Object: `{ "ticks": u64 }`
 /// - String: `"1/4"`, `"1/8"`, `"1/16"`, `"1/32"`, `"1/8t"`, `"1/16t"`, `"1/4."`, `"1 bar"`, `"4 bars"`, `"2 beats"`, `"480t"`
 pub fn parse_duration(value: &Value, meter: &SignatureMap, at_tick: u64) -> Result<u64, String> {
+    let beat_duration = |beats| duration_beats_to_ticks(beats, meter.at(at_tick).ticks_per_beat());
     if let Some(beats) = value.as_f64() {
-        return duration_beats_to_ticks(beats);
+        return beat_duration(beats);
     }
     if let Some(obj) = value.as_object()
         && let Some(ticks) = obj.get("ticks").and_then(Value::as_u64)
@@ -264,7 +274,7 @@ pub fn parse_duration(value: &Value, meter: &SignatureMap, at_tick: u64) -> Resu
         .or_else(|| lower.strip_suffix("beat"))
         && let Ok(beats) = num_str.trim().parse::<f64>()
     {
-        return duration_beats_to_ticks(beats);
+        return beat_duration(beats);
     }
     let (dotted, triplet, core) = if let Some(c) = lower.strip_suffix('.') {
         (true, false, c.trim())
@@ -294,7 +304,7 @@ pub fn parse_duration(value: &Value, meter: &SignatureMap, at_tick: u64) -> Resu
         return Ok((ticks.round() as u64).max(1));
     }
     if let Ok(beats) = s.parse::<f64>() {
-        return duration_beats_to_ticks(beats);
+        return beat_duration(beats);
     }
     Err(format!("unrecognized duration: {raw:?}"))
 }
@@ -323,11 +333,11 @@ fn bars_to_ticks(bars: f64, meter: &SignatureMap) -> Result<u64, String> {
     Ok(base.saturating_add((frac * bar_ticks as f64).round() as u64))
 }
 
-fn duration_beats_to_ticks(beats: f64) -> Result<u64, String> {
+fn duration_beats_to_ticks(beats: f64, ticks_per_beat: u64) -> Result<u64, String> {
     if !beats.is_finite() || beats <= 0.0 {
         return Err(format!("duration in beats must be > 0, got {beats}"));
     }
-    Ok(((beats * f64::from(PPQ)).round() as u64).max(1))
+    Ok(((beats * ticks_per_beat as f64).round() as u64).max(1))
 }
 
 /// Canonical display name for one of the 16 step-sequencer drum lanes.
@@ -589,6 +599,48 @@ mod tests {
             parse_duration(&Value::from("1/4."), &meter, 0).unwrap(),
             1440
         );
+    }
+
+    #[test]
+    fn position_remainders_round_trip_and_reject_invalid_suffixes() {
+        let meter = SignatureMap::new(TimeSignature::FOUR_FOUR, &[]);
+        for tick in [1, 239, 240, 247, 959, 3841] {
+            let pos = format_bar_beat_sixteenth(tick, &meter);
+            assert_eq!(parse_position(&Value::from(pos), &meter).unwrap(), tick);
+        }
+        for invalid in ["1.1.2+7", "1.1.2+-1t", "1.1.2+240t", "1.1.2++7t", "1.2+7t"] {
+            assert!(parse_position(&Value::from(invalid), &meter).is_err());
+        }
+    }
+
+    #[test]
+    fn beat_durations_use_the_meter_at_onset_and_fractions_use_ppq() {
+        let meter = SignatureMap::new(
+            TimeSignature {
+                numerator: 6,
+                denominator: 8,
+            },
+            &[daw_core::SignaturePoint {
+                tick: 2880,
+                signature: TimeSignature {
+                    numerator: 2,
+                    denominator: 2,
+                },
+            }],
+        );
+        for (start, beat_ticks) in [(0, 480), (2879, 480), (2880, 1920)] {
+            for value in [Value::from(1), Value::from("1"), Value::from("1 beat")] {
+                assert_eq!(parse_duration(&value, &meter, start).unwrap(), beat_ticks);
+            }
+            assert_eq!(
+                parse_duration(&Value::from("1/4"), &meter, start).unwrap(),
+                960
+            );
+            assert_eq!(
+                parse_duration(&Value::from("1/8t"), &meter, start).unwrap(),
+                320
+            );
+        }
     }
 
     #[test]

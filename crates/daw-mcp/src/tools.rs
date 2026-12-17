@@ -630,7 +630,7 @@ fn get_clip_detail(project: &Project, args: &Map<String, Value>) -> Result<Value
         .iter()
         .find(|c| c.id == clip_id)
         .ok_or_else(|| format!("MIDI clip {clip_id} not found on track {}", track.name))?;
-    let meter = project.signature_map();
+    let meter = clip_signature_map(project, clip.start_tick);
 
     let pattern_json = clip.pattern.as_ref().map(|pat| {
         let mut variations = serde_json::Map::new();
@@ -1287,12 +1287,13 @@ fn action_set_tempo_meter_loop(
         project.transport.time_signature = sig;
     }
     let meter = project.signature_map();
+    let mut region = project.transport.loop_region;
     if let Some(enabled) = args.get("loop_enabled").and_then(Value::as_bool) {
-        project.transport.loop_region.enabled = enabled;
+        region.enabled = enabled;
     }
     if let Some(bars) = args.get("loop_bars").and_then(Value::as_u64) {
         let bars = u32::try_from(bars.max(1)).unwrap_or(64);
-        project.transport.loop_region = daw_core::LoopRegion::bars(
+        region = daw_core::LoopRegion::bars(
             0,
             bars,
             project.transport.time_signature,
@@ -1302,16 +1303,16 @@ fn action_set_tempo_meter_loop(
         );
     } else {
         if let Some(start) = args.get("loop_start") {
-            project.transport.loop_region.start_tick = parse_position(start, &meter)?;
+            region.start_tick = parse_position(start, &meter)?;
         }
         if let Some(end) = args.get("loop_end") {
-            let end_tick = parse_position(end, &meter)?;
-            if end_tick <= project.transport.loop_region.start_tick {
-                return Err("loop_end must be strictly after loop_start".to_owned());
-            }
-            project.transport.loop_region.end_tick = end_tick;
+            region.end_tick = parse_position(end, &meter)?;
         }
     }
+    if !region.is_valid() {
+        return Err("loop_end must be strictly after loop_start".to_owned());
+    }
+    project.transport.loop_region = region;
     Ok(json!({
         "bpm": project.transport.bpm,
         "time_signature": format!(
@@ -1385,16 +1386,18 @@ fn action_upsert_drum_pattern(
         (new_id, false)
     };
 
-    let replace_modified = args
-        .get("replace_modified_midi")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let mut pattern = {
-        let clip = project
-            .clip(track_id, clip_id)
-            .ok_or_else(|| format!("clip {clip_id} not found on track {track_id}"))?;
-        clip.pattern.as_deref().cloned().unwrap_or_default()
-    };
+    let clip = project
+        .clip(track_id, clip_id)
+        .ok_or_else(|| format!("clip {clip_id} not found on track {track_id}"))?;
+    let start_tick = clip.start_tick;
+    let modified = !clip.pattern_in_sync() || !clip.trimmed_takes.is_empty();
+    if modified && args.get("replace_modified_midi").and_then(Value::as_bool) != Some(true) {
+        return Err(
+            "clip contains MIDI outside the step sequencer; pass replace_modified_midi: true to discard it or use write_midi_notes"
+                .to_owned(),
+        );
+    }
+    let mut pattern = clip.pattern.as_deref().cloned().unwrap_or_default();
 
     if let Some(len) = args.get("length").and_then(Value::as_u64) {
         let len_u8 = u8::try_from(len).unwrap_or(0);
@@ -1485,45 +1488,39 @@ fn action_upsert_drum_pattern(
         project.clip_mut(track_id, clip_id).unwrap().name = clip_name.trim().to_owned();
     }
 
-    // Ensure clip syncs cleanly if replacing modified MIDI or newly looped.
-    let want_looped = args.get("looped").and_then(Value::as_bool);
-    if replace_modified {
+    if modified {
+        // Seed an empty, synchronized pattern so core can safely render the new one.
+        project.clear_clip(track_id, clip_id);
         let clip = project.clip_mut(track_id, clip_id).unwrap();
-        if clip.pattern.is_none() || !clip.pattern_in_sync() {
-            clip.notes.clear();
-            clip.trimmed_notes.clear();
-            clip.control_events.clear();
-            clip.takes.clear();
-            clip.offset_ticks = 0;
-            let seeded = Pattern::default();
-            if clip.looped {
-                clip.loop_length_ticks = Some(seeded.duration());
-            } else {
-                clip.length_ticks = seeded.duration();
-                clip.loop_length_ticks = None;
-            }
-            clip.pattern = Some(Box::new(seeded));
+        clip.offset_ticks = 0;
+        let seeded = Pattern::default();
+        if clip.looped {
+            clip.loop_length_ticks = Some(seeded.duration());
+        } else {
+            clip.length_ticks = seeded.duration();
+            clip.loop_length_ticks = None;
         }
+        clip.pattern = Some(Box::new(seeded));
     }
 
-    if !project.update_pattern(track_id, clip_id, pattern.clone()) {
-        return Err(
-            "could not update pattern (clip MIDI was modified outside the step sequencer; pass replace_modified_midi: true or use write_midi_notes)"
-                .to_owned(),
-        );
+    let duration = pattern.duration();
+    let changed = project.clip(track_id, clip_id).unwrap().pattern.as_deref() != Some(&pattern);
+    if changed && !project.update_pattern(track_id, clip_id, pattern) {
+        return Err("could not update drum pattern".to_owned());
     }
 
-    if let Some(looped) = want_looped {
+    if let Some(looped) = args.get("looped").and_then(Value::as_bool) {
         project.set_clip_looped(track_id, clip_id, looped);
     }
     if let Some(loop_len) = args.get("clip_length") {
         let len_ticks = parse_duration(loop_len, &meter, start_tick)?;
         project.resize_clip(track_id, clip_id, len_ticks);
-    } else if let Some(clip) = project.clip(track_id, clip_id)
+    } else if (changed || modified)
+        && let Some(clip) = project.clip(track_id, clip_id)
         && clip.looped
-        && clip.length_ticks < pattern.duration()
+        && clip.length_ticks < duration
     {
-        project.resize_clip(track_id, clip_id, pattern.duration());
+        project.resize_clip(track_id, clip_id, duration);
     }
 
     *focus = Some((track_id, Some(clip_id)));
@@ -1532,7 +1529,7 @@ fn action_upsert_drum_pattern(
         "track_id": track_id,
         "clip_id": clip_id,
         "clip_name": clip.name,
-        "duration_ticks": pattern.duration(),
+        "duration_ticks": duration,
         "note_count": clip.notes.len(),
         "looped": clip.looped,
         "length_ticks": clip.length_ticks,
@@ -1652,6 +1649,25 @@ fn apply_lanes_to_variation(
     Ok(())
 }
 
+/// Clip-local bar and beat numbering starts at the clip onset. Keep later
+/// signature changes at their original timeline positions.
+fn clip_signature_map(project: &Project, start_tick: u64) -> daw_core::SignatureMap {
+    let timeline = project.signature_map();
+    if start_tick == 0 {
+        return timeline;
+    }
+    let changes: Vec<_> = project
+        .signature_points
+        .iter()
+        .filter(|p| p.tick > start_tick)
+        .map(|p| daw_core::SignaturePoint {
+            tick: p.tick - start_tick,
+            ..*p
+        })
+        .collect();
+    daw_core::SignatureMap::new(timeline.at(start_tick), &changes)
+}
+
 fn action_write_midi_notes(
     project: &mut Project,
     args: &Map<String, Value>,
@@ -1672,8 +1688,9 @@ fn action_write_midi_notes(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let clip_id = if let Some(cid) = args.get("clip_id").and_then(Value::as_u64) {
-        cid
+    let clip_id = if let Some(cid) = args.get("clip_id") {
+        cid.as_u64()
+            .ok_or_else(|| "clip_id must be a non-negative integer".to_owned())?
     } else if let Some(name) = clip_name
         && let Some(found) = project
             .track(track_id)
@@ -1698,7 +1715,7 @@ fn action_write_midi_notes(
     } else {
         let len_ticks = match args.get("clip_length") {
             Some(v) => parse_duration(v, &meter, clip_start)?,
-            None => meter.bar_tick(4),
+            None => clip_signature_map(project, clip_start).bar_tick(4),
         };
         project
             .add_clip(
@@ -1710,6 +1727,11 @@ fn action_write_midi_notes(
             .ok_or_else(|| "failed to create MIDI clip".to_owned())?
     };
 
+    // clear_clip also returns false for an existing empty clip, a valid no-op.
+    let clip_start = project
+        .clip(track_id, clip_id)
+        .ok_or_else(|| format!("clip {clip_id} not found on track {track_id}"))?
+        .start_tick;
     if let Some(len_val) = args.get("clip_length") {
         let len_ticks = parse_duration(len_val, &meter, clip_start)?;
         project.resize_clip(track_id, clip_id, len_ticks);
@@ -1743,6 +1765,7 @@ fn action_write_midi_notes(
     let notes_arr = args.get("notes").and_then(Value::as_array).ok_or_else(|| {
         "write_midi_notes requires a `notes` array (unless mode is \"clear\")".to_owned()
     })?;
+    let local_meter = clip_signature_map(project, clip_start);
     let clip_editable_len = {
         let clip = project
             .clip(track_id, clip_id)
@@ -1766,11 +1789,11 @@ fn action_write_midi_notes(
             .as_object()
             .ok_or_else(|| format!("note #{idx} must be an object"))?;
         let start_tick = match obj.get("start") {
-            Some(v) => parse_position(v, &meter)?,
+            Some(v) => parse_position(v, &local_meter)?,
             None => 0,
         };
         let duration_ticks = match obj.get("duration") {
-            Some(v) => parse_duration(v, &meter, clip_start + start_tick)?,
+            Some(v) => parse_duration(v, &local_meter, start_tick)?,
             None => u64::from(daw_core::PPQ) / 2, // default 1/8 note
         };
         let velocity = obj
@@ -1868,11 +1891,36 @@ fn action_transform_notes(
             project.humanize_notes(track_id, clip_id, &note_ids, timing, vel, seed)
         }
         "chop" => {
-            let step = match args.get("step") {
-                Some(v) => parse_duration(v, &project.signature_map(), 0)?,
-                None => u64::from(daw_core::PPQ) / 4,
+            let clip = project.clip(track_id, clip_id).unwrap();
+            let meter = clip_signature_map(project, clip.start_tick);
+            let step_at = |tick| match args.get("step") {
+                Some(v) => parse_duration(v, &meter, tick),
+                None => Ok(u64::from(daw_core::PPQ) / 4),
             };
-            project.chop_notes(track_id, clip_id, &note_ids, step)
+            if project.signature_points.is_empty() || !args.contains_key("step") {
+                project.chop_notes(track_id, clip_id, &note_ids, step_at(0)?)
+            } else {
+                // One core chop accepts a single tick length. Group original notes
+                // by that length so a new slice can never be chopped a second time.
+                let selected: std::collections::HashSet<_> = note_ids.iter().copied().collect();
+                let mut groups = BTreeMap::<u64, Vec<u64>>::new();
+                for note in &clip.notes {
+                    if selected.is_empty() || selected.contains(&note.id) {
+                        let step = step_at(note.start_tick)?;
+                        if note.duration_ticks > step {
+                            groups.entry(step).or_default().push(note.id);
+                        }
+                    }
+                }
+                let mut chopped = 0;
+                for (step, ids) in groups {
+                    if project.chop_notes(track_id, clip_id, &ids, step) != ids.len() {
+                        return Err("could not chop all selected notes".to_owned());
+                    }
+                    chopped += ids.len();
+                }
+                chopped
+            }
         }
         "strum" => {
             let spread = args
@@ -1932,7 +1980,10 @@ fn action_edit_midi_notes(
         .track(track_id)
         .ok_or_else(|| format!("track {track_id} not found"))?;
     let clip_id = resolve_clip_id(track, args)?;
-    let meter = project.signature_map();
+    let clip = project
+        .clip(track_id, clip_id)
+        .ok_or_else(|| format!("clip {clip_id} not found on track {track_id}"))?;
+    let meter = clip_signature_map(project, clip.start_tick);
 
     let note_ids: Vec<u64> = args
         .get("note_ids")
@@ -1963,9 +2014,6 @@ fn action_edit_midi_notes(
     }
 
     let (matched_ids, is_looped, loop_len) = {
-        let clip = project
-            .clip(track_id, clip_id)
-            .ok_or_else(|| format!("clip {clip_id} not found on track {track_id}"))?;
         let ids: Vec<u64> = clip
             .notes
             .iter()
@@ -2010,11 +2058,7 @@ fn action_edit_midi_notes(
         .map(|v| parse_position(v, &meter))
         .transpose()?;
     let start_delta_ticks = args.get("start_delta_ticks").and_then(Value::as_i64);
-    let new_duration = args
-        .get("duration")
-        .or_else(|| args.get("duration_ticks"))
-        .map(|v| parse_duration(v, &meter, 0))
-        .transpose()?;
+    let new_duration = args.get("duration").or_else(|| args.get("duration_ticks"));
 
     if new_pitch.is_none()
         && new_velocity.is_none()
@@ -2054,7 +2098,8 @@ fn action_edit_midi_notes(
         if let Some(vel) = new_velocity {
             changed |= project.set_note_velocity(track_id, clip_id, *nid, vel);
         }
-        if let Some(dur) = new_duration {
+        if let Some(value) = new_duration {
+            let dur = parse_duration(value, &meter, target_start)?;
             changed |= project.resize_note(track_id, clip_id, *nid, dur);
         }
         if changed {
@@ -2083,7 +2128,13 @@ fn action_quantize_notes(
         .track(track_id)
         .ok_or_else(|| format!("track {track_id} not found"))?;
     let clip_id = resolve_clip_id(track, args)?;
-    let division = match args
+    // Core's Beat and Bar are meter-relative. A written note fraction always
+    // uses the same number of PPQ ticks, including in compound and cut time.
+    enum Grid {
+        Musical(GridDivision),
+        Fixed(u64, &'static str),
+    }
+    let grid = match args
         .get("grid")
         .and_then(Value::as_str)
         .unwrap_or("1/16")
@@ -2091,16 +2142,18 @@ fn action_quantize_notes(
         .to_ascii_lowercase()
         .as_str()
     {
-        "bar" | "1/1" => GridDivision::Bar,
-        "beat" | "1/4" => GridDivision::Beat,
-        "1/8" | "eighth" => GridDivision::Eighth,
-        "1/8t" | "eighth_triplet" => GridDivision::EighthTriplet,
-        "1/16" | "sixteenth" => GridDivision::Sixteenth,
-        "1/16t" | "sixteenth_triplet" => GridDivision::SixteenthTriplet,
-        "1/32" | "thirtysecond" => GridDivision::ThirtySecond,
+        "bar" => Grid::Musical(GridDivision::Bar),
+        "beat" => Grid::Musical(GridDivision::Beat),
+        "1/1" => Grid::Fixed(4 * u64::from(daw_core::PPQ), "1/1"),
+        "1/4" => Grid::Fixed(u64::from(daw_core::PPQ), "1/4"),
+        "1/8" | "eighth" => Grid::Musical(GridDivision::Eighth),
+        "1/8t" | "eighth_triplet" => Grid::Musical(GridDivision::EighthTriplet),
+        "1/16" | "sixteenth" => Grid::Musical(GridDivision::Sixteenth),
+        "1/16t" | "sixteenth_triplet" => Grid::Musical(GridDivision::SixteenthTriplet),
+        "1/32" | "thirtysecond" => Grid::Musical(GridDivision::ThirtySecond),
         other => {
             return Err(format!(
-                "unsupported quantize grid {other:?}; use \"1/4\", \"1/8\", \"1/8t\", \"1/16\", \"1/16t\", \"1/32\", or \"bar\""
+                "unsupported quantize grid {other:?}; use \"1/1\", \"1/4\", \"1/8\", \"1/8t\", \"1/16\", \"1/16t\", \"1/32\", \"beat\", or \"bar\""
             ));
         }
     };
@@ -2142,11 +2195,17 @@ fn action_quantize_notes(
     let mut moved = 0_usize;
     for (nid, old_start, pitch) in &notes_snapshot {
         let abs_tick = clip_start.saturating_add(*old_start);
-        let step = division.ticks(meter.at(abs_tick)).max(1);
-        let snapped_abs = if !division.is_triplet() && swing > 0.0 {
-            snap_tick_with_swing(abs_tick, step, swing)
-        } else {
-            meter.snap(abs_tick, division)
+        let (step, snapped_abs) = match grid {
+            Grid::Fixed(step, _) => (step, snap_tick_with_swing(abs_tick, step, swing)),
+            Grid::Musical(division) => {
+                let step = division.ticks(meter.at(abs_tick));
+                let snapped = if !division.is_triplet() && swing > 0.0 {
+                    snap_tick_with_swing(abs_tick, step, swing)
+                } else {
+                    meter.snap(abs_tick, division)
+                };
+                (step, snapped)
+            }
         };
         let mut target_local = snapped_abs.saturating_sub(clip_start);
         if is_looped && target_local >= loop_len {
@@ -2163,10 +2222,14 @@ fn action_quantize_notes(
         clip.notes.sort_by_key(|n| (n.start_tick, n.pitch));
     }
     *focus = Some((track_id, Some(clip_id)));
+    let label = match grid {
+        Grid::Fixed(_, label) => label,
+        Grid::Musical(division) => division.label(),
+    };
     Ok(json!({
         "track_id": track_id,
         "clip_id": clip_id,
-        "grid": division.label(),
+        "grid": label,
         "strength": strength,
         "swing": swing,
         "considered": notes_snapshot.len(),
@@ -2723,7 +2786,10 @@ pub(crate) mod tests {
                         self.project = before;
                         return Err(err);
                     }
-                    self.history.record_snapshot(&before);
+                    // Mirror the live host's commit_edit behavior for no-op edits.
+                    if self.project != before {
+                        self.history.record_snapshot(&before);
+                    }
                     self.last_sync = sync;
                     Ok(val)
                 }
@@ -2776,6 +2842,250 @@ pub(crate) mod tests {
             self.project = next;
             Ok(json!({ "redone": true }))
         }
+    }
+
+    #[test]
+    fn drum_replacement_requires_opt_in_and_undo_restores_manual_midi() {
+        let schema = crate::protocol::tool_definitions()
+            .into_iter()
+            .find(|tool| tool["name"] == "upsert_drum_pattern")
+            .unwrap();
+        assert_eq!(
+            schema["inputSchema"]["properties"]["replace_modified_midi"]["default"],
+            false
+        );
+        for plain in [false, true] {
+            let mut host = TestHost::default();
+            let track = host.project.add_track("Kit").unwrap();
+            let id = if plain {
+                host.project.add_clip(track, "Manual", 0, 3840).unwrap()
+            } else {
+                call_tool(
+                    &mut host,
+                    "upsert_drum_pattern",
+                    &json!({
+                        "track": track, "lanes": {"kick":"x..."}
+                    }),
+                )
+                .unwrap()["clip_id"]
+                    .as_u64()
+                    .unwrap()
+            };
+            host.project.add_note(track, id, 72, 92, 200, 120).unwrap();
+            let cc_id = host.project.allocate_id();
+            let clip = host.project.clip_mut(track, id).unwrap();
+            clip.control_events.push(daw_core::MidiControlPoint {
+                id: cc_id,
+                tick: 100,
+                kind: daw_core::MidiControlKind::ControlChange(1),
+                value: 45,
+                channel: None,
+            });
+            clip.takes.push(daw_core::MidiTake {
+                notes: clip.notes.clone(),
+                control_events: clip.control_events.clone(),
+                ..Default::default()
+            });
+            let before = host.project.clone();
+            let depth = host.history.undo_len();
+            let mut args = json!({"track":track, "clip_id":id, "lanes":{"snare":"....x"}});
+            let err = call_tool(&mut host, "upsert_drum_pattern", &args).unwrap_err();
+            assert!(err.contains("replace_modified_midi"));
+            assert_eq!(host.project, before);
+            assert_eq!(host.history.undo_len(), depth);
+            args["replace_modified_midi"] = json!(true);
+            call_tool(&mut host, "upsert_drum_pattern", &args).unwrap();
+            let replaced = host.project.clip(track, id).unwrap();
+            assert!(replaced.pattern_in_sync());
+            assert!(replaced.notes.iter().any(|n| n.pitch == 38));
+            assert!(!replaced.notes.iter().any(|n| n.pitch == 72));
+            assert_eq!(host.history.undo_len(), depth + 1);
+            host.undo().unwrap();
+            assert_eq!(host.project, before);
+        }
+    }
+
+    #[test]
+    fn identical_drum_retry_is_a_no_op_but_allows_loop_edits() {
+        let mut host = TestHost::default();
+        let track = host.project.add_track("Kit").unwrap();
+        let mut args = json!({"track":track, "lanes":{"kick":"x...x..."}});
+        let first = call_tool(&mut host, "upsert_drum_pattern", &args).unwrap();
+        let before = host.project.clone();
+        assert_eq!(
+            call_tool(&mut host, "upsert_drum_pattern", &args).unwrap(),
+            first
+        );
+        assert_eq!(host.project, before);
+        assert_eq!(host.history.undo_len(), 1);
+        args["looped"] = json!(true);
+        args["clip_length"] = json!("2 bars");
+        let updated = call_tool(&mut host, "upsert_drum_pattern", &args).unwrap();
+        assert_eq!(updated["looped"], true);
+        assert_eq!(updated["length_ticks"], 7680);
+        host.undo().unwrap();
+        assert_eq!(host.project, before);
+    }
+
+    #[test]
+    fn clear_requires_an_owned_clip_and_rolls_back_the_whole_batch() {
+        let mut host = TestHost::default();
+        let track = host.project.add_track("Keys").unwrap();
+        let clip = host.project.add_clip(track, "Empty", 0, 3840).unwrap();
+        call_tool(
+            &mut host,
+            "write_midi_notes",
+            &json!({
+                "track":track, "clip_id":clip, "mode":"clear"
+            }),
+        )
+        .unwrap();
+        let before = host.project.clone();
+        let depth = host.history.undo_len();
+        for id in [9999, clip] {
+            let err = call_tool(
+                &mut host,
+                "batch",
+                &json!({"actions":[
+                    {"tool":"create_track","args":{"name":"Beat"}},
+                    {"tool":"write_midi_notes","args":{"track":"Beat", "mode":"clear","clip_id":id}}
+                ]}),
+            )
+            .unwrap_err();
+            assert!(err.contains(&format!("clip {id} not found")), "{err}");
+            assert_eq!(host.project, before);
+            assert_eq!(host.history.undo_len(), depth);
+        }
+    }
+
+    #[test]
+    fn invalid_partial_loop_edit_never_syncs_or_records_history() {
+        let mut host = TestHost::default();
+        call_tool(&mut host, "set_tempo_meter_loop", &json!({"loop_bars":4})).unwrap();
+        let before = host.project.clone();
+        let depth = host.history.undo_len();
+        host.last_sync = SyncHints::NONE;
+        for start in ["5.1.1", "6.1.1"] {
+            let err = call_tool(
+                &mut host,
+                "set_tempo_meter_loop",
+                &json!({"loop_start":start}),
+            )
+            .unwrap_err();
+            assert!(err.contains("loop_end"));
+            assert_eq!(host.project, before);
+            assert_eq!(host.history.undo_len(), depth);
+            assert_eq!(host.last_sync, SyncHints::NONE);
+        }
+    }
+
+    #[test]
+    fn clip_beats_follow_meter_changes_while_quarters_stay_fixed() {
+        let mut host = TestHost::default();
+        let track = host.project.add_track("Keys").unwrap();
+        host.project.signature_points = vec![
+            daw_core::SignaturePoint {
+                tick: 3840,
+                signature: TimeSignature {
+                    numerator: 6,
+                    denominator: 8,
+                },
+            },
+            daw_core::SignaturePoint {
+                tick: 6720,
+                signature: TimeSignature {
+                    numerator: 2,
+                    denominator: 2,
+                },
+            },
+        ];
+        let write = call_tool(
+            &mut host,
+            "write_midi_notes",
+            &json!({
+                "track":track, "clip_start":"2.1.1", "notes":[
+                    {"pitch":60, "start":1, "duration":1},
+                    {"pitch":64, "start":7, "duration":"1 beat"}
+                ]
+            }),
+        )
+        .unwrap();
+        let id = write["clip_id"].as_u64().unwrap();
+        let notes = &host.project.clip(track, id).unwrap().notes;
+        assert_eq!((notes[0].start_tick, notes[0].duration_ticks), (480, 480));
+        assert_eq!((notes[1].start_tick, notes[1].duration_ticks), (4800, 1920));
+        call_tool(
+            &mut host,
+            "edit_midi_notes",
+            &json!({
+                "track":track, "all":true, "duration":0.5
+            }),
+        )
+        .unwrap();
+        let notes = &host.project.clip(track, id).unwrap().notes;
+        assert_eq!(notes[0].duration_ticks, 240);
+        assert_eq!(notes[1].duration_ticks, 960);
+        let beat = call_tool(
+            &mut host,
+            "quantize_notes",
+            &json!({"track":track, "grid":"beat"}),
+        )
+        .unwrap();
+        assert_eq!(beat["moved"], 0);
+        let quarter = call_tool(
+            &mut host,
+            "quantize_notes",
+            &json!({"track":track, "grid":"1/4"}),
+        )
+        .unwrap();
+        assert_eq!(quarter["grid"], "1/4");
+        assert_eq!(quarter["moved"], 1);
+        let detail = call_tool(&mut host, "get_clip_detail", &json!({"track":track})).unwrap();
+        assert_eq!(detail["notes"][0]["start_tick"], 960);
+        assert_eq!(detail["notes"][0]["local_bar_beat"], "1.3.1");
+        assert_eq!(detail["notes"][1]["local_bar_beat"], "2.2.1");
+        call_tool(
+            &mut host,
+            "transform_notes",
+            &json!({"track":track, "operation":"chop", "step":0.25}),
+        )
+        .unwrap();
+        let notes = &host.project.clip(track, id).unwrap().notes;
+        assert_eq!(
+            notes.iter().map(|n| n.duration_ticks).collect::<Vec<_>>(),
+            [120, 120, 480, 480]
+        );
+    }
+
+    #[test]
+    fn off_grid_clip_position_round_trips_through_an_exact_edit() {
+        let mut host = TestHost::default();
+        let track = host.project.add_track("Keys").unwrap();
+        call_tool(
+            &mut host,
+            "write_midi_notes",
+            &json!({
+                "track":track, "notes":[{"pitch":60, "start":"247t"},{"pitch":61,"start":"248t"}]
+            }),
+        )
+        .unwrap();
+        let args = json!({"track":track});
+        let before = call_tool(&mut host, "get_clip_detail", &args).unwrap();
+        let pos = &before["notes"][0]["local_bar_beat"];
+        assert_eq!(pos, "1.1.2+7t");
+        let edit = call_tool(
+            &mut host,
+            "edit_midi_notes",
+            &json!({
+                "track":track, "start_from":pos, "start_to":pos, "velocity":55
+            }),
+        )
+        .unwrap();
+        assert_eq!(edit["updated_count"], 1);
+        let after = call_tool(&mut host, "get_clip_detail", &args).unwrap();
+        assert_eq!(after["notes"][0]["start_tick"], 247);
+        assert_eq!(after["notes"][0]["velocity"], 55);
+        assert_eq!(after["notes"][1], before["notes"][1]);
     }
 
     #[test]

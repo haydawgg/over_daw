@@ -16,8 +16,6 @@ pub mod tools;
 pub mod transport;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -29,8 +27,6 @@ pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 /// File name inside OverDAW's user data directory describing a live GUI endpoint.
 pub const LIVE_DISCOVERY_FILENAME: &str = "live-mcp.json";
-
-static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Connection details published by a running OverDAW window when Live Co-Producer is enabled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,24 +58,11 @@ pub fn default_discovery_path() -> Option<PathBuf> {
     Some(overd_data_dir()?.join(LIVE_DISCOVERY_FILENAME))
 }
 
-/// Generates a random-looking per-session hex bearer token using clock entropy, pid, and a counter.
-#[must_use]
-pub fn generate_session_token() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0_u128, |d| d.as_nanos());
-    let seq = TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = u64::from(std::process::id());
-    let a = splitmix64((nanos as u64) ^ pid.rotate_left(19) ^ seq);
-    let b = splitmix64(((nanos >> 64) as u64) ^ a.rotate_left(31) ^ 0x9E37_79B9_7F4A_7C15);
-    format!("{a:016x}{b:016x}")
-}
-
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
+/// Generates a 128-bit bearer token or fails if OS randomness is unavailable.
+pub fn generate_session_token() -> std::io::Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
 /// Publishes the live server's port and bearer token atomically.

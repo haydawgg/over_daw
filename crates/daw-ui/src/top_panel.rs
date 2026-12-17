@@ -403,7 +403,9 @@ impl DawApp {
                         (true, false) => 116.,
                         (true, true) => 176.,
                     };
-                    let search_w = if row.width() >= 1400.0 {
+                    // Expand search only when both sides still leave the view switch centered.
+                    let search_room = (row.width() - view_w) * 0.5 - actions_w - icons_w - 24.;
+                    let search_w = if search_room >= 220.0 {
                         220.0
                     } else if row.width() >= 1120.0 {
                         24.0
@@ -863,7 +865,7 @@ mod tests {
 
     #[test]
     fn header_has_one_centered_view_switcher_that_never_overlaps() {
-        for width in [1280.0, 1340.0, 1600.0, 1920.0] {
+        for width in [1104.0, 1280.0, 1340.0, 1424.0, 1600.0, 1784.0, 1920.0] {
             let header = Header::new(width);
             let mut views: Vec<_> = header
                 .nodes
@@ -894,6 +896,20 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn coproducer_is_reachable_in_the_view_menu_and_toolbar() {
+        let mut compact = Header::new(960.);
+        compact.click("View");
+        compact.click("Co-Producer MCP");
+        assert!(compact.app.coproducer.panel_open);
+        for (width, label) in [(1280., "AI"), (1920., "Co-Producer")] {
+            let mut header = Header::new(width);
+            header.click(label);
+            assert!(header.app.coproducer.panel_open);
+            assert!(!header.app.coproducer.enabled);
         }
     }
 

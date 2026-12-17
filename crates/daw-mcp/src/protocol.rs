@@ -477,7 +477,8 @@ pub fn tool_definitions() -> Vec<Value> {
                 "required": ["track"],
                 "properties": {
                     "track": { "description": "Track ID or name (best with OverDAW Drums or Drum Rack)." },
-                    "clip_id": { "type": "integer", "description": "Optional existing pattern clip ID." },
+                    "clip_id": { "type": "integer", "description": "Optional existing MIDI clip ID." },
+                    "replace_modified_midi": { "type": "boolean", "default": false, "description": "Set true to discard manual MIDI edits or convert a plain MIDI clip to a drum pattern. Replaces notes, trimmed content, controller events and takes." },
                     "clip_name": { "type": "string" },
                     "start": { "description": "Timeline start position (default \"1.1.1\")." },
                     "length": { "type": "integer", "enum": [16, 32, 64], "description": "Steps per variation." },
@@ -525,8 +526,8 @@ pub fn tool_definitions() -> Vec<Value> {
                             "properties": {
                                 "pitch": { "description": "MIDI 0..127 or note name like \"C4\", \"F#2\"." },
                                 "pitches": { "type": "array", "description": "Chord pitches sharing start/duration/velocity." },
-                                "start": { "description": "Clip-local position (\"1.1.1\", \"2.3.1\", or beats)." },
-                                "duration": { "description": "\"1/4\", \"1/8\", \"1/16\", \"1/8t\", or beats (default \"1/8\")." },
+                                "start": { "description": "Clip-local position (\"1.1.1\", \"1.1.2+7t\", or beats)." },
+                                "duration": { "description": "Fixed note value (\"1/4\", \"1/8\", \"1/16\", \"1/8t\") or beats in the meter at note start (default \"1/8\")." },
                                 "velocity": { "type": "integer", "minimum": 1, "maximum": 127, "default": 96 }
                             }
                         }
@@ -588,7 +589,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "track": { "description": "Track ID or name." },
                     "clip": { "description": "Optional clip ID or name." },
-                    "grid": { "type": "string", "enum": ["bar", "1/4", "1/8", "1/8t", "1/16", "1/16t", "1/32"], "default": "1/16" },
+                    "grid": { "type": "string", "enum": ["bar", "beat", "1/1", "1/4", "1/8", "1/8t", "1/16", "1/16t", "1/32"], "default": "1/16", "description": "Bar and beat follow the meter. Fractions are fixed note values." },
                     "strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 1.0 },
                     "swing": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0 },
                     "note_ids": { "type": "array", "items": { "type": "integer" } }
@@ -610,13 +611,13 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "bounce_and_analyze",
-            "description": "Render the live project offline to WAV (48 kHz Float32 by default) and measure peak dBFS, RMS, crest factor, clipping, ITU-R BS.1770-4 LUFS, 6-band spectral balance, and per-track silence/headroom diagnostics.",
+            "description": "Render the live project offline to a new WAV file (requires write access) and measure peak dBFS, RMS, crest factor, clipping, ITU-R BS.1770-4 LUFS, 6-band spectral balance, and per-track silence/headroom diagnostics.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "range": { "type": "string", "enum": ["loop", "song"], "default": "loop" },
-                    "tail_secs": { "type": "number", "minimum": 0.0, "maximum": 10.0, "default": 1.0 },
-                    "output_path": { "type": "string", "description": "Optional WAV output path; defaults to a unique file in the system temp dir." },
+                    "tail_secs": { "type": "number", "minimum": 0.0, "maximum": 30.0, "default": 0.5 },
+                    "output_path": { "type": "string", "description": "Optional new .wav file. Existing files cannot be replaced. Defaults to a unique file in the system temp directory." },
                     "analyze_tracks": { "type": "boolean", "default": true, "description": "Also inspect per-track stems for silent or muted-by-mistake tracks." }
                 }
             }
