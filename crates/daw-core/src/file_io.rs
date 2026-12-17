@@ -179,29 +179,47 @@ fn move_file_unique_with(
     link: impl Fn(&Path, &Path) -> io::Result<()>,
     remove: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<PublishedMove> {
+    let path = link_or_copy_file_unique_with(source, dir, file_name, link)?;
+    let source_cleanup_error = remove(source)
+        .err()
+        .filter(|err| err.kind() != io::ErrorKind::NotFound);
+    if source_cleanup_error.is_none() {
+        sync_parent_dir(source);
+    }
+    Ok(PublishedMove {
+        path,
+        source_cleanup_error,
+    })
+}
+
+/// Publishes an immutable file without replacing another file or removing
+/// its original name. Uses a hard link when possible and a staged, synced
+/// copy across devices or on filesystems without hard links.
+pub fn link_or_copy_file_unique(source: &Path, dir: &Path, file_name: &str) -> io::Result<PathBuf> {
+    link_or_copy_file_unique_with(source, dir, file_name, |from, to| {
+        std::fs::hard_link(from, to)
+    })
+}
+
+fn link_or_copy_file_unique_with(
+    source: &Path,
+    dir: &Path,
+    file_name: &str,
+    link: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     for _ in 0..64 {
         let destination = unique_destination(dir, file_name);
-        let published = match link(source, &destination) {
+        match link(source, &destination) {
             Ok(()) => {
                 sync_parent_dir(&destination);
-                destination
+                return Ok(destination);
             }
             // Someone took the name between the check and the link.
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(err),
-            Err(_) => copy_file_unique(source, dir, file_name)?,
-        };
-        let source_cleanup_error = remove(source)
-            .err()
-            .filter(|err| err.kind() != io::ErrorKind::NotFound);
-        if source_cleanup_error.is_none() {
-            sync_parent_dir(source);
+            Err(_) => return copy_file_unique(source, dir, file_name),
         }
-        return Ok(PublishedMove {
-            path: published,
-            source_cleanup_error,
-        });
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
@@ -390,6 +408,28 @@ mod tests {
         );
         assert_eq!(std::fs::read(&result.path).unwrap(), b"recording");
         assert_eq!(std::fs::read(&source).unwrap(), b"recording");
+    }
+
+    #[test]
+    fn cross_device_publication_retains_the_source_and_never_clobbers() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.wav");
+        std::fs::write(&source, b"original audio").unwrap();
+        let dir = root.path().join("media");
+        std::fs::create_dir(&dir).unwrap();
+        let existing = dir.join("Take.wav");
+        std::fs::write(&existing, b"unrelated").unwrap();
+        let path = link_or_copy_file_unique_with(&source, &dir, "Take.wav", |_, _| {
+            Err(io::ErrorKind::CrossesDevices.into())
+        })
+        .unwrap();
+        assert_ne!(existing, path);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"unrelated");
+        assert_eq!(
+            std::fs::read(&source).unwrap(),
+            std::fs::read(&path).unwrap()
+        );
+        assert!(!paths_refer_to_same_file(&source, &path).unwrap());
     }
 
     #[test]
