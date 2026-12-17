@@ -12,7 +12,8 @@
 //! [`recover_orphans`]). The in-memory take and its commit path are
 //! unchanged.
 
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::borrow::Cow;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
@@ -1212,7 +1213,7 @@ fn repair_wav_header_from_file_len(path: &Path) -> std::io::Result<u64> {
 /// form remains for tests.
 #[cfg(test)]
 pub(crate) fn recover_orphans(journal: &Path, recovered: &Path) -> Vec<PathBuf> {
-    recover_orphans_inner(journal, recovered, &[])
+    recover_orphans_with_persisted(journal, recovered, &[])
 }
 
 /// Like [`recover_orphans`], but a manifest whose published WAV is already
@@ -1227,10 +1228,114 @@ pub(crate) fn recover_orphans_with_persisted(
     recovered: &Path,
     persisted: &[PathBuf],
 ) -> Vec<PathBuf> {
-    recover_orphans_inner(journal, recovered, persisted)
+    recover_orphans_inner(journal, recovered, persisted, stage_recovered_manifest)
 }
 
-fn recover_orphans_inner(journal: &Path, recovered: &Path, persisted: &[PathBuf]) -> Vec<PathBuf> {
+fn stage_recovered_manifest(
+    path: &Path,
+    bytes: &[u8],
+) -> io::Result<daw_core::file_io::AtomicFile> {
+    let mut file = daw_core::file_io::AtomicFile::create(path)?;
+    file.file_mut().write_all(bytes)?;
+    Ok(file)
+}
+
+/// Publish the audio and its placement together from the journal's point of
+/// view. Stage the small manifest before copying any audio. Publish the WAV
+/// first so a crash cannot leave a sidecar that a different WAV later inherits.
+/// A failed sidecar commit rolls back the new WAV; the caller keeps the source
+/// files and original placement unless both commits succeeded.
+fn recover_manifested_take(
+    journal_path: &Path,
+    manifest: &RecordingManifest,
+    manifest_bytes: &[u8],
+    recovered: &Path,
+    stage_manifest: &impl Fn(&Path, &[u8]) -> io::Result<daw_core::file_io::AtomicFile>,
+) -> io::Result<PathBuf> {
+    let source = &manifest.published_path;
+    let name = source
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "take has no file name"))?;
+    std::fs::create_dir_all(recovered)?;
+    let numbered = (2_u32..).map(|index| {
+        let mut stem = source.file_stem().unwrap_or(name).to_os_string();
+        stem.push(format!(" ({index})"));
+        if let Some(extension) = source.extension() {
+            stem.push(".");
+            stem.push(extension);
+        }
+        recovered.join(stem)
+    });
+    let mut races = 0;
+    for target in std::iter::once(recovered.join(name)).chain(numbered) {
+        let sidecar = manifest_path_for(&target);
+        if target.try_exists()? || sidecar.try_exists()? {
+            continue;
+        }
+        let bytes = if source == journal_path {
+            // A prepared take's journal name will be retired. Its sidecar
+            // must point to the recovered WAV rather than the old journal.
+            let mut placement = manifest.clone();
+            placement.published_path = target.clone();
+            Cow::Owned(serde_json::to_vec(&placement).map_err(io::Error::other)?)
+        } else {
+            Cow::Borrowed(manifest_bytes)
+        };
+        let placement = stage_manifest(&sidecar, &bytes)?;
+        let mut audio = daw_core::file_io::AtomicFile::create(&target)?;
+        io::copy(&mut std::fs::File::open(source)?, audio.file_mut())?;
+        let error = match audio.commit(false) {
+            Ok(()) => match placement.commit(false) {
+                Ok(()) => return Ok(target),
+                Err(err) => {
+                    // Only remove the WAV that this attempt published; a
+                    // pre-existing sidecar, including one that won a race,
+                    // never belongs to us.
+                    match std::fs::remove_file(&target) {
+                        Ok(()) => daw_core::file_io::sync_parent_dir(&target),
+                        Err(cleanup) if cleanup.kind() == io::ErrorKind::NotFound => {}
+                        Err(cleanup) => return Err(cleanup),
+                    }
+                    err
+                }
+            },
+            Err(err) => err,
+        };
+        races += 1;
+        if error.kind() != io::ErrorKind::AlreadyExists || races >= 16 {
+            return Err(error);
+        }
+    }
+    unreachable!("numbered recovery names cannot be exhausted")
+}
+
+fn has_recovery_manifest(path: &Path) -> bool {
+    if read_manifest(&manifest_path_for(path)).is_some() {
+        return true;
+    }
+    // For a rolled WAV, placement belongs to the first part. If recovery
+    // deferred that manifest, don't pull a later part out as unplaced audio.
+    let Some((stem, part)) = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.rsplit_once(".part"))
+    else {
+        return false;
+    };
+    if !part.parse::<usize>().is_ok_and(|index| index >= 2) {
+        return false;
+    }
+    let first = path.with_file_name(format!("{stem}.wav"));
+    read_manifest(&manifest_path_for(&first))
+        .is_some_and(|manifest| manifest.parts.iter().any(|part| part == path))
+}
+
+fn recover_orphans_inner(
+    journal: &Path,
+    recovered: &Path,
+    persisted: &[PathBuf],
+    stage_manifest: impl Fn(&Path, &[u8]) -> io::Result<daw_core::file_io::AtomicFile>,
+) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(journal) else {
         return Vec::new();
     };
@@ -1247,14 +1352,22 @@ fn recover_orphans_inner(journal: &Path, recovered: &Path, persisted: &[PathBuf]
         let Some(primary_lease) = journal_lock(&journal_path) else {
             continue;
         };
-        let Some(manifest) = read_manifest(manifest_path) else {
+        let Ok(manifest_bytes) = std::fs::read(manifest_path) else {
             continue;
         };
-        if !manifest.published_path.exists() {
-            // Nothing left to recover; the journal (if any) is handled by
-            // the loop below.
-            let _ = std::fs::remove_file(manifest_path);
+        let Ok(manifest) = serde_json::from_slice::<RecordingManifest>(&manifest_bytes) else {
             continue;
+        };
+        match manifest.published_path.try_exists() {
+            Ok(true) => {}
+            Ok(false) => {
+                // Nothing left to recover; the journal (if any) is handled
+                // by the loop below.
+                let _ = std::fs::remove_file(manifest_path);
+                continue;
+            }
+            // An inaccessible path isn't evidence that the WAV is gone.
+            Err(_) => continue,
         }
         // Every journal part (rolled parts included, and part 1's lock
         // sidecar even after the WAV itself moved to its published name)
@@ -1293,35 +1406,18 @@ fn recover_orphans_inner(journal: &Path, recovered: &Path, persisted: &[PathBuf]
             let _ = std::fs::remove_file(manifest_path);
             continue;
         }
-        let Some(name) = manifest
-            .published_path
-            .file_name()
-            .and_then(|name| name.to_str())
-        else {
-            continue;
-        };
-        if let Ok(target) =
-            daw_core::file_io::copy_file_unique(&manifest.published_path, recovered, name)
-        {
-            if manifest.published_path == journal_path {
-                // A prepared take has no durable project destination yet. Its
-                // journal name is about to be retired, so point the rescued
-                // placement at the recovered WAV that actually survives.
-                let mut rescued = manifest;
-                rescued.published_path = target.clone();
-                let _ = write_manifest(&target, &rescued);
-            } else if let Ok(bytes) = std::fs::read(manifest_path) {
-                let _ = daw_core::file_io::write_atomically(
-                    &target.with_extension("manifest.json"),
-                    &bytes,
-                    true,
-                );
-            }
+        if let Ok(target) = recover_manifested_take(
+            &journal_path,
+            &manifest,
+            &manifest_bytes,
+            recovered,
+            &stage_manifest,
+        ) {
             let _ = std::fs::remove_file(manifest_path);
             for part in &check_parts {
                 let _ = std::fs::remove_file(part);
-                let _ = std::fs::remove_file(part.with_extension("lock"));
             }
+            // JournalLease removes the locks of retired WAVs on drop.
             moved.push(target);
         }
     }
@@ -1345,7 +1441,7 @@ fn recover_orphans_inner(journal: &Path, recovered: &Path, persisted: &[PathBuf]
         }
         // The directory snapshot may have missed a manifest created while
         // scanning. Never move its source as a second, unplaced raw take.
-        if read_manifest(&manifest_path_for(path)).is_some_and(|m| m.published_path.is_file()) {
+        if has_recovery_manifest(path) {
             continue;
         }
         let frames = match repair_wav_header_from_file_len(path) {
@@ -1648,6 +1744,177 @@ mod tests {
         let recovered_manifest = read_manifest(&sidecar).expect("placement sidecar survives");
         assert_eq!(recovered_manifest.track_id, 42);
         assert_eq!(recovered_manifest.start_tick, 1920);
+    }
+
+    const PLACED_TAKE_SAMPLES: [f32; 4] = [0.25, -0.25, 0.5, -0.5];
+
+    fn prepared_take_fixture(dir: &Path) -> (PathBuf, RecordingManifest) {
+        let journal_dir = dir.join("journal");
+        let mut journal = TakeJournal::start(&journal_dir, "Vox", 8_000).unwrap();
+        journal.sync(&PLACED_TAKE_SAMPLES);
+        let source = journal.close_keep();
+        let record = RecordingManifest {
+            published_path: source.clone(),
+            track_id: 42,
+            start_tick: 1_920,
+            sample_rate: 8_000,
+            loop_span: Some((1_920, 9_600)),
+            take_offsets: vec![0.0],
+            project_path: Some(dir.join("Song.overdaw.json")),
+            parts: vec![source.clone()],
+        };
+        write_manifest(&source, &record).unwrap();
+        (source, record)
+    }
+
+    #[test]
+    fn prepared_recovery_does_not_use_a_name_with_an_existing_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal_dir = dir.path().join("journal");
+        let recovered = dir.path().join("recovered");
+        let (source, record) = prepared_take_fixture(dir.path());
+
+        // Occupy only the sidecar, not the WAV. This is a deterministic
+        // manifest publication error for an implementation that chooses the
+        // output name by inspecting the audio file alone.
+        std::fs::create_dir_all(&recovered).unwrap();
+        let collision = recovered.join(source.file_name().unwrap());
+        let occupied = manifest_path_for(&collision);
+        std::fs::create_dir(&occupied).unwrap();
+        std::fs::write(occupied.join("keep"), b"unrelated").unwrap();
+
+        let found = recover_orphans_with_persisted(&journal_dir, &recovered, &[]);
+        let [take] = found.as_slice() else {
+            panic!("expected one recovered recording, got {found:?}");
+        };
+        let placement = read_manifest(&manifest_path_for(take)).expect("metadata must survive");
+        assert_ne!(take, &collision);
+        assert!(
+            !collision.exists(),
+            "do not leave a WAV without its metadata"
+        );
+        assert_eq!(std::fs::read(occupied.join("keep")).unwrap(), b"unrelated");
+        assert_eq!(placement.published_path, *take);
+        assert_eq!(placement.project_path, record.project_path);
+        assert_eq!(placement.loop_span, record.loop_span);
+        assert_eq!(placement.take_offsets, record.take_offsets);
+        assert_eq!(placement.track_id, 42);
+        assert_eq!(placement.start_tick, 1_920);
+        assert_eq!(read(take), PLACED_TAKE_SAMPLES);
+        assert!(!source.exists());
+        assert!(!manifest_path_for(&source).exists());
+        assert!(
+            recover_orphans_with_persisted(&journal_dir, &recovered, &[]).is_empty(),
+            "restart must not duplicate the take"
+        );
+    }
+
+    #[test]
+    fn failed_placement_stage_keeps_the_take_and_all_parts_for_retry() {
+        for prepared in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let journal_dir = dir.path().join("journal");
+            let recovered = dir.path().join("recovered");
+            let (source, mut record) = prepared_take_fixture(dir.path());
+            if !prepared {
+                // Model the other publication path: the finalized WAV is
+                // outside the journal, with more than one valid WAV part.
+                record.published_path = dir.path().join("Published.wav");
+                std::fs::copy(&source, &record.published_path).unwrap();
+                let part2 = journal_part_path(&source, 2);
+                std::fs::copy(&source, &part2).unwrap();
+                record.parts.push(part2);
+                write_manifest(&source, &record).unwrap();
+            }
+            let original_bytes = std::fs::read(manifest_path_for(&source)).unwrap();
+            let output_name = record.published_path.file_name().unwrap();
+            let stage_calls = std::cell::Cell::new(0);
+            let found = recover_orphans_inner(&journal_dir, &recovered, &[], |path, _| {
+                stage_calls.set(stage_calls.get() + 1);
+                assert_eq!(path, manifest_path_for(&recovered.join(output_name)));
+                assert!(!recovered.join(output_name).exists());
+                Err(io::Error::other("injected placement write failure"))
+            });
+            assert_eq!(stage_calls.get(), 1);
+            assert!(found.is_empty(), "don't return an unplaced WAV");
+            assert!(std::fs::read_dir(&recovered).unwrap().next().is_none());
+            assert_eq!(
+                std::fs::read(manifest_path_for(&source)).unwrap(),
+                original_bytes,
+                "original placement stays byte-for-byte intact"
+            );
+            for part in &record.parts {
+                assert_eq!(read(part), PLACED_TAKE_SAMPLES);
+            }
+            assert_eq!(read(&record.published_path), PLACED_TAKE_SAMPLES);
+
+            let retried = recover_orphans_with_persisted(&journal_dir, &recovered, &[]);
+            assert_eq!(retried, [recovered.join(output_name)]);
+            let take = &retried[0];
+            let placement = read_manifest(&manifest_path_for(take)).unwrap();
+            assert_eq!(placement.track_id, record.track_id);
+            assert_eq!(placement.start_tick, record.start_tick);
+            assert_eq!(placement.sample_rate, record.sample_rate);
+            assert_eq!(placement.project_path, record.project_path);
+            assert_eq!(placement.loop_span, record.loop_span);
+            assert_eq!(placement.take_offsets, record.take_offsets);
+            if prepared {
+                assert_eq!(placement.published_path, *take);
+            } else {
+                assert_eq!(
+                    std::fs::read(manifest_path_for(take)).unwrap(),
+                    original_bytes
+                );
+                assert_eq!(read(&record.published_path), PLACED_TAKE_SAMPLES);
+            }
+            assert_eq!(read(take), PLACED_TAKE_SAMPLES);
+            assert!(!manifest_path_for(&source).exists());
+            assert!(record.parts.iter().all(|part| !part.exists()));
+            assert!(recover_orphans_with_persisted(&journal_dir, &recovered, &[]).is_empty());
+        }
+    }
+
+    #[test]
+    fn recovery_does_not_overwrite_a_wav_or_sidecar_that_wins_the_publication_race() {
+        for wave_collision in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let journal_dir = dir.path().join("journal");
+            let recovered = dir.path().join("recovered");
+            let (source, _) = prepared_take_fixture(dir.path());
+            let original_name = recovered.join(source.file_name().unwrap());
+            let sidecar = manifest_path_for(&original_name);
+            let collided_with = if wave_collision {
+                &original_name
+            } else {
+                &sidecar
+            };
+            let moved = recover_orphans_inner(&journal_dir, &recovered, &[], |path, bytes| {
+                let staged = stage_recovered_manifest(path, bytes)?;
+                if path == sidecar {
+                    // The basename was free when we picked it, but another
+                    // writer claims one of the final names before commit.
+                    std::fs::write(collided_with, b"earlier file")?;
+                }
+                Ok(staged)
+            });
+            assert_eq!(std::fs::read(collided_with).unwrap(), b"earlier file");
+            assert_eq!(moved.len(), 1);
+            let target = &moved[0];
+            assert_ne!(target, &original_name);
+            if wave_collision {
+                assert!(!sidecar.exists(), "no unmatched placement file");
+            } else {
+                assert!(!original_name.exists(), "the unmatched WAV was rolled back");
+            }
+            let record = read_manifest(&manifest_path_for(target)).unwrap();
+            assert_eq!(record.published_path, *target);
+            assert_eq!(record.track_id, 42);
+            assert_eq!(record.start_tick, 1_920);
+            assert_eq!(read(target), PLACED_TAKE_SAMPLES);
+            assert!(!source.exists());
+            assert!(!manifest_path_for(&source).exists());
+            assert!(recover_orphans_with_persisted(&journal_dir, &recovered, &[]).is_empty());
+        }
     }
 
     #[test]
