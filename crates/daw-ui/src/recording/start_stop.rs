@@ -392,26 +392,48 @@ impl DawApp {
             return false;
         }
 
-        // Loop recording: partition cumulative ticks into passes and keep
-        // each as a take on a clip spanning exactly the loop region.
+        // A pass begun partway through the loop is shorter than a full
+        // cycle. Keep the existing linear/overdub behavior if all events
+        // fit before the first wrap (including a punch ending at the seam).
         let region = self.project.transport.loop_region;
-        if loop_len_ticks > 0
-            && region.enabled
-            && region.is_valid()
-            && region.start_tick == start_tick
-            && region.length_ticks() == loop_len_ticks
-        {
-            let loop_len = loop_len_ticks;
-            let max_cum_end = notes.iter().map(|n| n.end_tick()).max().unwrap_or(0).max(
+        let captured_end = notes
+            .iter()
+            .map(|note| note.end_tick())
+            .chain(
                 control_events
                     .iter()
-                    .map(|p| p.tick.saturating_add(1))
-                    .max()
-                    .unwrap_or(0),
-            );
+                    .map(|point| point.tick.saturating_add(1)),
+            )
+            .max()
+            .unwrap_or(0);
+        let loop_takes = loop_len_ticks > 0
+            && region.enabled
+            && region.length_ticks() == loop_len_ticks
+            && (region.start_tick..region.end_tick).contains(&start_tick)
+            && (start_tick == region.start_tick || captured_end > region.end_tick - start_tick);
+
+        // Capture ticks are relative to Record, not to the clip. Restore
+        // the partial first pass's offset before splitting at loop edges.
+        let meter = self.project.signature_map();
+        let clip_start = if loop_takes {
+            region.start_tick
+        } else {
+            meter.floor(start_tick, daw_core::GridDivision::Bar)
+        };
+        let offset = start_tick - clip_start;
+        for note in &mut notes {
+            note.start_tick = note.start_tick.saturating_add(offset);
+        }
+        for point in &mut control_events {
+            point.tick = point.tick.saturating_add(offset);
+        }
+        let event_end = captured_end.saturating_add(offset);
+
+        if loop_takes {
+            let loop_len = loop_len_ticks;
             // The active take is the last pass with content; stopping just
             // after a wrap must not select the new empty pass.
-            let pass_count = (max_cum_end.div_ceil(loop_len)).max(1) as usize;
+            let pass_count = (event_end.div_ceil(loop_len)).max(1) as usize;
             let active_pass = pass_count - 1;
             let note_total = notes.len();
             let Some(clip_id) =
@@ -513,18 +535,6 @@ impl DawApp {
             return true;
         }
 
-        let meter = self.project.signature_map();
-        let clip_start = meter.floor(start_tick, daw_core::GridDivision::Bar);
-        let offset = start_tick - clip_start;
-        let mut event_end = 0;
-        for note in &mut notes {
-            note.start_tick = note.start_tick.saturating_add(offset);
-            event_end = event_end.max(note.end_tick());
-        }
-        for point in &mut control_events {
-            point.tick = point.tick.saturating_add(offset);
-            event_end = event_end.max(point.tick.saturating_add(1));
-        }
         let max_note_end = event_end.max(rel_end.saturating_add(offset));
         let last_tick = clip_start.saturating_add(max_note_end.saturating_sub(1));
         let clip_len = meter
