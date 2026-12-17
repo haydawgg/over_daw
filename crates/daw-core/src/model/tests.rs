@@ -489,12 +489,14 @@ fn automation_follow_moves_duplicates_and_removes_with_clips() {
             .collect()
     };
     assert_eq!(ticks(&project, from), vec![3_840]);
-    assert_eq!(ticks(&project, to), vec![1_920, 2_880]);
+    assert_eq!(ticks(&project, to), vec![1_920, 2_880, 3_840]);
+    let moved_lane = &project.track(to).unwrap().volume_automation;
+    assert!((automation_value(&moved_lane.points, 3_840).unwrap() - 0.6).abs() < 1e-6);
 
-    // Duplicate the remaining source point back onto the destination
-    // (same tick as an existing point: the copy replaces its value).
+    // Duplicate the remaining source point back onto the destination span,
+    // overwriting the destination span with the copied value.
     project.duplicate_automation_in_span(from, to, 3_840, 4_800, -1_920);
-    assert_eq!(ticks(&project, to), vec![1_920, 2_880]);
+    assert_eq!(ticks(&project, to), vec![1_920, 3_840]);
     assert_eq!(
         project.track(to).unwrap().volume_automation.points[0].value,
         0.2
@@ -503,7 +505,7 @@ fn automation_follow_moves_duplicates_and_removes_with_clips() {
 
     // Remove the span from the destination.
     project.remove_automation_in_span(to, 1_920, 2_880);
-    assert_eq!(ticks(&project, to), vec![2_880]);
+    assert_eq!(ticks(&project, to), vec![3_840]);
 }
 
 #[test]

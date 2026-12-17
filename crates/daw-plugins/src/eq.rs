@@ -232,15 +232,27 @@ impl Eq {
         }
         if gains.low.abs() >= 0.01 {
             sample = self.low_shelf.process(sample.0, sample.1);
+        } else {
+            // A bypassed band must not resume from stale filter state.
+            self.low_shelf.reset();
         }
         if gains.low_mid.abs() >= 0.01 {
             sample = self.low_mid.process(sample.0, sample.1);
+        } else {
+            // A bypassed band must not resume from stale filter state.
+            self.low_mid.reset();
         }
         if gains.high_mid.abs() >= 0.01 {
             sample = self.high_mid.process(sample.0, sample.1);
+        } else {
+            // A bypassed band must not resume from stale filter state.
+            self.high_mid.reset();
         }
         if gains.high.abs() >= 0.01 {
             sample = self.high_shelf.process(sample.0, sample.1);
+        } else {
+            // A bypassed band must not resume from stale filter state.
+            self.high_shelf.reset();
         }
         if lp_on {
             sample = self.low_pass.process(sample.0, sample.1);

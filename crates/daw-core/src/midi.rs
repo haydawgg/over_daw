@@ -41,6 +41,9 @@ pub enum MidiFileError {
     UnsupportedTimecodeTiming,
     UnsupportedSequential,
     ImportLimit(&'static str),
+    /// A delta time does not fit the SMF 28-bit field and would corrupt
+    /// later event timing if clamped.
+    DeltaTooLarge(u64),
     /// The project expands past the loop budgets; exporting would silently
     /// truncate repetitions, so it is refused instead.
     BudgetExceeded(String),
@@ -62,6 +65,10 @@ impl fmt::Display for MidiFileError {
                 "MIDI Format 2 contains independent sequential patterns; export them separately as Format 0 or 1"
             ),
             Self::ImportLimit(reason) => write!(f, "MIDI import limit exceeded: {reason}"),
+            Self::DeltaTooLarge(delta) => write!(
+                f,
+                "MIDI event delta {delta} ticks exceeds the Standard MIDI File 28-bit limit"
+            ),
             Self::BudgetExceeded(err) => write!(f, "project too large to export: {err}"),
         }
     }
@@ -409,8 +416,11 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
     events.sort_by_key(|event| event.0);
     for (tick, event) in events {
         let delta = tick.saturating_sub(last_tick);
+        if delta > u64::from(u28::max_value().as_int()) {
+            return Err(MidiFileError::DeltaTooLarge(delta));
+        }
         conductor_track.push(TrackEvent {
-            delta: u28::new(delta.min(0x0fff_ffff) as u32),
+            delta: u28::new(delta as u32),
             kind: TrackEventKind::Meta(event),
         });
         last_tick = tick;
@@ -554,9 +564,10 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
 
         let mut prev_tick = 0_u64;
         for (tick, _order, event) in events {
-            let delta_ticks = tick
-                .saturating_sub(prev_tick)
-                .min(u64::from(u28::max_value().as_int()));
+            let delta_ticks = tick.saturating_sub(prev_tick);
+            if delta_ticks > u64::from(u28::max_value().as_int()) {
+                return Err(MidiFileError::DeltaTooLarge(delta_ticks));
+            }
             prev_tick = tick;
             let (channel, message) = match event {
                 ExportEvent::NoteOn {

@@ -664,7 +664,9 @@ impl Kernel for GmPlayer {
     }
 
     fn tail_frames(&self, _params: &[f32]) -> u32 {
-        (2.0 * self.sample_rate).round() as u32
+        // SoundFont release envelopes plus rustysynth's reverb/chorus can
+        // exceed two seconds on pads and slow-attack patches.
+        (4.0 * self.sample_rate).round() as u32
     }
 
     fn render(&mut self, params: &[f32], left: &mut [f32], right: &mut [f32]) {

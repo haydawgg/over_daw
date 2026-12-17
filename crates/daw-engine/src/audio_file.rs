@@ -116,8 +116,8 @@ const MEMORY_DECODE_MAX_FRAMES: usize = 64 * 1024 * 1024;
 /// Stereo channels memory-mapped from the temp files a mapped decode
 /// wrote. Dropping the last handle unmaps and removes the files.
 struct MappedFileChannels {
-    left_map: memmap2::Mmap,
-    right_map: memmap2::Mmap,
+    left_map: Option<memmap2::Mmap>,
+    right_map: Option<memmap2::Mmap>,
     frames: usize,
     left_path: PathBuf,
     right_path: PathBuf,
@@ -153,9 +153,25 @@ impl MappedFileChannels {
             let _ = map.advise(memmap2::Advice::WillNeed);
             Ok(map)
         };
+        let left_map = match open_map(&left_path) {
+            Ok(map) => map,
+            Err(err) => {
+                let _ = std::fs::remove_file(&left_path);
+                let _ = std::fs::remove_file(&right_path);
+                return Err(err);
+            }
+        };
+        let right_map = match open_map(&right_path) {
+            Ok(map) => map,
+            Err(err) => {
+                let _ = std::fs::remove_file(&left_path);
+                let _ = std::fs::remove_file(&right_path);
+                return Err(err);
+            }
+        };
         Ok(Self {
-            left_map: open_map(&left_path)?,
-            right_map: open_map(&right_path)?,
+            left_map: Some(left_map),
+            right_map: Some(right_map),
             frames,
             left_path,
             right_path,
@@ -165,13 +181,19 @@ impl MappedFileChannels {
 
 impl daw_core::MappedChannels for MappedFileChannels {
     fn left(&self) -> &[f32] {
+        let Some(map) = &self.left_map else {
+            return &[];
+        };
         // SAFETY: see `open` — length and alignment validated there.
-        unsafe { std::slice::from_raw_parts(self.left_map.as_ptr() as *const f32, self.frames) }
+        unsafe { std::slice::from_raw_parts(map.as_ptr() as *const f32, self.frames) }
     }
 
     fn right(&self) -> &[f32] {
+        let Some(map) = &self.right_map else {
+            return &[];
+        };
         // SAFETY: see `open` — length and alignment validated there.
-        unsafe { std::slice::from_raw_parts(self.right_map.as_ptr() as *const f32, self.frames) }
+        unsafe { std::slice::from_raw_parts(map.as_ptr() as *const f32, self.frames) }
     }
 
     fn frames(&self) -> usize {
@@ -181,6 +203,10 @@ impl daw_core::MappedChannels for MappedFileChannels {
 
 impl Drop for MappedFileChannels {
     fn drop(&mut self) {
+        // Close both mapping handles before unlinking (Windows refuses to
+        // delete a file while a mapped view/section is alive).
+        self.left_map.take();
+        self.right_map.take();
         let _ = std::fs::remove_file(&self.left_path);
         let _ = std::fs::remove_file(&self.right_path);
     }
@@ -280,31 +306,23 @@ mod residency {
 /// audio or SIGBUS), and dropping one handle would unlink the files from
 /// underneath the other. The cost is re-decoding instead of reusing a
 /// previous decode's temp files.
-fn mapped_temp_paths() -> Result<(PathBuf, PathBuf), AudioDecodeError> {
+fn mapped_temp_paths() -> Result<(tempfile::TempPath, tempfile::TempPath), AudioDecodeError> {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join("overdaw-decoded-cache");
     std::fs::create_dir_all(&dir)?;
     let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let make = |side: &str| -> Result<PathBuf, AudioDecodeError> {
-        tempfile::Builder::new()
+    let make = |side: &str| -> Result<tempfile::TempPath, AudioDecodeError> {
+        Ok(tempfile::Builder::new()
             .prefix(&format!(
                 "overdaw-{}-{sequence}-{side}-",
                 std::process::id()
             ))
             .suffix(".raw")
             .tempfile_in(&dir)?
-            .into_temp_path()
-            .keep()
-            .map_err(|err| AudioDecodeError::Io(err.error))
+            .into_temp_path())
     };
     let left = make("l")?;
-    let right = match make("r") {
-        Ok(right) => right,
-        Err(err) => {
-            let _ = std::fs::remove_file(&left);
-            return Err(err);
-        }
-    };
+    let right = make("r")?;
     Ok((left, right))
 }
 
@@ -318,8 +336,10 @@ enum DecodeSink {
     Mapped {
         left_writer: std::io::BufWriter<std::fs::File>,
         right_writer: std::io::BufWriter<std::fs::File>,
-        left_path: PathBuf,
-        right_path: PathBuf,
+        // Declared after the writers so dropping the sink closes the files
+        // before removing them (including every early error path).
+        left_guard: tempfile::TempPath,
+        right_guard: tempfile::TempPath,
         frames: usize,
     },
 }
@@ -406,10 +426,8 @@ fn decode_media_source(
     } else {
         None
     };
-    let mut sink = match &mapped_paths {
-        Some((left_path, right_path)) => {
-            let dir = left_path.parent().expect("temp path has a parent");
-            std::fs::create_dir_all(dir)?;
+    let mut sink = match mapped_paths {
+        Some((left_guard, right_guard)) => {
             let make_writer =
                 |path: &Path| -> Result<std::io::BufWriter<std::fs::File>, AudioDecodeError> {
                     let file = std::fs::OpenOptions::new()
@@ -419,11 +437,13 @@ fn decode_media_source(
                         .open(path)?;
                     Ok(std::io::BufWriter::new(file))
                 };
+            let left_path = left_guard.to_path_buf();
+            let right_path = right_guard.to_path_buf();
             DecodeSink::Mapped {
-                left_writer: make_writer(left_path)?,
-                right_writer: make_writer(right_path)?,
-                left_path: left_path.clone(),
-                right_path: right_path.clone(),
+                left_writer: make_writer(&left_path)?,
+                right_writer: make_writer(&right_path)?,
+                left_guard,
+                right_guard,
                 frames: 0,
             }
         }
@@ -601,8 +621,8 @@ fn decode_media_source(
         DecodeSink::Mapped {
             mut left_writer,
             mut right_writer,
-            left_path,
-            right_path,
+            left_guard,
+            right_guard,
             frames,
         } => {
             use std::io::Write as _;
@@ -610,6 +630,12 @@ fn decode_media_source(
             right_writer.flush()?;
             drop(left_writer);
             drop(right_writer);
+            let left_path = left_guard
+                .keep()
+                .map_err(|err| AudioDecodeError::Io(err.error))?;
+            let right_path = right_guard
+                .keep()
+                .map_err(|err| AudioDecodeError::Io(err.error))?;
             let channels = Arc::new(MappedFileChannels::open(left_path, right_path, frames)?);
             let peaks = compute_waveform_peaks(channels.left(), channels.right());
             residency::register(&channels);
@@ -1777,12 +1803,17 @@ mod tests {
     fn mapped_temp_paths_are_unique_per_decode() {
         let (left_a, right_a) = mapped_temp_paths().unwrap();
         let (left_b, right_b) = mapped_temp_paths().unwrap();
-        assert_ne!(left_a, left_b);
-        assert_ne!(right_a, right_b);
-        assert_ne!(left_a, right_a);
-        for path in [&left_a, &right_a, &left_b, &right_b] {
+        let (left_a_path, right_a_path) = (left_a.to_path_buf(), right_a.to_path_buf());
+        let (left_b_path, right_b_path) = (left_b.to_path_buf(), right_b.to_path_buf());
+        assert_ne!(left_a_path, left_b_path);
+        assert_ne!(right_a_path, right_b_path);
+        assert_ne!(left_a_path, right_a_path);
+        for path in [&left_a_path, &right_a_path, &left_b_path, &right_b_path] {
             assert!(path.exists(), "{} should be created", path.display());
-            let _ = std::fs::remove_file(path);
+        }
+        drop((left_a, right_a, left_b, right_b));
+        for path in [&left_a_path, &right_a_path, &left_b_path, &right_b_path] {
+            assert!(!path.exists(), "{} should be cleaned up", path.display());
         }
     }
 

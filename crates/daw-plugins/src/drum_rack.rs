@@ -950,6 +950,10 @@ impl Kernel for DrumRack {
                 .set(cutoff, 0.707 + resonance, self.sample_rate);
             self.filter_r
                 .set(cutoff, 0.707 + resonance, self.sample_rate);
+        } else {
+            // Bypassed filter must not keep stale state for re-enable.
+            self.filter_l.reset();
+            self.filter_r.reset();
         }
         let any_solo = self.any_solo();
         for voice in &mut self.voices {

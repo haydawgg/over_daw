@@ -386,7 +386,8 @@ impl Kernel for Drums {
             .max(params.get(SNARE_DECAY).copied().unwrap_or(0.2))
             .max(params.get(HAT_DECAY).copied().unwrap_or(0.45))
             .max(1.8);
-        (secs * self.sample_rate).ceil() as u32
+        // Decay parameters are calibrated to -60 dB; voices idle at -80 dB.
+        (secs * (80.0 / 60.0) * self.sample_rate).ceil() as u32
     }
 
     fn render(&mut self, params: &[f32], left: &mut [f32], right: &mut [f32]) {

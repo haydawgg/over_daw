@@ -4,7 +4,12 @@ use super::*;
 
 impl AudioEngine {
     pub(super) fn drain_commands(&mut self) {
-        while let Ok(cmd) = self.cmd_rx.pop() {
+        let mut processed = 0_usize;
+        while processed < self.command_budget {
+            let Ok(cmd) = self.cmd_rx.pop() else {
+                break;
+            };
+            processed += 1;
             match cmd {
                 Command::NoteOn {
                     track_id,
@@ -57,6 +62,9 @@ impl AudioEngine {
                     self.mixer.metronome.set_params(enabled, gain);
                 }
                 Command::StartCountIn { beats } => {
+                    if let Some(tone) = &mut self.output_test {
+                        tone.stop();
+                    }
                     if beats == 0 {
                         self.sequencer.set_playing(true, &mut self.mixer);
                     } else {
@@ -390,7 +398,11 @@ impl AudioEngine {
         // Past the budget, the swap and everything behind it stay queued in
         // order for the next callback.
         let mut swaps = 0_usize;
+        let mut processed = 0_usize;
         loop {
+            if processed >= self.clap_commands_per_callback {
+                break;
+            }
             match self.clap_cmd_rx.peek() {
                 Ok(ClapTrackCommand::SetNode { .. }) if swaps >= self.clap_swaps_per_callback => {
                     break;
@@ -402,6 +414,7 @@ impl AudioEngine {
             let Ok(cmd) = self.clap_cmd_rx.pop() else {
                 break;
             };
+            processed += 1;
             match cmd {
                 ClapTrackCommand::SetNode {
                     track_id,

@@ -324,11 +324,16 @@ impl DawApp {
             GoToBar => self.recording.session.is_none() && !self.recording.is_finalizing(),
             DrumTrack => !self.undo.gesture_in_progress && !self.is_recording() && room,
             ScanPlugins => self.clap.scan_rx.is_none(),
-            AddTrack | GroupBus => room && !self.undo.gesture_in_progress,
+            AddTrack => room && !self.undo.gesture_in_progress,
+            GroupBus => {
+                room && !self.undo.gesture_in_progress
+                    && self.project.group_count() < daw_core::MAX_GROUPS
+            }
             DuplicateTrack => {
                 room && !self.undo.gesture_in_progress
                     && track().is_some_and(|t| {
-                        !t.is_return() || self.project.return_count() < daw_core::MAX_RETURNS
+                        (!t.is_return() || self.project.return_count() < daw_core::MAX_RETURNS)
+                            && (!t.is_group() || self.project.group_count() < daw_core::MAX_GROUPS)
                     })
             }
             ReverbReturn | DelayReturn => {

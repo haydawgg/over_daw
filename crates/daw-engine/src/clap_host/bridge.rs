@@ -28,14 +28,13 @@ fn helper() -> Result<PathBuf, ClapHostError> {
         })
 }
 
-pub(super) fn scan(path: &Path) -> Vec<DiscoveredClapPlugin> {
-    let Ok(helper) = helper() else {
-        return Vec::new();
-    };
-    let Ok(scan) = ph::Scanner::without_cache(&helper).retry(path) else {
-        return Vec::new();
-    };
-    scan.plugins()
+pub(super) fn scan(path: &Path) -> Result<Vec<DiscoveredClapPlugin>, ClapHostError> {
+    let helper = helper()?;
+    let scan = ph::Scanner::without_cache(&helper)
+        .retry(path)
+        .map_err(load_error)?;
+    Ok(scan
+        .plugins()
         .into_iter()
         .filter_map(|(plugin, info)| {
             let format = match plugin.id().format() {
@@ -64,7 +63,7 @@ pub(super) fn scan(path: &Path) -> Vec<DiscoveredClapPlugin> {
                 has_sidechain: false,
             })
         })
-        .collect()
+        .collect())
 }
 
 fn reference(path: &Path, id: &str) -> Result<ph::PluginRef, ClapHostError> {

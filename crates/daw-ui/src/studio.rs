@@ -318,6 +318,14 @@ impl DawApp {
             self.timeline.selection = vec![(t, SelectedClip::Audio(c))];
             self.bottom_tab = BottomTab::PianoRoll;
             self.focus.editor = crate::EditorFocus::Timeline;
+            // The editor's tab-change handler already ran this frame: end a
+            // note drag here so its preview note cannot hang.
+            if let Some((tid, pitch)) = self.piano_roll.cancel_active_drag() {
+                self.send_command(daw_core::Command::NoteOff {
+                    track_id: tid,
+                    pitch,
+                });
+            }
             self.timeline.folded_folders.clear();
             self.timeline.collapsed_groups.clear();
             self.jump_to(a);
@@ -481,6 +489,14 @@ impl DawApp {
                         }
                         _ => crate::EditorFocus::Timeline,
                     };
+                    // The editor's tab-change handler already ran this frame: end a
+                    // note drag here so its preview note cannot hang.
+                    if let Some((tid, pitch)) = self.piano_roll.cancel_active_drag() {
+                        self.send_command(daw_core::Command::NoteOff {
+                            track_id: tid,
+                            pitch,
+                        });
+                    }
                     self.set_sample_browser_open(l.samples);
                     self.transport.show_overview = l.overview;
                     self.timeline.pixels_per_beat = l.zoom.clamp(0.01, 160.);

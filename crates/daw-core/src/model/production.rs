@@ -24,6 +24,8 @@ struct Strip {
 impl MixSnapshot {
     pub(super) fn sanitize_floats_for_save(&mut self) -> usize {
         use super::sanitize::finite32;
+        // A snapshot never holds more strips than a project can have tracks.
+        self.strips.truncate(MAX_TRACKS);
         let mut repaired = usize::from(finite32(&mut self.master, default_master_volume()));
         for strip in &mut self.strips {
             repaired += usize::from(finite32(&mut strip.level, 0.8));

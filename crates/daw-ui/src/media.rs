@@ -200,8 +200,8 @@ impl DawApp {
             &self.project,
             self.doc.path.as_deref().and_then(Path::parent),
         );
-        for clip in self.project.tracks.iter().flat_map(|t| t.media_clips()) {
-            let path = Path::new(&clip.file_path);
+        for reference in self.project.tracks.iter().flat_map(|t| t.all_media_paths()) {
+            let path = Path::new(reference);
             if self.audio_cache.get_cached(path).is_none()
                 && self.audio_cache.cached_failure(path).is_none()
                 && self.media_loader.pending.insert(path.to_path_buf())

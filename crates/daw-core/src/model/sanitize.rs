@@ -586,6 +586,7 @@ impl Project {
     }
 
     fn repair_markers(&mut self, ids: &mut IdRepairer) {
+        self.markers.truncate(MAX_MARKERS);
         for marker in &mut self.markers {
             ids.repair(&mut marker.id);
             if marker.name.trim().is_empty() {
@@ -922,6 +923,8 @@ fn repair_track(
     tempo: &TempoMap,
 ) {
     ids.repair(&mut track.id);
+    track.clips.truncate(MAX_CLIPS_PER_TRACK);
+    track.audio_clips.truncate(MAX_CLIPS_PER_TRACK);
     repair_track_mix(track);
     counts.truncated_mod_targets += repair_modulators(&mut track.modulators);
     repair_note_fx(&mut track.note_fx);
@@ -1105,6 +1108,7 @@ fn clamp_note(note: &mut MidiNote) {
 /// sorts them into playback order.
 fn repair_control_points(points: &mut Vec<MidiControlPoint>, ids: &mut IdRepairer) {
     points.retain(|point| point.kind.is_persistable());
+    points.truncate(MAX_CONTROL_POINTS_PER_CLIP);
     for point in points.iter_mut() {
         ids.repair(&mut point.id);
         point.value = point.kind.clamp_value(point.value);
@@ -1154,6 +1158,9 @@ impl AudioClip {
 
 fn repair_midi_clip(clip: &mut Clip, ids: &mut IdRepairer) {
     ids.repair(&mut clip.id);
+    clip.notes.truncate(MAX_NOTES_PER_CLIP);
+    clip.trimmed_notes.truncate(MAX_NOTES_PER_CLIP);
+    clip.takes.truncate(MAX_TAKES_PER_CLIP);
     clip.length_ticks = clip.length_ticks.max(1);
     if clip.color.is_some_and(|c| c >= TRACK_COLOR_COUNT) {
         clip.color = None;
@@ -1177,6 +1184,7 @@ fn repair_midi_clip(clip: &mut Clip, ids: &mut IdRepairer) {
         if take_idx == active {
             continue;
         }
+        take.notes.truncate(MAX_NOTES_PER_CLIP);
         if let Some(prefix) = clip.trimmed_takes.get_mut(take_idx) {
             repair_notes(&mut take.notes, &mut prefix.notes, ids);
             repair_control_points(&mut prefix.control_events, ids);
@@ -1262,6 +1270,7 @@ fn migrate_full_span_loop_window(audio_clip: &mut AudioClip, tempo: &TempoMap) {
 }
 
 fn repair_audio_takes(audio_clip: &mut AudioClip) {
+    audio_clip.takes.truncate(MAX_TAKES_PER_CLIP);
     audio_clip
         .takes
         .retain(|take| !take.file_path.trim().is_empty());

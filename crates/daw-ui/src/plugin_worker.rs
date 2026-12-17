@@ -97,6 +97,42 @@ fn parse_progress(text: &str) -> Option<(u64, u64, u64)> {
     Some((done, total, rendered))
 }
 
+#[cfg(unix)]
+fn configure_worker_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn configure_worker_group(_command: &mut Command) {}
+
+/// Kills a worker and every child it spawned (e.g. ffmpeg). On Unix the
+/// worker is started in its own process group; on Windows taskkill /T walks
+/// the tree. Falls back to killing the worker process itself.
+fn kill_worker_tree(process: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = process.id();
+        let _ = Command::new("kill")
+            .arg("-KILL")
+            .arg(format!("-{pid}"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let pid = process.id().to_string();
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid, "/T", "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let _ = process.kill();
+    let _ = process.wait();
+}
+
 #[allow(clippy::too_many_arguments)]
 fn child(
     mode: &str,
@@ -115,10 +151,11 @@ fn child(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
-    let mut command = command.arg(mode).arg(input).arg(output);
+    command.arg(mode).arg(input).arg(output);
     if let Some(progress) = progress {
-        command = command.arg(progress);
+        command.arg(progress);
     }
+    configure_worker_group(&mut command);
     let mut process = command.spawn()?;
     let deadline = timeout.map(|timeout| Instant::now() + timeout);
     let mut watchdog = idle_timeout.map(IdleWatchdog::new);
@@ -142,8 +179,7 @@ fn child(
                 (None, _) => true,
             };
             if force_kill {
-                let _ = process.kill();
-                let _ = process.wait();
+                kill_worker_tree(&mut process);
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "Export cancelled",
@@ -151,8 +187,7 @@ fn child(
             }
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            let _ = process.kill();
-            let _ = process.wait();
+            kill_worker_tree(&mut process);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "Plugin worker did not finish in time",
@@ -174,8 +209,7 @@ fn child(
                 out_total.store(total, Ordering::Relaxed);
             }
             if watchdog.observe(Instant::now(), seen) {
-                let _ = process.kill();
-                let _ = process.wait();
+                kill_worker_tree(&mut process);
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
@@ -212,7 +246,9 @@ pub fn run_requested() -> Option<io::Result<()>> {
             .ok_or_else(|| io::Error::other("Missing worker output"))?;
         let progress_path = args.next().map(PathBuf::from);
         let bytes = if mode == "--scan-clap" {
-            serde_json::to_vec(&daw_engine::clap_host::scan_clap_plugins_in(&[input]))?
+            let plugins = daw_engine::clap_host::scan_clap_plugins_in_checked(&[input])
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            serde_json::to_vec(&plugins)?
         } else if mode == "--probe-clap" {
             // Hard stop: a hung plug-in must never outlive the check, even
             // when the app that started it has already quit (the parent's
@@ -704,6 +740,90 @@ pub fn export_stems(
     )
 }
 
+fn export_artifact_dirs(job: &Render) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push = |path: &Path| {
+        let dir = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    if !job.path.as_os_str().is_empty() {
+        push(&job.path);
+    }
+    if let Some(stems) = &job.stems {
+        for (_, path) in stems {
+            push(path);
+        }
+    }
+    dirs
+}
+
+/// Restores an old destination parked behind a `.<name>.stembak-*.tmp`
+/// backup, or drops the backup when the new destination was already placed.
+fn recover_stem_backup(backup: &Path) {
+    let Some(dir) = backup.parent() else {
+        return;
+    };
+    let Some(name) = backup.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let Some(rest) = name.strip_prefix('.') else {
+        return;
+    };
+    let Some(marker) = rest.find(".stembak-") else {
+        return;
+    };
+    let original = &rest[..marker];
+    if original.is_empty() {
+        let _ = fs::remove_file(backup);
+        return;
+    }
+    let destination = dir.join(original);
+    if destination.try_exists().unwrap_or(false) {
+        let _ = fs::remove_file(backup);
+    } else {
+        // Keep the backup if restoring fails: it is the only copy.
+        let _ = fs::rename(backup, &destination);
+        if destination.try_exists().unwrap_or(false) {
+            daw_core::file_io::sync_parent_dir(&destination);
+        }
+    }
+}
+
+/// Cleans temporary export artifacts (intermediate WAV/normalize stages,
+/// staged stems) and recovers `.stembak` backups left by a worker that was
+/// killed between the two phases of a stem commit.
+fn cleanup_export_artifacts(dirs: &[PathBuf]) {
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut backups = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if name.starts_with(".overdaw-export-")
+                || name.starts_with(".overdaw-normalize-")
+                || name.contains(".stemstage-")
+            {
+                let _ = fs::remove_file(&path);
+            } else if name.starts_with('.') && name.contains(".stembak-") {
+                backups.push(path);
+            }
+        }
+        for backup in backups {
+            recover_stem_backup(&backup);
+        }
+    }
+}
+
 fn run_render(
     mut job: Render,
     cancel: Option<&AtomicBool>,
@@ -717,8 +837,11 @@ fn run_render(
     if cancel.is_some() {
         job.cancel_path = Some(cancel_file.clone());
     }
+    let artifact_dirs = export_artifact_dirs(&job);
+    // Clean leftovers from a previously killed export before starting.
+    cleanup_export_artifacts(&artifact_dirs);
     serde_json::to_writer(fs::File::create(&input)?, &job).map_err(io::Error::other)?;
-    child(
+    let child_result = child(
         "--render-wav",
         &input,
         &output,
@@ -728,7 +851,13 @@ fn run_render(
         progress,
         cancel,
         job.cancel_path.as_deref(),
-    )?;
+    );
+    if child_result.is_err() {
+        // A timed-out/cancelled worker may have been force-killed before its
+        // destructors ran: remove its temp output and restore stem backups.
+        cleanup_export_artifacts(&artifact_dirs);
+    }
+    child_result?;
     render_outcome(serde_json::from_reader(fs::File::open(output)?).map_err(io::Error::other)?)
 }
 
@@ -917,16 +1046,16 @@ pub fn scan() -> Vec<DiscoveredClapPlugin> {
     };
     let output = dir.path().join("plugins.json");
     let blacklist = crate::app_settings::data_dir().map(|dir| dir.join("clap-scan-failures.json"));
-    let mut failed: BTreeMap<PathBuf, std::time::SystemTime> = blacklist
+    let mut failed: BTreeMap<PathBuf, String> = blacklist
         .as_ref()
         .and_then(|p| fs::File::open(p).ok())
         .and_then(|f| serde_json::from_reader(f).ok())
         .unwrap_or_default();
     for path in daw_engine::clap_host::clap_bundle_paths(&daw_engine::default_clap_search_paths()) {
-        let Ok(modified) = fs::metadata(&path).and_then(|m| m.modified()) else {
+        let Some(fingerprint) = crate::plugin_probe::bundle_fingerprint(&path) else {
             continue;
         };
-        if failed.get(&path) == Some(&modified) {
+        if failed.get(&path) == Some(&fingerprint) {
             continue;
         }
         // A plug-in that exits early without writing must not leave the previous
@@ -945,7 +1074,7 @@ pub fn scan() -> Vec<DiscoveredClapPlugin> {
         )
         .is_err()
         {
-            failed.insert(path, modified);
+            failed.insert(path, fingerprint);
         } else if let Ok(entries) = fs::File::open(&output).and_then(|f| {
             serde_json::from_reader::<_, Vec<DiscoveredClapPlugin>>(f).map_err(io::Error::other)
         }) {
