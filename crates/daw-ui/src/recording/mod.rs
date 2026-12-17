@@ -29,7 +29,7 @@ mod take_io;
 mod takes;
 use take_io::*;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// One recently played MIDI event kept for retrospective capture.
 #[derive(Debug, Clone, Copy)]

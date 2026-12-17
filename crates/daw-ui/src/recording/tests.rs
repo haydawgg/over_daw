@@ -1,7 +1,7 @@
 use super::*;
 use daw_core::SharedTelemetry;
 
-fn wait_for_recording(app: &mut DawApp) {
+pub(crate) fn wait_for_recording(app: &mut DawApp) {
     let job = app
         .recording
         .finalization
@@ -420,6 +420,23 @@ fn project_switch_during_finalization_parks_the_finished_take() {
     assert!(!read_parked_take(&path).unwrap().is_empty());
     app.discard_unsaved_takes();
     assert!(!path.exists());
+}
+
+/// Stop a mixed take but don't poll the worker yet, so callers can exercise
+/// the window between Stop and the single edit that places both clips.
+pub(crate) fn stop_mixed_take(app: &mut DawApp, keys: u64, mic: u64) {
+    let mut session = midi_recording_session(keys);
+    session.track_id = mic;
+    session.audio = Some(AudioTake {
+        samples: vec![0.125; 24_000],
+        sample_rate: 48_000,
+        started: true,
+        ..Default::default()
+    });
+    app.recording.session = Some(session);
+    app.transport.playhead_tick = 480;
+    app.finish_recording_as_edit(0.0);
+    assert!(app.recording.is_finalizing());
 }
 
 #[test]
