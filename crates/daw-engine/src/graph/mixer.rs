@@ -35,6 +35,7 @@ impl TrackMixer {
             sc_scratch_r: vec![0.0; MAX_BLOCK_FRAMES],
             master_sc_frames: 0,
             last_render_frames: 0,
+            plan: plan_cache::PlanCache::new(),
             // Sized for the longest path plus the whole master insert rack;
             // allocated with the engine, never on the audio callback.
             master_sc_delays: std::array::from_fn(|_| {
@@ -160,13 +161,9 @@ impl TrackMixer {
         const {
             assert!(MAX_TRACKS <= SlotMask::EMPTY.0.len() * u64::BITS as usize);
         }
-        let slot_of = |track_id: u64| {
-            self.channels
-                .iter()
-                .position(|c| c.in_use && c.track_id == track_id)
-        };
+        let slots = &self.channels[..self.channels.len().min(MAX_TRACKS)];
         let mut audible = SlotMask::EMPTY;
-        for (index, channel) in self.channels.iter().enumerate().take(MAX_TRACKS) {
+        for (index, channel) in slots.iter().enumerate() {
             if channel.in_use && channel.solo && !channel.is_return {
                 audible.insert(index);
             }
@@ -174,61 +171,61 @@ impl TrackMixer {
         if audible.is_empty() {
             return audible;
         }
-        // Pass 1: a soloed bus brings all of its descendants with it.
-        loop {
-            let before = audible;
-            for (index, channel) in self.channels.iter().enumerate().take(MAX_TRACKS) {
-                if !channel.in_use || audible.contains(index) || channel.output_bus == 0 {
-                    continue;
-                }
-                if slot_of(channel.output_bus).is_some_and(|parent| audible.contains(parent)) {
-                    audible.insert(index);
-                }
-            }
-            if audible == before {
-                break;
+
+        // Track ids are unique and nonzero for occupied slots. Index them
+        // once so neither traversal has to scan the rack for each edge.
+        let mut indexed = [(0, 0); MAX_TRACKS];
+        let mut occupied = 0;
+        for (idx, channel) in slots.iter().enumerate() {
+            if channel.in_use {
+                indexed[occupied] = (channel.track_id, idx);
+                occupied += 1;
             }
         }
-        // Pass 2: every bus/return that carries an audible signal must open,
-        // but opening it must not pull its other children in (pass 1 is over).
-        loop {
-            let before = audible;
-            for (index, channel) in self.channels.iter().enumerate().take(MAX_TRACKS) {
-                if !channel.in_use || audible.contains(index) {
-                    continue;
-                }
-                let ancestor_of_audible =
-                    self.channels
-                        .iter()
-                        .enumerate()
-                        .take(MAX_TRACKS)
-                        .any(|(i, other)| {
-                            other.in_use
-                                && audible.contains(i)
-                                && other.output_bus == channel.track_id
-                        });
-                let fed_by_audible =
-                    self.channels
-                        .iter()
-                        .enumerate()
-                        .take(MAX_TRACKS)
-                        .any(|(i, other)| {
-                            other.in_use
-                                && audible.contains(i)
-                                && other.sends.iter().enumerate().any(
-                                    |(send_index, &(return_id, level, _))| {
-                                        return_id == channel.track_id
-                                            && (level > 0.0
-                                                || other.auto_sends[send_index].is_some())
-                                    },
-                                )
-                        });
-                if ancestor_of_audible || fed_by_audible {
-                    audible.insert(index);
-                }
+        let indexed = &mut indexed[..occupied];
+        indexed.sort_unstable_by_key(|&(id, _)| id);
+        let slot_of = |track_id: u64| {
+            if track_id == 0 {
+                return None;
             }
-            if audible == before {
-                break;
+            indexed
+                .binary_search_by_key(&track_id, |&(id, _)| id)
+                .ok()
+                .map(|pos| indexed[pos].1)
+        };
+
+        // Descend from explicitly soloed buses. Don't descend again after
+        // opening an output target, or soloing a member opens its siblings.
+        let mut children = [SlotMask::EMPTY; MAX_TRACKS];
+        for (idx, channel) in slots.iter().enumerate() {
+            if channel.in_use
+                && let Some(parent) = slot_of(channel.output_bus)
+            {
+                children[parent].insert(idx);
+            }
+        }
+        let mut pending = audible;
+        while let Some(idx) = pending.take_first() {
+            let found = children[idx].and_not(audible);
+            audible = audible.union(found);
+            pending = pending.union(found);
+        }
+
+        // Walk upstream by following edges out of already audible slots.
+        // Mark a slot before enqueuing it so cycles cannot grow this worklist.
+        pending = audible;
+        while let Some(idx) = pending.take_first() {
+            let channel = &slots[idx];
+            let sends = channel.sends.iter().zip(&channel.auto_sends).filter_map(
+                |(&(id, level, _), automated)| (level > 0.0 || automated.is_some()).then_some(id),
+            );
+            for id in std::iter::once(channel.output_bus).chain(sends) {
+                if let Some(target) = slot_of(id)
+                    && !audible.contains(target)
+                {
+                    audible.insert(target);
+                    pending.insert(target);
+                }
             }
         }
         audible
@@ -342,9 +339,33 @@ impl TrackMixer {
         data1: u8,
         data2: u8,
     ) {
+        self.queue_source_midi_out(track_id, channel, kind, data1, data2, NoteSource::Live);
+    }
+
+    /// [`Self::queue_midi_out`], tracking the live and sequenced sources separately.
+    pub(super) fn queue_source_midi_out(
+        &mut self,
+        track_id: u64,
+        channel: Option<u8>,
+        kind: u8,
+        data1: u8,
+        data2: u8,
+        source: NoteSource,
+    ) {
+        self.queue_tracked_midi_out(track_id, channel, [kind, data1, data2], source, None);
+    }
+
+    pub(super) fn queue_tracked_midi_out(
+        &mut self,
+        track_id: u64,
+        channel: Option<u8>,
+        [kind, data1, data2]: [u8; 3],
+        source: NoteSource,
+        direct_on_id: Option<u64>,
+    ) {
         let Some(slot) = self
             .channels
-            .iter()
+            .iter_mut()
             .find(|slot| slot.in_use && slot.track_id == track_id && !slot.frozen)
         else {
             return;
@@ -353,26 +374,172 @@ impl TrackMixer {
             return;
         };
         let channel = channel.unwrap_or(slot.midi_out_channel).min(15);
-        let _ = self.midi_out_tx.push(MidiOutPacket {
+        let bytes = [kind | channel, data1.min(127), data2.min(127)];
+        if source == NoteSource::Live && slot.hardware_live.unmatched_release(bytes) {
+            return;
+        }
+        let packet = MidiOutPacket {
             port_index,
-            bytes: [kind | channel, data1.min(127), data2.min(127)],
+            bytes,
             // Program change and channel pressure are 2-byte messages.
             len: if matches!(kind, 0xC0 | 0xD0) { 2 } else { 3 },
-        });
+        };
+        if self.midi_out_tx.push(packet).is_err() {
+            return;
+        }
+        match source {
+            NoteSource::Live => slot.hardware_live.record(bytes),
+            NoteSource::Sequencer => {
+                slot.hardware_sequenced.record(bytes);
+                if let Some(id) = direct_on_id {
+                    slot.hardware_sequenced.direct[usize::from(channel)] |= 1_u128 << bytes[1];
+                    slot.hardware_note_ids[usize::from(channel)][usize::from(bytes[1])] = id;
+                }
+            }
+        }
+    }
+
+    /// Transport stop: silence every hardware output outright (damper off,
+    /// All Notes Off, bend centred on all 16 channels), like a stop button
+    /// on hardware. Loop wraps and seeks use the narrower release below.
+    pub(super) fn reset_hardware_outputs(&mut self) {
+        for index in 0..self.channels.len() {
+            let slot = &mut self.channels[index];
+            slot.hardware_live = HardwareMidiState::default();
+            slot.hardware_sequenced = HardwareSequenced::default();
+            if !slot.in_use || slot.frozen {
+                continue;
+            }
+            let Some(port_index) = slot.midi_out_port else {
+                continue;
+            };
+            for channel in 0..16_u8 {
+                for bytes in [
+                    [0xB0 | channel, 64, 0],
+                    [0xB0 | channel, 123, 0],
+                    [0xE0 | channel, 0x00, 0x40],
+                ] {
+                    let _ = self.midi_out_tx.push(MidiOutPacket {
+                        port_index,
+                        bytes,
+                        len: 3,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Releases what the sequencer left on hardware outputs: its notes, a
+    /// sustain it pressed and a bend it left off centre. Live keys and a
+    /// live pedal on the same synth keep sounding.
+    pub(super) fn release_hardware_sequenced(&mut self) {
+        for index in 0..self.channels.len() {
+            self.release_hardware_source(index, NoteSource::Sequencer);
+        }
+    }
+
+    /// Before rerouting, freezing or removing a track, silence both
+    /// sources on their old output. Leave other tracks and ports alone.
+    pub(super) fn release_hardware_slot(&mut self, index: usize) {
+        self.release_hardware_source(index, NoteSource::Sequencer);
+        self.release_hardware_source(index, NoteSource::Live);
+    }
+
+    fn release_hardware_source(&mut self, index: usize, source: NoteSource) {
+        let slot = &mut self.channels[index];
+        if !slot.in_use || slot.frozen {
+            return;
+        }
+        let Some(port_index) = slot.midi_out_port else {
+            return;
+        };
+        let state = match source {
+            NoteSource::Live => std::mem::take(&mut slot.hardware_live),
+            NoteSource::Sequencer => std::mem::take(&mut slot.hardware_sequenced).sent,
+        };
+        for channel in 0..16_u8 {
+            let status = |kind: u8| kind | channel;
+            let bit = 1_u16 << channel;
+            let mut packets = [None; 2];
+            if state.damper & bit != 0 {
+                packets[0] = Some([status(0xB0), 64, 0]);
+            }
+            if state.bent & bit != 0 {
+                packets[1] = Some([status(0xE0), 0x00, 0x40]);
+            }
+            let mut notes = state.notes[usize::from(channel)];
+            while notes != 0 {
+                let pitch = notes.trailing_zeros() as u8;
+                notes &= notes - 1;
+                let _ = self.midi_out_tx.push(MidiOutPacket {
+                    port_index,
+                    bytes: [status(0x80), pitch, 0],
+                    len: 3,
+                });
+            }
+            for bytes in packets.into_iter().flatten() {
+                let _ = self.midi_out_tx.push(MidiOutPacket {
+                    port_index,
+                    bytes,
+                    len: 3,
+                });
+            }
+        }
+    }
+
+    /// A sequence edit may remove the only future NoteOff for an already
+    /// sounding key. Reconcile only direct sequencer voices: NoteFX handles
+    /// its own transformed note IDs, and live keys are not in this mask.
+    pub(super) fn release_edited_hardware_notes(
+        &mut self,
+        mut keep: impl FnMut(u64, u64, u8) -> bool,
+    ) {
+        for slot in &mut self.channels {
+            let Some(port_index) = slot.midi_out_port else {
+                continue;
+            };
+            if !slot.in_use || slot.frozen {
+                continue;
+            }
+            for channel in 0..16_u8 {
+                let index = usize::from(channel);
+                let mut keys = slot.hardware_sequenced.direct[index];
+                while keys != 0 {
+                    let pitch = keys.trailing_zeros() as u8;
+                    keys &= keys - 1;
+                    let id = slot.hardware_note_ids[index][usize::from(pitch)];
+                    if !keep(slot.track_id, id, pitch) {
+                        let bytes = [0x80 | channel, pitch, 0];
+                        if self
+                            .midi_out_tx
+                            .push(MidiOutPacket {
+                                port_index,
+                                bytes,
+                                len: 3,
+                            })
+                            .is_ok()
+                        {
+                            slot.hardware_sequenced.record(bytes);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Emits the hardware equivalent of one post-NoteFX note.
     pub(super) fn queue_fx_note_midi_out(&mut self, track_id: u64, note: &FxNote) {
         if note.on {
-            self.queue_midi_out(
+            self.queue_source_midi_out(
                 track_id,
                 note.channel,
                 0x90,
                 note.pitch,
                 note.velocity.max(1),
+                note.source,
             );
         } else {
-            self.queue_midi_out(track_id, note.channel, 0x80, note.pitch, 0);
+            self.queue_source_midi_out(track_id, note.channel, 0x80, note.pitch, 0, note.source);
         }
     }
 
@@ -394,7 +561,15 @@ impl TrackMixer {
         if params.track_id == 0 {
             return;
         }
-        if let Some(slot) = self.find_slot_mut(params.track_id) {
+        if let Some(index) = self
+            .channels
+            .iter()
+            .position(|s| s.in_use && s.track_id == params.track_id)
+        {
+            if params.frozen && !self.channels[index].frozen {
+                self.release_hardware_slot(index);
+            }
+            let slot = &mut self.channels[index];
             if slot.frozen != params.frozen {
                 slot.synth.hard_reset();
                 slot.filter.reset();
@@ -446,7 +621,13 @@ impl TrackMixer {
         // Release note-FX-held pitches first: the synth reset below covers
         // synth voices, but CLAP-held notes need explicit offs queued.
         let mut fx_out = FxOut::new();
-        if let Some(slot) = self.find_slot_mut(track_id) {
+        if let Some(index) = self
+            .channels
+            .iter()
+            .position(|s| s.in_use && s.track_id == track_id)
+        {
+            self.release_hardware_slot(index);
+            let slot = &mut self.channels[index];
             slot.synth.hard_reset();
             slot.filter.reset();
             if slot.note_fx.has_enabled() {

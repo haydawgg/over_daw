@@ -5,6 +5,9 @@ use super::*;
 
 impl DawApp {
     pub(crate) fn update_dirty_state(&mut self) {
+        // Edits, Undo, Redo and history jumps all pass through here. Retire
+        // pending imports as soon as their destination leaves the project.
+        self.media_loader.retain_import_targets(&self.project);
         let was_dirty = self.doc.dirty;
         self.doc.dirty = self
             .doc
@@ -28,9 +31,10 @@ impl DawApp {
         // A MIDI sweep in flight folds into one undo step first, so Undo
         // pops the whole sweep instead of abandoning it mid-gesture.
         self.flush_midi_learn_gesture();
-        // A live-write session's `before` snapshot belongs to the pre-undo
-        // project; abandon it instead of finishing against the undone one.
-        self.auto_write.discard();
+        // A live write in progress is an open edit: commit it as its own
+        // step first, so Undo takes back exactly what was written (it used
+        // to be dropped, leaving the points with no step to undo them).
+        self.finish_auto_write(ui_time);
         // A param drag in flight belongs to the pre-undo state too: abandon
         // it so the next dragged frame records a fresh snapshot instead of
         // folding into the undone gesture (which would lose its undo step).
@@ -43,7 +47,9 @@ impl DawApp {
             self.track_render = None;
             self.undo.gesture_in_progress = false;
             self.release_all_live_inputs();
+            let editor = self.editing_insert();
             self.project = prev;
+            self.restore_insert_editor(editor);
             self.update_dirty_state();
             self.sync_project_to_engine(false, Some(ui_time));
             self.set_status(format!("Undid: {label}"), false, ui_time);
@@ -56,7 +62,8 @@ impl DawApp {
             return;
         }
         self.flush_midi_learn_gesture();
-        self.auto_write.discard();
+        // Committing an open live write is a new edit, which ends redo.
+        self.finish_auto_write(ui_time);
         self.undo.param_gesture = None;
         if let Some(next) = self.undo.history.redo(&self.project) {
             let label = daw_core::describe_change(&self.project, &next);
@@ -64,7 +71,9 @@ impl DawApp {
             self.track_render = None;
             self.undo.gesture_in_progress = false;
             self.release_all_live_inputs();
+            let editor = self.editing_insert();
             self.project = next;
+            self.restore_insert_editor(editor);
             self.update_dirty_state();
             self.sync_project_to_engine(false, Some(ui_time));
             self.set_status(format!("Redid: {label}"), false, ui_time);
@@ -82,7 +91,7 @@ impl DawApp {
             return;
         }
         self.flush_midi_learn_gesture();
-        self.auto_write.discard();
+        self.finish_auto_write(ui_time);
         self.undo.param_gesture = None;
         if steps < 0 {
             self.snapshot_clap_states_into_project();
@@ -101,7 +110,9 @@ impl DawApp {
                 self.undo.gesture_in_progress = false;
                 self.release_all_live_inputs();
             }
+            let editor = self.editing_insert();
             self.project = next;
+            self.restore_insert_editor(editor);
             moved += 1;
         }
         if moved > 0 {

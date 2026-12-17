@@ -9,6 +9,11 @@ use crate::{
     track_slider_undo,
 };
 
+/// Width a slider row loses beyond `slider_width` (its thumb and live
+/// marker overhang the rail). Leaving it out let the inspector grow a few
+/// pixels wider every frame until it hit its maximum width.
+const SLIDER_OVERHANG: f32 = 6.0;
+
 #[derive(Clone, Copy)]
 enum InspectorOutputChoice {
     Master,
@@ -142,6 +147,23 @@ impl DawApp {
             self.layout.show_compact_inspector = open;
         } else if !compact {
             let mut open = *self.inspector_open_mut(false);
+            // Arrange and Mixer remember their own inspector state. Switching views
+            // shows the destination's state at once; only an explicit toggle slides.
+            let in_mixer = self.bottom_tab == crate::BottomTab::Mixer;
+            let view_id = egui::Id::unique("inspector_view_is_mixer");
+            let ctx = ui.ctx().clone();
+            if ctx
+                .data(|d| d.get_temp::<bool>(view_id))
+                .is_some_and(|was| was != in_mixer)
+            {
+                // The panel's own expansion animation (egui keys it by the panel id).
+                ctx.animate_bool_with_time(
+                    ui.scope_id().with("synth_panel").with("animation"),
+                    open,
+                    0.0,
+                );
+            }
+            ctx.data_mut(|d| d.insert_temp(view_id, in_mixer));
             let shown = egui::Panel::left("synth_panel")
                 .default_size(self.layout.inspector_width)
                 .min_size(240.0)
@@ -167,6 +189,104 @@ impl DawApp {
         }
     }
 
+    /// The virtual bus has inserts and automation, but no instrument,
+    /// arm switch or clips. Keep its controls independent of track order.
+    fn draw_master_inspector(&mut self, ui: &mut egui::Ui, time: f64) {
+        use crate::CommandId;
+        use theme::{Button, Icon, OnStyle, role};
+        egui::ScrollArea::vertical()
+            .id_salt("master_inspector")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                theme::card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(theme::heading("Master"));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            theme::badge(ui, "OUTPUT", role::ACCENT);
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Base level");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            theme::readout(ui, &mixer::format_db(self.project.master_volume), 74.);
+                        });
+                    });
+                    let enabled = self.project.master_volume_automation.enabled;
+                    let state = if enabled { "On" } else { "Off" };
+                    if ui
+                        .add(
+                            Button::new(format!("Volume automation: {state}"))
+                                .with_icon(Icon::Automation)
+                                .toggled(enabled, role::ACCENT, OnStyle::Tint)
+                                .fixed_width(ui.available_width())
+                                .accessible_label(format!("Master volume automation: {state}"))
+                                .tooltip("Toggle Master volume automation without erasing points"),
+                        )
+                        .clicked()
+                    {
+                        self.run_command(CommandId::VolumeAutomation, ui.ctx(), time);
+                    }
+                });
+                ui.add_space(4.);
+                theme::card(ui, |ui| {
+                    let count = self.project.master_effects.len();
+                    ui.horizontal(|ui| {
+                        ui.label(theme::micro_heading("Master inserts"));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            theme::badge(
+                                ui,
+                                &format!("{count} / {}", daw_core::MAX_TRACK_EFFECTS),
+                                role::ACCENT,
+                            );
+                        });
+                    });
+                    for (index, cfg) in self.project.master_effects.iter().enumerate() {
+                        let name = crate::clap_ui::plugin_label(cfg);
+                        let state = if cfg.bypassed { " · Bypassed" } else { "" };
+                        let label = format!("{:02}   {name}{state}", index + 1);
+                        ui.add(egui::Label::new(&label).truncate())
+                            .on_hover_text(label);
+                    }
+                    if count == 0 {
+                        ui.weak("Use + Add FX in Devices or add a built-in effect here.");
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        for (id, name) in [
+                            (CommandId::MasterReverb, "Reverb"),
+                            (CommandId::MasterDelay, "Delay"),
+                        ] {
+                            if ui
+                                .add_enabled(
+                                    self.command_enabled(id, ui.ctx()),
+                                    Button::new(name)
+                                        .small()
+                                        .with_icon(Icon::Plus)
+                                        .accessible_label(id.spec().label),
+                                )
+                                .clicked()
+                            {
+                                self.run_command(id, ui.ctx(), time);
+                            }
+                        }
+                    });
+                });
+                ui.add_space(4.);
+                if ui
+                    .add(
+                        Button::new("Choose a track")
+                            .with_icon(Icon::Search)
+                            .fixed_width(ui.available_width())
+                            .accessible_label("Choose a track")
+                            .tooltip("Search tracks to edit clips, freeze or bounce"),
+                    )
+                    .clicked()
+                {
+                    self.palette.open_tracks();
+                }
+                ui.weak("Select a track to edit clips, freeze or bounce.");
+            });
+    }
+
     fn draw_track_inspector(
         &mut self,
         ui: &mut egui::Ui,
@@ -174,6 +294,10 @@ impl DawApp {
         gesture_active: &mut bool,
         discrete_edited: &mut bool,
     ) {
+        if self.master_selected() {
+            self.draw_master_inspector(ui, ui_time);
+            return;
+        }
         let output_pairs = self.available_output_pairs();
         let global_auto_mode = self.timeline.auto_write_mode;
         if let Some(track) = self.active_track_id().and_then(|id| self.project.track(id))
@@ -192,6 +316,9 @@ impl DawApp {
         }
         egui::ScrollArea::vertical()
             .id_salt("synth_panel_scroll")
+            // Fill the panel's width exactly; a shrink-to-content scroll area let
+            // the panel creep wider every frame until it hit its maximum.
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 let mut pending_cmds = Vec::new();
                 let mut auto_write_local: Option<(u64, crate::auto_write::AutoLaneKind, f32)> =
@@ -303,6 +430,9 @@ impl DawApp {
                         &daw_core::MidiLearnTarget::TrackPan { track_id: id },
                     )
                 });
+                let mut inspector_tab = self.layout.inspector_tab;
+                let mut show_in_devices = false;
+                let generation = self.doc.generation;
                 if let Some(track) = self.active_track_mut() {
                     let tid = track.id;
                     inspector_tid = Some(tid);
@@ -355,12 +485,7 @@ impl DawApp {
                             });
                         });
                     });
-                    track_edit_options(ui,track,input_locked,&mut synth_gesture,&mut synth_discrete,&mut midi_routing_changed,&mut pending_cmds);
-                    if track.is_return() {
-                        ui.weak("Return track: other tracks feed it through their sends, and its insert effects process the mix.");
-                    } else if track.is_group() {
-                        ui.weak("Group bus: sums the tracks routed into it. Member tracks choose this bus as their output.");
-                    } else {
+                    if !track.is_return() && !track.is_group() {
                     ui.horizontal_wrapped(|ui| {
                         use theme::{Button, Icon, OnStyle, role};
                         if ui
@@ -407,6 +532,204 @@ impl DawApp {
                     if tuner_enabled {
                         crate::tuner::readout(ui, tuner_reading);
                     }
+                    }
+                    ui.add_space(4.0);
+                    // Volume and pan, the same as the mixer strip, without leaving Arrange.
+                    let vol_auto = track.volume_automation.is_active();
+                    let live_vol_pos = vol_auto
+                        .then(|| track.volume_automation.value_at(playhead_tick))
+                        .flatten()
+                        .map(mixer::gain_to_fader);
+                    ui.horizontal(|ui| {
+                        theme::caption_fixed(ui, if vol_auto { "Vol (Auto)" } else { "Volume" });
+                        let value_w = theme::VALUE_WIDTH;
+                        ui.spacing_mut().slider_width =
+                            (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x - SLIDER_OVERHANG).max(48.0);
+                        let mut position = mixer::gain_to_fader(track.volume);
+                        let slider = mixer::volume_slider_live(ui, &mut position, false, live_vol_pos)
+                            .on_hover_text(if vol_auto {
+                                "Volume is automated (Read) — switch the track's Volume lane to Off to control it here"
+                            } else {
+                                "Track volume · double-click for 0 dB"
+                            });
+                        if learn_mode {
+                            let target = daw_core::MidiLearnTarget::TrackVolume { track_id: tid };
+                            crate::midi_learn::paint_learn_overlay(
+                                ui,
+                                slider.rect,
+                                learn_target.as_ref() == Some(&target),
+                                learn_badge_vol.as_deref(),
+                            );
+                            if slider.clicked() {
+                                learn_arm_request = Some(target);
+                            }
+                        }
+                        let mut changed = false;
+                        if slider.double_clicked() {
+                            track.volume = 1.0;
+                            changed = true;
+                        } else if slider.changed() {
+                            track.volume = mixer::fader_to_gain(position);
+                            changed = true;
+                        }
+                        track_slider_undo(&slider, &mut synth_gesture, &mut synth_discrete);
+                        let mut db = mixer::gain_to_db(track.volume);
+                        let value = theme::value_box_sized(
+                            ui,
+                            egui::vec2(value_w, ui.spacing().interact_size.y),
+                            mixer::db_drag_value(&mut db),
+                        )
+                            .on_hover_text(if vol_auto {
+                                "Volume is automated (Read) — drag or type a fallback dB level"
+                            } else {
+                                "Drag or type a level in dB (\"-inf\" for silence)"
+                            });
+                        if vol_auto {
+                            ui.painter().rect_stroke(
+                                value.rect,
+                                2.0,
+                                egui::Stroke::new(1.0, crate::theme::role::AUTO_VOLUME),
+                                egui::StrokeKind::Outside,
+                            );
+                        }
+                        if value.changed() {
+                            track.volume = mixer::db_to_gain(db);
+                            changed = true;
+                        }
+                        track_slider_undo(&value, &mut synth_gesture, &mut synth_discrete);
+                        if slider.dragged()
+                            || value.dragged()
+                            || ((slider.is_pointer_button_down_on()
+                                || value.is_pointer_button_down_on())
+                                && ui.input(|i| i.pointer.primary_down()))
+                        {
+                            auto_write_local = Some((
+                                tid,
+                                crate::auto_write::AutoLaneKind::Volume,
+                                track.volume,
+                            ));
+                        }
+                        if changed {
+                            pending_cmds.push(Command::SetTrackVolume {
+                                track_id: tid,
+                                volume: track.volume,
+                            });
+                        }
+                    });
+                    let pan_auto = track.pan_automation.is_active();
+                    let live_pan = pan_auto
+                        .then(|| track.pan_automation.value_at(playhead_tick))
+                        .flatten();
+                    ui.horizontal(|ui| {
+                        theme::caption_fixed(ui, if pan_auto { "Pan (Auto)" } else { "Pan" });
+                        let value_w = theme::VALUE_WIDTH;
+                        ui.spacing_mut().slider_width =
+                            (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x - SLIDER_OVERHANG).max(48.0);
+                        let slider = mixer::pan_slider_live(ui, &mut track.pan, live_pan)
+                            .on_hover_text(if pan_auto {
+                                "Pan is automated (Read) — switch the track's Pan lane to Off to control it here"
+                            } else {
+                                "Track pan · double-click to center"
+                            });
+                        if learn_mode {
+                            let target = daw_core::MidiLearnTarget::TrackPan { track_id: tid };
+                            crate::midi_learn::paint_learn_overlay(
+                                ui,
+                                slider.rect,
+                                learn_target.as_ref() == Some(&target),
+                                learn_badge_pan.as_deref(),
+                            );
+                            if slider.clicked() {
+                                learn_arm_request = Some(target);
+                            }
+                        }
+                        let mut changed = slider.changed();
+                        if slider.double_clicked() {
+                            track.pan = 0.0;
+                            changed = true;
+                        }
+                        track_slider_undo(&slider, &mut synth_gesture, &mut synth_discrete);
+                        let mut percent = track.pan * 100.0;
+                        let value = theme::value_box_sized(
+                            ui,
+                            egui::vec2(value_w, ui.spacing().interact_size.y),
+                            mixer::pan_drag_value(&mut percent),
+                        )
+                            .on_hover_text(if pan_auto {
+                                "Pan is automated (Read) — drag or type L40, C, R25 for the fallback value"
+                            } else {
+                                "Drag or type: L40, C, R25"
+                            });
+                        if pan_auto {
+                            ui.painter().rect_stroke(
+                                value.rect,
+                                2.0,
+                                egui::Stroke::new(1.0, crate::theme::role::AUTO_PAN),
+                                egui::StrokeKind::Outside,
+                            );
+                        }
+                        if value.changed() {
+                            track.pan = (percent / 100.0).clamp(-1.0, 1.0);
+                            changed = true;
+                        }
+                        track_slider_undo(&value, &mut synth_gesture, &mut synth_discrete);
+                        if slider.dragged()
+                            || value.dragged()
+                            || ((slider.is_pointer_button_down_on()
+                                || value.is_pointer_button_down_on())
+                                && ui.input(|i| i.pointer.primary_down()))
+                        {
+                            auto_write_local = Some((
+                                tid,
+                                crate::auto_write::AutoLaneKind::Pan,
+                                track.pan,
+                            ));
+                        }
+                        if changed {
+                            pending_cmds.push(Command::SetTrackPan {
+                                track_id: tid,
+                                pan: track.pan,
+                            });
+                        }
+                    });
+                    });
+                    ui.add_space(2.0);
+                    // Tabs keep the inspector one screen tall: the channel header above
+                    // stays put while Track, Instrument, FX and Sends take turns below.
+                    let mut tabs = vec![(InspectorTab::Track, "Track")];
+                    if track.is_return() || track.is_group() {
+                        if inspector_tab == InspectorTab::Instrument {
+                            inspector_tab = InspectorTab::Track;
+                        }
+                    } else {
+                        tabs.push((InspectorTab::Instrument, "Instrument"));
+                    }
+                    tabs.extend([(InspectorTab::Fx, "FX"), (InspectorTab::Sends, "Sends")]);
+                    ui.horizontal(|ui| {
+                        theme::segmented(ui, "inspector_tab", &mut inspector_tab, &tabs, theme::Size::Small);
+                    });
+                    // The full chain (cards, modulators, note FX) lives in
+                    // Devices; link there from the two tabs that summarize it.
+                    if matches!(inspector_tab, InspectorTab::Instrument | InspectorTab::Fx) {
+                        ui.horizontal(|ui| {
+                            show_in_devices = ui
+                                .add(
+                                    theme::Button::new("Show in Devices")
+                                        .small()
+                                        .kind(theme::Kind::Ghost)
+                                        .tooltip("Open this track's full device chain under the clip editor or in the Devices tab"),
+                                )
+                                .clicked();
+                        });
+                    }
+                    ui.add_space(2.0);
+                    if inspector_tab == InspectorTab::Track {
+                    theme::card(ui, |ui| {
+                    if track.is_return() {
+                        ui.weak("Return track: other tracks feed it through their sends, and its insert effects process the mix.");
+                    } else if track.is_group() {
+                        ui.weak("Group bus: sums the tracks routed into it. Member tracks choose this bus as their output.");
+                    } else {
                     // Hardware routing lives behind a collapsing header so
                     // the inspector stays uncluttered (UX Batch 2.3); it
                     // opens by default only for non-default routing.
@@ -424,7 +747,7 @@ impl DawApp {
                         || track.midi_output_port.is_some()
                         || track.input_source != daw_core::TrackInputSource::Midi;
                     egui::CollapsingHeader::new(io_summary)
-                        .id_salt(("inspector_io_routing", tid))
+                        .id_salt(("inspector_io_routing", generation, tid))
                         .default_open(non_default_io)
                         .show(ui, |ui| {
                     if input_locked { ui.weak("Input routing is locked during recording."); ui.disable(); }
@@ -521,17 +844,10 @@ impl DawApp {
                             midi_routing_changed = true;
                             synth_discrete = true;
                         }
-                        let mut out_channel = i32::from(track.midi_output_channel) + 1;
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut out_channel)
-                                    .range(1..=16)
-                                    .prefix("Ch "),
-                            )
-                            .changed()
-                        {
-                            track.midi_output_channel =
-                                u8::try_from(out_channel - 1).unwrap_or(0).min(15);
+                        let mut out_channel = track.midi_output_channel + 1;
+                        routing_number(ui, &mut out_channel, 16, "Ch ", "");
+                        if out_channel - 1 != track.midi_output_channel {
+                            track.midi_output_channel = out_channel - 1;
                             midi_routing_changed = true;
                             synth_discrete = true;
                         }
@@ -606,174 +922,24 @@ impl DawApp {
                     });
                         });
                     }
-                    ui.add_space(4.0);
-
-                    // Volume and pan, the same as the mixer strip, without leaving Arrange.
-                    let vol_auto = track.volume_automation.is_active();
-                    let live_vol_pos = vol_auto
-                        .then(|| track.volume_automation.value_at(playhead_tick))
-                        .flatten()
-                        .map(mixer::gain_to_fader);
-                    ui.horizontal(|ui| {
-                        theme::caption_fixed(ui, if vol_auto { "Vol (Auto)" } else { "Volume" });
-                        let value_w = theme::VALUE_WIDTH;
-                        ui.spacing_mut().slider_width =
-                            (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x).max(48.0);
-                        let mut position = mixer::gain_to_fader(track.volume);
-                        let slider = mixer::volume_slider_live(ui, &mut position, false, live_vol_pos)
-                            .on_hover_text(if vol_auto {
-                                "Volume is automated (Read) — switch the track's Volume lane to Off to control it here"
-                            } else {
-                                "Track volume · double-click for 0 dB"
-                            });
-                        if learn_mode {
-                            let target = daw_core::MidiLearnTarget::TrackVolume { track_id: tid };
-                            crate::midi_learn::paint_learn_overlay(
-                                ui,
-                                slider.rect,
-                                learn_target.as_ref() == Some(&target),
-                                learn_badge_vol.as_deref(),
-                            );
-                            if slider.clicked() {
-                                learn_arm_request = Some(target);
-                            }
-                        }
-                        let mut changed = false;
-                        if slider.double_clicked() {
-                            track.volume = 1.0;
-                            changed = true;
-                        } else if slider.changed() {
-                            track.volume = mixer::fader_to_gain(position);
-                            changed = true;
-                        }
-                        track_slider_undo(&slider, &mut synth_gesture, &mut synth_discrete);
-                        let mut db = mixer::gain_to_db(track.volume);
-                        let value = theme::value_box_sized(
-                            ui,
-                            egui::vec2(value_w, ui.spacing().interact_size.y),
-                            mixer::db_drag_value(&mut db),
-                        )
-                            .on_hover_text(if vol_auto {
-                                "Volume is automated (Read) — drag or type a fallback dB level"
-                            } else {
-                                "Drag or type a level in dB (\"-inf\" for silence)"
-                            });
-                        if vol_auto {
-                            ui.painter().rect_stroke(
-                                value.rect,
-                                2.0,
-                                egui::Stroke::new(1.0, egui::Color32::from_rgb(255, 196, 96)),
-                                egui::StrokeKind::Outside,
-                            );
-                        }
-                        if value.changed() {
-                            track.volume = mixer::db_to_gain(db);
-                            changed = true;
-                        }
-                        track_slider_undo(&value, &mut synth_gesture, &mut synth_discrete);
-                        if slider.dragged()
-                            || value.dragged()
-                            || ((slider.is_pointer_button_down_on()
-                                || value.is_pointer_button_down_on())
-                                && ui.input(|i| i.pointer.primary_down()))
-                        {
-                            auto_write_local = Some((
-                                tid,
-                                crate::auto_write::AutoLaneKind::Volume,
-                                track.volume,
-                            ));
-                        }
-                        if changed {
-                            pending_cmds.push(Command::SetTrackVolume {
-                                track_id: tid,
-                                volume: track.volume,
-                            });
-                        }
-                    });
-                    let pan_auto = track.pan_automation.is_active();
-                    let live_pan = pan_auto
-                        .then(|| track.pan_automation.value_at(playhead_tick))
-                        .flatten();
-                    ui.horizontal(|ui| {
-                        theme::caption_fixed(ui, if pan_auto { "Pan (Auto)" } else { "Pan" });
-                        let value_w = theme::VALUE_WIDTH;
-                        ui.spacing_mut().slider_width =
-                            (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x).max(48.0);
-                        let slider = mixer::pan_slider_live(ui, &mut track.pan, live_pan)
-                            .on_hover_text(if pan_auto {
-                                "Pan is automated (Read) — switch the track's Pan lane to Off to control it here"
-                            } else {
-                                "Track pan · double-click to center"
-                            });
-                        if learn_mode {
-                            let target = daw_core::MidiLearnTarget::TrackPan { track_id: tid };
-                            crate::midi_learn::paint_learn_overlay(
-                                ui,
-                                slider.rect,
-                                learn_target.as_ref() == Some(&target),
-                                learn_badge_pan.as_deref(),
-                            );
-                            if slider.clicked() {
-                                learn_arm_request = Some(target);
-                            }
-                        }
-                        let mut changed = slider.changed();
-                        if slider.double_clicked() {
-                            track.pan = 0.0;
-                            changed = true;
-                        }
-                        track_slider_undo(&slider, &mut synth_gesture, &mut synth_discrete);
-                        let mut percent = track.pan * 100.0;
-                        let value = theme::value_box_sized(
-                            ui,
-                            egui::vec2(value_w, ui.spacing().interact_size.y),
-                            mixer::pan_drag_value(&mut percent),
-                        )
-                            .on_hover_text(if pan_auto {
-                                "Pan is automated (Read) — drag or type L40, C, R25 for the fallback value"
-                            } else {
-                                "Drag or type: L40, C, R25"
-                            });
-                        if pan_auto {
-                            ui.painter().rect_stroke(
-                                value.rect,
-                                2.0,
-                                egui::Stroke::new(1.0, egui::Color32::from_rgb(120, 214, 255)),
-                                egui::StrokeKind::Outside,
-                            );
-                        }
-                        if value.changed() {
-                            track.pan = (percent / 100.0).clamp(-1.0, 1.0);
-                            changed = true;
-                        }
-                        track_slider_undo(&value, &mut synth_gesture, &mut synth_discrete);
-                        if slider.dragged()
-                            || value.dragged()
-                            || ((slider.is_pointer_button_down_on()
-                                || value.is_pointer_button_down_on())
-                                && ui.input(|i| i.pointer.primary_down()))
-                        {
-                            auto_write_local = Some((
-                                tid,
-                                crate::auto_write::AutoLaneKind::Pan,
-                                track.pan,
-                            ));
-                        }
-                        if changed {
-                            pending_cmds.push(Command::SetTrackPan {
-                                track_id: tid,
-                                pan: track.pan,
-                            });
-                        }
-                    });
                     // Pre-fader utility: input trim, phase invert, stereo width.
+                    // Rarely touched, so it stays folded unless a value differs
+                    // from the default (then it opens to show why the track sounds
+                    // different).
                     let mut utility_changed = false;
+                    let utility_set = track.input_trim_db != 0.0
+                        || track.stereo_width != 1.0
+                        || track.phase_invert;
+                    egui::CollapsingHeader::new("Trim, Width & Polarity")
+                        .id_salt(("inspector_utility", generation, tid))
+                        .default_open(utility_set)
+                        .show(ui, |ui| {
                     // Same shape as Volume and Pan: caption, slider, editable value box.
                     ui.horizontal(|ui| {
                         theme::caption_fixed(ui, "Trim");
                         let value_w = theme::VALUE_WIDTH;
                         ui.spacing_mut().slider_width =
-                            (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x).max(48.0);
+                            (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x - SLIDER_OVERHANG).max(48.0);
                         let mut trim = track.input_trim_db;
                         // `theme::Slider` (not plain egui) so a focused
                         // slider consumes Arrow keys instead of also moving
@@ -808,7 +974,7 @@ impl DawApp {
                         theme::caption_fixed(ui, "Width");
                         let value_w = theme::VALUE_WIDTH;
                         ui.spacing_mut().slider_width =
-                            (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x).max(48.0);
+                            (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x - SLIDER_OVERHANG).max(48.0);
                         let mut width = track.stereo_width;
                         let slider = ui
                             .add(
@@ -864,6 +1030,7 @@ impl DawApp {
                             synth_discrete = true;
                         }
                     });
+                        });
                     if utility_changed {
                         pending_cmds.push(Command::SetTrackUtility {
                             track_id: tid,
@@ -873,14 +1040,19 @@ impl DawApp {
                         });
                     }
                     ui.add_space(6.0);
+                    ui.label(theme::micro_heading("Organise"));
+                    ui.push_id(("track_options", generation, tid), |ui| {
+                        track_edit_options(ui,track,input_locked,&mut synth_gesture,&mut synth_discrete,&mut midi_routing_changed,&mut pending_cmds);
                     });
+                    });
+                    }
                     ui.add_space(2.0);
 
                     let clap_instrument = track
                         .clap_instrument
                         .as_ref()
                         .map(|cfg| if cfg.plugin_name.is_empty() { cfg.plugin_id.clone() } else { cfg.plugin_name.clone() });
-                    if !track.is_return() && !track.is_group() {
+                    if inspector_tab == InspectorTab::Instrument && !track.is_return() && !track.is_group() {
                     theme::card(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(theme::micro_heading("Instrument"));
@@ -1092,6 +1264,7 @@ impl DawApp {
                     ui.add_space(2.0);
                     }
 
+                    if inspector_tab == InspectorTab::Fx {
                     ui.separator();
                     let mut filter_dirty = false;
                     theme::card(ui, |ui| {
@@ -1136,7 +1309,9 @@ impl DawApp {
                         });
                     }
                     });
-                    if !track.is_return()
+                    }
+                    if inspector_tab == InspectorTab::Sends
+                        && !track.is_return()
                         && (!inspector_send_returns.is_empty()
                             || !inspector_outputs.is_empty()
                             || track.hardware_output.is_some()
@@ -1229,6 +1404,7 @@ impl DawApp {
                         });
                         ui.add_space(2.0);
                     }
+                    if inspector_tab == InspectorTab::Sends {
                     theme::card(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(theme::micro_heading("Automation"));
@@ -1248,7 +1424,9 @@ impl DawApp {
                         });
                     });
                     ui.add_space(2.0);
-                    if track.is_return()
+                    }
+                    if inspector_tab == InspectorTab::Sends
+                        && track.is_return()
                         && (!inspector_outputs.is_empty()
                             || track.hardware_output.is_some()
                             || output_pairs > 1)
@@ -1279,6 +1457,10 @@ impl DawApp {
 
                 } else {
                     ui.label("No tracks available.");
+                }
+                self.layout.inspector_tab = inspector_tab;
+                if show_in_devices {
+                    self.show_selected_track_devices();
                 }
                 if let Some((track_id, armed)) = arm_request {
                     set_track_armed(&mut self.project, track_id, armed);
@@ -1333,16 +1515,60 @@ impl DawApp {
                     self.undo.queue_sync(crate::edit::Sync::PLUGINS);
                 }
 
+                if inspector_tab == InspectorTab::Fx || inspector_tid.is_none() {
                 theme::card(ui, |ui| {
                     if self.draw_clap_rack_section(ui, ui_time) {
                         synth_discrete = true;
                     }
                 });
+                }
 
                 *gesture_active |= synth_gesture;
                 *discrete_edited |= synth_discrete;
             });
     }
+}
+
+/// Which part of the track inspector shows below its channel header.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum InspectorTab {
+    /// Routing, input trim, width, polarity and organising.
+    #[default]
+    Track,
+    /// The instrument and its sound (instrument tracks only).
+    Instrument,
+    /// The channel filter and the plug-in effects rack.
+    Fx,
+    /// Sends, output and automation.
+    Sends,
+}
+
+/// A routing edit can reconnect the MIDI path or replace the engine patch.
+/// Show a local draft while dragging, then publish just the release value.
+/// The enclosing widget IDs are scoped to the document and track.
+fn routing_number(
+    ui: &mut egui::Ui,
+    value: &mut u8,
+    max: u8,
+    prefix: &str,
+    suffix: &str,
+) -> egui::Response {
+    let id = ui.next_auto_id().with("routing_draft");
+    let draft = ui.data_mut(|data| data.remove_temp::<u8>(id));
+    let mut shown = draft.unwrap_or(*value);
+    let response = ui.add(
+        egui::DragValue::new(&mut shown)
+            .range(1..=max)
+            .prefix(prefix)
+            .suffix(suffix)
+            .update_while_editing(false),
+    );
+    if response.dragged() {
+        ui.data_mut(|data| data.insert_temp(id, shown));
+    } else if response.enabled() && (response.changed() || response.drag_stopped()) {
+        *value = shown;
+    }
+    response
 }
 
 fn track_edit_options(
@@ -1360,20 +1586,16 @@ fn track_edit_options(
         let path = ui
             .add(
                 egui::TextEdit::singleline(&mut track.folder)
-                    .hint_text("Drums / Room")
+                    .hint_text("Optional, e.g. Drums / Room")
                     .char_limit(96)
                     .desired_width(ui.available_width()),
             )
-            .on_hover_text("Separate nested folders with / and fold them in View > Studio.");
+            .on_hover_text(
+                "Separate nested folders with /. Or right-click a track: Move to Folder.",
+            );
         *synth_gesture |= path.has_focus();
         if path.lost_focus() {
-            track.folder = track
-                .folder
-                .split('/')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("/");
+            track.folder = crate::timeline::normalize_folder(&track.folder);
         }
     });
     if track.accepts_clips() {
@@ -1419,17 +1641,9 @@ fn track_edit_options(
                 if enabled {
                     ui.selectable_value(&mut zone.upper, false, "Lower");
                     ui.selectable_value(&mut zone.upper, true, "Upper");
-                    ui.add(
-                        egui::DragValue::new(&mut zone.members)
-                            .range(1..=15)
-                            .suffix(" members"),
-                    );
-                    ui.add(
-                        egui::DragValue::new(&mut zone.bend_semitones)
-                            .range(1..=96)
-                            .suffix(" st"),
-                    )
-                    .on_hover_text("Pitch bend range per member channel, in semitones");
+                    routing_number(ui, &mut zone.members, 15, "", " members");
+                    routing_number(ui, &mut zone.bend_semitones, 96, "", " st")
+                        .on_hover_text("Pitch bend range per member channel, in semitones");
                 }
             });
         });
@@ -1450,5 +1664,133 @@ fn track_edit_options(
             });
             *synth_discrete = true;
         }
+    }
+}
+#[cfg(test)]
+mod width_tests {
+    use crate::DawApp;
+    use eframe::egui;
+
+    #[test]
+    fn inspector_keeps_its_width_from_frame_to_frame() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.enable_accesskit();
+        let mut app = DawApp::new();
+        let mut widths = Vec::new();
+        for _ in 0..4 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let (mut gesture, mut discrete) = (false, false);
+                    app.show_track_inspector(ui, 0.0, false, &mut gesture, &mut discrete);
+                },
+            );
+            out.textures_delta.clear();
+            let right = out
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .into_iter()
+                .filter_map(|(_, node)| node.bounds().map(|b| b.x1))
+                .fold(0.0_f64, f64::max);
+            widths.push(right);
+        }
+        assert!(
+            widths.windows(2).all(|w| (w[0] - w[1]).abs() < 0.5),
+            "{widths:?}"
+        );
+        assert!(widths[0] < 330.0, "{widths:?}");
+    }
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::InspectorTab;
+    use crate::DawApp;
+    use eframe::egui;
+
+    /// Draws the inspector twice (layout settles on the second pass) and
+    /// returns every text it painted.
+    fn inspector_texts(app: &mut DawApp) -> Vec<String> {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 1600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let (mut gesture, mut discrete) = (false, false);
+                    app.show_track_inspector(ui, 0.0, false, &mut gesture, &mut discrete);
+                },
+            );
+            out.textures_delta.clear();
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+        }
+        texts
+    }
+
+    fn has(texts: &[String], label: &str) -> bool {
+        texts.iter().any(|t| t == label)
+    }
+
+    #[test]
+    fn each_tab_shows_its_own_sections_under_one_channel_header() {
+        let mut app = DawApp::new();
+        app.project = crate::demo::starter_demo();
+        app.selected_track_id = app.project.tracks.first().map(|t| t.id);
+        let expect = [
+            (InspectorTab::Track, "ORGANISE", "Attack"),
+            (InspectorTab::Instrument, "Attack", "ORGANISE"),
+            (InspectorTab::Fx, "FILTER", "Attack"),
+            (InspectorTab::Sends, "AUTOMATION", "FILTER"),
+        ];
+        for (tab, shown, hidden) in expect {
+            app.layout.inspector_tab = tab;
+            let texts = inspector_texts(&mut app);
+            assert!(
+                has(&texts, "Volume") && has(&texts, "Pan"),
+                "{tab:?}: header"
+            );
+            assert!(has(&texts, shown), "{tab:?} should show {shown}: {texts:?}");
+            assert!(!has(&texts, hidden), "{tab:?} should hide {hidden}");
+        }
+    }
+
+    #[test]
+    fn return_tracks_have_no_instrument_tab() {
+        let mut app = DawApp::new();
+        app.project = crate::demo::starter_demo();
+        let reverb = app
+            .project
+            .tracks
+            .iter()
+            .find(|t| t.is_return())
+            .map(|t| t.id);
+        app.selected_track_id = reverb;
+        app.layout.inspector_tab = InspectorTab::Instrument;
+        let texts = inspector_texts(&mut app);
+        assert!(!has(&texts, "Instrument"), "{texts:?}");
+        assert_eq!(app.layout.inspector_tab, InspectorTab::Track);
     }
 }

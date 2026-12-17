@@ -87,32 +87,69 @@ impl Events {
         }
     }
 
+    fn has_ordinary_room(&self) -> bool {
+        self.len < MAX_EVENTS && self.ordinary < MAX_EVENTS - RELEASE_RESERVE
+    }
+
+    fn manual_edit(event: &IsolationEvent) -> bool {
+        event.kind == EVENT_PARAM && event.b != 0
+    }
+
+    // Only scan on overload. Coalesce the same knob first, then prefer a
+    // hand edit to pressure or automation. Do not steal notes or releases.
+    fn edit_victim(&self, id: u32) -> Option<usize> {
+        let items = self.as_slice();
+        items
+            .iter()
+            .rposition(|e| e.kind == EVENT_PARAM && e.a == id)
+            .or_else(|| {
+                items.iter().rposition(|e| {
+                    matches!(
+                        e.kind,
+                        EVENT_CHANNEL_PRESSURE | EVENT_POLY_PRESSURE | EVENT_PARAM_MOD
+                    ) || (e.kind == EVENT_PARAM && e.b == 0)
+                })
+            })
+    }
+
+    /// Check before publishing an edit sequence. No other producer can
+    /// modify the mirror between this check and the following push.
+    pub(crate) fn accepts_param(&self, id: u32, manual: bool) -> bool {
+        !self.reset_only && (self.has_ordinary_room() || manual && self.edit_victim(id).is_some())
+    }
+
     /// Return the number of input events discarded by this insertion.
     pub(crate) fn push(&mut self, event: IsolationEvent) -> u64 {
-        let release = Self::is_release(event.kind);
-        if self.reset_only || (!release && self.ordinary == MAX_EVENTS - RELEASE_RESERVE) {
+        if self.reset_only {
             return 1;
         }
+        let release = Self::is_release(&event);
         let mut discarded = 0;
-        if self.len == MAX_EVENTS {
-            if !release {
+        if self.len == MAX_EVENTS || (!release && !self.has_ordinary_room()) {
+            let victim = if release {
+                let items = self.as_slice();
+                items
+                    .iter()
+                    .rposition(|e| !Self::is_release(e) && !Self::manual_edit(e))
+                    .or_else(|| items.iter().position(Self::manual_edit))
+            } else if Self::manual_edit(&event) {
+                self.edit_victim(event.a)
+            } else {
                 return 1;
-            }
-            if let Some(index) = self
-                .items
-                .iter()
-                .rposition(|event| !Self::is_release(event.kind))
-            {
+            };
+            if let Some(index) = victim {
                 self.items.copy_within(index + 1..self.len, index);
                 self.len -= 1;
                 self.ordinary -= 1;
                 discarded = 1;
-            } else {
+            } else if release {
                 // Replace an unrepresentable release burst with a global reset.
                 let discarded = self.user_count() + 1;
                 self.set_reset();
                 self.reset_only = true;
                 return discarded;
+            } else {
+                return 1;
             }
         }
         let mut index = self.len;
@@ -126,8 +163,16 @@ impl Events {
         discarded
     }
 
-    fn is_release(kind: u32) -> bool {
-        matches!(kind, EVENT_NOTE_OFF | EVENT_CHOKE | EVENT_RESET)
+    fn is_release(event: &IsolationEvent) -> bool {
+        // Applied both in the node mirror and when several callbacks
+        // share a transport quantum. A note-off cannot release a voice
+        // whose earlier pedal-down reached the child but pedal-up did not.
+        match event.kind {
+            EVENT_NOTE_OFF | EVENT_CHOKE | EVENT_RESET => true,
+            EVENT_CC => (event.a == 64 && event.b < 64) || matches!(event.a, 120 | 123),
+            EVENT_PITCH_BEND => event.a == 0,
+            _ => false,
+        }
     }
 
     fn user_count(&self) -> u64 {
@@ -167,6 +212,7 @@ struct Block {
     sequence: u64,
     input: Stereo,
     sidechain: Stereo,
+    sidechain_connected: bool,
     output: Stereo,
     events: Events,
 }
@@ -178,6 +224,7 @@ impl Block {
             sequence: 0,
             input: stereo(quantum),
             sidechain: stereo(quantum),
+            sidechain_connected: false,
             output: stereo(quantum),
             events: Events::new(),
         }
@@ -219,8 +266,8 @@ pub trait HostProcessor: Send + 'static {
         events: &[IsolationEvent],
     );
 
-    /// Sidechain-aware variant; the default ignores the sidechain input
-    /// (silence-filled when the client supplied none).
+    /// Called for quanta with a routed sidechain, including digital silence.
+    /// Without a route the host calls `process` instead.
     #[allow(clippy::too_many_arguments)]
     fn process_sc(
         &mut self,
@@ -339,6 +386,11 @@ pub(crate) fn advance_transport(mut t: TransportEvent, frames: usize, rate: u32)
 }
 
 impl IsolatedClient {
+    // A previous callback may already have filled the current quantum.
+    pub(crate) fn accepts_param(&self, id: u32, manual: bool) -> bool {
+        self.capture.events.accepts_param(id, manual)
+    }
+
     pub(crate) fn worker(&self) -> thread::Thread {
         self.host.thread().clone()
     }
@@ -403,6 +455,7 @@ impl IsolatedClient {
         while start < frames {
             if self.position == 0 {
                 self.begin_quantum();
+                self.capture.sidechain_connected = false;
                 self.capture.transport =
                     transport.map(|t| advance_transport(*t, start, self.sample_rate));
             }
@@ -413,6 +466,9 @@ impl IsolatedClient {
             self.capture.input[1][plane.clone()].copy_from_slice(&input_r[start..end]);
             match sidechain {
                 Some((sc_l, sc_r)) => {
+                    // The CLAP constant mask applies to the entire quantum.
+                    // A routed span makes this port variable, even if silent.
+                    self.capture.sidechain_connected = true;
                     self.capture.sidechain[0][plane.clone()].copy_from_slice(&sc_l[start..end]);
                     self.capture.sidechain[1][plane.clone()].copy_from_slice(&sc_r[start..end]);
                 }
@@ -601,15 +657,25 @@ fn run_host<P: HostProcessor>(
         left.fill(0.0);
         right.fill(0.0);
         processor.set_transport(block.transport);
-        processor.process_sc(
-            &block.input[0],
-            &block.input[1],
-            &block.sidechain[0],
-            &block.sidechain[1],
-            left,
-            right,
-            &block.events.items[..block.events.len],
-        );
+        if block.sidechain_connected {
+            processor.process_sc(
+                &block.input[0],
+                &block.input[1],
+                &block.sidechain[0],
+                &block.sidechain[1],
+                left,
+                right,
+                block.events.as_slice(),
+            );
+        } else {
+            processor.process(
+                &block.input[0],
+                &block.input[1],
+                left,
+                right,
+                block.events.as_slice(),
+            );
+        }
         results.push(block).expect("result capacity");
         shared.host_blocks.fetch_add(1, Ordering::Release);
         #[cfg(test)]

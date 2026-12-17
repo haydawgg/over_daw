@@ -217,6 +217,38 @@ impl DawApp {
             );
             return false;
         }
+        // Parked audio is not part of the project yet. Replacing its
+        // source would let successful adoption delete the new WAV during
+        // cleanup, or overwrite another pending take before its turn.
+        if self.recording.unsaved_takes.iter_mut().any(|take| {
+            take.recovery
+                .as_mut()
+                .is_some_and(|journal| !journal.poll_sealed())
+        }) {
+            self.set_status(
+                "Recording audio is still flushing. Retry when the writer finishes.",
+                true,
+                ui_time,
+            );
+            return false;
+        }
+        let in_use = self.recording.unsaved_takes.iter().any(|take| {
+            let matches = |source: &Path| {
+                daw_core::file_io::paths_refer_to_same_file(path, source).unwrap_or(true)
+            };
+            matches!(&take.source, ParkedSamples::File { path: source, .. } if matches(source))
+                || take.recovery.as_ref().is_some_and(|journal| {
+                    matches(&journal.path) || journal.parts.iter().any(|part| matches(part))
+                })
+        });
+        if in_use {
+            self.set_status(
+                "Choose a different file: this WAV is reserved for a parked recording",
+                true,
+                ui_time,
+            );
+            return false;
+        }
         self.commit_unsaved_take(Some(path), overwrite, ui_time)
     }
 
@@ -287,6 +319,24 @@ impl DawApp {
             ParkedSamples::Memory(samples) => {
                 (std::borrow::Cow::Borrowed(samples.as_slice()), None)
             }
+            ParkedSamples::Pending {
+                tail,
+                expected,
+                offset_ms,
+            } => {
+                let Some(mut samples) = take
+                    .recovery
+                    .as_mut()
+                    .and_then(|j| j.restore_parked(tail, *expected))
+                else {
+                    return Err(Box::new(take));
+                };
+                apply_record_offset(&mut samples, *offset_ms, take.sample_rate);
+                if let Some(limit) = take.max_frames {
+                    samples.truncate(limit.saturating_mul(2));
+                }
+                (std::borrow::Cow::Owned(samples), None)
+            }
             ParkedSamples::File { path, offset_ms } => match read_parked_take(path) {
                 Ok(mut samples) => {
                     if *offset_ms != 0.0 {
@@ -296,8 +346,12 @@ impl DawApp {
                     if let Some(limit) = take.max_frames {
                         samples.truncate(limit.saturating_mul(2));
                     }
-                    // Moving the unedited journal would restore the post-punch tail.
-                    let journal = (*offset_ms == 0.0 && samples.len() == original_len)
+                    // Moving the unedited journal would restore the post-punch
+                    // tail, and moving the first file of a multi-part journal
+                    // would keep only that part: write the samples instead.
+                    let journal = (*offset_ms == 0.0
+                        && samples.len() == original_len
+                        && crate::recording_journal::journal_parts_for(path).len() == 1)
                         .then_some(path.as_path());
                     (std::borrow::Cow::Owned(samples), journal)
                 }
@@ -385,20 +439,100 @@ impl DawApp {
                     if ui.add(Button::new("Save Take As…").small()).clicked() {
                         self.files.picker = Some(crate::project_files::FilePicker::SaveTakeAs);
                     }
-                    if ui.add(Button::danger("Discard").small()).clicked() {
-                        self.discard_unsaved_takes();
-                        self.set_status(
-                            if parked_count == 1 {
-                                "Discarded the unsaved recording".to_owned()
-                            } else {
-                                format!("Discarded {parked_count} unsaved recordings")
-                            },
-                            false,
-                            ui_time,
-                        );
+                    if ui.add(Button::danger("Discard…").small()).clicked() {
+                        self.recording.confirm_discard = true;
                     }
                 });
             });
         ui.add_space(4.0);
+        if self.recording.confirm_discard {
+            self.draw_discard_takes_confirmation(ui.ctx(), parked_count, ui_time);
+        }
     }
+
+    /// Asks before the banner's Discard deletes the parked takes.
+    fn draw_discard_takes_confirmation(
+        &mut self,
+        ctx: &egui::Context,
+        parked_count: usize,
+        ui_time: f64,
+    ) {
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::unique("discard_parked_takes")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(
+                crate::theme::heading(if parked_count == 1 {
+                    "Delete the unsaved recording?".to_owned()
+                } else {
+                    format!("Delete {parked_count} unsaved recordings?")
+                })
+                .size(16.0),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(
+                    "These takes are the only copies of those performances. \
+                     Deleting them can't be undone.",
+                )
+                .color(crate::theme::palette::TEXT_MUTED),
+            );
+            ui.add_space(12.0);
+            crate::theme::footer(ui, |ui| {
+                use crate::theme::Button;
+                if ui.add(Button::danger("Delete")).clicked() {
+                    choice = Some(DiscardChoice::Delete);
+                }
+                if ui.add(Button::primary("Save Take As…")).clicked() {
+                    choice = Some(DiscardChoice::SaveAs);
+                }
+                if ui.add(Button::new("Cancel")).clicked() {
+                    choice = Some(DiscardChoice::Cancel);
+                }
+            });
+        });
+        if self
+            .focus
+            .modal_should_close(&modal, crate::modal_focus::Modal::Files)
+        {
+            choice.get_or_insert(DiscardChoice::Cancel);
+        }
+        if let Some(choice) = choice {
+            self.apply_discard_takes_choice(choice, ui_time);
+        }
+    }
+
+    /// Applies the banner's discard confirmation.
+    pub(crate) fn apply_discard_takes_choice(&mut self, choice: DiscardChoice, ui_time: f64) {
+        self.recording.confirm_discard = false;
+        match choice {
+            DiscardChoice::Delete => {
+                let count = self.recording.unsaved_takes.len();
+                if count == 0 {
+                    return;
+                }
+                self.discard_unsaved_takes();
+                self.set_status(
+                    if count == 1 {
+                        "Deleted the unsaved recording".to_owned()
+                    } else {
+                        format!("Deleted {count} unsaved recordings")
+                    },
+                    false,
+                    ui_time,
+                );
+            }
+            DiscardChoice::SaveAs => {
+                self.files.picker = Some(crate::project_files::FilePicker::SaveTakeAs);
+            }
+            DiscardChoice::Cancel => {}
+        }
+    }
+}
+
+/// The answer to "Delete the unsaved recordings?".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiscardChoice {
+    Delete,
+    SaveAs,
+    Cancel,
 }

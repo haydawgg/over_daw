@@ -19,9 +19,13 @@ impl TrackMixer {
             slot.auto_pan = None;
             slot.auto_sends = [None; MAX_RETURNS];
         }
+        if lanes.is_empty() {
+            return;
+        }
         let paths = self.path_latencies();
+        let mut routing_changed = false;
         let mut sent_index = 0;
-        for lane in lanes {
+        'lanes: for lane in lanes {
             // The fader and both send taps act on the node's output at its
             // `out_time`; its inserts are fed at `arrival` plus the chain in
             // front of them (see `path_latencies`).
@@ -57,6 +61,7 @@ impl TrackMixer {
                         .or_else(|| {
                             let index = slot.sends.iter().position(|send| send.0 == 0)?;
                             slot.sends[index] = (send_auto.return_id, 0.0, false);
+                            routing_changed = true;
                             Some(index)
                         });
                     let Some(send_index) = send_index else {
@@ -72,7 +77,7 @@ impl TrackMixer {
             }
             for param in &lane.params {
                 let Some(sent) = self.param_sent.get_mut(sent_index) else {
-                    return;
+                    break 'lanes;
                 };
                 sent_index += 1;
                 let stage_delay = match param.slot {
@@ -120,6 +125,10 @@ impl TrackMixer {
                 };
             }
         }
+        if routing_changed {
+            // A send edge appeared: the cached routing plan is out of date.
+            self.plan.invalidate();
+        }
     }
 
     /// Applies master insert automation, aligning each effect lane to the
@@ -129,6 +138,9 @@ impl TrackMixer {
         params: &[daw_core::ParamAutomation],
         tick_delayed_by: impl Fn(u64) -> u64,
     ) {
+        if params.is_empty() {
+            return;
+        }
         let total_latency = self.total_latency();
         // Master lanes use a reserved tail of `param_sent`, so track lanes
         // and master lanes can never collide.

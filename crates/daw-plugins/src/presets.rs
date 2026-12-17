@@ -1,6 +1,8 @@
 //! Factory presets for the built-in plug-ins: curated parameter override
 //! lists, applied through [`crate::preset_state`] as ordinary state blobs.
 
+use crate::host_api::delay;
+
 /// One factory preset: parameter overrides by ID (values are clamped to
 /// each parameter's range when the state blob is built).
 pub struct FactoryPreset {
@@ -194,7 +196,7 @@ pub const FACTORY_PRESETS: &[FactoryPreset] = &[
         name: "Ambient Plate",
         params: &[(0, 0.65), (1, 0.2), (2, 35.0), (3, 0.9), (4, 0.55)],
     },
-    // Delay: Time 0, Feedback 1, Ping-pong 2, Tone 3, Mix 4.
+    // Delay: independent free-time and tempo-sync settings.
     FactoryPreset {
         plugin_id: DELAY,
         name: "Slapback",
@@ -203,7 +205,24 @@ pub const FACTORY_PRESETS: &[FactoryPreset] = &[
     FactoryPreset {
         plugin_id: DELAY,
         name: "Dotted Eighth",
-        params: &[(0, 500.0), (1, 0.45), (3, 4500.0), (4, 0.35)],
+        params: &[
+            (delay::SYNC, delay::DOTTED_EIGHTH as f64),
+            (delay::FEEDBACK, 0.45),
+            (delay::TONE, 4500.0),
+            (delay::MIX, 0.35),
+        ],
+    },
+    FactoryPreset {
+        plugin_id: DELAY,
+        name: "Ducked Lead",
+        params: &[
+            (delay::SYNC, delay::DOTTED_EIGHTH as f64),
+            (delay::FEEDBACK, 0.52),
+            (delay::PING_PONG, 0.8),
+            (delay::TONE, 4800.0),
+            (delay::MIX, 0.4),
+            (delay::DUCK, 0.8),
+        ],
     },
     FactoryPreset {
         plugin_id: DELAY,

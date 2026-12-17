@@ -3,7 +3,7 @@
 
 use core::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub use cpal::HostId;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -280,6 +280,9 @@ pub struct AudioHost {
     /// Most recent stream error reported by the driver (the callback
     /// that increments `error_count`), for surfacing disconnects.
     pub last_error: Arc<std::sync::Mutex<Option<String>>>,
+    /// Set once the engine panicked inside the audio callback. The stream
+    /// then outputs silence until it is rebuilt (restart the audio device).
+    pub engine_panicked: Arc<AtomicBool>,
     /// Buffer size actually requested from the driver, when the user picked one.
     pub requested_buffer_size: Option<u32>,
     /// Why a requested rate/buffer fell back, when it did.
@@ -339,6 +342,14 @@ impl AudioHost {
         let playback_delay_us = Arc::new(AtomicU64::new(0));
         let stream_last_error: Arc<std::sync::Mutex<Option<String>>> =
             Arc::new(std::sync::Mutex::new(None));
+        let engine_panicked = Arc::new(AtomicBool::new(false));
+        let shared = StreamShared {
+            error_count: Arc::clone(&error_count),
+            xruns: Arc::clone(&xruns),
+            playback_delay_us: Arc::clone(&playback_delay_us),
+            last_error: Arc::clone(&stream_last_error),
+            engine_panicked: Arc::clone(&engine_panicked),
+        };
         let build_once = |config: StreamConfig,
                           sample_format: SampleFormat,
                           sample_rate: u32|
@@ -351,78 +362,18 @@ impl AudioHost {
             // especially on Windows' small default main-thread stack.
             let engine = Box::new(engine);
             let stream = match sample_format {
-                SampleFormat::F32 => build_stream::<f32>(
-                    &device,
-                    config,
-                    engine,
-                    Arc::clone(&error_count),
-                    Arc::clone(&xruns),
-                    Arc::clone(&playback_delay_us),
-                    Arc::clone(&stream_last_error),
-                )?,
-                SampleFormat::I16 => build_stream::<i16>(
-                    &device,
-                    config,
-                    engine,
-                    Arc::clone(&error_count),
-                    Arc::clone(&xruns),
-                    Arc::clone(&playback_delay_us),
-                    Arc::clone(&stream_last_error),
-                )?,
-                SampleFormat::U16 => build_stream::<u16>(
-                    &device,
-                    config,
-                    engine,
-                    Arc::clone(&error_count),
-                    Arc::clone(&xruns),
-                    Arc::clone(&playback_delay_us),
-                    Arc::clone(&stream_last_error),
-                )?,
-                SampleFormat::I32 => build_stream::<i32>(
-                    &device,
-                    config,
-                    engine,
-                    Arc::clone(&error_count),
-                    Arc::clone(&xruns),
-                    Arc::clone(&playback_delay_us),
-                    Arc::clone(&stream_last_error),
-                )?,
-                SampleFormat::I24 => build_stream::<cpal::I24>(
-                    &device,
-                    config,
-                    engine,
-                    Arc::clone(&error_count),
-                    Arc::clone(&xruns),
-                    Arc::clone(&playback_delay_us),
-                    Arc::clone(&stream_last_error),
-                )?,
-                SampleFormat::U24 => build_stream::<cpal::U24>(
-                    &device,
-                    config,
-                    engine,
-                    Arc::clone(&error_count),
-                    Arc::clone(&xruns),
-                    Arc::clone(&playback_delay_us),
-                    Arc::clone(&stream_last_error),
-                )?,
-                SampleFormat::U32 => build_stream::<u32>(
-                    &device,
-                    config,
-                    engine,
-                    Arc::clone(&error_count),
-                    Arc::clone(&xruns),
-                    Arc::clone(&playback_delay_us),
-                    Arc::clone(&stream_last_error),
-                )?,
-                SampleFormat::F64 => build_stream::<f64>(
-                    &device,
-                    config,
-                    engine,
-                    Arc::clone(&error_count),
-                    Arc::clone(&xruns),
-                    Arc::clone(&playback_delay_us),
-                    Arc::clone(&stream_last_error),
-                )?,
+                SampleFormat::F32 => build_stream::<f32>(&device, config, engine, shared.clone())?,
+                SampleFormat::I16 => build_stream::<i16>(&device, config, engine, shared.clone())?,
+                SampleFormat::U16 => build_stream::<u16>(&device, config, engine, shared.clone())?,
+                SampleFormat::I32 => build_stream::<i32>(&device, config, engine, shared.clone())?,
+                SampleFormat::I24 => {
+                    build_stream::<cpal::I24>(&device, config, engine, shared.clone())?
+                }
+                SampleFormat::U24 => {
+                    build_stream::<cpal::U24>(&device, config, engine, shared.clone())?
+                }
+                SampleFormat::U32 => build_stream::<u32>(&device, config, engine, shared.clone())?,
+                SampleFormat::F64 => build_stream::<f64>(&device, config, engine, shared.clone())?,
                 other => return Err(AudioHostError::UnsupportedSampleFormat(other)),
             };
             stream
@@ -510,6 +461,7 @@ impl AudioHost {
                 xruns,
                 playback_delay_us,
                 last_error: stream_last_error,
+                engine_panicked,
                 requested_buffer_size: effective_buffer_size,
                 fallback_note: (!fallback_notes.is_empty()).then(|| fallback_notes.join(" ")),
                 channel_fallback,
@@ -523,6 +475,13 @@ impl AudioHost {
     #[must_use]
     pub fn last_stream_error(&self) -> Option<String> {
         self.last_error.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    /// Whether the engine panicked in the audio callback and the stream is
+    /// now silent until the device is restarted.
+    #[must_use]
+    pub fn engine_panicked(&self) -> bool {
+        self.engine_panicked.load(Ordering::Acquire)
     }
 }
 
@@ -689,19 +648,71 @@ fn narrow_supported_config(
         .or_else(|| device.default_output_config().ok())
 }
 
-fn build_stream<T>(
-    device: &cpal::Device,
-    config: StreamConfig,
-    mut engine: Box<AudioEngine>,
+/// Atomics shared between the stream callbacks and [`AudioHost`].
+#[derive(Clone)]
+struct StreamShared {
     error_count: Arc<AtomicU64>,
     xruns: Arc<AtomicU64>,
     playback_delay_us: Arc<AtomicU64>,
     last_error: Arc<std::sync::Mutex<Option<String>>>,
+    engine_panicked: Arc<AtomicBool>,
+}
+
+/// Status text published when the engine panics inside the callback.
+pub const ENGINE_PANIC_MESSAGE: &str =
+    "the audio engine stopped after an internal error; restart the audio device";
+
+/// Runs one output callback with a panic guard.
+///
+/// A panic must never unwind out of the driver callback: on CoreAudio and
+/// ASIO the callback is entered from C, so unwinding aborts the whole app
+/// (losing unsaved work), and on ALSA it silently kills the audio thread.
+/// After the first panic `render` is never called again and the stream
+/// outputs `silence` until it is rebuilt. Returns `true` only for the call
+/// that caught the panic, so the caller can report it once.
+fn render_guarded<T: Copy>(
+    output: &mut [T],
+    silence: T,
+    panicked: &AtomicBool,
+    render: impl FnOnce(&mut [T]),
+) -> bool {
+    if panicked.load(Ordering::Relaxed) {
+        output.fill(silence);
+        return false;
+    }
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render(&mut *output)));
+    match caught {
+        Ok(()) => false,
+        Err(payload) => {
+            output.fill(silence);
+            panicked.store(true, Ordering::Release);
+            // Dropping the payload frees it on this thread; this happens at
+            // most once per stream, which beats aborting the process.
+            drop(payload);
+            true
+        }
+    }
+}
+
+fn build_stream<T>(
+    device: &cpal::Device,
+    config: StreamConfig,
+    mut engine: Box<AudioEngine>,
+    shared: StreamShared,
 ) -> Result<cpal::Stream, AudioHostError>
 where
     T: SizedSample + FromSample<f32>,
 {
     let channels = config.channels as usize;
+    let StreamShared {
+        error_count,
+        xruns,
+        playback_delay_us,
+        last_error,
+        engine_panicked,
+    } = shared;
+    let data_error_count = Arc::clone(&error_count);
+    let data_last_error = Arc::clone(&last_error);
     device
         .build_output_stream(
             config,
@@ -709,16 +720,29 @@ where
                 let timestamp = info.timestamp();
                 let delay = timestamp.playback.duration_since(timestamp.callback);
                 playback_delay_us.store(delay.as_micros() as u64, Ordering::Relaxed);
-                engine.render_interleaved_with(data, channels, T::from_sample);
+                let newly_panicked =
+                    render_guarded(data, T::EQUILIBRIUM, &engine_panicked, |out| {
+                        engine.render_interleaved_with(out, channels, T::from_sample);
+                    });
+                if newly_panicked {
+                    // Never block the audio thread on the UI: skip the text
+                    // if the UI happens to hold the lock; the counter and
+                    // `engine_panicked` still report it.
+                    if let Ok(mut slot) = data_last_error.try_lock() {
+                        *slot = Some(ENGINE_PANIC_MESSAGE.to_owned());
+                    }
+                    data_error_count.fetch_add(1, Ordering::Relaxed);
+                }
             },
             move |err| {
                 if err.kind() == cpal::ErrorKind::Xrun {
                     xruns.fetch_add(1, Ordering::Relaxed);
                 }
                 error_count.fetch_add(1, Ordering::Relaxed);
-                // Best-effort decode of the error text for the UI; a
-                // poisoned lock must never panic on this callback.
-                if let Ok(mut slot) = last_error.lock() {
+                // Best-effort decode of the error text for the UI. Some
+                // backends (ALSA) call this on the audio thread, so never
+                // wait for the lock, and a poisoned lock must never panic.
+                if let Ok(mut slot) = last_error.try_lock() {
                     *slot = Some(err.to_string());
                 }
             },
@@ -730,6 +754,47 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cpal::Sample as _;
+
+    #[test]
+    fn a_panicking_render_outputs_silence_and_is_never_called_again() {
+        let panicked = AtomicBool::new(false);
+        let mut out = [0.5_f32; 8];
+        let caught = render_guarded(&mut out, 0.0, &panicked, |buf| {
+            buf[0] = 1.0;
+            panic!("simulated engine panic");
+        });
+        assert!(caught, "the first panic is reported");
+        assert!(panicked.load(Ordering::Acquire));
+        assert_eq!(out, [0.0; 8], "partial output is replaced by silence");
+
+        let mut calls = 0;
+        let mut next = [0.5_f32; 8];
+        let caught_again = render_guarded(&mut next, 0.0, &panicked, |_| calls += 1);
+        assert!(!caught_again, "the panic is reported only once");
+        assert_eq!(calls, 0, "a panicked engine is never rendered again");
+        assert_eq!(next, [0.0; 8]);
+    }
+
+    #[test]
+    fn a_healthy_render_is_untouched_and_uses_the_format_silence() {
+        let panicked = AtomicBool::new(false);
+        let mut out = [0_u16; 4];
+        assert!(!render_guarded(
+            &mut out,
+            u16::EQUILIBRIUM,
+            &panicked,
+            |buf| {
+                buf.fill(7);
+            }
+        ));
+        assert_eq!(out, [7; 4]);
+        assert!(!panicked.load(Ordering::Acquire));
+
+        panicked.store(true, Ordering::Release);
+        render_guarded(&mut out, u16::EQUILIBRIUM, &panicked, |_| {});
+        assert_eq!(out, [u16::EQUILIBRIUM; 4], "unsigned silence is mid-scale");
+    }
 
     #[test]
     fn stereo_beats_mono_even_with_a_preferred_sample_format() {

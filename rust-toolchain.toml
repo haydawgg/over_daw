@@ -1,0 +1,6 @@
+# Pin the toolchain so a new stable release (new clippy lints with
+# `-D warnings`, newly stabilized APIs) never changes what CI checks.
+# Bump this deliberately, together with `rust-version` in Cargo.toml.
+[toolchain]
+channel = "1.100"
+components = ["rustfmt", "clippy"]

@@ -82,7 +82,7 @@ pub(super) fn inspect_plugin_capabilities(
             });
         };
         let count = ext.count(&handle, input);
-        if count > 64 {
+        if count > MAX_AUDIO_PORTS as u32 {
             return Err(ClapHostError::InvalidInput(
                 "Too many CLAP audio ports".into(),
             ));

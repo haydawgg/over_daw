@@ -19,6 +19,13 @@ impl DawApp {
                 self.engine_track_ids.push(track_id);
             }
             Command::RemoveTrack { track_id } => self.engine_track_ids.retain(|&id| id != track_id),
+            // All auditions share one preview voice. A replacement must not
+            // be stopped later by closing the take comparison.
+            Command::PreviewAudio(ref packet) => {
+                self.studio.take_preview = None;
+                self.samples.previewing = None;
+                self.audio.preview_voice = packet.as_ref().map(Arc::downgrade).unwrap_or_default();
+            }
             _ => {}
         }
         // While a take records or finalizes, loop/tempo commands carry the
@@ -98,6 +105,9 @@ impl DawApp {
     }
 
     pub(crate) fn sync_project_to_engine(&mut self, stop_and_rewind: bool, ui_time: Option<f64>) {
+        // Undo can rewind the UID allocator. Forget removed targets before
+        // a new edit can reuse the old track and device IDs.
+        self.media_loader.retain_sample_targets(&self.project);
         if self.playback_blocked_over_budget() {
             // Safe mode: empty the engine so nothing stale plays under a
             // project that must not be prepared, and stop the transport.
@@ -254,13 +264,14 @@ impl DawApp {
 
             let mut retired = 0_u64;
             while let Ok(garbage) = ch.garbage_rx.pop() {
-                // A retired preview buffer means that audition ended on the
-                // engine side; clear the browser marker unless a newer
-                // preview is already pending.
-                if matches!(garbage, daw_core::Garbage::PreviewAudio(_))
-                    && self.samples.preview_pending.is_none()
+                // Replaced packets retire asynchronously. Never clear a
+                // newer take or browser audition when the old one returns.
+                if let Garbage::PreviewAudio(ref packet) = garbage
+                    && self.audio.preview_voice.ptr_eq(&Arc::downgrade(packet))
                 {
                     self.samples.previewing = None;
+                    self.studio.take_preview = None;
+                    self.audio.preview_voice = Default::default();
                 }
                 drop(garbage);
                 retired += 1;
@@ -280,6 +291,11 @@ impl DawApp {
         self.status_bar.update_engine_load(&snap, dt_secs);
         self.transport
             .sync_from_telemetry(&snap, &mut self.project.transport);
+        let project = &self.project;
+        self.transport
+            .update_display_clock(&project.transport, self.last_ui_time, || {
+                project.tempo_map()
+            });
         let newly_capped = snap.latency_capped
             && !self
                 .latest_telemetry

@@ -6,7 +6,7 @@ use crate::{
     project_files::FilePicker,
     theme::{self, palette, role},
 };
-use egui::{Color32, RichText, Ui, vec2};
+use egui::{RichText, Ui, vec2};
 use serde::Serialize;
 use std::sync::atomic::Ordering;
 
@@ -499,7 +499,11 @@ impl Report {
                 }
                 if let Some(pos) = response.hover_pos() {
                     let i = (((pos.x - rect.left()) / dx) as usize).min(n - 1);
-                    painter.vline(pos.x, rect.y_range(), (1., Color32::WHITE));
+                    painter.vline(
+                        pos.x,
+                        rect.y_range(),
+                        (1., crate::theme::palette::HIGHLIGHT),
+                    );
                     let number = self.callbacks.saturating_sub((n - i - 1) as u64);
                     response
                         .on_hover_text(format!("Buffer {number}  ·  {} µs", self.callback_us[i]));

@@ -84,32 +84,23 @@ impl TimelineView {
             if ruler_resp.hovered() || ruler_resp.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
+            let snap = self.snap;
             let ruler_tick_at = |x: f32| {
                 meter
-                    .snap(
-                        ((x - ruler_origin_x).max(0.0) / px_per_tick) as u64,
-                        self.snap,
-                    )
+                    .snap(((x - ruler_origin_x).max(0.0) / px_per_tick) as u64, snap)
                     .min(canvas_ticks)
             };
             // Marker flags along the ruler's bottom edge.
-            let marker_font = egui::FontId::proportional(10.5);
             let marker_flags: Vec<(u64, egui::Rect)> = project
                 .markers
                 .iter()
                 .map(|m| {
                     let x = ruler_origin_x + m.tick as f32 * px_per_tick;
-                    let w = ui
-                        .painter()
-                        .layout_no_wrap(m.name.clone(), marker_font.clone(), egui::Color32::WHITE)
-                        .size()
-                        .x
-                        + 10.0;
                     (
                         m.id,
                         egui::Rect::from_min_size(
-                            egui::pos2(x, ruler_viewport_rect.bottom() - 13.0),
-                            egui::vec2(w.min(160.0), 12.0),
+                            egui::pos2(x, ruler_viewport_rect.bottom() - 7.0),
+                            egui::vec2(10.0, 7.0),
                         ),
                     )
                 })
@@ -158,35 +149,101 @@ impl TimelineView {
                     out.discrete_edited = true;
                     ui.close();
                 }
+                ui.separator();
+                for (edge, label) in [
+                    (crate::punch::Edge::In, "Set Punch In Here"),
+                    (crate::punch::Edge::Out, "Set Punch Out Here"),
+                ] {
+                    if ui
+                        .add_enabled(!frame.section_time_locked, egui::Button::new(label))
+                        .on_disabled_hover_text(crate::punch::LOCKED)
+                        .clicked()
+                    {
+                        match crate::punch::at(project.transport.punch_region, edge, tick, meter) {
+                            Ok(next) => punch::commit(project, out, next, meter),
+                            Err(reason) => out.status = Some(reason.to_owned()),
+                        }
+                        ui.close();
+                    }
+                }
                 let loop_region = project.transport.loop_region;
                 if loop_region.enabled && loop_region.is_valid() {
                     ui.separator();
                     for (id, section) in section_commands() {
                         let label = id.menu_label();
-                        if ui.button(label).clicked() {
+                        if sections::menu_entry(ui, !frame.section_time_locked, label, "")
+                            .on_disabled_hover_text(sections::LOCK_HINT)
+                            .clicked()
+                        {
                             actions.push(section);
                             ui.close();
                         }
                     }
                 }
             });
+            let punch_modifiers =
+                ui.input(|i| i.modifiers.command && i.modifiers.shift && !i.modifiers.alt);
+            let punch_range = project.transport.punch_region;
+            let punch_layout = punch::Layout {
+                rect: ruler_viewport_rect,
+                origin: ruler_origin_x,
+                px_per_tick,
+            };
+            let punch_edge = |pos| punch_layout.hit(punch_range, pos);
             let press_marker = ui
                 .input(|i| i.pointer.press_origin())
                 .and_then(marker_at)
                 .filter(|_| !ui.input(|i| i.modifiers.shift));
-            if ruler_resp.drag_started()
+            if frame.section_time_locked
+                && matches!(
+                    self.drag,
+                    TimelineDrag::LoopNew { .. } | TimelineDrag::LoopEdge { .. }
+                )
+            {
+                self.drag = TimelineDrag::None;
+            }
+            if (frame.section_time_locked || ui.input(|i| i.key_pressed(egui::Key::Escape)))
+                && self.cancel_punch_drag()
+            {
+                out.status = Some(
+                    if frame.section_time_locked {
+                        crate::punch::LOCKED
+                    } else {
+                        "Punch edit cancelled"
+                    }
+                    .to_owned(),
+                );
+            }
+            let punch_hit = ui.input(|i| i.pointer.press_origin()).and_then(punch_edge);
+            if ruler_resp.drag_started() && (punch_modifiers || punch_hit.is_some()) {
+                if frame.section_time_locked {
+                    out.status = Some(crate::punch::LOCKED.to_owned());
+                } else if let Some(pos) = ui.input(|i| i.pointer.press_origin()) {
+                    self.drag = if punch_modifiers {
+                        TimelineDrag::PunchNew {
+                            anchor: ruler_tick_at(pos.x),
+                        }
+                    } else {
+                        TimelineDrag::PunchEdge(punch_hit.expect("punch handle hit"))
+                    };
+                    *editor_focus = EditorFocus::Timeline;
+                }
+            } else if ruler_resp.drag_started()
                 && let Some(id) = press_marker
             {
                 self.drag = TimelineDrag::Marker { id };
                 *editor_focus = EditorFocus::Timeline;
-            } else if ruler_resp.drag_started() && ui.input(|i| i.modifiers.shift) {
+            } else if ruler_resp.drag_started()
+                && !frame.section_time_locked
+                && ui.input(|i| i.modifiers.shift)
+            {
                 if let Some(pos) = ui.input(|input| input.pointer.press_origin()) {
                     self.drag = TimelineDrag::LoopNew {
                         anchor: ruler_tick_at(pos.x),
                     };
                 }
                 *editor_focus = EditorFocus::Timeline;
-            } else if ruler_resp.drag_started() {
+            } else if ruler_resp.drag_started() && !frame.section_time_locked {
                 self.drag = ui
                     .input(|input| input.pointer.press_origin())
                     .and_then(|pos| {
@@ -285,6 +342,34 @@ impl TimelineView {
                     out.gesture_active = true;
                 }
             }
+            let punch_preview = ui
+                .input(|i| i.pointer.interact_pos())
+                .and_then(|pos| punch::preview(self.drag, punch_range, ruler_tick_at(pos.x)));
+            let next_punch = punch_preview.and_then(Result::ok);
+            if let Some(preview) = punch_preview {
+                match preview {
+                    Ok(next) => {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        if release {
+                            punch::commit(project, out, next, meter);
+                        }
+                    }
+                    Err(reason) => {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                        if release {
+                            out.status = Some(reason.to_owned());
+                        }
+                    }
+                }
+            } else if !frame.section_time_locked
+                && ruler_resp.hovered()
+                && ui
+                    .input(|i| i.pointer.hover_pos())
+                    .and_then(punch_edge)
+                    .is_some()
+            {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
             let clicked_marker = ruler_resp
                 .interact_pointer_pos()
                 .filter(|_| ruler_resp.clicked() || ruler_resp.double_clicked())
@@ -292,6 +377,8 @@ impl TimelineView {
             if (ruler_resp.clicked()
                 || (ruler_resp.dragged() && self.drag == TimelineDrag::ScrubbingRuler))
                 && let Some(pos) = ruler_resp.interact_pointer_pos()
+                && !punch_modifiers
+                && punch_edge(pos).is_none()
             {
                 *editor_focus = EditorFocus::Timeline;
                 let tick = (((pos.x - ruler_origin_x).max(0.0) / px_per_tick).round() as u64)
@@ -317,11 +404,7 @@ impl TimelineView {
             }
 
             let rp = ui.painter_at(ruler_viewport_rect);
-            rp.rect_filled(
-                ruler_viewport_rect,
-                0.0,
-                egui::Color32::from_rgb(24, 28, 36),
-            );
+            rp.rect_filled(ruler_viewport_rect, 0.0, theme::palette::SUNKEN);
             if ruler_resp.has_focus() {
                 rp.rect_stroke(
                     ruler_viewport_rect,
@@ -335,56 +418,41 @@ impl TimelineView {
             if loop_region.enabled && loop_region.is_valid() {
                 let lx0 = ruler_origin_x + (loop_region.start_tick as f32) * px_per_tick;
                 let lx1 = ruler_origin_x + (loop_region.end_tick as f32) * px_per_tick;
-                let bracket = egui::Rect::from_min_max(
+                // A thin band along the top with short end brackets, so bar
+                // numbers and the playhead stay readable inside the loop.
+                let band = egui::Rect::from_min_max(
                     egui::pos2(lx0, ruler_viewport_rect.top()),
-                    egui::pos2(lx1, ruler_viewport_rect.bottom()),
+                    egui::pos2(lx1, ruler_viewport_rect.top() + theme::LOOP_BAND_H),
                 );
-                rp.rect_filled(
-                    bracket,
-                    0.0,
-                    egui::Color32::from_rgba_unmultiplied(250, 194, 72, 42),
-                );
-                rp.line_segment(
-                    [
-                        egui::pos2(lx0, ruler_viewport_rect.top() + 1.0),
-                        egui::pos2(lx1, ruler_viewport_rect.top() + 1.0),
-                    ],
-                    egui::Stroke::new(3.0, egui::Color32::from_rgb(250, 194, 72)),
-                );
+                rp.rect_filled(band, 0.0, theme::role::LOOP.gamma_multiply(0.85));
                 for x in [lx0, lx1] {
                     rp.vline(
                         x,
-                        ruler_viewport_rect.y_range(),
+                        ruler_viewport_rect.top()
+                            ..=ruler_viewport_rect.top() + theme::LOOP_BRACKET_H,
                         egui::Stroke::new(2.0, theme::role::LOOP),
                     );
                 }
             }
 
-            let punch = project.transport.punch_region;
-            if (punch.punch_in || punch.punch_out) && punch.is_valid() {
-                let px0 = ruler_origin_x + (punch.start_tick as f32) * px_per_tick;
-                let px1 = ruler_origin_x + (punch.end_tick as f32) * px_per_tick;
-                let bar = egui::Rect::from_min_max(
-                    egui::pos2(px0, ruler_viewport_rect.bottom() - 5.0),
-                    egui::pos2(px1, ruler_viewport_rect.bottom() - 1.0),
+            // The Range tool's span, along the ruler's bottom edge.
+            if let Some(range) = self.active_range() {
+                let band = egui::Rect::from_min_max(
+                    egui::pos2(
+                        ruler_origin_x + range.start as f32 * px_per_tick,
+                        ruler_viewport_rect.bottom() - 4.0,
+                    ),
+                    egui::pos2(
+                        ruler_origin_x + range.end as f32 * px_per_tick,
+                        ruler_viewport_rect.bottom(),
+                    ),
                 );
-                rp.rect_filled(bar, 1.0, theme::role::RECORD.gamma_multiply(0.85));
-                for x in [px0, px1] {
-                    rp.vline(
-                        x,
-                        (ruler_viewport_rect.bottom() - 8.0)..=ruler_viewport_rect.bottom(),
-                        egui::Stroke::new(2.0, theme::role::RECORD),
-                    );
-                }
+                rp.rect_filled(band, 0.0, theme::role::ACCENT);
             }
 
             if let Some((x0, x1)) = loop_new_preview {
                 let band = egui::Rect::from_x_y_ranges(x0..=x1, ruler_viewport_rect.y_range());
-                rp.rect_filled(
-                    band,
-                    0.0,
-                    egui::Color32::from_rgba_unmultiplied(250, 194, 72, 60),
-                );
+                rp.rect_filled(band, 0.0, theme::alpha(theme::role::LOOP, 60));
                 for x in [x0, x1] {
                     rp.vline(
                         x,
@@ -416,9 +484,9 @@ impl TimelineView {
                     egui::Stroke::new(
                         if is_bar { 1.5 } else { 1.0 },
                         if is_bar {
-                            egui::Color32::from_rgb(108, 122, 144)
+                            theme::grid::RULER_BAR
                         } else {
-                            egui::Color32::from_rgb(56, 64, 78)
+                            theme::grid::RULER_BEAT
                         },
                     ),
                 );
@@ -430,16 +498,12 @@ impl TimelineView {
                         egui::Align2::LEFT_TOP,
                         format!("{bar_num}"),
                         egui::FontId::monospace(11.0),
-                        egui::Color32::from_rgb(192, 204, 220),
+                        theme::grid::RULER_TEXT,
                     );
                 }
             }
 
-            let mut marker_rename_rect = None;
-            for (id, flag) in &marker_flags {
-                let Some(marker) = project.markers.iter().find(|m| m.id == *id) else {
-                    continue;
-                };
+            for (_, flag) in &marker_flags {
                 let x = flag.left();
                 rp.vline(
                     x,
@@ -456,23 +520,12 @@ impl TimelineView {
                     },
                     MARKER_COLOR,
                 );
-                rp.with_clip_rect(flag.intersect(ruler_viewport_rect)).text(
-                    egui::pos2(x + 4.0, flag.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    &marker.name,
-                    marker_font.clone(),
-                    egui::Color32::from_rgb(28, 22, 20),
-                );
                 ui.painter().with_clip_rect(lanes_viewport).vline(
                     x,
                     lanes_viewport.y_range(),
                     egui::Stroke::new(1.0, MARKER_COLOR.gamma_multiply(0.35)),
                 );
-                if self.marker_renaming.as_ref().is_some_and(|r| r.0 == *id) {
-                    marker_rename_rect = Some(*flag);
-                }
             }
-            self.show_marker_rename(ui, project, marker_rename_rect, out);
 
             tempo_lane::ruler_marks(
                 &rp,
@@ -480,6 +533,13 @@ impl TimelineView {
                 ruler_origin_x,
                 px_per_tick,
                 &project.tempo_points,
+            );
+            punch_layout.paint(
+                &rp,
+                ui.painter().with_clip_rect(lanes_viewport),
+                lanes_viewport,
+                next_punch.unwrap_or(project.transport.punch_region),
+                next_punch.is_some() && !release,
             );
             let ruler_playhead_x = ruler_origin_x + (playhead_tick as f32) * px_per_tick;
             if ruler_playhead_x >= ruler_viewport_rect.left()
@@ -490,7 +550,7 @@ impl TimelineView {
                         egui::pos2(ruler_playhead_x, ruler_viewport_rect.top()),
                         egui::pos2(ruler_playhead_x, ruler_viewport_rect.bottom()),
                     ],
-                    egui::Stroke::new(2.0, egui::Color32::from_rgb(110, 232, 255)),
+                    egui::Stroke::new(2.0, theme::role::PLAYHEAD_LINE),
                 );
             }
         }

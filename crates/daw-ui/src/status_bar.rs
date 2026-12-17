@@ -98,6 +98,7 @@ impl DawApp {
 
     /// Status-pill state: `(message, allow_undo)`. Errors win over info
     /// and never offer Undo.
+    #[cfg(test)]
     pub(super) fn toast_state(&self) -> (Option<String>, bool) {
         if let Some(error) = self.status_bar.errors.last() {
             return (Some(error.clone()), false);
@@ -125,6 +126,11 @@ impl DawApp {
             )
             .show(ui, |ui| {
                 use theme::{palette, role};
+                // A soloed track is named here, in the status bar's fixed row, so the
+                // reason for silence is always on screen and showing it never moves
+                // the button that caused it.
+                let solo_label = solo_summary(&self.project);
+                let solo_reserve = if solo_label.is_some() { 150.0 } else { 0.0 };
                 ui.horizontal_centered(|ui| {
                     // Messages live in the status bar so they never cover the editor or mixer.
                     let message = self
@@ -154,7 +160,8 @@ impl DawApp {
                                 // overlapping it. Set on the frame's child ui so
                                 // it cannot shrink the outer row's layout area.
                                 ui.set_max_width(
-                                    (ui.available_width() - 380.0).clamp(160.0, 560.0),
+                                    (ui.available_width() - 380.0 - solo_reserve)
+                                        .clamp(160.0, 560.0),
                                 );
                                 ui.spacing_mut().button_padding = egui::vec2(6.0, 0.0);
                                 theme::status_dot(
@@ -205,8 +212,10 @@ impl DawApp {
                                 // Route to Audio & MIDI Settings when there is
                                 // no output, or when the input failed to open
                                 // (the error text alone is a dead end).
-                                if (self.audio.host.is_none()
-                                    || message.starts_with("Can't open the audio input"))
+                                // The same setup action is always in the header.
+                                if ui.ctx().content_rect().width() >= 560.
+                                    && (self.audio.host.is_none()
+                                        || message.starts_with("Can't open the audio input"))
                                     && ui.add(theme::Button::new("Set Up Audio").small()).clicked()
                                 {
                                     self.layout.show_audio_settings = true;
@@ -233,54 +242,11 @@ impl DawApp {
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let detail = self.audio.host.as_ref().map_or_else(
-                            || "No audio output".to_owned(),
-                            |host| {
-                                format!(
-                                    "{} · {:.1} kHz · {}",
-                                    host.device_name,
-                                    f64::from(host.sample_rate) / 1000.0,
-                                    host.host_id.name()
-                                )
-                            },
-                        );
-                        // Bounded budget: in a right-to-left layout an unsized
-                        // truncating label claims the whole row width and pushes
-                        // the DSP meter left over the message pill. Fit the text
-                        // when the row has room (a maximized window) and fall
-                        // back to 240 pt on narrow ones.
-                        let text_width = ui
-                            .painter()
-                            .layout_no_wrap(
-                                detail.clone(),
-                                egui::FontId::proportional(11.0),
-                                palette::TEXT_FAINT,
-                            )
-                            .size()
-                            .x
-                            + 2.0;
-                        let budget = (ui.available_width() - 280.0).max(240.0);
-                        ui.add_sized(
-                            [
-                                text_width.clamp(120.0, budget),
-                                ui.spacing().interact_size.y,
-                            ],
-                            egui::Label::new(
-                                egui::RichText::new(&detail)
-                                    .size(11.0)
-                                    .color(palette::TEXT_FAINT),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(detail);
-                        theme::status_dot(
-                            ui,
-                            if self.audio.host.is_some() {
-                                role::ONLINE
-                            } else {
-                                role::DANGER
-                            },
-                        );
+                        // At high zoom reserve the remaining space for controls,
+                        // not device text that would paint over Dismiss and Undo.
+                        if ui.available_width() > 280.0 + solo_reserve {
+                            self.draw_output_detail(ui);
+                        }
                         if self.media_loader.is_loading() {
                             ui.spinner().on_hover_text("Loading audio");
                         }
@@ -330,11 +296,38 @@ impl DawApp {
                         {
                             self.reliability.open = true;
                         }
+                        let solo_shown = ui.ctx().animate_bool_with_time(
+                            egui::Id::unique("status_solo_shown"),
+                            solo_label.is_some(),
+                            crate::motion::duration(ui.ctx(), 0.16),
+                        );
+                        if let Some((label, accessible)) = &solo_label {
+                            ui.add_space(10.0);
+                            let clear = ui
+                                .scope(|ui| {
+                                    ui.multiply_opacity(solo_shown.max(0.05));
+                                    ui.add(
+                                        theme::Button::new(label.as_str())
+                                            .small()
+                                            .pill()
+                                            .toggled(true, role::SOLO, theme::OnStyle::Tint)
+                                            .with_icon(theme::Icon::Close)
+                                            .accessible_label(accessible.as_str())
+                                            .tooltip("Clear Solo: every track plays again"),
+                                    )
+                                })
+                                .inner;
+                            if clear.clicked() {
+                                self.run_command(crate::CommandId::ClearSolo, ui.ctx(), ui_time);
+                            }
+                        }
                         if self.recording.live_input.is_some() {
                             ui.add_space(10.0);
                             input_meter(ui, self.recording.input_level);
                         }
-                        if let Some(summary) = self.selection_summary() {
+                        if ui.available_width() > 200.
+                            && let Some(summary) = self.selection_summary()
+                        {
                             ui.add_space(14.0);
                             ui.label(
                                 egui::RichText::new(summary)
@@ -347,11 +340,64 @@ impl DawApp {
             });
     }
 
+    fn draw_output_detail(&self, ui: &mut egui::Ui) {
+        use theme::{palette, role};
+        let detail = self.audio.host.as_ref().map_or_else(
+            || "No audio output".to_owned(),
+            |host| {
+                format!(
+                    "{} · {:.1} kHz · {}",
+                    host.device_name,
+                    f64::from(host.sample_rate) / 1000.0,
+                    host.host_id.name()
+                )
+            },
+        );
+        // Bounded budget: in a right-to-left layout an unsized
+        // truncating label claims the whole row width and pushes
+        // the DSP meter left over the message pill. Fit the text
+        // when the row has room (a maximized window) and fall
+        // back to 240 pt on narrow ones.
+        let text_width = ui
+            .painter()
+            .layout_no_wrap(
+                detail.clone(),
+                egui::FontId::proportional(11.0),
+                palette::TEXT_FAINT,
+            )
+            .size()
+            .x
+            + 2.0;
+        let budget = (ui.available_width() - 280.0).max(240.0);
+        ui.add_sized(
+            [
+                text_width.clamp(120.0, budget),
+                ui.spacing().interact_size.y,
+            ],
+            egui::Label::new(
+                egui::RichText::new(&detail)
+                    .size(11.0)
+                    .color(palette::TEXT_FAINT),
+            )
+            .truncate(),
+        )
+        .on_hover_text(detail);
+        theme::status_dot(
+            ui,
+            if self.audio.host.is_some() {
+                role::ONLINE
+            } else {
+                role::DANGER
+            },
+        );
+    }
+
     /// Status-bar summary of what is selected in the focused editor.
     fn selection_summary(&self) -> Option<String> {
         let notes = match self.focus.editor {
             EditorFocus::PianoRoll => self.piano_roll.selection_summary(&self.project),
             EditorFocus::Mixer => return None,
+            EditorFocus::Devices => None,
             EditorFocus::Timeline => None,
         };
         notes.or_else(|| {
@@ -370,6 +416,30 @@ impl DawApp {
             Some(format!("{count} {noun} · {length}"))
         })
     }
+}
+
+/// "Solo · Bass" (shortened to fit) and its spoken Clear Solo label, when any
+/// non-return track is soloed.
+fn solo_summary(project: &daw_core::Project) -> Option<(String, String)> {
+    let mut solos = project.tracks.iter().filter(|t| t.solo && !t.is_return());
+    let first = solos.next()?;
+    Some(match solos.count() {
+        0 => {
+            let name: String = if first.name.chars().count() > 14 {
+                first.name.chars().take(13).chain(['…']).collect()
+            } else {
+                first.name.clone()
+            };
+            (
+                format!("Solo · {name}"),
+                format!("Clear solo on {}", first.name),
+            )
+        }
+        n => (
+            format!("Solo · {} tracks", n + 1),
+            format!("Clear solo on {} tracks", n + 1),
+        ),
+    })
 }
 
 /// Status-bar audio input level while recording audio or testing the input.
@@ -392,8 +462,8 @@ fn input_meter(ui: &mut egui::Ui, peak: f32) {
         egui::vec2(62.0, 6.0),
     );
     painter.rect_filled(bar, 2.0, palette::BG3);
-    // −60..0 dBFS across the bar.
-    let fill = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+    // The same dB taper as the mixer's faders and meters.
+    let fill = crate::mixer::level_position(db);
     let color = if peak >= 0.99 {
         role::DANGER
     } else if db > -6.0 {

@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 
-use crate::model::{Project, Track};
+use crate::model::{Project, SubmixOutput, Track};
 
 const DEFAULT_HISTORY_CAPACITY: usize = 100;
 
@@ -164,6 +164,9 @@ impl UndoHistory {
 /// Short description of what changed from `before` to `after`, for undo history labels.
 #[must_use]
 pub fn describe_change(before: &Project, after: &Project) -> String {
+    if created_submix(before, after) {
+        return "Create Submix".to_owned();
+    }
     if let Some(label) = count_change(before.tracks.len(), after.tracks.len(), "Track") {
         return label;
     }
@@ -224,6 +227,36 @@ pub fn describe_change(before: &Project, after: &Project) -> String {
     }
 }
 
+// The routing edit appends one group and inserts it into two or more
+// existing paths. Distinguish it from adding an empty bus without changing
+// what is stored in the undo snapshots.
+fn created_submix(before: &Project, after: &Project) -> bool {
+    if after.tracks.len() != before.tracks.len() + 1 {
+        return false;
+    }
+    let bus = &after.tracks[before.tracks.len()];
+    if !bus.is_group() || before.track(bus.id).is_some() {
+        return false;
+    }
+    let target = SubmixOutput::of(bus);
+    let mut rerouted = 0;
+    for (old, new) in before.tracks.iter().zip(&after.tracks) {
+        if old.id != new.id {
+            return false;
+        }
+        if old.output_bus != new.output_bus || old.hardware_output != new.hardware_output {
+            if SubmixOutput::of(old) != target
+                || new.output_bus != Some(bus.id)
+                || new.hardware_output.is_some()
+            {
+                return false;
+            }
+            rerouted += 1;
+        }
+    }
+    rerouted >= 2
+}
+
 fn count_change(before: usize, after: usize, noun: &str) -> Option<String> {
     match after.cmp(&before) {
         std::cmp::Ordering::Greater => Some(format!("Add {noun}")),
@@ -232,10 +265,59 @@ fn count_change(before: usize, after: usize, noun: &str) -> Option<String> {
     }
 }
 
+/// "Split Clip" when audio clips were cut into pieces that stay inside
+/// their original spans, or "Remove Gaps" when parts between the pieces
+/// were dropped (as Strip Silence does). `None` for any other change.
+fn describe_audio_split(b: &Track, a: &Track) -> Option<&'static str> {
+    if a.audio_clips.len() <= b.audio_clips.len() || a.clips != b.clips {
+        return None;
+    }
+    let mut gaps = false;
+    for old in &b.audio_clips {
+        let span = old.start_tick..old.end_tick();
+        // The pieces of `old`: itself (keeping its ID) and new clips of the
+        // same media inside its span.
+        let pieces: Vec<_> = a
+            .audio_clips
+            .iter()
+            .filter(|c| {
+                c.id == old.id
+                    || (!b.audio_clips.iter().any(|o| o.id == c.id)
+                        && c.file_path == old.file_path
+                        && span.contains(&c.start_tick)
+                        && c.end_tick() <= span.end)
+            })
+            .collect();
+        if !pieces.iter().any(|c| c.id == old.id) {
+            return None;
+        }
+        if pieces.len() > 1 || pieces[0] != old {
+            let kept: u64 = pieces.iter().map(|c| c.length_ticks).sum();
+            gaps |= kept < old.length_ticks;
+        }
+    }
+    let accounted = b
+        .audio_clips
+        .iter()
+        .all(|old| a.audio_clips.iter().any(|c| c.id == old.id))
+        && a.audio_clips.iter().all(|c| {
+            b.audio_clips.iter().any(|o| {
+                o.id == c.id
+                    || (c.file_path == o.file_path
+                        && (o.start_tick..o.end_tick()).contains(&c.start_tick)
+                        && c.end_tick() <= o.end_tick())
+            })
+        });
+    accounted.then_some(if gaps { "Remove Gaps" } else { "Split Clip" })
+}
+
 fn describe_track_change(b: &Track, a: &Track) -> String {
     let name = &a.name;
     if b.name != a.name {
         return "Rename Track".to_owned();
+    }
+    if let Some(label) = describe_audio_split(b, a) {
+        return label.to_owned();
     }
     let clip_count = |t: &Track| t.clips.len() + t.audio_clips.len();
     if let Some(label) = count_change(clip_count(b), clip_count(a), "Clip") {
@@ -509,6 +591,20 @@ mod tests {
         let mut faded = with_audio.clone();
         faded.audio_clip_mut(track, ac_id).unwrap().fade_in_ticks = 240;
         assert_eq!(describe_change(&with_audio, &faded), "Edit Fades");
+        let mut split = with_audio.clone();
+        split.split_audio_clip(track, ac_id, 960).unwrap();
+        assert_eq!(describe_change(&with_audio, &split), "Split Clip");
+        assert_eq!(describe_change(&split, &with_audio), "Delete Clip");
+        let mut stripped = with_audio.clone();
+        stripped
+            .keep_audio_ranges(track, ac_id, &[0..480, 960..1_440])
+            .unwrap();
+        assert_eq!(describe_change(&with_audio, &stripped), "Remove Gaps");
+        let mut pasted = with_audio.clone();
+        pasted
+            .add_audio_clip(track, "Other", "other.wav", 480, 480)
+            .unwrap();
+        assert_eq!(describe_change(&with_audio, &pasted), "Add Clip");
     }
 
     #[test]

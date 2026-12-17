@@ -13,15 +13,20 @@ impl TimelineView {
         editor_focus: &mut EditorFocus,
         playhead_tick: u64,
         total_display_bars: u32,
-        recording_preview: Option<&crate::recording::RecordSession>,
+        recording: Option<&crate::recording::RecordingState>,
         command: Option<Id>,
     ) -> TimelineOutput {
         let mut out = TimelineOutput::default();
+        let recording_preview = recording.and_then(|state| state.session.as_ref());
+        // A take owns its position from count-in/pre-roll until the last file lands.
+        let section_time_locked =
+            recording.is_some_and(crate::recording::RecordingState::timing_locked);
         let pane_top = ui.cursor().top();
         let meter = project.signature_map();
         let tempo = project.tempo_map();
         let ticks_per_beat = project.transport.time_signature.ticks_per_beat().max(1);
         self.apply_wheel_zoom(ui, ticks_per_beat);
+        self.step_zoom_glide(ui, ticks_per_beat);
         self.sync_selection(project, *selected_track_id, *selected_clip);
         self.automation_lanes.retain(|id, params| {
             let Some(track) = project.track(*id) else {
@@ -44,6 +49,7 @@ impl TimelineView {
         if !release && !ui.input(|i| i.pointer.primary_down()) {
             self.drag = TimelineDrag::None;
             self.auto_drag = None;
+            self.section_drag = None;
             self.last_ruler_seek = None;
         }
         self.file_drop_target = None;
@@ -53,6 +59,17 @@ impl TimelineView {
         // Toolbar row: one creation menu, edit settings, view controls, then the
         // selection menu. Automation settings live in the transport's Auto menu.
         let view_width = ui.available_width();
+        let fit_starter = self.fit_starter && view_width > 200. && !ui.is_sizing_pass();
+        let song_beats =
+            meter.bar_tick(u64::from(total_display_bars.max(1))) as f32 / ticks_per_beat as f32;
+        let fit_width = view_width - (view_width * 0.22).clamp(144., 190.) - 6.;
+        let song_zoom = (fit_width / song_beats).clamp(0.01, 160.);
+        if fit_starter {
+            self.fit_starter = false;
+            self.zoom_glide = None;
+            self.pixels_per_beat = (song_zoom * 0.97).max(0.01);
+            self.pending_scroll_tick = Some(0);
+        }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             if theme::editor_heading(ui, "Arrangement", *editor_focus == EditorFocus::Timeline)
@@ -113,7 +130,8 @@ impl TimelineView {
                     if ui
                         .add_enabled(selected_track_id.is_some(), egui::Button::new("MIDI Clip"))
                         .on_hover_text(
-                            "Create a 2-bar MIDI clip at the playhead (or double-click a lane)",
+                            "Create a MIDI clip at the playhead (or double-click a lane). \
+                             At the loop start it fills the loop.",
                         )
                         .on_disabled_hover_text("Select a track first")
                         .clicked()
@@ -129,6 +147,15 @@ impl TimelineView {
                         .clicked()
                     {
                         out.new_pattern = true;
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(can_add_track, egui::Button::new("Drum Track"))
+                        .on_hover_text("Add a Drums track with a step pattern ready to program")
+                        .on_disabled_hover_text(format!("Maximum {MAX_TRACKS} tracks reached"))
+                        .clicked()
+                    {
+                        out.new_drum_track = true;
                         ui.close();
                     }
                     if ui
@@ -163,7 +190,10 @@ impl TimelineView {
             }
             if add_clip_clicked && let Some(tid) = *selected_track_id {
                 let start_tick = meter.floor(playhead_tick, self.snap);
-                let len = meter.shift_bars(start_tick, 2).saturating_sub(start_tick);
+                let len = project.new_clip_length(
+                    start_tick,
+                    meter.shift_bars(start_tick, 2).saturating_sub(start_tick),
+                );
                 let clip_count = project.track(tid).map_or(0, |t| t.clips.len());
                 if let Some(cid) =
                     project.add_clip(tid, format!("Clip {}", clip_count + 1), start_tick, len)
@@ -200,6 +230,21 @@ impl TimelineView {
                     }
                 }
             });
+            ui.add_space(6.0);
+            let mut mode = self.edit_mode;
+            if theme::segmented_with_tips(
+                ui,
+                "arrangement_edit_mode",
+                &mut mode,
+                &[(EditMode::Clips, "Clips"), (EditMode::Range, "Range")],
+                &[
+                    "Clips: drag clips to move them, or drag empty space to select clips",
+                    "Range: drag across tracks to select a span of time to clear, cut, copy or loop",
+                ],
+                theme::Size::Small,
+            ) {
+                self.set_edit_mode(mode);
+            }
 
             ui.add_space(8.0);
             theme::divider_v(ui, 16.0);
@@ -242,8 +287,7 @@ impl TimelineView {
                 )
                 .clicked()
             {
-                let gutter = (view_width * 0.22).clamp(144.0, 190.0);
-                let width = view_width - gutter - 6.0;
+                let width = fit_width;
                 let ticks_per_beat = project.transport.time_signature.ticks_per_beat().max(1);
                 match clipboard::group_span(project, &self.selection) {
                     Some((start, end)) if end > start => {
@@ -255,9 +299,7 @@ impl TimelineView {
                         self.pending_scroll_tick = Some(start.saturating_sub(margin));
                     }
                     _ => {
-                        let beats = meter.bar_tick(u64::from(total_display_bars.max(1))) as f32
-                            / ticks_per_beat as f32;
-                        self.pixels_per_beat = (width / beats).clamp(0.01, 160.0);
+                        self.pixels_per_beat = song_zoom;
                         self.pending_scroll_tick = Some(0);
                     }
                 }
@@ -325,6 +367,7 @@ impl TimelineView {
                                 playhead_tick,
                                 self.snap,
                                 &group,
+                                section_time_locked,
                             )
                         } else {
                             ui.weak("Select a clip to edit it.");
@@ -350,9 +393,12 @@ impl TimelineView {
                     let mut section_action: Option<ClipAction> = None;
                     for (id, section) in section_commands() {
                         let label = id.menu_label();
-                        if ui
-                            .add_enabled(loop_ok, egui::Button::new(label))
-                            .on_disabled_hover_text("Enable and set a loop region first")
+                        if sections::menu_entry(ui, loop_ok && !section_time_locked, label, "")
+                            .on_disabled_hover_text(if section_time_locked {
+                                sections::LOCK_HINT
+                            } else {
+                                "Enable and set a loop region first"
+                            })
                             .clicked()
                         {
                             section_action = Some(section);
@@ -371,21 +417,16 @@ impl TimelineView {
 
         ui.add_space(4.0);
 
-        // Markers get their own strip under the bar numbers.
-        let ruler_height = if project.markers.is_empty() {
-            24.0_f32
-        } else {
-            34.0
-        } + if project.tempo_points.is_empty() {
-            0.0
-        } else {
-            12.0
-        };
+        let ruler_height = 24.0
+            + if project.tempo_points.is_empty() {
+                0.0
+            } else {
+                12.0
+            };
         let lane_height = self.row_height();
         let gutter_width = (ui.available_width() * 0.22).clamp(144.0, 190.0);
 
-        let canvas_bars = total_display_bars.saturating_add(2).max(8);
-        let canvas_ticks = meter.bar_tick(u64::from(canvas_bars));
+        let canvas_ticks = meter.bar_tick(u64::from(canvas_bars(total_display_bars)));
         let canvas_width =
             (canvas_ticks as f32 * self.pixels_per_beat / ticks_per_beat as f32).max(400.0);
         let px_per_tick = self.pixels_per_beat / (ticks_per_beat as f32);
@@ -398,12 +439,12 @@ impl TimelineView {
             let (spacer_rect, _) = ui
                 .allocate_exact_size(egui::vec2(gutter_width, ruler_height), egui::Sense::hover());
             ui.painter()
-                .rect_filled(spacer_rect, 0.0, egui::Color32::from_rgb(26, 30, 38));
+                .rect_filled(spacer_rect, 0.0, theme::palette::SPACER);
             ui.painter().text(
                 egui::pos2(spacer_rect.left() + 8.0, spacer_rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 "TRACKS",
-                egui::FontId::proportional(9.5),
+                egui::FontId::proportional(10.0),
                 theme::palette::TEXT_FAINT,
             );
             let master_button = egui::Rect::from_center_size(
@@ -456,12 +497,75 @@ impl TimelineView {
                 )
             });
             ruler_viewport_rect = r_rect;
-            ruler_resp_opt = Some(r_resp.on_hover_text(
+            ruler_resp_opt = Some(r_resp.on_hover_text(Id::AddMarker.hint(
+                ui.ctx(),
                 "Click or drag to move the playhead · drag a loop edge to resize the loop
-Shift+drag: draw a new loop · right-click: add a marker (or press M)",
-            ));
+Shift+drag: draw a loop · Ctrl/⌘+Shift+drag: draw a punch range
+Right-click: set a punch locator or add a marker",
+            )));
         });
 
+        let sections_h = sections_lane_height(project);
+        let section_response = ui
+            .horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let (header, _) = ui.allocate_exact_size(
+                    egui::vec2(gutter_width, sections_h),
+                    egui::Sense::hover(),
+                );
+                ui.painter()
+                    .rect_filled(header, 0.0, theme::palette::SPACER);
+                ui.painter().text(
+                    header.left_center() + egui::vec2(8.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    "SECTIONS",
+                    egui::FontId::proportional(10.0),
+                    theme::palette::TEXT_MUTED,
+                );
+                if section_time_locked {
+                    ui.painter().text(
+                        header.right_center() - egui::vec2(36.0, 0.0),
+                        egui::Align2::RIGHT_CENTER,
+                        "LOCKED",
+                        egui::FontId::new(10.0, theme::semibold()),
+                        role::SOLO,
+                    );
+                }
+                let plus = egui::Rect::from_center_size(
+                    header.right_center() - egui::vec2(16.0, 0.0),
+                    egui::vec2(24.0, (sections_h - 4.0).max(16.0)),
+                );
+                let append = project.markers.iter().any(|m| m.tick == playhead_tick);
+                if ui
+                    .put(
+                        plus,
+                        Button::icon(Icon::Plus)
+                            .small()
+                            .accessible_label("Add section")
+                            .tooltip(if append {
+                                "Append a section after the last one"
+                            } else {
+                                "Start a section at the playhead"
+                            }),
+                    )
+                    .clicked()
+                {
+                    let tick = if append {
+                        project.next_section_start()
+                    } else {
+                        playhead_tick
+                    };
+                    self.add_song_section(project, tick, &mut out);
+                    *editor_focus = EditorFocus::Timeline;
+                }
+                ui.allocate_exact_size(
+                    egui::vec2(ruler_viewport_rect.width(), sections_h),
+                    // Keyboard targets belong to the sections, not this pointer surface.
+                    egui::Sense::CLICK | egui::Sense::DRAG,
+                )
+                .1
+            })
+            .inner;
         let tempo_response = self.tempo_lane.visible.then(|| {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -525,15 +629,13 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
         let mut horizontal_scroll = egui::ScrollArea::horizontal()
             .id_salt("timeline_horizontal_scroll")
             .auto_shrink([false, false]);
-        if let Some(tick) = self.pending_scroll_tick.take().or_else(|| {
-            let (start, end) = self.viewport_ticks?;
-            (self.follow_playhead
-                && project.transport.playing
-                && (playhead_tick < start || playhead_tick >= end))
-                .then_some(playhead_tick)
-        }) {
+        if let Some(tick) = self.pending_scroll_tick.take() {
+            self.follow_scroll = None;
             horizontal_scroll =
                 horizontal_scroll.horizontal_scroll_offset(tick as f32 * px_per_tick);
+        } else if let Some(offset) = self.follow_scroll_offset(ui, project, playhead_tick) {
+            horizontal_scroll =
+                horizontal_scroll.horizontal_scroll_offset(offset as f32 * px_per_tick);
         }
 
         let grid = Grid {
@@ -553,6 +655,7 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
             actions: &mut actions,
             rename_rect: None,
             clip_has_focus: false,
+            section_time_locked,
         };
         egui::ScrollArea::vertical()
             .id_salt("timeline_vertical_scroll")
@@ -584,6 +687,7 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
                     lanes_viewport = h_out.inner_rect;
                 });
             });
+        self.apply_drag_autoscroll(ui, lanes_viewport, h_scroll_x, canvas_width, px_per_tick);
 
         self.draw_ruler(
             ui,
@@ -596,6 +700,15 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
             lanes_viewport,
             canvas_ticks,
             meter_response,
+        );
+        let section_has_focus = self.draw_sections_lane(
+            ui,
+            &mut frame,
+            section_response,
+            ruler_viewport_rect.left() - h_scroll_x,
+            px_per_tick,
+            lanes_viewport,
+            playhead_tick,
         );
         let clip_has_focus = frame.clip_has_focus;
         let rename_rect = frame.rename_rect;
@@ -630,9 +743,11 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
             None => {}
         }
         // Delete selected MIDI or audio clip on Delete/Backspace when timeline has exclusive focus.
-        let owns_shortcuts =
-            editor_focus.owns_shortcuts(EditorFocus::Timeline, ui.ctx(), clip_has_focus);
+        let owns_shortcuts = !section_has_focus
+            && editor_focus.owns_shortcuts(EditorFocus::Timeline, ui.ctx(), clip_has_focus);
         if owns_shortcuts {
+            // The app consumes Duplicate Track before drawing, while
+            // standalone timelines can still report the same request.
             if Id::DuplicateTrack.consume(ui.ctx())
                 && let Some(track) = *selected_track_id
             {
@@ -654,7 +769,8 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
             }
             let edit = crate::clipboard::edit_shortcuts(ui);
             let delete = Id::Delete.pressed(ui);
-            let has_selection = !self.selection.is_empty();
+            let has_range = self.active_range().is_some();
+            let has_selection = !self.selection.is_empty() || has_range;
             if edit.select_all {
                 actions.push(ClipAction::SelectAll);
             } else if has_selection && edit.cut {
@@ -665,6 +781,8 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
                 actions.push(ClipAction::Delete);
             } else if has_selection && edit.duplicate {
                 actions.push(ClipAction::Duplicate);
+            } else if has_selection && Id::RepeatToLoopEnd.pressed(ui) {
+                actions.push(ClipAction::Repeat(repeat::Extent::LoopEnd));
             } else if has_selection && edit.loop_selection {
                 actions.push(ClipAction::LoopSelection);
             } else if self.selection.len() == 1 && edit.split {
@@ -683,15 +801,37 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
                     self.renaming = Some((track.id, track.name.clone(), false));
                 }
             }
-            if let (Some(item), Some(track)) = (edit.paste, *selected_track_id) {
-                actions.push(ClipAction::Paste {
-                    track,
-                    tick: meter.floor(playhead_tick, self.snap),
-                    item,
-                });
+            // With a range, paste lands at its start on its top track.
+            let paste_at = match self.active_range() {
+                Some(range) => range.tracks.first().map(|&t| (t, range.start)),
+                None => selected_track_id.map(|t| (t, meter.floor(playhead_tick, self.snap))),
+            };
+            if let (Some(item), Some((track, tick))) = (edit.paste, paste_at) {
+                actions.push(ClipAction::Paste { track, tick, item });
             }
         }
         for action in actions {
+            // Also covers commands queued from the palette, ruler and clip menu.
+            if section_time_locked
+                && matches!(
+                    action,
+                    ClipAction::InsertSilence
+                        | ClipAction::DeleteTime
+                        | ClipAction::DuplicateTime
+                        | ClipAction::LoopSelection
+                        | ClipAction::Repeat(_)
+                )
+            {
+                out.status = Some(
+                    if matches!(action, ClipAction::Repeat(_)) {
+                        repeat::RECORDING
+                    } else {
+                        sections::LOCK_HINT
+                    }
+                    .to_owned(),
+                );
+                continue;
+            }
             self.apply_clip_action(
                 ui,
                 project,

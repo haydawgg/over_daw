@@ -232,16 +232,23 @@ impl DawApp {
                     *origin_track == track_id && *origin_kind == kind
                 })
                 .map(|at| self.auto_write.pending_origins.remove(at).2);
-            // The first lane of a batch snapshots the project once for the
-            // batch's single undo step; later lanes only copy their own
-            // lane and static value (no further whole-project clones).
-            let snapshot = before_snapshot.unwrap_or_else(|| self.project.clone());
-            let before_lane = Self::auto_lane_ref(&snapshot, track_id, &kind).cloned();
-            let before_static = Self::auto_static_value(&snapshot, track_id, &kind);
-            if self.auto_write.batch_before.is_none() {
+            // The first lane of a batch snapshots the whole project once
+            // for the batch's single undo step. Later lanes (including a
+            // lane re-touched while another stays held) read only their own
+            // current lane and static value, with no further project clone.
+            let (before_lane, before_static) = if self.auto_write.batch_before.is_some() {
+                (
+                    Self::auto_lane_ref(&self.project, track_id, &kind).cloned(),
+                    Self::auto_static_value(&self.project, track_id, &kind),
+                )
+            } else {
+                let snapshot = before_snapshot.unwrap_or_else(|| self.project.clone());
+                let before_lane = Self::auto_lane_ref(&snapshot, track_id, &kind).cloned();
+                let before_static = Self::auto_static_value(&snapshot, track_id, &kind);
                 self.auto_write.batch_before = Some(snapshot);
                 self.auto_write.batch_changed = false;
-            }
+                (before_lane, before_static)
+            };
             self.auto_write.sessions.push(AutoWriteSession {
                 track_id,
                 kind: kind.clone(),
@@ -280,10 +287,16 @@ impl DawApp {
         // from the last earlier point (or the song start) instead.
         let pre_anchor = if (restart || split_span.is_some()) && tick > 0 {
             let session = &self.auto_write.sessions[index];
-            Some((
-                tick - 1,
-                Self::auto_underlying_value(session, tick - 1, value),
-            ))
+            let underlying = if split_span.is_some() {
+                // A backward seek inside an active write must not clobber
+                // the value already written just before the jump.
+                Self::auto_lane_ref(&self.project, track_id, &kind)
+                    .and_then(|lane| lane.value_at(tick - 1))
+                    .unwrap_or_else(|| Self::auto_underlying_value(session, tick - 1, value))
+            } else {
+                Self::auto_underlying_value(session, tick - 1, value)
+            };
+            Some((tick - 1, underlying))
         } else {
             None
         };
@@ -1333,5 +1346,141 @@ mod tests {
                 p
             }
         ));
+    }
+
+    fn pan_ticks(app: &DawApp, track: u64) -> Vec<u64> {
+        app.project
+            .track(track)
+            .unwrap()
+            .pan_automation
+            .points
+            .iter()
+            .map(|p| p.tick)
+            .collect()
+    }
+
+    #[test]
+    fn an_edit_during_a_latch_write_keeps_undo_in_order() {
+        let (mut app, track) = playing_app(AutoWriteMode::Latch);
+        app.transport.playhead_tick = 0;
+        app.note_auto_write(track, AutoLaneKind::Pan, 0.25, 0.0);
+        app.transport.playhead_tick = 480;
+        app.note_auto_write(track, AutoLaneKind::Pan, -0.25, 0.01);
+        // An explicit edit while Latch still holds the value.
+        app.edit(crate::edit::Sync::NONE, |app| {
+            app.project.add_marker(3_840);
+        });
+        app.transport.playhead_tick = 960;
+        app.poll_auto_write(0.1, false);
+        app.project.transport.playing = false;
+        app.poll_auto_write(0.2, false);
+        assert!(!app.auto_write.writing());
+        assert!(pan_ticks(&app, track).iter().any(|&t| t >= 960));
+
+        // Undo walks back in the order things happened.
+        app.perform_undo(1.0);
+        assert_eq!(app.project.markers.len(), 1, "the marker stays");
+        assert!(
+            pan_ticks(&app, track).iter().all(|&t| t <= 480),
+            "writes after the edit are undone first: {:?}",
+            pan_ticks(&app, track)
+        );
+        assert!(!pan_ticks(&app, track).is_empty());
+        app.perform_undo(1.1);
+        assert!(app.project.markers.is_empty(), "then the edit");
+        assert!(!pan_ticks(&app, track).is_empty());
+        app.perform_undo(1.2);
+        assert!(pan_ticks(&app, track).is_empty(), "then the first writes");
+    }
+
+    #[test]
+    fn safe_undo_splits_note_delete_while_latch_fader_is_held() {
+        let (mut app, track) = playing_app(AutoWriteMode::Latch);
+        let clip = app.project.add_clip(track, "Beat", 0, 1920).unwrap();
+        let note = app.project.add_note(track, clip, 65, 90, 0, 120).unwrap();
+        app.undo.frame_before = Some(app.project.clone());
+        app.note_auto_write(track, AutoLaneKind::Pan, 0.25, 0.0);
+        app.commit_frame_edits(true, false);
+        app.transport.playhead_tick = 480;
+        app.note_auto_write(track, AutoLaneKind::Pan, -0.25, 0.01);
+        let first = pan_ticks(&app, track);
+        assert!(!first.is_empty());
+
+        // Delete is a discrete editor edit while the pointer still owns
+        // the live gesture. Latch continues writing after pointer release.
+        app.undo.frame_before = Some(app.project.clone());
+        assert_eq!(app.project.delete_notes(track, clip, &[note]), 1);
+        app.commit_frame_edits(true, true);
+        app.commit_frame_edits(false, false);
+        app.transport.playhead_tick = 960;
+        app.poll_auto_write(0.1, false);
+        app.project.transport.playing = false;
+        app.poll_auto_write(0.2, false);
+        let last = pan_ticks(&app, track);
+        assert_ne!(last, first);
+        app.perform_undo(1.);
+        assert_eq!(pan_ticks(&app, track), first);
+        assert!(app.project.clip(track, clip).unwrap().notes.is_empty());
+        app.perform_undo(1.1);
+        assert_eq!(app.project.clip(track, clip).unwrap().notes[0].id, note);
+        assert_eq!(pan_ticks(&app, track), first);
+        app.perform_undo(1.2);
+        assert!(pan_ticks(&app, track).is_empty());
+        assert!(!app.undo.history.can_undo());
+        for i in 0..3 {
+            app.perform_redo(2.0 + f64::from(i));
+        }
+        assert_eq!(pan_ticks(&app, track), last);
+        assert!(app.project.clip(track, clip).unwrap().notes.is_empty());
+    }
+
+    #[test]
+    fn a_piano_roll_or_arrangement_edit_during_a_latch_write_keeps_undo_in_order() {
+        let (mut app, track) = playing_app(AutoWriteMode::Latch);
+        app.transport.playhead_tick = 0;
+        app.note_auto_write(track, AutoLaneKind::Pan, 0.25, 0.0);
+        app.transport.playhead_tick = 480;
+        app.note_auto_write(track, AutoLaneKind::Pan, -0.25, 0.01);
+        // A frame-level editor edit (not the `edit` funnel) while Latch holds.
+        app.undo.frame_before = Some(app.project.clone());
+        app.project.add_marker(3_840);
+        let _ = app.commit_frame_edits(false, true);
+        app.transport.playhead_tick = 960;
+        app.poll_auto_write(0.1, false);
+        app.project.transport.playing = false;
+        app.poll_auto_write(0.2, false);
+        assert!(!app.auto_write.writing());
+
+        app.perform_undo(1.0);
+        assert_eq!(app.project.markers.len(), 1, "the marker stays");
+        assert!(
+            pan_ticks(&app, track).iter().all(|&t| t <= 480),
+            "writes after the edit are undone first: {:?}",
+            pan_ticks(&app, track)
+        );
+        assert!(!pan_ticks(&app, track).is_empty());
+        app.perform_undo(1.1);
+        assert!(app.project.markers.is_empty(), "then the edit");
+        assert!(!pan_ticks(&app, track).is_empty());
+        app.perform_undo(1.2);
+        assert!(pan_ticks(&app, track).is_empty(), "then the first writes");
+    }
+
+    #[test]
+    fn undo_during_a_live_write_takes_back_what_was_written() {
+        let (mut app, track) = playing_app(AutoWriteMode::Latch);
+        app.transport.playhead_tick = 0;
+        app.note_auto_write(track, AutoLaneKind::Pan, 0.25, 0.0);
+        app.transport.playhead_tick = 480;
+        app.note_auto_write(track, AutoLaneKind::Pan, -0.25, 0.01);
+        assert!(app.auto_write.writing());
+        let written = pan_ticks(&app, track);
+        assert!(!written.is_empty());
+
+        app.perform_undo(1.0);
+        assert!(!app.auto_write.writing(), "the write ended");
+        assert!(pan_ticks(&app, track).is_empty(), "and was undone");
+        app.perform_redo(1.1);
+        assert_eq!(pan_ticks(&app, track), written, "redo brings it back");
     }
 }

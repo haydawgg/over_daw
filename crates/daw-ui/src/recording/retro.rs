@@ -1,224 +1,378 @@
-//! Capture Recent MIDI: turning the retrospective buffer into a clip.
-
+//! Rescue the recent performance onto the instruments that actually received it.
+use super::phrase_buffer::{Domain, Position};
 use super::*;
+use std::{collections::BTreeMap, sync::Arc};
 
-/// Open note-ons per `(channel, pitch)`, FIFO by start tick.
-type OpenNotes = HashMap<(Option<u8>, u8), Vec<(u64, u8)>>;
+type Routes = Option<Arc<[u64]>>;
+type SourcePitch = (Option<u8>, Option<u8>, u8);
+type Held = (u64, u8, Routes);
+
+#[derive(Default)]
+pub(super) struct Part {
+    pub(super) notes: Vec<MidiNote>,
+    pub(super) controls: Vec<MidiControlPoint>,
+}
 
 impl DawApp {
-    /// Turns the most recent played-but-not-recorded phrase into a MIDI clip
-    /// on the armed (or selected) track.
-    pub(crate) fn capture_retrospective_midi(&mut self, ui_time: f64) {
-        let meter = self.project.signature_map();
-        let ticks_per_bar = meter.at(self.transport.playhead_tick).ticks_per_bar();
-        let phrase = self.retro.phrase(ticks_per_bar);
-        if !phrase
-            .iter()
-            .any(|e| matches!(e.event, LiveMidiEvent::NoteOn { .. }))
-        {
-            self.set_status("Play a phrase first, then Capture it", true, ui_time);
-            return;
-        }
-        let Some(track_id) = self
+    pub(super) fn remember_played_midi(
+        &mut self,
+        event: LiveMidiEvent,
+        source: MidiSource,
+        at_ns: u64,
+        tempo: &TempoMap,
+        connected: &[(u8, String)],
+    ) {
+        let hardware = matches!(source, MidiSource::Hardware { .. });
+        let armed = self
             .project
             .tracks
             .iter()
-            .find(|t| t.armed && t.accepts_clips())
+            .any(|t| t.armed && t.accepts_clips());
+        // Local keys can also play the selected instrument when nothing is
+        // armed. Hardware follows its port, MPE zone and channel filters.
+        let active = self.active_track_id();
+        let eligible = |t: &daw_core::Track| {
+            t.accepts_clips()
+                && t.input_source == daw_core::TrackInputSource::Midi
+                && if armed {
+                    t.armed
+                } else {
+                    !hardware && Some(t.id) == active
+                }
+        };
+        let matched = |t: &daw_core::Track| match source {
+            MidiSource::Local => true,
+            MidiSource::Hardware { port, channel } => accepts_midi_input(
+                t,
+                connected,
+                1u8.checked_shl(u32::from(port)).unwrap_or(0),
+                channel,
+            ),
+        };
+        let mut routed = std::mem::take(&mut self.retro.route_scratch);
+        routed.clear();
+        let mut monitored = false;
+        for t in self
+            .project
+            .tracks
+            .iter()
+            .filter(|t| eligible(t) && matched(t))
+        {
+            if t.monitor_input && !monitored {
+                routed.clear();
+                monitored = true;
+            }
+            if t.monitor_input || !monitored {
+                routed.push(t.id);
+            }
+        }
+        // With monitoring disabled the armed instrument can still capture.
+        // The scratch vector is retained, and an unchanged route reuses its Arc.
+        let targets = if !routed.is_empty() || armed {
+            Some(self.retro.share_routes(&routed))
+        } else {
+            None
+        };
+        self.retro.route_scratch = routed;
+        let port = match source {
+            MidiSource::Local => None,
+            MidiSource::Hardware { port, .. } => Some(port),
+        };
+        let pos = if self.project.transport.playing {
+            let region = self.project.transport.loop_region;
+            let cycle = (region.enabled && region.is_valid()).then_some(region);
+            let len = cycle.map_or(0, |r| r.length_ticks());
+            let (pass, seek) = self
+                .latest_telemetry
+                .filter(|t| t.playing)
+                .map_or((0, 0), |t| (t.loop_wraps, t.applied_seek_generation));
+            let linear = self.hardware_midi_tick(at_ns, tempo, pass, len);
+            let base = pass.saturating_mul(len);
+            let raw = linear.checked_sub(base);
+            let song = match cycle {
+                Some(r) if raw.is_none_or(|t| t >= r.end_tick) => {
+                    r.start_tick + (linear.saturating_sub(r.start_tick) % len)
+                }
+                _ => raw.unwrap_or(linear),
+            };
+            Position {
+                domain: Domain::Playing { seek, cycle },
+                song: Some(song),
+                linear: Some(linear),
+            }
+        } else {
+            Position {
+                domain: Domain::Stopped,
+                song: None,
+                linear: None,
+            }
+        };
+        self.retro.remember(
+            RetroEvent {
+                event,
+                at_ns,
+                channel: source.channel(),
+                port,
+                targets,
+                song_tick: pos.song,
+                linear: pos.linear,
+            },
+            pos,
+            tempo,
+        );
+    }
+
+    /// Unassigned input (e.g. a hardware keyboard before arming) may be
+    /// rescued to a deliberately chosen track. Never use the first mic simply
+    /// because it sits above the instrument.
+    pub(crate) fn capture_fallback(&self) -> Option<u64> {
+        let selected = self
+            .active_track_id()
+            .and_then(|id| self.project.track(id))
+            .filter(|t| t.accepts_clips());
+        selected
+            .filter(|t| t.input_source == daw_core::TrackInputSource::Midi)
             .map(|t| t.id)
-            .or_else(|| {
-                self.active_track_id().filter(|id| {
-                    self.project
-                        .track(*id)
-                        .is_some_and(daw_core::Track::accepts_clips)
-                })
-            })
             .or_else(|| {
                 self.project
                     .tracks
                     .iter()
-                    .find(|t| t.accepts_clips())
+                    .find(|t| {
+                        t.armed
+                            && t.accepts_clips()
+                            && t.input_source == daw_core::TrackInputSource::Midi
+                    })
                     .map(|t| t.id)
             })
-        else {
-            self.set_status("No track available for the captured phrase", true, ui_time);
-            return;
-        };
+            .or_else(|| selected.map(|t| t.id))
+    }
 
-        let tempo = self.project.tempo_map();
-        let playhead = self.transport.playhead_tick;
-        let anchor_tick = meter.floor(playhead, self.timeline.snap);
-        let first_ns = phrase.first().map_or(0, |e| e.at_ns);
-        let tick_of = |event: &RetroEvent| -> u64 {
-            if let Some(tick) = event.song_tick {
-                tick
-            } else {
-                let delta_secs = event.at_ns.saturating_sub(first_ns) as f64 / 1e9;
-                tempo.seconds_to_tick(tempo.tick_to_seconds(anchor_tick) + delta_secs)
-            }
-        };
-
-        // Pair note on/off per (channel, pitch) FIFO, collecting controls
-        // along the way. Keeping the channel separates MPE member channels
-        // and avoids pairing a release on one channel with a note on another.
-        let (mut notes, mut controls, last_tick) = pair_phrase(&phrase, tick_of, anchor_tick);
-        if notes.is_empty() {
-            self.set_status("No complete notes in the captured phrase", true, ui_time);
-            return;
-        }
-        let first_tick = notes
-            .iter()
-            .map(|n| n.start_tick)
-            .min()
-            .unwrap_or(anchor_tick);
-        let end_tick = notes
-            .iter()
-            .map(|n| n.start_tick.saturating_add(n.duration_ticks))
-            .max()
-            .unwrap_or(first_tick + 1)
-            .max(last_tick + 1);
-
-        let before = self.project.clone();
-        let Some(clip_id) = self.project.add_clip(
-            track_id,
-            "Captured Phrase",
-            first_tick,
-            (end_tick - first_tick).max(1),
-        ) else {
+    pub(crate) fn capture_retrospective_midi(&mut self, ui_time: f64) {
+        if self.recording.session.is_some() || self.recording.is_finalizing() {
             self.set_status(
-                "Could not create a clip for the captured phrase",
+                "Finish recording before capturing recent MIDI",
                 true,
                 ui_time,
             );
             return;
+        }
+        let playhead = self.transport.playhead_tick;
+        let meter = self.project.signature_map();
+        let phrase = self.retro.phrase(meter.at(playhead).ticks_per_bar());
+        // Filtered hardware traffic before the first usable event must not
+        // insert leading silence into a stopped performance.
+        let Some(first) = phrase
+            .iter()
+            .find(|e| e.targets.as_ref().is_none_or(|t| !t.is_empty()))
+        else {
+            self.set_status("Play a phrase first, then Capture it", true, ui_time);
+            return;
         };
-        for note in &mut notes {
-            note.id = self.project.allocate_id();
-            note.start_tick -= first_tick;
+        let anchor = meter.floor(playhead, self.timeline.snap);
+        let tempo = self.project.tempo_map();
+        let tick_of = |e: &RetroEvent| {
+            e.song_tick.unwrap_or_else(|| {
+                tempo.seconds_to_tick(
+                    tempo.tick_to_seconds(anchor)
+                        + e.at_ns.saturating_sub(first.at_ns) as f64 / 1e9,
+                )
+            })
+        };
+        let parts = pair_parts(&phrase, tick_of, self.capture_fallback());
+        if parts.is_empty() {
+            self.set_status("No played notes to capture", true, ui_time);
+            return;
         }
-        for point in &mut controls {
-            point.id = self.project.allocate_id();
-            point.tick = point.tick.saturating_sub(first_tick);
+        if parts.contains_key(&None) {
+            self.set_status(
+                "Phrase kept: select an instrument, then Capture again",
+                true,
+                ui_time,
+            );
+            return;
         }
-        if let Some(clip) = self.project.clip_mut(track_id, clip_id) {
-            clip.notes = notes;
-            clip.control_events = controls;
-            clip.control_events
-                .sort_by_key(|p| (p.tick, p.kind.order_key(), p.channel));
+        if parts
+            .keys()
+            .flatten()
+            .any(|&id| self.project.track(id).is_none_or(|t| !t.accepts_clips()))
+        {
+            self.set_status(
+                "Phrase kept: restore or unfreeze the played track, then Capture again",
+                true,
+                ui_time,
+            );
+            return;
         }
-        self.commit_recorded_edit(&before, crate::edit::Sync::NONE);
-        self.selected_track_id = Some(track_id);
-        self.selected_clip = Some(SelectedClip::Midi(clip_id));
+        self.snapshot_clap_states_into_project();
+        let before = self.project.clone();
+        let active = self.active_track_id();
+        let count = parts.len();
+        let mut selection = None;
+        let mut names = Vec::with_capacity(count.min(2));
+        for (id, part) in parts {
+            let id = id.expect("validated destination");
+            if count <= 2 {
+                names.push(self.project.track(id).unwrap().name.clone());
+            }
+            let clip_id = insert_part(&mut self.project, id, part);
+            if selection.is_none() || active == Some(id) {
+                selection = Some((id, clip_id));
+            }
+        }
+        // Reject an over-budget *edit* without losing the buffered performance.
+        if !self.commit_edit(&before, crate::edit::Sync::NONE) {
+            return;
+        }
+        if let Some((t, c)) = selection {
+            self.selected_track_id = Some(t);
+            self.selected_clip = Some(SelectedClip::Midi(c));
+        }
         self.sync_sequence_to_engine();
         self.retro.clear();
-        self.set_status("Captured the played phrase as a MIDI clip", false, ui_time);
+        let dest = if count <= 2 {
+            names.join(" + ")
+        } else {
+            format!("{count} tracks")
+        };
+        self.set_undoable_status(format!("Captured phrase on {dest}"), ui_time);
     }
 }
 
-/// Pairs note-ons and -offs per `(channel, pitch)` FIFO, collecting
-/// persistable controller points along the way. Returns the notes, controls
-/// and the latest event tick (seeded with `anchor_tick`). Notes left open at
-/// the end of the phrase are closed at that last tick.
-pub(super) fn pair_phrase(
-    phrase: &[RetroEvent],
-    tick_of: impl Fn(&RetroEvent) -> u64,
-    anchor_tick: u64,
-) -> (Vec<MidiNote>, Vec<MidiControlPoint>, u64) {
-    let mut open = OpenNotes::new();
-    let mut notes: Vec<MidiNote> = Vec::new();
-    let mut controls: Vec<MidiControlPoint> = Vec::new();
-    let mut last_tick = anchor_tick;
-    for event in phrase {
-        let tick = tick_of(event);
-        last_tick = last_tick.max(tick);
-        let channel = event.channel;
-        match event.event {
-            LiveMidiEvent::NoteOn { pitch, velocity } => {
-                open.entry((channel, pitch))
-                    .or_default()
-                    .push((tick, velocity));
-            }
-            LiveMidiEvent::NoteOff { pitch } => {
-                if let Some(stack) = open.get_mut(&(channel, pitch))
-                    && let Some((start, velocity)) = stack.first().copied()
-                {
-                    stack.remove(0);
-                    notes.push(MidiNote {
-                        id: 0,
-                        pitch,
-                        velocity: velocity.clamp(1, 127),
-                        start_tick: start,
-                        duration_ticks: tick.saturating_sub(start).max(1),
-                        channel,
-                    });
-                }
-            }
-            LiveMidiEvent::ControlChange { cc, value } => {
-                let kind = MidiControlKind::ControlChange(cc);
-                if kind.is_persistable() {
-                    controls.push(MidiControlPoint {
-                        id: 0,
-                        tick,
-                        kind,
-                        value: kind.clamp_value(i16::from(value)),
-                        channel,
-                    });
-                }
-            }
-            LiveMidiEvent::PitchBend(bend) => {
-                controls.push(MidiControlPoint {
-                    id: 0,
-                    tick,
-                    kind: MidiControlKind::PitchBend,
-                    value: MidiControlKind::PitchBend.clamp_value(bend),
-                    channel,
-                });
-            }
-            LiveMidiEvent::ChannelPressure { value }
-            | LiveMidiEvent::PolyPressure { value, .. } => {
-                let kind = match event.event {
-                    LiveMidiEvent::PolyPressure { pitch, .. } => {
-                        MidiControlKind::PolyPressure(pitch)
-                    }
-                    _ => MidiControlKind::ChannelPressure,
-                };
-                if kind.is_persistable() {
-                    controls.push(MidiControlPoint {
-                        id: 0,
-                        tick,
-                        kind,
-                        value: kind.clamp_value(i16::from(value)),
-                        channel,
-                    });
-                }
-            }
-            LiveMidiEvent::AllNotesOff => {
-                for ((note_channel, pitch), stack) in open.iter_mut() {
-                    for (start, velocity) in stack.drain(..) {
-                        notes.push(MidiNote {
-                            id: 0,
-                            pitch: *pitch,
-                            velocity: velocity.clamp(1, 127),
-                            start_tick: start,
-                            duration_ticks: tick.saturating_sub(start).max(1),
-                            channel: *note_channel,
-                        });
-                    }
-                }
-            }
-        }
+fn insert_part(project: &mut Project, track: u64, mut p: Part) -> u64 {
+    let start = p
+        .notes
+        .iter()
+        .map(|n| n.start_tick)
+        .chain(p.controls.iter().map(|v| v.tick))
+        .min()
+        .unwrap();
+    let end = p
+        .notes
+        .iter()
+        .map(|n| n.start_tick.saturating_add(n.duration_ticks))
+        .chain(p.controls.iter().map(|v| v.tick.saturating_add(1)))
+        .max()
+        .unwrap();
+    let id = project
+        .add_clip(
+            track,
+            "Captured Phrase",
+            start,
+            end.saturating_sub(start).max(1),
+        )
+        .expect("validated destination");
+    p.notes.sort_by_key(|n| (n.start_tick, n.pitch, n.channel));
+    for n in &mut p.notes {
+        n.id = project.allocate_id();
+        n.start_tick -= start;
     }
-    // Close still-open notes at the phrase end.
-    for ((channel, pitch), stack) in open {
-        for (start, velocity) in stack {
-            notes.push(MidiNote {
+    for v in &mut p.controls {
+        v.id = project.allocate_id();
+        v.tick -= start;
+    }
+    p.controls
+        .sort_by_key(|v| (v.tick, v.kind.order_key(), v.channel));
+    let clip = project.clip_mut(track, id).unwrap();
+    clip.notes = p.notes;
+    clip.control_events = p.controls;
+    id
+}
+
+fn on_routes(routes: &Routes, fallback: Option<u64>, mut f: impl FnMut(Option<u64>)) {
+    match routes {
+        Some(ids) => ids.iter().for_each(|&id| f(Some(id))),
+        None => f(fallback),
+    }
+}
+
+pub(super) fn pair_parts(
+    events: &[RetroEvent],
+    tick_of: impl Fn(&RetroEvent) -> u64,
+    fallback: Option<u64>,
+) -> BTreeMap<Option<u64>, Part> {
+    let mut parts = BTreeMap::<Option<u64>, Part>::new();
+    let mut held = BTreeMap::<SourcePitch, VecDeque<Held>>::new();
+    let mut last = 0;
+    let finish = |parts: &mut BTreeMap<Option<u64>, Part>,
+                  channel,
+                  pitch,
+                  (start, velocity, targets): Held,
+                  t: u64| {
+        on_routes(&targets, fallback, |id| {
+            parts.entry(id).or_default().notes.push(MidiNote {
                 id: 0,
                 pitch,
                 velocity: velocity.clamp(1, 127),
-                start_tick: start,
-                duration_ticks: last_tick.saturating_sub(start).max(1),
                 channel,
+                start_tick: start,
+                duration_ticks: t.saturating_sub(start).max(1),
+            })
+        });
+    };
+    for e in events {
+        let t = tick_of(e);
+        last = last.max(t);
+        let (port, channel) = (e.port, e.channel);
+        let control = match e.event {
+            LiveMidiEvent::NoteOn { pitch, velocity } => {
+                held.entry((port, channel, pitch)).or_default().push_back((
+                    t,
+                    velocity,
+                    e.targets.clone(),
+                ));
+                None
+            }
+            LiveMidiEvent::NoteOff { pitch } => {
+                if let Some(h) = held
+                    .get_mut(&(port, channel, pitch))
+                    .and_then(VecDeque::pop_front)
+                {
+                    finish(&mut parts, channel, pitch, h, t)
+                }
+                None
+            }
+            LiveMidiEvent::AllNotesOff => {
+                for ((p, c, pitch), q) in &mut held {
+                    if (*p, *c) == (port, channel) {
+                        for h in q.drain(..) {
+                            finish(&mut parts, *c, *pitch, h, t)
+                        }
+                    }
+                }
+                None
+            }
+            LiveMidiEvent::ControlChange { cc, value } => {
+                Some((MidiControlKind::ControlChange(cc), i16::from(value)))
+            }
+            LiveMidiEvent::PitchBend(b) => Some((MidiControlKind::PitchBend, b)),
+            LiveMidiEvent::ChannelPressure { value } => {
+                Some((MidiControlKind::ChannelPressure, i16::from(value)))
+            }
+            LiveMidiEvent::PolyPressure { pitch, value } => {
+                Some((MidiControlKind::PolyPressure(pitch), i16::from(value)))
+            }
+        };
+        if let Some((kind, value)) = control.filter(|(k, _)| k.is_persistable()) {
+            on_routes(&e.targets, fallback, |id| {
+                parts
+                    .entry(id)
+                    .or_default()
+                    .controls
+                    .push(MidiControlPoint {
+                        id: 0,
+                        tick: t,
+                        kind,
+                        value: kind.clamp_value(value),
+                        channel,
+                    })
             });
         }
     }
-    (notes, controls, last_tick)
+    for ((_, channel, pitch), q) in held {
+        for h in q {
+            finish(&mut parts, channel, pitch, h, last)
+        }
+    }
+    parts.retain(|_, p| !p.notes.is_empty());
+    parts
 }

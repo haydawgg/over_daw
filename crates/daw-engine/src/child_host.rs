@@ -10,7 +10,8 @@
 //! marked crashed, ready to be reloaded.
 //!
 //! Protocol (little-endian, length-prefixed strings/blobs):
-//! parent → child: `1` INIT, `6` BLOCK, `3` SAVE_STATE, `4` LOAD_STATE,
+//! parent → child: `1` INIT, `6` BLOCK with sidechain, `7` BLOCK without,
+//! `3` SAVE_STATE, `4` LOAD_STATE,
 //! `5` SHUTDOWN. Child → parent: `101` INIT_OK, `102` BLOCK_OUT,
 //! `103` STATE (u32::MAX length = error), `255` ERROR.
 //!
@@ -34,10 +35,11 @@ use crate::plugin_isolation::{HostProcessor, IsolatedClient, IsolationEvent};
 /// Wire-format version exchanged in the INIT handshake. Bump it whenever
 /// the parent/child byte layout changes so a stale `overdaw-plugin-host`
 /// binary is rejected at startup instead of silently misparsing events.
-const CHILD_PROTOCOL_VERSION: u32 = 3;
+const CHILD_PROTOCOL_VERSION: u32 = 4;
 
 const MSG_INIT: u8 = 1;
-const MSG_BLOCK: u8 = 6; // Includes transport. Older helpers must reject this frame.
+const MSG_BLOCK: u8 = 6; // Includes two sidechain planes, even for a silent key.
+const MSG_BLOCK_NO_SIDECHAIN: u8 = 7;
 const MSG_SAVE_STATE: u8 = 3;
 const MSG_LOAD_STATE: u8 = 4;
 const MSG_SHUTDOWN: u8 = 5;
@@ -268,10 +270,16 @@ enum ControlRequest {
     LoadState(Vec<u8>, mpsc::Sender<bool>),
 }
 
+struct PendingSave {
+    edit: u32,
+    response: mpsc::Receiver<Option<Vec<u8>>>,
+}
+
 /// Main-thread access to the audio instance. The audio node owns teardown.
 #[derive(Clone)]
 pub(crate) struct ChildState {
     control_tx: mpsc::Sender<ControlRequest>,
+    pending_save: Arc<Mutex<Option<PendingSave>>>,
     worker: std::thread::Thread,
     crashed: Arc<AtomicBool>,
     last_edit: Arc<AtomicU32>,
@@ -292,20 +300,55 @@ impl ChildState {
         if self.crashed() || requested != self.applied_edit.load(Ordering::Acquire) {
             return None;
         }
+        // Main thread only. A slow SAVE is not proof of a dead child.
+        // Keep one reply across UI polls; never queue more work behind it
+        // or pay another timeout while a snapshot is still in flight.
+        let mut pending = self.pending_save.try_lock().ok()?;
+        if let Some(previous) = pending.as_ref() {
+            match previous.response.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.crashed.store(true, Ordering::Release);
+                    return None;
+                }
+                Ok(blob) => {
+                    let current = previous.edit == requested;
+                    *pending = None;
+                    if current {
+                        return self.current_snapshot(requested, blob);
+                    }
+                    // A newer edit superseded the late response. Ask again.
+                }
+            }
+        }
         let (tx, rx) = mpsc::channel();
-        self.control_tx.send(ControlRequest::SaveState(tx)).ok()?;
+        if self.control_tx.send(ControlRequest::SaveState(tx)).is_err() {
+            self.crashed.store(true, Ordering::Release);
+            return None;
+        }
         self.worker.unpark();
         match rx.recv_timeout(timeout) {
-            // The audio thread can enqueue another edit during the IPC round trip.
-            Ok(state) if !self.crashed() && self.last_edit.load(Ordering::Acquire) == requested => {
-                state
+            Ok(blob) => self.current_snapshot(requested, blob),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                *pending = Some(PendingSave {
+                    edit: requested,
+                    response: rx,
+                });
+                None
             }
-            Ok(_) => None,
-            Err(_) => {
-                // Prevent an unresponsive child from stalling every UI poll.
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 self.crashed.store(true, Ordering::Release);
                 None
             }
+        }
+    }
+
+    fn current_snapshot(&self, edit: u32, blob: Option<Vec<u8>>) -> Option<Vec<u8>> {
+        // The audio thread can enqueue another edit during the IPC round trip.
+        if !self.crashed() && self.last_edit.load(Ordering::Acquire) == edit {
+            blob
+        } else {
+            None
         }
     }
 }
@@ -322,6 +365,10 @@ pub struct IsolatedBackend {
 }
 
 impl IsolatedBackend {
+    pub(crate) fn accepts_param(&self, id: u32, manual: bool) -> bool {
+        self.client.accepts_param(id, manual)
+    }
+
     /// The child may still be waiting for a full quantum. Never save an
     /// older value while a user edit is in transit.
     pub(crate) fn begin_edit(&self) -> u32 {
@@ -530,10 +577,9 @@ impl<W: Write + Send + 'static, R: Read + Send + 'static> HostProcessor
         output_r: &mut [f32],
         events: &[IsolationEvent],
     ) {
-        let silence = vec![0.0_f32; input_l.len()];
-        self.process_sc(
-            input_l, input_r, &silence, &silence, output_l, output_r, events,
-        );
+        // Transport quanta are non-empty. No sidechain planes means no route,
+        // not a connected source which happens to be silent.
+        self.process_sc(input_l, input_r, &[], &[], output_l, output_r, events);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -554,7 +600,12 @@ impl<W: Write + Send + 'static, R: Read + Send + 'static> HostProcessor
         }
         let frames = input_l.len() as u32;
         let send = (|| -> std::io::Result<()> {
-            self.writer.write_all(&[MSG_BLOCK])?;
+            let tag = if sidechain_l.is_empty() {
+                MSG_BLOCK_NO_SIDECHAIN
+            } else {
+                MSG_BLOCK
+            };
+            self.writer.write_all(&[tag])?;
             write_u64(&mut self.writer, 0)?; // sequence (informational)
             write_u32(&mut self.writer, frames)?;
             write_transport(&mut self.writer, self.transport)?;
@@ -622,6 +673,72 @@ fn host_executable_name() -> &'static str {
     }
 }
 
+// The final spawn/handshake is still authoritative: do not mistake a
+// directory or a stale, non-executable override for an installed host.
+fn usable_host(path: &Path) -> bool {
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.is_file()
+    }
+}
+
+fn host_override() -> Option<PathBuf> {
+    std::env::var_os("OVERDAW_PLUGIN_HOST_PATH")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
+fn resolve_override(path: &Path) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH");
+    resolve_override_from(
+        path,
+        paths.as_ref().into_iter().flat_map(std::env::split_paths),
+        cfg!(windows),
+    )
+}
+
+fn resolve_override_from(
+    path: &Path,
+    search_paths: impl IntoIterator<Item = PathBuf>,
+    windows: bool,
+) -> Option<PathBuf> {
+    if path.components().count() == 1 && path.is_relative() {
+        // Like Command::new, Windows looks for ".exe" on PATH when the
+        // command has no extension. Unix uses the name literally.
+        let name = if windows && !path.as_os_str().as_encoded_bytes().contains(&b'.') {
+            path.with_extension("exe")
+        } else {
+            path.to_owned()
+        };
+        return search_paths
+            .into_iter()
+            .map(|dir| dir.join(&name))
+            .find(|candidate| usable_host(candidate));
+    }
+    // An explicit Windows path may also omit the suffix. Try the
+    // suffixed filename first, then the exact path, as Command::new does.
+    if windows
+        && path.file_name().is_some()
+        && !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        let suffixed = path.with_added_extension("exe");
+        if usable_host(&suffixed) {
+            return Some(suffixed);
+        }
+    }
+    usable_host(path).then(|| path.to_owned())
+}
+
 fn resolve_host_executable_from(exe: &Path) -> Option<PathBuf> {
     let name = host_executable_name();
     // Side-by-side in packaged builds (`<dir>/overdaw-plugin-host`), or
@@ -629,7 +746,7 @@ fn resolve_host_executable_from(exe: &Path) -> Option<PathBuf> {
     // or `target/<profile>/build/<pkg>/<hash>/out/`) to `target/<profile>/`.
     for dir in exe.ancestors().skip(1).take(6) {
         let candidate = dir.join(name);
-        if candidate.is_file() {
+        if usable_host(&candidate) {
             return Some(candidate);
         }
         if dir.file_name().is_some_and(|segment| segment == "target") {
@@ -639,14 +756,24 @@ fn resolve_host_executable_from(exe: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Whether the desktop app can attempt to enable third-party CLAP isolation.
+/// Bridge builds host plug-ins through the app itself. Other builds need
+/// the standalone helper or a configured override. This does not spawn it.
+#[must_use]
+pub fn isolation_host_configured() -> bool {
+    if let Some(path) = host_override() {
+        // The bridge also gives an explicit override priority over self-hosting.
+        return resolve_override(&path).is_some();
+    }
+    cfg!(plugin_bridge) || resolve_host_executable().is_some()
+}
+
 /// Locates the `overdaw-plugin-host` executable: `OVERDAW_PLUGIN_HOST_PATH`
 /// override, else next to the current executable or in an enclosing Cargo
 /// profile directory (`target/<profile>/`).
 pub(crate) fn resolve_host_executable() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("OVERDAW_PLUGIN_HOST_PATH")
-        && !path.is_empty()
-    {
-        return Some(PathBuf::from(path));
+    if let Some(path) = host_override() {
+        return resolve_override(&path);
     }
     let exe = std::env::current_exe().ok()?;
     resolve_host_executable_from(&exe)
@@ -817,6 +944,7 @@ fn spawn_isolated_node_from(
     Ok(IsolatedBackend {
         state: ChildState {
             worker: client.worker(),
+            pending_save: Arc::default(),
             control_tx,
             crashed: Arc::clone(&crashed),
             last_edit: Arc::new(AtomicU32::new(0)),
@@ -989,7 +1117,7 @@ pub fn run_child_host() -> i32 {
                     return 1;
                 }
             }
-            MSG_BLOCK => {
+            MSG_BLOCK | MSG_BLOCK_NO_SIDECHAIN => {
                 let Some(node) = node.as_mut() else {
                     return 1;
                 };
@@ -1009,13 +1137,16 @@ pub fn run_child_host() -> i32 {
                     Ok(v) => v,
                     Err(_) => return 0,
                 };
-                let sc_l = match read_f32s(&mut input, frames) {
-                    Ok(v) => v,
-                    Err(_) => return 0,
-                };
-                let sc_r = match read_f32s(&mut input, frames) {
-                    Ok(v) => v,
-                    Err(_) => return 0,
+                let sidechain = if tag[0] == MSG_BLOCK {
+                    let Ok(left) = read_f32s(&mut input, frames) else {
+                        return 0;
+                    };
+                    let Ok(right) = read_f32s(&mut input, frames) else {
+                        return 0;
+                    };
+                    Some((left, right))
+                } else {
+                    None
                 };
                 let count = read_u32(&mut input).unwrap_or(0) as usize;
                 let mut events = Vec::with_capacity(count.min(1024));
@@ -1034,7 +1165,9 @@ pub fn run_child_host() -> i32 {
                 node.process_block_sc(
                     &in_l,
                     &in_r,
-                    Some((&sc_l, &sc_r)),
+                    sidechain
+                        .as_ref()
+                        .map(|(l, r)| (l.as_slice(), r.as_slice())),
                     &mut out_l,
                     &mut out_r,
                     frames,
@@ -1189,6 +1322,67 @@ mod tests {
         assert!(!node.is_bypassed());
     }
 
+    fn write_test_host(path: &Path) {
+        std::fs::write(path, b"test helper").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn host_override_rejects_missing_directory_and_unexecutable_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = dir.path().join(host_executable_name());
+        let app = dir.path().join("overdaw");
+        assert_eq!(resolve_override(&host), None);
+        assert_eq!(resolve_override(dir.path()), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&host, b"not executable").unwrap();
+            std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(resolve_override(&host), None);
+            assert_eq!(resolve_host_executable_from(&app), None);
+        }
+        write_test_host(&host);
+        assert_eq!(resolve_override(&host), Some(host.clone()));
+        assert_eq!(resolve_host_executable_from(&app), Some(host));
+    }
+
+    #[test]
+    fn windows_host_override_resolves_implicit_exe_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = || [dir.path().to_owned()];
+        let bare = Path::new("overdaw-plugin-host");
+        let path = dir.path().join(bare);
+        let exe = path.with_extension("exe");
+        write_test_host(&exe);
+
+        assert_eq!(
+            resolve_override_from(bare, paths(), true),
+            Some(exe.clone())
+        );
+        assert_eq!(resolve_override_from(&path, [], true), Some(exe.clone()));
+        assert_eq!(resolve_override_from(&exe, [], true), Some(exe));
+        assert_eq!(resolve_override_from(bare, paths(), false), None);
+        assert_eq!(resolve_override_from(&path, [], false), None);
+
+        let versioned = dir.path().join("custom-host.1");
+        let versioned_exe = versioned.with_added_extension("exe");
+        write_test_host(&versioned_exe);
+        assert_eq!(
+            resolve_override_from(&versioned, [], true),
+            Some(versioned_exe)
+        );
+        assert_eq!(
+            resolve_override_from(Path::new("custom-host.1"), paths(), true),
+            None,
+            "a bare command with an extension is searched literally"
+        );
+    }
+
     #[test]
     fn resolve_host_executable_finds_side_by_side_and_cargo_test_layouts() {
         let dir = tempfile::tempdir().unwrap();
@@ -1197,7 +1391,7 @@ mod tests {
         let debug_dir = target_dir.join("debug");
         std::fs::create_dir_all(&debug_dir).unwrap();
         let host_bin = debug_dir.join(name);
-        std::fs::write(&host_bin, b"").unwrap();
+        write_test_host(&host_bin);
 
         let side_by_side = debug_dir.join("overdaw.exe");
         let deps_bin = debug_dir.join("deps").join("daw_engine-abc.exe");
@@ -1220,7 +1414,7 @@ mod tests {
             .join("debug")
             .join(name);
         std::fs::create_dir_all(triple_host.parent().unwrap()).unwrap();
-        std::fs::write(&triple_host, b"").unwrap();
+        write_test_host(&triple_host);
 
         assert_eq!(
             resolve_host_executable_from(&side_by_side),
@@ -1238,9 +1432,19 @@ mod tests {
 
         // Do not climb above `target/` into unrelated parent folders.
         let decoy = dir.path().join(name);
-        std::fs::write(&decoy, b"").unwrap();
+        write_test_host(&decoy);
         let isolated_root = target_dir.join("release").join("deps").join("daw_engine");
         assert_eq!(resolve_host_executable_from(&isolated_root), None);
+
+        // A debug helper does not satisfy a release install. Building the
+        // matching sidecar makes it immediately discoverable.
+        let release = target_dir.join("release");
+        let app = release.join("daw-ui");
+        assert_eq!(resolve_host_executable_from(&app), None);
+        std::fs::create_dir_all(&release).unwrap();
+        let release_host = release.join(name);
+        write_test_host(&release_host);
+        assert_eq!(resolve_host_executable_from(&app), Some(release_host));
     }
 
     #[test]

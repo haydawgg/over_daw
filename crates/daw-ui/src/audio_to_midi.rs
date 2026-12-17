@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 
 use daw_core::ClapPluginConfig;
-use daw_engine::audio_to_midi::StemKind as MidiStemKind;
-use daw_engine::{
+use daw_transcribe::StemKind as MidiStemKind;
+use daw_transcribe::{
     AudioSource, ImportOptions, ImportResult, InstrumentChoice, InstrumentRole, PipelineConfig,
     PipelineProgress, SeparatorBackend, TranscriptionConfig, TranscriptionMode,
     apply_import_result_with_options,
@@ -15,7 +15,7 @@ use eframe::egui;
 use crate::project_files::FilePicker;
 use crate::{DawApp, first_selected_clip};
 
-use daw_engine::audio_to_midi::worker::{Quality, spawn_pipeline_with_quality};
+use daw_transcribe::worker::{Quality, spawn_pipeline_with_quality};
 mod clip_tracks;
 mod correction;
 
@@ -125,7 +125,7 @@ impl Default for AudioToMidiPanel {
             follow_tempo_drift: false,
             include_muted_audio_stems: false,
             keep_stem_audio: true,
-            soundfont_path: daw_engine::find_available_soundfont(),
+            soundfont_path: daw_transcribe::find_available_soundfont(),
             sf_download_rx: None,
             sf_download_progress: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             sf_download_cancel: None,
@@ -353,7 +353,7 @@ impl AudioToMidiPanel {
         if std::thread::Builder::new()
             .name("overdaw-soundfont-download".to_owned())
             .spawn(move || {
-                let result = daw_engine::ensure_default_soundfont(&worker_cancel, &|frac| {
+                let result = daw_transcribe::ensure_default_soundfont(&worker_cancel, &|frac| {
                     progress.store(frac.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
                 })
                 .map_err(|err| err.to_string());
@@ -414,6 +414,23 @@ fn retire_job(job: AudioToMidiJob) {
         // Could not wait for the worker: keep the folder (leaving temp
         // files behind is safer than deleting under a live writer).
         eprintln!("audio-to-MIDI: could not start cleanup thread ({err}); staging kept");
+    }
+}
+
+// Stop clears the live session before the audio worker returns. The pending
+// batch still needs the original tracks for both its WAVs and its MIDI.
+fn import_blocker(
+    replace: bool,
+    recording: &crate::recording::RecordingState,
+) -> Option<&'static str> {
+    if !replace {
+        None
+    } else if recording.is_finalizing() {
+        Some("Wait for the recording to finish saving before replacing tracks")
+    } else if recording.session.is_some() || !recording.unsaved_takes.is_empty() {
+        Some("Finish or discard the current recording before replacing tracks")
+    } else {
+        None
     }
 }
 
@@ -491,7 +508,12 @@ impl DawApp {
             match &panel.file_path {
                 Some(path) => AudioSource::File(path.clone()),
                 None => {
-                    self.set_status("Choose an audio file or paste a YouTube URL", true, ui_time);
+                    let hint = if cfg!(feature = "youtube") {
+                        "Choose an audio file or paste a YouTube URL"
+                    } else {
+                        "Choose an audio file"
+                    };
+                    self.set_status(hint, true, ui_time);
                     return;
                 }
             }
@@ -565,16 +587,9 @@ impl DawApp {
     }
 
     fn commit_reviewed_import(&mut self, ui_time: f64) {
-        // Replacing every track would strand a live recording and any
-        // parked (unsaved) takes, whose retry would target dead tracks.
-        if self.audio_to_midi.replace_existing
-            && (self.recording.session.is_some() || !self.recording.unsaved_takes.is_empty())
+        if let Some(message) = import_blocker(self.audio_to_midi.replace_existing, &self.recording)
         {
-            self.set_status(
-                "Finish or discard the current recording before replacing tracks",
-                true,
-                ui_time,
-            );
+            self.set_status(message, true, ui_time);
             return;
         }
         self.flush_midi_learn_gesture();
@@ -602,7 +617,7 @@ impl DawApp {
         };
         // Never cut an import short at the track limit: check the whole
         // import against the free slots first and explain the shortfall.
-        let needed = daw_engine::import_track_count(&review.result, &options);
+        let needed = daw_transcribe::import_track_count(&review.result, &options);
         let existing = if options.replace_existing_tracks {
             0
         } else {
@@ -631,7 +646,7 @@ impl DawApp {
         // Nothing is created on disk for a MIDI/GM-only import.
         let media_dir =
             crate::recording::recordings_dir(self.doc.path.as_deref()).join("Audio to MIDI");
-        let result = match daw_engine::adopt_import_media(
+        let result = match daw_transcribe::adopt_import_media(
             &review.result,
             &options.track_choices,
             options.include_muted_audio_stems,
@@ -1009,8 +1024,10 @@ impl DawApp {
             ui.label(
                 crate::theme::heading(if reviewing {
                     "Review & Choose Instruments"
-                } else {
+                } else if cfg!(feature = "youtube") {
                     "Import Audio / YouTube to MIDI"
+                } else {
+                    "Import Audio to MIDI"
                 })
                 .size(16.0),
             );
@@ -1344,12 +1361,16 @@ impl DawApp {
                     ui.add_space(6.0);
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
+                let blocker = import_blocker(self.audio_to_midi.replace_existing, &self.recording);
+                if let Some(message) = blocker {
+                    ui.label(message);
+                }
                 ui.add_space(10.0);
                 crate::theme::footer(ui, |ui| {
                     use crate::theme::{Button, Kind};
-                    let any_enabled = review.enabled.iter().any(|&on| on);
+                    let can_add = blocker.is_none() && review.enabled.iter().any(|&on| on);
                     if ui
-                        .add_enabled(any_enabled, Button::primary("Add to Project").min_width(110.0))
+                        .add_enabled(can_add, Button::primary("Add to Project").min_width(110.0))
                         .clicked()
                     {
                         apply_clicked = true;
@@ -1412,6 +1433,7 @@ impl DawApp {
                 .show(ui, |ui| {
                     ui.set_width(516.0);
                     ui.add_enabled_ui(!running, |ui| {
+                        #[cfg(feature = "youtube")]
                         ui.horizontal(|ui| {
                             ui.label("YouTube URL");
                             ui.add(
@@ -1661,7 +1683,7 @@ mod tests {
             .map(|dir| dir.path().to_path_buf())
             .expect("stem audio is staged in scratch space");
         assert!(
-            !staging.starts_with(daw_engine::audio_to_midi::model_cache_dir()),
+            !staging.starts_with(daw_transcribe::model_cache_dir()),
             "never in the OS model cache"
         );
 
@@ -1790,8 +1812,8 @@ mod tests {
         }
     }
 
-    fn empty_result() -> daw_engine::ImportResult {
-        daw_engine::ImportResult {
+    fn empty_result() -> daw_transcribe::ImportResult {
+        daw_transcribe::ImportResult {
             source_audio: None,
             title: "test".to_owned(),
             bpm: None,
@@ -1847,14 +1869,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn import_larger_than_the_free_track_slots_is_refused_whole() {
-        let mut app = DawApp::new();
-        while app.project.add_track("Filler").is_some() {}
-        let tracks_before = app.project.tracks.len();
-        let mut result = empty_result();
-        result.duration_secs = 2.0;
-        let stem = daw_engine::audio_to_midi::StemTranscription {
+    fn bass_stem() -> daw_transcribe::StemTranscription {
+        daw_transcribe::StemTranscription {
             kind: MidiStemKind::Bass,
             name: "Bass".to_owned(),
             role: InstrumentRole::classify(MidiStemKind::Bass, &Default::default()),
@@ -1865,7 +1881,76 @@ mod tests {
             control_events: Vec::new(),
             audio_stem_path: None,
             extracted_drum_kit: None,
-        };
+        }
+    }
+
+    fn import_during_finalization(replace: bool) {
+        use crate::recording::tests::{stop_mixed_take, wait_for_recording};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = DawApp::new();
+        app.doc.path = Some(dir.path().join("Song.overdaw.json"));
+        let keys = app.project.tracks[0].id;
+        let mic = app.project.add_track("Mic").unwrap();
+        let mut result = empty_result();
+        result.duration_secs = 2.0;
+        result.stems = vec![bass_stem()];
+        app.audio_to_midi.replace_existing = replace;
+        app.audio_to_midi.review = Some(PendingReview {
+            choices: vec![InstrumentChoice::BuiltIn(result.stems[0].role)],
+            enabled: vec![true],
+            result,
+            _staging: None,
+        });
+
+        stop_mixed_take(&mut app, keys, mic);
+        app.commit_reviewed_import(0.1);
+        if replace {
+            assert!(app.audio_to_midi.review.is_some(), "review kept for retry");
+            assert_eq!(app.undo.history.undo_len(), 0);
+            assert_eq!(app.project.tracks.len(), 2);
+        } else {
+            assert!(app.audio_to_midi.review.is_none(), "append committed");
+            assert_eq!(app.project.tracks.len(), 3);
+        }
+        wait_for_recording(&mut app);
+        assert!(app.recording.unsaved_takes.is_empty());
+        assert_eq!(app.project.track(keys).unwrap().clips[0].notes[0].pitch, 60);
+        assert_eq!(app.project.track(mic).unwrap().audio_clips.len(), 1);
+
+        if replace {
+            // An explicit retry can now replace tracks. Undo must restore
+            // the landed take, not the pre-recording project.
+            let recorded = app.project.clone();
+            app.commit_reviewed_import(0.2);
+            assert!(app.audio_to_midi.review.is_none());
+            assert_eq!(app.project.tracks.len(), 1);
+            app.perform_undo(0.3);
+            assert!(!crate::projects_differ_ignoring_runtime(
+                &app.project,
+                &recorded
+            ));
+        }
+    }
+
+    #[test]
+    fn replace_waits_for_finalizing_mixed_take_and_keeps_review() {
+        import_during_finalization(true);
+    }
+
+    #[test]
+    fn append_preserves_finalizing_mixed_take() {
+        import_during_finalization(false);
+    }
+
+    #[test]
+    fn import_larger_than_the_free_track_slots_is_refused_whole() {
+        let mut app = DawApp::new();
+        while app.project.add_track("Filler").is_some() {}
+        let tracks_before = app.project.tracks.len();
+        let mut result = empty_result();
+        result.duration_secs = 2.0;
+        let stem = bass_stem();
         result.stems = vec![stem.clone(), stem];
         app.audio_to_midi.replace_existing = false;
         app.audio_to_midi.review = Some(PendingReview {
@@ -1950,6 +2035,7 @@ mod tests {
         assert!(error.contains("Not enough track slots"), "{error}");
     }
 
+    #[cfg(feature = "youtube")]
     #[test]
     fn invalid_youtube_url_fails_fast_and_deterministically() {
         let mut app = DawApp::new();
@@ -1961,9 +2047,10 @@ mod tests {
         assert!(error.contains("not a URL"), "{error}");
     }
 
+    #[cfg(feature = "youtube")]
     #[test]
     fn youtube_without_yt_dlp_surfaces_an_actionable_error() {
-        if daw_engine::audio_to_midi::ingest::find_executable("yt-dlp").is_some() {
+        if daw_transcribe::ingest::find_executable("yt-dlp").is_some() {
             // With yt-dlp installed this would attempt a real download;
             // the missing-tool path is covered where the tool is absent.
             return;
@@ -1991,8 +2078,8 @@ mod tests {
         let mut result = empty_result();
         result.bpm = Some(120.0);
         result.duration_secs = 8.0;
-        let notes: Vec<daw_engine::audio_to_midi::TranscribedNote> = (0..70_000)
-            .map(|i| daw_engine::audio_to_midi::TranscribedNote {
+        let notes: Vec<daw_transcribe::TranscribedNote> = (0..70_000)
+            .map(|i| daw_transcribe::TranscribedNote {
                 pitch: 21 + (i % 88) as u8,
                 velocity: 90,
                 start_secs: f64::from(i) * 0.0001,
@@ -2001,7 +2088,7 @@ mod tests {
                 pitch_bend: None,
             })
             .collect();
-        result.stems = vec![daw_engine::audio_to_midi::StemTranscription {
+        result.stems = vec![daw_transcribe::StemTranscription {
             kind: MidiStemKind::Piano,
             name: "Piano".to_owned(),
             role: InstrumentRole::classify(MidiStemKind::Piano, &Default::default()),

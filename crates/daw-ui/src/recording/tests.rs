@@ -1,7 +1,7 @@
 use super::*;
 use daw_core::SharedTelemetry;
 
-fn wait_for_recording(app: &mut DawApp) {
+pub(crate) fn wait_for_recording(app: &mut DawApp) {
     let job = app
         .recording
         .finalization
@@ -12,6 +12,53 @@ fn wait_for_recording(app: &mut DawApp) {
         .recv_timeout(Duration::from_secs(15))
         .expect("recording job finished");
     app.complete_recording_finalization(job.generation, Some(results), job.midi, 0.0);
+}
+
+#[test]
+fn recording_landing_is_independent_of_a_held_mixer_fader() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, track) = midi_test_app();
+    app.files.recovery = None;
+    app.doc.path = Some(dir.path().join("Song.overdaw.json"));
+    app.recording.session.as_mut().unwrap().audio = Some(AudioTake {
+        started: true,
+        sample_rate: 48_000,
+        samples: vec![0.25; 9_600],
+        ..Default::default()
+    });
+    let original = app.project.track(track).unwrap().volume;
+    // Stop hands off the audio to the worker. The mixer stays editable.
+    assert!(!app.finish_recording(0.0, true));
+    assert!(app.recording.is_finalizing());
+    app.undo.frame_before = Some(app.project.clone());
+    app.project.track_mut(track).unwrap().volume = 0.31;
+    app.commit_frame_edits(true, false);
+    wait_for_recording(&mut app);
+    let wav = PathBuf::from(&app.project.track(track).unwrap().audio_clips[0].file_path);
+    // Moving an already-held fader normally doesn't capture a new frame
+    // snapshot. A fresh gesture, on the other hand, does.
+    if !app.undo.gesture_in_progress {
+        app.undo.frame_before = Some(app.project.clone());
+    }
+    app.project.track_mut(track).unwrap().volume = 0.41;
+    app.commit_frame_edits(true, false);
+    app.commit_frame_edits(false, false);
+
+    let state = |app: &DawApp| {
+        let t = app.project.track(track).unwrap();
+        (t.audio_clips.len(), t.volume)
+    };
+    assert_eq!(state(&app), (1, 0.41));
+    for expected in [(1, 0.31), (0, 0.31), (0, original)] {
+        app.perform_undo(0.5);
+        assert_eq!(state(&app), expected);
+    }
+    assert!(!app.undo.history.can_undo());
+    for expected in [(0, 0.31), (1, 0.31), (1, 0.41)] {
+        app.perform_redo(0.6);
+        assert_eq!(state(&app), expected);
+    }
+    assert!(wav.is_file());
 }
 
 #[test]
@@ -88,11 +135,14 @@ fn hardware_recording_keeps_same_pitch_notes_on_different_channels_apart() {
 
 #[test]
 fn retro_pairs_same_pitch_notes_per_channel() {
-    use super::retro::pair_phrase;
+    use super::retro::pair_parts;
     let event = |event, channel, song_tick| RetroEvent {
         event,
         at_ns: song_tick,
         song_tick: Some(song_tick),
+        port: None,
+        linear: Some(song_tick),
+        targets: None,
         channel,
     };
     let phrase = vec![
@@ -115,9 +165,11 @@ fn retro_pairs_same_pitch_notes_per_channel() {
         event(LiveMidiEvent::NoteOff { pitch: 64 }, Some(2), 220),
         event(LiveMidiEvent::NoteOff { pitch: 64 }, Some(3), 330),
     ];
-    let (notes, controls, last_tick) = pair_phrase(&phrase, |event| event.song_tick.unwrap(), 0);
-    assert!(controls.is_empty());
-    assert_eq!(last_tick, 330);
+    let part = pair_parts(&phrase, |e| e.song_tick.unwrap(), Some(1))
+        .remove(&Some(1))
+        .unwrap();
+    assert!(part.controls.is_empty());
+    let notes = part.notes;
     assert_eq!(notes.len(), 2);
     let ch2 = notes.iter().find(|note| note.channel == Some(2)).unwrap();
     assert_eq!((ch2.start_tick, ch2.duration_ticks), (100, 120));
@@ -279,6 +331,99 @@ fn failed_take_is_parked_and_retry_commits_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The journal's drive fills up mid-take while the project folder is fine:
+/// the whole take, including everything captured after the failure, still
+/// lands as a clip.
+#[test]
+fn journal_write_failure_mid_take_still_lands_the_whole_take() {
+    let mut app = DawApp::new();
+    let track_id = app.project.tracks[0].id;
+    let dir = tempfile::tempdir().unwrap();
+    app.doc.path = Some(dir.path().join("Song.overdaw.json"));
+    let journal_dir = dir.path().join("journal");
+    std::fs::create_dir_all(&journal_dir).unwrap();
+    let journal =
+        crate::recording_journal::TakeJournal::start(&journal_dir, "Take", 48_000).unwrap();
+    journal.fail_writes_at(100_000);
+    let frames = 240_000;
+    let take: Vec<f32> = (0..frames * 2).map(|i| (i % 997) as f32 * 0.001).collect();
+    let mut audio = AudioTake {
+        journal: Some(journal),
+        started: true,
+        sample_rate: 48_000,
+        ..Default::default()
+    };
+    for chunk in take.chunks(4_800) {
+        audio.samples.extend_from_slice(chunk);
+        let _ = audio.sync_journal();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(audio.captured_frames(), frames as u64);
+    app.recording.session = Some(RecordSession {
+        track_id,
+        extra_audio: Vec::new(),
+        midi: Vec::new(),
+        phase: RecordPhase::Recording {
+            start_tick: 0,
+            loop_len_ticks: 0,
+            wrap_count: 0,
+            last_raw_tick: 0,
+            prev_playhead_tick: 0,
+            audio_pass_frames: Vec::new(),
+        },
+        audio: Some(audio),
+    });
+    assert!(!app.finish_recording(0.0, true));
+    wait_for_recording(&mut app);
+    assert!(app.recording.unsaved_takes.is_empty(), "nothing parked");
+    let clips = &app.project.track(track_id).unwrap().audio_clips;
+    assert_eq!(clips.len(), 1, "the take landed");
+    let mut reader = hound::WavReader::open(&clips[0].file_path).unwrap();
+    assert_eq!(reader.duration() as usize, frames, "no audio was lost");
+    let landed: Vec<f32> = reader.samples::<f32>().map(Result::unwrap).collect();
+    assert_eq!(landed, take);
+}
+
+#[test]
+fn normal_save_retires_a_take_after_a_missing_recovery_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal_dir = dir.path().join("journal");
+    let project_path = dir.path().join("Song.overdaw.json");
+    let (mut app, id) = midi_test_app();
+    app.files.recovery = None;
+    app.doc.path = Some(project_path.clone());
+    let mut audio = AudioTake {
+        journal: Some(TakeJournal::start(&journal_dir, "Vocal", 48_000).unwrap()),
+        started: true,
+        sample_rate: 48_000,
+        samples: vec![0.25; 9_600],
+        ..Default::default()
+    };
+    assert_eq!(audio.sync_journal(), None);
+    app.recording.session.as_mut().unwrap().audio = Some(audio);
+    assert!(!app.finish_recording(0.0, true));
+    wait_for_recording(&mut app);
+    let published = PathBuf::from(&app.project.track(id).unwrap().audio_clips[0].file_path);
+    assert_eq!(app.recording.awaiting_save.len(), 1);
+    let manifest = manifest_path_for(&app.recording.awaiting_save[0].1.path);
+    assert!(manifest.exists());
+    // A stale save, or one from before placement, must not retire this take.
+    app.recording.release_saved_journals(&Project::demo_4bar());
+    assert!(manifest.exists());
+    app.finish_save(project_path.clone(), false, false, 0.1);
+    assert!(project_path.is_file());
+    assert!(app.recording.awaiting_save.is_empty());
+    assert!(!manifest.exists());
+    drop(app);
+    let recovered =
+        crate::recording_journal::recover_orphans(&journal_dir, &dir.path().join("Recovered"));
+    assert!(recovered.is_empty());
+    let saved = Project::load_from_file(&project_path).unwrap();
+    let file = &saved.track(id).unwrap().audio_clips[0].file_path;
+    assert_eq!(dir.path().join(file), published);
+    assert!(published.is_file());
+}
+
 #[test]
 fn project_switch_during_finalization_parks_the_finished_take() {
     let mut app = DawApp::new();
@@ -327,6 +472,23 @@ fn project_switch_during_finalization_parks_the_finished_take() {
     assert!(!read_parked_take(&path).unwrap().is_empty());
     app.discard_unsaved_takes();
     assert!(!path.exists());
+}
+
+/// Stop a mixed take but don't poll the worker yet, so callers can exercise
+/// the window between Stop and the single edit that places both clips.
+pub(crate) fn stop_mixed_take(app: &mut DawApp, keys: u64, mic: u64) {
+    let mut session = midi_recording_session(keys);
+    session.track_id = mic;
+    session.audio = Some(AudioTake {
+        samples: vec![0.125; 24_000],
+        sample_rate: 48_000,
+        started: true,
+        ..Default::default()
+    });
+    app.recording.session = Some(session);
+    app.transport.playhead_tick = 480;
+    app.finish_recording_as_edit(0.0);
+    assert!(app.recording.is_finalizing());
 }
 
 #[test]
@@ -1109,7 +1271,7 @@ fn escape_cancels_count_in_unless_a_dialog_owns_escape() {
             started_at: 0.0,
             total_beats: 4,
             start_tick: 0,
-            seen_stopped: false,
+            generation: 0,
         },
         audio: None,
     };
@@ -1299,6 +1461,162 @@ fn learned_record_stop_commits_the_preceding_midi_and_guards_new() {
             .clips
             .is_empty()
     );
+}
+
+#[test]
+fn overdub_beyond_the_source_cycle_keeps_a_playable_linear_take() {
+    for (start, end) in [(4_000, 4_120), (3_800, 3_920), (240, 360)] {
+        let (mut app, id) = midi_test_app();
+        let old_id = app.project.add_clip(id, "Loop", 0, 3_840).unwrap();
+        app.project.add_note(id, old_id, 55, 100, 120, 60).unwrap();
+        assert!(app.project.set_clip_looped(id, old_id, true));
+        assert!(app.project.resize_clip(id, old_id, 7_680));
+        let old = app.project.clip(id, old_id).unwrap().clone();
+        app.recording.midi_overdub = true;
+        app.transport.playhead_tick = start;
+        app.record_note_on(60, 90, 0);
+        app.transport.playhead_tick = end;
+        app.record_note_off(60, 0);
+        // A controller alone outside the source is enough to require a new take.
+        if start == 240 {
+            app.record_midi_event(MidiSource::Local, LiveMidiEvent::PitchBend(500), 3_840);
+        }
+        app.transport.playhead_tick = 4_200;
+        assert!(app.finish_recording_as_edit(1.0));
+        let loaded = Project::from_json(&app.project.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(loaded.clip(id, old_id).unwrap(), &old);
+        let clips = &loaded.track(id).unwrap().clips;
+        assert_eq!(clips.len(), 2);
+        let take = clips.iter().find(|c| c.id != old_id).unwrap();
+        assert!(!take.looped);
+        let notes = take.effective_note_occurrences();
+        assert_eq!(notes.len(), 1);
+        assert_eq!((notes[0].1, notes[0].2), (start, end));
+        if start == 240 {
+            let points = take.effective_control_occurrences();
+            assert_eq!(points.len(), 1);
+            assert_eq!((points[0].1, points[0].0.value), (3_840, 500));
+        }
+        let undone = app.undo.history.undo(&app.project).unwrap();
+        assert_eq!(undone.track(id).unwrap().clips, vec![old]);
+    }
+}
+
+#[test]
+fn mid_loop_recording_keeps_notes_and_controllers_on_their_playable_pass() {
+    for origin in [0, 2_880] {
+        let mut app = DawApp::new();
+        let id = app.project.tracks[0].id;
+        app.project.tracks[0].armed = true;
+        app.project.transport.loop_region = daw_core::LoopRegion {
+            enabled: true,
+            start_tick: origin,
+            end_tick: origin + 960,
+        };
+        app.transport.playhead_tick = origin + 480;
+        app.project.transport.playhead_tick = app.transport.playhead_tick;
+        app.recording.count_in_bars = 0;
+        app.recording.midi_overdub = false;
+        let _engine = crate::edit::tests::attach_engine(&mut app);
+        app.start_recording(0.0);
+
+        // Hold one note through the wrap, bend at the seam, then play another.
+        app.transport.playhead_tick = origin + 600;
+        app.record_note_on(60, 100, 0);
+        app.transport.playhead_tick = origin;
+        app.poll_loop_wraps();
+        let rel = app.record_rel_tick(0);
+        app.record_midi_event(MidiSource::Local, LiveMidiEvent::PitchBend(500), rel);
+        app.transport.playhead_tick = origin + 60;
+        app.record_note_off(60, 0);
+        app.transport.playhead_tick = origin + 120;
+        app.record_note_on(62, 100, 0);
+        app.transport.playhead_tick = origin + 240;
+        assert!(app.finish_recording_as_edit(1.0));
+
+        let loaded = Project::from_json(&app.project.to_json_pretty().unwrap()).unwrap();
+        let clip = &loaded.track(id).unwrap().clips[0];
+        let playable: Vec<_> = clip
+            .effective_note_occurrences()
+            .into_iter()
+            .map(|(note, start, end)| (note.pitch, start, end))
+            .collect();
+        assert_eq!(playable, [(60, 0, 60), (62, 120, 240)]);
+        assert_eq!((clip.start_tick, clip.length_ticks), (origin, 960));
+        assert_eq!((clip.takes.len(), clip.active_take), (2, 1));
+        let first = &clip.takes[0].notes[0];
+        assert_eq!(
+            (first.pitch, first.start_tick, first.end_tick()),
+            (60, 600, 960)
+        );
+        assert!(clip.takes[0].control_events.is_empty());
+        assert_eq!(clip.control_events.len(), 1);
+        assert_eq!(clip.control_events[0].tick, 0);
+        let undone = app.undo.history.undo(&app.project).unwrap();
+        assert!(undone.track(id).unwrap().clips.is_empty());
+    }
+}
+
+#[test]
+fn mid_loop_overdub_ending_at_the_seam_stays_in_the_existing_clip() {
+    let (mut app, id) = midi_test_app();
+    let old = app.project.add_clip(id, "Verse", 0, 3_840).unwrap();
+    app.recording.midi_overdub = true;
+    app.project.transport.loop_region = daw_core::LoopRegion {
+        enabled: true,
+        start_tick: 0,
+        end_tick: 960,
+    };
+    let RecordPhase::Recording {
+        start_tick,
+        loop_len_ticks,
+        ..
+    } = &mut app.recording.session.as_mut().unwrap().phase
+    else {
+        unreachable!();
+    };
+    *start_tick = 480;
+    *loop_len_ticks = 960;
+    app.recording.punch_out_tick = Some(960);
+    app.transport.playhead_tick = 600;
+    app.record_note_on(64, 90, 0);
+    // The UI observes punch-out just after the wrap.
+    app.transport.playhead_tick = 20;
+    assert!(app.finish_recording_as_edit(1.0));
+    assert_eq!(app.project.track(id).unwrap().clips.len(), 1);
+    let clip = app.project.clip(id, old).unwrap();
+    assert!(clip.takes.is_empty());
+    assert_eq!(
+        (clip.notes[0].start_tick, clip.notes[0].end_tick()),
+        (600, 960)
+    );
+}
+
+#[test]
+fn sustained_midi_note_survives_both_sides_of_a_loop_seam() {
+    let (mut app, id) = midi_test_app();
+    let sig = app.project.transport.time_signature;
+    app.project.transport.loop_region = daw_core::LoopRegion::bars(0, 1, sig, true);
+    let session = app.recording.session.as_mut().unwrap();
+    if let RecordPhase::Recording { loop_len_ticks, .. } = &mut session.phase {
+        *loop_len_ticks = 3_840;
+    }
+    app.transport.playhead_tick = 3_700;
+    app.record_note_on(60, 90, 0);
+    app.transport.playhead_tick = 60;
+    app.poll_loop_wraps();
+    app.record_note_off(60, 0);
+    assert!(app.finish_recording_as_edit(1.0));
+    let loaded = Project::from_json(&app.project.to_json_pretty().unwrap()).unwrap();
+    let clip = &loaded.track(id).unwrap().clips[0];
+    assert_eq!(clip.takes.len(), 2);
+    assert_eq!(clip.active_take, 1);
+    assert_eq!(clip.notes, clip.takes[1].notes);
+    let first = &clip.takes[0].notes[0];
+    let second = &clip.notes[0];
+    assert_ne!(first.id, second.id);
+    assert_eq!((first.start_tick, first.duration_ticks), (3_700, 140));
+    assert_eq!((second.start_tick, second.duration_ticks), (0, 60));
 }
 
 #[test]
@@ -2415,6 +2733,194 @@ fn input_overflow_is_padded_with_silence_to_keep_the_take_aligned() {
 }
 
 #[test]
+fn section_edits_preserve_song_and_history_when_count_in_starts_mid_drag() {
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    ctx.enable_accesskit();
+    let mut app = DawApp::new();
+    app.apply_capture_scenario(crate::capture::Scenario::Sections);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut draw = |app: &mut DawApp, events| {
+        let mut result = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1300., 800.),
+                )),
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ui| eframe::App::ui(app, ui, &mut frame),
+        );
+        result.textures_delta.clear();
+        result.platform_output.accesskit_update.unwrap().nodes
+    };
+    draw(&mut app, vec![]);
+    let nodes = draw(&mut app, vec![]);
+    let at = |name: &str| {
+        let b = nodes
+            .iter()
+            .find(|(_, n)| {
+                n.label()
+                    .is_some_and(|s| s.starts_with(name) && s.ends_with(" bars"))
+            })
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        egui::pos2(b.x0 as f32 + 14., ((b.y0 + b.y1) / 2.) as f32)
+    };
+    let start = at("Intro");
+    let target = at("Chorus");
+    let click = |pos, button, pressed| egui::Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    app.project.transport.loop_region.enabled = true;
+    assert!(app.project.transport.loop_region.is_valid());
+    let before = app.project.clone();
+    let history = app.undo.history.undo_len();
+    draw(&mut app, vec![egui::Event::PointerMoved(start)]);
+    draw(
+        &mut app,
+        vec![click(start, egui::PointerButton::Primary, true)],
+    );
+    draw(&mut app, vec![egui::Event::PointerMoved(target)]);
+    let mut session = midi_recording_session(before.tracks[0].id);
+    session.phase = RecordPhase::CountIn {
+        started_at: 0.,
+        total_beats: 4,
+        start_tick: 0,
+        generation: 0,
+    };
+    app.recording.session = Some(session);
+    draw(
+        &mut app,
+        vec![click(target, egui::PointerButton::Primary, false)],
+    );
+    assert_eq!(app.project.markers, before.markers);
+    assert_eq!(app.project.tracks, before.tracks);
+    assert_eq!(app.undo.history.undo_len(), history);
+
+    // Commands may have been queued before recording acquired the lock.
+    for command in [
+        crate::CommandId::InsertSilence,
+        crate::CommandId::DuplicateTime,
+        crate::CommandId::RepeatToLoopEnd,
+        crate::CommandId::DeleteTime,
+        crate::CommandId::LoopSelection,
+    ] {
+        app.palette.edit = Some((crate::EditorFocus::Timeline, command));
+        draw(&mut app, vec![]);
+        assert!(app.palette.edit.is_none());
+        assert_eq!(app.project.tracks, before.tracks);
+        assert_eq!(app.project.markers, before.markers);
+        assert_eq!(
+            app.project.transport.loop_region,
+            before.transport.loop_region
+        );
+        assert_eq!(app.undo.history.undo_len(), history);
+    }
+
+    let pos = at("Verse");
+    draw(&mut app, vec![egui::Event::PointerMoved(pos)]);
+    draw(
+        &mut app,
+        vec![
+            click(pos, egui::PointerButton::Secondary, true),
+            click(pos, egui::PointerButton::Secondary, false),
+        ],
+    );
+    for phase in 0..4 {
+        let (_tx, finished) = mpsc::channel();
+        match phase {
+            1 => {
+                app.recording.session.as_mut().unwrap().phase = RecordPhase::PreRoll {
+                    punch_in_tick: 960,
+                    punch_out_tick: None,
+                    generation: 0,
+                }
+            }
+            2 => app.recording.session = Some(midi_recording_session(before.tracks[0].id)),
+            3 => {
+                app.recording.session = None;
+                app.recording.finalization = Some(RecordingFinalization {
+                    generation: 0,
+                    midi: StoppedMidi::default(),
+                    finished,
+                });
+            }
+            _ => {}
+        }
+        let menu = draw(&mut app, vec![]);
+        for label in [
+            "Jump to Start",
+            "Loop This Section",
+            "Duplicate Section",
+            "Move Earlier",
+            "Move Later",
+            "Delete Section and Its Bars",
+        ] {
+            let node = &menu
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .unwrap_or_else(|| panic!("missing {label}"))
+                .1;
+            assert!(node.is_disabled(), "{label} in phase {phase}");
+        }
+    }
+    app.recording.finalization = None;
+    let menu = draw(&mut app, vec![]);
+    assert!(
+        menu.iter()
+            .any(|(_, n)| n.label() == Some("Loop This Section") && !n.is_disabled())
+    );
+    assert_eq!(
+        app.project.transport.loop_region,
+        before.transport.loop_region
+    );
+    assert_eq!(app.undo.history.undo_len(), history);
+}
+
+#[test]
+fn go_to_bar_respects_the_take_from_count_in_through_finalization() {
+    let (mut app, _) = midi_test_app();
+    let ctx = egui::Context::default();
+    let locked = |app: &mut DawApp| {
+        assert!(!app.command_enabled(crate::CommandId::GoToBar, &ctx));
+        app.run_command(crate::CommandId::GoToBar, &ctx, 0.);
+        assert!(app.go_to_bar.is_none());
+    };
+    locked(&mut app);
+    app.recording.session.as_mut().unwrap().phase = RecordPhase::CountIn {
+        started_at: 0.0,
+        total_beats: 4,
+        start_tick: 0,
+        generation: 0,
+    };
+    locked(&mut app);
+    app.recording.session.as_mut().unwrap().phase = RecordPhase::PreRoll {
+        punch_in_tick: 960,
+        punch_out_tick: None,
+        generation: 0,
+    };
+    locked(&mut app);
+    app.recording.session = None;
+    let (_tx, finished) = mpsc::channel();
+    app.recording.finalization = Some(RecordingFinalization {
+        generation: 0,
+        midi: StoppedMidi::default(),
+        finished,
+    });
+    locked(&mut app);
+    app.recording.finalization = None;
+    assert!(app.command_enabled(crate::CommandId::GoToBar, &ctx));
+}
+
+#[test]
 fn loop_and_tempo_stay_locked_while_a_take_records() {
     let mut app = DawApp::new();
     app.project = Project::demo_4bar();
@@ -2646,6 +3152,97 @@ fn armed_midi_tracks_record_independent_ports_channels_and_controllers() {
     assert_eq!(app.undo.history.undo_len(), 1);
     let before = app.undo.history.undo(&app.project).unwrap();
     assert!(before.tracks.iter().all(|t| t.clips.is_empty()));
+}
+
+#[test]
+fn a_record_button_sweep_does_not_stop_the_take() {
+    let mut app = DawApp::new();
+    app.project.tracks[0].armed = true;
+    app.recording.count_in_bars = 0;
+    let _engine = crate::edit::tests::attach_engine(&mut app);
+    app.project.midi_mappings.push(daw_core::MidiMapping {
+        source: daw_core::MidiControlSource {
+            channel: 0,
+            kind: daw_core::MidiLearnSourceKind::Cc(20),
+        },
+        target: daw_core::MidiLearnTarget::TransportRecord,
+        min: 0.,
+        max: 1.,
+        invert: false,
+    });
+    for (value, on) in [
+        (63, false),
+        (64, true),
+        (65, true),
+        (90, true),
+        (127, true),
+        (0, true),
+        (64, false),
+    ] {
+        app.process_recording_batch(
+            &mut [(
+                tagged(0, 0, LiveMidiEvent::ControlChange { cc: 20, value }),
+                0,
+            )],
+            0.1,
+        );
+        assert_eq!(app.recording.session.is_some(), on);
+    }
+}
+
+#[test]
+fn learned_pan_is_not_recorded_but_notes_and_other_channels_are() {
+    let mut app = DawApp::new();
+    let id = app.project.tracks[0].id;
+    app.project.track_mut(id).unwrap().armed = true;
+    app.midi.host = None;
+    app.midi.enabled_ports = vec!["A".into()];
+    app.recording.count_in_bars = 0;
+    app.recording.midi_overdub = false;
+    let _engine = crate::edit::tests::attach_engine(&mut app);
+    app.project.midi_mappings.push(daw_core::MidiMapping {
+        source: daw_core::MidiControlSource {
+            channel: 0,
+            kind: daw_core::MidiLearnSourceKind::Cc(1),
+        },
+        target: daw_core::MidiLearnTarget::TrackPan { track_id: id },
+        min: 0.,
+        max: 1.,
+        invert: false,
+    });
+    app.start_recording(0.);
+    set_midi_clock(&mut app, 960);
+    let cc = LiveMidiEvent::ControlChange { cc: 1, value: 127 };
+    app.process_recording_batch(
+        &mut [
+            (
+                tagged(
+                    0,
+                    0,
+                    LiveMidiEvent::NoteOn {
+                        pitch: 60,
+                        velocity: 100,
+                    },
+                ),
+                500_000_000,
+            ),
+            (tagged(0, 0, cc), 600_000_000),
+            (tagged(0, 1, cc), 650_000_000),
+            (
+                tagged(0, 0, LiveMidiEvent::NoteOff { pitch: 60 }),
+                750_000_000,
+            ),
+        ],
+        0.1,
+    );
+    assert!(app.finish_recording_as_edit(0.2));
+    let project = Project::from_json(&app.project.to_json_pretty().unwrap()).unwrap();
+    let track = project.track(id).unwrap();
+    assert_eq!(track.pan, 1.);
+    assert_eq!(track.clips[0].notes.len(), 1);
+    let events = &track.clips[0].control_events;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].channel, Some(1));
 }
 
 #[test]
@@ -3010,4 +3607,770 @@ fn multitrack_capture_under_insert_load() {
         "8 inputs, 24 compressors, 240000 frames, {} late render blocks",
         after.overruns - before.overruns
     );
+}
+
+#[test]
+fn parked_multi_part_journal_retry_keeps_every_part() {
+    let mut app = DawApp::new();
+    let dir = tempfile::tempdir().unwrap();
+    app.doc.path = Some(dir.path().join("Song.overdaw.json"));
+    let track_id = app.project.tracks[0].id;
+    // A journal that rolled over: `long.wav` then `long.part2.wav`.
+    let first = dir.path().join("long.wav");
+    let second = dir.path().join("long.part2.wav");
+    daw_engine::write_recording_wav(&first, 48_000, &vec![0.1_f32; 4_800 * 2]).unwrap();
+    daw_engine::write_recording_wav(&second, 48_000, &vec![0.3_f32; 2_400 * 2]).unwrap();
+    let take = UnsavedTake {
+        gaps: vec![],
+        stream_errors: 0,
+        max_frames: None,
+        track_id,
+        start_tick: 0,
+        source: ParkedSamples::File {
+            path: first.clone(),
+            offset_ms: 0.0,
+        },
+        recovery: None,
+        sample_rate: 48_000,
+        dropped: 0,
+        take_offsets: Vec::new(),
+        loop_span: None,
+    };
+    assert!(app.try_commit_parked_take(take, None, false, 0.0).is_ok());
+    let clip = &app.project.track(track_id).unwrap().audio_clips[0];
+    let mut reader = hound::WavReader::open(&clip.file_path).unwrap();
+    assert_eq!(reader.duration(), 4_800 + 2_400, "both parts landed");
+    let samples: Vec<f32> = reader.samples::<f32>().map(Result::unwrap).collect();
+    assert_eq!(samples[0], 0.1);
+    assert_eq!(
+        *samples.last().unwrap(),
+        0.3,
+        "the second part is in the clip"
+    );
+}
+
+fn parked_memory_take(app: &DawApp) -> UnsavedTake {
+    UnsavedTake {
+        gaps: vec![],
+        stream_errors: 0,
+        max_frames: None,
+        track_id: app.project.tracks[0].id,
+        start_tick: 0,
+        source: ParkedSamples::Memory(vec![0.1; 960]),
+        recovery: None,
+        sample_rate: 48_000,
+        dropped: 0,
+        take_offsets: Vec::new(),
+        loop_span: None,
+    }
+}
+
+#[test]
+fn banner_discard_deletes_parked_takes_only_after_confirmation() {
+    use crate::recording::takes::DiscardChoice;
+    let mut app = DawApp::new();
+    for _ in 0..2 {
+        let take = parked_memory_take(&app);
+        app.recording.unsaved_takes.push(take);
+    }
+    // Clicking Discard… only opens the question, which blocks the editors.
+    app.recording.confirm_discard = true;
+    app.apply_discard_takes_choice(DiscardChoice::Cancel, 0.0);
+    assert_eq!(app.recording.unsaved_takes.len(), 2, "Cancel keeps both");
+    assert!(!app.recording.confirm_discard);
+
+    app.recording.confirm_discard = true;
+    app.apply_discard_takes_choice(DiscardChoice::SaveAs, 0.0);
+    assert_eq!(app.recording.unsaved_takes.len(), 2);
+    assert!(matches!(
+        app.files.picker,
+        Some(crate::project_files::FilePicker::SaveTakeAs)
+    ));
+
+    app.recording.confirm_discard = true;
+    app.apply_discard_takes_choice(DiscardChoice::Delete, 0.0);
+    assert!(app.recording.unsaved_takes.is_empty());
+    assert!(!app.recording.confirm_discard);
+}
+
+#[test]
+fn save_as_while_finalizing_waits_for_the_take() {
+    let mut app = DawApp::new();
+    let track_id = app.project.tracks[0].id;
+    let dir = tempfile::tempdir().unwrap();
+    app.doc.path = Some(dir.path().join("Song.overdaw.json"));
+    app.recording.session = Some(RecordSession {
+        track_id,
+        extra_audio: Vec::new(),
+        midi: Vec::new(),
+        phase: RecordPhase::Recording {
+            start_tick: 0,
+            loop_len_ticks: 0,
+            wrap_count: 0,
+            last_raw_tick: 0,
+            prev_playhead_tick: 0,
+            audio_pass_frames: Vec::new(),
+        },
+        audio: Some(AudioTake {
+            samples: vec![0.25; 4_800 * 2],
+            started: true,
+            sample_rate: 48_000,
+            ..Default::default()
+        }),
+    });
+    assert!(!app.finish_recording(0.0, true));
+    assert!(app.recording.is_finalizing());
+
+    let destination = dir.path().join("Copy.overdaw.json");
+    app.save_project_as(destination.clone(), false, false, 0.0);
+    app.poll_pending_save(true, 0.0);
+    assert!(
+        !destination.exists(),
+        "nothing is written before the take lands"
+    );
+
+    wait_for_recording(&mut app);
+    app.poll_pending_save(true, 0.0);
+    assert!(destination.exists(), "the deferred Save As ran");
+    let saved: daw_core::Project =
+        serde_json::from_slice(&std::fs::read(&destination).unwrap()).unwrap();
+    assert_eq!(
+        saved.track(track_id).unwrap().audio_clips.len(),
+        1,
+        "the saved file has the take"
+    );
+    assert_eq!(app.doc.path.as_deref(), Some(destination.as_path()));
+    assert!(!app.doc.dirty);
+}
+
+#[test]
+fn recording_stops_and_keeps_the_take_when_unwritten_audio_passes_the_limit() {
+    let mut app = DawApp::new();
+    let track_id = app.project.tracks[0].id;
+    let dir = tempfile::tempdir().unwrap();
+    app.doc.path = Some(dir.path().join("Song.overdaw.json"));
+    app.recording.session = Some(RecordSession {
+        track_id,
+        extra_audio: Vec::new(),
+        midi: Vec::new(),
+        phase: RecordPhase::Recording {
+            start_tick: 0,
+            loop_len_ticks: 0,
+            wrap_count: 0,
+            last_raw_tick: 0,
+            prev_playhead_tick: 0,
+            audio_pass_frames: Vec::new(),
+        },
+        // No journal: everything captured is still in memory.
+        audio: Some(AudioTake {
+            samples: vec![0.25; 4_800 * 2],
+            started: true,
+            sample_rate: 48_000,
+            ..Default::default()
+        }),
+    });
+    let held = 4_800 * 2 * size_of::<f32>();
+    app.stop_if_pending_audio_exceeds(held, 0.0);
+    assert!(
+        app.recording.session.is_some(),
+        "at the limit it keeps going"
+    );
+
+    app.stop_if_pending_audio_exceeds(held - 1, 0.0);
+    assert!(app.recording.session.is_none(), "past it the take stops");
+    let messages = app.status_messages_for_test();
+    assert!(
+        messages.iter().any(|m| m.starts_with("Recording stopped")),
+        "{messages:?}"
+    );
+    wait_for_recording(&mut app);
+    let clips = &app.project.track(track_id).unwrap().audio_clips;
+    assert_eq!(clips.len(), 1, "the captured audio is kept");
+}
+
+#[test]
+fn parked_finalizer_handoff_retains_written_prefix_and_unsent_tail() {
+    for (publish, fail_after_queue) in [(true, false), (false, false), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = DawApp::new();
+        app.doc.path = Some(dir.path().join("mix.json"));
+        let mut take = AudioTake {
+            sample_rate: 48_000,
+            journal: Some(TakeJournal::start(dir.path(), "Guitar", 48000).unwrap()),
+            ..Default::default()
+        };
+        if fail_after_queue {
+            take.journal.as_ref().unwrap().fail_writes_at(100);
+        }
+        take.append_interleaved(&vec![0.25; 4800 * 2]);
+        let _ = take.sync_journal();
+        assert!(take.samples.is_empty());
+        take.append_interleaved(&vec![0.75; 1200 * 2]);
+        assert_eq!(take.captured_frames(), 6000);
+        let stopped = StoppedTake {
+            track_id: app.project.tracks[0].id,
+            audio: take,
+            pass_frames: Vec::new(),
+            destination: None,
+        };
+        let settings = FinalizeSettings {
+            start_tick: 0,
+            offset_ms: 0.0,
+            loop_span: None,
+            input_counters: None,
+            project_path: None,
+            max_frames: None,
+        };
+        let result = finalize_take(stopped, &settings, publish).unwrap();
+        app.recording.unsaved_takes.push(result.take);
+        let saved = dir.path().join("saved.wav");
+        for _ in 0..200 {
+            if app.commit_unsaved_take_to(&saved, false, 0.0) {
+                break;
+            }
+            assert!(!saved.exists());
+            assert_eq!(app.recording.unsaved_takes.len(), 1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.recording.unsaved_takes.is_empty());
+        let frames = hound::WavReader::open(&saved).unwrap().duration();
+        assert_eq!(frames, 6000);
+        let samples = read_parked_take(&saved).unwrap();
+        assert_eq!(samples[..4800 * 2], vec![0.25; 4800 * 2]);
+        assert_eq!(samples[4800 * 2..], vec![0.75; 1200 * 2]);
+    }
+}
+
+fn begin_loop_recording(
+    punch: Option<(u64, u64)>,
+    pre_roll: u8,
+) -> (DawApp, daw_engine::AudioEngine) {
+    let mut app = DawApp::new();
+    app.project.tracks[0].armed = true;
+    app.project.transport.bpm = 120.0;
+    app.project.transport.loop_region = daw_core::LoopRegion {
+        enabled: true,
+        start_tick: 0,
+        end_tick: 960,
+    };
+    if let Some((st, en)) = punch {
+        app.project.transport.punch_region = daw_core::PunchRegion {
+            punch_in: true,
+            punch_out: true,
+            start_tick: st,
+            end_tick: en,
+        };
+    }
+    app.recording.count_in_bars = 0;
+    app.recording.pre_roll_bars = pre_roll;
+    app.recording.midi_overdub = false;
+    let engine = crate::edit::tests::attach_engine(&mut app);
+    app.start_recording(0.0);
+    (app, engine)
+}
+
+fn render_then_poll(app: &mut DawApp, engine: &mut daw_engine::AudioEngine, n: usize) {
+    for slice in vec![0.0; n * 2].chunks_mut(2 * 256) {
+        engine.render_interleaved_f32(slice, 2);
+    }
+    let t = app
+        .audio
+        .engine
+        .as_ref()
+        .unwrap()
+        .telemetry
+        .read_and_reset_peaks();
+    app.transport
+        .sync_from_telemetry(&t, &mut app.project.transport);
+    app.latest_telemetry = Some(t);
+    app.poll_recording(&egui::Context::default(), 0.0);
+}
+#[test]
+fn unreachable_punch_is_rejected_before_recording() {
+    for bars in [0, 1] {
+        for range in [(960, 1920), (1920, 2880), (0, 1920)] {
+            let (app, _engine) = begin_loop_recording(Some(range), bars);
+            assert!(app.recording.session.is_none());
+            assert!(app.recording.timing_lock.is_none());
+        }
+        let (app, _engine) = begin_loop_recording(Some((120, 960)), bars);
+        assert!(app.recording.session.is_some());
+    }
+    let (mut app, _engine) = begin_loop_recording(Some((0, 960)), 0);
+    app.finish_recording(0., false);
+    app.project.transport.loop_region.enabled = false;
+    app.project.transport.punch_region.punch_in = false;
+    app.transport.playhead_tick = 1440;
+    app.start_recording(0.);
+    assert!(
+        app.recording.session.is_none(),
+        "Punch Out alone cannot be behind the playhead"
+    );
+}
+
+#[test]
+fn same_cursor_after_multiple_loops_does_not_drop_passes() {
+    let (mut app, mut engine) = begin_loop_recording(None, 0);
+    render_then_poll(&mut app, &mut engine, 2400);
+    let start = app.transport.playhead_tick;
+    render_then_poll(&mut app, &mut engine, 72000);
+    assert_eq!(start, app.transport.playhead_tick);
+    app.poll_loop_wraps();
+    let RecordPhase::Recording { wrap_count, .. } = app.recording.session.as_ref().unwrap().phase
+    else {
+        panic!()
+    };
+    assert_eq!(wrap_count, 3);
+}
+
+#[test]
+fn count_in_can_complete_before_the_first_poll_but_not_on_stale_playback() {
+    let mut app = DawApp::new();
+    app.project.tracks[0].armed = true;
+    app.project.transport.bpm = 120.0;
+    app.project.transport.loop_region.enabled = false;
+    app.recording.count_in_bars = 1;
+    let mut engine = crate::edit::tests::attach_engine(&mut app);
+    app.start_recording(0.0);
+    set_midi_clock(&mut app, 960);
+    app.poll_recording(&egui::Context::default(), 0.);
+    assert!(matches!(
+        app.recording.session.as_ref().unwrap().phase,
+        RecordPhase::CountIn { .. }
+    ));
+    render_then_poll(&mut app, &mut engine, 100000);
+    assert!(app.project.transport.playing);
+    assert!(matches!(
+        app.recording.session.as_ref().unwrap().phase,
+        RecordPhase::Recording { start_tick: 0, .. }
+    ));
+}
+
+#[test]
+fn audio_passes_survive_a_missed_ui_poll_and_reload() {
+    for stalled in [false, true] {
+        let (mut app, mut engine) = begin_loop_recording(None, 0);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Result.overdaw.json");
+        app.doc.path = Some(path.clone());
+        let id = app.project.tracks[0].id;
+        // This synthetic take is the sole input. As in the punch-out
+        // fixture, prevent poll_recording from also opening a system
+        // stream on runners that expose an audio device.
+        app.recording.input_failure = Some((
+            app.recording.input_device.clone(),
+            app.audio.selected_host_id,
+            None,
+        ));
+        app.recording.session.as_mut().unwrap().audio = Some(AudioTake {
+            sample_rate: 48000,
+            started: true,
+            ..Default::default()
+        });
+        let mut run = |size: usize, value: f32| {
+            app.recording
+                .session
+                .as_mut()
+                .unwrap()
+                .audio
+                .as_mut()
+                .unwrap()
+                .append_interleaved(&vec![value; size * 2]);
+            render_then_poll(&mut app, &mut engine, size);
+        };
+        run(2400, 0.125);
+        if stalled {
+            run(24000, 0.25);
+        } else {
+            for _ in 0..30 {
+                run(800, 0.25);
+            }
+        }
+        assert!(!app.finish_recording(0.0, true));
+        wait_for_recording(&mut app);
+        app.project.save_to_file(&path).unwrap();
+        let reloaded = Project::load_from_file(&path).unwrap();
+        let clip = &reloaded.track(id).unwrap().audio_clips[0];
+        let dur = hound::WavReader::open(dir.path().join(&clip.file_path))
+            .unwrap()
+            .duration();
+        assert!(app.recording.live_input.is_none());
+        assert_eq!(dur, 26400);
+        assert_eq!(clip.takes.len(), 2);
+        assert_eq!(clip.takes[1].offset_secs, 0.5);
+    }
+}
+
+mod deferred_save;
+
+#[test]
+fn phrase_rescue_keeps_original_instruments_in_one_undo() {
+    let mut app = DawApp::new();
+    app.project = Project::default();
+    let mic = app.project.add_track("Mic").unwrap();
+    let keys = app.project.add_track("Keys").unwrap();
+    let pad = app.project.add_track("Pad").unwrap();
+    for t in &mut app.project.tracks {
+        t.armed = [mic, keys, pad].contains(&t.id);
+        t.monitor_input = true;
+    }
+    app.project.track_mut(mic).unwrap().input_source = daw_core::TrackInputSource::AudioMono(0);
+    app.selected_track_id = Some(keys);
+    app.record_note_on(60, 101, 0);
+    app.record_note_off(60, 500_000_000);
+    app.project.track_mut(keys).unwrap().armed = false;
+    app.project.track_mut(pad).unwrap().armed = false;
+    app.selected_track_id = Some(mic);
+    let before = app.project.tracks.clone();
+    app.capture_retrospective_midi(1.0);
+    assert_eq!(app.project.track(mic).unwrap().clips.len(), 0);
+    for id in [keys, pad] {
+        let clip = &app.project.track(id).unwrap().clips[0];
+        assert_eq!(
+            (clip.notes[0].pitch, clip.notes[0].duration_ticks),
+            (60, 960)
+        );
+    }
+    app.perform_undo(2.0);
+    assert_eq!(app.project.tracks, before);
+    app.perform_redo(3.0);
+    assert_eq!(app.project.track(keys).unwrap().clips.len(), 1);
+    assert_eq!(app.project.track(pad).unwrap().clips.len(), 1);
+}
+
+#[test]
+fn phrase_rescue_unfolds_sustain_across_loop_after_many_previous_passes() {
+    let mut app = DawApp::new();
+    app.project = Project::default();
+    for t in &mut app.project.tracks {
+        t.armed = false;
+    }
+    let keys = app.project.add_track("Keys").unwrap();
+    app.project.track_mut(keys).unwrap().armed = true;
+    app.selected_track_id = Some(keys);
+    app.project.transport.playing = true;
+    let region = daw_core::LoopRegion {
+        enabled: true,
+        start_tick: 960,
+        end_tick: 4800,
+    };
+    app.project.transport.loop_region = region;
+    let mut t = daw_core::SharedTelemetry::new(48_000, 120., true).read_and_reset_peaks();
+    t.playing = true;
+    t.loop_wraps = 23;
+    t.published_at_ns = 10_000_000_000;
+    t.playhead_tick = 4560;
+    t.playhead_sample = 114000;
+    t.block_frames = 0;
+    app.latest_telemetry = Some(t);
+    app.transport.playhead_tick = t.playhead_tick;
+    app.record_note_on(60, 90, t.published_at_ns);
+    t.loop_wraps = 24;
+    t.published_at_ns += 250_000_000;
+    t.playhead_tick = 1200;
+    t.playhead_sample = 30000;
+    app.latest_telemetry = Some(t);
+    app.transport.playhead_tick = t.playhead_tick;
+    app.record_note_off(60, t.published_at_ns);
+    app.project.transport.playing = false;
+    app.transport.playhead_tick = 80_000;
+    app.capture_retrospective_midi(1.);
+    let clip = &app.project.track(keys).unwrap().clips[0];
+    assert_eq!((clip.start_tick, clip.notes[0].duration_ticks), (4560, 480));
+    assert_eq!(clip.length_ticks, 480);
+}
+
+#[test]
+fn phrase_route_filters_and_same_key_on_two_ports_survive_save() {
+    let mut app = DawApp::new();
+    app.project = Project::default();
+    for t in &mut app.project.tracks {
+        t.armed = false;
+    }
+    let a = app.project.add_track("Upper").unwrap();
+    let b = app.project.add_track("Lower").unwrap();
+    for (id, port) in [(a, "A"), (b, "B")] {
+        let t = app.project.track_mut(id).unwrap();
+        t.midi_input_port = Some(port.into());
+        t.midi_input_channel = Some(2);
+        t.armed = true;
+        t.monitor_input = true;
+    }
+    let ports = [(0, "A".into()), (1, "B".into())];
+    let tempo = app.project.tempo_map();
+    let send = |app: &mut DawApp, port, channel, event, ns| {
+        app.remember_played_midi(
+            event,
+            MidiSource::Hardware { port, channel },
+            ns,
+            &tempo,
+            &ports,
+        );
+    };
+    let on = LiveMidiEvent::NoteOn {
+        pitch: 62,
+        velocity: 105,
+    };
+    send(&mut app, 0, 3, on, 0);
+    assert!(
+        !app.retro.has_notes(),
+        "a rejected channel must not light Capture"
+    );
+    send(&mut app, 0, 2, on, 1_000_000_000);
+    send(&mut app, 1, 2, on, 1_125_000_000);
+    send(
+        &mut app,
+        1,
+        2,
+        LiveMidiEvent::ControlChange { cc: 1, value: 95 },
+        1_200_000_000,
+    );
+    send(&mut app, 0, 2, LiveMidiEvent::AllNotesOff, 1_250_000_000);
+    send(
+        &mut app,
+        1,
+        2,
+        LiveMidiEvent::NoteOff { pitch: 62 },
+        1_625_000_000,
+    );
+    app.capture_retrospective_midi(4.);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("duet.overdaw.json");
+    app.project.save_to_file(&path).unwrap();
+    let p = Project::load_from_file(&path).unwrap();
+    let first = &p.track(a).unwrap().clips[0];
+    let second = &p.track(b).unwrap().clips[0];
+    assert_eq!(first.notes.len(), 1);
+    assert_eq!(second.notes.len(), 1);
+    assert_eq!(first.notes[0].duration_ticks, 480);
+    assert_eq!(second.notes[0].duration_ticks, 960);
+    assert_eq!(
+        first.start_tick, 0,
+        "filtered traffic cannot move stopped notes off the cursor"
+    );
+    assert_eq!(second.start_tick - first.start_tick, 240);
+    assert_eq!(second.notes[0].channel, Some(2));
+    assert!(first.control_events.is_empty());
+    assert_eq!(second.control_events.len(), 1);
+    assert_eq!(second.control_events[0].value, 95);
+}
+
+#[test]
+fn phrase_rescue_refuses_partial_layer_and_retries_after_restore() {
+    let mut app = DawApp::new();
+    app.project = Project::default();
+    for t in &mut app.project.tracks {
+        t.armed = false;
+    }
+    let a = app.project.add_track("A").unwrap();
+    let b = app.project.add_track("B").unwrap();
+    for id in [a, b] {
+        let t = app.project.track_mut(id).unwrap();
+        t.armed = true;
+        t.monitor_input = true;
+    }
+    app.record_note_on(62, 80, 0);
+    app.record_note_off(62, 6_000_000_000);
+    let idx = app.project.tracks.iter().position(|t| t.id == b).unwrap();
+    let gone = app.project.tracks.remove(idx);
+    app.capture_retrospective_midi(1.0);
+    assert!(app.retro.has_notes());
+    assert!(app.project.track(a).unwrap().clips.is_empty());
+    app.project.tracks.insert(idx, gone);
+    app.capture_retrospective_midi(2.0);
+    assert!(!app.retro.has_notes());
+    for id in [a, b] {
+        assert_eq!(
+            app.project.track(id).unwrap().clips[0].notes[0].duration_ticks,
+            11_520
+        );
+    }
+}
+
+#[test]
+fn phrase_rescue_never_reuses_a_previous_documents_track_ids() {
+    let mut app = DawApp::new();
+    let tid = app.project.tracks[0].id;
+    app.selected_track_id = Some(tid);
+    app.record_note_on(65, 90, 0);
+    app.record_note_off(65, 250_000_000);
+    assert!(app.retro.has_notes());
+    app.request_project_action(crate::project_files::ProjectAction::New, 1.);
+    assert!(!app.retro.has_notes());
+    app.capture_retrospective_midi(2.);
+    assert!(app.project.tracks.iter().all(|t| t.clips.is_empty()));
+}
+
+#[test]
+fn punch_starts_at_its_locator_not_the_cursor_with_or_without_preroll_and_loop() {
+    const IN: u64 = 4_800;
+    const OUT: u64 = 5_760;
+    for (lead, count, loop_on) in [(0, 0, false), (1, 0, false), (0, 1, true), (1, 1, true)] {
+        let mut app = DawApp::new();
+        let track = app.project.tracks[0].id;
+        app.project.tracks[0].armed = true;
+        app.project.transport.bpm = 120.0;
+        app.project.transport.loop_region = daw_core::LoopRegion {
+            enabled: loop_on,
+            start_tick: 0,
+            end_tick: OUT,
+        };
+        app.project.transport.punch_region = crate::punch::both(IN, OUT);
+        app.recording.pre_roll_bars = lead;
+        app.recording.count_in_bars = count;
+        app.recording.midi_overdub = false;
+        let mut engine = crate::edit::tests::attach_engine(&mut app);
+        // A late cursor must not shorten the take or use stale engine counters.
+        set_midi_clock(&mut app, IN + 480);
+        app.start_recording(0.);
+        let seek = IN - u64::from(lead) * 3_840;
+        assert_eq!(
+            app.transport.playhead_tick, seek,
+            "lead {lead}, count {count}"
+        );
+        let ctx = egui::Context::default();
+        app.poll_recording(&ctx, 0.);
+        assert!(
+            !app.is_recording(),
+            "stale playback did not activate capture"
+        );
+        app.record_note_on(33, 96, 1_000_000_000);
+        app.record_note_off(33, 1_020_000_000);
+        // Four audible count-in beats and exactly one bar of pre-roll at 120 BPM.
+        let warmup = (usize::from(lead) + usize::from(count)) * 96_000;
+        render_then_poll(&mut app, &mut engine, warmup + 1_200);
+        assert!(
+            matches!(
+                app.recording.session.as_ref().unwrap().phase,
+                RecordPhase::Recording { start_tick: IN, .. }
+            ),
+            "lead {lead}, count {count}"
+        );
+        let elapsed = 1_000_000_000;
+        set_midi_clock(&mut app, IN);
+        // The block has reached the cut but this key is a millisecond earlier:
+        // do not silently pin it to the first sample of the saved take.
+        app.record_note_on(38, 96, elapsed - 1_000_000);
+        app.record_note_off(38, elapsed + 5_000_000);
+        app.record_note_on(64, 96, elapsed + 20_000_000);
+        app.record_note_off(64, elapsed + 110_000_000);
+        render_then_poll(&mut app, &mut engine, 24_000);
+        assert!(
+            app.recording.session.is_none(),
+            "both punch modes stop at Punch Out"
+        );
+        let reloaded = Project::from_json(&app.project.to_json_pretty().unwrap()).unwrap();
+        let takes = &reloaded.track(track).unwrap().clips;
+        assert_eq!(takes.len(), 1);
+        assert_eq!(takes[0].start_tick, IN);
+        assert_eq!(takes[0].length_ticks, OUT - IN);
+        assert_eq!(takes[0].notes.len(), 1, "no pre-punch MIDI survived");
+        assert_eq!(takes[0].notes[0].pitch, 64);
+        assert_eq!(takes[0].notes[0].start_tick, 38);
+        assert_eq!(reloaded.transport.loop_region.enabled, loop_on);
+    }
+}
+
+#[test]
+fn punch_commands_and_timing_lock_do_not_change_a_running_take() {
+    let mut app = DawApp::new();
+    let ctx = egui::Context::default();
+    let track = app.project.tracks[0].id;
+    app.project.transport.punch_region = crate::punch::both(480, 960);
+    app.recording.session = Some(midi_recording_session(track));
+    app.enforce_timing_lock(0.);
+    for id in [
+        crate::CommandId::TogglePunch,
+        crate::CommandId::PunchSelection,
+        crate::CommandId::PunchInPlayhead,
+        crate::CommandId::PunchOutPlayhead,
+    ] {
+        assert!(!app.command_enabled(id, &ctx), "{id:?}");
+        app.run_command(id, &ctx, 0.);
+    }
+    assert_eq!(
+        app.project.transport.punch_region,
+        crate::punch::both(480, 960)
+    );
+    app.project.transport.punch_region = crate::punch::both(20, 40);
+    app.enforce_timing_lock(0.);
+    assert_eq!(
+        app.project.transport.punch_region,
+        crate::punch::both(480, 960)
+    );
+}
+#[test]
+fn phrase_survives_filtered_note_after_stop() {
+    let mut app = DawApp::new();
+    app.project = Project::default();
+    for t in &mut app.project.tracks {
+        t.armed = false;
+    }
+    let a = app.project.add_track("Upper").unwrap();
+    let b = app.project.add_track("Lower").unwrap();
+    for (id, port) in [(a, "A"), (b, "B")] {
+        let t = app.project.track_mut(id).unwrap();
+        t.midi_input_port = Some(port.into());
+        t.midi_input_channel = Some(2);
+        t.armed = true;
+        t.monitor_input = true;
+    }
+    let ports = [(0, "A".into()), (1, "B".into())];
+    let tempo = app.project.tempo_map();
+    let send = |app: &mut DawApp, port, channel, event, ns| {
+        app.remember_played_midi(
+            event,
+            MidiSource::Hardware { port, channel },
+            ns,
+            &tempo,
+            &ports,
+        );
+    };
+    let on = LiveMidiEvent::NoteOn {
+        pitch: 62,
+        velocity: 105,
+    };
+    app.project.transport.playing = true;
+    send(&mut app, 0, 2, on, 1_000_000_000);
+    send(
+        &mut app,
+        0,
+        2,
+        LiveMidiEvent::NoteOff { pitch: 62 },
+        1_200_000_000,
+    );
+    assert!(app.retro.has_notes());
+    app.project.transport.playing = false;
+    send(&mut app, 0, 3, on, 1_300_000_000);
+    assert!(
+        app.retro.has_notes(),
+        "filtered note erased accepted phrase"
+    );
+}
+#[test]
+fn phrase_keeps_controller_lead_in_after_gap() {
+    let mut b = RetrospectiveMidiBuffer::default();
+    let on = LiveMidiEvent::NoteOn {
+        pitch: 62,
+        velocity: 105,
+    };
+    b.push(on, None, 0, None);
+    b.push(
+        LiveMidiEvent::NoteOff { pitch: 62 },
+        None,
+        200_000_000,
+        None,
+    );
+    b.push(
+        LiveMidiEvent::ControlChange { cc: 1, value: 20 },
+        None,
+        10_000_000_000,
+        None,
+    );
+    b.push(on, None, 10_100_000_000, None);
+    let phrase = b.phrase(3840);
+    assert_eq!(phrase.len(), 2);
+    assert_eq!(phrase[0].at_ns, 10_000_000_000);
+    b.push(on, None, 16_000_000_000, None);
+    assert_eq!(b.phrase(3840).len(), 3, "a held key spans the gap");
 }

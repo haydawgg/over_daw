@@ -3,6 +3,8 @@
 //! with bespoke egui faces for the built-in plug-ins and compact parameter
 //! sliders for everything else.
 
+mod delay;
+
 use std::collections::HashMap;
 
 use daw_core::model::{CompareAction, DeviceComparison};
@@ -17,6 +19,11 @@ use crate::theme::{self, Button, Icon, Kind, OnStyle, role};
 
 #[derive(Default)]
 pub(crate) struct DeviceChainState {
+    pub(crate) reveal: Option<(u64, u64)>,
+    /// An explicit live isolation switch is provisional until its replacement
+    /// is ready. Bind each request to the original (document, instance).
+    pub(crate) pending_isolation: HashMap<crate::ClapSlot, (u64, u64)>,
+    pub(crate) insert_notice: Option<(u64, u64, f64)>,
     /// `(instance_id, fetched_at, params)` throttled parameter listings.
     pub(crate) param_cache: HashMap<u64, (f64, Vec<ClapParamInfo>)>,
     /// Latest meter reading per instance (gain-reduction dB or drum bitmask).
@@ -49,6 +56,19 @@ pub(crate) struct DeviceChainState {
     gr_history: HashMap<u64, std::collections::VecDeque<f32>>,
     /// Last GR sample time (UI seconds) per instance, throttling to ~30 Hz.
     gr_last_sample: HashMap<u64, f64>,
+    /// Where the Devices strip under the clip editor drew last frame
+    /// (`None` while it is hidden).
+    pub(crate) strip_rect: Option<egui::Rect>,
+    /// Shift+Tab moved the keyboard to the strip: focus its heading next
+    /// frame so Tab continues into the device cards.
+    pub(crate) strip_focus_request: bool,
+    /// Shift+Tab moved the keyboard back to the clip editor. egui still
+    /// applies its own Tab traversal at the end of that frame, so the strip
+    /// drops whatever widget it focused on the next frame.
+    pub(crate) strip_clear_focus: bool,
+    /// The egui widget focus seen last frame, so the strip only reacts when
+    /// Tab moves focus between the clip editor and the device cards.
+    pub(crate) strip_last_focused: Option<egui::Id>,
 }
 
 /// `(blob identity, blob_len, peaks)`. Identity is the `Arc` allocation
@@ -189,6 +209,68 @@ enum ChainRequest {
 }
 
 impl DawApp {
+    pub(crate) fn toggle_isolation(&mut self, track_id: u64, index: Option<usize>, ui_time: f64) {
+        let role = match index {
+            Some(index) => ClapPluginRole::Effect(index as u8),
+            None => ClapPluginRole::Instrument,
+        };
+        let key = (track_id, role);
+        if self.device_chain.pending_isolation.remove(&key).is_some() {
+            self.set_status("Isolation switch cancelled", false, ui_time);
+            return;
+        }
+        let failures = self.snapshot_clap_states_into_project();
+        if self.poll_snapshot_failed(&failures) {
+            return;
+        }
+        let before = self.project.clone();
+        let Some(cfg) = crate::clap_ui::project_plugin_slot_mut(&mut self.project, track_id, role)
+        else {
+            return;
+        };
+        if !cfg.isolated {
+            if !daw_engine::child_host::isolation_host_configured() {
+                self.set_status(
+                    "Isolation unavailable: check OVERDAW_PLUGIN_HOST_PATH or install overdaw-plugin-host beside the DAW",
+                    true,
+                    ui_time,
+                );
+                return;
+            }
+            if let Some(rec) = self.clap.mounted.get(&key)
+                && !rec.config.isolated
+                && rec.config.uid == cfg.uid
+                && rec.config.plugin_id == cfg.plugin_id
+                && rec.config.bundle_path == cfg.bundle_path
+                && self.clap.instances.contains_key(&rec.instance_id)
+            {
+                // Recheck a failed proposal only on a new explicit click.
+                if let Some(probe) =
+                    crate::plugin_probe::probe_key(&cfg.bundle_path, &cfg.plugin_id)
+                {
+                    let probe = format!("{probe}|isolated=true");
+                    if matches!(
+                        self.clap.probes.gate(&probe),
+                        crate::plugin_probe::Gate::Blocked(_)
+                    ) {
+                        self.clap.probes.forget(&probe);
+                    }
+                }
+                self.device_chain
+                    .pending_isolation
+                    .insert(key, (self.doc.generation, rec.instance_id));
+                self.sync_clap_plugins_to_engine(Some(ui_time));
+                return;
+            }
+        }
+        // No active node to preserve, or explicitly disabling isolation.
+        cfg.isolated = !cfg.isolated;
+        self.commit_edit(
+            &before,
+            crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
+        );
+    }
+
     fn compare_device(
         &mut self,
         track_id: u64,
@@ -356,7 +438,17 @@ impl DawApp {
     /// Returns `(gesture_active, discrete_edited)` for the frame undo
     /// framework, like the other editors: slider drags report gesture
     /// (one undo step on release), clicks/toggles report discrete.
+    /// The selected track's device chain (in the Devices tab or the strip
+    /// under the clip editor). Plug-ins dragged from the browser drop onto
+    /// the whole chain. Returns `(gesture, discrete)` for the frame's undo.
     pub(super) fn draw_device_chain(&mut self, ui: &mut egui::Ui, ui_time: f64) -> (bool, bool) {
+        let zone = ui.available_rect_before_wrap();
+        let edits = self.draw_device_chain_cards(ui, ui_time);
+        self.accept_plugin_drop(ui, zone, ui_time);
+        edits
+    }
+
+    fn draw_device_chain_cards(&mut self, ui: &mut egui::Ui, ui_time: f64) -> (bool, bool) {
         // UX 3.4: the master bus viewed as a device chain (reached from the
         // mixer master's "Open Master in Device Chain" menu item). The
         // generic device_card faces already work on MASTER_BUS_ID.
@@ -367,14 +459,42 @@ impl DawApp {
             ui.label("Select a track to view its device chain.");
             return (false, false);
         };
-        let track_name = self
-            .project
-            .track(track_id)
-            .map(|t| t.name.clone())
-            .unwrap_or_default();
-        // The header view switcher returns to Arrange; no local back button.
-        ui.label(theme::heading(format!("Devices — {track_name}")));
-        ui.add_space(4.0);
+        // Undo only this insertion even if further edits landed since the click.
+        if let Some((id, uid, until)) = self.device_chain.insert_notice {
+            if ui_time > until || id != track_id {
+                self.device_chain.insert_notice = None;
+                self.device_chain.reveal = None;
+            } else if let Some(t) = self.project.track(id)
+                && let Some((i, fx)) = t
+                    .clap_effects
+                    .iter()
+                    .enumerate()
+                    .find(|(_, fx)| fx.uid == uid)
+            {
+                let label = format!("{} · {} · Slot {}", t.name, fx.plugin_name, i + 1);
+                if ui
+                    .horizontal(|ui| {
+                        ui.label(label);
+                        ui.add_enabled(!t.is_frozen(), egui::Button::new("Undo insert").small())
+                            .on_disabled_hover_text("Unfreeze the track to undo this insert")
+                            .clicked()
+                    })
+                    .inner
+                    && !t.is_frozen()
+                {
+                    self.edit(crate::edit::Sync::PLUGINS, |app| {
+                        if let Some(t) = app.project.track_mut(id) {
+                            t.clap_effects.retain(|fx| fx.uid != uid);
+                        }
+                    });
+                    self.device_chain.insert_notice = None;
+                    self.device_chain.reveal = None;
+                }
+            } else {
+                self.device_chain.insert_notice = None;
+                self.device_chain.reveal = None;
+            }
+        }
 
         let mut request: Option<ChainRequest> = None;
         let mut edited_params: Vec<(ClapPluginRole, u32, f64)> = Vec::new();
@@ -383,7 +503,7 @@ impl DawApp {
         let mut gesture_active = false;
         let mut discrete_edited = false;
         self.device_chain.auto_eq_claimed = false;
-        egui::ScrollArea::horizontal()
+        egui::ScrollArea::both()
             .id_salt("device_chain_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -467,7 +587,8 @@ impl DawApp {
                                 discrete_edited = true;
                             }
                             if filter.enabled {
-                                let resp = ui.add(
+                                let resp = crate::theme::native_slider(
+                                    ui,
                                     egui::Slider::new(&mut filter.cutoff_hz, 40.0..=18_000.0)
                                         .text("Cutoff"),
                                 );
@@ -595,21 +716,49 @@ impl DawApp {
         (gesture_active, discrete_edited)
     }
 
+    /// One insertion path for the rack, command palette and plug-in browser.
+    pub(super) fn insert_master_effect(
+        &mut self,
+        plugin: daw_engine::DiscoveredClapPlugin,
+        time: f64,
+    ) {
+        if !plugin.is_effect {
+            self.set_status("Choose a track for instruments", true, time);
+            return;
+        }
+        if self.project.master_effects.len() >= MAX_TRACK_EFFECTS {
+            self.set_status("Master effects full", true, time);
+            return;
+        }
+        self.edit(
+            crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
+            |app| {
+                app.project.master_effects.push(ClapPluginConfig {
+                    isolated: plugin.default_isolation(),
+                    bundle_path: plugin.path.to_string_lossy().into_owned(),
+                    plugin_id: plugin.id.clone(),
+                    plugin_name: plugin.name.clone(),
+                    ..Default::default()
+                });
+            },
+        );
+        if !self.undo.last_edit_rejected {
+            self.set_status(format!("Added {} to Master", plugin.name), false, time);
+        }
+    }
+
     /// Master-bus device chain: the insert effects on `MASTER_BUS_ID`,
     /// edited through the same cards/requests as a track chain but applied
     /// to `project.master_effects` (see [`Self::apply_master_chain_request`]).
     fn draw_master_device_chain(&mut self, ui: &mut egui::Ui, ui_time: f64) -> (bool, bool) {
         let track_id = daw_core::MASTER_BUS_ID;
-        // The header view switcher returns to Arrange; no local back button.
-        ui.label(theme::heading("Devices — Master"));
-        ui.add_space(4.0);
 
         let mut request: Option<ChainRequest> = None;
         let mut edited_params: Vec<(ClapPluginRole, u32, f64)> = Vec::new();
         let mut param_held = false;
 
         self.device_chain.auto_eq_claimed = false;
-        egui::ScrollArea::horizontal()
+        egui::ScrollArea::both()
             .id_salt("master_device_chain_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -756,16 +905,9 @@ impl DawApp {
                 );
             }
             ChainRequest::ToggleIsolated(slot) => {
-                let Some(idx) = slot else { return };
-                self.snapshot_clap_states_into_project();
-                let before = self.project.clone();
-                if let Some(cfg) = self.project.master_effects.get_mut(idx) {
-                    cfg.isolated = !cfg.isolated;
+                if slot.is_some() {
+                    self.toggle_isolation(MASTER, slot, ui_time);
                 }
-                self.commit_edit(
-                    &before,
-                    crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
-                );
             }
             ChainRequest::RemoveEffect(index) => {
                 self.snapshot_clap_states_into_project();
@@ -831,21 +973,7 @@ impl DawApp {
                 let Some(plugin) = self.clap.discovered.get(discovered_idx).cloned() else {
                     return;
                 };
-                self.snapshot_clap_states_into_project();
-                let before = self.project.clone();
-                if self.project.master_effects.len() < MAX_TRACK_EFFECTS {
-                    self.project.master_effects.push(ClapPluginConfig {
-                        isolated: plugin.default_isolation(),
-                        bundle_path: plugin.path.to_string_lossy().into_owned(),
-                        plugin_id: plugin.id,
-                        plugin_name: plugin.name,
-                        ..Default::default()
-                    });
-                }
-                self.commit_edit(
-                    &before,
-                    crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
-                );
+                self.insert_master_effect(plugin, ui_time);
             }
             ChainRequest::OpenEditor(role_slot) => {
                 self.clap.editor_slot = Some((MASTER, role_slot));
@@ -866,6 +994,32 @@ impl DawApp {
             | ChainRequest::DrumPadClear(_)
             | ChainRequest::DrumPadLoad(_) => {}
         }
+    }
+
+    fn bind_mod_target(target: &mut daw_core::ModTarget, slot: u8, param: u32) {
+        // A new slot is an explicit choice. Otherwise normalization would
+        // follow the previous UID and silently undo the picker selection.
+        target.plugin_uid = 0;
+        target.slot = slot;
+        target.param_id = param;
+    }
+
+    fn remove_modulator(&mut self, track_id: u64, index: usize) -> bool {
+        let Some(track) = self.project.track_mut(track_id) else {
+            return false;
+        };
+        if index >= track.modulators.len() {
+            return false;
+        }
+        track.modulators.remove(index);
+        self.project
+            .remap_midi_mod_indices(track_id, |old| match usize::from(old).cmp(&index) {
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Less => Some(old),
+                std::cmp::Ordering::Greater => Some(old - 1),
+            });
+        self.sync_consumed_midi_ccs();
+        true
     }
 
     fn modulators_card(&mut self, ui: &mut egui::Ui, track_id: u64, ui_time: f64) -> (bool, bool) {
@@ -1075,7 +1229,10 @@ impl DawApp {
                             }
                         });
                     let mut depth = target.depth;
-                    let resp = ui.add(egui::Slider::new(&mut depth, -1.0..=1.0).text("Depth"));
+                    let resp = crate::theme::native_slider(
+                        ui,
+                        egui::Slider::new(&mut depth, -1.0..=1.0).text("Depth"),
+                    );
                     crate::track_slider_undo(&resp, &mut gesture, &mut discrete);
                     if (resp.changed() || chosen.is_some())
                         && let Some(track) = self.project.track_mut(track_id)
@@ -1084,8 +1241,7 @@ impl DawApp {
                     {
                         t.depth = depth;
                         if let Some((slot, id)) = chosen {
-                            t.slot = slot;
-                            t.param_id = id;
+                            Self::bind_mod_target(t, slot, id);
                         }
                         changed = true;
                         discrete |= chosen.is_some();
@@ -1116,12 +1272,15 @@ impl DawApp {
                 }
             }
             if let Some(idx) = remove_idx
-                && let Some(track) = self.project.track_mut(track_id)
-                && idx < track.modulators.len()
+                && self.remove_modulator(track_id, idx)
             {
-                track.modulators.remove(idx);
                 changed = true;
+                discrete = true;
             }
+            let mods_full = self
+                .project
+                .track(track_id)
+                .is_some_and(|t| t.modulators.len() >= daw_core::MAX_MODULATORS);
             ui.horizontal(|ui| {
                 for (label, source) in [
                     (
@@ -1143,7 +1302,13 @@ impl DawApp {
                     ),
                     ("+ Macro", daw_core::ModSource::Macro { value: 0.5 }),
                 ] {
-                    if ui.add(Button::new(label).small()).clicked()
+                    if ui
+                        .add_enabled(!mods_full, Button::new(label).small())
+                        .on_disabled_hover_text(format!(
+                            "Up to {} modulators per track. Remove one to add another",
+                            daw_core::MAX_MODULATORS
+                        ))
+                        .clicked()
                         && let Some(track) = self.project.track_mut(track_id)
                         && track.modulators.len() < daw_core::MAX_MODULATORS
                     {
@@ -1162,6 +1327,9 @@ impl DawApp {
                 }
             });
         });
+        if changed {
+            self.project.normalize_plugin_refs();
+        }
         if changed && let Some(track) = self.project.track(track_id) {
             let mods = track.fixed_modulators();
             self.send_command(daw_core::Command::SetTrackModulators {
@@ -1314,7 +1482,10 @@ impl DawApp {
             discrete |= changed;
             if chance_on {
                 let mut p = probability;
-                let resp = ui.add(egui::Slider::new(&mut p, 0.0..=1.0).text("Probability"));
+                let resp = crate::theme::native_slider(
+                    ui,
+                    egui::Slider::new(&mut p, 0.0..=1.0).text("Probability"),
+                );
                 crate::track_slider_undo(&resp, &mut gesture, &mut discrete);
                 if resp.changed()
                     && let Some(track) = self.project.track_mut(track_id)
@@ -1343,17 +1514,17 @@ impl DawApp {
     fn paint_telemetry_scope(&self, ui: &mut egui::Ui) {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(190.0, 36.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(18, 22, 28));
+        painter.rect_filled(rect, 3.0, theme::palette::WELL);
         painter.rect_stroke(
             rect,
             3.0,
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(42, 48, 60)),
+            egui::Stroke::new(1.0, theme::palette::LINE),
             egui::StrokeKind::Inside,
         );
         painter.hline(
             rect.x_range(),
             rect.center().y,
-            egui::Stroke::new(0.75, egui::Color32::from_rgb(64, 72, 86)),
+            egui::Stroke::new(0.75, theme::palette::LINE_SOFT),
         );
         let mut samples = [0.0_f32; daw_core::SCOPE_SAMPLES];
         let read = self
@@ -1424,7 +1595,7 @@ impl DawApp {
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(190.0, 52.0), egui::Sense::hover());
                 let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(18, 22, 28));
+                painter.rect_filled(rect, 3.0, theme::palette::WELL);
                 let points = daw_plugins::host_api::envelope::adsr_curve_points(
                     adsr.attack_secs,
                     adsr.decay_secs,
@@ -1462,13 +1633,17 @@ impl DawApp {
                 ("Sustain", &mut adsr.sustain_level, 0.0..=1.0_f32),
                 ("Release", &mut adsr.release_secs, 0.005..=2.5_f32),
             ] {
-                let resp = ui.add(egui::Slider::new(value, range).text(label));
+                let resp =
+                    crate::theme::native_slider(ui, egui::Slider::new(value, range).text(label));
                 changed |= resp.changed();
                 crate::track_slider_undo(&resp, &mut *gesture, &mut *discrete);
             }
             patch.adsr = adsr;
             let mut gain = patch.gain;
-            let resp = ui.add(egui::Slider::new(&mut gain, 0.0..=1.0).text("Level"));
+            let resp = crate::theme::native_slider(
+                ui,
+                egui::Slider::new(&mut gain, 0.0..=1.0).text("Level"),
+            );
             changed |= resp.changed();
             crate::track_slider_undo(&resp, &mut *gesture, &mut *discrete);
             patch.gain = gain;
@@ -1477,11 +1652,11 @@ impl DawApp {
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(190.0, 40.0), egui::Sense::hover());
                 let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(18, 22, 28));
+                painter.rect_filled(rect, 3.0, theme::palette::WELL);
                 painter.hline(
                     rect.x_range(),
                     rect.center().y,
-                    egui::Stroke::new(0.75, egui::Color32::from_rgb(64, 72, 86)),
+                    egui::Stroke::new(0.75, theme::palette::LINE_SOFT),
                 );
                 let mut line: Vec<egui::Pos2> = Vec::with_capacity(49);
                 for i in 0..=48 {
@@ -1580,6 +1755,7 @@ impl DawApp {
         let card = rack_card(ui, |ui| {
             // The drum rack needs the pad grid plus the pad inspector.
             ui.set_width(match crate::clap_ui::builtin_kind(&cfg.plugin_id) {
+                crate::clap_ui::BuiltinKind::Delay => 364.0,
                 crate::clap_ui::BuiltinKind::DrumRack => 520.0,
                 crate::clap_ui::BuiltinKind::Eq if expanded => width,
                 _ => 230.0,
@@ -1613,7 +1789,11 @@ impl DawApp {
                         ui.weak("Isolated").on_hover_text("This format always runs in a separate process.");
                     } else if !daw_engine::clap_host::is_builtin_bundle(bundle)
                         && ui.add(
-                                Button::new("Isolated")
+                                Button::new(if self.device_chain.pending_isolation.contains_key(&(track_id, role_slot)) {
+                                        "Cancel isolation"
+                                    } else {
+                                        "Isolated"
+                                    })
                                     .small()
                                     .toggled(cfg.isolated, role::ACCENT, OnStyle::Solid)
                                     .tooltip("Run in a separate process for crash protection. Adds buffering during live playback."),
@@ -1773,8 +1953,17 @@ impl DawApp {
                             });
                         } else if failed {
                             ui.weak("Couldn't load this plug-in (see the status bar)");
+                        } else if self.audio.engine.is_none() {
+                            // Plug-ins load into the audio engine; with no device
+                            // there is nothing to load them into yet.
+                            ui.weak("Loads when audio is on");
+                            if ui.button("Audio settings").clicked() {
+                                self.layout.show_audio_settings = true;
+                            }
+                        } else if self.project.track(track_id).is_some_and(|t| t.is_frozen()) {
+                            ui.weak("Frozen: unfreeze the track to load it");
                         } else {
-                            ui.weak("Not mounted (frozen track?)");
+                            ui.weak("Not loaded yet");
                         }
                     }
                 }
@@ -1803,6 +1992,17 @@ impl DawApp {
                     .map_or(fallback, |p| p.value)
             };
             match crate::clap_ui::builtin_kind(&cfg.plugin_id) {
+                crate::clap_ui::BuiltinKind::Delay => {
+                    self.delay_face(
+                        ui,
+                        track_id,
+                        instance_id,
+                        &params,
+                        edited,
+                        param_held,
+                        role_slot,
+                    );
+                }
                 crate::clap_ui::BuiltinKind::Eq => {
                     self.eq_face(ui, track_id, &params, edited, param_held, role_slot);
                 }
@@ -1843,6 +2043,22 @@ impl DawApp {
                 }
             }
         });
+        if self.device_chain.reveal == Some(key) {
+            ui.scroll_to_rect(card.response.rect, Some(egui::Align::Center));
+            self.device_chain.reveal = None;
+        }
+        if self
+            .device_chain
+            .insert_notice
+            .is_some_and(|(id, uid, until)| (id, uid) == key && ui_time < until - 3.)
+        {
+            ui.painter().rect_stroke(
+                card.response.rect,
+                4.,
+                egui::Stroke::new(2., role::ACCENT),
+                egui::StrokeKind::Inside,
+            );
+        }
         if is_eq && !expanded && self.device_chain.expanded_eq == Some(key) {
             let mut target = card.response.rect;
             target.set_width(width + 24.);
@@ -1881,34 +2097,55 @@ impl DawApp {
                     .live_value(Some(live));
             }
             let resp = ui.add(slider);
-            if self.midi_learn.mode {
-                let target = daw_core::MidiLearnTarget::ClapParam {
-                    track_id,
-                    slot,
-                    param_id: param.id,
-                    plugin_uid: 0,
-                };
-                crate::midi_learn::paint_learn_overlay(
-                    ui,
-                    resp.rect,
-                    self.midi_learn.target.as_ref() == Some(&target),
-                    crate::midi_learn::mapping_badge_for(&self.project, &target).as_deref(),
-                );
-                if resp.clicked() {
-                    let now = ui.input(|i| i.time);
-                    self.arm_midi_learn(target, now);
-                }
+            self.finish_chain_slider(
+                ui, track_id, role_slot, param, resp, value, edited, param_held,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_chain_slider(
+        &mut self,
+        ui: &mut egui::Ui,
+        track_id: u64,
+        role_slot: ClapPluginRole,
+        param: &ClapParamInfo,
+        resp: egui::Response,
+        value: f32,
+        edited: &mut Vec<(ClapPluginRole, u32, f64)>,
+        param_held: &mut bool,
+    ) {
+        let slot = match role_slot {
+            ClapPluginRole::Instrument => 0,
+            ClapPluginRole::Effect(i) => i + 1,
+        };
+        if self.midi_learn.mode {
+            let target = daw_core::MidiLearnTarget::ClapParam {
+                track_id,
+                slot,
+                param_id: param.id,
+                plugin_uid: 0,
+            };
+            crate::midi_learn::paint_learn_overlay(
+                ui,
+                resp.rect,
+                self.midi_learn.target.as_ref() == Some(&target),
+                crate::midi_learn::mapping_badge_for(&self.project, &target).as_deref(),
+            );
+            if resp.clicked() {
+                let now = ui.input(|i| i.time);
+                self.arm_midi_learn(target, now);
             }
-            let primary_held =
-                resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
-            *param_held |= resp.dragged() || primary_held;
-            if resp.dragged() || primary_held {
-                self.auto_write
-                    .queue_param(track_id, role_slot, param, f64::from(value));
-            }
-            if resp.changed() {
-                edited.push((role_slot, param.id, f64::from(value)));
-            }
+        }
+        let primary_held =
+            resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
+        *param_held |= resp.dragged() || primary_held;
+        if resp.dragged() || primary_held {
+            self.auto_write
+                .queue_param(track_id, role_slot, param, f64::from(value));
+        }
+        if resp.changed() {
+            edited.push((role_slot, param.id, f64::from(value)));
         }
     }
 
@@ -1943,7 +2180,7 @@ impl DawApp {
         };
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(18, 22, 28));
+        painter.rect_filled(rect, 3.0, theme::palette::WELL);
         // Live spectrum of this track (the engine analyzes the selected
         // track; the inspector shows the selected track's chain).
         if let Some(channels) = &self.audio.engine {
@@ -1957,15 +2194,20 @@ impl DawApp {
                 .spectrum
                 .update(&channels.telemetry, sample_rate, now);
         }
-        if let Some(levels) = self.device_chain.spectrum.levels_for(track_id) {
+        let spectrum = &self.device_chain.spectrum;
+        if let Some(levels) = spectrum.levels_for(track_id) {
             crate::spectrum::paint(&painter, rect, levels);
-            ui.ctx().request_repaint();
         }
-        if let Some(peaks) = self.device_chain.spectrum.peak_hold_for(track_id) {
+        if let Some(peaks) = spectrum.peak_hold_for(track_id) {
             crate::spectrum::paint_peak_hold(&painter, rect, peaks);
         }
+        // Keep animating until the peak-hold line has fallen too, or it freezes
+        // mid-air once the live curve reaches the floor.
+        if spectrum.levels_for(track_id).is_some() || spectrum.peak_hold_for(track_id).is_some() {
+            ui.ctx().request_repaint();
+        }
         if expanded {
-            let guide = egui::Stroke::new(1., egui::Color32::from_white_alpha(22));
+            let guide = egui::Stroke::new(1., theme::alpha(theme::palette::HIGHLIGHT, 22));
             let font = egui::FontId::monospace(10.);
             for (hz, label) in [
                 (50., "50 Hz"),
@@ -2019,7 +2261,7 @@ impl DawApp {
         painter.hline(
             rect.x_range(),
             rect.center().y,
-            egui::Stroke::new(0.75, egui::Color32::from_rgb(64, 72, 86)),
+            egui::Stroke::new(0.75, theme::palette::LINE_SOFT),
         );
         // Draggable peaking handles (low-mid ids 4/5/6, high-mid ids 7/8/9);
         // mouse wheel over a handle adjusts its Q.
@@ -2122,18 +2364,18 @@ impl DawApp {
         history: &std::collections::VecDeque<f32>,
         max_db: f32,
     ) {
-        painter.rect_filled(rect, 4.0, crate::theme::palette::BG0);
+        painter.rect_filled(rect, 4.0, theme::palette::BG0);
         painter.rect_stroke(
             rect,
             4.0,
-            egui::Stroke::new(1.0, crate::theme::palette::BORDER),
+            egui::Stroke::new(1.0, theme::palette::BORDER),
             egui::StrokeKind::Inside,
         );
         if history.len() < 2 {
             return;
         }
-        let fill = egui::Color32::from_rgba_unmultiplied(232, 92, 92, 55);
-        let line = egui::Color32::from_rgb(245, 118, 102);
+        let fill = theme::alpha(theme::meter::REDUCTION, 55);
+        let line = theme::meter::REDUCTION;
         let n = (Self::GR_HISTORY_LEN - 1).max(1) as f32;
         let offset = Self::GR_HISTORY_LEN.saturating_sub(history.len());
         let mut outline = Vec::with_capacity(history.len());
@@ -2175,7 +2417,7 @@ impl DawApp {
         };
         let (rect, _) = ui.allocate_exact_size(egui::vec2(210.0, 80.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(18, 22, 28));
+        painter.rect_filled(rect, 3.0, theme::palette::WELL);
         let mut line_points: Vec<egui::Pos2> = Vec::with_capacity(33);
         for i in 0..=32 {
             let in_db = -60.0 + (i as f32) * (60.0 / 32.0);
@@ -2206,7 +2448,7 @@ impl DawApp {
             egui::pos2(rect.left() + 4.0, rect.bottom() - 10.0),
             egui::vec2(rect.width() - 8.0, 5.0),
         );
-        painter.rect_filled(bar, 2.0, egui::Color32::from_rgb(42, 48, 60));
+        painter.rect_filled(bar, 2.0, theme::palette::LINE);
         if frac > 0.0 {
             painter.rect_filled(
                 egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * frac, bar.height())),
@@ -2296,7 +2538,7 @@ impl DawApp {
         let peaks = self.sampler_peaks_for(instance_id, cfg);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(210.0, 64.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(18, 22, 28));
+        painter.rect_filled(rect, 3.0, theme::palette::WELL);
         if peaks.is_empty() {
             ui.weak("No sample loaded");
             return;
@@ -2478,14 +2720,14 @@ impl DawApp {
                                     theme::role::RECORD.gamma_multiply(0.55)
                                 } else if pad_flash > 0.0 {
                                     theme::mix(
-                                        egui::Color32::from_rgb(30, 35, 44),
+                                        theme::palette::HEADER,
                                         theme::role::ACCENT,
                                         pad_flash * 0.8,
                                     )
                                 } else if pad == selected {
                                     theme::role::ACCENT.gamma_multiply(0.28)
                                 } else {
-                                    egui::Color32::from_rgb(30, 35, 44)
+                                    theme::palette::HEADER
                                 },
                             );
                             let hovering_drop = self.samples.dragging
@@ -2519,7 +2761,7 @@ impl DawApp {
                                 rect.left_bottom() + egui::vec2(4.0, -3.0),
                                 egui::Align2::LEFT_BOTTOM,
                                 drum_pad_key_label(pad),
-                                egui::FontId::monospace(9.0),
+                                egui::FontId::monospace(10.0),
                                 theme::palette::TEXT_FAINT,
                             );
                             if meta.muted || meta.solo {
@@ -2527,7 +2769,7 @@ impl DawApp {
                                     rect.right_top() + egui::vec2(-4.0, 3.0),
                                     egui::Align2::RIGHT_TOP,
                                     if meta.muted { "M" } else { "S" },
-                                    egui::FontId::proportional(9.0),
+                                    egui::FontId::proportional(10.0),
                                     if meta.muted {
                                         theme::role::MUTE
                                     } else {
@@ -2603,7 +2845,7 @@ impl DawApp {
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(220.0, 48.0), egui::Sense::hover());
                 let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(18, 22, 28));
+                painter.rect_filled(rect, 3.0, theme::palette::WELL);
                 if peaks.is_empty() {
                     ui.weak("Drop a sample on a pad, or Load Sample…");
                 } else {
@@ -2689,7 +2931,8 @@ impl DawApp {
                     continue;
                 };
                 let mut value = param.value;
-                let resp = ui.add(
+                let resp = crate::theme::native_slider(
+                    ui,
                     egui::Slider::new(&mut value, param.min_value..=param.max_value)
                         .text(&param.name),
                 );
@@ -2730,6 +2973,8 @@ impl DawApp {
     }
 
     fn commit_drum_pad_clear(&mut self, track_id: u64, pad: usize) {
+        self.media_loader
+            .cancel_sample_load(crate::media::SampleTarget::DrumPad(track_id, pad));
         self.snapshot_clap_states_into_project();
         let before = self.project.clone();
         let Some(cfg) = self
@@ -2757,12 +3002,14 @@ impl DawApp {
         path: std::path::PathBuf,
         ui_time: f64,
     ) {
+        let target = crate::media::SampleTarget::DrumPad(track_id, pad);
+        self.media_loader.cancel_sample_load(target);
         if let Some(decoded) = self.audio_cache.get_cached(&path).cloned() {
             self.apply_drum_pad_sample(track_id, pad, &path, &decoded, ui_time);
-        } else if self.media_loader.request(
-            path.clone(),
-            crate::media::MediaUse::DrumPadSample { track_id, pad },
-        ) {
+        } else if self
+            .media_loader
+            .request_sample(&self.project, target, path.clone())
+        {
             self.set_status(
                 format!("Loading {}…", crate::project_files::media_name(&path)),
                 false,
@@ -2878,10 +3125,15 @@ impl DawApp {
                 let plugin_id =
                     crate::clap_ui::project_plugin_slot_mut(&mut self.project, track_id, role)
                         .map(|cfg| cfg.plugin_id.clone());
-                let Some(blob) = plugin_id
-                    .as_deref()
-                    .and_then(|id| daw_plugins::preset_state(id, params))
-                else {
+                let Some(blob) = plugin_id.as_deref().and_then(|id| {
+                    if id == daw_plugins::DELAY_ID
+                        && self.project.track(track_id).is_some_and(|t| t.is_return())
+                    {
+                        crate::clap_ui::delay_return_preset(params)
+                    } else {
+                        daw_plugins::preset_state(id, params)
+                    }
+                }) else {
                     return;
                 };
                 if let Some(cfg) =
@@ -2957,26 +3209,7 @@ impl DawApp {
                 );
             }
             ChainRequest::ToggleIsolated(slot) => {
-                self.snapshot_clap_states_into_project();
-                let before = self.project.clone();
-                if let Some(track) = self.project.track_mut(track_id) {
-                    match slot {
-                        Some(idx) => {
-                            if let Some(cfg) = track.clap_effects.get_mut(idx) {
-                                cfg.isolated = !cfg.isolated;
-                            }
-                        }
-                        None => {
-                            if let Some(cfg) = track.clap_instrument.as_mut() {
-                                cfg.isolated = !cfg.isolated;
-                            }
-                        }
-                    }
-                }
-                self.commit_edit(
-                    &before,
-                    crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
-                );
+                self.toggle_isolation(track_id, slot, ui_time);
             }
             ChainRequest::RemoveEffect(index) => {
                 // Capture live plug-in state before the chain mutates, so
@@ -3217,13 +3450,16 @@ fn rack_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> egui
 }
 
 #[cfg(test)]
+mod drum_pad_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn rack_cards_share_the_tallest_cards_height() {
         let ctx = egui::Context::default();
-        crate::theme::install(&ctx);
+        theme::install(&ctx);
         let mut heights = Vec::new();
         for _ in 0..3 {
             heights.clear();
@@ -3668,5 +3904,189 @@ mod tests {
             None,
             "another track never inherits the drag"
         );
+    }
+    #[test]
+    fn mixer_move_preserves_controls_or_refuses_before_removing() {
+        use daw_core::{
+            ClapPluginConfig, MidiControlSource, MidiLearnSourceKind, MidiLearnTarget, MidiMapping,
+            ModSource, ModTarget, ParamLane, TrackModulator,
+        };
+        let mut app = DawApp::new();
+        let src = app.project.tracks[0].id;
+        let dst = app.project.add_track("Dest").unwrap();
+        let t = app.project.track_mut(src).unwrap();
+        t.clap_effects = vec![ClapPluginConfig {
+            bundle_path: daw_engine::clap_host::BUILTIN_BUNDLE_PATH.into(),
+            plugin_id: "org.overdaw.eq".to_string(),
+            plugin_name: "OverDAW EQ".into(),
+            ..Default::default()
+        }];
+        t.param_automation = vec![ParamLane {
+            slot: 1,
+            param_id: 1,
+            name: "gain".into(),
+            min: -12.,
+            max: 12.,
+            ..Default::default()
+        }];
+        t.param_automation[0].lane.enabled = true;
+        t.param_automation[0].lane.insert_point(0, 0.0);
+        t.param_automation[0].lane.insert_point(960, 1.0);
+        t.modulators.push(TrackModulator {
+            source: ModSource::Macro { value: 0.5 },
+            targets: vec![ModTarget {
+                slot: 1,
+                param_id: 1,
+                depth: 0.5,
+                plugin_uid: 0,
+            }],
+        });
+        app.project
+            .track_mut(dst)
+            .unwrap()
+            .clap_effects
+            .push(daw_engine::clap_host::builtin_return_effect(false));
+        app.project.midi_mappings.push(MidiMapping {
+            source: MidiControlSource {
+                channel: 0,
+                kind: MidiLearnSourceKind::Cc(20),
+            },
+            target: MidiLearnTarget::ClapParam {
+                track_id: src,
+                slot: 1,
+                param_id: 1,
+                plugin_uid: 0,
+            },
+            min: 0.,
+            max: 1.,
+            invert: false,
+        });
+        app.project.normalize_plugin_refs();
+        let counters = |p: &daw_core::Project| {
+            let lanes = p
+                .tracks
+                .iter()
+                .map(|t| t.param_automation.len())
+                .sum::<usize>();
+            let targets = p
+                .tracks
+                .iter()
+                .flat_map(|t| t.modulators.iter())
+                .map(|m| m.targets.len())
+                .sum::<usize>();
+            (lanes, targets, p.midi_mappings.len())
+        };
+        assert_eq!(counters(&app.project), (1, 1, 1));
+        let original = app.project.clone();
+        assert!(!app.apply_fx_drop(src, 0, dst, 0, false));
+        assert_eq!(app.project, original);
+        assert!(app.apply_fx_drop(src, 0, dst, 0, true));
+        assert_eq!(counters(&app.project), (1, 1, 1));
+        let source = app.project.track_mut(src).unwrap();
+        source.modulators.clear();
+        let uid = source.clap_effects[0].uid;
+        app.edit(crate::edit::Sync::PLUGINS, |a| {
+            a.apply_fx_drop(src, 0, dst, 1, false)
+        });
+        let p = daw_core::Project::from_json(&app.project.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(counters(&p), (1, 0, 1));
+        assert!(p.track(src).unwrap().clap_effects.is_empty());
+        let moved = &p.track(dst).unwrap().param_automation[0];
+        assert_eq!((moved.plugin_uid, moved.slot), (uid, 2));
+        assert!(
+            matches!(p.midi_mappings[0].target,MidiLearnTarget::ClapParam{track_id,slot:2,plugin_uid,..} if track_id==dst && plugin_uid==uid)
+        );
+        app.perform_undo(0.1);
+        assert_eq!(app.project.track(src).unwrap().clap_effects[0].uid, uid);
+    }
+    #[test]
+    fn mixer_editor_tracks_uid_across_move_undo_and_removal() {
+        use crate::ClapPluginRole;
+        let mut app = DawApp::new();
+        let id = app.project.tracks[0].id;
+        let t = app.project.track_mut(id).unwrap();
+        t.clap_effects = vec![
+            daw_engine::clap_host::builtin_return_effect(false),
+            daw_engine::clap_host::builtin_return_effect(true),
+        ];
+        app.project.normalize_plugin_refs();
+        app.clap.editor_slot = Some((id, ClapPluginRole::Effect(0)));
+        let first = app.project.track(id).unwrap().clap_effects[0].uid;
+        app.edit(crate::edit::Sync::PLUGINS, |a| {
+            a.apply_fx_drop(id, 0, id, 1, false)
+        });
+        assert_eq!(app.clap.editor_slot, Some((id, ClapPluginRole::Effect(1))));
+        assert_eq!(first, app.project.track(id).unwrap().clap_effects[1].uid);
+        app.perform_undo(0.1);
+        assert_eq!(app.clap.editor_slot, Some((id, ClapPluginRole::Effect(0))));
+        app.perform_redo(0.2);
+        assert_eq!(app.clap.editor_slot, Some((id, ClapPluginRole::Effect(1))));
+        assert!(app.apply_fx_remove(id, 0));
+        assert_eq!(app.clap.editor_slot, Some((id, ClapPluginRole::Effect(0))));
+        assert!(app.apply_fx_remove(id, 0));
+        assert!(app.clap.editor_slot.is_none());
+    }
+
+    #[test]
+    fn macro_bindings_follow_picker_and_removal_after_reload() {
+        use daw_core::{
+            MidiControlSource, MidiLearnSourceKind, MidiLearnTarget, MidiMapping, ModSource,
+            ModTarget, TrackModulator,
+        };
+        let mut app = DawApp::new();
+        let id = app.project.tracks[0].id;
+        let t = app.project.track_mut(id).unwrap();
+        t.clap_effects = vec![
+            daw_engine::clap_host::builtin_return_effect(false),
+            daw_engine::clap_host::builtin_return_effect(true),
+        ];
+        for value in [0.33, 0.66] {
+            t.modulators.push(TrackModulator {
+                source: ModSource::Macro { value },
+                targets: vec![ModTarget {
+                    slot: 1,
+                    param_id: 1,
+                    depth: 0.5,
+                    plugin_uid: 0,
+                }],
+            });
+        }
+        for mod_index in 0..2 {
+            app.project.midi_mappings.push(MidiMapping {
+                source: MidiControlSource {
+                    channel: 0,
+                    kind: MidiLearnSourceKind::Cc(20 + mod_index),
+                },
+                target: MidiLearnTarget::TrackMacro {
+                    track_id: id,
+                    mod_index,
+                },
+                min: 0.,
+                max: 1.,
+                invert: false,
+            });
+        }
+        app.project.normalize_plugin_refs();
+        let t = app.project.track_mut(id).unwrap();
+        let uid = t.clap_effects[1].uid;
+        DawApp::bind_mod_target(&mut t.modulators[1].targets[0], 2, 2);
+        app.project.normalize_plugin_refs();
+        app.edit(crate::edit::Sync::MODULATION, |app| {
+            app.remove_modulator(id, 0)
+        });
+        let p = daw_core::Project::from_json(&app.project.to_json_pretty().unwrap()).unwrap();
+        let target = &p.track(id).unwrap().modulators[0].targets[0];
+        assert_eq!(
+            (target.slot, target.param_id, target.plugin_uid),
+            (2, 2, uid)
+        );
+        assert_eq!(p.midi_mappings.len(), 1);
+        assert_eq!(p.midi_mappings[0].source.kind, MidiLearnSourceKind::Cc(21));
+        assert!(matches!(
+            p.midi_mappings[0].target,
+            MidiLearnTarget::TrackMacro { mod_index: 0, .. }
+        ));
+        app.perform_undo(0.1);
+        assert_eq!(app.project.midi_mappings.len(), 2);
     }
 }

@@ -1,5 +1,7 @@
 //! Faster-than-real-time offline WAV rendering using `AudioEngine` and `hound`.
 
+mod tags;
+
 use core::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -9,8 +11,8 @@ use daw_core::{Command, MAX_TRACKS, Project};
 
 use crate::audio_file::AudioBufferCache;
 use crate::clap_host::{
-    CLAP_INFINITE_TAIL, ClapHostError, ClapPluginGarbage, ClapPluginRole, ClapTrackCommand,
-    LoadedClapPlugin,
+    CLAP_INFINITE_TAIL, ClapAudioNode, ClapHostError, ClapPluginGarbage, ClapPluginRole,
+    ClapTrackCommand, LoadedClapPlugin,
 };
 use crate::graph::{AudioEngine, EngineChannels, MAX_BLOCK_FRAMES};
 
@@ -94,7 +96,7 @@ impl ExportFormat {
     }
 }
 
-/// Optional tags written by MP3 / OGG (and available to future native encoders).
+/// Optional title, artist, and album tags written by all export containers.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExportMetadata {
     #[serde(default)]
@@ -249,6 +251,67 @@ fn add_plugin_tail(chain_frames: u64, reported: u32, max_frames: u64) -> u64 {
         .min(max_frames)
 }
 
+/// The longest plug-in tail along any signal path. A group or return is in
+/// series with the tracks that feed it: a delay into a reverb return rings
+/// for the delay's tail plus the reverb's, not the longer of the two.
+fn serial_tail_frames(
+    tracks: &[daw_core::Shared<daw_core::Track>],
+    own: &std::collections::HashMap<u64, u64>,
+    max_frames: u64,
+) -> u64 {
+    fn path(
+        id: u64,
+        tracks: &[daw_core::Shared<daw_core::Track>],
+        own: &std::collections::HashMap<u64, u64>,
+        memo: &mut std::collections::HashMap<u64, u64>,
+        depth: usize,
+    ) -> u64 {
+        if let Some(&total) = memo.get(&id) {
+            return total;
+        }
+        // Routing is acyclic; the depth bound only guards a corrupt project.
+        let downstream = if depth > tracks.len() {
+            0
+        } else {
+            tracks
+                .iter()
+                .find(|track| track.id == id)
+                .map_or(0, |track| {
+                    // Playback includes automation-only sends even when
+                    // the static fader is zero and no TrackSend exists.
+                    let (_, output_bus, _, sends) = track.routing();
+                    let returns = sends.into_iter().filter_map(|(id, level, _)| {
+                        let automated = !track.is_frozen()
+                            && track
+                                .send_automation
+                                .iter()
+                                .any(|send| send.return_id == id && send.lane.is_active());
+                        (id != 0 && (level > 0.0 || automated)).then_some(id)
+                    });
+                    output_bus
+                        .into_iter()
+                        .chain(returns)
+                        .map(|next| path(next, tracks, own, memo, depth + 1))
+                        .max()
+                        .unwrap_or(0)
+                })
+        };
+        let total = own
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(downstream);
+        memo.insert(id, total);
+        total
+    }
+    let mut memo = std::collections::HashMap::new();
+    own.keys()
+        .map(|&id| path(id, tracks, own, &mut memo, 0))
+        .max()
+        .unwrap_or(0)
+        .min(max_frames)
+}
+
 impl Default for ExportConfig {
     fn default() -> Self {
         Self {
@@ -304,7 +367,7 @@ pub struct ExportOptions<'a> {
     /// Cooperative cancellation: when set, a running ffmpeg transcode is
     /// killed promptly instead of running to completion.
     pub cancel: Option<&'a AtomicBool>,
-    /// Tags written by MP3 / OGG exports.
+    /// Blank tags are omitted; nonblank tags are embedded in the selected container.
     pub metadata: Option<&'a ExportMetadata>,
 }
 
@@ -739,7 +802,13 @@ fn render_encoded(
             } else {
                 24
             };
-            encode_flac_file(&temporary_path, bits, &mut output, options.cancel)?;
+            encode_flac_file(
+                &temporary_path,
+                bits,
+                &mut output,
+                options.cancel,
+                options.metadata,
+            )?;
             output.commit(options.overwrite)?;
         }
         ExportFormat::Mp3 { .. } | ExportFormat::OggVorbis { .. } => {
@@ -827,6 +896,7 @@ fn encode_flac_file(
     bits: usize,
     output: &mut AtomicFile,
     cancel: Option<&AtomicBool>,
+    metadata: Option<&ExportMetadata>,
 ) -> Result<(), ExportError> {
     use std::io::Write;
 
@@ -878,11 +948,7 @@ fn encode_flac_file(
     let file = output.file_mut();
     let stream_start = file.stream_position().map_err(ExportError::Io)?;
     let mut out = std::io::BufWriter::with_capacity(1 << 16, file);
-    // "fLaC", then the last-metadata-block flag + STREAMINFO type (0) and
-    // its 24-bit length (34 bytes), then the placeholder body.
-    out.write_all(b"fLaC\x80\x00\x00\x22")
-        .and_then(|()| out.write_all(&[0_u8; 34]))
-        .map_err(ExportError::Io)?;
+    tags::write_flac_header(&mut out, metadata)?;
     let mut frame_sink = flacenc::bitsink::ByteSink::new();
     let encode_result = (|| -> Result<(), ExportError> {
         loop {
@@ -989,18 +1055,10 @@ fn transcode_with_ffmpeg(
             ));
         }
     }
-    if let Some(metadata) = metadata {
-        for (key, value) in [
-            ("title", metadata.title.as_str()),
-            ("artist", metadata.artist.as_str()),
-            ("album", metadata.album.as_str()),
-        ] {
-            // NUL bytes would truncate the argv string on some platforms.
-            let value: String = value.chars().filter(|ch| *ch != '\0').collect();
-            if !value.trim().is_empty() {
-                command.arg("-metadata").arg(format!("{key}={value}"));
-            }
-        }
+    for tag in tags::fields(metadata) {
+        command
+            .arg("-metadata")
+            .arg(format!("{}={}", tag.name, tag.value));
     }
     match format {
         ExportFormat::Mp3 { .. } => {
@@ -1173,9 +1231,16 @@ fn render_to_wav_inner(
         engine.prepare_stem_render(track_flags.stem_taps, track_flags.audible_ids);
     }
 
-    // Longest serial plug-in tail across the rendered tracks/buses/returns,
-    // then the master chain on top (all capped at `max_auto_tail_frames`).
-    let mut tracks_tail_frames = 0_u64;
+    let mut offline = OfflineMounts {
+        engine: &mut engine,
+        channels: &mut channels,
+        plugins: &mut mounted_claps,
+    };
+
+    // Each rendered track's, bus's and return's own plug-in tail; the
+    // longest serial path through them, then the master chain on top (all
+    // capped at `max_auto_tail_frames`).
+    let mut chain_tails = std::collections::HashMap::new();
     let mut master_tail_frames = 0_u64;
     let any_solo = render_project
         .tracks
@@ -1255,27 +1320,12 @@ fn render_to_wav_inner(
             // The tail is queried on this export thread right after activation.
             track_chain_tail =
                 add_plugin_tail(track_chain_tail, loaded.tail_frames(), max_auto_tail_frames);
-            channels
-                .clap_cmd_tx
-                .push(ClapTrackCommand::SetNode {
-                    track_id: track.id,
-                    role,
-                    node: Some(node),
-                })
-                .map_err(|_| plugin_error(ClapHostError::TrackCapacityReached))?;
-            // Route the configured sidechain source for insert effects, or
-            // ducking silently vanishes from offline renders.
-            if role.is_effect() {
-                let _ = channels.clap_cmd_tx.push(ClapTrackCommand::SetSidechain {
-                    track_id: track.id,
-                    role,
-                    source_track_id: cfg.sidechain_track_id,
-                });
-            }
-            mounted_claps.push((track.id, cfg.sidechain_track_id, loaded));
+            offline.mount(track.id, cfg.sidechain_track_id, loaded, node)?;
         }
-        tracks_tail_frames = tracks_tail_frames.max(track_chain_tail);
+        chain_tails.insert(track.id, track_chain_tail);
     }
+    let tracks_tail_frames =
+        serial_tail_frames(&render_project.tracks, &chain_tails, max_auto_tail_frames);
 
     // Master-bus inserts ride the dedicated master slot (never a track slot).
     // Stems tap the pre-master nodes, so they do not mount master inserts.
@@ -1322,20 +1372,12 @@ fn render_to_wav_inner(
                 loaded.tail_frames(),
                 max_auto_tail_frames,
             );
-            channels
-                .clap_cmd_tx
-                .push(ClapTrackCommand::SetNode {
-                    track_id: daw_core::MASTER_BUS_ID,
-                    role,
-                    node: Some(node),
-                })
-                .map_err(|_| plugin_error(ClapHostError::TrackCapacityReached))?;
-            let _ = channels.clap_cmd_tx.push(ClapTrackCommand::SetSidechain {
-                track_id: daw_core::MASTER_BUS_ID,
-                role,
-                source_track_id: cfg.sidechain_track_id,
-            });
-            mounted_claps.push((daw_core::MASTER_BUS_ID, cfg.sidechain_track_id, loaded));
+            offline.mount(
+                daw_core::MASTER_BUS_ID,
+                cfg.sidechain_track_id,
+                loaded,
+                node,
+            )?;
         }
     }
 
@@ -1369,6 +1411,9 @@ fn render_to_wav_inner(
     let mut frames_rendered = 0_u64;
     let mut latency_capped = false;
     let render_result = (|| -> Result<(), ExportError> {
+        let engine = &mut *offline.engine;
+        let channels = &mut *offline.channels;
+        let mounted_claps = &mut *offline.plugins;
         {
             let mut writer = if normalize {
                 None
@@ -1381,7 +1426,7 @@ fn render_to_wav_inner(
             let _ = channels.cmd_tx.push(Command::SetLoopEnabled(false));
             let _ = channels.cmd_tx.push(Command::SetPlaying(true));
             engine.render_interleaved_f32(&mut [], 2);
-            poll_offline_plugins(&mut engine, &mut channels, &mut mounted_claps, sample_rate)?;
+            poll_offline_plugins(engine, channels, mounted_claps, sample_rate)?;
             latency_capped = engine.latency_capped();
             let output_latency = engine.output_latency_frames() as u64;
             // Partition-independent plug-in latency for the mid-render
@@ -1417,12 +1462,7 @@ fn render_to_wav_inner(
                             return Err(ExportError::Cancelled);
                         }
                         engine.render_interleaved_f32(buffer, 2);
-                        poll_offline_plugins(
-                            &mut engine,
-                            &mut channels,
-                            &mut mounted_claps,
-                            sample_rate,
-                        )?;
+                        poll_offline_plugins(engine, channels, mounted_claps, sample_rate)?;
                         // A plug-in that failed to start or errored from
                         // `process` passes audio through (or silence)
                         // without failing the render itself: fail the
@@ -1513,13 +1553,14 @@ fn render_to_wav_inner(
     // Deactivate every offline plug-in before the engine and loaded handles
     // drop, including on an early error: a CLAP node must see deactivate()
     // (and its host/thread be joined), not just process teardown.
-    detach_offline_plugins(&mut engine, &mut channels, &mut mounted_claps);
+    drop(offline);
     render_result?;
 
     while channels.garbage_rx.pop().is_ok() {}
     drop(engine);
     while channels.clap_garbage_rx.pop().is_ok() {}
     drop(mounted_claps);
+    tags::write_wave(output.file_mut(), options.metadata)?;
     validate_destination(source_project, path, options.project_path)?;
     output.commit(options.overwrite)?;
 
@@ -1531,6 +1572,87 @@ fn render_to_wav_inner(
     })
 }
 
+/// Arm teardown before the first mount, not just when rendering starts:
+/// later plug-in loading, media expansion and staging can all fail.
+struct OfflineMounts<'a> {
+    engine: &'a mut AudioEngine,
+    channels: &'a mut EngineChannels,
+    plugins: &'a mut Vec<(u64, Option<u64>, LoadedClapPlugin)>,
+}
+
+impl OfflineMounts<'_> {
+    fn mount(
+        &mut self,
+        track_id: u64,
+        sidechain: Option<u64>,
+        mut plugin: LoadedClapPlugin,
+        node: Box<ClapAudioNode>,
+    ) -> Result<(), ExportError> {
+        queue_offline_node(
+            self.engine,
+            self.channels,
+            track_id,
+            sidechain,
+            &mut plugin,
+            node,
+        )?;
+        self.plugins.push((track_id, sidechain, plugin));
+        Ok(())
+    }
+}
+
+impl Drop for OfflineMounts<'_> {
+    fn drop(&mut self) {
+        detach_offline_plugins(self.engine, self.channels, self.plugins);
+    }
+}
+
+fn queue_offline_node(
+    engine: &mut AudioEngine,
+    channels: &mut EngineChannels,
+    track_id: u64,
+    sidechain: Option<u64>,
+    plugin: &mut LoadedClapPlugin,
+    node: Box<ClapAudioNode>,
+) -> Result<(), ExportError> {
+    let role = plugin.role;
+    // The offline worker owns both ends. Reserve the entire mount, draining
+    // previous batches without advancing the transport or the DSP clock.
+    let needed = if role.is_effect() { 2 } else { 1 };
+    if channels.clap_cmd_tx.slots() < needed {
+        engine.render_interleaved_f32(&mut [], 2);
+    }
+    if channels.clap_cmd_tx.slots() < needed
+        || matches!(role, ClapPluginRole::Effect(i) if usize::from(i) >= crate::clap_host::MAX_TRACK_EFFECTS)
+    {
+        plugin.deactivate_node(node);
+        return Err(ExportError::Clap {
+            track_id,
+            plugin_id: plugin.plugin_id.clone(),
+            source: ClapHostError::TrackCapacityReached,
+        });
+    }
+    channels
+        .clap_cmd_tx
+        .push(ClapTrackCommand::SetNode {
+            track_id,
+            role,
+            node: Some(node),
+        })
+        .expect("reserved an offline plug-in slot");
+    if role.is_effect() {
+        channels
+            .clap_cmd_tx
+            .push(ClapTrackCommand::SetSidechain {
+                track_id,
+                role,
+                source_track_id: sidechain,
+            })
+            .expect("reserved the sidechain route with the offline plug-in");
+    }
+    Ok(())
+}
+
 /// Detaches every offline CLAP node and runs the plug-in's `deactivate` on
 /// the returned node. Called on success and on every early error path.
 fn detach_offline_plugins(
@@ -1538,19 +1660,22 @@ fn detach_offline_plugins(
     channels: &mut EngineChannels,
     plugins: &mut [(u64, Option<u64>, LoadedClapPlugin)],
 ) {
+    if plugins.is_empty() {
+        return;
+    }
+    // Setup may have stopped with a completely full ring, before the
+    // first render. Make the mounts visible before asking for nodes back.
+    engine.render_interleaved_f32(&mut [], 2);
     for (track_id, _sidechain, plugin) in plugins.iter_mut() {
         let role = plugin.role;
-        if channels
+        channels
             .clap_cmd_tx
             .push(ClapTrackCommand::SetNode {
                 track_id: *track_id,
                 role,
                 node: None,
             })
-            .is_err()
-        {
-            continue;
-        }
+            .expect("drained offline plug-in commands before detach");
         engine.render_interleaved_f32(&mut [], 2);
         while let Ok(ClapPluginGarbage::Node(node)) = channels.clap_garbage_rx.pop() {
             plugin.deactivate_node(node);
@@ -1605,30 +1730,15 @@ fn poll_offline_plugins(
                 plugin_id: plugin_id.clone(),
                 source,
             })?;
-        channels
-            .clap_cmd_tx
-            .push(ClapTrackCommand::SetNode {
-                track_id: *track_id,
-                role,
-                node: Some(node),
-            })
-            .map_err(|_| ExportError::Clap {
-                track_id: *track_id,
-                plugin_id,
-                source: ClapHostError::TrackCapacityReached,
-            })?;
-        // A reactivated node forgets its sidechain route: re-send it now
-        // or ducking silently vanishes for the rest of the render.
-        if role.is_effect() {
-            channels
-                .clap_cmd_tx
-                .push(ClapTrackCommand::SetSidechain {
-                    track_id: *track_id,
-                    role,
-                    source_track_id: *sidechain_track_id,
-                })
-                .map_err(|_| error(ClapHostError::TrackCapacityReached))?;
-        }
+        // Restarts reset the route, so re-use the same paired mount.
+        queue_offline_node(
+            engine,
+            channels,
+            *track_id,
+            *sidechain_track_id,
+            plugin,
+            node,
+        )?;
         engine.render_interleaved_f32(&mut [], 2);
     }
     Ok(())
@@ -1676,9 +1786,15 @@ fn validate_destination(
             Ok(())
         }
     })?;
-    // Samples referenced by built-in samplers/drum racks are media too.
+    // Match expand_for_plugin_in_reporting: relative samples and SoundFonts
+    // belong to the project folder, not the export worker's working directory.
+    let project_dir = project_path.and_then(Path::parent);
     for sample in crate::sample_refs::project_sample_paths(project) {
-        if paths_refer_to_same_file(path, Path::new(&sample))? {
+        let source = match project_dir {
+            Some(dir) => dir.join(sample),
+            None => sample.into(),
+        };
+        if paths_refer_to_same_file(path, &source)? {
             return Err(ExportError::ProtectedDestination);
         }
     }
@@ -1917,6 +2033,137 @@ mod tests {
         std::env::temp_dir().join(format!("over_daw_export_{tag}_{nanos}.wav"))
     }
 
+    fn compressor() -> (LoadedClapPlugin, Box<ClapAudioNode>) {
+        LoadedClapPlugin::load_from_path(
+            Path::new(crate::clap_host::BUILTIN_BUNDLE_PATH),
+            "org.overdaw.compressor",
+            "",
+            ClapPluginRole::Effect(0),
+            48_000,
+            MAX_BLOCK_FRAMES,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn offline_mount_preserves_routes_at_command_ring_boundary() {
+        let mut project = Project::demo_4bar();
+        let destination = project.tracks[0].id;
+        let source = project.add_track("Key").unwrap();
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        engine.disable_clap_swap_budget();
+        let mut plugins = Vec::new();
+        let mut offline = OfflineMounts {
+            engine: &mut engine,
+            channels: &mut channels,
+            plugins: &mut plugins,
+        };
+        // Exercise the real 2048-slot ring boundary without loading a thousand plug-ins.
+        for (track_id, free) in [(destination, 1), (daw_core::MASTER_BUS_ID, 0)] {
+            while offline.channels.clap_cmd_tx.slots() > free {
+                offline
+                    .channels
+                    .clap_cmd_tx
+                    .push(ClapTrackCommand::SetSidechain {
+                        track_id,
+                        role: ClapPluginRole::Effect(0),
+                        source_track_id: None,
+                    })
+                    .unwrap();
+            }
+            let (plugin, node) = compressor();
+            offline.mount(track_id, Some(source), plugin, node).unwrap();
+            offline.engine.render_interleaved_f32(&mut [], 2);
+            assert_eq!(offline.engine.test_sidechain_source(track_id, 0), source);
+        }
+    }
+
+    #[test]
+    fn offline_setup_error_deactivates_mounts_before_first_render() {
+        let project = Project::demo_4bar();
+        let track_id = project.tracks[0].id;
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        engine.disable_clap_swap_budget();
+        let capacity = channels.clap_cmd_tx.slots();
+        let mut plugins = Vec::new();
+        let setup = (|| -> Result<(), ClapHostError> {
+            let mut offline = OfflineMounts {
+                engine: &mut engine,
+                channels: &mut channels,
+                plugins: &mut plugins,
+            };
+            let (plugin, node) = compressor();
+            offline.mount(track_id, None, plugin, node).unwrap();
+            LoadedClapPlugin::load_from_path(
+                Path::new(crate::clap_host::BUILTIN_BUNDLE_PATH),
+                "org.overdaw.missing",
+                "",
+                ClapPluginRole::Effect(1),
+                48_000,
+                MAX_BLOCK_FRAMES,
+                None,
+            )?;
+            Ok(())
+        })();
+        assert!(setup.is_err());
+        assert_eq!(channels.clap_cmd_tx.slots(), capacity);
+        assert!(channels.clap_garbage_rx.pop().is_err());
+        let plugin = &mut plugins[0].2;
+        let fresh = plugin
+            .reactivate(48_000, MAX_BLOCK_FRAMES)
+            .expect("previous processor was deactivated");
+        plugin.deactivate_node(fresh);
+    }
+
+    #[test]
+    fn plugin_tails_add_up_through_groups_and_returns() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let other = project.add_track("Parallel").unwrap();
+        let group = project.add_group_track("Bus").unwrap();
+        let ret = project.add_return_track("Verb").unwrap();
+        assert!(project.set_output_bus(track, Some(group)));
+        project.track_mut(group).unwrap().set_send(ret, 0.5);
+        // A 2 s delay into a bus that sends to a 3 s reverb; a parallel 4 s track.
+        let own = std::collections::HashMap::from([
+            (track, 96_000),
+            (group, 0),
+            (ret, 144_000),
+            (other, 192_000),
+        ]);
+        assert_eq!(
+            serial_tail_frames(&project.tracks, &own, u64::MAX),
+            240_000,
+            "delay then reverb ring in series"
+        );
+        assert_eq!(serial_tail_frames(&project.tracks, &own, 200_000), 200_000);
+    }
+
+    #[test]
+    fn plugin_tails_include_active_automation_only_sends() {
+        let mut project = Project::demo_4bar();
+        let source = project.tracks[0].id;
+        let ret = project.add_return_track("Verb").unwrap();
+        let mut lane = daw_core::AutomationLane::default();
+        lane.insert_point(0, 0.5);
+        project
+            .track_mut(source)
+            .unwrap()
+            .send_automation
+            .push(daw_core::SendLane {
+                return_id: ret,
+                lane,
+            });
+        let own = std::collections::HashMap::from([(source, 96_000), (ret, 144_000)]);
+        assert_eq!(serial_tail_frames(&project.tracks, &own, u64::MAX), 144_000);
+        project.track_mut(source).unwrap().send_automation[0]
+            .lane
+            .enabled = true;
+        assert_eq!(serial_tail_frames(&project.tracks, &own, u64::MAX), 240_000);
+        assert_eq!(serial_tail_frames(&project.tracks, &own, 200_000), 200_000);
+    }
+
     #[test]
     fn over_budget_project_export_is_refused_not_truncated() {
         // Safe-mode projects (loop expansions past the budgets) must
@@ -2079,6 +2326,59 @@ mod tests {
         assert_eq!(std::fs::read(&source).unwrap(), original);
         std::fs::remove_file(alias).unwrap();
         std::fs::remove_file(source).unwrap();
+    }
+
+    #[test]
+    fn exports_protect_project_relative_sampler_media_and_its_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_path = dir.path().join("song.json");
+        let samples = dir.path().join("Samples");
+        std::fs::create_dir(&samples).unwrap();
+        let source = samples.join("kick.wav");
+        crate::audio_input::write_recording_wav(&source, 8_000, &[0.25; 800]).unwrap();
+        let original = std::fs::read(&source).unwrap();
+        let alias = dir.path().join("stem.wav");
+        std::fs::hard_link(&source, &alias).unwrap();
+
+        let mut project = Project::demo_4bar();
+        let sample = crate::sample_refs::SampleRef::whole("Samples/kick.wav");
+        project.tracks[0].clap_instrument = Some(daw_core::ClapPluginConfig {
+            bundle_path: crate::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+            plugin_id: daw_plugins::SAMPLER_ID.to_owned(),
+            state_blob: crate::sample_refs::pack_sampler_ref_state(&[], &sample, None).into(),
+            ..Default::default()
+        });
+        let config = ExportConfig {
+            sample_rate: 8_000,
+            tail_secs: 0.0,
+            ..Default::default()
+        };
+        let options = ExportOptions {
+            project_path: Some(&project_path),
+            overwrite: true,
+            ..Default::default()
+        };
+
+        let mix = export_project_to_audio(&project, &source, config, options);
+        assert!(
+            matches!(mix, Err(ExportError::ProtectedDestination)),
+            "{mix:?}"
+        );
+        let stem =
+            export_tracks_to_audio(&project, &alias, config, options, &[project.tracks[0].id]);
+        assert!(
+            matches!(stem, Err(ExportError::ProtectedDestination)),
+            "{stem:?}"
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        assert_eq!(std::fs::read(&alias).unwrap(), original);
+        // Only an unsaved project resolves that reference against the CWD.
+        let relative = Path::new(&sample.path);
+        validate_export_destination(&project, relative, Some(&project_path)).unwrap();
+        assert!(matches!(
+            validate_export_destination(&project, relative, None),
+            Err(ExportError::ProtectedDestination)
+        ));
     }
 
     #[test]
@@ -3976,7 +4276,7 @@ mod tests {
 
             let out = dir.path().join(format!("out{bits}.flac"));
             let mut file = AtomicFile::create(&out).unwrap();
-            encode_flac_file(&wav, usize::from(bits), &mut file, None).unwrap();
+            encode_flac_file(&wav, usize::from(bits), &mut file, None, None).unwrap();
             file.commit(true).unwrap();
             let streamed = std::fs::read(&out).unwrap();
 

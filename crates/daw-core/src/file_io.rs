@@ -1,8 +1,29 @@
 //! File operations shared by project saves and offline renders.
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+
+/// Bound the actual read as well as checking the size of the open file:
+/// a file can grow while we read it. Never parse a truncated prefix.
+pub(crate) fn read_limited(path: &Path, limit: u64, kind: &str) -> io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{kind} file exceeds the {limit}-byte size limit"),
+        )
+    };
+    if file.metadata()?.len() > limit {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
 
 /// A file staged in the same directory as its destination. Dropping it cancels the write.
 pub struct AtomicFile {
@@ -158,29 +179,47 @@ fn move_file_unique_with(
     link: impl Fn(&Path, &Path) -> io::Result<()>,
     remove: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<PublishedMove> {
+    let path = link_or_copy_file_unique_with(source, dir, file_name, link)?;
+    let source_cleanup_error = remove(source)
+        .err()
+        .filter(|err| err.kind() != io::ErrorKind::NotFound);
+    if source_cleanup_error.is_none() {
+        sync_parent_dir(source);
+    }
+    Ok(PublishedMove {
+        path,
+        source_cleanup_error,
+    })
+}
+
+/// Publishes an immutable file without replacing another file or removing
+/// its original name. Uses a hard link when possible and a staged, synced
+/// copy across devices or on filesystems without hard links.
+pub fn link_or_copy_file_unique(source: &Path, dir: &Path, file_name: &str) -> io::Result<PathBuf> {
+    link_or_copy_file_unique_with(source, dir, file_name, |from, to| {
+        std::fs::hard_link(from, to)
+    })
+}
+
+fn link_or_copy_file_unique_with(
+    source: &Path,
+    dir: &Path,
+    file_name: &str,
+    link: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     for _ in 0..64 {
         let destination = unique_destination(dir, file_name);
-        let published = match link(source, &destination) {
+        match link(source, &destination) {
             Ok(()) => {
                 sync_parent_dir(&destination);
-                destination
+                return Ok(destination);
             }
             // Someone took the name between the check and the link.
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(err),
-            Err(_) => copy_file_unique(source, dir, file_name)?,
-        };
-        let source_cleanup_error = remove(source)
-            .err()
-            .filter(|err| err.kind() != io::ErrorKind::NotFound);
-        if source_cleanup_error.is_none() {
-            sync_parent_dir(source);
+            Err(_) => return copy_file_unique(source, dir, file_name),
         }
-        return Ok(PublishedMove {
-            path: published,
-            source_cleanup_error,
-        });
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
@@ -372,6 +411,28 @@ mod tests {
     }
 
     #[test]
+    fn cross_device_publication_retains_the_source_and_never_clobbers() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.wav");
+        std::fs::write(&source, b"original audio").unwrap();
+        let dir = root.path().join("media");
+        std::fs::create_dir(&dir).unwrap();
+        let existing = dir.join("Take.wav");
+        std::fs::write(&existing, b"unrelated").unwrap();
+        let path = link_or_copy_file_unique_with(&source, &dir, "Take.wav", |_, _| {
+            Err(io::ErrorKind::CrossesDevices.into())
+        })
+        .unwrap();
+        assert_ne!(existing, path);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"unrelated");
+        assert_eq!(
+            std::fs::read(&source).unwrap(),
+            std::fs::read(&path).unwrap()
+        );
+        assert!(!paths_refer_to_same_file(&source, &path).unwrap());
+    }
+
+    #[test]
     fn copy_file_unique_numbers_collisions_and_never_overwrites() {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("src.wav");
@@ -392,5 +453,17 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names.len(), 3, "{names:?}");
+    }
+    #[test]
+    fn bounded_files_accept_the_limit_but_never_return_an_oversized_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("fixture");
+        std::fs::write(&p, b"01234567").unwrap();
+        assert_eq!(read_limited(&p, 8, "project").unwrap(), b"01234567");
+        for kind in ["project", "MIDI"] {
+            let err = read_limited(&p, 7, kind).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains(kind));
+        }
     }
 }

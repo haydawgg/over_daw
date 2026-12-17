@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use daw_core::Command;
 use daw_engine::clap_host::ClapTrackCommand;
@@ -9,12 +9,22 @@ use rtrb::{Producer, PushError};
 /// dropped — a restarted engine is rebuilt from the project anyway.
 const MAX_PENDING_COMMANDS: usize = 4_096;
 
+/// Last MIDI settings sent or queued for one engine track. An unset
+/// route is distinct from an explicit Off/Omni setting.
+#[derive(Default)]
+struct MidiRoute {
+    armed: Option<bool>,
+    input: Option<(u8, Option<u8>)>,
+    output: Option<(Option<u8>, u8)>,
+}
+
 /// Keeps pending UI commands in order until the audio callback can consume them.
 pub(crate) struct EngineCommands {
     producer: Producer<Command>,
     pending: VecDeque<Command>,
     overflowed: bool,
     dropped: u64,
+    midi_routes: BTreeMap<u64, MidiRoute>,
 }
 
 impl EngineCommands {
@@ -24,11 +34,64 @@ impl EngineCommands {
             pending: VecDeque::new(),
             overflowed: false,
             dropped: 0,
+            midi_routes: BTreeMap::new(),
+        }
+    }
+
+    // Selection is reconciled both before and after the editors paint.
+    // Coalescing the backlog alone does not help when the ring has space:
+    // that used to send six routing commands per track on every idle frame.
+    fn redundant_midi_route(&mut self, command: &Command) -> bool {
+        match *command {
+            Command::SetTrackMidiArmed { track_id, armed } => {
+                self.midi_routes
+                    .entry(track_id)
+                    .or_default()
+                    .armed
+                    .replace(armed)
+                    == Some(armed)
+            }
+            Command::SetTrackMidiInput {
+                track_id,
+                port_mask,
+                channel,
+            } => {
+                let input = (port_mask, channel);
+                self.midi_routes
+                    .entry(track_id)
+                    .or_default()
+                    .input
+                    .replace(input)
+                    == Some(input)
+            }
+            Command::SetTrackMidiOutput {
+                track_id,
+                port_index,
+                channel,
+            } => {
+                let output = (port_index, channel);
+                self.midi_routes
+                    .entry(track_id)
+                    .or_default()
+                    .output
+                    .replace(output)
+                    == Some(output)
+            }
+            // The first routing pass can precede creation of the actual
+            // engine slot, and Undo can reuse an ID after removal.
+            Command::UpsertTrack { track_id, .. } | Command::RemoveTrack { track_id } => {
+                self.midi_routes.remove(&track_id);
+                false
+            }
+            _ => false,
         }
     }
 
     pub(crate) fn send(&mut self, command: Command) {
         self.flush();
+        if self.redundant_midi_route(&command) {
+            return;
+        }
         // Every coalescing command is an idempotent "set state" command, so
         // the latest one supersedes any queued one for the same target, not
         // only the last queued command (alternating edits used to pile up).
@@ -42,6 +105,7 @@ impl EngineCommands {
         if self.pending.len() >= MAX_PENDING_COMMANDS {
             self.dropped = self.dropped.saturating_add(self.pending.len() as u64);
             self.pending.clear();
+            self.midi_routes.clear();
             self.overflowed = true;
         }
         self.pending.push_back(command);
@@ -366,6 +430,36 @@ mod tests {
         assert!(dropped >= MAX_PENDING_COMMANDS as u64);
         assert!(!commands.take_overflowed());
         assert_eq!(commands.queue_stats().1, dropped);
+    }
+
+    #[test]
+    fn unchanged_midi_routes_are_replayed_after_removal_or_backlog_loss() {
+        let (producer, mut consumer) = rtrb::RingBuffer::new(4);
+        let mut commands = EngineCommands::new(producer);
+        let route = || Command::SetTrackMidiOutput {
+            track_id: 7,
+            port_index: None,
+            channel: 0,
+        };
+        commands.send(route());
+        commands.send(route());
+        assert_eq!(commands.queue_stats(), (1, 0));
+        commands.send(Command::RemoveTrack { track_id: 7 });
+        commands.send(route());
+        assert_eq!(commands.queue_stats(), (3, 0));
+        while consumer.pop().is_ok() {}
+        // Simulate a full ring and a full pending queue without filling
+        // the queue one command at a time.
+        for _ in 0..4 {
+            commands.send(Command::SetPlaying(true));
+        }
+        commands
+            .pending
+            .resize_with(MAX_PENDING_COMMANDS, || Command::SetPlaying(false));
+        commands.send(Command::SetPlaying(true));
+        assert!(commands.take_overflowed());
+        commands.send(route());
+        assert_eq!(commands.pending_len(), 2);
     }
 
     #[test]

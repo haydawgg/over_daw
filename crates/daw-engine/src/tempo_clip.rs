@@ -27,7 +27,7 @@ pub struct TempoClipRender {
 }
 
 /// Direct schedule rate when a cycle needs no offline render.
-pub(crate) fn direct_rate(
+pub fn direct_rate(
     clip: &AudioClip,
     tempo: &TempoMap,
     start_tick: u64,
@@ -52,7 +52,7 @@ pub(crate) fn direct_rate(
 }
 
 impl TempoClipRender {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn new(
         clip: &AudioClip,
         tempo: &TempoMap,
@@ -70,7 +70,7 @@ impl TempoClipRender {
     /// `[iter_start_tick, iter_end_tick)`, stretched against the tempo map
     /// spans inside that exact window. Returns `None` when the window
     /// plays at natural rate (no stretch needed).
-    pub(crate) fn for_cycle(
+    pub fn for_cycle(
         clip: &AudioClip,
         tempo: &TempoMap,
         source: &Arc<DecodedAudio>,
@@ -203,9 +203,8 @@ impl TempoClipRender {
         })
     }
 
-    /// Warp-marker spans for one cycle: each adjacent marker pair (plus the
-    /// iteration bounds, evaluated at their in-cycle phase) defines a
-    /// `(source_frames, target_frames)` span for the stretcher.
+    /// Split the cycle at warp pins and at tempo changes between them. Each
+    /// resulting span has a constant source-to-output frame ratio.
     #[allow(clippy::too_many_arguments)]
     fn from_warp_cycle(
         clip: &AudioClip,
@@ -235,19 +234,42 @@ impl TempoClipRender {
         }
         points.push((iter_end_tick, secs_end));
         points.sort_by_key(|(tick, _)| *tick);
-        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let source_frame = |secs: f64| (secs * f64::from(rate)).round() as usize;
+        let source_start = source_frame(secs_start);
+        let source_end = source_frame(secs_end);
+        let output_end = tempo.tick_to_sample(iter_end_tick, rate);
+        let mut last_src = source_start;
+        let mut last_dst = tempo.tick_to_sample(iter_start_tick, rate);
+        let mut spans = Vec::new();
         for pair in points.windows(2) {
             let (tick0, secs0) = pair[0];
             let (tick1, secs1) = pair[1];
             if tick1 <= tick0 {
                 continue;
             }
-            let src = ((secs1 - secs0) * f64::from(rate)).round() as usize;
-            let dst = tempo
-                .tick_to_sample(tick1, rate)
-                .saturating_sub(tempo.tick_to_sample(tick0, rate)) as usize;
-            if src > 0 && dst > 0 {
-                spans.push((src, dst));
+            // Between warp pins the source moves linearly in *ticks*, not
+            // seconds. Its playback rate therefore changes at each tempo step.
+            let cuts = tempo.change_ticks_between(tick0, tick1).chain([tick1]);
+            for tick in cuts {
+                let secs = if tick == tick1 {
+                    secs1
+                } else {
+                    let fraction = (tick - tick0) as f64 / (tick1 - tick0) as f64;
+                    secs0 + (secs1 - secs0) * fraction
+                };
+                let src = source_frame(secs);
+                let dst = tempo.tick_to_sample(tick, rate);
+                // Difference absolute frame boundaries so fractional frames
+                // do not accumulate drift. Coalesce sub-frame spans rather
+                // than advancing only one clock and losing source/output frames.
+                if tick != iter_end_tick && (src >= source_end || dst >= output_end) {
+                    continue;
+                }
+                if src > last_src && dst > last_dst {
+                    spans.push((src - last_src, (dst - last_dst) as usize));
+                    last_src = src;
+                    last_dst = dst;
+                }
             }
         }
         // 1:1 spans need no stretch, but a pitch shift still needs the
@@ -262,7 +284,7 @@ impl TempoClipRender {
             clip_id: clip.id,
             iter_index,
             source: Arc::clone(source),
-            source_start: (secs_start * f64::from(rate)).round() as usize,
+            source_start,
             spans,
             // Filled in by `for_cycle` from the clip.
             pitch_semitones: 0.0,
@@ -449,6 +471,70 @@ mod tests {
         assert_eq!(render.spans, vec![(1_000, 500), (1_000, 1_500)]);
         let audio = render.render().unwrap();
         assert_eq!(audio.left_slice().len(), 2_000);
+    }
+
+    #[test]
+    fn warped_partial_cycle_splits_at_interior_steps_without_duplicating_pins() {
+        let base = TempoMap::constant(120.0);
+        let mut clip = looped_following_clip(&base);
+        let beat = u64::from(PPQ);
+        let cycle = clip.loop_cycle_ticks();
+        clip.warp_markers = vec![daw_core::WarpMarker {
+            source_secs: 1.0,
+            offset_ticks: 2 * beat,
+        }];
+        let tempo = TempoMap::new(
+            120.0,
+            &[
+                TempoPoint {
+                    tick: cycle + beat,
+                    bpm: 60.0,
+                },
+                TempoPoint {
+                    tick: cycle + 2 * beat,
+                    bpm: 180.0,
+                },
+            ],
+        );
+        let src = source(2);
+        let end = cycle + 5 * beat / 2;
+        for mode in [
+            StretchMode::Spectral,
+            StretchMode::Beats,
+            StretchMode::Repitch,
+        ] {
+            clip.stretch_mode = mode;
+            assert!(TempoClipRender::for_cycle(&clip, &tempo, &src, 0, cycle).is_none());
+            let render = TempoClipRender::for_cycle(&clip, &tempo, &src, cycle, end).unwrap();
+            assert_eq!(render.iter_index, 1);
+            assert_eq!(render.spans, [(500, 500), (500, 1_000), (250, 167)]);
+            assert_eq!(render.render().unwrap().left_slice().len(), 1_667);
+        }
+    }
+
+    #[test]
+    fn subframe_warp_cuts_conserve_the_entire_trimmed_source_and_timeline() {
+        let tempo = TempoMap::constant(120.0);
+        let mut clip = following_clip(&tempo);
+        clip.offset_secs = 0.0006;
+        // At 1 kHz two early pins round onto previous source/output frames.
+        clip.warp_markers = [(1, 0.0007), (2, 0.0015), (u64::from(PPQ), 0.3496)]
+            .map(|(offset_ticks, source_secs)| daw_core::WarpMarker {
+                offset_ticks,
+                source_secs,
+            })
+            .to_vec();
+        let render = TempoClipRender::new(&clip, &tempo, &source(3)).unwrap();
+        assert_eq!(render.source_start(), 1);
+        assert!(render.spans.iter().all(|&(src, dst)| src > 0 && dst > 0));
+        assert_eq!(
+            render.spans.iter().map(|&(src, _)| src).sum::<usize>(),
+            2_000
+        );
+        assert_eq!(
+            render.spans.iter().map(|&(_, dst)| dst).sum::<usize>(),
+            2_000
+        );
     }
 
     #[test]

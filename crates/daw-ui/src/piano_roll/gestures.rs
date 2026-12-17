@@ -62,6 +62,7 @@ pub(super) enum PianoDrag {
     DrumPaint {
         track_id: u64,
         pitch: u8,
+        channel: Option<u8>,
         erase: bool,
         last_tick: u64,
         changed: bool,
@@ -321,6 +322,8 @@ impl PianoRollView {
                 .or_else(|| grid_resp.interact_pointer_pos())
         {
             self.handled_press_as_drag = true;
+            self.deselected_channel = None;
+            let draw_channel = self.draw_channel(project, track_id, clip_id);
             focus_piano_roll(ui, editor_focus);
             self.flush_pending_click_audition(out);
 
@@ -366,6 +369,7 @@ impl PianoRollView {
                     self.drag = PianoDrag::DrumPaint {
                         track_id,
                         pitch: note.pitch,
+                        channel: note.channel,
                         erase: true,
                         last_tick: note.start_tick,
                         changed: true,
@@ -480,9 +484,15 @@ impl PianoRollView {
                         .last_duration_ticks
                         .max(min_note_len(start_tick))
                         .min(clip_len - start_tick);
-                    if let Some(new_id) =
-                        project.add_note(track_id, clip_id, pitch, 100, start_tick, dur)
-                    {
+                    if let Some(new_id) = project.add_note_with_channel(
+                        track_id,
+                        clip_id,
+                        pitch,
+                        100,
+                        start_tick,
+                        dur,
+                        draw_channel,
+                    ) {
                         self.selected_notes.push(new_id);
                         out.sequence_dirty = true;
                         // No discrete snapshot here: StepVelocity reports
@@ -518,15 +528,22 @@ impl PianoRollView {
                         .last_duration_ticks
                         .max(min_note_len(start_tick))
                         .min(clip_len - start_tick);
-                    if let Some(new_id) =
-                        project.add_note(track_id, clip_id, pitch, 100, start_tick, dur)
-                    {
+                    if let Some(new_id) = project.add_note_with_channel(
+                        track_id,
+                        clip_id,
+                        pitch,
+                        100,
+                        start_tick,
+                        dur,
+                        draw_channel,
+                    ) {
                         self.selected_notes.push(new_id);
                         out.sequence_dirty = true;
                         out.audition_events.push((track_id, true, pitch, 100));
                         self.drag = PianoDrag::DrumPaint {
                             track_id,
                             pitch,
+                            channel: draw_channel,
                             erase: false,
                             last_tick: start_tick,
                             changed: true,
@@ -565,9 +582,15 @@ impl PianoRollView {
                     .last_duration_ticks
                     .max(min_note_len(start_tick))
                     .min(clip_len - start_tick);
-                if let Some(new_id) =
-                    project.add_note(track_id, clip_id, pitch, 100, start_tick, default_dur)
-                {
+                if let Some(new_id) = project.add_note_with_channel(
+                    track_id,
+                    clip_id,
+                    pitch,
+                    100,
+                    start_tick,
+                    default_dur,
+                    draw_channel,
+                ) {
                     self.selected_notes.push(new_id);
                     out.sequence_dirty = true;
                     out.audition_events.push((track_id, true, pitch, 100));
@@ -589,6 +612,15 @@ impl PianoRollView {
         {
             focus_piano_roll(ui, editor_focus);
             self.flush_pending_click_audition(out);
+            let previous = self.deselected_channel.take();
+            let draw_channel = if grid_resp.double_clicked()
+                && self.selected_notes.is_empty()
+                && self.follows_channel(project, track_id)
+            {
+                previous
+            } else {
+                self.draw_channel(project, track_id, clip_id)
+            };
             let shift = ui.input(|i| i.modifiers.shift);
             let hit = project.clip(track_id, clip_id).and_then(|c| {
                 find_note_hit(
@@ -691,9 +723,15 @@ impl PianoRollView {
                         .last_duration_ticks
                         .max(min_note_len(start_tick))
                         .min(clip_len - start_tick);
-                    if let Some(new_id) =
-                        project.add_note(track_id, clip_id, pitch, 100, start_tick, dur)
-                    {
+                    if let Some(new_id) = project.add_note_with_channel(
+                        track_id,
+                        clip_id,
+                        pitch,
+                        100,
+                        start_tick,
+                        dur,
+                        draw_channel,
+                    ) {
                         self.selected_notes.push(new_id);
                         out.sequence_dirty = true;
                         out.discrete_edited = true;
@@ -707,10 +745,15 @@ impl PianoRollView {
                         };
                     }
                 }
-            } else if self.tool == NoteTool::Draw || grid_resp.double_clicked() {
-                // The Draw tool draws on a plain click; in Edit a double-click
-                // draws (a plain click only deselects, below). The new note
-                // replaces the selection. Drag on empty grid to box-select.
+            } else if self.tool == NoteTool::Draw
+                || grid_resp.double_clicked()
+                || self.selected_notes.is_empty()
+            {
+                // The Draw tool draws on a plain click. In Edit a plain click
+                // draws when nothing is selected (else it only deselects,
+                // below), and a double-click always draws. Drag on empty grid
+                // to box-select.
+                let keep_selected = self.tool == NoteTool::Draw || grid_resp.double_clicked();
                 self.selected_notes.clear();
                 let raw_tick = x_to_tick(grid_rect.left(), pos.x, px_per_tick);
                 if raw_tick >= clip_len {
@@ -727,10 +770,21 @@ impl PianoRollView {
                     .last_duration_ticks
                     .max(min_note_len(start_tick))
                     .min(clip_len - start_tick);
-                if let Some(new_id) =
-                    project.add_note(track_id, clip_id, pitch, 100, start_tick, default_dur)
-                {
-                    self.selected_notes.push(new_id);
+                if let Some(new_id) = project.add_note_with_channel(
+                    track_id,
+                    clip_id,
+                    pitch,
+                    100,
+                    start_tick,
+                    default_dur,
+                    draw_channel,
+                ) {
+                    // A single Edit-tool click leaves the new note unselected,
+                    // so the next click places another note instead of
+                    // deselecting this one.
+                    if keep_selected {
+                        self.selected_notes.push(new_id);
+                    }
                     out.sequence_dirty = true;
                     out.discrete_edited = true;
                     out.audition_events.push((track_id, true, pitch, 100));
@@ -740,6 +794,7 @@ impl PianoRollView {
                 }
             } else {
                 // Edit tool: a plain click on empty grid deselects.
+                self.deselected_channel = draw_channel;
                 self.selected_notes.clear();
             }
             return;
@@ -750,7 +805,11 @@ impl PianoRollView {
             || (grid_resp.drag_stopped()
                 && matches!(
                     self.drag,
-                    PianoDrag::Moving { .. } | PianoDrag::Resizing { .. }
+                    PianoDrag::Moving { .. }
+                        | PianoDrag::Resizing { .. }
+                        | PianoDrag::Creating { .. }
+                        | PianoDrag::StepVelocity { .. }
+                        | PianoDrag::DrumPaint { .. }
                 )))
             && let Some(pos) = grid_resp.interact_pointer_pos()
         {
@@ -764,6 +823,8 @@ impl PianoRollView {
             // Captured before the drag borrow: Scale Lock snapping for
             // moved notes inside the `Moving` arm below.
             let scale_lock = if self.scale_lock { self.scale } else { None };
+            // The release frame applies its position but ends the gesture.
+            let still_down = ui.input(|i| i.pointer.primary_down());
 
             match &mut self.drag {
                 PianoDrag::Creating {
@@ -794,6 +855,7 @@ impl PianoRollView {
                 }
                 PianoDrag::DrumPaint {
                     pitch,
+                    channel,
                     erase,
                     last_tick,
                     changed,
@@ -803,6 +865,26 @@ impl PianoRollView {
                     // cell between the last painted tick and the pointer
                     // gets a hit (or loses its hit when erasing).
                     let target = floor(pointer_tick).min(clip_len.saturating_sub(1));
+                    if division == GridDivision::Off && *erase {
+                        // With no grid, erase only actual hits in the swept
+                        // range instead of scanning the clip at every tick.
+                        let swept = (*last_tick).min(target)..=(*last_tick).max(target);
+                        let ids: Vec<_> = project
+                            .clip(track_id, clip_id)
+                            .into_iter()
+                            .flat_map(|clip| &clip.notes)
+                            .filter(|note| note.pitch == *pitch && swept.contains(&note.start_tick))
+                            .map(|note| note.id)
+                            .collect();
+                        if project.delete_notes(track_id, clip_id, &ids) > 0 {
+                            out.sequence_dirty = true;
+                            *changed = true;
+                            self.selected_notes.retain(|id| !ids.contains(id));
+                        }
+                        *last_tick = target;
+                        out.gesture_active |= *changed && still_down;
+                        return;
+                    }
                     let dur = self.last_duration_ticks.max(min_note_len(target));
                     let mut tick = *last_tick;
                     loop {
@@ -828,9 +910,9 @@ impl PianoRollView {
                             });
                             if !occupied && tick < clip_len {
                                 let dur = dur.min(clip_len - tick);
-                                if let Some(new_id) =
-                                    project.add_note(track_id, clip_id, *pitch, 100, tick, dur)
-                                {
+                                if let Some(new_id) = project.add_note_with_channel(
+                                    track_id, clip_id, *pitch, 100, tick, dur, *channel,
+                                ) {
                                     out.sequence_dirty = true;
                                     *changed = true;
                                     out.audition_events.push((track_id, true, *pitch, 100));
@@ -841,7 +923,20 @@ impl PianoRollView {
                         if tick == target {
                             break;
                         }
-                        tick = if tick < target {
+                        tick = if division == GridDivision::Off {
+                            // Keep the unsnapped onset, but paint subsequent
+                            // hits a sixteenth apart, never one per PPQ tick.
+                            let step =
+                                GridDivision::Sixteenth.ticks(project.transport.time_signature);
+                            if tick.abs_diff(target) < step {
+                                break;
+                            }
+                            if tick < target {
+                                tick + step
+                            } else {
+                                tick - step
+                            }
+                        } else if tick < target {
                             meter
                                 .next(origin.saturating_add(tick), division)
                                 .saturating_sub(origin)
@@ -850,8 +945,10 @@ impl PianoRollView {
                             floor(tick.saturating_sub(1)).max(target)
                         };
                     }
-                    *last_tick = target;
-                    if *changed {
+                    // Retain the last hit, not any fraction of a paint
+                    // step covered by this frame's pointer movement.
+                    *last_tick = tick;
+                    if *changed && still_down {
                         out.gesture_active = true;
                     }
                 }
@@ -866,7 +963,7 @@ impl PianoRollView {
                         as u8;
                     if project.set_note_velocity(track_id, clip_id, *note_id, vel) {
                         out.sequence_dirty = true;
-                        out.gesture_active = true;
+                        out.gesture_active |= still_down;
                     }
                 }
                 PianoDrag::Resizing {
@@ -958,6 +1055,7 @@ impl PianoRollView {
                             *auditioned_pitch = next_audition_pitch;
                         }
 
+                        let mut moves = Vec::new();
                         for &(nid, orig_start, orig_pitch) in initial_positions.iter() {
                             let new_start = (orig_start as i64 + delta_ticks).max(0) as u64;
                             let orig_row = pitch_row(orig_pitch, &self.visible_pitches) as i32;
@@ -980,9 +1078,27 @@ impl PianoRollView {
                                 }
                                 None => raw_pitch,
                             };
+                            let old = project
+                                .clip(track_id, clip_id)
+                                .filter(|c| !c.control_events.is_empty())
+                                .and_then(|c| c.notes.iter().find(|n| n.id == nid))
+                                .copied();
                             if project.move_note(track_id, clip_id, nid, new_start, new_pitch) {
                                 out.sequence_dirty = true;
+                                if let Some(note) = old {
+                                    moves.push((
+                                        note,
+                                        MidiNote {
+                                            start_tick: new_start,
+                                            pitch: new_pitch,
+                                            ..note
+                                        },
+                                    ));
+                                }
                             }
+                        }
+                        if let Some(clip) = project.clip_mut(track_id, clip_id) {
+                            move_poly_pressure(clip, &moves);
                         }
                     }
                 }

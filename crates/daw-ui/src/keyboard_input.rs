@@ -4,7 +4,7 @@ use daw_core::{Command, monotonic_ns};
 use eframe::egui;
 
 use crate::modal_focus::Escape;
-use crate::{BottomTab, CommandId as Id, DawApp, theme};
+use crate::{CommandId as Id, DawApp, theme};
 
 impl DawApp {
     pub(crate) fn handle_keyboard_input(&mut self, ctx: &egui::Context, ui_time: f64) {
@@ -31,16 +31,27 @@ impl DawApp {
         let mut toggle_play = false;
         let mut command = None;
         let mut octave_delta: i8 = 0;
-        // The visible timeline handles these inside its own edit transaction.
-        if !self.timeline_visible(crate::modal_focus::compact(ctx)) {
-            for id in [Id::AddTrack, Id::DuplicateTrack] {
-                if id.consume(ctx) {
-                    self.run_command(id, ctx, ui_time);
-                }
-            }
+        // The visible timeline handles Add in its own edit transaction.
+        if !self.timeline_visible(crate::modal_focus::compact(ctx)) && Id::AddTrack.consume(ctx) {
+            self.run_command(Id::AddTrack, ctx, ui_time);
         }
-        if Id::ToggleDevices.consume(ctx) && self.bottom_tab != BottomTab::Mixer {
+        // Duplicate Track targets the selected track, not the editor that
+        // owns clip/note shortcuts. Consume once before either editor draws.
+        if Id::DuplicateTrack.consume(ctx) {
+            self.run_command(Id::DuplicateTrack, ctx, ui_time);
+        }
+        // Shift+Tab belongs to backward focus traversal while a widget
+        // has focus. Leave customized non-Tab shortcuts alone.
+        let traversing =
+            ctx.memory(|m| m.focused().is_some()) && ctx.input(|i| i.key_pressed(egui::Key::Tab));
+        if !traversing && Id::ToggleDevices.consume(ctx) {
             self.run_command(Id::ToggleDevices, ctx, ui_time);
+        }
+        // Transport keys work in every view, like Space.
+        for id in [Id::Stop, Id::Record, Id::Metronome, Id::ToggleLoop] {
+            if id.consume(ctx) {
+                self.run_command(id, ctx, ui_time);
+            }
         }
 
         ctx.input_mut(|input| {
@@ -49,6 +60,7 @@ impl DawApp {
                 Id::Redo,
                 Id::Undo,
                 Id::NewProject,
+                Id::Quit,
                 Id::OpenProject,
                 Id::Save,
                 Id::MidiLearn,
@@ -163,62 +175,7 @@ impl DawApp {
             .filter(|&n| is_black_key(n))
             .collect();
 
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(crate::theme::micro_heading("Keyboard"));
-            if ui
-                .add_enabled(
-                    self.keys.base_octave > 1,
-                    crate::theme::Button::new("Oct −")
-                        .small()
-                        .tooltip(Id::OctaveDown.hint(ui.ctx(), "Shift down one octave")),
-                )
-                .clicked()
-            {
-                self.keys.base_octave = (self.keys.base_octave - 1).clamp(1, 7);
-            }
-            ui.label(
-                egui::RichText::new(format!(
-                    "C{}–C{}",
-                    self.keys.base_octave,
-                    (self.keys.base_octave + 2).min(9)
-                ))
-                .small()
-                .monospace()
-                .color(crate::theme::palette::TEXT_MUTED),
-            );
-            if ui
-                .add_enabled(
-                    self.keys.base_octave < 7,
-                    crate::theme::Button::new("Oct +")
-                        .small()
-                        .tooltip(Id::OctaveUp.hint(ui.ctx(), "Shift up one octave")),
-                )
-                .clicked()
-            {
-                self.keys.base_octave = (self.keys.base_octave + 1).clamp(1, 7);
-            }
-            ui.separator();
-            if ui
-        .add(
-            crate::theme::Button::new("QWERTY Input")
-                .small()
-                .toggled(
-                    self.keys.computer_keyboard_enabled,
-                    crate::theme::role::ACCENT,
-                    crate::theme::OnStyle::Tint,
-                )
-                .tooltip("Play notes with your computer keyboard (A–L white keys, W–P black keys)"),
-        )
-        .clicked()
-    {
-        self.keys.computer_keyboard_enabled = !self.keys.computer_keyboard_enabled;
-        if !self.keys.computer_keyboard_enabled {
-            self.release_all_live_inputs();
-        }
-    }
-        });
-        ui.add_space(2.0);
+        // The panel header above owns Computer Keys and the octave controls.
         let available = ui.available_size();
         let kb_size = egui::vec2(available.x.max(240.0), available.y.clamp(48.0, 138.0));
         let (rect, response) = ui.allocate_exact_size(kb_size, egui::Sense::click_and_drag());
@@ -300,11 +257,11 @@ impl DawApp {
         for &(midi, key_rect) in &white_rects {
             let active = is_pitch_active(midi);
             let fill = if active {
-                egui::Color32::from_rgb(104, 212, 255)
+                theme::keys::TYPING_WHITE_ACTIVE
             } else {
-                crate::theme::mix(
-                    egui::Color32::from_rgb(238, 241, 246),
-                    egui::Color32::from_rgb(104, 212, 255),
+                theme::mix(
+                    theme::keys::TYPING_WHITE,
+                    theme::keys::TYPING_WHITE_ACTIVE,
                     flash_of(midi) * 0.8,
                 )
             };
@@ -312,7 +269,7 @@ impl DawApp {
             painter.rect_stroke(
                 key_rect,
                 3.0,
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(70, 78, 92)),
+                egui::Stroke::new(1.0, theme::keys::TYPING_EDGE),
                 egui::StrokeKind::Inside,
             );
 
@@ -323,7 +280,7 @@ impl DawApp {
                     egui::Align2::CENTER_CENTER,
                     format!("C{oct}"),
                     egui::FontId::proportional(11.0),
-                    egui::Color32::from_rgb(48, 56, 68),
+                    theme::keys::TYPING_LABEL,
                 );
             }
             if let Some(hint) = qwerty_hint_for_offset(midi.saturating_sub(start_midi)) {
@@ -332,7 +289,7 @@ impl DawApp {
                     egui::Align2::CENTER_CENTER,
                     hint,
                     egui::FontId::monospace(11.0),
-                    egui::Color32::from_rgb(110, 120, 136),
+                    theme::keys::TYPING_HINT,
                 );
             }
         }
@@ -340,11 +297,11 @@ impl DawApp {
         for &(midi, key_rect) in &black_rects {
             let active = is_pitch_active(midi);
             let fill = if active {
-                egui::Color32::from_rgb(66, 178, 238)
+                theme::keys::TYPING_BLACK_ACTIVE
             } else {
-                crate::theme::mix(
-                    egui::Color32::from_rgb(28, 32, 40),
-                    egui::Color32::from_rgb(66, 178, 238),
+                theme::mix(
+                    theme::keys::TYPING_BLACK,
+                    theme::keys::TYPING_BLACK_ACTIVE,
                     flash_of(midi) * 0.8,
                 )
             };
@@ -352,7 +309,7 @@ impl DawApp {
             painter.rect_stroke(
                 key_rect,
                 3.0,
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(12, 15, 20)),
+                egui::Stroke::new(1.0, theme::keys::TYPING_BLACK_EDGE),
                 egui::StrokeKind::Inside,
             );
             if let Some(hint) = qwerty_hint_for_offset(midi.saturating_sub(start_midi)) {
@@ -361,7 +318,7 @@ impl DawApp {
                     egui::Align2::CENTER_CENTER,
                     hint,
                     egui::FontId::monospace(11.0),
-                    egui::Color32::from_rgb(200, 210, 224),
+                    theme::keys::TYPING_BLACK_HINT,
                 );
             }
         }
@@ -416,6 +373,28 @@ const fn qwerty_hint_for_offset(offset: u8) -> Option<&'static str> {
 }
 
 impl DawApp {
+    fn switch_keyboard_target(&mut self, id: u64) {
+        if self.is_recording()
+            || self.recording.is_finalizing()
+            || !self.project.track(id).is_some_and(|t| {
+                t.accepts_clips() && t.input_source == daw_core::TrackInputSource::Midi
+            })
+        {
+            return;
+        }
+        self.release_all_live_inputs();
+        self.edit(crate::edit::Sync::NONE, |app| {
+            for t in &mut app.project.tracks {
+                if t.input_source == daw_core::TrackInputSource::Midi && t.accepts_clips() {
+                    t.armed = t.id == id;
+                    if t.armed {
+                        t.monitor_input = true;
+                    }
+                }
+            }
+        });
+        self.sync_armed_track();
+    }
     pub(super) fn draw_keyboard_panel(&mut self, ui: &mut egui::Ui, compact: bool) {
         let mut show_keyboard_panel = self.layout.show_keyboard_panel;
         egui::Panel::bottom("keyboard_panel")
@@ -441,9 +420,11 @@ impl DawApp {
                                     role::ACCENT,
                                     OnStyle::Solid,
                                 )
-                                .tooltip(
-                                    "Play notes with A–; on your keyboard (Z / X change octave)",
-                                ),
+                                .tooltip(format!(
+                                    "Play notes with A–; on your keyboard.\n{} · {}",
+                                    Id::OctaveDown.hint(ui.ctx(), "Octave down"),
+                                    Id::OctaveUp.hint(ui.ctx(), "Octave up"),
+                                )),
                         )
                         .clicked()
                     {
@@ -453,6 +434,57 @@ impl DawApp {
                         }
                     }
                     ui.add_space(8.0);
+                    let targets = self.live_input_targets().unwrap_or_default();
+                    let names = targets
+                        .iter()
+                        .filter_map(|id| self.project.track(*id))
+                        .map(|t| t.name.as_str())
+                        .collect::<Vec<_>>();
+                    let label = match names.as_slice() {
+                        [] => "No live MIDI".to_string(),
+                        [name] => format!("Playing {name}"),
+                        _ => format!("Playing {} tracks", names.len()),
+                    };
+                    ui.label(label).on_hover_text(names.join(", "));
+                    // Keep the rescue action beside the instrument the player is
+                    // touching. Reserve its width even when the buffer is empty.
+                    if ui
+                        .add_enabled(
+                            self.command_enabled(Id::Capture, ui.ctx()),
+                            Button::new("Capture MIDI")
+                                .small()
+                                .tooltip(Id::Capture.hint(
+                                    ui.ctx(),
+                                    "Keep the phrase you just played on its original instruments",
+                                )),
+                        )
+                        .on_disabled_hover_text(
+                            "Play notes outside an active take to capture them here",
+                        )
+                        .clicked()
+                    {
+                        let time = ui.input(|i| i.time);
+                        self.run_command(Id::Capture, ui.ctx(), time);
+                    }
+
+                    if let Some(t) = self.active_track_id().and_then(|id| self.project.track(id))
+                        && t.accepts_clips()
+                        && t.input_source == daw_core::TrackInputSource::Midi
+                        && !targets.contains(&t.id)
+                        && !self.is_recording()
+                        && !self.recording.is_finalizing()
+                    {
+                        let id = t.id;
+                        ui.menu_button(format!("Switch to {}", t.name), |ui| {
+                            ui.label(
+                                "This disarms other MIDI tracks. Audio arming stays unchanged.",
+                            );
+                            if ui.button("Arm and monitor this instrument").clicked() {
+                                self.switch_keyboard_target(id);
+                                ui.close();
+                            }
+                        });
+                    }
                     theme::caption(ui, "Octave");
                     if ui
                         .add_enabled(
@@ -465,7 +497,15 @@ impl DawApp {
                     {
                         self.keys.base_octave = (self.keys.base_octave - 1).clamp(1, 7);
                     }
-                    theme::readout(ui, &format!("C{}", self.keys.base_octave), 40.0);
+                    theme::readout(
+                        ui,
+                        &format!(
+                            "C{}–C{}",
+                            self.keys.base_octave,
+                            (self.keys.base_octave + 2).min(9)
+                        ),
+                        64.0,
+                    );
                     if ui
                         .add_enabled(
                             self.keys.base_octave < 7,
@@ -505,7 +545,7 @@ impl DawApp {
                         let keys = map
                             .keys(*id)
                             .iter()
-                            .map(|key| ctx.format_shortcut(key))
+                            .map(|key| crate::shortcuts::display(ctx, key))
                             .collect::<Vec<_>>()
                             .join(" / ");
                         (keys, map.reference_label(*id))
@@ -531,6 +571,7 @@ impl DawApp {
                 vec![
                     ("Double-click lane".into(), "New MIDI clip"),
                     ("Shift+drag ruler".into(), "Draw a loop"),
+                    ("Alt-click clip".into(), "Split at the mouse"),
                     ("Alt+drag grid".into(), "Draw a note with its length"),
                     ("Shift+drag velocity".into(), "Draw a velocity ramp"),
                     ("Alt+drag automation".into(), "Bend an automation segment"),
@@ -593,7 +634,7 @@ impl DawApp {
                         ui.columns(count, |cols| {
                             for (index, (title, rows)) in groups.iter().enumerate() {
                                 let ui = &mut cols[columns[index]];
-                                ui.label(crate::theme::heading(*title));
+                                ui.label(theme::heading(*title));
                                 egui::Grid::new(("shortcuts", index))
                                     .num_columns(2)
                                     .spacing(egui::vec2(12.0, 5.0))
@@ -606,7 +647,7 @@ impl DawApp {
                                                     egui::RichText::new(keys)
                                                         .monospace()
                                                         .size(12.0)
-                                                        .color(crate::theme::palette::TEXT),
+                                                        .color(theme::palette::TEXT),
                                                 )
                                                 .wrap(),
                                             );
@@ -614,7 +655,7 @@ impl DawApp {
                                                 egui::Label::new(
                                                     egui::RichText::new(*action)
                                                         .size(12.0)
-                                                        .color(crate::theme::palette::TEXT_MUTED),
+                                                        .color(theme::palette::TEXT_MUTED),
                                                 )
                                                 .wrap(),
                                             );
@@ -630,4 +671,18 @@ impl DawApp {
             self.layout.show_shortcuts = false;
         }
     }
+}
+
+#[test]
+fn switch_target_preserves_armed_audio() {
+    let mut app = DawApp::new();
+    app.project = crate::demo::Starter::Song.project();
+    let audio = app.project.add_track("Mic").unwrap();
+    let t = app.project.track_mut(audio).unwrap();
+    t.input_source = daw_core::TrackInputSource::AudioMono(0);
+    t.armed = true;
+    let target = app.project.add_track("Keys 2").unwrap();
+    app.switch_keyboard_target(target);
+    assert_eq!(app.live_input_targets(), Some(vec![target]));
+    assert!(app.project.track(audio).unwrap().armed);
 }

@@ -1,5 +1,8 @@
 use super::*;
 
+mod phrase_repeat;
+mod viewport_bench;
+
 fn run_timeline_frame(
     ctx: &egui::Context,
     view: &mut TimelineView,
@@ -16,7 +19,7 @@ fn run_timeline_frame(
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(960.0, 320.0),
+                egui::vec2(960.0, 320.0 + SECTIONS_HEIGHT + 6.0),
             )),
             focused: true,
             events,
@@ -553,6 +556,130 @@ fn clip_duplicate_copy_and_paste_shortcuts() {
 }
 
 #[test]
+fn audio_cut_paste_shortcuts_preserve_automation_and_sync_both_schedules() {
+    for follow in [true, false] {
+        let ctx = egui::Context::default();
+        let mut view = TimelineView {
+            auto_follow: follow,
+            ..Default::default()
+        };
+        let mut project = crate::empty_project();
+        let track = project.tracks[0].id;
+        let audio = project
+            .add_audio_clip(track, "Kick", "kick.wav", 960, 960)
+            .unwrap();
+        let lane = &mut project.tracks[0].volume_automation;
+        lane.enabled = true;
+        lane.insert_point(1200, 0.75);
+        lane.points[0].curve = -0.25;
+        lane.insert_point(1920, 0.5); // exactly outside the cut
+        let mut selected_track = Some(track);
+        let mut selected_clip = Some(SelectedClip::Audio(audio));
+        let mut focus = EditorFocus::Timeline;
+        let mut run = |project: &mut Project, events| {
+            run_timeline_frame(
+                &ctx,
+                &mut view,
+                project,
+                &mut selected_track,
+                &mut selected_clip,
+                &mut focus,
+                events,
+            )
+        };
+        run(&mut project, vec![]);
+        let (cut, frame) = run(&mut project, vec![egui::Event::Cut]);
+        assert!(cut.audio_clips_dirty && cut.discrete_edited);
+        assert_eq!(cut.sequence_dirty, follow);
+        assert!(project.tracks[0].audio_clips.is_empty());
+        let points = &project.tracks[0].volume_automation.points;
+        assert_eq!(points.len(), if follow { 1 } else { 2 });
+        assert_eq!(points.last().unwrap().tick, 1920);
+
+        let text = crate::clipboard::copied_text(&frame).expect("Cut writes clipboard");
+        let (paste, _) = run(&mut project, vec![egui::Event::Paste(text)]);
+        assert!(paste.audio_clips_dirty && paste.discrete_edited);
+        assert_eq!(paste.sequence_dirty, follow);
+        assert_eq!(project.tracks[0].audio_clips[0].start_tick, 0);
+        let sequence = project.compile_sequence();
+        let volume = &sequence.automation[0].volume;
+        assert_eq!(volume.len(), 2);
+        assert_eq!(volume[0].tick, if follow { 240 } else { 1200 });
+        assert_eq!((volume[0].value, volume[0].curve), (0.75, -0.25));
+        assert_eq!(volume[1].tick, 1920);
+    }
+}
+
+#[test]
+fn linked_cut_from_lower_mic_pastes_on_separate_tracks_without_losing_automation() {
+    let ctx = egui::Context::default();
+    let mut view = TimelineView::default();
+    let mut project = crate::empty_project();
+    let upper = project.tracks[0].id;
+    let lower = project.add_track("Room").unwrap();
+    let mut selected_track = Some(lower);
+    let mut selected_clip = None;
+    let mut focus = EditorFocus::Timeline;
+    for (track, file, value) in [(upper, "close.wav", 0.25), (lower, "room.wav", 0.75)] {
+        let clip = project.add_audio_clip(track, file, file, 960, 960).unwrap();
+        let row = project.track_mut(track).unwrap();
+        row.edit_group = 1;
+        row.volume_automation.enabled = true;
+        row.volume_automation.insert_point(1200, value);
+        if track == lower {
+            selected_clip = Some(SelectedClip::Audio(clip));
+        }
+    }
+    let mut run = |project: &mut Project, track: &mut Option<u64>, events| {
+        run_timeline_frame(
+            &ctx,
+            &mut view,
+            project,
+            track,
+            &mut selected_clip,
+            &mut focus,
+            events,
+        )
+    };
+    run(&mut project, &mut selected_track, vec![]);
+    let (_, frame) = run(&mut project, &mut selected_track, vec![egui::Event::Cut]);
+    let text = crate::clipboard::copied_text(&frame).expect("Cut writes clipboard");
+    assert!(project.tracks.iter().all(|row| row.audio_clips.is_empty()));
+    assert_eq!(
+        selected_track,
+        Some(upper),
+        "Paste starts at the top cut row"
+    );
+
+    // An explicit destination that would fold both rows onto one track
+    // must refuse the whole operation, not overwrite the first lane.
+    let before = project.clone();
+    let (refused, _) = run(
+        &mut project,
+        &mut Some(lower),
+        vec![egui::Event::Paste(text.clone())],
+    );
+    assert!(refused.status.is_some());
+    assert!(!refused.audio_clips_dirty && !refused.sequence_dirty);
+    assert_eq!(project, before);
+
+    let (paste, _) = run(
+        &mut project,
+        &mut selected_track,
+        vec![egui::Event::Paste(text)],
+    );
+    assert!(paste.audio_clips_dirty && paste.sequence_dirty);
+    for (track, file, value) in [(upper, "close.wav", 0.25), (lower, "room.wav", 0.75)] {
+        let row = project.track(track).unwrap();
+        assert_eq!(row.audio_clips.len(), 1);
+        assert_eq!(row.audio_clips[0].file_path, file);
+        let points = &row.volume_automation.points;
+        assert_eq!(points.len(), 1);
+        assert_eq!((points[0].tick, points[0].value), (240, value));
+    }
+}
+
+#[test]
 fn ctrl_wheel_zooms_the_arrangement_over_the_lanes() {
     let ctx = egui::Context::default();
     let mut view = TimelineView::default();
@@ -595,6 +722,64 @@ fn ctrl_wheel_zooms_the_arrangement_over_the_lanes() {
         "{}",
         view.pixels_per_beat
     );
+}
+
+#[test]
+fn a_new_zoom_mid_glide_anchors_on_the_beat_under_the_pointer() {
+    // CR-131: a second Ctrl+wheel while the first is still easing must keep the beat
+    // under the pointer's new position in place, not the previous position's beat.
+    for second_x in [600.0, 720.0] {
+        let ctx = egui::Context::default();
+        let mut view = TimelineView::default();
+        let mut project = crate::empty_project();
+        let mut selected_track = project.tracks.first().map(|t| t.id);
+        let mut selected_clip = None;
+        let mut focus = EditorFocus::Timeline;
+        let mut frame = |view: &mut TimelineView, events| {
+            run_timeline_frame(
+                &ctx,
+                view,
+                &mut project,
+                &mut selected_track,
+                &mut selected_clip,
+                &mut focus,
+                events,
+            );
+        };
+        let wheel_in = || egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        let beat_under = |view: &TimelineView, x: f32| {
+            let (_, left, scroll_x) = view.zoom_anchor.expect("lanes drawn");
+            (scroll_x + x - left) / view.pixels_per_beat
+        };
+        frame(&mut view, vec![]);
+        frame(
+            &mut view,
+            vec![egui::Event::PointerMoved(egui::pos2(600.0, 70.0))],
+        );
+        frame(&mut view, vec![wheel_in()]);
+        frame(&mut view, vec![]);
+        frame(
+            &mut view,
+            vec![egui::Event::PointerMoved(egui::pos2(second_x, 70.0))],
+        );
+        let before = beat_under(&view, second_x);
+        frame(&mut view, vec![wheel_in()]);
+        for _ in 0..60 {
+            frame(&mut view, vec![]);
+        }
+        assert!(view.zoom_glide.is_none(), "the glide settles");
+        let after = beat_under(&view, second_x);
+        assert!(
+            (after - before).abs() < 0.05,
+            "pointer at x={second_x}: beat {before:.3} moved to {after:.3}"
+        );
+    }
 }
 
 #[test]
@@ -726,7 +911,8 @@ fn ctrl_click_toggles_clips_in_the_selection() {
     );
     // Lane rects: find where the clips are drawn from the view's layout.
     let lane_x = |tick: u64| 190.0 + tick as f32 * (48.0 / 960.0) + 20.0;
-    let row_y = |row: usize| 85.0 + row as f32 * TRACK_ROW_HEIGHT;
+    let rows = view.last_lane_rects.clone();
+    let row_y = |row: usize| rows[row].1.center().y;
     click(
         &mut view,
         &mut selected_track,
@@ -767,7 +953,17 @@ fn clip_drag_released_below_the_lanes_lands_on_the_nearest_lane() {
     let mut selected_clip = None;
     let mut focus = EditorFocus::Timeline;
     let lane_x = |tick: u64| 190.0 + tick as f32 * (48.0 / 960.0) + 20.0;
-    let row_y = |row: usize| 85.0 + row as f32 * TRACK_ROW_HEIGHT;
+    run_timeline_frame(
+        &ctx,
+        &mut view,
+        &mut project,
+        &mut selected_track,
+        &mut selected_clip,
+        &mut focus,
+        vec![],
+    );
+    let rows = view.last_lane_rects.clone();
+    let row_y = |row: usize| rows[row].1.center().y;
     let start = egui::pos2(lane_x(0), row_y(0));
     // Well below the last lane, where the move used to be refused and dropped.
     let below = egui::pos2(lane_x(0), row_y(1) + TRACK_ROW_HEIGHT * 1.5);
@@ -895,7 +1091,7 @@ fn right_click_on_empty_lane_offers_new_clip_and_paste() {
         .1
     };
     frame(&mut view, vec![]);
-    let pos = egui::pos2(600.0, 85.0);
+    let pos = egui::pos2(600.0, view.last_lane_rects[0].1.center().y);
     let button = |pressed| egui::Event::PointerButton {
         pos,
         pressed,
@@ -1659,7 +1855,7 @@ fn clip_tracks_context_menu_targets_right_clicked_audio() {
         .1
     };
     frame(&mut view, vec![]);
-    let pos = egui::pos2(240., 85.);
+    let pos = view.last_lane_rects[0].1.left_center() + egui::vec2(50., 0.);
     let button = |pressed| egui::Event::PointerButton {
         pos,
         pressed,
@@ -1680,6 +1876,7 @@ fn clip_tracks_context_menu_targets_right_clicked_audio() {
         Id::TranscribeClip,
         Id::TranscribeDrums,
         Id::SliceToDrumRack,
+        Id::StripSilence,
         Id::ConsolidateClip,
     ] {
         assert!(
@@ -1802,4 +1999,946 @@ fn shrinking_the_arrangement_reveals_the_selected_track() {
         row.top() > 50. && row.bottom() <= 185.,
         "selected row {row:?}"
     );
+}
+
+#[test]
+fn section_keyboard_targets_seek_rename_and_open_the_right_menu_without_touching_clips() {
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    ctx.enable_accesskit();
+    let mut project = Project::demo_4bar();
+    let bar = project.signature_map().bar_tick(1);
+    project.markers.clear();
+    project.add_section(0, "Intro");
+    let verse = project.add_section(2 * bar, "Verse");
+    let mut view = TimelineView {
+        pixels_per_beat: 36.,
+        ..Default::default()
+    };
+    let mut focus = EditorFocus::Timeline;
+    let mut track = Some(project.tracks[0].id);
+    let mut clip = Some(SelectedClip::Midi(project.tracks[0].clips[0].id));
+    let before = project.tracks.clone();
+    let mut draw = |view: &mut TimelineView, project: &mut Project, events| {
+        run_timeline_frame(
+            &ctx, view, project, &mut track, &mut clip, &mut focus, events,
+        )
+    };
+    let key = |key, modifiers| {
+        [true, false]
+            .map(|pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            })
+            .to_vec()
+    };
+    let (_, output) = draw(&mut view, &mut project, vec![]);
+    let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+    let target = |prefix: &str| {
+        let (id, node) = nodes
+            .iter()
+            .find(|(_, n)| {
+                n.label()
+                    .is_some_and(|s| s.starts_with(prefix) && s.ends_with("2 bars"))
+            })
+            .unwrap();
+        assert!(node.supports_action(Action::Click));
+        assert!(node.supports_action(Action::ShowContextMenu));
+        *id
+    };
+    let intro = target("Intro");
+    let second = target("Verse");
+    let request = |target_node, action| {
+        vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action,
+            target_node,
+            target_tree: TreeId::ROOT,
+            data: None,
+        })]
+    };
+    let (out, _) = draw(&mut view, &mut project, request(intro, Action::Focus));
+    assert_eq!(out.seek_tick, None);
+    let (out, _) = draw(
+        &mut view,
+        &mut project,
+        key(egui::Key::ArrowRight, egui::Modifiers::NONE),
+    );
+    assert_eq!(view.selected_section, Some(verse));
+    assert_eq!(out.seek_tick, None);
+    let (out, _) = draw(
+        &mut view,
+        &mut project,
+        key(egui::Key::Enter, egui::Modifiers::NONE),
+    );
+    assert_eq!(out.seek_tick, Some(2 * bar));
+    assert!(!out.open_clip_editor);
+    draw(
+        &mut view,
+        &mut project,
+        key(egui::Key::F2, egui::Modifiers::NONE),
+    );
+    assert_eq!(view.marker_renaming.as_ref().unwrap().0, verse);
+    draw(
+        &mut view,
+        &mut project,
+        vec![egui::Event::Text(" B".into())],
+    );
+    let (out, _) = draw(
+        &mut view,
+        &mut project,
+        key(egui::Key::Enter, egui::Modifiers::NONE),
+    );
+    assert!(out.discrete_edited && !out.open_clip_editor);
+    assert_eq!(project.section(verse).unwrap().name, "Verse B");
+    draw(
+        &mut view,
+        &mut project,
+        key(egui::Key::F10, egui::Modifiers::SHIFT),
+    );
+    let (_, menu) = draw(&mut view, &mut project, vec![]);
+    assert_eq!(view.section_menu, Some(verse));
+    assert!(
+        menu.platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some("Loop This Section"))
+    );
+    draw(
+        &mut view,
+        &mut project,
+        key(egui::Key::Escape, egui::Modifiers::NONE),
+    );
+    let (out, _) = draw(&mut view, &mut project, request(second, Action::Click));
+    assert_eq!(out.seek_tick, Some(2 * bar));
+
+    // Open without a pointer and arrow into the menu's first action.
+    draw(
+        &mut view,
+        &mut project,
+        request(second, Action::ShowContextMenu),
+    );
+    draw(&mut view, &mut project, vec![]);
+    draw(
+        &mut view,
+        &mut project,
+        key(egui::Key::ArrowDown, egui::Modifiers::NONE),
+    );
+    let (out, _) = draw(
+        &mut view,
+        &mut project,
+        key(egui::Key::Enter, egui::Modifiers::NONE),
+    );
+    assert_eq!(out.seek_tick, Some(2 * bar));
+    assert!(!out.open_clip_editor && !out.discrete_edited);
+    assert_eq!(project.tracks, before);
+}
+
+#[test]
+fn sections_lane_seeks_and_only_reorders_on_a_new_boundary() {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    ctx.enable_accesskit();
+    let mut project = Project::demo_4bar();
+    let bar = project.signature_map().bar_tick(1);
+    project.markers.clear();
+    let intro = project.add_section(0, "Intro");
+    let verse = project.add_section(2 * bar, "Verse");
+    let mut view = TimelineView {
+        pixels_per_beat: 36.0,
+        ..Default::default()
+    };
+    let mut focus = EditorFocus::Timeline;
+    let mut frame = |view: &mut TimelineView, project: &mut Project, events| {
+        run_timeline_frame(
+            &ctx, view, project, &mut None, &mut None, &mut focus, events,
+        )
+    };
+    let (_, output) = frame(&mut view, &mut project, vec![]);
+    let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+    let lane = nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("Song sections"))
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    let at = |bars: f32| {
+        egui::pos2(
+            lane.x0 as f32 + bars * 144.0,
+            ((lane.y0 + lane.y1) / 2.0) as f32,
+        )
+    };
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let start = at(3.0);
+    frame(
+        &mut view,
+        &mut project,
+        vec![egui::Event::PointerMoved(start)],
+    );
+    let (seek, _) = frame(
+        &mut view,
+        &mut project,
+        vec![button(start, true), button(start, false)],
+    );
+    assert_eq!(seek.seek_tick, Some(2 * bar));
+    assert!(!seek.discrete_edited);
+    assert_eq!(view.selected_section, Some(verse));
+    for (target, moved) in [(at(2.7), false), (at(0.1), true)] {
+        frame(
+            &mut view,
+            &mut project,
+            vec![egui::Event::PointerMoved(start)],
+        );
+        frame(&mut view, &mut project, vec![button(start, true)]);
+        frame(
+            &mut view,
+            &mut project,
+            vec![egui::Event::PointerMoved(target)],
+        );
+        let (out, _) = frame(&mut view, &mut project, vec![button(target, false)]);
+        assert_eq!(out.discrete_edited, moved);
+        assert_eq!(out.full_engine_sync, moved);
+        assert_eq!(
+            project.sections()[0].marker_id,
+            if moved { verse } else { intro }
+        );
+    }
+    view.reset_project_state();
+    assert!(view.selected_section.is_none());
+}
+
+#[test]
+fn alt_drag_copies_a_song_section_in_one_undo_step() {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut app = crate::DawApp::new();
+    app.apply_capture_scenario(crate::capture::Scenario::Sections);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut draw = |app: &mut crate::DawApp, events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1340., 880.),
+                )),
+                ..Default::default()
+            },
+            |ui| eframe::App::ui(app, ui, &mut frame),
+        );
+        output.textures_delta.clear();
+        output.shapes
+    };
+    draw(&mut app, vec![]);
+    let shapes = draw(&mut app, vec![]);
+    let block = |label: &str| {
+        shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == label && t.pos.y > 100. => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let start = block("Intro");
+    let target = block("Chorus");
+    let before = app.project.clone();
+    let history = app.undo.history.undo_len();
+    let press = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::ALT,
+    };
+    for event in [
+        egui::Event::PointerMoved(start),
+        press(start, true),
+        egui::Event::PointerMoved(target),
+        press(target, false),
+    ] {
+        draw(
+            &mut app,
+            vec![egui::Event::ModifiersChanged(egui::Modifiers::ALT), event],
+        );
+    }
+    let names: Vec<_> = app
+        .project
+        .markers
+        .iter()
+        .map(|m| m.name.as_str())
+        .collect();
+    assert_eq!(names, ["Intro", "Verse", "Intro", "Chorus"]);
+    assert_eq!(app.undo.history.undo_len(), history + 1);
+    app.perform_undo(0.);
+    assert_eq!(app.project.markers, before.markers);
+    assert_eq!(app.project.tracks, before.tracks);
+}
+
+#[test]
+fn fit_starter_is_consumed_once() {
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    let mut view = TimelineView {
+        fit_starter: true,
+        ..Default::default()
+    };
+    let mut project = crate::demo::Starter::Song.project();
+    let mut track = Some(project.tracks[0].id);
+    let mut clip = None;
+    let mut focus = EditorFocus::Timeline;
+    run_timeline_frame(
+        &ctx,
+        &mut view,
+        &mut project,
+        &mut track,
+        &mut clip,
+        &mut focus,
+        vec![],
+    );
+    assert!(!view.fit_starter);
+    assert!(view.pixels_per_beat < 30.);
+    view.pixels_per_beat = 51.;
+    run_timeline_frame(
+        &ctx,
+        &mut view,
+        &mut project,
+        &mut track,
+        &mut clip,
+        &mut focus,
+        vec![],
+    );
+    assert_eq!(view.pixels_per_beat, 51.);
+}
+
+/// Real arrangement input, from a clip body to a snapped destination, in the
+/// full app so selection, clipboard, engine-dirty and undo routing all run.
+fn drag_copy(
+    app: &mut crate::DawApp,
+    from: (usize, f32),
+    to: (usize, f32),
+    cancel: bool,
+) -> egui::CursorIcon {
+    drag_clips(app, from, to, cancel, false)
+}
+
+fn drag_clips(
+    app: &mut crate::DawApp,
+    from: (usize, f32),
+    to: (usize, f32),
+    cancel: bool,
+    repeat: bool,
+) -> egui::CursorIcon {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut draw = |app: &mut crate::DawApp, events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1340., 900.),
+                )),
+                ..Default::default()
+            },
+            |ui| eframe::App::ui(app, ui, &mut frame),
+        );
+        output.textures_delta.clear();
+        output.platform_output.cursor_icon
+    };
+    draw(app, vec![]);
+    draw(app, vec![]);
+    let point = |(row, beat): (usize, f32)| {
+        let lane = app.timeline.last_lane_rects[row].1;
+        egui::pos2(
+            lane.left() + app.timeline.pixels_per_beat * beat,
+            lane.center().y,
+        )
+    };
+    let start = point(from);
+    let target = point(to);
+    let item = ClipboardItem::Notes(Vec::new());
+    clipboard::store(&ctx, item.clone());
+    let before = app.project.clone();
+    let mods = if repeat {
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT
+    } else {
+        egui::Modifiers::COMMAND
+    };
+    let button = |pos, pressed: bool| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: if repeat && !pressed {
+            egui::Modifiers::NONE
+        } else {
+            mods
+        },
+    };
+    let mut event =
+        |app: &mut crate::DawApp, e| draw(app, vec![egui::Event::ModifiersChanged(mods), e]);
+    event(app, egui::Event::PointerMoved(start));
+    event(app, button(start, true));
+    let cursor = event(app, egui::Event::PointerMoved(target));
+    assert_eq!(
+        app.project.tracks, before.tracks,
+        "preview must be read-only"
+    );
+    if cancel {
+        event(
+            app,
+            egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: mods,
+            },
+        );
+    }
+    if repeat {
+        // Release the chord while still holding the mouse. A visible repeat
+        // preview must never fall through to a destructive move.
+        draw(
+            app,
+            vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)],
+        );
+    }
+    // Even when both are delivered together, releasing the modifier AFTER
+    // the mouse mustn't convert the previewed copy into a destructive move.
+    draw(
+        app,
+        vec![
+            button(target, false),
+            egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+        ],
+    );
+    assert_eq!(clipboard::in_app(&ctx), Some(item));
+    cursor
+}
+
+#[test]
+fn drag_copy_makes_an_independent_clip_without_adding_a_previous_selection() {
+    let mut app = crate::DawApp::new();
+    app.project = crate::empty_project();
+    let t = app.project.tracks[0].id;
+    let a = app.project.add_clip(t, "Motif", 0, 1920).unwrap();
+    let note = app.project.add_note(t, a, 60, 98, 480, 240).unwrap();
+    let b = app.project.add_clip(t, "Previous", 7680, 960).unwrap();
+    app.selected_track_id = Some(t);
+    app.selected_clip = Some(SelectedClip::Midi(b));
+    let before = app.project.clone();
+    let cursor = drag_copy(&mut app, (0, 0.5), (0, 4.65), false);
+    let row = &app.project.tracks[0];
+    assert_eq!(row.clips.len(), 3);
+    assert_eq!(cursor, egui::CursorIcon::Copy);
+    assert_eq!(&row.clips[..2], &before.tracks[0].clips[..]);
+    let copy = &row.clips[2];
+    assert_eq!((copy.name.as_str(), copy.start_tick), ("Motif", 3840));
+    assert_ne!(copy.id, a);
+    assert_ne!(copy.notes[0].id, note);
+    assert_eq!(app.selected_clip, Some(SelectedClip::Midi(copy.id)));
+    assert_eq!(app.timeline.selection.len(), 1);
+    let after = app.project.clone();
+    assert_eq!(app.undo.history.undo_len(), 1);
+    app.perform_undo(0.);
+    assert_eq!(app.project.tracks, before.tracks);
+    app.perform_redo(0.);
+    assert_eq!(app.project.tracks, after.tracks);
+}
+
+#[test]
+fn drag_copy_places_a_mixed_group_relative_to_the_grabbed_clip() {
+    let mut app = crate::DawApp::new();
+    app.project = crate::empty_project();
+    let p = &mut app.project;
+    let t1 = p.tracks[0].id;
+    let t2 = p.add_track("Two").unwrap();
+    let t3 = p.add_track("Three").unwrap();
+    let midi = p.add_clip(t1, "Verse", 0, 960).unwrap();
+    let audio = p.add_audio_clip(t2, "Room", "room.wav", 960, 1920).unwrap();
+    p.audio_clip_mut(t2, audio).unwrap().offset_secs = 0.4;
+    p.track_mut(t1)
+        .unwrap()
+        .pan_automation
+        .insert_point(120, 0.5);
+    app.selected_track_id = Some(t1);
+    app.selected_clip = Some(SelectedClip::Midi(midi));
+    app.timeline.selection = vec![
+        (t1, SelectedClip::Midi(midi)),
+        (t2, SelectedClip::Audio(audio)),
+    ];
+    app.timeline.auto_follow = true;
+    let before = p.clone();
+    drag_copy(&mut app, (1, 1.5), (2, 5.5), false);
+    let p = &app.project;
+    assert_eq!(p.tracks[0], before.tracks[0]);
+    assert_eq!(p.tracks[1].audio_clips, before.tracks[1].audio_clips);
+    assert_eq!(p.tracks[1].clips[0].start_tick, 3840);
+    assert_eq!(p.tracks[1].pan_automation.points[0].tick, 3960);
+    let copy = &p.tracks[2].audio_clips[0];
+    assert_eq!((copy.start_tick, copy.offset_secs), (4800, 0.4));
+    assert_eq!(app.timeline.selection.len(), 2);
+    assert_eq!(app.selected_track_id, Some(t3));
+    assert_eq!(app.selected_clip, Some(SelectedClip::Audio(copy.id)));
+    assert_eq!(app.undo.history.undo_len(), 1);
+    app.perform_undo(0.);
+    assert_eq!(app.project.tracks, before.tracks);
+}
+
+#[test]
+fn drag_copy_linked_takes_stay_together_and_rejected_drops_do_not_move() {
+    let mut app = crate::DawApp::new();
+    app.project = crate::empty_project();
+    let t1 = app.project.tracks[0].id;
+    let t2 = app.project.add_track("Room").unwrap();
+    for t in [t1, t2] {
+        app.project.track_mut(t).unwrap().edit_group = 1;
+        app.project
+            .add_audio_clip(t, "Mic", "mic.wav", 0, 1920)
+            .unwrap();
+    }
+    let before = app.project.clone();
+    // Same snapped point, Escape over a valid drop, then a cross-track drop.
+    for (to, cancel) in [((0, 0.85), false), ((0, 4.5), true), ((1, 4.5), false)] {
+        drag_copy(&mut app, (0, 0.5), to, cancel);
+        assert_eq!(app.project.tracks, before.tracks);
+        assert_eq!(app.undo.history.undo_len(), 0);
+    }
+    drag_copy(&mut app, (0, 0.5), (0, 4.5), false);
+    for track in &app.project.tracks {
+        assert_eq!(track.audio_clips.len(), 2);
+        assert_eq!(track.audio_clips[1].start_tick, 3840);
+    }
+    assert_eq!(app.timeline.selection.len(), 2);
+    // Repeating the drop at the same position would create indistinguishable
+    // stacks and disable all future edits of the linked copies.
+    drag_copy(&mut app, (0, 0.5), (0, 4.5), false);
+    assert!(app.project.tracks.iter().all(|t| t.audio_clips.len() == 2));
+    assert_eq!(app.undo.history.undo_len(), 1);
+}
+
+#[test]
+fn drag_copy_preserves_existing_automation_and_respects_follow_setting() {
+    let mut app = crate::DawApp::new();
+    app.project = crate::empty_project();
+    let t = app.project.tracks[0].id;
+    app.project.add_clip(t, "Keys", 0, 1920).unwrap();
+    let lane = &mut app.project.tracks[0].volume_automation;
+    lane.insert_point(240, 0.25);
+    lane.insert_point(4080, 1.0);
+    let before = app.project.clone();
+    app.timeline.auto_follow = true;
+    drag_copy(&mut app, (0, 0.5), (0, 4.5), false);
+    assert_eq!(app.project.tracks, before.tracks);
+    assert_eq!(app.undo.history.undo_len(), 0);
+    app.timeline.auto_follow = false;
+    drag_copy(&mut app, (0, 0.5), (0, 4.5), false);
+    assert_eq!(app.project.tracks[0].clips.len(), 2);
+    assert_eq!(
+        app.project.tracks[0].volume_automation,
+        before.tracks[0].volume_automation
+    );
+}
+
+#[test]
+fn punch_ruler_preview_cancel_resize_and_undo_leave_loop_and_playhead_alone() {
+    let mut app = crate::DawApp::new();
+    app.project = Project::demo_4bar();
+    app.timeline.fit_starter = false;
+    app.timeline.pixels_per_beat = 60.;
+    app.timeline.snap = GridDivision::Beat;
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut draw = |app: &mut crate::DawApp, events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1340., 900.),
+                )),
+                ..Default::default()
+            },
+            |ui| eframe::App::ui(app, ui, &mut frame),
+        );
+        output.textures_delta.clear();
+    };
+    draw(&mut app, vec![]);
+    draw(&mut app, vec![]);
+    let (bounds, origin, h_offset) = app.timeline.zoom_anchor.unwrap();
+    let px = app.timeline.pixels_per_beat;
+    let at = |beat: f32, y: f32| egui::pos2(origin - h_offset + px * beat + 1., bounds.top() + y);
+    let start = at(1., 9.);
+    let end = at(3., 9.);
+    let handle = at(3., 13.);
+    let moved = at(5., 13.);
+    let range = app.project.transport.loop_region;
+    let playhead = app.transport.playhead_tick;
+    let project_before = app.project.transport.punch_region;
+    let history = app.undo.history.undo_len();
+    let chord = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+    let press = |pos, pressed, modifiers| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers,
+    };
+    let escape = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for cancelled in [true, false] {
+        draw(
+            &mut app,
+            vec![
+                egui::Event::ModifiersChanged(chord),
+                egui::Event::PointerMoved(start),
+            ],
+        );
+        draw(&mut app, vec![press(start, true, chord)]);
+        draw(&mut app, vec![egui::Event::PointerMoved(end)]);
+        assert_eq!(app.project.transport.punch_region, project_before);
+        if cancelled {
+            draw(
+                &mut app,
+                vec![
+                    egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+                    escape.clone(),
+                ],
+            );
+        }
+        draw(
+            &mut app,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+                press(end, false, egui::Modifiers::NONE),
+            ],
+        );
+        if cancelled {
+            assert_eq!(app.project.transport.punch_region, project_before);
+            assert_eq!(app.undo.history.undo_len(), history);
+        }
+    }
+    let ppq = u64::from(daw_core::PPQ);
+    assert_eq!(
+        app.project.transport.punch_region,
+        crate::punch::both(ppq, 3 * ppq)
+    );
+    assert_eq!(app.undo.history.undo_len(), history + 1);
+    draw(&mut app, vec![egui::Event::PointerMoved(handle)]);
+    draw(&mut app, vec![press(handle, true, egui::Modifiers::NONE)]);
+    draw(&mut app, vec![egui::Event::PointerMoved(moved)]);
+    draw(&mut app, vec![press(moved, false, egui::Modifiers::NONE)]);
+    assert_eq!(
+        app.project.transport.punch_region,
+        crate::punch::both(ppq, 5 * ppq)
+    );
+    assert_eq!(app.undo.history.undo_len(), history + 2);
+    app.perform_undo(0.);
+    assert_eq!(
+        app.project.transport.punch_region,
+        crate::punch::both(ppq, 3 * ppq)
+    );
+    assert_eq!(app.project.transport.loop_region, range);
+    assert_eq!(app.transport.playhead_tick, playhead);
+    app.perform_redo(0.);
+    assert_eq!(
+        app.project.transport.punch_region,
+        crate::punch::both(ppq, 5 * ppq)
+    );
+}
+
+#[test]
+fn alt_click_splits_the_clip_at_the_mouse() {
+    let ctx = egui::Context::default();
+    let mut view = TimelineView::default();
+    let mut project = crate::empty_project();
+    let t1 = project.tracks[0].id;
+    let clip = project.add_clip(t1, "A", 0, 1_920).unwrap();
+    let mut selected_track = Some(t1);
+    let mut selected_clip = None;
+    let mut focus = EditorFocus::Timeline;
+    let mut frame = |view: &mut TimelineView, project: &mut Project, events| {
+        run_timeline_frame(
+            &ctx,
+            view,
+            project,
+            &mut selected_track,
+            &mut selected_clip,
+            &mut focus,
+            events,
+        )
+        .0
+    };
+    frame(&mut view, &mut project, vec![]);
+    let lane = view.last_lane_rects[0].1;
+    // Halfway through the two-beat clip, below its name strip.
+    let at = egui::pos2(
+        lane.left() + 960.0 * view.pixels_per_beat / f32::from(daw_core::PPQ as u16),
+        lane.center().y + 8.0,
+    );
+    let button = |pressed| egui::Event::PointerButton {
+        pos: at,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::ALT,
+    };
+    frame(&mut view, &mut project, vec![egui::Event::PointerMoved(at)]);
+    let out = frame(
+        &mut view,
+        &mut project,
+        vec![
+            egui::Event::ModifiersChanged(egui::Modifiers::ALT),
+            button(true),
+            button(false),
+        ],
+    );
+    let mut spans: Vec<_> = project.tracks[0]
+        .clips
+        .iter()
+        .map(|c| (c.start_tick, c.length_ticks))
+        .collect();
+    spans.sort_unstable();
+    assert_eq!(spans, vec![(0, 960), (960, 960)], "{:?}", out.status);
+    assert!(out.discrete_edited || out.sequence_dirty);
+    assert!(
+        project.clip(t1, clip).is_some(),
+        "the left piece keeps its id"
+    );
+}
+
+#[test]
+fn dragging_a_header_edge_resizes_only_that_track_and_lanes_follow() {
+    let ctx = egui::Context::default();
+    let mut view = TimelineView::default();
+    let mut project = crate::empty_project();
+    let t1 = project.tracks[0].id;
+    let t2 = project.add_track("Bass").unwrap();
+    let mut selected_track = Some(t1);
+    let mut selected_clip = None;
+    let mut focus = EditorFocus::Timeline;
+    let mut frame = |view: &mut TimelineView, project: &mut Project, events| {
+        run_timeline_frame(
+            &ctx,
+            view,
+            project,
+            &mut selected_track,
+            &mut selected_clip,
+            &mut focus,
+            events,
+        )
+        .0
+    };
+    frame(&mut view, &mut project, vec![]);
+    let default_h = view.row_height();
+    let header = view.last_track_header_rects[0].1;
+    let edge = egui::pos2(header.center().x, header.bottom() - 2.0);
+    let below = edge + egui::vec2(0.0, 30.0);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(
+        &mut view,
+        &mut project,
+        vec![egui::Event::PointerMoved(edge)],
+    );
+    frame(&mut view, &mut project, vec![button(edge, true)]);
+    frame(
+        &mut view,
+        &mut project,
+        vec![egui::Event::PointerMoved(edge + egui::vec2(0.0, 12.0))],
+    );
+    let out = frame(
+        &mut view,
+        &mut project,
+        vec![egui::Event::PointerMoved(below)],
+    );
+    assert!(out.gesture_active, "a resize in progress is one gesture");
+    let out = frame(&mut view, &mut project, vec![button(below, false)]);
+    assert!(out.discrete_edited, "release commits one undo step");
+    assert_eq!(
+        project.track(t1).unwrap().lane_height,
+        Some(default_h + 30.0)
+    );
+    assert_eq!(project.track(t2).unwrap().lane_height, None);
+
+    frame(&mut view, &mut project, vec![]);
+    for ((header_track, header), (lane_track, lane)) in view
+        .last_track_header_rects
+        .iter()
+        .zip(&view.last_lane_rects)
+    {
+        assert_eq!(header_track, lane_track);
+        assert!((header.top() - lane.top()).abs() < 0.5);
+        assert!((header.height() - lane.height()).abs() < 0.5);
+    }
+    assert!((view.last_lane_rects[0].1.height() - (default_h + 30.0)).abs() < 0.5);
+
+    // Double-clicking the edge returns the track to the default size.
+    let header = view.last_track_header_rects[0].1;
+    let edge = egui::pos2(header.center().x, header.bottom() - 2.0);
+    frame(
+        &mut view,
+        &mut project,
+        vec![egui::Event::PointerMoved(edge)],
+    );
+    frame(
+        &mut view,
+        &mut project,
+        vec![button(edge, true), button(edge, false)],
+    );
+    let out = frame(
+        &mut view,
+        &mut project,
+        vec![button(edge, true), button(edge, false)],
+    );
+    assert!(out.discrete_edited);
+    assert_eq!(project.track(t1).unwrap().lane_height, None);
+}
+
+#[test]
+fn range_tool_clears_a_span_across_two_tracks_in_one_edit() {
+    let ctx = egui::Context::default();
+    let mut view = TimelineView::default();
+    let mut project = crate::empty_project();
+    let t1 = project.tracks[0].id;
+    let t2 = project.add_track("Bass").unwrap();
+    let t3 = project.add_track("Keys").unwrap();
+    let beat = u64::from(daw_core::PPQ);
+    for track in [t1, t2, t3] {
+        project.add_clip(track, "A", 0, beat * 8).unwrap();
+    }
+    view.set_edit_mode(EditMode::Range);
+    let mut selected_track = Some(t1);
+    let mut selected_clip = None;
+    let mut focus = EditorFocus::Timeline;
+    let mut frame = |view: &mut TimelineView, project: &mut Project, events| {
+        run_timeline_frame(
+            &ctx,
+            view,
+            project,
+            &mut selected_track,
+            &mut selected_clip,
+            &mut focus,
+            events,
+        )
+        .0
+    };
+    frame(&mut view, &mut project, vec![]);
+    let lanes = view.last_lane_rects.clone();
+    let x = |tick: u64| lanes[0].1.left() + tick as f32 * view.pixels_per_beat / beat as f32;
+    let from = egui::pos2(x(beat * 2), lanes[0].1.center().y + 8.0);
+    let to = egui::pos2(x(beat * 6), lanes[1].1.center().y + 8.0);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for events in [
+        vec![egui::Event::PointerMoved(from)],
+        vec![button(from, true)],
+        vec![egui::Event::PointerMoved(from + egui::vec2(10.0, 0.0))],
+        vec![egui::Event::PointerMoved(to)],
+        vec![button(to, false)],
+    ] {
+        frame(&mut view, &mut project, events);
+    }
+    assert_eq!(
+        view.active_range(),
+        Some(&TimeRange {
+            start: beat * 2,
+            end: beat * 6,
+            tracks: vec![t1, t2],
+        }),
+        "the drag spans the two lanes it crossed, snapped to beats"
+    );
+    // Dragging over clips selected time, not clips: nothing moved.
+    assert_eq!(project.track(t1).unwrap().clips[0].start_tick, 0);
+
+    let out = frame(
+        &mut view,
+        &mut project,
+        vec![egui::Event::Key {
+            key: egui::Key::Delete,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(
+        out.discrete_edited && out.sequence_dirty,
+        "{:?}",
+        out.status
+    );
+    let spans = |project: &Project, track| {
+        let mut spans: Vec<_> = project
+            .track(track)
+            .unwrap()
+            .clips
+            .iter()
+            .map(|c| (c.start_tick, c.start_tick + c.length_ticks))
+            .collect();
+        spans.sort_unstable();
+        spans
+    };
+    for track in [t1, t2] {
+        assert_eq!(
+            spans(&project, track),
+            vec![(0, beat * 2), (beat * 6, beat * 8)]
+        );
+    }
+    assert_eq!(
+        spans(&project, t3),
+        vec![(0, beat * 8)],
+        "tracks outside the range stay"
+    );
+}
+
+#[test]
+fn range_copy_keeps_the_gap_before_the_first_clip() {
+    let mut project = crate::empty_project();
+    let t1 = project.tracks[0].id;
+    let t2 = project.add_track("Bass").unwrap();
+    let beat = u64::from(daw_core::PPQ);
+    project.add_clip(t2, "B", beat * 3, beat * 2).unwrap();
+    let range = TimeRange {
+        start: beat * 2,
+        end: beat * 6,
+        tracks: vec![t1, t2],
+    };
+    let Some(ClipboardItem::Clips(clips)) = range::range_clipboard(&project, &range) else {
+        panic!("the range holds a clip");
+    };
+    assert_eq!(clips.len(), 1);
+    assert_eq!(
+        clips[0].track_offset, 1,
+        "offset from the range's top track"
+    );
+    assert_eq!(clips[0].start_offset, beat, "offset from the range start");
+    // Copying never changes the project.
+    assert_eq!(project.track(t2).unwrap().clips[0].start_tick, beat * 3);
 }

@@ -34,10 +34,20 @@ impl DawApp {
         egui::Panel::top("transport_panel")
             .frame(
                 egui::Frame::side_top_panel(ui.style())
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
+                    .inner_margin(egui::Margin {
+                        left: 12,
+                        right: 12,
+                        top: 6,
+                        bottom: 4,
+                    }),
             )
             .show(ui, |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
+                    // Keep recovery and navigation on screen even at 200% zoom.
+                    // Collapse the *menus*, not the view switch or audio status.
+                    let width = ui.max_rect().width();
+                    let quick_learn = width >= 560.0;
+                    let mut menus = |ui: &mut egui::Ui| {
                     ui.menu_button("File", |ui| {
                         ui.set_min_width(220.0);
                         self.command_item(ui, Id::NewProject, ui_time);
@@ -59,21 +69,34 @@ impl DawApp {
                             }
                             None => {}
                         }
+                        self.command_item(ui, Id::StartScreen, ui_time);
                         self.command_item(ui, Id::OpenDemo, ui_time);
                         ui.separator();
                         for id in [Id::Save, Id::SaveAs, Id::CollectMedia] {
                             self.command_item(ui, id, ui_time);
                         }
                         ui.separator();
-                        for id in [Id::ImportMidi, Id::ImportAudio, Id::AudioToMidi, Id::ExportMidi, Id::ExportAudio, Id::ExportStems] {
+                        for id in [
+                            Id::ImportMidi,
+                            Id::ImportAudio,
+                            #[cfg(feature = "youtube")]
+                            Id::ImportYouTube,
+                            Id::AudioToMidi,
+                            Id::ExportMidi,
+                            Id::ExportAudio,
+                            Id::ExportStems,
+                        ] {
                             self.command_item(ui, id, ui_time);
                         }
                         ui.separator();
                         self.command_item(ui, Id::MissingMedia, ui_time);
+                        self.command_item(ui, Id::AudioSettings, ui_time);
+                        ui.separator();
+                        self.command_item(ui, Id::Quit, ui_time);
                     });
                     ui.menu_button("Edit", |ui| {
                         ui.set_min_width(220.0);
-                        for id in [Id::FindCommand, Id::Undo, Id::Redo] {
+                        for id in [Id::Undo, Id::Redo] {
                             self.command_item(ui, id, ui_time);
                         }
                         let history_jump = ui
@@ -86,10 +109,16 @@ impl DawApp {
                             self.undo.rebase_frame(&self.project);
                         }
                         ui.separator();
-                        self.command_item(ui, Id::NewPattern, ui_time);
-                        self.command_item(ui, Id::ConvertPattern, ui_time);
+                        // These act on whichever editor has focus, like their keys.
+                        for id in [Id::Cut, Id::Copy, Id::Paste, Id::Duplicate, Id::Delete, Id::SelectAll] {
+                            self.command_item(ui, id, ui_time);
+                        }
                         ui.separator();
-                        self.command_item(ui, Id::ReleaseNotes, ui_time);
+                        for id in [Id::Split, Id::Join, Id::Rename] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        ui.separator();
+                        self.command_item(ui, Id::FindCommand, ui_time);
                     });
                     ui.menu_button("View", |ui| {
                         ui.set_min_width(240.0);
@@ -107,31 +136,131 @@ impl DawApp {
                         let inspector_open = *self.inspector_open_mut(compact);
                         self.command_toggle(ui, Id::Inspector, inspector_open, ui_time);
                         self.command_item(ui,Id::Studio,ui_time);
+                        if ui.selectable_label(self.coproducer.panel_open, "Co-Producer MCP").clicked() {
+                            self.coproducer.panel_open = !self.coproducer.panel_open;
+                            ui.close();
+                        }
                         self.command_toggle(ui, Id::Overview, self.transport.show_overview, ui_time);
+                        self.command_toggle(ui, Id::ClockTime, self.transport.show_clock, ui_time);
                         self.command_toggle(ui, Id::SampleBrowser, self.samples.open, ui_time);
                         self.command_toggle(ui, Id::KeyboardPanel, self.layout.show_keyboard_panel, ui_time);
+                        self.command_toggle(ui, Id::DevicesUnderEditor, self.layout.devices_under, ui_time);
                         self.command_toggle(ui, Id::Tips, !self.layout.tips_dismissed, ui_time);
+                        self.command_toggle(ui, Id::ReduceMotion, self.layout.reduce_motion, ui_time);
                         ui.separator();
                         ui.label(theme::micro_heading("Layouts"));
                         for id in [Id::WorkspaceArrange, Id::WorkspaceEdit, Id::WorkspaceMix, Id::WorkspaceFocus] {
                             self.command_item(ui, id, ui_time);
                         }
                     });
+                    ui.menu_button("Track", |ui| {
+                        ui.set_min_width(220.0);
+                        for id in [Id::AddTrack, Id::DuplicateTrack, Id::RenameTrack, Id::DeleteTrack] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        ui.separator();
+                        for id in [Id::MoveTrackUp, Id::MoveTrackDown] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        ui.separator();
+                        for id in [Id::ReverbReturn, Id::DelayReturn, Id::GroupBus] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        ui.separator();
+                        for id in [Id::Freeze, Id::Bounce, Id::BounceInPlace, Id::SaveTrackTemplate] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                    });
+                    ui.menu_button("Clip", |ui| {
+                        ui.set_min_width(220.0);
+                        for id in [Id::CreateClip, Id::NewPattern, Id::ConvertPattern] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        ui.separator();
+                        for id in [Id::EditClip, Id::LoopClip, Id::RepeatToLoopEnd, Id::MuteClip, Id::Quantize] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        ui.separator();
+                        for id in [
+                            Id::ReverseAudio,
+                            Id::NormalizeAudio,
+                            Id::StripSilence,
+                            Id::ConsolidateClip,
+                        ] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        ui.separator();
+                        for id in [Id::TranscribeClip, Id::TranscribeDrums, Id::SplitIntoStems] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                    });
+                    ui.menu_button("Transport", |ui| {
+                        ui.set_min_width(220.0);
+                        for id in [Id::Play, Id::Stop, Id::Record, Id::Capture] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        ui.separator();
+                        self.command_toggle(ui, Id::Metronome, self.metronome.enabled, ui_time);
+                        self.command_toggle(
+                            ui,
+                            Id::ToggleLoop,
+                            self.project.transport.loop_region.enabled,
+                            ui_time,
+                        );
+                        self.command_item(ui, Id::LoopSelection, ui_time);
+                        ui.menu_button("Auto Punch", |ui| {
+                            self.command_toggle(
+                                ui,
+                                Id::TogglePunch,
+                                crate::punch::active(self.project.transport.punch_region),
+                                ui_time,
+                            );
+                            for id in [Id::PunchSelection, Id::PunchInPlayhead, Id::PunchOutPlayhead] {
+                                self.command_item(ui, id, ui_time);
+                            }
+                            if self.recording.timing_locked() {
+                                ui.weak(crate::punch::LOCKED);
+                            }
+                        });
+                        ui.separator();
+                        for id in [Id::GoToBar, Id::AddMarker, Id::PreviousMarker, Id::NextMarker] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        ui.separator();
+                        // A/B reference monitoring is a playback setting, so it
+                        // lives here rather than as its own top-level menu.
+                        self.reference_controls(ui);
+                        self.command_item(ui, Id::ReleaseNotes, ui_time);
+                    });
                     ui.menu_button("Help", |ui| {
                         ui.set_min_width(220.0);
-                        self.command_item(ui, Id::Reliability, ui_time);
-                        self.command_item(ui, Id::Shortcuts, ui_time);
+                        self.command_item(ui, Id::Guide, ui_time);
                         self.command_item(ui, Id::FindCommand, ui_time);
+                        self.command_item(ui, Id::Shortcuts, ui_time);
+                        self.command_item(ui, Id::Reliability, ui_time);
                         if self.layout.tips_dismissed {
                             self.command_item(ui, Id::Tips, ui_time);
                         }
                     });
-                    self.reference_controls(ui);
-                    ui.add_space(8.0);
-                    theme::divider_v(ui, 16.0);
-                    ui.add_space(4.0);
+                    if !quick_learn {
+                        self.command_toggle(ui, Id::MidiLearn, self.midi_learn.mode, ui_time);
+                    }
+                    };
+                    if width < 890.0 {
+                        ui.menu_button("Menu", menus);
+                    } else {
+                        menus(ui);
+                    }
+                    let micro = width < 456.;
+                    if micro {
+                        ui.spacing_mut().item_spacing.x = 3.;
+                    } else {
+                        ui.add_space(8.0);
+                        theme::divider_v(ui, 16.0);
+                        ui.add_space(4.0);
+                    }
 
-                    let tiny = ui.max_rect().width() < 930.;
+                    let tiny = width < 1000.;
                     if !tiny {
                     // Quick undo/redo with live step names, matching the editor shortcuts.
                     let undo_tip = self
@@ -181,7 +310,7 @@ impl DawApp {
                     if let Some(draft) = &mut self.doc.title_draft {
                         let edit = ui.add(
                             egui::TextEdit::singleline(draft)
-                                .desired_width(140.0)
+                                .desired_width(if micro { 42.0 } else if !quick_learn { 60.0 } else if tiny { 78.0 } else { 140.0 })
                                 .font(theme::typography::body_medium()),
                         );
                         if !edit.has_focus() && !edit.lost_focus() {
@@ -199,7 +328,7 @@ impl DawApp {
                             self.doc.title_draft = None;
                         }
                     } else {
-                        let max_chars = if tiny { 8 } else if compact { 12 } else { 22 };
+                        let max_chars = if micro { 4 } else if !quick_learn { 5 } else if tiny { 8 } else if compact || width < 1300.0 { 12 } else { 22 };
                         let title: String = if self.project.name.chars().count() > max_chars {
                             let short: String =
                                 self.project.name.chars().take(max_chars - 2).collect();
@@ -254,25 +383,29 @@ impl DawApp {
                     let narrow = ui.max_rect().width() < 1180.0;
                     let row = ui.max_rect();
                     let left_end = ui.cursor().left();
-                    let view_labels = ["Arrange", "Devices", "Mixer"];
-                    let view_w = theme::segmented_width(ui, &view_labels, theme::Size::Medium);
-                    let show_panel_icons = row.width() > 1000.;
-                    // Right group: status/actions, panel toggles, then search.
-                    let full_ai = row.width() >= 1760.0;
-                    let actions_w = if narrow {
-                        278.
-                    } else if full_ai {
-                        396.
-                    } else {
-                        346.
+                    let view_labels = ["Arrange", "Mixer"];
+                    let view_size = if micro { theme::Size::Small } else { theme::Size::Medium };
+                    let view_w = theme::segmented_width(ui, &view_labels, view_size);
+                    let show_panel_icons = row.width() > 1180.;
+                    // Right group: status/actions, panel toggles, then search. Widths
+                    // follow the window only, so the view switch never shifts when the
+                    // project name changes length.
+                    let quick_export = width >= 620.0;
+                    let quick_ai = width >= 1080.0;
+                    let full_ai = width >= 1760.0;
+                    let actions_w = if !quick_learn { 116. } else if !quick_export { 182. } else if narrow { 255. } else { 300. };
+                    // The sample browser is the main way to bring sounds in, so it
+                    // carries a word, not just an icon, whenever the row has room.
+                    let label_browser = row.width() >= 1400.0;
+                    let actions_w = actions_w + if full_ai { 120. } else if quick_ai { 54. } else { 0. };
+                    let icons_w = match (show_panel_icons, label_browser) {
+                        (false, _) => 0.,
+                        (true, false) => 116.,
+                        (true, true) => 176.,
                     };
-                    let icons_w = if show_panel_icons { 116. } else { 0. };
-                    let room = row.right() - left_end - actions_w - icons_w - view_w - 40.0;
-                    let search_w = if room >= 490.0 {
+                    let search_w = if row.width() >= 1400.0 {
                         220.0
-                    } else if room >= 350.0 {
-                        165.0
-                    } else if room >= 60.0 {
+                    } else if row.width() >= 1120.0 {
                         24.0
                     } else {
                         0.0
@@ -285,25 +418,25 @@ impl DawApp {
                         ((left_end + right_start - view_w) / 2.0).max(left_end + 8.0)
                     };
                     ui.add_space((view_left - left_end).max(8.0));
-                    let options = [
-                        (BottomTab::PianoRoll, view_labels[0]),
-                        (BottomTab::Devices, view_labels[1]),
-                        (BottomTab::Mixer, view_labels[2]),
-                    ];
-                    let mut tab = self.bottom_tab;
+                    // Arrange shows the arrangement with the clip editor or devices
+                    // below it (tabs in that pane); Mixer takes the whole area.
+                    let options = [(false, view_labels[0]), (true, view_labels[1])];
+                    let mut mixer = self.bottom_tab == BottomTab::Mixer;
                     if theme::segmented_with_tips(
                         ui,
                         "workspace_view",
-                        &mut tab,
+                        &mut mixer,
                         &options,
                         &[
-                            &Id::Arrangement.hint(&ctx, "Arrangement and clip editors"),
-                            &Id::ToggleDevices.hint(&ctx, "Device chain of the selected track"),
+                            &Id::Arrangement.hint(&ctx, "Arrangement with the clip editor or devices below"),
                             &Id::Mixer.hint(&ctx, "Mixing console"),
                         ],
-                        theme::Size::Medium,
+                        view_size,
                     ) {
-                        self.bottom_tab = tab;
+                        if self.bottom_tab != BottomTab::Mixer {
+                            self.last_pane_tab = self.bottom_tab;
+                        }
+                        self.bottom_tab = if mixer { BottomTab::Mixer } else { self.last_pane_tab };
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -314,7 +447,7 @@ impl DawApp {
                             (true, false) => "Audio & MIDI",
                             (true, true) => "Audio",
                             (false, false) => "Audio Offline",
-                            (false, true) => "Offline",
+                            (false, true) => "Set up audio",
                         };
                         if ui
                             .add(
@@ -328,7 +461,7 @@ impl DawApp {
                         {
                             self.layout.show_audio_settings = !self.layout.show_audio_settings;
                         }
-                        if ui
+                        if quick_learn && ui
                             .add(
                                 Button::new(if narrow { "Learn" } else { "MIDI Learn" })
                                     .pill()
@@ -339,7 +472,7 @@ impl DawApp {
                         {
                             self.run_command(Id::MidiLearn, &ctx, ui_time);
                         }
-                        if ui
+                        if quick_ai && ui
                             .add(
                                 Button::new(if full_ai { "Co-Producer" } else { "AI" })
                                     .pill()
@@ -359,7 +492,7 @@ impl DawApp {
                         {
                             self.coproducer.panel_open = !self.coproducer.panel_open;
                         }
-                        if ui
+                        if quick_export && ui
                             .add(
                                 Button::new("Export")
                                     .pill()
@@ -388,7 +521,11 @@ impl DawApp {
                             }
                             if ui
                                 .add(
-                                    Button::icon(Icon::Music)
+                                    if label_browser {
+                                        Button::new("Browser").with_icon(Icon::Music)
+                                    } else {
+                                        Button::icon(Icon::Music)
+                                    }
                                         .kind(Kind::Ghost)
                                         .toggled(self.samples.open, role::ACCENT, OnStyle::Tint)
                                         .accessible_label("Sample Browser")
@@ -431,30 +568,17 @@ impl DawApp {
 
                 ui.add_space(5.0);
                 let recording = self.is_recording();
+                let capture_ready = self.command_enabled(Id::Capture, &ctx);
                 let count_in_beats_left = self.count_in_beats_left(ui_time);
                 let count_in_before = self.recording.count_in_bars;
+                let pre_roll_before = self.recording.pre_roll_bars;
+                let punch_locked = self.recording.timing_locked();
                 let count_in_flash = self.count_in_flash(ui_time);
-                let (toast_message, toast_allow_undo) = self.toast_state();
-                let toast_idle_context = {
-                    let selected_name = self
-                        .selected_track_id
-                        .and_then(|tid| self.project.track(tid))
-                        .map(|track| track.name.clone());
-                    match selected_name {
-                        Some(name) => {
-                            format!("{name} · {} tracks", self.project.tracks.len())
-                        }
-                        None => format!("{} tracks", self.project.tracks.len()),
-                    }
-                };
                 let active_track = self.active_track_id();
                 let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
                 // The song overview never renders in the Mixer view.
                 self.transport.suppress_overview = self.bottom_tab == BottomTab::Mixer;
-                self.transport.marker_ticks.clear();
-                self.transport
-                    .marker_ticks
-                    .extend(self.project.markers.iter().map(|m| m.tick));
+                self.transport.sections = self.project.sections();
                 let previous_tempo = self.project.tempo_map();
                 let mut punch_region = self.project.transport.punch_region;
                 let loop_region = self.project.transport.loop_region;
@@ -467,12 +591,22 @@ impl DawApp {
                 ]
                 .map(|t| crate::midi_learn::mapping_badge_for(&self.project, &t));
                 // The shortcut edits the same source shown in the inspector.
-                let target_id = crate::recording::recording_target(&self.project, active_track).ok();
+                // The armed set or selection may change while recording. Once
+                // capture starts, show the actual recipients of this take.
+                let session = self.recording.session.as_ref();
+                let destination = |t: &daw_core::Track| {
+                    session.map_or(t.armed && t.accepts_clips(), |s| s.includes(t.id))
+                };
+                let target_id = if let Some(session) = session {
+                    Some(session.track_id)
+                } else {
+                    crate::recording::recording_target(&self.project, active_track).ok()
+                };
                 let target = target_id.and_then(|id| self.project.track(id));
                 let target_map = target.and_then(|t| crate::recording::audio_map(t.input_source));
                 let mut record_audio = target_map.is_some();
                 let armed_count = self.project.tracks.iter()
-                    .filter(|t| t.armed && t.accepts_clips())
+                    .filter(|t| destination(t))
                     .count();
                 let armed_track_name = match armed_count {
                     0 => None,
@@ -498,10 +632,11 @@ impl DawApp {
                         count_in_bars: &mut self.recording.count_in_bars,
                         pre_roll_bars: &mut self.recording.pre_roll_bars,
                         punch_region: &mut punch_region,
+                        punch_locked,
                         loop_region,
                         record_audio: &mut record_audio,
                         target_id,
-                        source_locked: self.recording.session.is_some(),
+                        session,
                         midi_overdub: &mut self.recording.midi_overdub,
                         monitor_audio: &mut self.recording.monitor_audio,
                         metronome_enabled: &mut self.metronome.enabled,
@@ -517,7 +652,7 @@ impl DawApp {
                                 .unwrap_or_else(|| "System default".to_owned()),
                         ),
                         audio_channel_label: Some(target_map.unwrap_or(self.recording.input_channel_map).label()),
-                        capture_ready: self.retro.has_notes(),
+                        capture_ready,
                         midi_learn_mode: self.midi_learn.mode,
                         midi_learn_target: self.midi_learn.target.clone(),
                         learn_badges,
@@ -531,12 +666,6 @@ impl DawApp {
                         clipped: &mut self.meters.master_clipped,
                         loudness_short_term: self.mixer.loudness_short_term(),
                         loudness_integrated: self.mixer.loudness_integrated(),
-                    },
-                    transport::TransportToastUi {
-                        message: toast_message,
-                        idle_context: toast_idle_context,
-                        allow_undo: toast_allow_undo,
-                        can_undo: self.undo.history.can_undo(),
                     },
                     cmd_tx,
                 );
@@ -556,7 +685,9 @@ impl DawApp {
                     self.clear_toast();
                     self.perform_undo(ui_time);
                 }
-                if punch_region != self.project.transport.punch_region {
+                if !self.recording.timing_locked()
+                    && punch_region != self.project.transport.punch_region
+                {
                     self.project.transport.punch_region = punch_region;
                     edits.discrete = true;
                 }
@@ -576,6 +707,7 @@ impl DawApp {
                 }
                 if transport_out.metronome_changed
                     || count_in_before != self.recording.count_in_bars
+                    || pre_roll_before != self.recording.pre_roll_bars
                 {
                     self.save_settings();
                 }
@@ -681,7 +813,7 @@ mod tests {
                 .filter_map(|(_, node)| {
                     let bounds = node.bounds()?;
                     Some((
-                        node.label()?.to_owned(),
+                        node.label().or_else(|| node.value())?.to_owned(),
                         node.role(),
                         egui::Rect::from_min_max(
                             egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
@@ -692,16 +824,23 @@ mod tests {
                 .collect();
         }
 
-        /// Hover, press and release on separate frames, like a real click.
-        fn click(&mut self, label: &str) {
-            let at = self
-                .nodes
+        fn bounds(&self, label: &str) -> egui::Rect {
+            self.nodes
                 .iter()
                 // Menu rows read "Latch Write from the first move…": match the name.
-                .find(|(text, ..)| text == label || text.starts_with(&format!("{label} ")))
+                .find(|(text, ..)| text == label)
+                .or_else(|| {
+                    self.nodes
+                        .iter()
+                        .find(|(text, ..)| text.starts_with(&format!("{label} ")))
+                })
                 .unwrap_or_else(|| panic!("no {label:?} in {:?}", self.labels()))
                 .2
-                .center();
+        }
+
+        /// Hover, press and release on separate frames, like a real click.
+        fn click(&mut self, label: &str) {
+            let at = self.bounds(label).center();
             let press = |pressed| egui::Event::PointerButton {
                 pos: at,
                 button: egui::PointerButton::Primary,
@@ -734,7 +873,7 @@ mod tests {
             views.sort_by(|a, b| a.2.left().total_cmp(&b.2.left()));
             let labels: Vec<&str> = views.iter().map(|(label, ..)| label.as_str()).collect();
             // Layout presets live in View › Layouts, not in a second switcher.
-            assert_eq!(labels, ["Arrange", "Devices", "Mixer"], "{width}");
+            assert_eq!(labels, ["Arrange", "Mixer"], "{width}");
             let switcher = views
                 .iter()
                 .map(|(_, _, rect)| *rect)
@@ -759,14 +898,265 @@ mod tests {
     }
 
     #[test]
+    fn go_to_bar_opens_from_the_transport_menu_without_seeking() {
+        let mut header = Header::new(1600.);
+        let before = header.app.project.clone();
+        header.click("Transport");
+        header.click("Go to Bar…");
+        assert!(header.app.go_to_bar.is_some());
+        assert_eq!(header.app.project, before);
+    }
+
+    #[test]
+    fn song_overview_seeks_at_normal_widths_and_only_appears_once() {
+        for width in [1280.0, 1340.0, 1600.0, 1920.0] {
+            let mut header = Header::new(width);
+            header.app.project.add_section(0, "Intro");
+            header.frame(vec![]);
+            let count = |header: &Header| {
+                header
+                    .labels()
+                    .iter()
+                    .filter(|&&label| label == "Song overview")
+                    .count()
+            };
+            assert_eq!(count(&header), 1, "{width}");
+            header.click("Song overview");
+            assert_eq!(
+                header.app.transport.playhead_tick,
+                header.app.project.signature_map().bar_tick(4),
+                "{width}"
+            );
+            let meter = header.bounds("Master level meter");
+            header.click("Mixer");
+            assert_eq!(count(&header), 0, "{width} inline");
+            assert_eq!(header.bounds("Master level meter"), meter);
+            header.click("Arrange");
+            assert_eq!(count(&header), 1);
+            header.app.transport.show_overview = true;
+            header.frame(vec![]);
+            assert_eq!(count(&header), 1);
+            header.app.bottom_tab = BottomTab::Mixer;
+            header.frame(vec![]);
+            assert_eq!(count(&header), 0);
+        }
+    }
+
+    #[test]
+    fn transport_fits_at_zoom_and_across_layout_breakpoints() {
+        let mut header = Header::new(480.0);
+        header.app.project.name = "W".repeat(60);
+        header.app.doc.dirty = true;
+        header.app.project.tracks[0].armed = true;
+        header.app.project.tracks[0].name = "Very long destination ".repeat(9);
+        header.app.timeline.auto_write_mode = crate::timeline::AutoWriteMode::Touch;
+        // Content width excludes the two 12-point panel margins.
+        for width in [
+            384, 400, 440, 479, 480, 540, 584, 633, 634, 644, 768, 833, 834, 914, 944, 960, 1024,
+            1144, 1205, 1280, 1324, 1384, 1424, 1600, 1920,
+        ] {
+            header.screen.max = egui::pos2(width as f32, width as f32 * 9.0 / 16.0);
+            header.frame(vec![]);
+            header.frame(vec![]);
+            let tempo = if width < 834 {
+                "Drag or click to set the tempo"
+            } else {
+                "BPM"
+            };
+            let controls = [
+                "Play",
+                "Stop",
+                "Record armed tracks",
+                "Recording options:",
+                tempo,
+                "Master level meter",
+            ];
+            let rects = controls.map(|label| header.bounds(label));
+            for pair in rects.windows(2) {
+                assert!(pair[0].right() <= pair[1].left(), "{width} {pair:?}");
+            }
+            assert!(
+                header.labels().contains(&"OFFLINE"),
+                "{:?}",
+                header.labels()
+            );
+            for (label, role, rect) in &header.nodes {
+                if matches!(role, Role::Button | Role::RadioButton | Role::Meter) {
+                    assert!(
+                        header.screen.contains_rect(*rect) && rect.bottom() <= 104.0,
+                        "{width}: {label:?} {rect:?}"
+                    );
+                }
+            }
+            let mixer = header.bounds("Mixer");
+            let setup = if width < 1204 {
+                "Set up audio"
+            } else {
+                "Audio Offline"
+            };
+            let first_action = if width >= 644 {
+                "Export"
+            } else if width >= 584 {
+                "Learn"
+            } else {
+                setup
+            };
+            assert!(
+                mixer.right() <= header.bounds(first_action).left(),
+                "{width}: {mixer:?} {:?}",
+                header.bounds(first_action)
+            );
+            header.app.bottom_tab = BottomTab::Mixer;
+            header.frame(vec![]);
+            header.frame(vec![]);
+            assert_eq!(rects, controls.map(|label| header.bounds(label)), "{width}");
+            assert!(!header.labels().contains(&"Song overview"));
+            header.app.bottom_tab = BottomTab::PianoRoll;
+        }
+    }
+
+    #[test]
+    fn zoomed_transport_keeps_recovery_timing_and_clip_reset_reachable() {
+        let mut header = Header::new(480.0);
+        header.screen.max.y = 270.0;
+        header.app.meters.master_clipped = true;
+        header.frame(vec![]);
+        header.click("Set up audio");
+        assert!(header.app.layout.show_audio_settings);
+        header.click("Master level meter");
+        assert!(!header.app.meters.master_clipped);
+        let was_looping = header.app.project.transport.loop_region.enabled;
+        header.click("More transport controls");
+        for label in ["Tap", "4/4", "Loop", "Volume", "Points follow clips"] {
+            assert!(
+                header.labels().contains(&label),
+                "{label}: {:?}",
+                header.labels()
+            );
+        }
+        header.click("Loop");
+        assert_ne!(
+            header.app.project.transport.loop_region.enabled,
+            was_looping
+        );
+        header.click("3/4");
+        assert_eq!(header.app.project.transport.time_signature.numerator, 3);
+    }
+
+    #[test]
+    fn pre_roll_keeps_timing_locked_and_can_be_cancelled() {
+        let mut header = Header::new(480.0);
+        header.screen.max.y = 270.0;
+        let _engine = crate::edit::tests::attach_engine(&mut header.app);
+        header.app.recording.count_in_bars = 0;
+        header.app.project.transport.punch_region = daw_core::PunchRegion {
+            punch_in: true,
+            punch_out: false,
+            start_tick: 3840,
+            end_tick: 7680,
+        };
+        let was_looping = header.app.project.transport.loop_region.enabled;
+        header.frame(vec![]);
+        header.click("Record armed tracks");
+        assert!(header.labels().contains(&"PRE-ROLL"));
+        header.click("More transport controls");
+        header.click("Loop");
+        header.click("3/4");
+        assert_eq!(header.app.project.transport.time_signature.numerator, 4);
+        assert_eq!(
+            header.app.project.transport.loop_region.enabled,
+            was_looping
+        );
+        header.click("More transport controls");
+        header.click("Cancel pre-roll");
+        assert!(header.app.recording.session.is_none());
+    }
+
+    #[test]
+    fn zoomed_transport_controls_real_playback_and_recording_sessions() {
+        let mut header = Header::new(480.0);
+        header.screen.max.y = 270.0;
+        let first = header.app.project.tracks[0].id;
+        let second = header.app.project.add_track("Keys").unwrap();
+        header.app.selected_track_id = Some(first);
+        header.app.project.track_mut(first).unwrap().armed = false;
+        header.app.project.track_mut(second).unwrap().armed = true;
+        let mut engine = crate::edit::tests::attach_engine(&mut header.app);
+        header.frame(vec![]);
+        assert!(header.labels().contains(&"Recording options: ARMED · Keys"));
+        let play = header.bounds("Play");
+        let record = header.bounds("Record armed tracks");
+        let options = header.bounds("Recording options:");
+        header.click("Play");
+        engine.render_interleaved_f32(&mut [0.0; 512], 2);
+        header.app.drain_engine_queues(0.01);
+        header.frame(vec![]);
+        assert!(header.app.project.transport.playing);
+        assert_eq!(play, header.bounds("Pause"));
+        assert!(
+            header.labels().contains(&"PLAYING"),
+            "{:?}",
+            header.labels()
+        );
+        header.click("Pause");
+        engine.render_interleaved_f32(&mut [0.0; 512], 2);
+        header.app.drain_engine_queues(0.01);
+        header.frame(vec![]);
+        assert!(!header.app.project.transport.playing);
+        assert!(header.labels().contains(&"PAUSED"));
+        header.click("Stop");
+        assert!(header.labels().contains(&"STOPPED"));
+        header.app.recording.count_in_bars = 1;
+        header.click("Record armed tracks");
+        assert_eq!(record, header.bounds("Cancel count-in,"));
+        assert!(header.labels().contains(&"COUNT IN"));
+        header.click("Cancel count-in,");
+        assert!(header.app.recording.session.is_none());
+        header.app.recording.count_in_bars = 0;
+        header.click("Record armed tracks");
+        assert!(header.app.is_recording());
+        header.app.project.track_mut(first).unwrap().armed = true;
+        header.click("Mixer");
+        assert!(
+            header
+                .labels()
+                .contains(&"Recording options: TAKE TO · Keys")
+        );
+        assert_eq!(record, header.bounds("Stop recording"));
+        assert_eq!(options, header.bounds("Recording options:"));
+        header.click("Stop");
+        assert!(header.app.recording.session.is_none());
+        assert!(
+            header
+                .labels()
+                .contains(&"Recording options: ARMED · 2 tracks")
+        );
+    }
+
+    #[test]
+    fn menu_bar_has_track_clip_and_transport_menus() {
+        let header = Header::new(1440.0);
+        let labels = header.labels();
+        for menu in ["File", "Edit", "View", "Track", "Clip", "Transport", "Help"] {
+            assert!(labels.contains(&menu), "{menu}: {labels:?}");
+        }
+        // Reference monitoring moved into Transport.
+        assert!(!labels.iter().any(|l| l.starts_with("Ref")), "{labels:?}");
+    }
+
+    #[test]
     fn view_switcher_selects_the_main_view() {
         let mut header = Header::new(1920.0);
         header.click("Mixer");
         assert_eq!(header.app.bottom_tab, BottomTab::Mixer);
-        header.click("Devices");
-        assert_eq!(header.app.bottom_tab, BottomTab::Devices);
         header.click("Arrange");
         assert_eq!(header.app.bottom_tab, BottomTab::PianoRoll);
+        // Arrange returns to whichever pane was open below the tracks.
+        header.app.bottom_tab = BottomTab::Devices;
+        header.frame(vec![]);
+        header.click("Mixer");
+        header.click("Arrange");
+        assert_eq!(header.app.bottom_tab, BottomTab::Devices);
     }
 
     #[test]

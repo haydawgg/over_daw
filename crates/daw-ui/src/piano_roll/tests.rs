@@ -83,6 +83,157 @@ impl Editor {
     }
 }
 
+fn gutter_pos(view: &PianoRollView, pitch: u8) -> egui::Pos2 {
+    let (rect, offset) = view.last_viewport.unwrap();
+    let row = view.row_of_pitch(pitch).unwrap() as f32;
+    egui::pos2(
+        rect.left() - 36.0,
+        rect.top() - offset.y + (row + 0.5) * view.row_height,
+    )
+}
+
+fn gutter_button(pos: egui::Pos2, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers,
+    }
+}
+
+#[test]
+fn gutter_selects_only_this_pitch_in_this_clip_then_quantizes_offscreen_hits() {
+    let (mut app, ctx, track, clip) = drum_paint_app();
+    app.project.clip_mut(track, clip).unwrap().length_ticks = 19_200;
+    let hit = app.project.add_note(track, clip, 42, 80, 250, 100).unwrap();
+    let kick = app.project.add_note(track, clip, 36, 95, 250, 100).unwrap();
+    let late = app
+        .project
+        .add_note(track, clip, 42, 90, 15_410, 100)
+        .unwrap();
+    let other = app.project.add_clip(track, "ghost", 0, 3840).unwrap();
+    app.project
+        .add_note(track, other, 42, 100, 250, 100)
+        .unwrap();
+    app.piano_roll.show_ghosts = true;
+    app.piano_roll.drum_step_mode = true;
+    drum_frame(&mut app, &ctx, track, clip, vec![]);
+    let hat = gutter_pos(&app.piano_roll, 42);
+    drum_frame(
+        &mut app,
+        &ctx,
+        track,
+        clip,
+        vec![egui::Event::PointerMoved(hat)],
+    );
+    assert!(
+        app.piano_roll
+            .hover_hint
+            .unwrap()
+            .contains("select the row")
+    );
+    app.focus.editor = EditorFocus::Timeline;
+    app.piano_roll.selected_notes = vec![kick];
+    for pressed in [true, false] {
+        let out = drum_frame(
+            &mut app,
+            &ctx,
+            track,
+            clip,
+            vec![gutter_button(hat, pressed, egui::Modifiers::COMMAND)],
+        );
+        if pressed {
+            assert_eq!(out.status.as_deref(), Some("2 notes selected"));
+        }
+        assert!(out.audition_events.is_empty());
+        assert!(!out.sequence_dirty && !out.gesture_active && !out.discrete_edited);
+    }
+    assert_eq!(app.focus.editor, EditorFocus::PianoRoll);
+    assert_eq!(app.piano_roll.selected_notes, [hit, late]);
+    assert_eq!(app.undo.history.undo_len(), 0);
+
+    let out = drum_frame(
+        &mut app,
+        &ctx,
+        track,
+        clip,
+        vec![egui::Event::Key {
+            key: egui::Key::Q,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(out.sequence_dirty && out.discrete_edited);
+    let starts: Vec<_> = clip_notes(&app, track, clip)
+        .iter()
+        .map(|n| n.start_tick)
+        .collect();
+    assert_eq!(starts, [240, 250, 15_360]);
+    assert_eq!(clip_notes(&app, track, other)[0].start_tick, 250);
+    assert_eq!(app.undo.history.undo_len(), 1);
+}
+
+#[test]
+fn gutter_shift_toggles_whole_folded_rows_not_individual_notes() {
+    let mut editor = Editor::new();
+    let (t, c) = (editor.track, editor.clip);
+    let a = editor.project.add_note(t, c, 60, 90, 0, 120).unwrap();
+    let b = editor.project.add_note(t, c, 60, 90, 240, 120).unwrap();
+    let other = editor.project.add_note(t, c, 72, 90, 480, 120).unwrap();
+    editor.view.pitch_view_mode = PitchViewMode::FoldUsed;
+    editor.frame(vec![]);
+    editor.view.selected_notes = vec![a, other];
+    let pos = gutter_pos(&editor.view, 60);
+    let mods = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+    for expected in [vec![a, b, other], vec![other]] {
+        editor.frame(vec![egui::Event::PointerMoved(pos)]);
+        let (out, _) = editor.frame(vec![
+            gutter_button(pos, true, mods),
+            gutter_button(pos, false, mods),
+        ]);
+        assert!(out.audition_events.is_empty());
+        assert_eq!(editor.view.selected_notes, expected);
+    }
+    // The space below the last folded row isn't a key.
+    let blank = pos + egui::vec2(0., 40.);
+    editor.frame(vec![egui::Event::PointerMoved(blank)]);
+    editor.frame(vec![gutter_button(blank, true, egui::Modifiers::COMMAND)]);
+    assert_eq!(editor.view.selected_notes, [other]);
+}
+
+#[test]
+fn gutter_does_not_switch_between_selecting_and_auditioning_mid_press() {
+    let mut editor = Editor::new();
+    let (t, c) = (editor.track, editor.clip);
+    let id = editor.project.add_note(t, c, 61, 80, 0, 120).unwrap();
+    editor.frame(vec![]);
+    let a = gutter_pos(&editor.view, 61);
+    let b = gutter_pos(&editor.view, 60);
+    let none = egui::Modifiers::NONE;
+    editor.frame(vec![egui::Event::PointerMoved(a)]);
+    for event in [
+        gutter_button(a, true, egui::Modifiers::COMMAND),
+        egui::Event::PointerMoved(b),
+        gutter_button(b, false, none),
+    ] {
+        let (out, _) = editor.frame(vec![event]);
+        assert!(out.audition_events.is_empty());
+        assert_eq!(editor.view.selected_notes, [id]);
+    }
+    let (on, _) = editor.frame(vec![gutter_button(b, true, none)]);
+    let (glide, _) = editor.frame(vec![egui::Event::PointerMoved(a)]);
+    let (off, _) = editor.frame(vec![gutter_button(a, false, none)]);
+    assert_eq!(on.audition_events, [(t, true, 60, 105)]);
+    assert_eq!(
+        glide.audition_events,
+        [(t, false, 60, 0), (t, true, 61, 105)]
+    );
+    assert_eq!(off.audition_events, [(t, false, 61, 0)]);
+    assert_eq!(editor.view.selected_notes, [id]);
+}
+
 #[test]
 fn opening_or_resizing_a_clip_frames_both_extreme_notes() {
     let mut editor = Editor::new();
@@ -234,8 +385,8 @@ fn insert_chord_creates_notes_with_expected_pitches_and_duration() {
     let mut editor = Editor::new();
     let ids = insert_chord(
         &mut editor.project,
-        editor.track,
-        editor.clip,
+        (editor.track, editor.clip),
+        None,
         0,
         ChordKind::Major,
         480,
@@ -262,8 +413,8 @@ fn insert_chord_truncates_duration_at_clip_end() {
     // Clip is 3840 ticks; a bar starting 240 ticks before the end keeps 240.
     let ids = insert_chord(
         &mut editor.project,
-        editor.track,
-        editor.clip,
+        (editor.track, editor.clip),
+        None,
         0,
         ChordKind::Minor7,
         3_600,
@@ -295,8 +446,8 @@ fn insert_chord_on_looped_clip_clamps_to_the_loop_cycle() {
     );
     let ids = insert_chord(
         &mut editor.project,
-        editor.track,
-        editor.clip,
+        (editor.track, editor.clip),
+        None,
         0,
         ChordKind::Major,
         1_800,
@@ -311,8 +462,8 @@ fn insert_chord_on_looped_clip_clamps_to_the_loop_cycle() {
     assert!(
         insert_chord(
             &mut editor.project,
-            editor.track,
-            editor.clip,
+            (editor.track, editor.clip),
+            None,
             0,
             ChordKind::Major,
             1_920,
@@ -324,8 +475,8 @@ fn insert_chord_on_looped_clip_clamps_to_the_loop_cycle() {
     assert!(
         insert_chord(
             &mut editor.project,
-            editor.track,
-            editor.clip,
+            (editor.track, editor.clip),
+            None,
             0,
             ChordKind::Major,
             2_400,
@@ -351,8 +502,8 @@ fn insert_chord_past_clip_end_or_zero_duration_inserts_nothing() {
     assert!(
         insert_chord(
             &mut editor.project,
-            editor.track,
-            editor.clip,
+            (editor.track, editor.clip),
+            None,
             0,
             ChordKind::Major,
             3_840,
@@ -363,8 +514,8 @@ fn insert_chord_past_clip_end_or_zero_duration_inserts_nothing() {
     assert!(
         insert_chord(
             &mut editor.project,
-            editor.track,
-            editor.clip,
+            (editor.track, editor.clip),
+            None,
             0,
             ChordKind::Major,
             4_800,
@@ -375,8 +526,8 @@ fn insert_chord_past_clip_end_or_zero_duration_inserts_nothing() {
     assert!(
         insert_chord(
             &mut editor.project,
-            editor.track,
-            editor.clip,
+            (editor.track, editor.clip),
+            None,
             0,
             ChordKind::Major,
             0,
@@ -531,19 +682,23 @@ fn velocity_ramp_interpolates_across_notes_and_prefers_the_selection() {
 }
 
 #[test]
-fn click_inside_clip_marks_edit_and_click_outside_creates_no_note() {
+fn edit_tool_click_adds_a_note_unless_it_has_a_selection_to_clear() {
     let mut editor = Editor::new();
     editor.frame(vec![]);
-    // Edit tool: a plain click inside the clip only deselects/draws nothing.
+    // Edit tool, nothing selected: a plain click inside the clip draws a
+    // note and leaves it unselected, so the next click draws another.
     let response = editor.click(egui::pos2(112.0, 160.0));
-    assert!(!response.sequence_dirty && !response.discrete_edited);
-    assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 0);
-    // A double-click inside draws the note. (With the frozen test clock
-    // the pair's first click already counts as the second click, so
-    // creation is asserted via the note count, not the last output.)
-    editor.double_click(egui::pos2(112.0, 160.0));
+    assert!(response.sequence_dirty && response.discrete_edited);
     assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 1);
-    editor.view.selected_notes.clear();
+    assert!(editor.view.selected_notes.is_empty());
+    // With a selection, a plain click on empty grid only deselects.
+    let id = editor.project.tracks[0].clips[0].notes[0].id;
+    editor.view.selected_notes = vec![id];
+    let response = editor.click(egui::pos2(200.0, 200.0));
+    assert!(!response.sequence_dirty && !response.discrete_edited);
+    assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 1);
+    assert!(editor.view.selected_notes.is_empty());
+    // Outside the clip nothing is drawn, even by a double-click.
     let response = editor.double_click(egui::pos2(435.0, 160.0));
     assert!(!response.sequence_dirty && !response.discrete_edited);
     assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 1);
@@ -585,6 +740,53 @@ fn delete_after_clicking_a_note_preserves_its_clip_and_other_notes() {
     let notes = &editor.project.clip(track, clip).unwrap().notes;
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].id, keep);
+}
+
+#[test]
+fn numeric_add_note_follows_the_selection_only_when_requested() {
+    for (follow, members, selected, expected) in [
+        (true, 0, true, Some(5)),
+        (false, 8, true, Some(5)),
+        (false, 0, true, None),
+        (true, 0, false, None),
+    ] {
+        let mut editor = Editor::new();
+        editor.view.show_note_editor = true;
+        editor.frame(vec![]);
+        editor.view.follow_note_channel = follow;
+        editor.project.tracks[0].patch.mpe.members = members;
+        let original = editor
+            .project
+            .add_note_with_channel(editor.track, editor.clip, 67, 100, 960, 240, Some(5))
+            .unwrap();
+        if selected {
+            editor.view.selected_notes.push(original);
+        }
+
+        let (_, frame) = editor.frame(vec![]);
+        let nodes = frame.platform_output.accesskit_update.unwrap().nodes;
+        let button = nodes
+            .iter()
+            .find_map(|(_, node)| {
+                node.label().filter(|name| *name == "Add Note")?;
+                node.bounds()
+            })
+            .expect("numeric Add Note button");
+        let result = editor.click(egui::pos2(
+            ((button.x0 + button.x1) / 2.) as f32,
+            ((button.y0 + button.y1) / 2.) as f32,
+        ));
+        assert!(result.discrete_edited && result.sequence_dirty);
+        let loaded = Project::from_json(&editor.project.to_json_pretty().unwrap()).unwrap();
+        let notes = &loaded.clip(editor.track, editor.clip).unwrap().notes;
+        assert_eq!(notes.len(), 2);
+        let added = notes.iter().find(|n| n.id != original).unwrap();
+        assert_eq!(editor.view.selected_notes, [added.id]);
+        assert_eq!(
+            added.channel, expected,
+            "follow={follow}, members={members}, selected={selected}"
+        );
+    }
 }
 
 #[test]
@@ -857,6 +1059,67 @@ fn select_all_copy_paste_and_duplicate_shortcuts() {
 }
 
 #[test]
+fn looped_duplicate_and_paste_never_create_silent_notes() {
+    let mut editor = Editor::new();
+    let (track, clip) = (editor.track, editor.clip);
+    assert!(editor.project.set_clip_looped(track, clip, true));
+    assert!(editor.project.resize_clip(track, clip, 7_680));
+    let id = editor
+        .project
+        .add_note(track, clip, 60, 100, 3_600, 240)
+        .unwrap();
+    editor.frame(vec![]);
+    editor.view.selected_notes = vec![id];
+    let before = editor.project.clone();
+
+    let (out, _) = editor.frame(vec![key(egui::Key::D)]);
+    assert!(out.status.as_deref().unwrap().contains("loop cycle"));
+    assert!(!out.sequence_dirty && !out.discrete_edited);
+    assert_eq!(editor.view.selected_notes, vec![id]);
+    assert_eq!(editor.project, before);
+
+    // Pasting a phrase must be atomic: the first note would fit, the
+    // second starts at the exclusive end of the editable cycle.
+    let first = before.clip(track, clip).unwrap().notes[0];
+    let note_at = |start_tick| daw_core::MidiNote {
+        start_tick,
+        ..first
+    };
+    let paste = |last| NoteAction::Paste(ClipboardItem::Notes(vec![note_at(0), note_at(last)]));
+    let mut out = PianoRollOutput::default();
+    editor.view.apply_note_action(
+        &editor.ctx,
+        &mut editor.project,
+        track,
+        clip,
+        paste(240),
+        3_600,
+        240,
+        &mut out,
+    );
+    assert!(!out.sequence_dirty && !out.discrete_edited);
+    assert_eq!(editor.project, before);
+    assert_eq!(editor.view.selected_notes, vec![id]);
+
+    // A note ENDING at the cycle boundary is valid on both repetitions.
+    let mut out = PianoRollOutput::default();
+    editor.view.apply_note_action(
+        &editor.ctx,
+        &mut editor.project,
+        track,
+        clip,
+        paste(240),
+        3_360,
+        240,
+        &mut out,
+    );
+    assert!(out.sequence_dirty && out.discrete_edited);
+    let result = editor.project.clip(track, clip).unwrap();
+    assert_eq!(result.effective_note_occurrences().len(), 6);
+    assert_eq!(result.loop_cycle_ticks(), 3_840);
+}
+
+#[test]
 fn ctrl_wheel_zooms_time_around_the_pointer() {
     let mut editor = Editor::new();
     editor.frame(vec![]);
@@ -881,6 +1144,47 @@ fn ctrl_wheel_zooms_time_around_the_pointer() {
     assert_eq!(
         editor.view.row_height, 15.0,
         "plain Ctrl+wheel must not change row height"
+    );
+}
+
+#[test]
+fn quantize_preserves_notes_that_round_past_the_source_cycle() {
+    let mut editor = Editor::new();
+    let (track, clip) = (editor.track, editor.clip);
+    assert!(editor.project.set_clip_looped(track, clip, true));
+    assert!(editor.project.resize_clip(track, clip, 7_680));
+    editor
+        .project
+        .add_note(track, clip, 60, 100, 250, 120)
+        .unwrap();
+    editor
+        .project
+        .add_note(track, clip, 64, 100, 3_800, 40)
+        .unwrap();
+    editor.frame(vec![]);
+    let (out, _) = editor.frame(vec![egui::Event::Key {
+        key: egui::Key::Q,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    assert!(out.sequence_dirty && out.discrete_edited);
+    let clip = editor.project.clip(track, clip).unwrap();
+    let mut heard: Vec<_> = clip
+        .effective_note_occurrences()
+        .into_iter()
+        .map(|(note, start, end)| (start, end, note.pitch))
+        .collect();
+    heard.sort_unstable();
+    assert_eq!(
+        heard,
+        vec![
+            (240, 360, 60),
+            (3_800, 3_840, 64),
+            (4_080, 4_200, 60),
+            (7_640, 7_680, 64),
+        ]
     );
 }
 
@@ -1296,6 +1600,50 @@ fn clip_notes(app: &DawApp, track: u64, clip: u64) -> Vec<daw_core::MidiNote> {
 }
 
 #[test]
+fn unsnapped_drum_paint_keeps_the_onset_without_flooding_the_row() {
+    for (start, end, expected) in [
+        (504., 1_496., [504, 744, 984, 1_224, 1_464]),
+        (1_464., 472., [1_464, 1_224, 984, 744, 504]),
+    ] {
+        let (mut app, ctx, track, clip) = drum_paint_app();
+        app.piano_roll.snap = GridDivision::Off;
+        app.piano_roll.pixels_per_beat = 120.0;
+        for _ in 0..2 {
+            drum_frame(&mut app, &ctx, track, clip, vec![]);
+        }
+        paint_drag(&mut app, &ctx, track, clip, start, end);
+        let hits = clip_notes(&app, track, clip);
+        assert_eq!(hits.len(), expected.len());
+        assert_eq!(
+            hits.iter().map(|n| n.start_tick).collect::<Vec<_>>(),
+            expected
+        );
+        app.perform_undo(1.);
+        assert!(clip_notes(&app, track, clip).is_empty());
+    }
+}
+
+#[test]
+fn unsnapped_drum_erase_sweeps_only_hits_inside_the_row_and_range() {
+    let (mut app, ctx, track, clip) = drum_paint_app();
+    app.piano_roll.snap = GridDivision::Off;
+    app.piano_roll.pixels_per_beat = 120.0;
+    for (pitch, start) in [(36, 504), (36, 823), (36, 1_432), (36, 1_800), (38, 840)] {
+        app.project
+            .add_note(track, clip, pitch, 100, start, 120)
+            .unwrap();
+    }
+    for _ in 0..2 {
+        drum_frame(&mut app, &ctx, track, clip, vec![]);
+    }
+    let original = clip_notes(&app, track, clip);
+    paint_drag(&mut app, &ctx, track, clip, 504., 1_496.);
+    assert_eq!(clip_notes(&app, track, clip), &original[3..]);
+    app.perform_undo(1.);
+    assert_eq!(clip_notes(&app, track, clip), original);
+}
+
+#[test]
 fn drum_paint_drag_is_one_undo_step_restoring_first_cell() {
     // Regression: DrumPaint was missing from the gesture tail in ui(),
     // so the press frame's first painted cell landed before the
@@ -1642,4 +1990,315 @@ fn playback_edits_use_the_release_position_between_frames() {
     assert_eq!(clip_notes(&app, track, clip)[0].duration_ticks, 480);
     app.perform_undo(2.);
     assert_eq!(clip_notes(&app, track, clip)[0].start_tick, 480);
+}
+#[test]
+fn targeting_uses_whole_folded_row_without_crossing_pitch_boundary() {
+    let grid = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200., 100.));
+    let notes = [64, 60].map(|pitch| daw_core::MidiNote {
+        id: pitch as u64,
+        pitch,
+        velocity: 100,
+        start_tick: 0,
+        duration_ticks: 120,
+        channel: None,
+    });
+    for h in [7., 16., 32.] {
+        for drum in [false, true] {
+            for (y, pitch) in [(0., 64), (h - 0.01, 64), (h, 60), (2. * h - 0.01, 60)] {
+                assert_eq!(
+                    find_note_hit(&notes, grid, 0.1, h, &[64, 60], drum, egui::pos2(2., y))
+                        .unwrap()
+                        .0
+                        .pitch,
+                    pitch
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_chord_and_notes_have_distinct_click_targets() {
+    let mut editor = Editor::new();
+    let (_, frame) = editor.frame(vec![]);
+    let nodes = frame.platform_output.accesskit_update.unwrap().nodes;
+    let button = |label: &str| {
+        nodes
+            .iter()
+            .find_map(|(_, n)| {
+                n.label().filter(|name| *name == label)?;
+                n.bounds()
+            })
+            .unwrap_or_else(|| panic!("missing {label}"))
+    };
+    let chord = button("Chord");
+    let notes = button("Notes");
+    assert!(chord.x1 <= notes.x0 || chord.y1 <= notes.y0);
+    editor.click(egui::pos2(
+        ((chord.x0 + chord.x1) / 2.) as f32,
+        ((chord.y0 + chord.y1) / 2.) as f32,
+    ));
+    let (_, frame) = editor.frame(vec![]);
+    assert!(
+        frame
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="Major"))
+    );
+}
+
+/// Press at `from_tick`, move to the middle, then move to `to_tick` and
+/// release in the same frame, as a quick flick does.
+fn flick(app: &mut DawApp, ctx: &egui::Context, track: u64, clip: u64, from: f32, to: f32) {
+    // The Kick row in the drum view; a row near the top in the piano view.
+    let at = |app: &DawApp, tick: f32| {
+        let mut pos = kick_pos(app, tick);
+        if app.piano_roll.pitch_view_mode == PitchViewMode::Piano {
+            let (rect, _) = app.piano_roll.last_viewport.unwrap();
+            pos.y = rect.top() + 3.5 * app.piano_roll.row_height;
+        }
+        pos
+    };
+    let start = at(app, from);
+    let mid = at(app, (from + to) / 2.0);
+    let end = at(app, to);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    drum_frame(
+        app,
+        ctx,
+        track,
+        clip,
+        vec![egui::Event::PointerMoved(start)],
+    );
+    drum_frame(app, ctx, track, clip, vec![button(start, true)]);
+    drum_frame(app, ctx, track, clip, vec![egui::Event::PointerMoved(mid)]);
+    let out = drum_frame(
+        app,
+        ctx,
+        track,
+        clip,
+        vec![egui::Event::PointerMoved(end), button(end, false)],
+    );
+    assert!(!out.gesture_active, "the drag ends on release");
+    assert!(matches!(app.piano_roll.drag, PianoDrag::None));
+}
+
+#[test]
+fn drawing_a_note_keeps_the_length_from_the_release_frame() {
+    let (mut app, ctx, track, clip) = drum_paint_app();
+    app.piano_roll.pitch_view_mode = PitchViewMode::Piano;
+    for _ in 0..2 {
+        drum_frame(&mut app, &ctx, track, clip, vec![]);
+    }
+    flick(&mut app, &ctx, track, clip, 480.0, 1_440.0);
+    let notes = clip_notes(&app, track, clip);
+    assert_eq!(notes.len(), 1);
+    assert_eq!(
+        (notes[0].start_tick, notes[0].duration_ticks),
+        (480, 960),
+        "the length follows the pointer where the button came up"
+    );
+    app.perform_undo(1.0);
+    assert!(clip_notes(&app, track, clip).is_empty());
+}
+
+#[test]
+fn drum_paint_reaches_the_cell_under_the_release() {
+    let (mut app, ctx, track, clip) = drum_paint_app();
+    for _ in 0..2 {
+        drum_frame(&mut app, &ctx, track, clip, vec![]);
+    }
+    flick(&mut app, &ctx, track, clip, 480.0, 1_440.0);
+    let starts: Vec<u64> = clip_notes(&app, track, clip)
+        .iter()
+        .map(|note| note.start_tick)
+        .collect();
+    assert_eq!(starts, vec![480, 720, 960, 1_200, 1_440]);
+    app.perform_undo(1.0);
+    assert!(clip_notes(&app, track, clip).is_empty(), "one undo step");
+}
+
+#[test]
+fn arrow_moves_keep_group_spacing_and_carry_per_key_pressure() {
+    for (key, starts) in [
+        (egui::Key::ArrowLeft, [60, 180]),
+        (egui::Key::ArrowRight, [3500, 3620]),
+        (egui::Key::ArrowUp, [60, 180]),
+    ] {
+        let mut editor = Editor::new();
+        editor.frame(vec![]);
+        for start in starts {
+            let id = editor
+                .project
+                .add_note(editor.track, editor.clip, 60, 100, start, 120)
+                .unwrap();
+            editor.view.selected_notes.push(id);
+        }
+        editor
+            .project
+            .add_control_point(
+                editor.track,
+                editor.clip,
+                daw_core::MidiControlKind::PolyPressure(60),
+                starts[0] + 10,
+                95,
+            )
+            .unwrap();
+        let events = [true, false].map(|pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let out = editor.frame(events.to_vec()).0;
+        let c = editor.project.clip(editor.track, editor.clip).unwrap();
+        assert!(out.sequence_dirty);
+        assert_eq!(c.notes[1].start_tick - c.notes[0].start_tick, 120);
+        let pitch = if key == egui::Key::ArrowUp { 61 } else { 60 };
+        assert_eq!(c.notes[0].pitch, pitch);
+        assert_eq!(
+            c.control_events[0].kind,
+            MidiControlKind::PolyPressure(pitch)
+        );
+        assert_eq!(c.control_events[0].tick, c.notes[0].start_tick + 10);
+    }
+}
+
+#[test]
+fn drawing_follows_the_selected_note_only_when_requested_or_in_mpe() {
+    for (follow, members, expected) in [(false, 0, None), (true, 0, Some(4)), (false, 8, Some(4))] {
+        let mut editor = Editor::new();
+        editor.project.tracks[0].patch.mpe.members = members;
+        editor.view.tool = NoteTool::Draw;
+        editor.view.follow_note_channel = follow;
+        let id = editor
+            .project
+            .add_note_with_channel(editor.track, editor.clip, 60, 90, 0, 240, Some(4))
+            .unwrap();
+        editor.frame(vec![]);
+        editor.view.selected_notes = vec![id];
+        let (rect, offset) = editor.view.last_viewport.unwrap();
+        let pos = egui::pos2(
+            rect.left() - offset.x + editor.view.pixels_per_beat * 2.0,
+            rect.center().y,
+        );
+        let out = editor.click(pos);
+        assert!(out.sequence_dirty);
+        let notes = &editor.project.tracks[0].clips[0].notes;
+        assert_eq!(notes.len(), 2);
+        assert_eq!(
+            notes[1].channel, expected,
+            "follow={follow} members={members}"
+        );
+    }
+}
+
+#[test]
+fn drum_paint_keeps_the_selected_channel_for_the_whole_drag() {
+    let (mut app, ctx, track, clip) = drum_paint_app();
+    let id = app
+        .project
+        .add_note_with_channel(track, clip, 36, 80, 0, 120, Some(9))
+        .unwrap();
+    app.piano_roll.follow_note_channel = true;
+    drum_frame(&mut app, &ctx, track, clip, vec![]);
+    drum_frame(&mut app, &ctx, track, clip, vec![]);
+    app.piano_roll.selected_notes = vec![id];
+    paint_drag(&mut app, &ctx, track, clip, 480.0, 1_440.0);
+    let notes = clip_notes(&app, track, clip);
+    assert_eq!(notes.len(), 6);
+    assert!(notes.iter().all(|note| note.channel == Some(9)));
+}
+
+#[test]
+fn edit_double_click_uses_the_mpe_channel_selected_before_the_first_click() {
+    let mut editor = Editor::new();
+    editor.project.tracks[0].patch.mpe.members = 8;
+    let id = editor
+        .project
+        .add_note_with_channel(editor.track, editor.clip, 60, 90, 0, 240, Some(3))
+        .unwrap();
+    editor.frame(vec![]);
+    editor.view.selected_notes = vec![id];
+    let (rect, offset) = editor.view.last_viewport.unwrap();
+    let pos = egui::pos2(
+        rect.left() - offset.x + editor.view.pixels_per_beat * 2.0,
+        rect.center().y,
+    );
+    editor.double_click(pos);
+    assert_eq!(editor.project.tracks[0].clips[0].notes[1].channel, Some(3));
+}
+
+#[test]
+fn imported_kit_opens_with_drum_rows_and_keeps_its_patch_when_available() {
+    // Channel 10, kit 8, kick drum held for 480 ticks.
+    let bytes = b"MThd\0\0\0\x06\0\0\0\x01\x03\xc0MTrk\0\0\0\x0c\
+        \0\xc9\x08\0\x99\x24\x60\x83\x60\xff\x2f\0";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kit.mid");
+    std::fs::write(&path, bytes).unwrap();
+    let mut app = DawApp::new();
+    let count = app.project.tracks.len();
+    app.import_midi(&path, 0.);
+    assert_eq!(app.project.tracks.len(), count + 1);
+    let track = &app.project.tracks[count];
+    let config = track.clap_instrument.as_ref().expect("percussion player");
+    if config.plugin_id == daw_plugins::GM_PLAYER_ID {
+        let (program, drums, ..) = daw_plugins::gm_state_params(&config.state_blob);
+        assert!(drums);
+        assert_eq!(program, 8);
+    } else {
+        assert_eq!(config.plugin_id, "org.overdaw.drums");
+    }
+    let mut editor = Editor::new();
+    editor.track = track.id;
+    editor.clip = track.clips[0].id;
+    editor.project = app.project.clone();
+    editor.frame(vec![]);
+    assert_eq!(editor.view.pitch_view_mode, PitchViewMode::DrumKit);
+}
+
+#[test]
+fn insert_chord_menu_follows_the_selected_channel() {
+    let mut editor = Editor::new();
+    editor.view.follow_note_channel = true;
+    let id = editor
+        .project
+        .add_note_with_channel(editor.track, editor.clip, 72, 90, 2000, 240, Some(6))
+        .unwrap();
+    let (_, frame) = editor.frame(vec![]);
+    editor.view.selected_notes = vec![id];
+    let nodes = frame.platform_output.accesskit_update.unwrap().nodes;
+    let r = nodes
+        .iter()
+        .find_map(|(_, n)| {
+            n.label().filter(|name| *name == "Chord")?;
+            n.bounds()
+        })
+        .unwrap();
+    editor.click(egui::pos2(
+        ((r.x0 + r.x1) * 0.5) as f32,
+        ((r.y0 + r.y1) * 0.5) as f32,
+    ));
+    let (_, frame) = editor.frame(vec![]);
+    let pos = frame
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Major" => {
+                Some(t.pos + t.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+        .unwrap();
+    editor.click(pos);
+    let notes = &editor.project.tracks[0].clips[0].notes;
+    assert_eq!(notes.len(), 4);
+    assert!(notes.iter().all(|note| note.channel == Some(6)));
 }

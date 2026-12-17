@@ -123,7 +123,7 @@ pub fn process_audio_window(
     }
 
     let mut peaks = compute_waveform_peaks(&left, &right);
-    // The waveform helper sums stereo samples in f32, which can overflow on hot PCM.
+    // Hot PCM can hold infinities; keep every peak finite for drawing.
     for (minimum, maximum) in &mut peaks {
         *minimum = minimum.clamp(f32::MIN, f32::MAX);
         *maximum = maximum.clamp(f32::MIN, f32::MAX);
@@ -834,8 +834,8 @@ mod tests {
                 (0.0, 0.0),
                 (0.0, 0.0),
                 (0.0, 0.0),
-                (-0.625, -0.625),
-                (0.625, 0.625)
+                (-1.0, -0.25),
+                (0.5, 0.75)
             ]
         );
     }
@@ -876,7 +876,7 @@ mod tests {
         let output = process_audio_window(&source, 0, 1, 1, AudioEdit::default()).unwrap();
         assert_eq!(output.left_slice(), source.left_slice());
         assert_eq!(output.right_slice(), source.right_slice());
-        assert_eq!(output.peaks, [(f32::MAX, f32::MAX)]);
+        assert_eq!(output.peaks, [(f32::MAX / 2.0, f32::MAX)]);
     }
 
     #[test]

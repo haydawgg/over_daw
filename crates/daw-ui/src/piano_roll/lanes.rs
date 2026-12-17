@@ -1,6 +1,27 @@
 use super::*;
 
 impl PianoRollView {
+    /// Shift completes a partial row, or removes the row if it is already
+    /// fully selected. Rebuild in clip order, without duplicate or stale IDs.
+    fn select_pitch_row(&mut self, notes: &[MidiNote], pitch: u8, toggle: bool) {
+        let selected: std::collections::HashSet<_> = self.selected_notes.iter().copied().collect();
+        let include_row = !toggle
+            || notes
+                .iter()
+                .any(|n| n.pitch == pitch && !selected.contains(&n.id));
+        self.selected_notes = notes
+            .iter()
+            .filter(|n| {
+                if n.pitch == pitch {
+                    include_row
+                } else {
+                    toggle && selected.contains(&n.id)
+                }
+            })
+            .map(|n| n.id)
+            .collect();
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn paint_and_handle_pitch_gutter(
         &mut self,
@@ -11,16 +32,74 @@ impl PianoRollView {
         gutter_resp: &egui::Response,
         scroll_y: f32,
         drum_names: &[String],
+        notes: &[MidiNote],
         out: &mut PianoRollOutput,
     ) {
         let gp = ui.painter_at(gutter_rect);
-        gp.rect_filled(gutter_rect, 0.0, egui::Color32::from_rgb(24, 28, 36));
+        gp.rect_filled(gutter_rect, 0.0, theme::palette::SUNKEN);
 
         let grid_top = gutter_rect.top() - scroll_y;
 
-        let pointer_down = gutter_resp.is_pointer_button_down_on()
-            || (gutter_resp.dragged() && ui.input(|i| i.pointer.primary_down()));
-        if pointer_down && let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+        // Unlike audition glissandos, row picks must not clamp a click on
+        // blank space below a folded keyboard to its last pitch.
+        let pitch_at = |pos: egui::Pos2| {
+            let row = ((pos.y - grid_top) / self.row_height) as usize;
+            self.visible_pitches.get(row).copied()
+        };
+        if let Some(pitch) = gutter_resp.hover_pos().and_then(pitch_at) {
+            let hint = if ui.ctx().os().is_mac() {
+                "Click to audition · ⌘+click to select the row · Shift+⌘+click to toggle it"
+            } else {
+                "Click to audition · Ctrl+click to select the row · Ctrl+Shift+click to toggle it"
+            };
+            self.hover_hint = Some(hint);
+            gutter_resp.clone().on_hover_ui_at_pointer(|ui| {
+                let count = notes.iter().filter(|n| n.pitch == pitch).count();
+                ui.strong(format!(
+                    "{} · {} in clip",
+                    pitch_name_for_scale(pitch, self.scale),
+                    clipboard::count_label(count, "note")
+                ));
+                ui.label(hint);
+            });
+        }
+
+        // Read modifiers from the press itself, even if button-up arrived
+        // in the same frame. Never turn a held row selection into an audition.
+        let press = if gutter_resp.is_pointer_button_down_on() || gutter_resp.clicked() {
+            ui.input(|i| {
+                i.events.iter().find_map(|event| match event {
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers,
+                    } if gutter_rect.contains(*pos) => Some((*pos, *modifiers)),
+                    _ => None,
+                })
+            })
+        } else {
+            None
+        };
+        if let Some((pos, modifiers)) = press
+            && modifiers.command
+            && !modifiers.alt
+        {
+            if let Some(pitch) = pitch_at(pos) {
+                focus_piano_roll(ui, editor_focus);
+                self.flush_pending_click_audition(out);
+                self.select_pitch_row(notes, pitch, modifiers.shift);
+                out.status = Some(format!(
+                    "{} selected",
+                    clipboard::count_label(self.selected_notes.len(), "note")
+                ));
+                ui.ctx().request_repaint();
+            }
+        } else if (press.is_some() || matches!(self.drag, PianoDrag::AuditioningKey { .. }))
+            && (gutter_resp.is_pointer_button_down_on() || gutter_resp.dragged())
+            && ui.input(|i| i.pointer.primary_down())
+            && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+        {
             focus_piano_roll(ui, editor_focus);
             self.flush_pending_click_audition(out);
             let pitch = y_to_pitch(grid_top, pos.y, self.row_height, &self.visible_pitches);
@@ -69,13 +148,13 @@ impl PianoRollView {
             let mut fill = if is_active {
                 theme::role::ACCENT
             } else if self.pitch_view_mode == PitchViewMode::DrumKit {
-                egui::Color32::from_rgb(32, 38, 48)
+                theme::keys::DRUM
             } else if is_black {
-                egui::Color32::from_rgb(26, 31, 40)
+                theme::keys::BLACK
             } else if self.pitch_view_mode == PitchViewMode::Piano {
-                egui::Color32::from_rgb(214, 220, 230)
+                theme::keys::WHITE
             } else {
-                egui::Color32::from_rgb(203, 210, 222)
+                theme::keys::WHITE_ALT
             };
             if !is_active {
                 let flash = self
@@ -92,8 +171,8 @@ impl PianoRollView {
                 // A real keyboard: a white key bed with short black keys laid over
                 // it, dividers between adjacent white keys, and the white key
                 // continuing to the right of each black key.
-                let white = egui::Color32::from_rgb(214, 220, 230);
-                let divider = egui::Stroke::new(1.0, egui::Color32::from_rgb(120, 128, 142));
+                let white = theme::keys::WHITE;
+                let divider = egui::Stroke::new(1.0, theme::keys::DIVIDER);
                 if is_black {
                     gp.rect_filled(key_rect, 0.0, white);
                     let black_right = key_rect.left() + key_rect.width() * 0.62;
@@ -117,7 +196,7 @@ impl PianoRollView {
                                 egui::pos2(black.left(), black.top() + 1.0),
                                 egui::pos2(black.right() - 2.0, black.top() + 1.0),
                             ],
-                            egui::Stroke::new(1.0, egui::Color32::from_rgb(58, 66, 80)),
+                            egui::Stroke::new(1.0, theme::keys::BLACK_TOP),
                         );
                     }
                     gp.line_segment(
@@ -164,9 +243,9 @@ impl PianoRollView {
                     label,
                     egui::FontId::proportional(11.0),
                     if is_active {
-                        egui::Color32::WHITE
+                        theme::palette::HIGHLIGHT
                     } else {
-                        egui::Color32::from_rgb(203, 210, 222)
+                        theme::keys::WHITE_ALT
                     },
                 );
             }
@@ -176,7 +255,7 @@ impl PianoRollView {
                         egui::pos2(key_rect.left(), key_rect.bottom()),
                         egui::pos2(key_rect.right(), key_rect.bottom()),
                     ],
-                    egui::Stroke::new(0.6, egui::Color32::from_rgb(66, 74, 88)),
+                    egui::Stroke::new(0.6, theme::keys::ROW_EDGE),
                 );
             }
             if let Some((root, kind)) = self.scale
@@ -200,7 +279,7 @@ impl PianoRollView {
                     egui::pos2(key_rect.left() + width * 0.5, key_rect.center().y),
                     if is_root { 2.2 } else { 1.4 },
                     if is_root {
-                        egui::Color32::WHITE
+                        theme::palette::HIGHLIGHT
                     } else {
                         theme::palette::BG0
                     },
@@ -255,11 +334,11 @@ impl PianoRollView {
         out: &mut PianoRollOutput,
     ) {
         let vp = ui.painter_at(vel_rect);
-        vp.rect_filled(vel_rect, 2.0, egui::Color32::from_rgb(18, 22, 28));
+        vp.rect_filled(vel_rect, 2.0, theme::palette::WELL);
         vp.rect_stroke(
             vel_rect,
             2.0,
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(42, 48, 60)),
+            egui::Stroke::new(1.0, theme::palette::LINE),
             egui::StrokeKind::Inside,
         );
 
@@ -301,7 +380,8 @@ impl PianoRollView {
         }
         let pure_vel_click = vel_resp.clicked() && !self.handled_vel_press_as_drag;
         if (pure_vel_click
-            || (vel_resp.dragged() && matches!(self.drag, PianoDrag::EditingVelocity)))
+            || ((vel_resp.dragged() || vel_resp.drag_stopped())
+                && matches!(self.drag, PianoDrag::EditingVelocity)))
             && let Some(pos) = vel_resp.interact_pointer_pos()
         {
             focus_piano_roll(ui, editor_focus);
@@ -367,9 +447,9 @@ impl PianoRollView {
                 let selected = self.selected_notes.contains(&note.id);
                 let out_of_bounds = note.start_tick >= clip_length_ticks;
                 let color = if out_of_bounds {
-                    egui::Color32::from_rgb(80, 86, 96)
+                    theme::palette::DISABLED
                 } else if selected {
-                    accent.lerp_to_gamma(egui::Color32::WHITE, 0.55)
+                    accent.lerp_to_gamma(theme::palette::HIGHLIGHT, 0.55)
                 } else {
                     accent
                 };
@@ -382,9 +462,12 @@ impl PianoRollView {
             }
         }
         if let PianoDrag::VelocityLine { from, to } = self.drag {
-            vp.line_segment([from, to], egui::Stroke::new(2.0, egui::Color32::WHITE));
+            vp.line_segment(
+                [from, to],
+                egui::Stroke::new(2.0, theme::palette::HIGHLIGHT),
+            );
             for point in [from, to] {
-                vp.circle_filled(point, 3.0, egui::Color32::WHITE);
+                vp.circle_filled(point, 3.0, theme::palette::HIGHLIGHT);
             }
         }
     }
@@ -411,17 +494,11 @@ impl PianoRollView {
         let Some(mut kind) = lane.kind() else {
             return;
         };
-        let isolate = self.follow_note_channel
-            || lane == ControllerLane::KeyPressure
-            || project
-                .track(track_id)
-                .is_some_and(|t| t.patch.mpe.members > 0);
+        let isolate =
+            self.follows_channel(project, track_id) || lane == ControllerLane::KeyPressure;
         let mut channel = None;
         if isolate {
-            let note = project
-                .clip(track_id, clip_id)
-                .and_then(|c| c.notes.iter().find(|n| self.selected_notes.contains(&n.id)));
-            let Some(note) = note else {
+            let Some(note) = self.expression_note(project, track_id, clip_id) else {
                 ui.painter_at(lane_rect).text(
                     lane_rect.center(),
                     egui::Align2::CENTER_CENTER,
@@ -437,11 +514,11 @@ impl PianoRollView {
             }
         }
         let vp = ui.painter_at(lane_rect);
-        vp.rect_filled(lane_rect, 2.0, egui::Color32::from_rgb(18, 22, 28));
+        vp.rect_filled(lane_rect, 2.0, theme::palette::WELL);
         vp.rect_stroke(
             lane_rect,
             2.0,
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(42, 48, 60)),
+            egui::Stroke::new(1.0, theme::palette::LINE),
             egui::StrokeKind::Inside,
         );
 
@@ -523,9 +600,12 @@ impl PianoRollView {
             }
             if ui.input(|i| i.pointer.primary_down()) {
                 // Live preview of the ramp being drawn.
-                vp.line_segment([*from, *to], egui::Stroke::new(2.0, egui::Color32::WHITE));
+                vp.line_segment(
+                    [*from, *to],
+                    egui::Stroke::new(2.0, theme::palette::HIGHLIGHT),
+                );
                 for point in [*from, *to] {
-                    vp.circle_filled(point, 3.0, egui::Color32::WHITE);
+                    vp.circle_filled(point, 3.0, theme::palette::HIGHLIGHT);
                 }
             }
             if !ui.input(|i| i.pointer.primary_down()) {
@@ -604,7 +684,7 @@ impl PianoRollView {
             out.discrete_edited = true;
         }
         if matches!(self.drag, PianoDrag::EditingController { .. })
-            && lane_resp.dragged()
+            && (lane_resp.dragged() || lane_resp.drag_stopped())
             && let Some(pos) = lane_resp.interact_pointer_pos()
             && let PianoDrag::EditingController { point_id } = self.drag
             && project.move_control_point(track_id, clip_id, point_id, tick_at(pos), value_at(pos))
@@ -624,7 +704,7 @@ impl PianoRollView {
                     egui::pos2(lane_rect.left(), center_y),
                     egui::pos2(lane_rect.right(), center_y),
                 ],
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(64, 72, 86)),
+                egui::Stroke::new(1.0, theme::palette::LINE_SOFT),
             );
         }
         if let Some(clip) = project.clip(track_id, clip_id) {
@@ -679,7 +759,7 @@ impl PianoRollView {
                     PianoDrag::EditingController { point_id } if point_id == point.id
                 );
                 let color = if grabbed {
-                    accent.lerp_to_gamma(egui::Color32::WHITE, 0.55)
+                    accent.lerp_to_gamma(theme::palette::HIGHLIGHT, 0.55)
                 } else {
                     accent
                 };

@@ -12,7 +12,8 @@
 //! [`recover_orphans`]). The in-memory take and its commit path are
 //! unchanged.
 
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::borrow::Cow;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
@@ -118,6 +119,22 @@ pub(crate) fn journal_parts_for(first: &Path) -> Vec<PathBuf> {
     parts
 }
 
+/// Marks the writer failed: it writes nothing more and salvages instead.
+fn fail(shared: &Shared) {
+    shared
+        .failed
+        .store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Keeps samples the writer could not put in the file, for the owner.
+fn salvage(shared: &Shared, samples: &[f32]) {
+    shared
+        .salvage
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .extend_from_slice(samples);
+}
+
 /// State shared between a journal and its writer thread.
 #[derive(Default)]
 struct Shared {
@@ -137,6 +154,17 @@ struct Shared {
     /// the finished journal so a part rolled after a timeout detach stays
     /// locked against another session's recovery until the owner lets go.
     leases: Arc<std::sync::Mutex<Vec<Arc<JournalLease>>>>,
+    /// The writer hit an I/O failure and stopped writing. From then on the
+    /// file holds exactly `patched` samples and every later sample is kept
+    /// in `salvage`, so the owner can take the take back into memory.
+    failed: std::sync::atomic::AtomicBool,
+    /// Samples the writer received but could not make part of the file
+    /// (the failed append and every append after it), in order.
+    salvage: std::sync::Mutex<Vec<f32>>,
+    /// Test fault injection: when non-zero, a write fails once `written`
+    /// reaches this value minus one.
+    #[cfg(test)]
+    fail_at: AtomicU64,
 }
 
 /// The on-disk WAV left by [`TakeJournal::finish_keep`]. `error` is set when
@@ -151,16 +179,76 @@ pub(crate) struct FinishedJournal {
     pub(crate) durable_samples: u64,
     /// Every captured sample is covered by a flushed header and file sync.
     pub(crate) complete: bool,
+    /// After a writer I/O failure: the journal file holds exactly this many
+    /// leading samples and the caller's tail holds every sample after them,
+    /// so the whole take can still be rebuilt. `None` otherwise.
+    pub(crate) file_prefix_samples: Option<u64>,
     pub(crate) error: Option<String>,
     /// Leases for every part (shared with the writer): dropping this
     /// finished journal is what unlocks the parts for recovery.
     _leases: Arc<std::sync::Mutex<Vec<Arc<JournalLease>>>>,
+    // A timeout or unavailable finalizer must not join on the UI thread.
+    // Keep the writer's final part list and any I/O salvage until retry.
+    deferred: Option<(Arc<Shared>, Option<std::thread::JoinHandle<()>>)>,
 }
 
 impl FinishedJournal {
+    /// Before checking destination collisions, learn about parts rolled
+    /// after parking. Never read an unsealed part or wait for a stalled disk.
+    pub(crate) fn poll_sealed(&mut self) -> bool {
+        let Some((shared, writer)) = &self.deferred else {
+            return true;
+        };
+        if writer.as_ref().is_some_and(|writer| !writer.is_finished()) {
+            return false;
+        }
+        self.parts = shared
+            .parts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        true
+    }
+
+    /// The three regions are disjoint: patched WAV, failed writer queue,
+    /// then UI backlog. Borrow them so a failed retry consumes nothing.
+    pub(crate) fn restore_parked(&mut self, tail: &[f32], expected: usize) -> Option<Vec<f32>> {
+        if !self.poll_sealed() {
+            return None;
+        }
+        let (prefix, salvage) = match &self.deferred {
+            Some((shared, _)) => (
+                usize::try_from(shared.patched.load(Ordering::Acquire)).ok()?,
+                Some(
+                    shared
+                        .salvage
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                ),
+            ),
+            None => (usize::try_from(self.file_prefix_samples?).ok()?, None),
+        };
+        let salvage = salvage.as_deref().map_or(&[][..], Vec::as_slice);
+        if prefix.checked_add(salvage.len())?.checked_add(tail.len())? != expected {
+            return None;
+        }
+        let mut samples = read_journal_prefix(&self.parts, prefix).ok()?;
+        samples.extend_from_slice(salvage);
+        samples.extend_from_slice(tail);
+        Some(samples)
+    }
+
     /// Only after permanent publication or explicit discard. If removal
     /// fails, the journal stays available to recovery.
-    pub(crate) fn remove(self) {
+    pub(crate) fn remove(mut self) {
+        if let Some((shared, _)) = &self.deferred {
+            shared.close.store(CLOSE_DELETE, Ordering::Release);
+            self.parts = shared
+                .parts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+        }
         for part in &self.parts {
             let _ = std::fs::remove_file(part);
         }
@@ -174,11 +262,12 @@ impl FinishedJournal {
 /// journal *before* the completion reaches the UI and deleted only after
 /// the project (or a recovery snapshot) referencing the published WAV is
 /// persisted. A crash in between leaves the manifest behind so startup
-/// recovery can move the published file — with its placement metadata —
+/// recovery can copy the published file — with its placement metadata —
 /// to Recovered Takes instead of stranding it unreferenced.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RecordingManifest {
-    /// The published take WAV in the project Recordings folder.
+    /// The completed WAV: the sealed journal during single-part publication,
+    /// then the published file in the project Recordings folder.
     pub published_path: PathBuf,
     pub track_id: u64,
     pub start_tick: u64,
@@ -254,6 +343,9 @@ pub(crate) struct TakeJournal {
     captured: usize,
     /// The writer thread is gone (I/O failure or panic): stop sending.
     dead: bool,
+    /// The writer's salvage was taken back into the owner's tail: the file
+    /// holds the first `sent` samples and the tail holds the rest.
+    reclaimed: bool,
     /// Test-shim state for the whole-take `sync` API (see its docs).
     #[cfg(test)]
     test_pending: Vec<f32>,
@@ -416,6 +508,7 @@ impl TakeJournal {
                             if wav.is_some()
                                 && let Err(err) = sync_journal_file(&file, &writer_path, &shared)
                             {
+                                fail(&shared);
                                 let _ =
                                     err_tx.send(format!("recording journal sync failed: {err}"));
                                 wav = None;
@@ -431,8 +524,21 @@ impl TakeJournal {
                     }
                     if let Some(writer) = &mut wav {
                         let mut failure: Option<String> = None;
+                        // Until this append's header patch succeeds, none of
+                        // it is part of the readable file.
+                        let mut flushed = false;
                         let mut written = 0;
                         for sample in &samples {
+                            #[cfg(test)]
+                            {
+                                let at = shared.fail_at.load(Ordering::Relaxed);
+                                if at != 0
+                                    && shared.written.load(Ordering::Relaxed) + written + 1 >= at
+                                {
+                                    failure = Some("injected write failure".to_owned());
+                                    break;
+                                }
+                            }
                             if let Err(err) = writer.write_sample(*sample) {
                                 failure = Some(err.to_string());
                                 break;
@@ -445,10 +551,13 @@ impl TakeJournal {
                             // Patch the header on every append: it bounds
                             // crash loss to the append in flight.
                             match writer.flush() {
-                                Ok(()) => shared.patched.store(
-                                    shared.written.load(Ordering::Acquire),
-                                    Ordering::Release,
-                                ),
+                                Ok(()) => {
+                                    shared.patched.store(
+                                        shared.written.load(Ordering::Acquire),
+                                        Ordering::Release,
+                                    );
+                                    flushed = true;
+                                }
                                 Err(err) => failure = Some(err.to_string()),
                             }
                         }
@@ -459,16 +568,25 @@ impl TakeJournal {
                             next_sync = Instant::now() + SYNC_INTERVAL;
                         }
                         if let Some(message) = failure {
-                            // Disk full / I/O error: stop journaling but
-                            // keep what was written; surface it.
+                            // Disk full / I/O error: stop journaling. The
+                            // file keeps its patched prefix; this append
+                            // (unless its patch landed) and every later one
+                            // go to `salvage` so the owner keeps them.
+                            if !flushed {
+                                salvage(&shared, &samples);
+                            }
+                            fail(&shared);
                             let _ = err_tx.send(format!("recording journal stopped: {message}"));
                             wav = None;
                         }
+                    } else if shared.failed.load(Ordering::Acquire) {
+                        salvage(&shared, &samples);
                     }
                     // Roll to a new part before this one approaches the
                     // RIFF size limit; the take continues seamlessly.
                     if wav.is_some() && part_samples / 2 >= JOURNAL_PART_MAX_FRAMES {
                         if let Err(err) = sync_journal_file(&file, &writer_path, &shared) {
+                            fail(&shared);
                             let _ = err_tx.send(format!("recording journal sync failed: {err}"));
                             wav = None;
                         } else if let Some(finished) = wav.take() {
@@ -521,6 +639,7 @@ impl TakeJournal {
                                     writer_path = next_path;
                                 }
                                 Err(err) => {
+                                    fail(&shared);
                                     let _ =
                                         err_tx.send(format!("recording journal stopped: {err}"));
                                     wav = None;
@@ -573,6 +692,7 @@ impl TakeJournal {
             sent: 0,
             captured: 0,
             dead: false,
+            reclaimed: false,
             #[cfg(test)]
             test_pending: Vec::new(),
             #[cfg(test)]
@@ -588,7 +708,14 @@ impl TakeJournal {
     /// away, so the caller can stop claiming the take is protected.
     pub(crate) fn append_pending(&mut self, pending: &mut Vec<f32>) -> Option<String> {
         use std::sync::atomic::Ordering;
+        if self.shared.failed.load(Ordering::Acquire) {
+            // The writer stopped on an I/O error: send nothing more, and
+            // take its salvage back once every queued append reached it.
+            self.dead = true;
+            self.reclaim(pending);
+        }
         if self.dead {
+            self.captured = self.sent + pending.len();
             return None;
         }
         let tx = self.tx.as_ref()?;
@@ -616,6 +743,30 @@ impl TakeJournal {
         None
     }
 
+    /// After a writer I/O failure, moves the samples it could not write back
+    /// in front of the owner's tail, once nothing is still queued (so the
+    /// salvage is complete and precedes `pending`). Afterwards the file
+    /// holds exactly the first `sent` samples and `pending` the rest.
+    fn reclaim(&mut self, pending: &mut Vec<f32>) {
+        if self.reclaimed
+            || !self.shared.failed.load(Ordering::Acquire)
+            || self.shared.in_flight.load(Ordering::Acquire) != 0
+        {
+            return;
+        }
+        let salvage = std::mem::take(
+            &mut *self
+                .shared
+                .salvage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        pending.splice(0..0, salvage);
+        self.sent = self.shared.patched.load(Ordering::Acquire) as usize;
+        self.reclaimed = true;
+        self.captured = self.sent + pending.len();
+    }
+
     /// Test shim keeping the old whole-take `sync(&samples)` semantics:
     /// feeds the not-yet-seen tail of `samples` through
     /// [`Self::append_pending`], retaining any backpressured remainder.
@@ -628,6 +779,13 @@ impl TakeJournal {
         let result = self.append_pending(&mut pending);
         self.test_pending = pending;
         result
+    }
+
+    /// Test fault injection: the writer fails once `samples` interleaved
+    /// samples would have been written.
+    #[cfg(test)]
+    pub(crate) fn fail_writes_at(&self, samples: u64) {
+        self.shared.fail_at.store(samples + 1, Ordering::Relaxed);
     }
 
     /// Interleaved samples the queue has accepted so far.
@@ -711,6 +869,11 @@ impl TakeJournal {
     ) -> FinishedJournal {
         use std::sync::atomic::Ordering;
         self.captured = self.captured.max(self.sent + pending.len());
+        if self.shared.failed.load(Ordering::Acquire) {
+            // Nothing more goes to a writer that stopped on an I/O error;
+            // its salvage is taken back once it has drained (below).
+            self.dead = true;
+        }
         let mut error = self.err_rx.try_recv().ok();
         if self.dead {
             error.get_or_insert_with(|| {
@@ -787,14 +950,15 @@ impl TakeJournal {
                  the take was parked and the writer was detached"
                     .to_owned()
             });
-            // Detach: the writer keeps finishing the journal (CLOSE_KEEP)
-            // in the background; dropping the handle never blocks.
-            drop(self.writer.take());
+            // The writer finishes in the background; retry checks the handle
+            // without joining, so a stalled writer never blocks the UI.
             return FinishedJournal {
+                deferred: Some((Arc::clone(&self.shared), self.writer.take())),
                 path: self.path.clone(),
                 parts: self.parts_snapshot(),
                 durable_samples: self.shared.durable.load(Ordering::Acquire),
                 complete: false,
+                file_prefix_samples: None,
                 error,
                 _leases: Arc::clone(&self.shared.leases),
             };
@@ -815,12 +979,13 @@ impl TakeJournal {
                      the take was parked and the writer was detached"
                         .to_owned()
                 });
-                drop(writer);
                 return FinishedJournal {
+                    deferred: Some((Arc::clone(&self.shared), Some(writer))),
                     path: self.path.clone(),
                     parts: self.parts_snapshot(),
                     durable_samples: self.shared.durable.load(Ordering::Acquire),
                     complete: false,
+                    file_prefix_samples: None,
                     error,
                     _leases: Arc::clone(&self.shared.leases),
                 };
@@ -829,6 +994,9 @@ impl TakeJournal {
                 error.get_or_insert_with(|| "recording journal writer panicked".to_owned());
             }
         }
+        // The writer has finished, so nothing is queued: a failed writer's
+        // salvage is complete and goes back in front of the tail.
+        self.reclaim(pending);
         // The writer reports the first I/O failure it hit (if any).
         if let Ok(message) = self.err_rx.try_recv() {
             error.get_or_insert(message);
@@ -842,22 +1010,25 @@ impl TakeJournal {
             parts: self.parts_snapshot(),
             durable_samples: self.shared.durable.load(Ordering::Acquire),
             complete,
+            file_prefix_samples: (!complete).then(|| self.shared.patched.load(Ordering::Acquire)),
+            deferred: None,
             error,
             _leases: Arc::clone(&self.shared.leases),
         }
     }
 
     /// Keeps the queue's recoverable prefix without waiting on the writer.
-    /// The caller retains the complete in-memory samples and the lease.
+    /// The caller retains the unsent tail; a later retry combines both.
     pub(crate) fn keep_queued(mut self) -> FinishedJournal {
         self.shared.close.store(CLOSE_KEEP, Ordering::Release);
         self.tx = None;
-        self.writer.take();
         FinishedJournal {
+            deferred: Some((Arc::clone(&self.shared), self.writer.take())),
             path: self.path.clone(),
             parts: self.parts_snapshot(),
             durable_samples: self.shared.durable.load(Ordering::Acquire),
             complete: false,
+            file_prefix_samples: None,
             error: self.err_rx.try_recv().ok(),
             _leases: Arc::clone(&self.shared.leases),
         }
@@ -909,6 +1080,61 @@ impl Drop for TakeJournal {
 /// `Ok(0)` means the file genuinely holds no audio. Any I/O or format
 /// problem is an `Err`: the caller must then leave the file alone rather
 /// than treat "could not read" as "empty" and delete a recording.
+/// Reads the first `samples` interleaved f32 samples of a journal spread
+/// over `parts`, trusting only each part's chunk layout, never its data
+/// length: after a writer I/O failure the last part's header can claim a
+/// length that ends mid-frame, while the prefix the writer patched is
+/// known exactly.
+pub(crate) fn read_journal_prefix(parts: &[PathBuf], samples: usize) -> std::io::Result<Vec<f32>> {
+    let invalid =
+        |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, what.to_owned());
+    let mut out = Vec::with_capacity(samples);
+    for part in parts {
+        if out.len() >= samples {
+            break;
+        }
+        let mut file = std::fs::File::open(part)?;
+        let file_len = file.metadata()?.len();
+        let mut riff = [0_u8; 12];
+        file.read_exact(&mut riff)?;
+        if &riff[..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
+            return Err(invalid("not a RIFF/WAVE file"));
+        }
+        let mut pos = 12_u64;
+        let data = loop {
+            if pos + 8 > file_len {
+                return Err(invalid("no data chunk"));
+            }
+            let mut header = [0_u8; 8];
+            file.seek(SeekFrom::Start(pos))?;
+            file.read_exact(&mut header)?;
+            if &header[..4] == b"data" {
+                break pos + 8;
+            }
+            let size = u64::from(u32::from_le_bytes(
+                header[4..8].try_into().expect("4 bytes"),
+            ));
+            pos += 8 + size + (size & 1);
+        };
+        let available = ((file_len - data) / 4) as usize;
+        let take = available.min(samples - out.len());
+        let mut bytes = vec![0_u8; take * 4];
+        file.seek(SeekFrom::Start(data))?;
+        file.read_exact(&mut bytes)?;
+        out.extend(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b)),
+        );
+    }
+    if out.len() < samples {
+        return Err(invalid("journal is shorter than its patched prefix"));
+    }
+    Ok(out)
+}
+
 fn repair_wav_header_from_file_len(path: &Path) -> std::io::Result<u64> {
     let invalid =
         |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, what.to_owned());
@@ -987,7 +1213,7 @@ fn repair_wav_header_from_file_len(path: &Path) -> std::io::Result<u64> {
 /// form remains for tests.
 #[cfg(test)]
 pub(crate) fn recover_orphans(journal: &Path, recovered: &Path) -> Vec<PathBuf> {
-    recover_orphans_inner(journal, recovered, &[])
+    recover_orphans_with_persisted(journal, recovered, &[])
 }
 
 /// Like [`recover_orphans`], but a manifest whose published WAV is already
@@ -1002,30 +1228,156 @@ pub(crate) fn recover_orphans_with_persisted(
     recovered: &Path,
     persisted: &[PathBuf],
 ) -> Vec<PathBuf> {
-    recover_orphans_inner(journal, recovered, persisted)
+    recover_orphans_inner(journal, recovered, persisted, stage_recovered_manifest)
 }
 
-fn recover_orphans_inner(journal: &Path, recovered: &Path, persisted: &[PathBuf]) -> Vec<PathBuf> {
+fn stage_recovered_manifest(
+    path: &Path,
+    bytes: &[u8],
+) -> io::Result<daw_core::file_io::AtomicFile> {
+    let mut file = daw_core::file_io::AtomicFile::create(path)?;
+    file.file_mut().write_all(bytes)?;
+    Ok(file)
+}
+
+/// Publish the audio and its placement together from the journal's point of
+/// view. Stage the small manifest before copying any audio. Publish the WAV
+/// first so a crash cannot leave a sidecar that a different WAV later inherits.
+/// A failed sidecar commit rolls back the new WAV; the caller keeps the source
+/// files and original placement unless both commits succeeded.
+fn recover_manifested_take(
+    journal_path: &Path,
+    manifest: &RecordingManifest,
+    manifest_bytes: &[u8],
+    recovered: &Path,
+    stage_manifest: &impl Fn(&Path, &[u8]) -> io::Result<daw_core::file_io::AtomicFile>,
+) -> io::Result<PathBuf> {
+    let source = &manifest.published_path;
+    let name = source
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "take has no file name"))?;
+    std::fs::create_dir_all(recovered)?;
+    let numbered = (2_u32..).map(|index| {
+        let mut stem = source.file_stem().unwrap_or(name).to_os_string();
+        stem.push(format!(" ({index})"));
+        if let Some(extension) = source.extension() {
+            stem.push(".");
+            stem.push(extension);
+        }
+        recovered.join(stem)
+    });
+    let mut races = 0;
+    for target in std::iter::once(recovered.join(name)).chain(numbered) {
+        let sidecar = manifest_path_for(&target);
+        if target.try_exists()? || sidecar.try_exists()? {
+            continue;
+        }
+        let bytes = if source == journal_path {
+            // A prepared take's journal name will be retired. Its sidecar
+            // must point to the recovered WAV rather than the old journal.
+            let mut placement = manifest.clone();
+            placement.published_path = target.clone();
+            Cow::Owned(serde_json::to_vec(&placement).map_err(io::Error::other)?)
+        } else {
+            Cow::Borrowed(manifest_bytes)
+        };
+        let placement = stage_manifest(&sidecar, &bytes)?;
+        let mut audio = daw_core::file_io::AtomicFile::create(&target)?;
+        io::copy(&mut std::fs::File::open(source)?, audio.file_mut())?;
+        let error = match audio.commit(false) {
+            Ok(()) => match placement.commit(false) {
+                Ok(()) => return Ok(target),
+                Err(err) => {
+                    // Only remove the WAV that this attempt published; a
+                    // pre-existing sidecar, including one that won a race,
+                    // never belongs to us.
+                    match std::fs::remove_file(&target) {
+                        Ok(()) => daw_core::file_io::sync_parent_dir(&target),
+                        Err(cleanup) if cleanup.kind() == io::ErrorKind::NotFound => {}
+                        Err(cleanup) => return Err(cleanup),
+                    }
+                    err
+                }
+            },
+            Err(err) => err,
+        };
+        races += 1;
+        if error.kind() != io::ErrorKind::AlreadyExists || races >= 16 {
+            return Err(error);
+        }
+    }
+    unreachable!("numbered recovery names cannot be exhausted")
+}
+
+fn has_recovery_manifest(path: &Path) -> bool {
+    // A directory can block initial publication without ever containing
+    // placement. A file with unreadable metadata must be retried instead.
+    let may_have_placement = |sidecar: &Path| match std::fs::metadata(sidecar) {
+        Ok(meta) => !meta.is_dir(),
+        Err(err) => err.kind() != io::ErrorKind::NotFound,
+    };
+    if may_have_placement(&manifest_path_for(path)) {
+        return true;
+    }
+    // For a rolled WAV, placement belongs to the first part. If recovery
+    // deferred that manifest, don't pull a later part out as unplaced audio.
+    let Some((stem, part)) = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.rsplit_once(".part"))
+    else {
+        return false;
+    };
+    if !part.parse::<usize>().is_ok_and(|index| index >= 2) {
+        return false;
+    }
+    let first = path.with_file_name(format!("{stem}.wav"));
+    let sidecar = manifest_path_for(&first);
+    read_manifest(&sidecar).map_or_else(
+        || may_have_placement(&sidecar),
+        |manifest| manifest.parts.iter().any(|part| part == path),
+    )
+}
+
+fn recover_orphans_inner(
+    journal: &Path,
+    recovered: &Path,
+    persisted: &[PathBuf],
+    stage_manifest: impl Fn(&Path, &[u8]) -> io::Result<daw_core::file_io::AtomicFile>,
+) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(journal) else {
         return Vec::new();
     };
     let entries: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
     let mut moved = Vec::new();
-    // Transaction manifests first: a published take whose placement never
-    // reached a persisted project still sits in the project Recordings
-    // folder, outside this directory. Move it (with its manifest as a
-    // placement sidecar) into Recovered Takes.
+    // A stale manifest is not proof the WAV is unreferenced. Save As may
+    // have succeeded just before a crash, with no snapshot left. Recover a
+    // copy and never move an already published WAV out of a song.
     for manifest_path in entries.iter().filter(|path| is_manifest_path(path)) {
-        let Some(manifest) = read_manifest(manifest_path) else {
+        // A live finalizer can retarget the same manifest from its sealed
+        // journal to the project WAV. Read or retire it only under its
+        // primary lease, including when the old target appears absent.
+        let journal_path = journal_path_for_manifest(manifest_path);
+        let Some(primary_lease) = journal_lock(&journal_path) else {
             continue;
         };
-        if !manifest.published_path.exists() {
-            // Nothing left to recover; the journal (if any) is handled by
-            // the loop below.
-            let _ = std::fs::remove_file(manifest_path);
+        let Ok(manifest_bytes) = std::fs::read(manifest_path) else {
             continue;
+        };
+        let Ok(manifest) = serde_json::from_slice::<RecordingManifest>(&manifest_bytes) else {
+            continue;
+        };
+        match manifest.published_path.try_exists() {
+            Ok(true) => {}
+            Ok(false) => {
+                // Nothing left to recover; the journal (if any) is handled
+                // by the loop below.
+                let _ = std::fs::remove_file(manifest_path);
+                continue;
+            }
+            // An inaccessible path isn't evidence that the WAV is gone.
+            Err(_) => continue,
         }
-        let journal_path = journal_path_for_manifest(manifest_path);
         // Every journal part (rolled parts included, and part 1's lock
         // sidecar even after the WAV itself moved to its published name)
         // must be unlocked before touching the published file: a held
@@ -1035,9 +1387,9 @@ fn recover_orphans_inner(journal: &Path, recovered: &Path, persisted: &[PathBuf]
         if !check_parts.contains(&journal_path) {
             check_parts.push(journal_path.clone());
         }
-        let mut probe_leases: Vec<JournalLease> = Vec::new();
+        let mut probe_leases = vec![primary_lease];
         let mut live_owned = false;
-        for part in &check_parts {
+        for part in check_parts.iter().filter(|part| *part != &journal_path) {
             match journal_lock(part) {
                 Some(lease) => probe_leases.push(lease),
                 None => {
@@ -1057,35 +1409,34 @@ fn recover_orphans_inner(journal: &Path, recovered: &Path, persisted: &[PathBuf]
                 .unwrap_or(false)
         });
         if already_persisted {
-            let _ = std::fs::remove_file(manifest_path);
             for part in &check_parts {
                 let _ = std::fs::remove_file(part);
             }
+            let _ = std::fs::remove_file(manifest_path);
             continue;
         }
-        let Some(name) = manifest
-            .published_path
-            .file_name()
-            .and_then(|name| name.to_str())
-        else {
-            continue;
-        };
-        if let Ok(target) =
-            daw_core::file_io::move_file_unique(&manifest.published_path, recovered, name)
-        {
-            if let Ok(bytes) = std::fs::read(manifest_path) {
-                let _ = daw_core::file_io::write_atomically(
-                    &target.path.with_extension("manifest.json"),
-                    &bytes,
-                    true,
-                );
+        if let Ok(target) = recover_manifested_take(
+            &journal_path,
+            &manifest,
+            &manifest_bytes,
+            recovered,
+            &stage_manifest,
+        ) {
+            // Like finalization, retire the old placement last. If part
+            // cleanup fails, keep the manifest (and the primary journal)
+            // rather than leaving an unplaced fragment for the raw scan.
+            let remove_part = |path: &Path| {
+                !std::fs::remove_file(path).is_err_and(|e| e.kind() != io::ErrorKind::NotFound)
+            };
+            let mut retired = true;
+            for part in check_parts.iter().filter(|part| *part != &journal_path) {
+                retired &= remove_part(part);
             }
-            let _ = std::fs::remove_file(manifest_path);
-            for part in &check_parts {
-                let _ = std::fs::remove_file(part);
-                let _ = std::fs::remove_file(part.with_extension("lock"));
+            if retired && remove_part(&journal_path) {
+                let _ = std::fs::remove_file(manifest_path);
             }
-            moved.push(target.path);
+            // JournalLease removes the locks of retired WAVs on drop.
+            moved.push(target);
         }
     }
     for path in &entries {
@@ -1104,6 +1455,11 @@ fn recover_orphans_inner(journal: &Path, recovered: &Path, persisted: &[PathBuf]
         };
         if !path.exists() {
             // Another instance finished it while we waited for the lock.
+            continue;
+        }
+        // The directory snapshot may have missed a manifest created while
+        // scanning. Never move its source as a second, unplaced raw take.
+        if has_recovery_manifest(path) {
             continue;
         }
         let frames = match repair_wav_header_from_file_len(path) {
@@ -1175,6 +1531,45 @@ mod tests {
         assert!(!path.with_extension("lock").exists());
     }
 
+    /// A mid-take write failure (disk full) must not lose anything: the file
+    /// keeps its readable prefix and every later sample, including those
+    /// handed to the writer after the failure, comes back to the owner.
+    #[test]
+    fn write_failure_mid_take_keeps_every_captured_sample() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = TakeJournal::start(dir.path(), "Full disk", 8_000).unwrap();
+        // Fail partway through the third chunk.
+        journal
+            .shared
+            .fail_at
+            .store((2 * CHUNK_SAMPLES + 100) as u64, Ordering::Relaxed);
+        let take: Vec<f32> = (0..9 * CHUNK_SAMPLES + 6)
+            .map(|i| (i % 1000) as f32 * 0.001)
+            .collect();
+        let mut pending = Vec::new();
+        // Feed it live, a chunk at a time, polling like the UI does.
+        for chunk in take.chunks(CHUNK_SAMPLES / 2) {
+            pending.extend_from_slice(chunk);
+            journal.append_pending(&mut pending);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let finished = journal.finish_keep_timeout(&mut pending, Duration::from_secs(10));
+        assert!(!finished.complete);
+        assert!(finished.error.is_some());
+        let prefix = finished
+            .file_prefix_samples
+            .expect("a failed writer hands its tail back") as usize;
+        assert_eq!(
+            prefix,
+            2 * CHUNK_SAMPLES,
+            "only whole patched appends count"
+        );
+        let mut rebuilt = read_journal_prefix(&finished.parts, prefix).unwrap();
+        rebuilt.extend_from_slice(&pending);
+        assert_eq!(rebuilt, take, "prefix + reclaimed tail is the whole take");
+    }
+
     #[test]
     fn finish_keep_keeps_a_partial_journal_when_the_writer_died() {
         let dir = tempfile::tempdir().unwrap();
@@ -1203,7 +1598,9 @@ mod tests {
             .collect();
         assert!(journal.sync(&take).is_none());
         let mut pending = std::mem::take(&mut journal.test_pending);
-        let finished = journal.finish_keep_timeout(&mut pending, Duration::from_millis(50));
+        let mut finished = journal.finish_keep_timeout(&mut pending, Duration::from_millis(50));
+        // Neither a missing prefix nor backlog alone can be offered as complete.
+        assert!(finished.restore_parked(&pending, take.len()).is_none());
         assert!(!finished.complete);
         assert!(
             finished
@@ -1348,7 +1745,15 @@ mod tests {
         let moved = recover_orphans(&journal_dir, &recovered);
         assert_eq!(moved.len(), 1);
         assert_eq!(read(&moved[0]), vec![0.5, 0.5, 0.25, 0.25]);
-        assert!(!published.exists(), "published file moved, not copied");
+        assert_eq!(
+            read(&published),
+            read(&moved[0]),
+            "a saved project may reference the original"
+        );
+        assert!(
+            recover_orphans(&journal_dir, &recovered).is_empty(),
+            "recover only once"
+        );
         assert!(
             !manifest_path_for(&journal_path).exists(),
             "consumed manifest removed from the journal dir"
@@ -1357,6 +1762,200 @@ mod tests {
         let recovered_manifest = read_manifest(&sidecar).expect("placement sidecar survives");
         assert_eq!(recovered_manifest.track_id, 42);
         assert_eq!(recovered_manifest.start_tick, 1920);
+    }
+
+    const PLACED_TAKE_SAMPLES: [f32; 4] = [0.25, -0.25, 0.5, -0.5];
+
+    fn prepared_take_fixture(dir: &Path) -> (PathBuf, RecordingManifest) {
+        let journal_dir = dir.join("journal");
+        let mut journal = TakeJournal::start(&journal_dir, "Vox", 8_000).unwrap();
+        journal.sync(&PLACED_TAKE_SAMPLES);
+        let source = journal.close_keep();
+        let record = RecordingManifest {
+            published_path: source.clone(),
+            track_id: 42,
+            start_tick: 1_920,
+            sample_rate: 8_000,
+            loop_span: Some((1_920, 9_600)),
+            take_offsets: vec![0.0],
+            project_path: Some(dir.join("Song.overdaw.json")),
+            parts: vec![source.clone()],
+        };
+        write_manifest(&source, &record).unwrap();
+        (source, record)
+    }
+
+    #[test]
+    fn inaccessible_placement_defers_raw_recovery_including_rolled_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal");
+        let recovered = dir.path().join("recovered");
+        let (source, mut record) = prepared_take_fixture(dir.path());
+        let second = journal_part_path(&source, 2);
+        std::fs::copy(&source, &second).unwrap();
+        record.parts.push(second.clone());
+        // Simulate a temporarily undecodable sidecar without relying on OS permissions.
+        let sidecar = manifest_path_for(&source);
+        std::fs::write(&sidecar, b"{").unwrap();
+        assert!(recover_orphans(&journal, &recovered).is_empty());
+        assert!(source.exists() && second.exists());
+
+        write_manifest(&source, &record).unwrap();
+        let found = recover_orphans(&journal, &recovered);
+        assert_eq!(found.len(), 1);
+        let placement = read_manifest(&manifest_path_for(&found[0])).unwrap();
+        assert_eq!(placement.start_tick, record.start_tick);
+        assert_eq!(placement.track_id, record.track_id);
+    }
+
+    #[test]
+    fn prepared_recovery_does_not_use_a_name_with_an_existing_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal_dir = dir.path().join("journal");
+        let recovered = dir.path().join("recovered");
+        let (source, record) = prepared_take_fixture(dir.path());
+
+        // Occupy only the sidecar, not the WAV. This is a deterministic
+        // manifest publication error for an implementation that chooses the
+        // output name by inspecting the audio file alone.
+        std::fs::create_dir_all(&recovered).unwrap();
+        let collision = recovered.join(source.file_name().unwrap());
+        let occupied = manifest_path_for(&collision);
+        std::fs::create_dir(&occupied).unwrap();
+        std::fs::write(occupied.join("keep"), b"unrelated").unwrap();
+
+        let found = recover_orphans_with_persisted(&journal_dir, &recovered, &[]);
+        let [take] = found.as_slice() else {
+            panic!("expected one recovered recording, got {found:?}");
+        };
+        let placement = read_manifest(&manifest_path_for(take)).expect("metadata must survive");
+        assert_ne!(take, &collision);
+        assert!(
+            !collision.exists(),
+            "do not leave a WAV without its metadata"
+        );
+        assert_eq!(std::fs::read(occupied.join("keep")).unwrap(), b"unrelated");
+        assert_eq!(placement.published_path, *take);
+        assert_eq!(placement.project_path, record.project_path);
+        assert_eq!(placement.loop_span, record.loop_span);
+        assert_eq!(placement.take_offsets, record.take_offsets);
+        assert_eq!(placement.track_id, 42);
+        assert_eq!(placement.start_tick, 1_920);
+        assert_eq!(read(take), PLACED_TAKE_SAMPLES);
+        assert!(!source.exists());
+        assert!(!manifest_path_for(&source).exists());
+        assert!(
+            recover_orphans_with_persisted(&journal_dir, &recovered, &[]).is_empty(),
+            "restart must not duplicate the take"
+        );
+    }
+
+    #[test]
+    fn failed_placement_stage_keeps_the_take_and_all_parts_for_retry() {
+        for prepared in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let journal_dir = dir.path().join("journal");
+            let recovered = dir.path().join("recovered");
+            let (source, mut record) = prepared_take_fixture(dir.path());
+            if !prepared {
+                // Model the other publication path: the finalized WAV is
+                // outside the journal, with more than one valid WAV part.
+                record.published_path = dir.path().join("Published.wav");
+                std::fs::copy(&source, &record.published_path).unwrap();
+                let part2 = journal_part_path(&source, 2);
+                std::fs::copy(&source, &part2).unwrap();
+                record.parts.push(part2);
+                write_manifest(&source, &record).unwrap();
+            }
+            let original_bytes = std::fs::read(manifest_path_for(&source)).unwrap();
+            let output_name = record.published_path.file_name().unwrap();
+            let stage_calls = std::cell::Cell::new(0);
+            let found = recover_orphans_inner(&journal_dir, &recovered, &[], |path, _| {
+                stage_calls.set(stage_calls.get() + 1);
+                assert_eq!(path, manifest_path_for(&recovered.join(output_name)));
+                assert!(!recovered.join(output_name).exists());
+                Err(io::Error::other("injected placement write failure"))
+            });
+            assert_eq!(stage_calls.get(), 1);
+            assert!(found.is_empty(), "don't return an unplaced WAV");
+            assert!(std::fs::read_dir(&recovered).unwrap().next().is_none());
+            assert_eq!(
+                std::fs::read(manifest_path_for(&source)).unwrap(),
+                original_bytes,
+                "original placement stays byte-for-byte intact"
+            );
+            for part in &record.parts {
+                assert_eq!(read(part), PLACED_TAKE_SAMPLES);
+            }
+            assert_eq!(read(&record.published_path), PLACED_TAKE_SAMPLES);
+
+            let retried = recover_orphans_with_persisted(&journal_dir, &recovered, &[]);
+            assert_eq!(retried, [recovered.join(output_name)]);
+            let take = &retried[0];
+            let placement = read_manifest(&manifest_path_for(take)).unwrap();
+            assert_eq!(placement.track_id, record.track_id);
+            assert_eq!(placement.start_tick, record.start_tick);
+            assert_eq!(placement.sample_rate, record.sample_rate);
+            assert_eq!(placement.project_path, record.project_path);
+            assert_eq!(placement.loop_span, record.loop_span);
+            assert_eq!(placement.take_offsets, record.take_offsets);
+            if prepared {
+                assert_eq!(placement.published_path, *take);
+            } else {
+                assert_eq!(
+                    std::fs::read(manifest_path_for(take)).unwrap(),
+                    original_bytes
+                );
+                assert_eq!(read(&record.published_path), PLACED_TAKE_SAMPLES);
+            }
+            assert_eq!(read(take), PLACED_TAKE_SAMPLES);
+            assert!(!manifest_path_for(&source).exists());
+            assert!(record.parts.iter().all(|part| !part.exists()));
+            assert!(recover_orphans_with_persisted(&journal_dir, &recovered, &[]).is_empty());
+        }
+    }
+
+    #[test]
+    fn recovery_does_not_overwrite_a_wav_or_sidecar_that_wins_the_publication_race() {
+        for wave_collision in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let journal_dir = dir.path().join("journal");
+            let recovered = dir.path().join("recovered");
+            let (source, _) = prepared_take_fixture(dir.path());
+            let original_name = recovered.join(source.file_name().unwrap());
+            let sidecar = manifest_path_for(&original_name);
+            let collided_with = if wave_collision {
+                &original_name
+            } else {
+                &sidecar
+            };
+            let moved = recover_orphans_inner(&journal_dir, &recovered, &[], |path, bytes| {
+                let staged = stage_recovered_manifest(path, bytes)?;
+                if path == sidecar {
+                    // The basename was free when we picked it, but another
+                    // writer claims one of the final names before commit.
+                    std::fs::write(collided_with, b"earlier file")?;
+                }
+                Ok(staged)
+            });
+            assert_eq!(std::fs::read(collided_with).unwrap(), b"earlier file");
+            assert_eq!(moved.len(), 1);
+            let target = &moved[0];
+            assert_ne!(target, &original_name);
+            if wave_collision {
+                assert!(!sidecar.exists(), "no unmatched placement file");
+            } else {
+                assert!(!original_name.exists(), "the unmatched WAV was rolled back");
+            }
+            let record = read_manifest(&manifest_path_for(target)).unwrap();
+            assert_eq!(record.published_path, *target);
+            assert_eq!(record.track_id, 42);
+            assert_eq!(record.start_tick, 1_920);
+            assert_eq!(read(target), PLACED_TAKE_SAMPLES);
+            assert!(!source.exists());
+            assert!(!manifest_path_for(&source).exists());
+            assert!(recover_orphans_with_persisted(&journal_dir, &recovered, &[]).is_empty());
+        }
     }
 
     #[test]
@@ -1467,7 +2066,7 @@ mod tests {
         drop(lease);
         let moved = recover_orphans(&journal_dir, &recovered);
         assert_eq!(moved.len(), 1, "once released, the take is recovered");
-        assert!(!published.exists(), "published file moved");
+        assert!(published.exists(), "published original is never moved");
         for part in &parts {
             assert!(!part.exists(), "journal part {} consumed", part.display());
         }
@@ -1647,6 +2246,7 @@ mod tests {
             sent: 0,
             captured: 0,
             dead: false,
+            reclaimed: false,
             test_pending: Vec::new(),
             test_cursor: 0,
         };

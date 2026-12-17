@@ -4,7 +4,12 @@ use super::*;
 
 impl AudioEngine {
     pub(super) fn drain_commands(&mut self) {
-        while let Ok(cmd) = self.cmd_rx.pop() {
+        let mut processed = 0_usize;
+        while processed < self.command_budget {
+            let Ok(cmd) = self.cmd_rx.pop() else {
+                break;
+            };
+            processed += 1;
             match cmd {
                 Command::NoteOn {
                     track_id,
@@ -28,7 +33,11 @@ impl AudioEngine {
                         tone.stop();
                     }
                     self.mixer.metronome.cancel_count_in();
+                    let stopping = !playing && self.sequencer.is_playing();
                     self.sequencer.set_playing(playing, &mut self.mixer);
+                    if stopping {
+                        self.mixer.reset_hardware_outputs();
+                    }
                     // Start automation/modulation on the play/seek frame, not
                     // at whatever remainder an idle host buffer left.
                     self.mixer.control_frames_left = 0;
@@ -41,7 +50,11 @@ impl AudioEngine {
                         tone.stop();
                     }
                     self.mixer.metronome.cancel_count_in();
+                    let stopping = !playing && self.sequencer.is_playing();
                     self.sequencer.set_playing(playing, &mut self.mixer);
+                    if stopping {
+                        self.mixer.reset_hardware_outputs();
+                    }
                     self.sequencer.acknowledge_transport(generation);
                     self.mixer.control_frames_left = 0;
                 }
@@ -49,6 +62,9 @@ impl AudioEngine {
                     self.mixer.metronome.set_params(enabled, gain);
                 }
                 Command::StartCountIn { beats } => {
+                    if let Some(tone) = &mut self.output_test {
+                        tone.stop();
+                    }
                     if beats == 0 {
                         self.sequencer.set_playing(true, &mut self.mixer);
                     } else {
@@ -65,7 +81,11 @@ impl AudioEngine {
                 }
                 Command::StopAndRewind { generation } => {
                     self.mixer.metronome.cancel_count_in();
+                    let stopping = self.sequencer.is_playing();
                     self.sequencer.stop_and_rewind(generation, &mut self.mixer);
+                    if stopping {
+                        self.mixer.reset_hardware_outputs();
+                    }
                     self.mixer.reset_compensation();
                     self.mixer.control_frames_left = 0;
                 }
@@ -190,15 +210,23 @@ impl AudioEngine {
                     port_index,
                     channel,
                 } => {
-                    if let Some(slot) = self.mixer.find_slot_mut(track_id) {
-                        slot.midi_out_port = port_index.filter(|port| *port < 8);
-                        slot.midi_out_channel = channel.min(15);
+                    let port = port_index.filter(|port| *port < 8);
+                    let channel = channel.min(15);
+                    if let Some(index) = self.mixer.channels.iter().position(|slot| {
+                        slot.in_use
+                            && slot.track_id == track_id
+                            && (slot.midi_out_port != port || slot.midi_out_channel != channel)
+                    }) {
+                        // The old device owns the sounding notes, not the new route.
+                        self.mixer.release_hardware_slot(index);
+                        self.mixer.channels[index].midi_out_port = port;
+                        self.mixer.channels[index].midi_out_channel = channel;
                     }
                     // The track's MIDI channel also addresses its CLAP
                     // instrument (multi-timbral plug-ins listen per channel).
                     self.mixer
                         .clap_rack
-                        .set_instrument_midi_channel(track_id, channel.min(15));
+                        .set_instrument_midi_channel(track_id, channel);
                 }
                 Command::SetTrackMidiArmed { track_id, armed } => {
                     self.explicit_midi_arming = true;
@@ -370,7 +398,11 @@ impl AudioEngine {
         // Past the budget, the swap and everything behind it stay queued in
         // order for the next callback.
         let mut swaps = 0_usize;
+        let mut processed = 0_usize;
         loop {
+            if processed >= self.clap_commands_per_callback {
+                break;
+            }
             match self.clap_cmd_rx.peek() {
                 Ok(ClapTrackCommand::SetNode { .. }) if swaps >= self.clap_swaps_per_callback => {
                     break;
@@ -382,6 +414,7 @@ impl AudioEngine {
             let Ok(cmd) = self.clap_cmd_rx.pop() else {
                 break;
             };
+            processed += 1;
             match cmd {
                 ClapTrackCommand::SetNode {
                     track_id,

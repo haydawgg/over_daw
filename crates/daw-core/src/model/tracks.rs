@@ -3,16 +3,49 @@
 use super::*;
 
 impl Project {
-    /// Appends a new instrument track and returns its unique ID.
+    /// `base` if no track uses it yet, otherwise the first free `base 2`,
+    /// `base 3`, … A trailing number is counted on rather than repeated, so a
+    /// taken "Track 1" gives "Track 2", not "Track 1 2". Track pickers (sends,
+    /// outputs, sidechains, automation) list tracks by name, so new tracks
+    /// never repeat one.
+    #[must_use]
+    pub fn unique_track_name(&self, base: &str) -> String {
+        let taken = |name: &str| self.tracks.iter().any(|t| t.name == name);
+        if !taken(base) {
+            return base.to_owned();
+        }
+        let (stem, start) = match base.rsplit_once(' ') {
+            Some((stem, digits))
+                if !stem.is_empty()
+                    && !digits.is_empty()
+                    && digits.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                (
+                    stem,
+                    digits.parse::<u64>().map_or(2, |n| n.saturating_add(1)),
+                )
+            }
+            _ => (base, 2),
+        };
+        (start..)
+            .take(MAX_TRACKS + 1)
+            .map(|n| format!("{stem} {n}"))
+            .find(|name| !taken(name))
+            .unwrap_or_else(|| base.to_owned())
+    }
+
+    /// Appends a new instrument track and returns its unique ID. The name is
+    /// numbered if another track already uses it (see [`Self::unique_track_name`]).
     pub fn add_track(&mut self, name: impl Into<String>) -> Option<u64> {
         if self.tracks.len() >= MAX_TRACKS {
             return None;
         }
         let id = self.allocate_id();
         let color = self.next_track_color();
+        let name = self.unique_track_name(&name.into());
         self.tracks.push(Shared::new(Track {
             id,
-            name: name.into(),
+            name,
             volume: 0.8,
             pan: 0.0,
             muted: false,
@@ -33,6 +66,7 @@ impl Project {
             automation_mode: None,
             edit_group: 0,
             folder: String::new(),
+            lane_height: None,
             sends: Vec::new(),
             send_automation: Vec::new(),
             color: Some(color),
@@ -156,7 +190,7 @@ impl Project {
         }
         let mut copy = Track::clone(&self.tracks[pos]);
         copy.id = self.allocate_id();
-        copy.name = format!("{} copy", copy.name);
+        copy.name = self.unique_track_name(&format!("{} copy", copy.name));
         copy.armed = false;
         for clip in &mut copy.clips {
             clip.id = self.allocate_id();

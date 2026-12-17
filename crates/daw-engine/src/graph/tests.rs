@@ -1,4 +1,5 @@
 use super::*;
+use daw_core::MidiControlKind;
 
 /// Sends a live MIDI event on input port 0, channel 1.
 fn push_live(
@@ -12,7 +13,7 @@ fn push_live(
     })
 }
 
-/// The original per-tap trig implementation, kept as the reference.
+/// Direct per-tap trigonometric reference for the rotation recurrence.
 fn sinc_at_reference(samples: &[f32], src_pos: f64, step: f64) -> f32 {
     const HALF: isize = 16;
     let fc = 0.45 / step.max(1.0);
@@ -28,7 +29,7 @@ fn sinc_at_reference(samples: &[f32], src_pos: f64, step: f64) -> f32 {
             continue;
         }
         let window = 0.5 + 0.5 * (core::f64::consts::PI * d / HALF as f64).cos();
-        let x = core::f64::consts::PI * fc * d;
+        let x = core::f64::consts::TAU * fc * d;
         let sinc = if x.abs() < 1e-6 { 1.0 } else { x.sin() / x };
         let weight = sinc * window;
         acc += f64::from(samples[tap as usize]) * weight;
@@ -1067,6 +1068,358 @@ fn multi_port_midi_routes_to_matching_armed_tracks() {
 }
 
 #[test]
+fn imported_programs_precede_notes_and_chase_the_latest_patch_on_seek() {
+    // Format 0, PPQ 960, channel 3: bank 3, strings, note, pad at 480, end at 960.
+    let bytes = b"MThd\0\0\0\x06\0\0\0\x01\x03\xc0MTrk\0\0\0\x14\
+        \0\xb2\0\x03\0\xc2\x28\0\x92\x3c\x60\x83\x60\xc2\x30\x83\x60\xff\x2f\0";
+    let mut project = Project::default();
+    project.tracks.clear();
+    let track_id = project.import_midi(daw_core::import_midi_bytes(bytes).unwrap())[0];
+    let (mut engine, mut channels) = AudioEngine::from_project_live(48_000, &project);
+    channels
+        .cmd_tx
+        .push(Command::SetTrackMidiOutput {
+            track_id,
+            port_index: Some(0),
+            channel: 7,
+        })
+        .unwrap();
+    channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+    let mut buffer = [0.0; 512];
+    assert_no_alloc(|| engine.render_interleaved_f32(&mut buffer, 2));
+    let events = drain_midi_out_packets(&mut channels);
+    assert!(
+        events.starts_with(&[
+            (0, [0xb2, 0, 3], 3),
+            (0, [0xc2, 40, 0], 2),
+            (0, [0x92, 60, 96], 3)
+        ]),
+        "{events:?}"
+    );
+    channels
+        .cmd_tx
+        .push(Command::SeekTick {
+            tick: 720,
+            generation: 1,
+        })
+        .unwrap();
+    assert_no_alloc(|| engine.render_interleaved_f32(&mut buffer, 2));
+    let events = drain_midi_out_packets(&mut channels);
+    let programs: Vec<_> = events
+        .iter()
+        .filter(|(_, msg, _)| msg[0] & 0xf0 == 0xc0)
+        .copied()
+        .collect();
+    assert_eq!(programs, [(0, [0xc2, 48, 0], 2)]);
+}
+
+/// Captures the real hardware-out stream, without opening a MIDI device.
+fn bank_program_and_expression(channels: &mut EngineChannels) -> Vec<[u8; 3]> {
+    drain_midi_out_packets(channels)
+        .into_iter()
+        .filter_map(|(_, bytes, _)| {
+            (bytes[0] & 0xf0 == 0xc0 || bytes[0] & 0xf0 == 0xb0 && matches!(bytes[1], 0 | 11 | 32))
+                .then_some(bytes)
+        })
+        .collect()
+}
+
+fn bank_seek_fixture() -> Project {
+    // PPQ 960, one track. Two bank selectors at 0, a program, two later
+    // selectors at 24, then a program at 48 with no new bank messages.
+    let bytes = b"MThd\0\0\0\x06\0\0\0\x01\x03\xc0MTrk\0\0\0\x26\
+        \0\xb2\0\x03\0\xb2\x20\x05\0\xc2\x28\0\x92\x3c\x60\
+        \x0c\xb2\x0b\x64\x0c\xb2\0\x07\0\xb2\x20\x09\
+        \x18\xc2\x30\x10\x82\x3c\0\0\xff\x2f\0";
+    let mut project = Project::default();
+    project.tracks.clear();
+    assert_eq!(
+        project
+            .import_midi(daw_core::import_midi_bytes(bytes).unwrap())
+            .len(),
+        1
+    );
+    project
+}
+
+#[test]
+fn midi_seek_and_loop_restore_the_selected_bank_then_the_pending_bank() {
+    let project = bank_seek_fixture();
+    let track_id = project.tracks[0].id;
+    let first = [
+        [0xb2, 0, 3],
+        [0xb2, 32, 5],
+        [0xc2, 40, 0],
+        [0xb2, 11, 100],
+        [0xb2, 0, 7],
+        [0xb2, 32, 9],
+    ];
+    for legacy in [false, true] {
+        let (mut engine, mut io) = AudioEngine::from_project_live(48_000, &project);
+        io.cmd_tx
+            .push(Command::SetTrackMidiOutput {
+                track_id,
+                port_index: Some(0),
+                channel: 7,
+            })
+            .unwrap();
+        if legacy {
+            io.cmd_tx
+                .push(Command::SwapSequence(Box::new(project.compile_sequence())))
+                .unwrap();
+        }
+        io.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut audio = [0.0; 2_500]; // 50 ticks (25 frames/tick).
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut audio, 2));
+        let mut linear = first.to_vec();
+        linear.push([0xc2, 48, 0]);
+        assert_eq!(bank_program_and_expression(&mut io), linear, "linear");
+
+        // Backward seek after bank selects for program 48 already played.
+        // Patch 40 used bank 3:5; the next patch must still get bank 7:9,
+        // even though its Program Change has no accompanying selectors.
+        io.cmd_tx
+            .push(Command::SeekTick {
+                tick: 36,
+                generation: 1,
+            })
+            .unwrap();
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut audio[..64], 2));
+        assert_eq!(
+            bank_program_and_expression(&mut io),
+            first,
+            "seek, legacy={legacy}"
+        );
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut audio[..640], 2));
+        assert_eq!(
+            bank_program_and_expression(&mut io),
+            [[0xc2, 48, 0]],
+            "next program"
+        );
+
+        io.cmd_tx
+            .push(Command::SetLoopRange {
+                start_tick: 36,
+                end_tick: 48,
+            })
+            .unwrap();
+        io.cmd_tx.push(Command::SetLoopEnabled(true)).unwrap();
+        io.cmd_tx
+            .push(Command::SeekTick {
+                tick: 36,
+                generation: 2,
+            })
+            .unwrap();
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut audio[..700], 2));
+        assert_eq!(
+            bank_program_and_expression(&mut io),
+            [first, first].concat(),
+            "wrap excludes the program exactly at loop end, legacy={legacy}"
+        );
+    }
+}
+
+#[test]
+fn midi_bank_chase_resolves_the_current_output_channel_and_missing_selector() {
+    let mut project = Project::default();
+    project.tracks.clear();
+    let track_id = project.add_track("Patch test").unwrap();
+    let clip_id = project.add_clip(track_id, "Programs", 0, 960).unwrap();
+    for (tick, kind, value, channel) in [
+        (0, MidiControlKind::ControlChange(32), 44, Some(6)),
+        (12, MidiControlKind::ProgramChange, 35, None),
+        (15, MidiControlKind::ControlChange(11), 100, None),
+        (20, MidiControlKind::ControlChange(0), 12, Some(6)),
+        (20, MidiControlKind::ControlChange(32), 99, None),
+        (25, MidiControlKind::ControlChange(0), 8, Some(11)),
+        (30, MidiControlKind::ProgramChange, 55, Some(6)),
+    ] {
+        project
+            .add_control_point_with_channel(track_id, clip_id, kind, tick, value, channel)
+            .unwrap();
+    }
+    for legacy in [false, true] {
+        let (mut engine, mut io) = AudioEngine::from_project_live(48_000, &project);
+        if legacy {
+            io.cmd_tx
+                .push(Command::SwapSequence(Box::new(project.compile_sequence())))
+                .unwrap();
+        }
+        let mut audio = [0.0; 64];
+        io.cmd_tx
+            .push(Command::SetTrackMidiOutput {
+                track_id,
+                port_index: Some(0),
+                channel: 6,
+            })
+            .unwrap();
+        io.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        io.cmd_tx
+            .push(Command::SeekTick {
+                tick: 26,
+                generation: 1,
+            })
+            .unwrap();
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut audio, 2));
+        assert_eq!(
+            bank_program_and_expression(&mut io),
+            [
+                [0xb6, 32, 44],
+                [0xb6, 0, 0],
+                [0xc6, 35, 0],
+                [0xb6, 11, 100],
+                [0xb6, 0, 12],
+                [0xb6, 32, 99],
+                [0xbb, 0, 8]
+            ],
+            "legacy={legacy}; ambiguous default must resolve at chase time"
+        );
+        io.cmd_tx
+            .push(Command::SeekTick {
+                tick: 36,
+                generation: 2,
+            })
+            .unwrap();
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut audio, 2));
+        assert_eq!(
+            bank_program_and_expression(&mut io),
+            [
+                [0xb6, 11, 100],
+                [0xb6, 0, 12],
+                [0xb6, 32, 99],
+                [0xbb, 0, 8],
+                [0xc6, 55, 0]
+            ],
+            "do not chase an earlier program on the same physical channel"
+        );
+        io.cmd_tx
+            .push(Command::SetTrackMidiOutput {
+                track_id,
+                port_index: Some(0),
+                channel: 8,
+            })
+            .unwrap();
+        io.cmd_tx
+            .push(Command::SeekTick {
+                tick: 36,
+                generation: 3,
+            })
+            .unwrap();
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut audio, 2));
+        assert_eq!(
+            bank_program_and_expression(&mut io),
+            [
+                [0xb6, 32, 44],
+                [0xb8, 32, 0],
+                [0xc8, 35, 0],
+                [0xb8, 11, 100],
+                [0xb6, 0, 12],
+                [0xb8, 32, 99],
+                [0xbb, 0, 8],
+                [0xc6, 55, 0]
+            ],
+            "default and explicit remain separate after retargeting the output channel"
+        );
+    }
+}
+
+#[test]
+fn gm_player_uses_the_sounding_bank_until_the_next_program_in_playback_and_on_seek() {
+    use crate::clap_host::LoadedClapPlugin;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bank_path = dir.path().join("two-banks.sf2");
+    std::fs::write(
+        &bank_path,
+        include_bytes!("../../tests/fixtures/two-banks.sf2"),
+    )
+    .unwrap();
+    let mut project = Project::default();
+    project.tracks.clear();
+    let track_id = project.add_track("Two banks").unwrap();
+    let clip_id = project.add_clip(track_id, "Bank Change", 0, 960).unwrap();
+    for (tick, kind, value) in [
+        (0, MidiControlKind::ControlChange(0), 0),
+        (0, MidiControlKind::ProgramChange, 0),
+        (24, MidiControlKind::ControlChange(0), 1),
+        // Program 0 is available in two *different* sounding banks.
+        (72, MidiControlKind::ProgramChange, 0),
+    ] {
+        project
+            .add_control_point_with_channel(track_id, clip_id, kind, tick, value, Some(2))
+            .unwrap();
+    }
+    for tick in [36, 84] {
+        project
+            .add_note_with_channel(track_id, clip_id, 60, 100, tick, 24, Some(2))
+            .unwrap();
+    }
+
+    let render = |start_tick| {
+        let (_plugin, node) = LoadedClapPlugin::load_from_path(
+            std::path::Path::new(daw_core::BUILTIN_CLAP_BUNDLE),
+            daw_plugins::GM_PLAYER_ID,
+            "GM Player",
+            ClapPluginRole::Instrument,
+            48_000,
+            MAX_BLOCK_FRAMES,
+            Some(&daw_plugins::pack_gm_state(
+                &bank_path.to_string_lossy(),
+                0,
+                false,
+                0,
+                0.0,
+                0.0,
+                0.0,
+            )),
+        )
+        .unwrap();
+        let (mut engine, mut io) = AudioEngine::from_project_live(48_000, &project);
+        io.clap_cmd_tx
+            .push(ClapTrackCommand::SetNode {
+                track_id,
+                role: ClapPluginRole::Instrument,
+                node: Some(node),
+            })
+            .unwrap();
+        io.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        if start_tick != 0 {
+            io.cmd_tx
+                .push(Command::SeekTick {
+                    tick: start_tick,
+                    generation: 1,
+                })
+                .unwrap();
+        }
+        let offset = start_tick as usize;
+        let mut audio = vec![0.0; (108 - offset) * 25 * 2];
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut audio, 2));
+        assert!(engine.failed_plugin().is_none());
+        let peak = |start, end| {
+            audio[(start - offset) * 50..(end - offset) * 50]
+                .iter()
+                .fold(0.0_f32, |max, &s| max.max(s.abs()))
+        };
+        (peak(46, 56), peak(94, 104))
+    };
+
+    let linear = render(0);
+    let seek = render(36);
+    assert!(
+        linear.0 > 1e-4 && linear.1 > linear.0 * 4.0,
+        "a pending bank must not change the sound until the next program: {linear:?}"
+    );
+    assert!(
+        seek.0 > 1e-4 && seek.1 > seek.0 * 4.0,
+        "a seek must hear the old patch then the pending bank: {seek:?}"
+    );
+    assert!(
+        (linear.0 - seek.0).abs() < linear.0 * 0.05 && (linear.1 - seek.1).abs() < linear.1 * 0.05,
+        "playback and seek must agree: {linear:?} vs {seek:?}"
+    );
+}
+
+#[test]
 fn sequencer_notes_queue_hardware_midi_output_packets() {
     let project = Project::demo_4bar();
     let track = project.tracks[0].id;
@@ -1545,6 +1898,213 @@ fn stopping_playback_releases_hardware_midi_out() {
 }
 
 #[test]
+fn rerouting_hardware_releases_live_state_only_on_the_old_output() {
+    let project = Project::demo_4bar();
+    let track_id = project.tracks[0].id;
+    let route = |port_index, channel| Command::SetTrackMidiOutput {
+        track_id,
+        port_index,
+        channel,
+    };
+    let key = LiveMidiEvent::NoteOn {
+        pitch: 60,
+        velocity: 110,
+    };
+    let up = LiveMidiEvent::NoteOff { pitch: 60 };
+    let pedal = |value| LiveMidiEvent::ControlChange { cc: 64, value };
+    for (port, channel) in [(Some(1), 2), (Some(3), 4), (None, 2)] {
+        let (mut engine, mut channels) = AudioEngine::from_project_live(48_000, &project);
+        channels.cmd_tx.push(route(Some(3), 2)).unwrap();
+        let mut send = |event| send_hardware_event(&mut engine, &mut channels, (0, 0), event);
+        assert_eq!(send(key), [(3, [0x92, 60, 110], 3)]);
+        assert_eq!(send(pedal(127)), [(3, [0xB2, 64, 127], 3)]);
+        assert_eq!(
+            send(LiveMidiEvent::PitchBend(4096)),
+            [(3, [0xE2, 0, 96], 3)]
+        );
+
+        // Syncing the same route must not interrupt a performance.
+        channels.cmd_tx.push(route(Some(3), 2)).unwrap();
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut [0.0; 128], 2));
+        assert!(drain_midi_out_packets(&mut channels).is_empty());
+        channels.cmd_tx.push(route(port, channel)).unwrap();
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut [0.0; 128], 2));
+        assert_eq!(
+            drain_midi_out_packets(&mut channels),
+            [
+                (3, [0x82, 60, 0], 3),
+                (3, [0xB2, 64, 0], 3),
+                (3, [0xE2, 0, 64], 3)
+            ]
+        );
+        assert_eq!(engine.active_voice_count(), 1, "local monitoring survives");
+
+        // The physical key and pedal still belong to the internal synth,
+        // not the new external route. New notes use that route normally.
+        let mut send = |event| send_hardware_event(&mut engine, &mut channels, (0, 0), event);
+        assert!(send(up).is_empty());
+        assert!(send(pedal(0)).is_empty());
+        if let Some(port) = port {
+            assert_eq!(send(key), [(port, [0x90 | channel, 60, 110], 3)]);
+            assert_eq!(send(up), [(port, [0x80 | channel, 60, 0], 3)]);
+        }
+    }
+}
+
+#[test]
+fn rerouting_hardware_releases_transformed_live_keys_on_each_mpe_member() {
+    let mut project = Project::demo_4bar();
+    let track = &mut project.tracks[0];
+    track.armed = true;
+    track.monitor_input = true;
+    track.patch.mpe.members = 2;
+    track.note_fx = vec![daw_core::NoteFxConfig::ScaleEnforcer {
+        enabled: true,
+        root: 0,
+        kind: 0,
+    }];
+    let track_id = track.id;
+    let route = |port| Command::SetTrackMidiOutput {
+        track_id,
+        port_index: Some(port),
+        channel: 0,
+    };
+    let (mut engine, mut channels) = AudioEngine::from_project_live(48_000, &project);
+    channels.cmd_tx.push(route(0)).unwrap();
+    let key = LiveMidiEvent::NoteOn {
+        pitch: 61,
+        velocity: 90,
+    };
+    for member in [1, 2] {
+        assert_eq!(
+            send_hardware_event(&mut engine, &mut channels, (0, member), key),
+            [(0, [0x90 | member, 62, 90], 3)]
+        );
+    }
+    channels.cmd_tx.push(route(1)).unwrap();
+    assert_no_alloc(|| engine.render_interleaved_f32(&mut [0.0; 128], 2));
+    assert_eq!(
+        drain_midi_out_packets(&mut channels),
+        [(0, [0x81, 62, 0], 3), (0, [0x82, 62, 0], 3)]
+    );
+}
+
+#[test]
+fn sequence_edit_releases_only_removed_hardware_notes_without_allocating() {
+    for prepared in [true, false] {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.tracks[0].clips.clear();
+        let clip = project.add_clip(track, "Drone", 0, 15_360).unwrap();
+        let removed = project
+            .add_note_with_channel(track, clip, 48, 110, 0, 3_840, Some(5))
+            .unwrap();
+        // Same pitch, different channel, plus a live voice.
+        project.add_note(track, clip, 48, 120, 0, 3_840).unwrap();
+        let (mut engine, mut channels) = AudioEngine::from_project_live(48_000, &project);
+        for command in [
+            Command::SetTrackMidiOutput {
+                track_id: track,
+                port_index: Some(3),
+                channel: 2,
+            },
+            Command::SetPlaying(true),
+            Command::NoteOn {
+                track_id: track,
+                pitch: 72,
+                velocity: 100,
+            },
+        ] {
+            channels.cmd_tx.push(command).unwrap();
+        }
+        let mut buffer = [0.0_f32; 512 * 2];
+        engine.render_interleaved_f32(&mut buffer, 2);
+        let on = drain_midi_out_packets(&mut channels);
+        assert!(on.contains(&(3, [0x95, 48, 110], 3)));
+        assert!(on.contains(&(3, [0x92, 48, 120], 3)));
+        assert!(on.contains(&(3, [0x92, 72, 100], 3)));
+        assert_eq!(project.delete_notes(track, clip, &[removed]), 1);
+        for expected in [vec![(3, [0x85, 48, 0], 3)], vec![]] {
+            let seq = project.compile_sequence();
+            let cmd = if prepared {
+                Command::SwapPreparedSequence(Box::new(daw_core::PreparedSequence::new(seq)))
+            } else {
+                Command::SwapSequence(Box::new(seq))
+            };
+            channels.cmd_tx.push(cmd).unwrap();
+            assert_no_alloc(|| engine.render_interleaved_f32(&mut buffer, 2));
+            assert_eq!(drain_midi_out_packets(&mut channels), expected);
+        }
+        // Unlike editing, re-routing must release both the remaining
+        // sequenced voice and the live preview on their previous port.
+        channels
+            .cmd_tx
+            .push(Command::SetTrackMidiOutput {
+                track_id: track,
+                port_index: Some(1),
+                channel: 4,
+            })
+            .unwrap();
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut buffer, 2));
+        assert_eq!(
+            drain_midi_out_packets(&mut channels),
+            vec![(3, [0x82, 48, 0], 3), (3, [0x82, 72, 0], 3)]
+        );
+    }
+}
+
+#[test]
+fn seeking_releases_sequenced_hardware_notes_but_not_held_live_keys() {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    project.tracks[0].clips.clear();
+    let clip = project.add_clip(track, "Drone", 0, 15_360).unwrap();
+    project.add_note(track, clip, 48, 110, 0, 15_360).unwrap();
+    let (mut engine, mut channels) = AudioEngine::from_project_live(48_000, &project);
+    channels
+        .cmd_tx
+        .push(Command::SetTrackMidiOutput {
+            track_id: track,
+            port_index: Some(0),
+            channel: 0,
+        })
+        .unwrap();
+    channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+    let mut buffer = [0.0_f32; 512 * 2];
+    for _ in 0..4 {
+        engine.render_interleaved_f32(&mut buffer, 2);
+    }
+    let key = LiveMidiEvent::NoteOn {
+        pitch: 60,
+        velocity: 110,
+    };
+    let pedal = LiveMidiEvent::ControlChange { cc: 64, value: 127 };
+    let mut send = |event| send_hardware_event(&mut engine, &mut channels, (0, 0), event);
+    send(key);
+    send(pedal);
+
+    channels
+        .cmd_tx
+        .push(Command::SeekTick {
+            tick: 0,
+            generation: 1,
+        })
+        .unwrap();
+    assert_no_alloc(|| engine.render_interleaved_f32(&mut buffer, 2));
+    let packets = drain_midi_out_packets(&mut channels);
+    assert!(
+        packets.iter().any(|(_, bytes, _)| *bytes == [0x80, 48, 0]),
+        "the sequenced note is released: {packets:?}"
+    );
+    for held in [[0xB0, 123, 0], [0x80, 60, 0], [0xB0, 64, 0]] {
+        assert!(
+            !packets.iter().any(|(_, bytes, _)| *bytes == held),
+            "a seek must not send {held:?} over the player's held key and pedal: {packets:?}"
+        );
+    }
+}
+
+#[test]
 fn send_automation_drives_a_return_even_without_a_static_send() {
     use daw_core::{AutomationLane, AutomationPoint, SendLane};
     let render = |project: &Project| {
@@ -1949,6 +2509,64 @@ fn solo_upward_through_return_does_not_open_group_siblings() {
         peak_r < 1e-4,
         "unrelated Track B must stay silent, got {peak_r}"
     );
+}
+
+#[test]
+fn solo_walk_follows_pre_fader_and_automated_sends_without_opening_siblings() {
+    let mut project = Project::demo_4bar();
+    let lead = project.tracks[0].id;
+    let inner = project.add_group_track("Inner").unwrap();
+    let outer = project.add_group_track("Outer").unwrap();
+    let sibling = project.add_track("Sibling in Inner").unwrap();
+    let other = project.add_track("Sibling in Outer").unwrap();
+    let pre = project.add_return_track("Pre-fader return").unwrap();
+    let automated = project.add_return_track("Automated return").unwrap();
+    let inactive = project.add_return_track("Inactive return").unwrap();
+    for (track, target) in [
+        (lead, inner),
+        (sibling, inner),
+        (inner, outer),
+        (other, outer),
+    ] {
+        assert!(project.set_output_bus(track, Some(target)));
+    }
+    assert!(project.set_send_level(lead, pre, 0.5));
+    assert!(project.set_send_pre_fader(lead, pre, true));
+    assert!(project.set_output_bus(pre, Some(outer)));
+    project.track_mut(lead).unwrap().solo = true;
+    // Channel-slot order need not match track ids or dependency order.
+    project.tracks.reverse();
+    let (mut engine, _) = AudioEngine::from_project_live(48_000, &project);
+    let mixer = &mut engine.mixer;
+    let lead_slot = mixer.find_slot_mut(lead).unwrap();
+    lead_slot.sends[1] = (automated, 0.0, false);
+    lead_slot.sends[2] = (inactive, 0.0, false);
+    lead_slot.auto_sends[1] = Some(0.0);
+    // A malformed command stream can leave a cycle. Each reachable slot
+    // is visited at most once even if its output brings us back here.
+    mixer.find_slot_mut(outer).unwrap().output_bus = inner;
+
+    let slots = |mixer: &TrackMixer, ids: &[u64]| {
+        let mut expected = SlotMask::EMPTY;
+        for (idx, channel) in mixer.channels.iter().enumerate() {
+            if channel.in_use && ids.contains(&channel.track_id) {
+                expected.insert(idx);
+            }
+        }
+        expected
+    };
+    let expected = slots(mixer, &[lead, inner, outer, pre, automated]);
+    assert_eq!(assert_no_alloc(|| mixer.solo_mask()), expected);
+    mixer.find_slot_mut(lead).unwrap().solo = false;
+    mixer.find_slot_mut(outer).unwrap().output_bus = 0;
+    mixer.find_slot_mut(inner).unwrap().solo = true;
+    let expected = slots(mixer, &[lead, sibling, inner, outer, pre, automated]);
+    assert_eq!(assert_no_alloc(|| mixer.solo_mask()), expected);
+
+    // A return is solo-safe but does not start a solo traversal.
+    mixer.find_slot_mut(inner).unwrap().solo = false;
+    mixer.find_slot_mut(pre).unwrap().solo = true;
+    assert!(assert_no_alloc(|| mixer.solo_mask()).is_empty());
 }
 
 #[test]
@@ -2548,6 +3166,8 @@ fn frozen_track_renders_unity_without_double_utility() {
     ));
     let schedule = AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            joins_previous: false,
+            joins_next: false,
             track_id: track,
             clip_id,
             start_tick: 0,
@@ -2591,6 +3211,8 @@ fn audio_clip_fades_ramp_from_silence_with_an_equal_power_curve() {
     ));
     let schedule = AudioClips::Legacy(Box::new(AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            joins_previous: false,
+            joins_next: false,
             track_id: 7,
             clip_id: 1,
             start_tick: 0,
@@ -2609,6 +3231,7 @@ fn audio_clip_fades_ramp_from_silence_with_an_equal_power_curve() {
     let (mut l, mut r) = (vec![0.0_f32; frames], vec![0.0_f32; frames]);
     let tempo_map = TempoMap::constant(120.0);
     let ctx = AudioRenderContext {
+        loop_wrapped: false,
         start_sample: 0,
         playing: true,
         loop_region: LoopRegion {
@@ -2633,6 +3256,95 @@ fn audio_clip_fades_ramp_from_silence_with_an_equal_power_curve() {
     assert_eq!(l, r);
 }
 
+/// A 1 s, 0.5 DC clip at 120 BPM (`0..1_920` ticks, 24_000 samples per
+/// 960 ticks) split into the given `(start, end, joins_previous, joins_next)`
+/// entries.
+fn dc_clip_entries(entries: &[(u64, u64, bool, bool)]) -> AudioClips {
+    use daw_core::{DecodedAudio, ScheduledAudioClip};
+    let decoded = Arc::new(DecodedAudio::from_channels(
+        48_000,
+        vec![0.5; 48_000],
+        vec![0.5; 48_000],
+        Vec::new(),
+    ));
+    AudioClips::Legacy(Box::new(AudioClipSchedule {
+        clips: entries
+            .iter()
+            .map(
+                |&(start_tick, end_tick, joins_previous, joins_next)| ScheduledAudioClip {
+                    joins_previous,
+                    joins_next,
+                    track_id: 7,
+                    clip_id: 1,
+                    start_tick,
+                    end_tick,
+                    offset_secs: 0.0,
+                    gain: 1.0,
+                    fade_in_ticks: 0,
+                    fade_out_ticks: 0,
+                    fade_in_curve: daw_core::FadeCurve::EqualPower,
+                    fade_out_curve: daw_core::FadeCurve::EqualPower,
+                    playback_rate: 1.0,
+                    buffer: Arc::clone(&decoded),
+                },
+            )
+            .collect(),
+    }))
+}
+
+#[test]
+fn looped_clip_cycles_play_through_their_seam_without_a_dip() {
+    let schedule = dc_clip_entries(&[(0, 960, false, true), (960, 1_920, true, false)]);
+    let frames = 48_000;
+    let (mut l, mut r) = (vec![0.0_f32; frames], vec![0.0_f32; frames]);
+    let tempo_map = TempoMap::constant(120.0);
+    let ctx = AudioRenderContext {
+        loop_wrapped: false,
+        start_sample: 0,
+        playing: true,
+        loop_region: LoopRegion::default(),
+        tempo_map: &tempo_map,
+        sample_rate: 48_000,
+    };
+    render_track_audio_clips(&schedule, 7, &mut l, &mut r, frames, ctx);
+    let seam = l[23_900..24_100].iter().fold(1.0_f32, |m, &x| m.min(x));
+    assert!(seam > 0.49, "the cycle seam dips to {seam}");
+    // The clip's own outer edges still de-click.
+    assert!(l[0].abs() < 1e-3 && l[frames - 1].abs() < 1e-3);
+}
+
+#[test]
+fn playing_into_the_loop_start_does_not_dip_but_a_wrap_still_de_clicks() {
+    let schedule = dc_clip_entries(&[(0, 1_920, false, false)]);
+    let tempo_map = TempoMap::constant(120.0);
+    let loop_region = LoopRegion {
+        enabled: true,
+        start_tick: 960,
+        end_tick: 1_920,
+    };
+    let render = |start_sample: u64, frames: usize, loop_wrapped: bool| {
+        let (mut l, mut r) = (vec![0.0_f32; frames], vec![0.0_f32; frames]);
+        let ctx = AudioRenderContext {
+            loop_wrapped,
+            start_sample,
+            playing: true,
+            loop_region,
+            tempo_map: &tempo_map,
+            sample_rate: 48_000,
+        };
+        render_track_audio_clips(&schedule, 7, &mut l, &mut r, frames, ctx);
+        l
+    };
+    // First pass: playback runs from bar start straight through the loop start.
+    let first = render(23_000, 2_000, false);
+    let dip = first.iter().fold(1.0_f32, |m, &x| m.min(x));
+    assert!(dip > 0.49, "playing into the loop start dips to {dip}");
+    // After a wrap the loop start is a jump: it ramps up from silence.
+    let wrapped = render(24_000, 200, true);
+    assert!(wrapped[0].abs() < 1e-3, "{}", wrapped[0]);
+    assert!(wrapped[199] > 0.49);
+}
+
 #[test]
 fn audio_clip_fades_use_mapped_tick_spans_and_keep_source_speed_fixed() {
     use daw_core::{DecodedAudio, ScheduledAudioClip};
@@ -2641,6 +3353,8 @@ fn audio_clip_fades_use_mapped_tick_spans_and_keep_source_speed_fixed() {
     let source: Vec<_> = (0..16_000).map(|sample| sample as f32 / 16_000.0).collect();
     let schedule = AudioClips::Prepared(Box::new(PreparedAudioClips::new(AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            joins_previous: false,
+            joins_next: false,
             track_id: 7,
             clip_id: 1,
             start_tick: 480,
@@ -2668,6 +3382,7 @@ fn audio_clip_fades_use_mapped_tick_spans_and_keep_source_speed_fixed() {
         }],
     );
     let ctx = AudioRenderContext {
+        loop_wrapped: false,
         start_sample: 0,
         playing: true,
         loop_region: LoopRegion {
@@ -2687,6 +3402,7 @@ fn audio_clip_fades_use_mapped_tick_spans_and_keep_source_speed_fixed() {
             &mut right[start..end],
             end - start,
             AudioRenderContext {
+                loop_wrapped: false,
                 start_sample: start as u64,
                 ..ctx
             },
@@ -2765,6 +3481,8 @@ fn audio_clip_pitch_resampling_and_swap_are_allocation_free() {
 
     let initial_schedule = AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            joins_previous: false,
+            joins_next: false,
             track_id: 1,
             clip_id: 500,
             start_tick: 0,
@@ -2781,6 +3499,8 @@ fn audio_clip_pitch_resampling_and_swap_are_allocation_free() {
     };
     let replacement_schedule = Box::new(AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            joins_previous: false,
+            joins_next: false,
             track_id: 1,
             clip_id: 501,
             start_tick: 0,
@@ -3073,6 +3793,8 @@ fn latent_return_effects_stay_in_time_with_the_dry_tracks() {
     ));
     let schedule = AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            joins_previous: false,
+            joins_next: false,
             track_id: dry,
             clip_id: 1,
             start_tick: 0,
@@ -3296,6 +4018,8 @@ fn grouped_track_and_direct_track_align_under_assert_no_alloc() {
         let mut samples = vec![0.0; 512];
         samples[256] = 0.5;
         daw_core::ScheduledAudioClip {
+            joins_previous: false,
+            joins_next: false,
             track_id,
             clip_id: track_id,
             start_tick: 0,
@@ -3928,6 +4652,8 @@ fn two_sidechained_inserts_preserve_impulse_shape() {
     ));
     let schedule = AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            joins_previous: false,
+            joins_next: false,
             track_id: cons,
             clip_id: cons,
             start_tick: 0,
@@ -4251,6 +4977,8 @@ fn master_sidechain_tap_accumulates_across_chunk_sub_slices() {
     ));
     let schedule = AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            joins_previous: false,
+            joins_next: false,
             track_id: source,
             clip_id: 1,
             start_tick: 0,
@@ -4879,6 +5607,8 @@ fn clap_effect_latency_is_compensated_across_tracks() {
         clips: [left, right]
             .into_iter()
             .map(|track_id| ScheduledAudioClip {
+                joins_previous: false,
+                joins_next: false,
                 track_id,
                 clip_id: track_id,
                 start_tick: 0,
@@ -4968,6 +5698,8 @@ fn impulse_arrivals_with(
         clips: sources
             .iter()
             .map(|&track_id| ScheduledAudioClip {
+                joins_previous: false,
+                joins_next: false,
                 track_id,
                 clip_id: track_id,
                 start_tick: 0,
@@ -5158,11 +5890,12 @@ fn pdc_live_engine_matches_offline_rendering() {
     assert_eq!(live, offline);
 }
 
-/// The live path model and the off-thread `routing_plan` compiler are
-/// independent implementations of the same latency maths: they must
-/// agree on every node's output time and on the master arrival.
+/// Every node's output time follows the longest latent path into it. With
+/// a 37-frame plug-in on Nested, Inner and Return: Nested leaves at 37,
+/// Inner waits for it and adds its own (74), Return waits for Nested's
+/// send (37) and adds its own (74), and Outer and the master line up at 74.
 #[test]
-fn live_path_latencies_match_the_routing_plan_compiler() {
+fn live_path_latencies_follow_the_longest_latent_path() {
     use crate::clap_host::LoadedClapPlugin;
     let (mut project, dry) = unity_project();
     let nested = project.add_track("Nested").unwrap();
@@ -5202,40 +5935,19 @@ fn live_path_latencies_match_the_routing_plan_compiler() {
     let mut buf = vec![0.0; 256];
     engine.render_interleaved_f32(&mut buf, 2);
     let paths = engine.mixer.path_latencies();
-    let slots: Vec<(u64, u16)> = engine
-        .mixer
-        .channels
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.in_use)
-        .map(|(idx, c)| (c.track_id, idx as u16))
-        .collect();
-    let latencies: Vec<(u64, u32)> = project
-        .tracks
-        .iter()
-        .map(|t| {
-            let (instrument, effects) = engine.mixer.clap_rack.track_latencies(t.id);
-            let own = if t.is_group() || t.is_return() {
-                effects
-            } else {
-                instrument + effects
-            };
-            (t.id, own as u32)
-        })
-        .collect();
-    let plan = crate::routing_plan::compile_routing_plan(
-        &crate::routing_plan::routing_inputs_from_project(&project, &slots, &latencies),
-    );
-    assert_eq!(plan.master_arrival_frames, paths.master);
-    assert_eq!(paths.master, 74);
-    for step in plan.steps.iter() {
-        let idx = usize::from(step.track_slot);
-        assert_eq!(
-            step.out_latency_frames, paths.out_time[idx],
-            "out time of track {}",
-            step.track_id
-        );
+    let out_time = |track: u64| {
+        let slot = engine
+            .mixer
+            .channels
+            .iter()
+            .position(|c| c.in_use && c.track_id == track)
+            .unwrap();
+        paths.out_time[slot]
+    };
+    for (track, expected) in [(dry, 0), (nested, 37), (inner, 74), (ret, 74), (outer, 74)] {
+        assert_eq!(out_time(track), expected, "out time of track {track}");
     }
+    assert_eq!(paths.master, 74);
     drop(engine);
     drop(loaded);
 }
@@ -5263,7 +5975,28 @@ fn path_latency_computation_is_cheap_at_the_track_limit() {
             assert!(project.set_send_level(id, ret, 0.5));
         }
     }
-    let (engine, _channels) = AudioEngine::from_project(48_000, &project);
+    let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+    let (_plugin, node) = crate::clap_host::LoadedClapPlugin::load_from_entry(
+        &crate::clap_host::tests::load_latency_entry(),
+        "/virtual/latency.clap",
+        "org.overdaw.test.latency",
+        "Test Delay",
+        ClapPluginRole::Effect(0),
+        48_000,
+        MAX_BLOCK_FRAMES,
+        None,
+    )
+    .unwrap();
+    channels
+        .clap_cmd_tx
+        .push(ClapTrackCommand::SetNode {
+            track_id: groups[0],
+            role: ClapPluginRole::Effect(0),
+            node: Some(node),
+        })
+        .unwrap();
+    engine.render_interleaved_f32(&mut [0.0; 128], 2);
+    assert_eq!(engine.mixer.path_latencies().master, 37);
     // Best of several batches: a shared CI runner's preemption only ever
     // inflates a batch, so the fastest one reflects the real cost (a single
     // 2,000-call mean swung between ~0.6 and ~1.75 ms on macOS runners).
@@ -5290,6 +6023,7 @@ fn path_latency_computation_is_cheap_at_the_track_limit() {
         per_call < std::time::Duration::from_micros(1_500),
         "{per_call:?}"
     );
+    drop(engine);
 }
 
 #[test]
@@ -5318,6 +6052,8 @@ fn sidechain_tap_is_not_shifted_by_stage_compensation() {
     ));
     let schedule = AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            joins_previous: false,
+            joins_next: false,
             track_id: source,
             clip_id: 1,
             start_tick: 0,
@@ -5415,6 +6151,8 @@ fn instrument_send_stays_aligned_with_dry_when_group_is_latent() {
     ));
     let schedule = AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            joins_previous: false,
+            joins_next: false,
             track_id: dry,
             clip_id: 1,
             start_tick: 0,
@@ -6050,6 +6788,8 @@ fn hi_res_clip_downsampling_rejects_aliases() {
         project.master_volume = 1.5;
         let schedule = AudioClipSchedule {
             clips: vec![ScheduledAudioClip {
+                joins_previous: false,
+                joins_next: false,
                 track_id,
                 clip_id: 910,
                 start_tick: 0,
@@ -6244,6 +6984,14 @@ fn direct_hardware_outputs_hit_their_pair_and_bypass_master() {
             peaks[usize::from(pair)] > 0.001,
             "pair {pair} must carry the direct track: {peaks:?}"
         );
+        let snap = io.telemetry.read_and_reset_peaks();
+        let (left, right) = snap.track_peak(track);
+        assert!(left.max(right) > 0.001, "the direct track still meters");
+        assert_eq!(
+            (snap.peak_left, snap.peak_right),
+            (0.0, 0.0),
+            "pair {pair} bypasses the silent master"
+        );
         for (index, &peak) in peaks.iter().enumerate() {
             if index != usize::from(pair) {
                 assert!(
@@ -6253,6 +7001,27 @@ fn direct_hardware_outputs_hit_their_pair_and_bypass_master() {
             }
         }
     }
+}
+
+#[test]
+fn output_test_tone_stays_off_master_with_a_direct_route() {
+    let mut project = Project::demo_4bar();
+    // Out 3/4 is configured but idle. Audition Out 1/2 with transport stopped.
+    assert!(project.set_hardware_output(project.tracks[0].id, Some(1)));
+    let (mut engine, mut io) = AudioEngine::from_project(48_000, &project);
+    io.cmd_tx.push(Command::SetOutputTestTone(Some(0))).unwrap();
+    let mut output = [0.0_f32; 512 * 4];
+    assert_no_alloc(|| engine.render_interleaved_f32(&mut output, 4));
+    let peak = output
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|f| f[0].abs())
+        .fold(0.0, f32::max);
+    assert!(peak > 0.1);
+    assert_eq!(io.telemetry.monitor_peak(), peak);
+    let snap = io.telemetry.read_and_reset_peaks();
+    assert_eq!((snap.peak_left, snap.peak_right), (0.0, 0.0));
 }
 
 #[test]
@@ -6334,6 +7103,8 @@ fn impulse_schedule(sources: &[u64]) -> AudioClipSchedule {
         clips: sources
             .iter()
             .map(|&track_id| ScheduledAudioClip {
+                joins_previous: false,
+                joins_next: false,
                 track_id,
                 clip_id: track_id,
                 start_tick: 0,
@@ -6450,6 +7221,58 @@ fn hardware_outputs_align_with_master_insert_latency() {
 }
 
 #[test]
+fn zero_latency_path_leaves_and_reenters_when_master_bypass_changes() {
+    let (mut project, _) = unity_project();
+    let direct = project.add_track("Direct").unwrap();
+    assert!(project.set_hardware_output(direct, Some(1)));
+    let (mut engine, mut channels) = AudioEngine::from_project_live(48_000, &project);
+    let direct_idx = engine
+        .mixer
+        .channels
+        .iter()
+        .position(|c| c.in_use && c.track_id == direct)
+        .unwrap();
+    let (_plugin, node) = crate::clap_host::LoadedClapPlugin::load_from_entry(
+        &crate::clap_host::tests::load_latency_entry(),
+        "/virtual/latency.clap",
+        "org.overdaw.test.latency",
+        "Test Delay",
+        ClapPluginRole::Effect(0),
+        48_000,
+        MAX_BLOCK_FRAMES,
+        None,
+    )
+    .unwrap();
+    let render = |engine: &mut AudioEngine| {
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut [0.0; 128], 4));
+        let paths = assert_no_alloc(|| engine.mixer.path_latencies());
+        paths.out_delay[direct_idx]
+    };
+    assert_eq!(render(&mut engine), 0);
+    channels
+        .clap_cmd_tx
+        .push(ClapTrackCommand::SetNode {
+            track_id: daw_core::MASTER_BUS_ID,
+            role: ClapPluginRole::Effect(0),
+            node: Some(node),
+        })
+        .unwrap();
+    assert_eq!(render(&mut engine), 37);
+    for bypassed in [true, false, true] {
+        channels
+            .clap_cmd_tx
+            .push(ClapTrackCommand::SetBypassed {
+                track_id: daw_core::MASTER_BUS_ID,
+                role: ClapPluginRole::Effect(0),
+                bypassed,
+            })
+            .unwrap();
+        assert_eq!(render(&mut engine), if bypassed { 0 } else { 37 });
+    }
+    drop(engine);
+}
+
+#[test]
 fn hardware_direct_track_renders_into_stem_export() {
     let (mut project, direct) = unity_project();
     assert!(project.set_hardware_output(direct, Some(1)));
@@ -6518,4 +7341,124 @@ fn mpe_unisons_bends_and_note_off_keep_member_channels() {
         );
         assert_eq!(sent, [(0, [0x80 | ch, 60, 0], 3)]);
     }
+}
+
+#[test]
+fn submix_preserves_parallel_dry_and_wet_latency_in_live_and_offline_engines() {
+    let (mut project, direct) = unity_project();
+    let a = project.add_track("A").unwrap();
+    let b = project.add_track("B").unwrap();
+    let parent = project.add_group_track("Pre-existing bus").unwrap();
+    let ambience = project.add_return_track("Ambience").unwrap();
+    assert!(project.set_output_bus(a, Some(parent)));
+    assert!(project.set_output_bus(b, Some(parent)));
+    assert!(project.set_send_level(a, ambience, 0.3));
+    assert!(project.set_send_level(b, ambience, 0.5));
+    assert!(project.set_send_pre_fader(a, ambience, true));
+    let mut grouped = project.clone();
+    grouped.add_submix("New group", &[a, b]).unwrap();
+
+    for live in [false, true] {
+        let before = impulse_arrivals_with(&project, &[direct, a, b], &[parent, ambience], live);
+        let after = impulse_arrivals_with(&grouped, &[direct, a, b], &[parent, ambience], live);
+        assert_eq!(before, (vec![256 + 37], 37));
+        assert_eq!(after, before);
+    }
+}
+
+#[test]
+fn submix_unity_renders_the_same_mix_and_adds_one_working_meter() {
+    let mut project = Project::demo_4bar();
+    let a = project.tracks[0].id;
+    let b = project.duplicate_track(a).unwrap();
+    let dry = project.duplicate_track(a).unwrap();
+    let return_id = project.add_return_track("Send").unwrap();
+    for (id, gain, pan) in [(a, 0.45, -0.28), (b, 0.25, 0.39), (dry, 0.2, -0.4)] {
+        let track = project.track_mut(id).unwrap();
+        track.volume = gain;
+        track.pan = pan;
+    }
+    assert!(project.set_send_level(a, return_id, 0.3));
+    assert!(project.set_send_level(b, return_id, 0.5));
+    assert!(project.set_send_pre_fader(a, return_id, true));
+
+    let mut grouped = project.clone();
+    let bus = grouped.add_submix("Keys and doubles", &[a, b]).unwrap();
+    let mut solo_before = project.clone();
+    let mut solo_after = grouped.clone();
+    solo_before.track_mut(a).unwrap().solo = true;
+    solo_after.track_mut(a).unwrap().solo = true;
+    for (before, after) in [(&project, &grouped), (&solo_before, &solo_after)] {
+        let before = render_project_no_alloc(before, 24_000);
+        let after = render_project_no_alloc(after, 24_000);
+        let peak = before
+            .iter()
+            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        let error = before
+            .iter()
+            .zip(&after)
+            .fold(0.0_f32, |error, (a, b)| error.max((a - b).abs()));
+        assert!(peak > 0.03, "{peak}");
+        assert!(error < 2e-6, "unity group changed the mix: {error:e}");
+        println!("48 kHz submix unity: peak={peak:.6}, peak residual={error:e}");
+    }
+
+    let (mut engine, mut channels) = AudioEngine::from_project(48_000, &grouped);
+    channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+    let mut block = [0.0_f32; 256 * 2];
+    for _ in 0..16 {
+        engine.render_interleaved_f32(&mut block, 2);
+    }
+    let peaks = channels.telemetry.read_and_reset_peaks();
+    for id in [a, b, dry, return_id, bus] {
+        let (l, r) = peaks.track_peak(id);
+        assert!(l > 0.001 && r > 0.001, "silent meter {id}: {l}, {r}");
+    }
+    assert!(peaks.peak_left > 0.03 && peaks.peak_right > 0.03);
+}
+
+#[test]
+fn submix_keeps_the_hardware_mix_off_master() {
+    let mut project = Project::demo_4bar();
+    let a = project.tracks[0].id;
+    let b = project.duplicate_track(a).unwrap();
+    assert!(project.set_hardware_output(a, Some(1)));
+    assert!(project.set_hardware_output(b, Some(1)));
+    for id in [a, b] {
+        project.track_mut(id).unwrap().volume = 0.3;
+    }
+    project.master_volume = 0.0;
+    let mut grouped = project.clone();
+    grouped.add_submix("Cue gang", &[a, b]).unwrap();
+
+    let render = |project: &Project| {
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, project);
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut out = vec![0.0; 4096 * 4];
+        for block in out.chunks_mut(128 * 4) {
+            assert_no_alloc::assert_no_alloc(|| engine.render_interleaved_f32(block, 4));
+        }
+        out
+    };
+    let before = render(&project);
+    let after = render(&grouped);
+    let (main, direct, residual) = before
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(after.as_chunks::<4>().0)
+        .fold(
+            (0.0_f32, 0.0_f32, 0.0_f32),
+            |(main, direct, residual), (a, b)| {
+                (
+                    main.max(b[0].abs()).max(b[1].abs()),
+                    direct.max(b[2].abs()).max(b[3].abs()),
+                    residual.max((a[2] - b[2]).abs()).max((a[3] - b[3]).abs()),
+                )
+            },
+        );
+    assert_eq!(main, 0.0);
+    assert!(direct > 0.03);
+    assert!(residual < 2e-6, "direct cue changed: {residual:e}");
+    println!("48 kHz Out 3/4: peak={direct:.6}, peak residual={residual:e}, Master={main}");
 }

@@ -4,6 +4,8 @@ use super::*;
 pub(super) struct Palette {
     query: Option<String>,
     selected: usize,
+    scope: Scope,
+    last_space: egui::Vec2,
     pub(super) edit: Option<(EditorFocus, CommandId)>,
 }
 
@@ -12,9 +14,92 @@ impl Palette {
         self.query.is_some()
     }
 
+    pub(super) fn open_tracks(&mut self) {
+        self.open();
+        self.scope = Scope::Tracks;
+    }
+
     pub fn open(&mut self) {
         self.query = Some(String::new());
         self.selected = 0;
+        self.scope = Scope::All;
+        self.last_space = egui::Vec2::ZERO;
+    }
+}
+
+const ROW_HEIGHT: f32 = 30.;
+const GAP: f32 = 6.;
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Scope {
+    #[default]
+    All,
+    Commands,
+    Tracks,
+    Markers,
+    Plugins,
+    Recent,
+    History,
+}
+
+impl Scope {
+    const FILTERS: [(Self, &'static str); 7] = [
+        (Self::All, "All"),
+        (Self::Commands, "Commands"),
+        (Self::Tracks, "Tracks"),
+        (Self::Markers, "Markers"),
+        (Self::Plugins, "Plug-ins"),
+        (Self::Recent, "Recent"),
+        (Self::History, "History"),
+    ];
+
+    fn includes(self, entry: &PaletteEntry) -> bool {
+        match self {
+            Self::All => true,
+            Self::Commands => matches!(entry.action, PaletteAction::Command(_)),
+            Self::Tracks => matches!(entry.action, PaletteAction::SelectTrack(_)),
+            Self::Markers => matches!(entry.action, PaletteAction::JumpMarker(_)),
+            Self::Plugins => matches!(entry.action, PaletteAction::AddPlugin(..)),
+            Self::Recent => matches!(entry.action, PaletteAction::Recent(_)),
+            Self::History => matches!(entry.action, PaletteAction::History(_)),
+        }
+    }
+
+    /// Use the same list, order and keyboard controls even when the entire
+    /// segmented control no longer fits the zoomed window.
+    fn show(&mut self, ui: &mut egui::Ui) {
+        use crate::theme::{self, Size};
+        let options = Self::FILTERS;
+        let index = options.iter().position(|(scope, _)| scope == self).unwrap();
+        let next = options[(index + 1) % options.len()].0;
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)) {
+            *self = options[(index + options.len() - 1) % options.len()].0;
+        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
+            *self = next;
+        }
+        let width = theme::segmented_width(ui, &options.map(|(_, name)| name), Size::Small);
+        ui.horizontal(|ui| {
+            if width <= ui.available_width() {
+                theme::segmented(ui, "scope", self, &options, Size::Small);
+            } else {
+                let label = options.iter().find(|(scope, _)| scope == self).unwrap().1;
+                if ui
+                    .add(
+                        theme::Button::new(format!("Filter: {label}"))
+                            .small()
+                            .tooltip("Cycle filters with Tab or Shift+Tab"),
+                    )
+                    .clicked()
+                {
+                    *self = next;
+                }
+            }
+            for key in ["Tab", "Esc"] {
+                if ui.available_width() >= 36. {
+                    theme::keycap(ui, key);
+                }
+            }
+        });
     }
 }
 
@@ -23,101 +108,106 @@ impl DawApp {
         if self.palette.query.is_none() {
             return;
         }
-        let entries = self.palette_entries(ctx);
+        let mut entries = self.palette_entries(ctx);
         let mut chosen = None;
         let id = egui::Id::unique("command_palette");
-        // Spotlight-style: anchored near the top so results grow downward under the
-        // search box instead of re-centering as the list length changes.
+        // Anchor independently of result count, including after a live zoom.
+        let view = ctx.content_rect();
+        let top = ((view.height() - 520.) * 0.4).clamp(8., 88.);
+        let frame = crate::theme::dialog_frame().inner_margin(egui::Margin::same(10));
+        let space = view.size() - frame.total_margin().sum() - egui::vec2(16., top + 8.);
         let modal = egui::Modal::new(id)
-            .area(egui::Modal::default_area(id).anchor(egui::Align2::CENTER_TOP, [0.0, 88.0]))
-            .frame(crate::theme::dialog_frame().inner_margin(egui::Margin::same(10)))
+            .area(
+                egui::Modal::default_area(id)
+                    .constrain_to(view)
+                    .anchor(egui::Align2::CENTER_TOP, [0.0, top]),
+            )
+            .frame(frame)
             .show(ctx, |ui| {
-                ui.set_width(PALETTE_WIDTH);
+                use crate::theme::{self, palette};
+                let width = space.x.clamp(144., PALETTE_WIDTH);
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing.y = GAP;
                 let query = self.palette.query.as_mut().expect("palette is open");
-                let search = crate::theme::search_field(
+                let search = theme::search_field(
                     ui,
                     "command_palette_query",
                     query,
-                    "Search commands, tracks, markers and plug-ins",
+                    if width >= 360. {
+                        "Search commands, shortcuts and project items"
+                    } else {
+                        "Search or type a shortcut"
+                    },
                 );
                 search.request_focus();
-                if search.changed() {
+                let old_scope = self.palette.scope;
+                if space.y >= 108. {
+                    self.palette.scope.show(ui);
+                }
+                let changed = search.changed() || old_scope != self.palette.scope;
+                if changed {
                     self.palette.selected = 0;
                 }
+                entries.retain(|entry| self.palette.scope.includes(entry));
                 let matches = rank_palette_entries(&entries, query);
-                ui.add_space(6.0);
                 if matches.is_empty() {
-                    ui.add_space(10.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            egui::RichText::new("No matching commands")
-                                .color(crate::theme::palette::TEXT_MUTED),
+                    ui.horizontal(|ui| {
+                        if ui.add(theme::Button::new("Reset search").small()).clicked() {
+                            self.palette.open();
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("No results").color(palette::TEXT_MUTED),
+                            )
+                            .truncate(),
                         );
                     });
-                    ui.add_space(10.0);
                     return;
                 }
-                let selected = &mut self.palette.selected;
-                *selected = (*selected).min(matches.len() - 1);
-                let previous = *selected;
-                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
-                    && let Some(next) = (*selected + 1..matches.len()).find(|&i| matches[i].enabled)
-                {
-                    *selected = next;
-                }
-                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
-                    && let Some(prev) = (0..*selected).rev().find(|&i| matches[i].enabled)
-                {
-                    *selected = prev;
-                }
-                // Leave wheel scrolling alone until keyboard navigation resumes.
-                let reveal = search.changed() || search.gained_focus() || previous != *selected;
-                if matches[*selected].enabled && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    chosen = Some(matches[*selected].action.clone());
-                }
+                let remaining = space.y - ui.min_size().y - GAP;
+                let footer = ui.spacing().interact_size.y + GAP;
+                let show_footer = remaining >= ROW_HEIGHT + footer;
+                let height = if show_footer {
+                    remaining - footer
+                } else {
+                    remaining
+                };
+                let rows = (height / ROW_HEIGHT).floor().clamp(1., 13.) as usize;
+                let previous = self.palette.selected;
+                let selected = ui.input_mut(|i| navigate(i, previous, rows, matches.len()));
+                self.palette.selected = selected;
+                // Leave wheel scrolling alone until the user navigates or resizes.
+                let reveal = changed
+                    || search.gained_focus()
+                    || previous != selected
+                    || self.palette.last_space != space;
+                self.palette.last_space = space;
                 let query = query.clone();
+                let current = matches[selected];
                 egui::ScrollArea::vertical()
-                    .max_height(400.0)
+                    .min_scrolled_height(ROW_HEIGHT)
+                    .max_height(rows as f32 * ROW_HEIGHT)
+                    .animated(false)
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.spacing_mut().item_spacing.y = 0.;
                         for (idx, entry) in matches.iter().enumerate() {
-                            let response = palette_row(ui, entry, &query, idx == *selected);
-                            if response.clicked() {
+                            let response = palette_row(ui, entry, &query, idx == selected, self);
+                            if entry.enabled && response.clicked() {
                                 chosen = Some(entry.action.clone());
                             }
-                            if reveal && idx == *selected {
+                            if reveal && idx == selected {
                                 response.scroll_to_me(None);
                             }
                         }
                     });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let hint = |ui: &mut egui::Ui, key: &str, text: &str| {
-                        crate::theme::keycap(ui, key);
-                        ui.label(
-                            egui::RichText::new(text)
-                                .size(11.0)
-                                .color(crate::theme::palette::TEXT_FAINT),
-                        );
-                        ui.add_space(8.0);
-                    };
-                    hint(ui, "\u{2191}\u{2193}", "Navigate");
-                    hint(ui, "Enter", "Run");
-                    hint(ui, "Esc", "Close");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} result{}",
-                                matches.len(),
-                                if matches.len() == 1 { "" } else { "s" }
-                            ))
-                            .size(11.0)
-                            .color(crate::theme::palette::TEXT_FAINT),
-                        );
-                    });
-                });
+                let enter =
+                    ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                let run = show_footer && self.palette_footer(ui, current, matches.len());
+                if (run || enter) && current.enabled {
+                    chosen = Some(current.action.clone());
+                }
             });
+
         if chosen.is_some()
             || self
                 .focus
@@ -156,6 +246,12 @@ impl DawApp {
                 let Some(plugin) = self.clap.discovered.get(index).cloned() else {
                     return;
                 };
+                if self.master_selected() {
+                    if !instrument {
+                        self.insert_master_effect(plugin, time);
+                    }
+                    return;
+                }
                 let Some(track_id) = track else {
                     self.set_status("Select a track first", true, time);
                     return;
@@ -214,6 +310,58 @@ impl DawApp {
     }
 }
 
+// Don't silently promote another action (e.g. Delete Track) when the best
+// match (Delete Selection) is unavailable. Let keyboard users inspect why.
+fn navigate(input: &mut egui::InputState, index: usize, page: usize, count: usize) -> usize {
+    use egui::{Key, Modifiers};
+    let mut delta = |key| input.count_and_consume_key(Modifiers::NONE, key);
+    let down = delta(Key::ArrowDown) + page * delta(Key::PageDown);
+    let up = delta(Key::ArrowUp) + page * delta(Key::PageUp);
+    (index + down).saturating_sub(up).min(count - 1)
+}
+
+impl DawApp {
+    /// Even after manual wheel scrolling, make the exact Enter target explicit.
+    fn palette_footer(&self, ui: &mut egui::Ui, current: &PaletteEntry, count: usize) -> bool {
+        use crate::theme::{self, palette};
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            if ui.available_width() >= 260. {
+                theme::keycap(ui, "↑↓");
+            }
+            ui.label(
+                egui::RichText::new(format!("{}/{}", self.palette.selected + 1, count))
+                    .size(12.)
+                    .color(palette::TEXT_MUTED),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let run = ui.add_enabled(
+                    current.enabled,
+                    theme::Button::primary("Run · Enter")
+                        .accessible_label(format!("Run {}", current.label)),
+                );
+                let detail = if current.enabled {
+                    &current.label
+                } else {
+                    current.hint(self)
+                };
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(detail)
+                            .size(12.)
+                            .color(palette::TEXT_MUTED),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(detail);
+                run.clicked()
+            })
+            .inner
+        })
+        .inner
+    }
+}
+
 /// What choosing a palette entry does.
 #[derive(Debug, Clone, PartialEq)]
 enum PaletteAction {
@@ -241,6 +389,104 @@ struct PaletteEntry {
 }
 
 impl PaletteEntry {
+    /// Guidance only: execution stays gated by the same command checks as the menus.
+    fn hint(&self, app: &DawApp) -> &'static str {
+        use CommandId::*;
+        let PaletteAction::Command(id) = self.action else {
+            return match self.action {
+                PaletteAction::JumpMarker(_) => "Stop recording first",
+                PaletteAction::AddPlugin(_, false) if app.master_selected() => {
+                    "Master effects full"
+                }
+                PaletteAction::AddPlugin(_, true) => "Select an instrument track",
+                PaletteAction::AddPlugin(_, false) => "Choose a free effect slot",
+                _ => "Unavailable",
+            };
+        };
+        match id {
+            _ if app.master_selected() && id.requires_track() => "Master selected · Choose a track",
+            Capture if app.master_selected() => "Arm a track to capture MIDI",
+            EffectParameters if app.master_selected() && app.project.master_effects.is_empty() => {
+                "Add a Master effect"
+            }
+            EffectParameters if app.master_selected() => "First Master effect not loaded",
+            ToggleReference | ClearReference => "Choose reference audio",
+            ClearSolo => "No solo tracks",
+            ClearRecent => "No recent projects",
+            Undo => "Nothing to undo",
+            Redo => "Nothing to redo",
+            ActualSize => "Already at 100%",
+            SetTempo | ToggleLoop => "Stop recording first",
+            GoToBar => "Wait for the take to finish",
+            TogglePunch | PunchSelection | PunchInPlayhead | PunchOutPlayhead
+                if app.recording.timing_locked() =>
+            {
+                crate::punch::LOCKED
+            }
+            PunchSelection => crate::punch::NO_SELECTION,
+            ScanPlugins => "Scan in progress",
+            InstrumentParameters => "Select a live instrument",
+            EffectParameters => "Select a live effect",
+            MasterReverb | MasterDelay => "Master effects full",
+            ReverbReturn | DelayReturn => "No free return slots",
+            OctaveUp | OctaveDown => "At octave limit",
+            NextMarker | PreviousMarker if app.is_recording() => "Stop recording first",
+            NextMarker => "No later marker",
+            PreviousMarker => "No earlier marker",
+            ExtractGuitar if !cfg!(feature = "onnx") => "Requires an ONNX build",
+            SplitIntoStems | ExtractGuitar | SliceToDrumRack | ConsolidateClip | StripSilence
+            | TranscribeClip | TranscribeDrums | SliceSampler => {
+                if app.is_recording() || app.recording.is_finalizing() {
+                    "Finish recording first"
+                } else if app.audio_to_midi.is_running() || app.clip_process.is_some() {
+                    "Wait for processing"
+                } else {
+                    "Select an unfrozen audio clip"
+                }
+            }
+            DeleteTrack
+                if app
+                    .selected_track_id
+                    .is_some_and(|id| app.recording.protects_track(id)) =>
+            {
+                "Finish recording first"
+            }
+            DrumTrack | NewPattern | ConvertPattern if app.is_recording() => "Stop recording first",
+            _ if app.undo.gesture_in_progress => "Finish the current edit",
+            DrumTrack | AddTrack | NewPattern | GroupBus => "Track limit reached",
+            ConvertPattern => "Select a step pattern",
+            DuplicateTrack => "Check track limits",
+            CreateClip | VolumeAutomation => "Select an unfrozen track",
+            Freeze | Bounce | BounceInPlace => "Check track type and clips",
+            _ if app.bottom_tab == BottomTab::Mixer => "Switch to an editor",
+            Copy | Cut | Delete | Duplicate if app.focus.editor == EditorFocus::PianoRoll => {
+                "Select notes in Piano Roll"
+            }
+            Paste => "Copy matching notes or clips",
+            _ if id.spec().group == crate::commands::Group::Notes => "Open MIDI in Piano Roll",
+            RepeatToLoopEnd if app.recording.session.is_some() || app.recording.is_finalizing() => {
+                "Finish recording first"
+            }
+            RepeatToLoopEnd => app
+                .timeline
+                .loop_repeat_count(&app.project, app.selected_track_id.zip(app.selected_clip))
+                .err()
+                .unwrap_or("Select clips in Arrange"),
+            InsertSilence | DeleteTime | DuplicateTime => "Enable a loop region",
+            Split => "Place playhead inside a clip",
+            Join => "Select MIDI clips to join",
+            ExpandTakes | FlattenTake => "Select a clip with takes",
+            HideAutomation => "No automation shown",
+            MoveTrackUp | MoveTrackDown => "Cannot move farther",
+            DeleteTrack | RenameTrack | SaveTrackTemplate => "Check track selection",
+            ReverseAudio | FollowTempo | NormalizeAudio | PitchUpOctave | PitchUp | PitchDown
+            | PitchDownOctave | Stretch50 | Stretch75 | Stretch150 | Stretch200 => {
+                "Select audio in Arrange"
+            }
+            _ => "Select a clip in Arrange",
+        }
+    }
+
     fn history(label: &str, steps: isize) -> Self {
         let direction = if steps < 0 { "Undo to" } else { "Redo to" };
         Self {
@@ -311,6 +557,7 @@ fn palette_row(
     entry: &PaletteEntry,
     query: &str,
     selected: bool,
+    app: &DawApp,
 ) -> egui::Response {
     use crate::theme::{palette, role, typography};
     let sense = if entry.enabled {
@@ -318,9 +565,16 @@ fn palette_row(
     } else {
         egui::Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), sense);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), sense);
+    let hint = (!entry.enabled).then(|| entry.hint(app));
+    let describe = || match hint {
+        Some(text) => format!("{}: {text}", entry.label),
+        None if !entry.shortcut.is_empty() => format!("{} ({})", entry.label, entry.shortcut),
+        None => entry.label.clone(),
+    };
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::Button, entry.enabled, selected, &entry.label)
+        egui::WidgetInfo::selected(egui::Role::Button, entry.enabled, selected, describe())
     });
     if !ui.is_rect_visible(rect) {
         return response;
@@ -338,7 +592,7 @@ fn palette_row(
         fill,
     );
     let base = if !entry.enabled {
-        palette::TEXT_FAINT.gamma_multiply(0.7)
+        palette::TEXT_MUTED
     } else if selected {
         role::ON_PRIMARY_CONTAINER
     } else {
@@ -351,7 +605,21 @@ fn palette_row(
     };
     // Right side first, so the label truncates before it.
     let mut right = rect.right() - 10.0;
-    if !entry.shortcut.is_empty() {
+    if let Some(tag) = hint.or_else(|| palette_category(entry.badge)) {
+        let galley = ui.painter().layout_no_wrap(
+            tag.to_owned(),
+            typography::label_regular(),
+            palette::TEXT_FAINT,
+        );
+        // On the narrowest windows keep the name, and show the reason in
+        // the footer, the hover text and the accessible name instead.
+        if galley.size().x <= rect.width() * 0.55 {
+            right -= galley.size().x;
+            let pos = egui::pos2(right, rect.center().y - galley.size().y / 2.);
+            ui.painter().galley(pos, galley, palette::TEXT_FAINT);
+            right -= 8.;
+        }
+    } else if !entry.shortcut.is_empty() {
         let mut child = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(egui::Rect::from_min_max(
@@ -362,18 +630,6 @@ fn palette_row(
         );
         crate::theme::keycap(&mut child, &entry.shortcut);
         right = child.min_rect().left() - 8.0;
-    } else if let Some(category) = palette_category(entry.badge) {
-        let galley = ui.painter().layout_no_wrap(
-            category.to_owned(),
-            typography::label_regular(),
-            palette::TEXT_FAINT,
-        );
-        let pos = egui::pos2(
-            right - galley.size().x,
-            rect.center().y - galley.size().y / 2.0,
-        );
-        right = pos.x - 8.0;
-        ui.painter().galley(pos, galley, palette::TEXT_FAINT);
     }
     let matched = palette_match_indices(&entry.label, query);
     let mut job = egui::text::LayoutJob::default();
@@ -395,45 +651,63 @@ fn palette_row(
     }
     job.wrap = egui::text::TextWrapping::truncate_at_width((right - rect.left() - 12.0).max(40.0));
     let galley = ui.painter().layout_job(job);
+    let elided = galley.elided;
     ui.painter().galley(
         egui::pos2(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0),
         galley,
         base,
     );
-    response
+    if elided || hint.is_some() {
+        response.on_hover_text(describe())
+    } else {
+        response
+    }
 }
 
-/// Match tier for `query` against `label` (lower is better, `None` no match):
-/// 0 = label prefix, 1 = word prefix, 2 = subsequence (or empty query).
-fn palette_score(label: &str, query: &str) -> Option<u32> {
-    let label = label.to_lowercase();
-    let query = query.trim().to_lowercase();
+/// Exact commands and aliases outrank prefixes, words and fuzzy matches.
+fn palette_score(entry: &PaletteEntry, query: &str) -> Option<u32> {
     if query.is_empty() {
-        return Some(2);
-    }
-    if label.starts_with(&query) {
         return Some(0);
     }
-    if label
-        .split_whitespace()
-        .any(|word| word.starts_with(&query))
+    let label = entry.label.to_lowercase();
+    let aliases = match entry.action {
+        PaletteAction::Command(id) => id.aliases(),
+        _ => &[],
+    };
+    if label == query {
+        return Some(0);
+    }
+    // A single letter remains a normal text query, not an accidental
+    // preference for a transport shortcut.
+    if aliases.contains(&query)
+        || (query.chars().count() > 1 && entry.shortcut.eq_ignore_ascii_case(query))
     {
         return Some(1);
     }
-    let mut chars = label.chars();
-    if query.chars().all(|wanted| chars.any(|c| c == wanted)) {
+    if label.starts_with(query) || aliases.iter().any(|a| a.starts_with(query)) {
         return Some(2);
     }
-    None
+    if label.split_whitespace().any(|word| word.starts_with(query)) {
+        return Some(3);
+    }
+    if label.contains(query) {
+        return Some(4);
+    }
+    let mut chars = label.chars();
+    query
+        .chars()
+        .all(|wanted| chars.any(|c| c == wanted))
+        .then_some(5)
 }
 
 /// Entries matching `query`, best tier first, stable within a tier.
 fn rank_palette_entries<'a>(entries: &'a [PaletteEntry], query: &str) -> Vec<&'a PaletteEntry> {
+    let query = query.trim().to_lowercase();
     let mut scored: Vec<(u32, usize, &PaletteEntry)> = entries
         .iter()
         .enumerate()
         .filter_map(|(index, entry)| {
-            palette_score(&entry.label, query).map(|score| (score, index, entry))
+            palette_score(entry, &query).map(|score| (score, index, entry))
         })
         .collect();
     scored.sort_by_key(|(score, index, _)| (*score, *index));
@@ -447,7 +721,15 @@ impl DawApp {
         let mut entries: Vec<PaletteEntry> = CommandId::ALL
             .iter()
             .map(|&id| PaletteEntry {
-                label: id.spec().label.to_owned(),
+                label: if self.master_selected()
+                    && matches!(
+                        id,
+                        CommandId::VolumeAutomation | CommandId::EffectParameters
+                    ) {
+                    format!("{} · Master", id.spec().label)
+                } else {
+                    id.spec().label.to_owned()
+                },
                 badge: "CMD",
                 shortcut: id.shortcut(ctx),
                 enabled: self.command_enabled(id, ctx),
@@ -515,12 +797,20 @@ impl DawApp {
             }
             if plugin.is_effect {
                 entries.push(PaletteEntry {
-                    label: format!("Insert effect: {}", plugin.name),
+                    label: if self.master_selected() {
+                        format!("Insert effect: {} · Master", plugin.name)
+                    } else {
+                        format!("Insert effect: {}", plugin.name)
+                    },
                     badge: "FX",
                     shortcut: String::new(),
-                    enabled: track.is_some_and(|t| {
-                        !t.is_frozen() && t.clap_effects.len() < daw_core::MAX_TRACK_EFFECTS
-                    }),
+                    enabled: if self.master_selected() {
+                        self.project.master_effects.len() < daw_core::MAX_TRACK_EFFECTS
+                    } else {
+                        track.is_some_and(|t| {
+                            !t.is_frozen() && t.clap_effects.len() < daw_core::MAX_TRACK_EFFECTS
+                        })
+                    },
                     action: PaletteAction::AddPlugin(index, false),
                 });
             }
@@ -556,6 +846,92 @@ mod tests {
         }
     }
 
+    #[test]
+    fn master_rejects_track_commands_instruments_and_overflowing_inserts() {
+        let mut app = DawApp::new();
+        let ctx = egui::Context::default();
+        app.bottom_tab = BottomTab::Devices;
+        app.selected_track_id = Some(daw_core::MASTER_BUS_ID);
+        assert_eq!(app.active_track_id(), None);
+        assert!(app.active_track_mut().is_none());
+        let tracks = app.project.tracks.clone();
+        for id in CommandId::ALL
+            .iter()
+            .copied()
+            .filter(|id| id.requires_track())
+        {
+            assert!(!app.command_enabled(id, &ctx), "{id:?}");
+            app.run_command(id, &ctx, 0.);
+        }
+        assert_eq!(app.project.tracks, tracks);
+        assert!(app.track_render.is_none());
+        assert!(app.files.picker.is_none());
+        app.run_command(CommandId::MasterDelay, &ctx, 0.);
+        let config = app.project.master_effects[0].clone();
+        app.project
+            .master_effects
+            .resize(daw_core::MAX_TRACK_EFFECTS, config.clone());
+        for entry in app.palette_entries(&ctx) {
+            if matches!(entry.action, PaletteAction::AddPlugin(..)) {
+                assert!(!entry.enabled, "{}", entry.label);
+            }
+        }
+        assert!(!app.command_enabled(CommandId::EffectParameters, &ctx));
+        let slot = (daw_core::MASTER_BUS_ID, ClapPluginRole::Effect(0));
+        app.clap.mounted.insert(
+            slot,
+            MountedClapRecord {
+                instance_id: 1,
+                config,
+                initial_state: None,
+            },
+        );
+        app.run_command(CommandId::EffectParameters, &ctx, 0.);
+        assert_eq!(app.clap.editor_slot, Some(slot));
+    }
+
+    #[test]
+    fn master_capture_keeps_the_phrase_until_a_track_is_armed() {
+        use daw_core::LiveMidiEvent;
+        let mut app = DawApp::new();
+        app.project = crate::demo::Starter::Song.project();
+        app.bottom_tab = BottomTab::Devices;
+        app.selected_track_id = Some(daw_core::MASTER_BUS_ID);
+        for track in &mut app.project.tracks {
+            track.armed = false;
+        }
+        let ctx = egui::Context::default();
+        app.retro.push(
+            LiveMidiEvent::NoteOn {
+                pitch: 64,
+                velocity: 100,
+            },
+            None,
+            0,
+            Some(0),
+        );
+        app.retro.push(
+            LiveMidiEvent::NoteOff { pitch: 64 },
+            None,
+            500_000_000,
+            Some(960),
+        );
+        assert!(!app.command_enabled(CommandId::Capture, &ctx));
+        let original = app.project.tracks.clone();
+        app.capture_retrospective_midi(0.);
+        assert_eq!(app.project.tracks, original);
+        assert!(app.retro.has_notes());
+        app.project.tracks[1].armed = true;
+        assert!(app.command_enabled(CommandId::Capture, &ctx));
+        app.run_command(CommandId::Capture, &ctx, 1.);
+        assert!(!app.retro.has_notes());
+        assert_eq!(app.project.tracks[0], original[0]);
+        assert_eq!(
+            app.project.tracks[1].clips.len(),
+            original[1].clips.len() + 1
+        );
+    }
+
     fn entry(label: &str, badge: &'static str) -> PaletteEntry {
         PaletteEntry {
             label: label.to_owned(),
@@ -563,6 +939,61 @@ mod tests {
             shortcut: String::new(),
             enabled: true,
             action: PaletteAction::Command(CommandId::Play),
+        }
+    }
+
+    #[test]
+    fn phrase_repeat_palette_explains_a_tempo_mismatch() {
+        let mut app = DawApp::new();
+        app.project = crate::empty_project();
+        let track = app.project.tracks[0].id;
+        let audio = app
+            .project
+            .add_audio_clip(track, "Mic", "mic.wav", 0, 960)
+            .unwrap();
+        app.project.tempo_points.push(daw_core::TempoPoint {
+            tick: 1920,
+            bpm: 60.0,
+        });
+        app.project.transport.loop_region = daw_core::LoopRegion {
+            enabled: true,
+            start_tick: 0,
+            end_tick: 2880,
+        };
+        app.selected_track_id = Some(track);
+        app.selected_clip = Some(crate::SelectedClip::Audio(audio));
+        app.focus.editor = crate::EditorFocus::Timeline;
+        let ctx = egui::Context::default();
+        let entries = app.palette_entries(&ctx);
+        let repeat = entries
+            .iter()
+            .find(|e| e.action == PaletteAction::Command(CommandId::RepeatToLoopEnd))
+            .unwrap();
+        assert!(!repeat.enabled);
+        assert_eq!(repeat.hint(&app), crate::clipboard::REPEAT_TEMPO_MISMATCH);
+    }
+
+    #[test]
+    fn studio_terms_find_the_first_enabled_action() {
+        let app = DawApp::new();
+        let entries = app.palette_entries(&egui::Context::default());
+        use CommandId::*;
+        for (query, id) in [
+            ("mic", InputSettings),
+            ("microphone", InputSettings),
+            ("library", SampleBrowser),
+            ("BPM", SetTempo),
+            ("mp3", ShareMp3),
+            ("render", ExportAudio),
+            ("effects", ShowDevices),
+            ("drums", DrumTrack),
+            ("piano", OpenPiano),
+        ] {
+            let first = rank_palette_entries(&entries, query)
+                .into_iter()
+                .find(|e| e.enabled)
+                .unwrap();
+            assert_eq!(first.action, PaletteAction::Command(id), "{query}");
         }
     }
 

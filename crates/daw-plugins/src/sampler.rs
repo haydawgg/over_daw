@@ -154,7 +154,7 @@ pub fn pack_sliced_sampler_state(
     let params_len = 8 + u32::from_le_bytes(out[4..8].try_into().unwrap_or([0; 4])) as usize * 12;
     let extra_len_at = params_len + 4;
     if out.get(params_len..params_len + 4) == Some(b"ODX1") && extra_len_at + 4 <= out.len() {
-        let extra_len = u32::from_le_bytes(out[extra_len_at..extra_len_at + 4].try_into().unwrap());
+        let extra_len = read_u32_le(&out, extra_len_at);
         let new_len = extra_len + table.len() as u32;
         out[extra_len_at..extra_len_at + 4].copy_from_slice(&new_len.to_le_bytes());
         out.extend_from_slice(&table);
@@ -322,8 +322,8 @@ impl Kernel for Sampler {
         if data.len() < 12 || &data[..4] != SAMPLE_MAGIC {
             return;
         }
-        let rate = u32::from_le_bytes(data[4..8].try_into().unwrap()).max(1);
-        let frames = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+        let rate = read_u32_le(data, 4).max(1);
+        let frames = read_u32_le(data, 8) as usize;
         if frames == 0 || frames > MAX_SAMPLE_FRAMES {
             return;
         }
@@ -356,8 +356,8 @@ impl Kernel for Sampler {
                 if offset + 8 > tail.len() {
                     break;
                 }
-                let start = u32::from_le_bytes(tail[offset..offset + 4].try_into().unwrap());
-                let end = u32::from_le_bytes(tail[offset + 4..offset + 8].try_into().unwrap());
+                let start = read_u32_le(tail, offset);
+                let end = read_u32_le(tail, offset + 4);
                 // Clamp to the loaded audio. Invalid/empty entries keep
                 // their index as `None` so later slices stay on their
                 // own keys instead of shifting down in pitch.
@@ -454,12 +454,24 @@ impl Kernel for Sampler {
         // freeze/export never clips either.
         let release_secs = params.get(RELEASE).copied().unwrap_or(0.25).max(0.001);
         let mut tail = release_secs * self.sample_rate;
-        if params.get(ONE_SHOT).copied().unwrap_or(0.0) > 0.5 {
+        if params.get(ONE_SHOT).copied().unwrap_or(0.5) > 0.5 {
             let frames = self.frame_count() as f32;
             let start = params.get(START).copied().unwrap_or(0.0).clamp(0.0, 1.0) * frames;
             let end = params.get(END).copied().unwrap_or(1.0).clamp(0.0, 1.0) * frames;
             let rate_ratio = self.sample_rate / self.pcm_rate.max(1) as f32;
-            tail = tail.max((end - start).max(0.0) * rate_ratio);
+            // Longest playback is the lowest possible key/pitch: root key 127
+            // with tune +100 cents and full downward bend (key 0). Account
+            // for pitch ratio so pitched-down one-shots are not truncated.
+            let root = params.get(ROOT_KEY).copied().unwrap_or(60.0);
+            let tune = params.get(TUNE).copied().unwrap_or(0.0) / 100.0;
+            let min_semitones = (0.0 - root + tune - 12.0).max(-84.0);
+            let min_pitch_ratio = 2.0_f32.powf(min_semitones / 12.0).max(0.015625);
+            tail = tail.max((end - start).max(0.0) / (rate_ratio * min_pitch_ratio));
+            // Slice playback is unity-pitched; cap by the longest slice.
+            for slice in self.slices.iter().flatten() {
+                let length = slice.1.saturating_sub(slice.0) as f32;
+                tail = tail.max(length / rate_ratio.max(f32::EPSILON));
+            }
         }
         tail.ceil() as u32
     }
@@ -580,6 +592,15 @@ impl Kernel for Sampler {
             right[frame] += mix_r;
         }
     }
+}
+
+/// Little-endian `u32` at `at`, or 0 past the end. Callers check lengths
+/// first, so the fallback only guards against a malformed state blob.
+fn read_u32_le(bytes: &[u8], at: usize) -> u32 {
+    bytes
+        .get(at..at.saturating_add(4))
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map_or(0, u32::from_le_bytes)
 }
 
 #[cfg(test)]

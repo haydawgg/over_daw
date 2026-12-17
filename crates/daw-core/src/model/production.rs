@@ -21,6 +21,23 @@ struct Strip {
     sends: Vec<TrackSend>,
 }
 
+impl MixSnapshot {
+    pub(super) fn sanitize_floats_for_save(&mut self) -> usize {
+        use super::sanitize::finite32;
+        let mut repaired = usize::from(finite32(&mut self.master, default_master_volume()));
+        for strip in &mut self.strips {
+            repaired += usize::from(finite32(&mut strip.level, 0.8));
+            repaired += usize::from(finite32(&mut strip.pan, 0.0));
+            repaired += usize::from(finite32(&mut strip.trim, 0.0));
+            repaired += usize::from(finite32(&mut strip.width, 1.0));
+            for send in &mut strip.sends {
+                repaired += usize::from(finite32(&mut send.level, 0.0));
+            }
+        }
+        repaired
+    }
+}
+
 impl Project {
     pub fn capture_mix(&mut self, slot: usize) {
         let Some(target) = self.mixes.get_mut(slot) else {
@@ -106,7 +123,7 @@ impl Project {
                 return Err("Unfreeze tracks before moving song sections");
             }
             for cut in [a, b, c] {
-                let row = draft.track(track.id).unwrap();
+                let row = draft.track(track.id).expect("draft is a clone of self");
                 let midi: Vec<_> = row
                     .clips
                     .iter()
@@ -135,17 +152,12 @@ impl Project {
             }
             // Guard both sides of the splice against interpolation to a
             // formerly distant breakpoint.
-            let mut edges = Vec::new();
-            for tick in [a, b, c] {
-                for x in [tick.checked_sub(1), Some(tick)].into_iter().flatten() {
-                    if let Some(v) = l.value_at(x) {
-                        edges.push((x, v))
-                    }
-                }
-            }
-            for (x, v) in edges {
-                l.insert_point(x, v);
-            }
+            let edges: Vec<u64> = [a, b, c]
+                .into_iter()
+                .flat_map(|tick| [tick.checked_sub(1), Some(tick)])
+                .flatten()
+                .collect();
+            l.anchor_at(&edges);
             for p in &mut l.points {
                 p.tick = shift(p.tick);
             }

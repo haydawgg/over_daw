@@ -1,5 +1,7 @@
 //! Standard MIDI File (`.mid`) import and export using `midly`.
 
+mod channels;
+
 use core::fmt;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -7,9 +9,11 @@ use std::path::Path;
 use midly::num::{u4, u7, u15, u24, u28};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
 
-use crate::model::{ClapPluginConfig, MidiControlKind, MidiControlPoint, MidiNote, Project, Track};
+use crate::model::{MidiControlKind, MidiControlPoint, MidiNote, Project};
 use crate::tempo::{TempoPoint, normalize_tempo_points};
 use crate::time::{DEFAULT_BPM, PPQ, TimeSignature, clamp_bpm};
+
+const MAX_MIDI_BYTES: u64 = 32 * 1024 * 1024;
 
 /// A parsed MIDI track ready to import into a [`Project`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +41,11 @@ pub enum MidiFileError {
     Io(std::io::Error),
     Parse(midly::Error),
     UnsupportedTimecodeTiming,
+    UnsupportedSequential,
+    ImportLimit(&'static str),
+    /// A delta time does not fit the SMF 28-bit field and would corrupt
+    /// later event timing if clamped.
+    DeltaTooLarge(u64),
     /// The project expands past the loop budgets; exporting would silently
     /// truncate repetitions, so it is refused instead.
     BudgetExceeded(String),
@@ -53,6 +62,15 @@ impl fmt::Display for MidiFileError {
                     "SMPTE timecode MIDI timing is unsupported (requires PPQ metrical)"
                 )
             }
+            Self::UnsupportedSequential => write!(
+                f,
+                "MIDI Format 2 contains independent sequential patterns; export them separately as Format 0 or 1"
+            ),
+            Self::ImportLimit(reason) => write!(f, "MIDI import limit exceeded: {reason}"),
+            Self::DeltaTooLarge(delta) => write!(
+                f,
+                "MIDI event delta {delta} ticks exceeds the Standard MIDI File 28-bit limit"
+            ),
             Self::BudgetExceeded(err) => write!(f, "project too large to export: {err}"),
         }
     }
@@ -74,8 +92,16 @@ impl From<midly::Error> for MidiFileError {
 
 /// Parses raw `.mid` bytes (SMF Format 0 or 1, Metrical PPQ) and rescales ticks to `PPQ = 960`.
 pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
-    let smf = Smf::parse(bytes)?;
-    let source_ppq = match smf.header.timing {
+    if bytes.len() as u64 > MAX_MIDI_BYTES {
+        return Err(MidiFileError::ImportLimit("file larger than 32 MiB"));
+    }
+    // Iterate raw events instead of constructing a second, unbounded SMF
+    // tree. Count unmatched NoteOns too: they close at the end of the track.
+    let (header, raw_tracks) = midly::parse(bytes)?;
+    if header.format == Format::Sequential {
+        return Err(MidiFileError::UnsupportedSequential);
+    }
+    let source_ppq = match header.timing {
         Timing::Metrical(tpqn) => u64::from(tpqn.as_int()).max(1),
         Timing::Timecode(_, _) => return Err(MidiFileError::UnsupportedTimecodeTiming),
     };
@@ -87,7 +113,10 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
     let mut tracks = Vec::new();
     let mut temp_note_id = 1_u64;
 
-    for (track_idx, raw_track) in smf.tracks.iter().enumerate() {
+    let mut notes_left = crate::MAX_COMPILED_NOTE_EVENTS / 2;
+    let mut controls_left = crate::MAX_COMPILED_CONTROL_EVENTS;
+    let mut events_left = 1_000_000_usize;
+    for (track_idx, raw_track) in raw_tracks.enumerate() {
         let mut abs_src_tick = 0_u64;
         let mut track_name: Option<String> = None;
         let mut open_notes: HashMap<(u8, u8), VecDeque<(u64, u8)>> = HashMap::new();
@@ -99,7 +128,11 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
         let mut control_channels: Vec<u8> = Vec::new();
         let mut channel_has_events = [false; 16];
 
-        for ev in raw_track {
+        for ev in raw_track? {
+            let ev = ev?;
+            events_left = events_left
+                .checked_sub(1)
+                .ok_or(MidiFileError::ImportLimit("too many source events"))?;
             abs_src_tick = abs_src_tick.saturating_add(u64::from(ev.delta.as_int()));
             let tick = rescale_tick(abs_src_tick, source_ppq);
 
@@ -141,6 +174,9 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
                     let ch = channel.as_int();
                     match message {
                         MidiMessage::NoteOn { key, vel } if vel.as_int() > 0 => {
+                            notes_left = notes_left
+                                .checked_sub(1)
+                                .ok_or(MidiFileError::ImportLimit("too many notes"))?;
                             if let Some(slot) = channel_has_events.get_mut(usize::from(ch)) {
                                 *slot = true;
                             }
@@ -167,68 +203,49 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
                                 temp_note_id += 1;
                             }
                         }
-                        MidiMessage::Controller { controller, value } => {
-                            let cc = controller.as_int();
-                            // Retain expressive CCs; drop channel-mode messages (120+).
-                            if cc <= 119 {
-                                if let Some(slot) = channel_has_events.get_mut(usize::from(ch)) {
-                                    *slot = true;
+                        message => {
+                            let (kind, value) = match message {
+                                MidiMessage::Controller { controller, value }
+                                    if controller.as_int() <= 119 =>
+                                {
+                                    (
+                                        MidiControlKind::ControlChange(controller.as_int()),
+                                        i16::from(value.as_int()),
+                                    )
                                 }
-                                control_events.push(MidiControlPoint {
-                                    id: temp_note_id,
-                                    tick,
-                                    kind: MidiControlKind::ControlChange(cc),
-                                    value: i16::from(value.as_int()),
-                                    channel: Some(ch),
-                                });
-                                control_channels.push(ch);
-                                temp_note_id += 1;
-                            }
-                        }
-                        MidiMessage::PitchBend { bend } => {
-                            let bend = bend.as_int().clamp(-8192, 8191);
-                            if let Some(slot) = channel_has_events.get_mut(usize::from(ch)) {
-                                *slot = true;
-                            }
+                                MidiMessage::PitchBend { bend } => {
+                                    (MidiControlKind::PitchBend, bend.as_int())
+                                }
+                                MidiMessage::ChannelAftertouch { vel } => {
+                                    (MidiControlKind::ChannelPressure, i16::from(vel.as_int()))
+                                }
+                                MidiMessage::Aftertouch { key, vel } => (
+                                    MidiControlKind::PolyPressure(key.as_int()),
+                                    i16::from(vel.as_int()),
+                                ),
+                                MidiMessage::ProgramChange { program } => {
+                                    (MidiControlKind::ProgramChange, i16::from(program.as_int()))
+                                }
+                                // Channel-mode controllers (120+) are not expression points.
+                                _ => continue,
+                            };
+                            controls_left =
+                                controls_left
+                                    .checked_sub(1)
+                                    .ok_or(MidiFileError::ImportLimit(
+                                        "too many controller or program events",
+                                    ))?;
+                            channel_has_events[usize::from(ch)] = true;
                             control_events.push(MidiControlPoint {
                                 id: temp_note_id,
                                 tick,
-                                kind: MidiControlKind::PitchBend,
-                                value: bend,
+                                kind,
+                                value: kind.clamp_value(value),
                                 channel: Some(ch),
                             });
                             control_channels.push(ch);
                             temp_note_id += 1;
                         }
-                        MidiMessage::ChannelAftertouch { vel } => {
-                            if let Some(slot) = channel_has_events.get_mut(usize::from(ch)) {
-                                *slot = true;
-                            }
-                            control_events.push(MidiControlPoint {
-                                id: temp_note_id,
-                                tick,
-                                kind: MidiControlKind::ChannelPressure,
-                                value: i16::from(vel.as_int()),
-                                channel: Some(ch),
-                            });
-                            control_channels.push(ch);
-                            temp_note_id += 1;
-                        }
-                        MidiMessage::Aftertouch { key, vel } => {
-                            if let Some(slot) = channel_has_events.get_mut(usize::from(ch)) {
-                                *slot = true;
-                            }
-                            control_events.push(MidiControlPoint {
-                                id: temp_note_id,
-                                tick,
-                                kind: MidiControlKind::PolyPressure(key.as_int()),
-                                value: i16::from(vel.as_int()),
-                                channel: Some(ch),
-                            });
-                            control_channels.push(ch);
-                            temp_note_id += 1;
-                        }
-                        _ => {}
                     }
                 }
                 _ => {}
@@ -256,7 +273,12 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
         // Format 0 packs every channel into one track: split per channel
         // (when more than one carries events) so each keeps independent
         // notes and bend/sustain controllers.
-        let split_channels = smf.header.format == Format::SingleTrack
+        // A Format 1 track can also address several GM patches. Keep ordinary
+        // multichannel expression (including MPE) together if no PC is present.
+        let split_channels = (header.format == Format::SingleTrack
+            || control_events
+                .iter()
+                .any(|event| event.kind == MidiControlKind::ProgramChange))
             && channel_has_events.iter().filter(|&&b| b).count() > 1;
         if split_channels {
             let mut note_pairs: Vec<(u8, MidiNote)> =
@@ -313,6 +335,9 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
                 length_ticks,
             });
         }
+        if tracks.len() > crate::MAX_TRACKS {
+            return Err(MidiFileError::ImportLimit("too many musical tracks"));
+        }
     }
 
     normalize_tempo_points(&mut tempo_points);
@@ -334,7 +359,7 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
 
 /// Reads and parses a `.mid` file from disk.
 pub fn import_midi_file(path: &Path) -> Result<ImportedMidi, MidiFileError> {
-    let bytes = std::fs::read(path)?;
+    let bytes = crate::file_io::read_limited(path, MAX_MIDI_BYTES, "MIDI")?;
     import_midi_bytes(&bytes)
 }
 
@@ -393,8 +418,11 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
     events.sort_by_key(|event| event.0);
     for (tick, event) in events {
         let delta = tick.saturating_sub(last_tick);
+        if delta > u64::from(u28::max_value().as_int()) {
+            return Err(MidiFileError::DeltaTooLarge(delta));
+        }
         conductor_track.push(TrackEvent {
-            delta: u28::new(delta.min(0x0fff_ffff) as u32),
+            delta: u28::new(delta as u32),
             kind: TrackEventKind::Meta(event),
         });
         last_tick = tick;
@@ -405,65 +433,12 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
     });
     smf.tracks.push(conductor_track);
 
-    // Track 1..N: one MIDI track per MIDI-bearing OverDAW track. Group
-    // and return buses carry no notes of their own, so they get no SMF
-    // track and consume no channel. Channel assignment: drum tracks
-    // export on GM drum channel 10 (index 9); an explicit non-default
-    // `midi_output_channel` wins; other melodic tracks auto-assign
-    // round-robin skipping channel 10, so no melodic track lands on the
-    // drum channel by position alone.
-    fn track_is_drum(track: &Track) -> bool {
-        let is_drum_plugin = |cfg: &ClapPluginConfig| {
-            cfg.plugin_id == "org.overdaw.drum-rack"
-                || cfg.plugin_id == "org.overdaw.drums"
-                || (cfg.plugin_id == "org.overdaw.gm-player" && gm_blob_is_drum(&cfg.state_blob))
-        };
-        track.clap_instrument.as_ref().is_some_and(is_drum_plugin)
-    }
-    fn gm_blob_is_drum(blob: &[u8]) -> bool {
-        if blob.len() < 8 || &blob[..4] != b"ODP1" {
-            return false;
-        }
-        let count = u32::from_le_bytes(blob[4..8].try_into().unwrap_or_default()) as usize;
-        let mut pos = 8;
-        for _ in 0..count {
-            let Some(id) = blob
-                .get(pos..pos + 4)
-                .map(|b| u32::from_le_bytes(b.try_into().unwrap_or_default()))
-            else {
-                break;
-            };
-            let value = blob
-                .get(pos + 4..pos + 12)
-                .map(|b| f64::from_le_bytes(b.try_into().unwrap_or_default()))
-                .unwrap_or(0.0);
-            if id == 1 {
-                return value >= 0.5;
-            }
-            pos += 12;
-        }
-        false
-    }
-    let melodic_channels: Vec<u8> = (0..16_u8).filter(|channel| *channel != 9).collect();
-    let mut next_melodic = 0_usize;
-    for track in project.tracks.iter() {
+    // The parts in a Format 1 file share a receiver's channel state.
+    // Resolve every part before writing, including channels used by later tracks.
+    for (track, midi_channel) in project.tracks.iter().zip(channels::plan(project)) {
         if track.is_group() || track.is_return() {
             continue;
         }
-        let channel_index = if track_is_drum(track) {
-            if track.midi_output_channel != 0 {
-                track.midi_output_channel
-            } else {
-                9
-            }
-        } else if track.midi_output_channel != 0 {
-            track.midi_output_channel
-        } else {
-            let assigned = melodic_channels[next_melodic % melodic_channels.len()];
-            next_melodic += 1;
-            assigned
-        };
-        let midi_channel = u4::new(channel_index.min(15));
         #[derive(Clone, Copy)]
         enum ExportEvent {
             NoteOn {
@@ -538,9 +513,10 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
 
         let mut prev_tick = 0_u64;
         for (tick, _order, event) in events {
-            let delta_ticks = tick
-                .saturating_sub(prev_tick)
-                .min(u64::from(u28::max_value().as_int()));
+            let delta_ticks = tick.saturating_sub(prev_tick);
+            if delta_ticks > u64::from(u28::max_value().as_int()) {
+                return Err(MidiFileError::DeltaTooLarge(delta_ticks));
+            }
             prev_tick = tick;
             let (channel, message) = match event {
                 ExportEvent::NoteOn {
@@ -570,6 +546,16 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
                     MidiMessage::Controller {
                         controller: u7::new(cc.min(127)),
                         value: u7::new(value.clamp(0, 127) as u8),
+                    },
+                ),
+                ExportEvent::Control {
+                    kind: MidiControlKind::ProgramChange,
+                    value,
+                    channel,
+                } => (
+                    channel,
+                    MidiMessage::ProgramChange {
+                        program: u7::new(value.clamp(0, 127) as u8),
                     },
                 ),
                 ExportEvent::Control {
@@ -640,6 +626,163 @@ fn rescale_tick(src_tick: u64, src_ppq: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_midi(format: Format, tracks: Vec<Vec<TrackEvent<'static>>>) -> Vec<u8> {
+        let mut smf = Smf::new(Header::new(format, Timing::Metrical(u15::new(960))));
+        smf.tracks = tracks;
+        let mut bytes = Vec::new();
+        smf.write_std(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn message(delta: u32, channel: u8, message: MidiMessage) -> TrackEvent<'static> {
+        TrackEvent {
+            delta: u28::new(delta),
+            kind: TrackEventKind::Midi {
+                channel: u4::new(channel),
+                message,
+            },
+        }
+    }
+
+    #[test]
+    fn sequential_patterns_are_refused_before_their_tempos_can_be_merged() {
+        let pattern = |tempo| {
+            vec![
+                TrackEvent {
+                    delta: u28::new(0),
+                    kind: TrackEventKind::Meta(MetaMessage::Tempo(u24::new(tempo))),
+                },
+                message(
+                    0,
+                    0,
+                    MidiMessage::NoteOn {
+                        key: u7::new(64),
+                        vel: u7::new(90),
+                    },
+                ),
+                TrackEvent {
+                    delta: u28::new(480),
+                    kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+                },
+            ]
+        };
+        let bytes = test_midi(Format::Sequential, vec![pattern(500_000), pattern(800_000)]);
+        let err = import_midi_bytes(&bytes).unwrap_err().to_string();
+        assert!(
+            err.contains("Format 2") && err.contains("sequential"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn timed_programs_and_percussion_survive_project_save_and_midi_export() {
+        let change = |program| MidiMessage::ProgramChange {
+            program: u7::new(program),
+        };
+        let note = |key| MidiMessage::NoteOn {
+            key: u7::new(key),
+            vel: u7::new(80),
+        };
+        for format in [Format::SingleTrack, Format::Parallel] {
+            let bytes = test_midi(
+                format,
+                vec![vec![
+                    message(
+                        0,
+                        2,
+                        MidiMessage::Controller {
+                            controller: u7::new(0),
+                            value: u7::new(3),
+                        },
+                    ),
+                    message(0, 2, change(40)),
+                    message(0, 2, note(60)),
+                    message(0, 9, change(8)),
+                    message(0, 9, note(36)),
+                    message(480, 2, change(48)),
+                    message(0, 2, note(64)),
+                    TrackEvent {
+                        delta: u28::new(240),
+                        kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+                    },
+                ]],
+            );
+            let mut project = Project::default();
+            project.tracks.clear();
+            let dir = tempfile::tempdir().unwrap();
+            let input = dir.path().join("patches.mid");
+            std::fs::write(&input, bytes).unwrap();
+            let ids = project.import_midi(import_midi_file(&input).unwrap());
+            let saved = dir.path().join("roundtrip.overdaw");
+            project.save_to_file(&saved).unwrap();
+            let project = Project::load_from_file(&saved).unwrap();
+            let out = export_project_to_midi_bytes(&project).unwrap();
+            let out = Smf::parse(&out).unwrap();
+            let mut changes = Vec::new();
+            for track in out.tracks {
+                let mut tick = 0;
+                for ev in track {
+                    tick += ev.delta.as_int();
+                    if let TrackEventKind::Midi {
+                        channel,
+                        message: MidiMessage::ProgramChange { program },
+                    } = ev.kind
+                    {
+                        changes.push((channel.as_int(), tick, program.as_int()));
+                    }
+                }
+            }
+            assert_eq!(changes, [(2, 0, 40), (2, 480, 48), (9, 0, 8)]);
+            assert_eq!(ids.len(), 2);
+            assert_eq!(project.track(ids[0]).unwrap().midi_output_channel, 2);
+            let drums = project.track(ids[1]).unwrap();
+            assert_eq!(drums.midi_output_channel, 9);
+            assert_eq!(drums.clips[0].notes[0].channel, Some(9));
+            assert_eq!(
+                project.track(ids[0]).unwrap().clips[0].control_events[0].kind,
+                MidiControlKind::ControlChange(0)
+            );
+        }
+    }
+
+    #[test]
+    fn controller_import_preflights_existing_loop_repetitions_before_adopting_tempo() {
+        // 100 points x 2,500 repeats exactly fills the controller budget.
+        let mut project = Project::default();
+        let track = project.add_track("Expression").unwrap();
+        let clip = project.add_clip(track, "Loop", 0, 960 * 2_500).unwrap();
+        for tick in 0..100 {
+            project
+                .add_control_point(track, clip, MidiControlKind::PitchBend, tick, 10)
+                .unwrap();
+        }
+        let c = project.clip_mut(track, clip).unwrap();
+        c.looped = true;
+        c.loop_length_ticks = Some(960);
+        assert!(project.validate_loop_budgets().is_ok());
+        let bytes = test_midi(
+            Format::SingleTrack,
+            vec![vec![
+                TrackEvent {
+                    delta: u28::new(0),
+                    kind: TrackEventKind::Meta(MetaMessage::Tempo(u24::new(800_000))),
+                },
+                message(0, 2, MidiMessage::ChannelAftertouch { vel: u7::new(97) }),
+                TrackEvent {
+                    delta: u28::new(480),
+                    kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+                },
+            ]],
+        );
+        let imported = import_midi_bytes(&bytes).unwrap();
+        let before = project.clone();
+        assert!(project.import_midi(imported.clone()).is_empty());
+        assert_eq!(project, before);
+        project.clip_mut(track, clip).unwrap().muted = true;
+        assert_eq!(project.import_midi(imported).len(), 1);
+        assert!(project.validate_loop_budgets().is_ok());
+    }
 
     #[test]
     fn signature_map_round_trip_interleaves_tempo_and_meter() {

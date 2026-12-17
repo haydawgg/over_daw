@@ -24,10 +24,17 @@ impl DawApp {
             None => {
                 let returns_full = self.project.track(id).is_some_and(Track::is_return)
                     && self.project.return_count() >= daw_core::MAX_RETURNS;
+                let groups_full = self.project.track(id).is_some_and(Track::is_group)
+                    && self.project.group_count() >= daw_core::MAX_GROUPS;
                 let reason = if returns_full {
                     format!(
                         "the project already has {} return tracks",
                         daw_core::MAX_RETURNS
+                    )
+                } else if groups_full {
+                    format!(
+                        "the project already has {} group buses",
+                        daw_core::MAX_GROUPS
                     )
                 } else if self.project.tracks.len() < daw_core::MAX_TRACKS {
                     "the copy would make the project too large to save".to_owned()
@@ -44,17 +51,7 @@ impl DawApp {
     pub(crate) fn add_return(&mut self, delay: bool, ui_time: f64) {
         self.snapshot_clap_states_into_project();
         let base = if delay { "Delay" } else { "Reverb" };
-        let taken = |name: &str| self.project.tracks.iter().any(|t| t.name == name);
-        let name = (1..)
-            .map(|n| {
-                if n == 1 {
-                    base.to_owned()
-                } else {
-                    format!("{base} {n}")
-                }
-            })
-            .find(|name| !taken(name))
-            .unwrap_or_else(|| base.to_owned());
+        let name = self.project.unique_track_name(base);
         match self.project.add_return_track(name.clone()) {
             Some(id) => {
                 if let Some(track) = self.project.track_mut(id) {
@@ -84,17 +81,7 @@ impl DawApp {
     /// Adds a group (submix) bus track and selects it. The caller records undo history.
     pub(crate) fn add_group(&mut self, ui_time: f64) {
         let base = "Group";
-        let taken = |name: &str| self.project.tracks.iter().any(|t| t.name == name);
-        let name = (1..)
-            .map(|n| {
-                if n == 1 {
-                    base.to_owned()
-                } else {
-                    format!("{base} {n}")
-                }
-            })
-            .find(|name| !taken(name))
-            .unwrap_or_else(|| base.to_owned());
+        let name = self.project.unique_track_name(base);
         match self.project.add_group_track(name.clone()) {
             Some(id) => {
                 self.sync_project_to_engine(false, Some(ui_time));

@@ -120,9 +120,10 @@ pub struct Synth {
     sustain_smooth_coeff: f32,
     declick_decay: f32,
     voice_gain: f32,
-    live_damper: bool,
+    /// Sustain pedal state per (source, channel): MPE member channels hold
+    /// and release their own damper independently.
+    damper: [[bool; 16]; 2],
     live_bend_ratio: f64,
-    seq_damper: bool,
     seq_bend_ratio: f64,
     trigger_counter: u64,
     pub(crate) zone: daw_core::model::MpeZone,
@@ -144,9 +145,8 @@ impl Synth {
             sustain_smooth_coeff: compute_smooth_coeff(0.01, sr),
             declick_decay: compute_decay_factor(0.003, sr),
             voice_gain: 0.25,
-            live_damper: false,
+            damper: [[false; 16]; 2],
             live_bend_ratio: 1.0,
-            seq_damper: false,
             seq_bend_ratio: 1.0,
             trigger_counter: 0,
             zone: Default::default(),
@@ -358,10 +358,8 @@ impl Synth {
         channel: Option<u8>,
     ) {
         let pitch = pitch.min(127);
-        let damper = match source {
-            NoteSource::Live => self.live_damper,
-            NoteSource::Sequencer => self.seq_damper,
-        };
+        let damper_channel = channel.unwrap_or(self.zone.manager()).min(15) as usize;
+        let damper = self.damper[source as usize][damper_channel];
         if damper {
             for v in &mut self.voices {
                 if !v.active || v.source != source || v.stage == EnvStage::Idle {
@@ -414,7 +412,7 @@ impl Synth {
         if source == NoteSource::Sequencer {
             // Transport stop / loop wrap must never leave a sequencer pedal or
             // bend latched — and must not touch the live player's state.
-            self.seq_damper = false;
+            self.damper[NoteSource::Sequencer as usize].fill(false);
             self.seq_bend_ratio = 1.0;
         }
     }
@@ -435,38 +433,49 @@ impl Synth {
         }
     }
 
-    /// Live sustain pedal (CC 64 from a keyboard): only live voices are held.
-    pub fn set_damper(&mut self, pressed: bool) {
-        self.live_damper = pressed;
-        if !pressed {
-            // Release exactly the voices whose note-off the pedal latched.
-            for v in &mut self.voices {
-                if v.active && v.source == NoteSource::Live && v.sustained {
-                    v.sustained = false;
-                    if v.stage != EnvStage::Release && v.stage != EnvStage::Idle {
-                        v.release_start_level = v.env_level.max(1e-5);
-                        v.stage = EnvStage::Release;
-                    }
+    fn release_sustained_for(&mut self, source: NoteSource, channel: Option<u8>) {
+        for v in &mut self.voices {
+            if v.active
+                && v.source == source
+                && v.sustained
+                && channel.is_none_or(|ch| v.channel == ch.min(15))
+            {
+                v.sustained = false;
+                if v.stage != EnvStage::Release && v.stage != EnvStage::Idle {
+                    v.release_start_level = v.env_level.max(1e-5);
+                    v.stage = EnvStage::Release;
                 }
             }
         }
     }
 
-    /// Sequencer sustain pedal (CC 64 from clip automation): only sequencer
-    /// voices are held, so stopping playback never strands a live key.
-    pub fn set_sequencer_damper(&mut self, pressed: bool) {
-        self.seq_damper = pressed;
-        if !pressed {
-            for v in &mut self.voices {
-                if v.active && v.source == NoteSource::Sequencer && v.sustained {
-                    v.sustained = false;
-                    if v.stage != EnvStage::Release && v.stage != EnvStage::Idle {
-                        v.release_start_level = v.env_level.max(1e-5);
-                        v.stage = EnvStage::Release;
-                    }
+    fn set_damper_channel(&mut self, source: NoteSource, channel: Option<u8>, pressed: bool) {
+        match channel {
+            Some(ch) => {
+                let ch = ch.min(15);
+                self.damper[source as usize][usize::from(ch)] = pressed;
+                if !pressed {
+                    self.release_sustained_for(source, Some(ch));
+                }
+            }
+            None => {
+                self.damper[source as usize].fill(pressed);
+                if !pressed {
+                    self.release_sustained_for(source, None);
                 }
             }
         }
+    }
+
+    /// Live sustain pedal (CC 64 from a keyboard): only live voices are held.
+    pub fn set_damper(&mut self, pressed: bool) {
+        self.set_damper_channel(NoteSource::Live, None, pressed);
+    }
+
+    /// Sequencer sustain pedal (CC 64 from clip automation): only sequencer
+    /// voices are held, so stopping playback never strands a live key.
+    pub fn set_sequencer_damper(&mut self, pressed: bool) {
+        self.set_damper_channel(NoteSource::Sequencer, None, pressed);
     }
 
     fn expression_for(&self, source: NoteSource, channel: u8) -> (f64, f32, f32) {
@@ -548,6 +557,9 @@ impl Synth {
             100 => e.rpn_lo = Some(value),
             6 if (e.rpn_hi, e.rpn_lo) == (Some(0), Some(0)) => e.range = Some(value.min(96)),
             74 if self.zone.members != 0 => e.slide = Some(value),
+            64 => {
+                self.set_damper_channel(source, Some(ch), value >= 64);
+            }
             121 => {
                 *e = Expression::default();
                 for v in &mut self.voices {
@@ -555,9 +567,9 @@ impl Synth {
                         v.key_pressure = 0.;
                     }
                 }
+                self.set_damper_channel(source, Some(ch), false);
                 if ch == self.zone.manager() {
                     self.pitch_bend(0, source);
-                    self.control_change(64, 0, source);
                 }
             }
             _ => {
@@ -620,10 +632,7 @@ impl Synth {
     /// Applies a controller change for `source` (only CC 64 shapes the synth).
     pub fn control_change(&mut self, cc: u8, value: u8, source: NoteSource) {
         if cc == 64 {
-            match source {
-                NoteSource::Live => self.set_damper(value >= 64),
-                NoteSource::Sequencer => self.set_sequencer_damper(value >= 64),
-            }
+            self.set_damper_channel(source, None, value >= 64);
         }
     }
 
@@ -638,8 +647,7 @@ impl Synth {
     /// Releases every active voice regardless of source.
     pub fn all_notes_off(&mut self) {
         // Release the sustain pedals too, or later note-offs would stay latched.
-        self.live_damper = false;
-        self.seq_damper = false;
+        self.damper = [[false; 16]; 2];
         self.expression = Default::default();
         self.live_bend_ratio = 1.0;
         self.seq_bend_ratio = 1.0;
@@ -657,8 +665,7 @@ impl Synth {
     /// Used when resetting or reassigning a channel strip so stale release tails never bleed
     /// onto a new track reusing the slot.
     pub fn hard_reset(&mut self) {
-        self.live_damper = false;
-        self.seq_damper = false;
+        self.damper = [[false; 16]; 2];
         self.expression = Default::default();
         self.live_bend_ratio = 1.0;
         self.seq_bend_ratio = 1.0;

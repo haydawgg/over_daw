@@ -29,93 +29,10 @@ mod take_io;
 mod takes;
 use take_io::*;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
-/// One recently played MIDI event kept for retrospective capture.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct RetroEvent {
-    pub(crate) event: LiveMidiEvent,
-    pub(crate) at_ns: u64,
-    /// Song tick when played during playback (`None` when stopped).
-    pub(crate) song_tick: Option<u64>,
-    /// Hardware channel the event arrived on; `None` for local keys.
-    pub(crate) channel: Option<u8>,
-}
-
-/// Rolling 60-second buffer of live MIDI played while not recording, so the
-/// last phrase can be captured into a clip after the fact.
-#[derive(Debug, Default)]
-pub(crate) struct RetrospectiveMidiBuffer {
-    events: VecDeque<RetroEvent>,
-}
-
-const RETRO_MAX_EVENTS: usize = 4_096;
-const RETRO_MAX_AGE_NS: u64 = 60_000_000_000;
-const RETRO_PHRASE_GAP_NS: u64 = 4_000_000_000;
-
-impl RetrospectiveMidiBuffer {
-    pub(crate) fn push(
-        &mut self,
-        event: LiveMidiEvent,
-        channel: Option<u8>,
-        at_ns: u64,
-        song_tick: Option<u64>,
-    ) {
-        while self
-            .events
-            .front()
-            .is_some_and(|front| at_ns.saturating_sub(front.at_ns) > RETRO_MAX_AGE_NS)
-        {
-            self.events.pop_front();
-        }
-        self.events.push_back(RetroEvent {
-            event,
-            at_ns,
-            song_tick,
-            channel: channel.map(|channel| channel.min(15)),
-        });
-        while self.events.len() > RETRO_MAX_EVENTS {
-            self.events.pop_front();
-        }
-    }
-
-    pub(crate) fn has_notes(&self) -> bool {
-        self.events
-            .iter()
-            .any(|e| matches!(e.event, LiveMidiEvent::NoteOn { .. }))
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.events.clear();
-    }
-
-    /// The most recent continuous phrase: walk back from the newest event
-    /// until a gap over 4 s; while playing, keep only the last 8 bars.
-    pub(crate) fn phrase(&self, ticks_per_bar: u64) -> Vec<RetroEvent> {
-        let Some(last) = self.events.back() else {
-            return Vec::new();
-        };
-        let playing_floor = last
-            .song_tick
-            .map(|tick| tick.saturating_sub(8 * ticks_per_bar.max(1)));
-        let mut phrase: Vec<RetroEvent> = Vec::new();
-        let mut prev_ns = last.at_ns;
-        for event in self.events.iter().rev() {
-            if prev_ns.saturating_sub(event.at_ns) > RETRO_PHRASE_GAP_NS && !phrase.is_empty() {
-                break;
-            }
-            if let (Some(floor), Some(tick)) = (playing_floor, event.song_tick)
-                && tick < floor
-            {
-                break;
-            }
-            prev_ns = event.at_ns;
-            phrase.push(*event);
-        }
-        phrase.reverse();
-        phrase
-    }
-}
+mod phrase_buffer;
+pub(crate) use phrase_buffer::{RetroEvent, RetrospectiveMidiBuffer};
 
 /// Hardware notes from different sources may share a pitch. Local keys
 /// (computer and on-screen) have no hardware port or channel.
@@ -137,10 +54,12 @@ impl MidiSource {
 }
 
 enum RecordPhase {
-    /// Context playback before a punch-in; captured input is discarded.
+    /// Context playback (or a pending seek) before Punch In. Input is discarded
+    /// until the engine acknowledges this pass and reaches the locator.
     PreRoll {
         punch_in_tick: u64,
         punch_out_tick: Option<u64>,
+        generation: u64,
     },
     /// The engine plays the count-in clicks and starts playback on the exact frame it ends.
     CountIn {
@@ -149,7 +68,7 @@ enum RecordPhase {
         /// Playhead while the engine is stopped for the count-in; recording starts here.
         start_tick: u64,
         /// Guards against stale "playing" telemetry from before the count-in was queued.
-        seen_stopped: bool,
+        generation: u64,
     },
     Recording {
         start_tick: u64,
@@ -220,6 +139,7 @@ struct StoppedMidi {
     start_tick: u64,
     loop_len_ticks: u64,
     rel_end: u64,
+    punch_in: bool,
     punch_limit: Option<u64>,
     overdub: bool,
 }
@@ -258,6 +178,12 @@ struct AudioTake {
     /// line on the next sync instead of failing silent.
     journal_error: Option<String>,
 }
+
+/// Most audio, in bytes, the takes of one recording may hold in memory while
+/// their journals lag behind, fail or could not start (about 1.5 hours of one
+/// stereo take at 48 kHz). Past it the recording stops and keeps everything
+/// captured so far, rather than growing until the app runs out of memory.
+pub(super) const MAX_PENDING_TAKE_BYTES: usize = 2 << 30;
 
 /// Longest gap (in seconds) one drain pads with silence; anything longer
 /// means the counter is not a real-time stall and is ignored.
@@ -389,6 +315,13 @@ fn apply_drained_raw(
 /// tests and for the rare case where the journal could not be started.
 pub(super) enum ParkedSamples {
     Memory(Vec<f32>),
+    /// A detached or failed journal must keep both its ordered parts
+    /// and its unsent samples. Never adopt a prefix as a whole take.
+    Pending {
+        tail: Vec<f32>,
+        expected: usize,
+        offset_ms: f32,
+    },
     /// On-disk take plus the record offset still to apply when it is read
     /// back (`0.0` when the parked file already has the offset applied).
     File {
@@ -438,7 +371,9 @@ impl ParkedSamples {
     #[cfg(test)]
     pub(super) fn resident_bytes(&self) -> usize {
         match self {
-            Self::Memory(samples) => samples.len() * size_of::<f32>(),
+            Self::Memory(samples) | Self::Pending { tail: samples, .. } => {
+                samples.len() * size_of::<f32>()
+            }
             Self::File { .. } => 0,
         }
     }
@@ -513,6 +448,7 @@ struct RecordingFinalization {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TimingLock {
     pub(crate) loop_region: daw_core::LoopRegion,
+    punch_region: daw_core::PunchRegion,
     pub(crate) bpm: f64,
     pub(crate) tempo_points: Vec<daw_core::TempoPoint>,
     signature: daw_core::TimeSignature,
@@ -523,6 +459,7 @@ impl TimingLock {
     fn of(project: &daw_core::Project) -> Self {
         Self {
             loop_region: project.transport.loop_region,
+            punch_region: project.transport.punch_region,
             bpm: project.transport.bpm,
             tempo_points: project.tempo_points.clone(),
             signature: project.transport.time_signature,
@@ -560,6 +497,8 @@ pub(crate) struct RecordingState {
     pub(crate) pre_roll_bars: u8,
     /// `(punch_in_tick, punch_out_tick)` after the count-in.
     pending_punch: Option<(u64, Option<u64>)>,
+    /// Engine loop counter at arm, so earlier playback never enters this take.
+    wrap_origin: Option<u64>,
     /// Tick where an in-progress punch recording stops automatically.
     punch_out_tick: Option<u64>,
     /// MIDI takes merge into an existing overlapping clip (overdub) instead of a new clip.
@@ -576,7 +515,8 @@ pub(crate) struct RecordingState {
     pub(crate) input_testing: bool,
     /// Hear the input through the armed track (not saved: it can feed back on speakers).
     pub(crate) monitor_audio: bool,
-    monitor_routes: Vec<(u64, daw_engine::InputChannelMap)>,
+    pub(crate) panel_meter: Option<daw_engine::InputChannelMap>,
+    pub(crate) monitor_routes: Vec<(u64, daw_engine::InputChannelMap)>,
     /// Smoothed input peak for the status-bar meter.
     pub(crate) input_level: f32,
     pub(crate) available_inputs: Vec<daw_engine::OutputDeviceInfo>,
@@ -585,10 +525,20 @@ pub(crate) struct RecordingState {
     pub(crate) session: Option<RecordSession>,
     finalization: Option<RecordingFinalization>,
     pub(crate) save_after_finalization: Option<bool>,
+    /// A Save As destination chosen while a take was finalizing: `(path,
+    /// overwrite, before_action)`. Written once the take has landed, so the
+    /// file never claims to be saved without the recording.
+    pub(crate) save_as_after_finalization: Option<(PathBuf, bool, bool)>,
     /// Finished takes that failed to save (one per track of a multi-track
     /// recording); parked until retried or discarded. Every failed take
     /// gets its own slot so a disk-full stop never drops sibling tracks.
     pub(crate) unsaved_takes: Vec<UnsavedTake>,
+    /// Leases for published takes whose immediate recovery write failed.
+    /// Retire these only once the saved project actually references the take.
+    awaiting_save: Vec<(PathBuf, FinishedJournal)>,
+    /// The banner's Discard was clicked: ask before deleting the parked
+    /// takes, which are the only copies of those performances.
+    pub(crate) confirm_discard: bool,
     /// `(device, host, output rate)` of the last failed input open. While the
     /// key still matches, `update_live_input` does not retry every frame;
     /// toggling monitoring/testing or changing device/backend clears it.
@@ -612,12 +562,17 @@ impl RecordingState {
         self.finalization.is_some()
     }
 
+    pub(crate) fn timing_locked(&self) -> bool {
+        self.session.is_some() || self.is_finalizing()
+    }
+
     /// Starts with the record settings saved in `settings`.
     pub(crate) fn new(settings: &app_settings::AppSettings) -> Self {
         Self {
             count_in_bars: settings.count_in_bars,
             pre_roll_bars: settings.pre_roll_bars,
             pending_punch: None,
+            wrap_origin: None,
             punch_out_tick: None,
             midi_overdub: settings.midi_overdub,
             input_device: settings.input_device.clone(),
@@ -627,6 +582,7 @@ impl RecordingState {
             live_input: None,
             input_testing: false,
             monitor_audio: false,
+            panel_meter: None,
             monitor_routes: Vec::new(),
             input_level: 0.0,
             available_inputs: Vec::new(),
@@ -634,7 +590,10 @@ impl RecordingState {
             session: None,
             finalization: None,
             save_after_finalization: None,
+            save_as_after_finalization: None,
             unsaved_takes: Vec::new(),
+            awaiting_save: Vec::new(),
+            confirm_discard: false,
             input_failure: None,
             timing_lock: None,
         }
@@ -664,6 +623,20 @@ fn monitors_live_midi(track: &daw_core::Track) -> bool {
         && track.monitor_input
         && track.accepts_clips()
         && track.input_source == daw_core::TrackInputSource::Midi
+}
+
+/// Shared filters for recorded and retrospectively captured hardware events.
+fn accepts_midi_input(
+    track: &daw_core::Track,
+    connected: &[(u8, String)],
+    port_bit: u8,
+    channel: u8,
+) -> bool {
+    let mask = crate::midi_input::in_port_mask(connected, track.midi_input_port.as_deref());
+    let zone = track.patch.mpe;
+    mask & port_bit != 0
+        && (zone.members == 0 || channel == zone.manager() || zone.member(channel))
+        && track.midi_input_channel.is_none_or(|ch| ch == channel)
 }
 
 /// Recording target: the armed clip-accepting track, else the selected

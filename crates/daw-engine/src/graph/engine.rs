@@ -212,6 +212,9 @@ impl AudioEngine {
             output_soft_clip: true,
             output_test: None,
             clap_swaps_per_callback: MAX_CLAP_SWAPS_PER_CALLBACK,
+            clap_commands_per_callback: 256,
+            command_budget: 1024,
+            midi_event_budget: 1024,
             gain_smooth_coeff: compute_gain_smooth_coeff(sample_rate),
             scratch_left: vec![0.0; MAX_BLOCK_FRAMES],
             scratch_right: vec![0.0; MAX_BLOCK_FRAMES],
@@ -301,6 +304,11 @@ impl AudioEngine {
         self.mixer.clap_rack.first_failed_plugin()
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_sidechain_source(&self, track_id: u64, index: usize) -> u64 {
+        self.mixer.clap_rack.sidechain_source(track_id, index)
+    }
+
     /// Whether the CLAP node mounted at `(track_id, role)` runs isolated.
     #[must_use]
     pub fn is_clap_node_isolated(&self, track_id: u64, role: ClapPluginRole) -> bool {
@@ -335,6 +343,9 @@ impl AudioEngine {
     /// plug-ins are mounted before the first rendered frame.
     pub(crate) fn disable_clap_swap_budget(&mut self) {
         self.clap_swaps_per_callback = usize::MAX;
+        self.clap_commands_per_callback = usize::MAX;
+        self.command_budget = usize::MAX;
+        self.midi_event_budget = usize::MAX;
     }
 
     /// Preserve pre-master headroom for floating-point track renders.

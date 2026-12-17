@@ -23,6 +23,8 @@ enum ChainEdit {
 /// Everything the app tracks about hosted CLAP plug-ins: the scanned catalog, live
 /// instances and the track slots they are mounted in, and the open editor's state.
 pub(crate) struct ClapHosting {
+    /// One-shot jump from a Mixer strip's + FX action to its add slot.
+    pub(crate) focus_add_insert: Option<u64>,
     pub(crate) last_editor_capture: f64,
     pub(crate) discovered: Vec<DiscoveredClapPlugin>,
     pub(crate) scan_rx: Option<mpsc::Receiver<Vec<DiscoveredClapPlugin>>>,
@@ -73,6 +75,7 @@ impl Default for ClapHosting {
             discovered: daw_engine::clap_host::builtin_clap_plugins(),
             scan_rx: None,
             auto_scanned: false,
+            focus_add_insert: None,
             last_editor_capture: 0.,
             editor_slot: None,
             param_filter: String::new(),
@@ -136,6 +139,10 @@ impl DawApp {
             .filter(|t| t.id != track_id && !t.is_return())
             .map(|t| (t.id, t.name.clone()))
             .collect();
+        // Capture live insert states before draining `clap_effects` into the
+        // local slot model: otherwise the project track appears empty and a
+        // same-frame Replace/Remove snapshots the stale pre-drain blob.
+        self.snapshot_clap_states_into_project();
         let Some(track) = self.project.track_mut(track_id) else {
             return false;
         };
@@ -443,6 +450,10 @@ impl DawApp {
             } else {
                 // The empty add slot: one full-width dashed button.
                 let resp = theme::dashed_button(ui, "Add Insert Effect…");
+                if self.clap.focus_add_insert.take() == Some(track_id) {
+                    resp.request_focus();
+                    resp.scroll_to_me(Some(egui::Align::Center));
+                }
                 let mut replacement = None;
                 egui::Popup::menu(&resp).show(|ui| {
                     ui.set_min_width(220.0);
@@ -704,6 +715,10 @@ impl DawApp {
             );
             return;
         };
+        if let Err(error) = daw_plugins::gm_player::validate_soundfont(path) {
+            self.set_status(format!("SoundFont not loaded: {error}"), true, ui_time);
+            return;
+        }
         let (program, drum_mode, bank, reverb, chorus, level) =
             daw_plugins::gm_state_params(&current_blob);
         let blob: Vec<u8> = daw_plugins::pack_gm_state(
@@ -1080,7 +1095,7 @@ impl DawApp {
                                     if let Some(active) = lane {
                                         auto_btn = auto_btn.toggled(
                                             true,
-                                            egui::Color32::from_rgb(196, 150, 255),
+                                            theme::role::AUTO_PARAM,
                                             if active { theme::OnStyle::Solid } else { theme::OnStyle::Tint },
                                         );
                                     }
@@ -1273,10 +1288,18 @@ impl DawApp {
         if let Some(index) = preset_apply_index {
             let factory_count = self.clap.factory_presets.len();
             let blob = if index < factory_count {
-                self.clap
-                    .factory_presets
-                    .get(index)
-                    .map(|preset| preset.state_blob.clone())
+                if plugin_id == daw_plugins::DELAY_ID
+                    && self.project.track(track_id).is_some_and(|t| t.is_return())
+                {
+                    daw_plugins::host_api::builtin_presets_for(&plugin_id)
+                        .get(index)
+                        .and_then(|p| delay_return_preset(p.params))
+                } else {
+                    self.clap
+                        .factory_presets
+                        .get(index)
+                        .map(|preset| preset.state_blob.clone())
+                }
             } else {
                 self.clap
                     .user_presets
@@ -1624,6 +1647,7 @@ pub(crate) fn switch_param_lane_off(
 /// Which built-in face (if any) a plug-in id gets in the device chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BuiltinKind {
+    Delay,
     Eq,
     Compressor,
     Limiter,
@@ -1636,6 +1660,7 @@ pub(crate) enum BuiltinKind {
 pub(crate) fn builtin_kind(plugin_id: &str) -> BuiltinKind {
     match plugin_id {
         daw_plugins::EQ_ID => BuiltinKind::Eq,
+        daw_plugins::DELAY_ID => BuiltinKind::Delay,
         daw_plugins::COMPRESSOR_ID => BuiltinKind::Compressor,
         daw_plugins::LIMITER_ID => BuiltinKind::Limiter,
         daw_plugins::DRUMS_ID => BuiltinKind::Drums,
@@ -1643,6 +1668,18 @@ pub(crate) fn builtin_kind(plugin_id: &str) -> BuiltinKind {
         daw_plugins::SAMPLER_ID => BuiltinKind::Sampler,
         _ => BuiltinKind::Other,
     }
+}
+
+/// A Delay factory sound on a send should never double the original dry signal.
+/// User-saved presets and manual Mix changes still recall exactly as authored.
+pub(super) fn delay_return_preset(params: &[(u32, f64)]) -> Option<Vec<u8>> {
+    let mut wet = params.to_vec();
+    for (id, value) in &mut wet {
+        if *id == daw_plugins::host_api::delay::MIX {
+            *value = 1.;
+        }
+    }
+    daw_plugins::preset_state(daw_plugins::DELAY_ID, &wet)
 }
 
 /// Display name of a CLAP plug-in (its name, else its id).

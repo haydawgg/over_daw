@@ -56,13 +56,17 @@ impl ClapPluginRack {
         })
     }
 
-    pub(crate) fn track_latencies(&self, track_id: u64) -> (usize, usize) {
-        self.find_slot(track_id).map_or((0, 0), |slot| {
-            (
-                slot.instrument.as_ref().map_or(0, |node| node.latency()),
-                slot.effect_latency(),
-            )
-        })
+    /// `(instrument, effect chain)` latency of `track_id`'s slot, trying slot `hint` first
+    /// (see [`Self::resolve_slot`]).
+    pub(crate) fn track_latencies_hinted(&self, track_id: u64, hint: usize) -> (usize, usize) {
+        self.resolve_slot(track_id, hint)
+            .map(|slot| self.slot_at(slot))
+            .map_or((0, 0), |slot| {
+                (
+                    slot.instrument.as_ref().map_or(0, |node| node.latency()),
+                    slot.effect_latency(),
+                )
+            })
     }
 
     /// Whether the node currently mounted at `(track_id, role)` runs out-of-process.
@@ -74,9 +78,15 @@ impl ClapPluginRack {
     }
 
     /// Failed-start bitmask for `track_id` (see `ClapTrackSlot::failed_mask`).
+    #[cfg(test)]
     pub(crate) fn failed_mask(&self, track_id: u64) -> u32 {
-        self.find_slot(track_id)
-            .map_or(0, ClapTrackSlot::failed_mask)
+        self.failed_mask_hinted(track_id, usize::MAX)
+    }
+
+    /// [`Self::failed_mask`], trying slot `hint` first (see [`Self::resolve_slot`]).
+    pub(crate) fn failed_mask_hinted(&self, track_id: u64, hint: usize) -> u32 {
+        self.resolve_slot(track_id, hint)
+            .map_or(0, |slot| self.slot_at(slot).failed_mask())
     }
 
     /// Failed-start bitmask of the master inserts (bit n = insert n).
@@ -342,16 +352,40 @@ impl ClapPluginRack {
 
     /// Queues a sequenced/live CC on `track_id`'s CLAP instrument.
     pub fn queue_control_change(&mut self, track_id: u64, channel: Option<u8>, cc: u8, value: u8) {
+        self.queue_control_change_from(
+            track_id,
+            channel,
+            cc,
+            value,
+            crate::synth::NoteSource::Live,
+        );
+    }
+
+    pub(crate) fn queue_control_change_from(
+        &mut self,
+        track_id: u64,
+        channel: Option<u8>,
+        cc: u8,
+        value: u8,
+        source: crate::synth::NoteSource,
+    ) {
         if let Some(slot) = self.find_slot_mut(track_id)
             && let Some(inst) = &mut slot.instrument
         {
+            if source == crate::synth::NoteSource::Sequencer
+                && cc == 64
+                && value >= 64
+                && !inst.is_bypassed()
+            {
+                inst.sequencer_channels |= 1 << channel.unwrap_or(inst.midi_channel).min(15);
+            }
             inst.queue_control_change(0, cc, value, channel);
         }
     }
 
     /// Queues a sequenced/live pitch bend on `track_id`'s CLAP instrument.
     pub fn queue_pitch_bend(&mut self, track_id: u64, channel: Option<u8>, bend: i16) {
-        self.queue_bend_with_range(track_id, channel, bend, 2);
+        self.queue_bend_with_range(track_id, channel, bend, 2, crate::synth::NoteSource::Live);
     }
 
     pub(crate) fn queue_bend_with_range(
@@ -360,10 +394,14 @@ impl ClapPluginRack {
         channel: Option<u8>,
         bend: i16,
         range: u8,
+        source: crate::synth::NoteSource,
     ) {
         if let Some(slot) = self.find_slot_mut(track_id)
             && let Some(inst) = &mut slot.instrument
         {
+            if source == crate::synth::NoteSource::Sequencer && bend != 0 && !inst.is_bypassed() {
+                inst.sequencer_channels |= 1 << channel.unwrap_or(inst.midi_channel).min(15);
+            }
             inst.queue_bend_with_range(0, bend, channel, range);
         }
     }
@@ -569,6 +607,75 @@ impl ClapPluginRack {
         transport: Option<&TransportEvent>,
         sidechain: Option<(&[f32], &[f32])>,
     ) {
+        let Some(slot) = self.resolve_slot(track_id, usize::MAX) else {
+            return;
+        };
+        self.process_effect_in(slot, effect_index, io_l, io_r, frames, transport, sidechain);
+    }
+
+    /// Finds `track_id`'s slot once, so a caller walking a whole insert chain
+    /// does not repeat the linear slot search per insert. `hint` is the
+    /// index to try first (the mixer passes its own channel index, which
+    /// usually matches because both racks fill the first free slot).
+    pub(crate) fn resolve_slot(&self, track_id: u64, hint: usize) -> Option<RackSlotRef> {
+        if track_id == daw_core::MASTER_BUS_ID {
+            return Some(RackSlotRef::Master);
+        }
+        if track_id == 0 {
+            return None;
+        }
+        if self.slots.get(hint).is_some_and(|s| s.track_id == track_id) {
+            return Some(RackSlotRef::Track(hint));
+        }
+        self.slots
+            .iter()
+            .position(|s| s.track_id == track_id)
+            .map(RackSlotRef::Track)
+    }
+
+    fn slot_at(&self, slot: RackSlotRef) -> &ClapTrackSlot {
+        match slot {
+            RackSlotRef::Master => &self.master_slot,
+            RackSlotRef::Track(idx) => &self.slots[idx],
+        }
+    }
+
+    /// Bitmask of the insert positions that hold an effect (bit n = insert n).
+    pub(crate) fn effect_mask_in(&self, slot: RackSlotRef) -> u32 {
+        self.slot_at(slot)
+            .effects
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (idx, fx)| {
+                if fx.is_some() {
+                    mask | (1 << idx)
+                } else {
+                    mask
+                }
+            })
+    }
+
+    /// [`Self::sidechain_source`] for an already resolved slot.
+    pub(crate) fn sidechain_source_in(&self, slot: RackSlotRef, effect_index: usize) -> u64 {
+        self.slot_at(slot)
+            .sidechain_sources
+            .get(effect_index)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// [`Self::process_effect_at`] for an already resolved slot.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn process_effect_in(
+        &mut self,
+        slot: RackSlotRef,
+        effect_index: usize,
+        io_l: &mut [f32],
+        io_r: &mut [f32],
+        frames: usize,
+        transport: Option<&TransportEvent>,
+        sidechain: Option<(&[f32], &[f32])>,
+    ) {
         let frames = frames
             .min(io_l.len())
             .min(io_r.len())
@@ -577,13 +684,9 @@ impl ClapPluginRack {
         if frames == 0 {
             return;
         }
-        let slot = if track_id == daw_core::MASTER_BUS_ID {
-            &mut self.master_slot
-        } else {
-            let Some(idx) = self.slots.iter().position(|s| s.track_id == track_id) else {
-                return;
-            };
-            &mut self.slots[idx]
+        let slot = match slot {
+            RackSlotRef::Master => &mut self.master_slot,
+            RackSlotRef::Track(idx) => &mut self.slots[idx],
         };
         let Some(Some(fx)) = slot.effects.get_mut(effect_index) else {
             return;
@@ -613,6 +716,21 @@ impl ClapPluginRack {
         {
             *slot_source = source;
         }
+    }
+
+    /// A track might need path alignment due to plug-in latency or a stale
+    /// sidechain tap. Read live node latency: bypass and isolated failure can
+    /// change it even though the node is still mounted.
+    pub(crate) fn has_track_latency_or_sidechain(&self) -> bool {
+        self.slots.iter().any(|slot| {
+            slot.track_id != 0
+                && (slot.sidechain_sources.iter().any(|&id| id != 0)
+                    || slot
+                        .instrument
+                        .as_ref()
+                        .is_some_and(|node| node.latency() > 0)
+                    || slot.effects.iter().flatten().any(|node| node.latency() > 0))
+        })
     }
 
     /// Whether any track-mounted insert has a sidechain source configured.

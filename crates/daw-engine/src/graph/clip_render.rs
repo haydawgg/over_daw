@@ -32,6 +32,7 @@ pub fn render_clip_window(
         &mut right,
         frames,
         AudioRenderContext {
+            loop_wrapped: false,
             start_sample,
             sample_rate,
             playing: true,
@@ -88,9 +89,11 @@ pub(super) fn render_track_audio_clips(
 
         let clip_len = clip_end_sample - clip_start_sample;
         let eff_fade = fade_len.min((clip_len / 2).max(1));
+        // Playing into the loop start is continuous audio; only a wrap
+        // jumps there.
         let loop_start_fade = loop_samples
             .map(|(start, _)| start)
-            .filter(|&ls| ls > clip_start_sample && ls < clip_end_sample);
+            .filter(|&ls| ctx.loop_wrapped && ls > clip_start_sample && ls < clip_end_sample);
         let loop_end_fade = loop_samples
             .map(|(_, end)| end)
             .filter(|&le| le > clip_start_sample && le <= clip_end_sample);
@@ -119,6 +122,9 @@ pub(super) fn render_track_audio_clips(
 
         let start_idx = (overlap_start - sub_start) as usize;
         let count = (overlap_end - overlap_start) as usize;
+        // Resolve the channel slices once per clip: for mapped audio each
+        // lookup is a dynamic call, which adds up at every sample.
+        let (left, right) = (clip.buffer.left_slice(), clip.buffer.right_slice());
 
         for k in 0..count {
             let i = start_idx + k;
@@ -136,27 +142,19 @@ pub(super) fn render_track_audio_clips(
             // path, folding ultrasonic energy into the audible band;
             // use a windowed sinc there (Hermite stays for step <= 1).
             let (interp_l, interp_r) = if ratio > 1.0 {
-                sinc_at_stereo(
-                    clip.buffer.left_slice(),
-                    clip.buffer.right_slice(),
-                    src_pos,
-                    ratio,
-                )
+                sinc_at_stereo(left, right, src_pos, ratio)
             } else {
-                (
-                    hermite_at(clip.buffer.left_slice(), idx0, frac),
-                    hermite_at(clip.buffer.right_slice(), idx0, frac),
-                )
+                (hermite_at(left, idx0, frac), hermite_at(right, idx0, frac))
             };
 
             // ~2 ms de-click envelope at clip boundaries and active loop edges.
             let mut env = 1.0_f32;
             let from_start = s - clip_start_sample;
-            if from_start < eff_fade {
+            if from_start < eff_fade && !clip.joins_previous {
                 env = env.min((from_start as f32) / (eff_fade as f32));
             }
             let before_end = clip_end_sample - s;
-            if before_end <= eff_fade {
+            if before_end <= eff_fade && !clip.joins_next {
                 env = env.min(((before_end - 1) as f32) / (eff_fade as f32));
             }
             if let Some(ls) = loop_start_fade
@@ -229,7 +227,7 @@ pub(crate) fn sinc_at(samples: &[f32], src_pos: f64, step: f64) -> f32 {
 /// [`sinc_at`] for a stereo pair, sharing one set of filter weights.
 ///
 /// The tap angles form arithmetic progressions, so the sinc numerator
-/// `sin(pi*fc*d)` and the Hann window `cos(pi*d/half)` are advanced by
+/// `sin(omega*d)` and the Hann window `cos(pi*d/half)` are advanced by
 /// complex rotation from one seed each: 6 trig calls per output frame
 /// instead of `4 * half` for the naive per-tap `sin`/`cos` on both channels.
 #[inline]
@@ -241,15 +239,16 @@ pub(super) fn sinc_half_width(step: f64) -> isize {
 /// `step` (see [`sinc_half_width`]).
 pub(crate) fn sinc_at_stereo(left: &[f32], right: &[f32], src_pos: f64, step: f64) -> (f32, f32) {
     let half = sinc_half_width(step);
-    let fc = 0.45 / step.max(1.0);
+    // Convert cycles/sample to radians/sample exactly once.
+    let omega = core::f64::consts::TAU * (0.45 / step.max(1.0));
     let center = src_pos.floor() as isize;
     let first = center - half + 1;
     // Distance from the first tap; each later tap is one sample closer.
     let d_first = src_pos - first as f64;
     let pi = core::f64::consts::PI;
-    // sin/cos of pi*fc*d, rotated by -pi*fc per tap.
-    let (mut s, mut c) = (pi * fc * d_first).sin_cos();
-    let (rot_s, rot_c) = (pi * fc).sin_cos();
+    // sin/cos of omega*d, rotated by -omega per tap.
+    let (mut s, mut c) = (omega * d_first).sin_cos();
+    let (rot_s, rot_c) = omega.sin_cos();
     // cos/sin of pi*d/half, rotated by -pi/half per tap.
     let (mut ws, mut wc) = (pi * d_first / half as f64).sin_cos();
     let (wrot_s, wrot_c) = (pi / half as f64).sin_cos();
@@ -262,7 +261,7 @@ pub(crate) fn sinc_at_stereo(left: &[f32], right: &[f32], src_pos: f64, step: f6
         let d = d_first - k as f64;
         if tap >= 0 && (tap as usize) < len && d.abs() < half as f64 {
             let window = 0.5 + 0.5 * wc;
-            let x = pi * fc * d;
+            let x = omega * d;
             let sinc = if x.abs() < 1e-6 { 1.0 } else { s / x };
             let weight = sinc * window;
             acc_l += f64::from(left[tap as usize]) * weight;

@@ -75,7 +75,12 @@ impl DawApp {
         } else {
             Vec::new()
         };
-        if routes.is_empty() && !self.recording.input_testing && !self.is_recording_audio() {
+        let panel = self.recording.panel_meter.take();
+        if panel.is_none()
+            && routes.is_empty()
+            && !self.recording.input_testing
+            && !self.is_recording_audio()
+        {
             self.close_live_input();
             return;
         }
@@ -104,6 +109,7 @@ impl DawApp {
                 .as_ref()
                 .and_then(|s| s.audio.as_ref())
                 .map(|take| take.map)
+                .or(panel)
                 .or_else(|| routes.first().map(|(_, map)| *map))
                 .unwrap_or(self.recording.input_channel_map);
             input.set_channel_map(meter);
@@ -135,7 +141,7 @@ impl DawApp {
     pub(super) fn capture_audio_input(&mut self) {
         let now_ns = monotonic_ns();
         let tempo = self.project.tempo_map();
-        let clock = self.latest_telemetry.as_ref().filter(|t| t.playing);
+        let clock = self.capture_clock(&tempo);
         let RecordingState {
             live_input,
             session,
@@ -180,7 +186,7 @@ impl DawApp {
                 let mut raw = Vec::new();
                 let raw_channels = input.drain_raw_into(&mut raw);
                 let elapsed =
-                    capture_elapsed_frames(clock, now_ns, &tempo, start_tick, take.sample_rate);
+                    capture_elapsed_frames(&clock, now_ns, &tempo, start_tick, take.sample_rate);
                 for destination in
                     std::iter::once(take).chain(extra_audio.iter_mut().map(|(_, take)| take))
                 {
@@ -214,7 +220,7 @@ impl DawApp {
         };
         // A published take the latest recovery snapshot already references
         // must stay where the restored project expects it (the snapshot
-        // is discovered before this runs); only unreferenced takes move.
+        // is discovered before this runs); other published takes are copied.
         let persisted: Vec<std::path::PathBuf> = self
             .files
             .recovery

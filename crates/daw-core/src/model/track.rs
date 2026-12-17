@@ -37,8 +37,9 @@ pub struct ClapPluginConfig {
 }
 
 /// Serde shim for `state_blob`: base64 string on write; base64 string,
-/// legacy `u8` array, or null/unit on read (all existing saves load).
+/// legacy `u8` array, or null/unit on read.
 mod state_blob_serde {
+    use super::MAX_STATE_BLOB_BYTES;
     use serde::de::{self, SeqAccess, Visitor};
     use serde::{Deserializer, Serializer};
 
@@ -46,6 +47,11 @@ mod state_blob_serde {
         blob: &std::sync::Arc<[u8]>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
+        if blob.len() > MAX_STATE_BLOB_BYTES {
+            return Err(serde::ser::Error::custom(
+                "state_blob exceeds the 64 MiB size limit; project was not saved",
+            ));
+        }
         serializer.serialize_str(&crate::base64::encode(blob))
     }
 
@@ -62,9 +68,19 @@ mod state_blob_serde {
             }
 
             fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                crate::base64::decode(value)
-                    .map(|bytes| std::sync::Arc::from(bytes.into_boxed_slice()))
-                    .map_err(|()| de::Error::custom("invalid base64 in state_blob"))
+                if value.len() > MAX_STATE_BLOB_BYTES.div_ceil(3).saturating_mul(4) {
+                    return Err(de::Error::custom(
+                        "state_blob exceeds the 64 MiB size limit",
+                    ));
+                }
+                let bytes = crate::base64::decode(value)
+                    .map_err(|()| de::Error::custom("invalid base64 in state_blob"))?;
+                if bytes.len() > MAX_STATE_BLOB_BYTES {
+                    return Err(de::Error::custom(
+                        "state_blob exceeds the 64 MiB size limit",
+                    ));
+                }
+                Ok(std::sync::Arc::from(bytes.into_boxed_slice()))
             }
 
             fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
@@ -74,6 +90,11 @@ mod state_blob_serde {
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 let mut bytes = Vec::new();
                 while let Some(byte) = seq.next_element::<u8>()? {
+                    if bytes.len() >= MAX_STATE_BLOB_BYTES {
+                        return Err(de::Error::custom(
+                            "state_blob exceeds the 64 MiB size limit",
+                        ));
+                    }
                     bytes.push(byte);
                 }
                 Ok(bytes.into())
@@ -381,6 +402,10 @@ pub struct Track {
     /// Slash-separated arrangement path, independent of signal routing.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub folder: String,
+    /// Arrangement row height in UI points, set by dragging the track
+    /// header's bottom edge. `None` follows the global row size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane_height: Option<f32>,
     #[serde(default = "default_true")]
     pub monitor_input: bool,
     pub patch: SynthPatch,
@@ -497,6 +522,7 @@ impl Track {
             automation_mode: None,
             edit_group: 0,
             folder: String::new(),
+            lane_height: None,
             sends: Vec::new(),
             send_automation: Vec::new(),
             color: Some(color),

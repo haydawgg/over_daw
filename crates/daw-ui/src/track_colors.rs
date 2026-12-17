@@ -2,18 +2,16 @@
 
 use super::*;
 
-/// Track identity color from the track's stored palette slot. The hues stay clear of the
-/// role colors that sit beside them on track headers (record red, solo amber, loop gold,
-/// monitor teal, mute magenta), so a track color never reads as a button state.
+/// Track identity color from the track's stored palette slot (see [`theme::track`]).
 pub(crate) const TRACK_PALETTE: [(egui::Color32, &str); daw_core::TRACK_COLOR_COUNT as usize] = [
-    (egui::Color32::from_rgb(76, 178, 232), "Sky"),
-    (egui::Color32::from_rgb(232, 128, 156), "Rose"),
-    (egui::Color32::from_rgb(92, 198, 124), "Emerald"),
-    (egui::Color32::from_rgb(164, 134, 240), "Violet"),
-    (egui::Color32::from_rgb(174, 206, 92), "Lime"),
-    (egui::Color32::from_rgb(118, 144, 244), "Periwinkle"),
-    (egui::Color32::from_rgb(148, 186, 140), "Sage"),
-    (egui::Color32::from_rgb(150, 166, 192), "Steel"),
+    (theme::track::SKY, "Sky"),
+    (theme::track::ROSE, "Rose"),
+    (theme::track::EMERALD, "Emerald"),
+    (theme::track::VIOLET, "Violet"),
+    (theme::track::LIME, "Lime"),
+    (theme::track::PERIWINKLE, "Periwinkle"),
+    (theme::track::SAGE, "Sage"),
+    (theme::track::STEEL, "Steel"),
 ];
 
 pub(crate) fn track_accent_color(track: &daw_core::Track) -> egui::Color32 {

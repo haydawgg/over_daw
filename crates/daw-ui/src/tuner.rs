@@ -181,8 +181,8 @@ pub(crate) fn readout(ui: &mut eframe::egui::Ui, reading: Option<TunerReading>) 
     use eframe::egui;
 
     use crate::theme;
-    let in_tune = egui::Color32::from_rgb(110, 210, 140);
-    let off = egui::Color32::from_rgb(240, 170, 90);
+    let in_tune = theme::meter::LOW;
+    let off = theme::meter::MID;
     ui.horizontal(|ui| {
         let (name, color) = match reading {
             Some(reading) => (

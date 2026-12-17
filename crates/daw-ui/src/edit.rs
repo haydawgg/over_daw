@@ -65,6 +65,15 @@ impl std::ops::BitOrAssign for Sync {
     }
 }
 
+/// Recording commits and multi-frame automation sessions have different
+/// undo boundaries from a normal, immediate editor command.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommitSource {
+    Immediate,
+    RecordedTake,
+    Session,
+}
+
 impl DawApp {
     /// Performs one undoable edit: snapshots dirty plug-in state, runs `f`,
     /// and — if the project changed — records one undo step, rebases the
@@ -100,7 +109,7 @@ impl DawApp {
     /// whether the project changed. Callers capture `before` after
     /// `snapshot_clap_states_into_project`, as [`Self::edit`] does.
     pub(crate) fn commit_edit(&mut self, before: &Project, sync: Sync) -> bool {
-        self.commit_edit_inner(before, sync, true, true)
+        self.commit_edit_inner(before, sync, CommitSource::Immediate)
     }
 
     /// Commits a recorded take. Recording is never rolled back (the take's
@@ -119,7 +128,7 @@ impl DawApp {
                 self.last_ui_time,
             );
         }
-        self.commit_edit_inner(before, sync, true, false)
+        self.commit_edit_inner(before, sync, CommitSource::RecordedTake)
     }
 
     /// Rolls back an edit that would make the project unsaveable (past the
@@ -152,16 +161,10 @@ impl DawApp {
     /// already contains the session's intermediate points, and recording it
     /// before `before` would put the undo stack out of order.
     pub(crate) fn commit_session_edit(&mut self, before: &Project, sync: Sync) -> bool {
-        self.commit_edit_inner(before, sync, false, true)
+        self.commit_edit_inner(before, sync, CommitSource::Session)
     }
 
-    fn commit_edit_inner(
-        &mut self,
-        before: &Project,
-        sync: Sync,
-        flush_frame_before: bool,
-        enforce_budget: bool,
-    ) -> bool {
+    fn commit_edit_inner(&mut self, before: &Project, sync: Sync, source: CommitSource) -> bool {
         self.undo.last_edit_rejected = false;
         // Chain edits only mutate chains: references re-derive their slots
         // from stable plug-in uids here (and drop when their plug-in left).
@@ -173,15 +176,31 @@ impl DawApp {
             self.apply_sync(sync);
             return false;
         }
-        if enforce_budget && self.reject_over_budget_edit(before) {
+        if source != CommitSource::RecordedTake && self.reject_over_budget_edit(before) {
             return false;
         }
-        if !self.undo.gesture_in_progress {
-            // During a widget gesture the gesture's begin snapshot already
-            // precedes this edit; recording here would split the step.
+        // A take can finish between two frames of the same fader drag.
+        // Split the drag at this real edit: undo walks back the movement
+        // after landing, the take, then the movement before landing.
+        let split_gesture = source == CommitSource::RecordedTake && self.undo.gesture_in_progress;
+        if split_gesture {
+            if self.auto_write.writing() {
+                // The active automation batch owns the pre-drag snapshot.
+                // checkpoint_auto_write below records it exactly once.
+                self.undo.history.cancel_gesture();
+            } else {
+                self.undo.history.end_gesture(before);
+            }
+        }
+        if !self.undo.gesture_in_progress || split_gesture {
+            // Other in-gesture widget edits still belong to the same drag.
             // An earlier same-frame widget edit is not yet in history: record
             // its snapshot before this edit's, or rebasing below would drop it.
-            if flush_frame_before
+            if source != CommitSource::Session {
+                self.checkpoint_auto_write(before);
+            }
+            if source != CommitSource::Session
+                && !split_gesture
                 && let Some(frame_before) = self.undo.frame_before.as_ref()
                 && crate::projects_differ_ignoring_runtime(frame_before, before)
             {
@@ -189,10 +208,71 @@ impl DawApp {
             }
             self.undo.history.record_snapshot(before);
         }
+        if split_gesture {
+            // Continuing an already-held drag doesn't clone a new frame
+            // snapshot on pointer motion; provide its new starting point.
+            self.undo.history.begin_gesture(&self.project);
+        }
         self.undo.rebase_frame(&self.project);
         self.update_dirty_state();
         self.apply_sync(sync);
         true
+    }
+
+    /// Records this frame's widget edits (piano roll, arrangement, mixer) as
+    /// one undo step, or extends or ends the gesture they belong to.
+    /// Returns the frame's pre-edit snapshot.
+    pub(crate) fn commit_frame_edits(&mut self, gesture: bool, discrete: bool) -> Option<Project> {
+        let frame_before = self.undo.frame_before.take();
+        if let Some(before) = &frame_before {
+            self.guard_frame_edits(before);
+            // A held Latch fader and a discrete keyboard edit can share
+            // a frame. Commit the write so far, then the edit. A new
+            // gesture starts *after* the edit so release cannot replay
+            // the old pre-fader snapshot. A release alone still belongs
+            // to the original gesture (some controls report it as discrete).
+            if discrete
+                && self.auto_write.writing()
+                && (gesture || !self.undo.gesture_in_progress)
+                && crate::projects_differ_ignoring_runtime(before, &self.project)
+            {
+                self.checkpoint_auto_write(before);
+                if gesture {
+                    self.undo.history.cancel_gesture();
+                    self.undo.history.record_snapshot(before);
+                    self.undo.history.begin_gesture(&self.project);
+                    self.update_dirty_state();
+                }
+            }
+        }
+        if crate::commit_frame_undo(
+            &mut self.undo.history,
+            &mut self.undo.gesture_in_progress,
+            &self.project,
+            frame_before.as_ref(),
+            gesture,
+            discrete,
+        ) {
+            self.update_dirty_state();
+        }
+        frame_before
+    }
+
+    /// An explicit edit made while live automation is still being written
+    /// (Latch holds until playback stops): the points written so far become
+    /// their own undo step before this edit's, and the write continues as a
+    /// new step after it. Otherwise the write's pre-session snapshot would
+    /// land on the stack after this edit, and one Undo would skip back past
+    /// both.
+    fn checkpoint_auto_write(&mut self, edit_before: &Project) {
+        let Some(batch_before) = self.auto_write.batch_before.as_ref() else {
+            return;
+        };
+        if crate::projects_differ_ignoring_runtime(batch_before, edit_before) {
+            self.undo.history.record_snapshot(batch_before);
+        }
+        self.auto_write.batch_before = Some(self.project.clone());
+        self.auto_write.batch_changed = false;
     }
 
     /// Applies resyncs queued with [`UndoState::queue_sync`](crate::app_state::UndoState::queue_sync).

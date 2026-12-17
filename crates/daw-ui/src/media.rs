@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,13 +7,14 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use daw_core::{Command, DecodedAudio, PreparedAudioClips, Project};
 use daw_engine::{TempoClipRender, decode_audio_file};
 
-use crate::{DawApp, SelectedClip};
+use crate::{ClapPluginRole, DawApp, SelectedClip};
 
 pub(crate) enum MediaUse {
     Session,
     Import {
         track_id: u64,
         tick: u64,
+        destination: std::sync::Weak<()>,
     },
     /// Drop-to-new-track: appends the track and clip atomically (one undo
     /// step) only after the decode succeeds.
@@ -27,15 +28,10 @@ pub(crate) enum MediaUse {
     /// Audition decode for the sample browser preview path.
     Preview,
     Reference(u64),
-    /// A sample for a sampler slot (applied when the decode lands).
-    SamplerSample {
-        track_id: u64,
-        role: daw_engine::clap_host::ClapPluginRole,
-    },
-    /// A sample for a drum rack pad (applied when the decode lands).
-    DrumPadSample {
-        track_id: u64,
-        pad: usize,
+    /// Queued selections belong to one destination and one choice within it.
+    DeviceSample {
+        target: SampleTarget,
+        generation: u64,
     },
 }
 
@@ -51,12 +47,52 @@ struct Reply {
 }
 
 pub(crate) struct MediaLoader {
+    // Undo can rewind Project::next_id. Only the UI owns these tokens:
+    // a queued decode must not keep a removed destination alive.
+    import_targets: HashMap<u64, Arc<()>>,
     session: Arc<AtomicU64>,
     requests: Sender<Request>,
     replies: Receiver<Reply>,
     pending: HashSet<PathBuf>,
     pending_tempo: HashSet<(u64, u64)>,
     jobs: usize,
+    sample_generation: u64,
+    pending_samples: HashMap<SampleTarget, PendingSample>,
+}
+
+struct PendingSample {
+    uid: u64,
+    generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SampleTarget {
+    Sampler(u64, ClapPluginRole),
+    DrumPad(u64, usize),
+}
+
+impl SampleTarget {
+    fn uid(self, project: &Project) -> Option<u64> {
+        let (track_id, role, plugin_id) = match self {
+            Self::Sampler(track_id, role) => (track_id, role, daw_plugins::SAMPLER_ID),
+            Self::DrumPad(track_id, _) => (
+                track_id,
+                ClapPluginRole::Instrument,
+                daw_plugins::DRUM_RACK_ID,
+            ),
+        };
+        let config = match role {
+            ClapPluginRole::Instrument => project.track(track_id)?.clap_instrument.as_ref()?,
+            ClapPluginRole::Effect(index) if track_id == daw_core::MASTER_BUS_ID => {
+                project.master_effects.get(usize::from(index))?
+            }
+            ClapPluginRole::Effect(index) => project
+                .track(track_id)?
+                .clap_effects
+                .get(usize::from(index))?,
+        };
+        (config.plugin_id == plugin_id).then_some(config.uid)
+    }
 }
 
 impl MediaLoader {
@@ -80,20 +116,30 @@ impl MediaLoader {
             }
         });
         Self {
+            import_targets: HashMap::new(),
             session,
             requests,
             replies,
             pending: HashSet::new(),
             pending_tempo: HashSet::new(),
             jobs: 0,
+            sample_generation: 0,
+            pending_samples: HashMap::new(),
         }
     }
 
+    pub(crate) fn retain_import_targets(&mut self, project: &Project) {
+        self.import_targets
+            .retain(|&id, token| Arc::weak_count(token) > 0 && project.track(id).is_some());
+    }
+
     pub(crate) fn reset(&mut self) {
+        self.import_targets.clear();
         self.session.fetch_add(1, Ordering::Relaxed);
         self.pending.clear();
         self.pending_tempo.clear();
         self.jobs = 0;
+        self.pending_samples.clear();
     }
 
     pub(crate) fn is_loading(&self) -> bool {
@@ -116,6 +162,34 @@ impl MediaLoader {
             false
         }
     }
+
+    pub(crate) fn cancel_sample_load(&mut self, target: SampleTarget) {
+        self.pending_samples.remove(&target);
+    }
+
+    pub(crate) fn request_sample(
+        &mut self,
+        project: &Project,
+        target: SampleTarget,
+        path: PathBuf,
+    ) -> bool {
+        let Some(uid) = target.uid(project) else {
+            return false;
+        };
+        self.sample_generation = self.sample_generation.wrapping_add(1);
+        let generation = self.sample_generation;
+        if !self.request(path, MediaUse::DeviceSample { target, generation }) {
+            return false;
+        }
+        self.pending_samples
+            .insert(target, PendingSample { uid, generation });
+        true
+    }
+
+    pub(crate) fn retain_sample_targets(&mut self, project: &Project) {
+        self.pending_samples
+            .retain(|&target, request| target.uid(project) == Some(request.uid));
+    }
 }
 
 impl DawApp {
@@ -127,8 +201,8 @@ impl DawApp {
             &self.project,
             self.doc.path.as_deref().and_then(Path::parent),
         );
-        for clip in self.project.tracks.iter().flat_map(|t| t.media_clips()) {
-            let path = Path::new(&clip.file_path);
+        for reference in self.project.tracks.iter().flat_map(|t| t.all_media_paths()) {
+            let path = Path::new(reference);
             if self.audio_cache.get_cached(path).is_none()
                 && self.audio_cache.cached_failure(path).is_none()
                 && self.media_loader.pending.insert(path.to_path_buf())
@@ -174,11 +248,15 @@ impl DawApp {
     }
 
     pub(crate) fn import_audio_at(&mut self, path: PathBuf, track_id: u64, tick: u64) {
-        if self
-            .project
-            .track(track_id)
-            .is_some_and(daw_core::Track::is_frozen)
-        {
+        let Some(track) = self.project.track(track_id) else {
+            self.set_status(
+                "Import cancelled: track no longer exists",
+                true,
+                self.last_ui_time,
+            );
+            return;
+        };
+        if track.is_frozen() {
             self.set_status(
                 "Unfreeze the track before importing audio",
                 true,
@@ -186,8 +264,20 @@ impl DawApp {
             );
             return;
         }
-        self.media_loader
-            .request(path, MediaUse::Import { track_id, tick });
+        let destination = Arc::downgrade(
+            self.media_loader
+                .import_targets
+                .entry(track_id)
+                .or_default(),
+        );
+        self.media_loader.request(
+            path,
+            MediaUse::Import {
+                track_id,
+                tick,
+                destination,
+            },
+        );
     }
 
     pub(crate) fn import_audio_new_track(&mut self, path: PathBuf, tick: u64) {
@@ -239,6 +329,22 @@ impl DawApp {
                     continue;
                 }
             }
+            // A newer selection may already be playing (including a cache
+            // hit). Drop stale failures as well as successes, and never
+            // consume a newer request when an older reply arrives first.
+            if let MediaUse::DeviceSample { target, generation } = usage {
+                let Some(pending) = self.media_loader.pending_samples.get(&target) else {
+                    continue;
+                };
+                if generation != pending.generation {
+                    continue;
+                }
+                let uid = pending.uid;
+                self.media_loader.pending_samples.remove(&target);
+                if target.uid(&self.project) != Some(uid) {
+                    continue;
+                }
+            }
             let buffer = match decoded {
                 Ok(buffer) => buffer,
                 Err(error) => {
@@ -265,21 +371,23 @@ impl DawApp {
             match usage {
                 MediaUse::Reference(_) => unreachable!(),
                 MediaUse::Session => {}
-                MediaUse::SamplerSample { track_id, role } => {
+                MediaUse::DeviceSample { target, .. } => {
                     self.audio_cache.insert(path.clone(), Arc::clone(&buffer));
-                    self.apply_sampler_sample(track_id, role, &path, &buffer, ui_time);
-                    continue;
-                }
-                MediaUse::DrumPadSample { track_id, pad } => {
-                    self.audio_cache.insert(path.clone(), Arc::clone(&buffer));
-                    self.apply_drum_pad_sample(track_id, pad, &path, &buffer, ui_time);
+                    match target {
+                        SampleTarget::Sampler(track_id, role) => {
+                            self.apply_sampler_sample(track_id, role, &path, &buffer, ui_time);
+                        }
+                        SampleTarget::DrumPad(track_id, pad) => {
+                            self.apply_drum_pad_sample(track_id, pad, &path, &buffer, ui_time);
+                        }
+                    }
                     continue;
                 }
                 MediaUse::Preview => {
                     if self.samples.preview_pending.as_deref() == Some(path.as_path()) {
                         self.samples.preview_pending = None;
-                        self.samples.previewing = Some(path.clone());
                         self.send_command(Command::PreviewAudio(Some(Arc::clone(&buffer))));
+                        self.samples.previewing = Some(path.clone());
                     }
                     // Audition buffers never enter the session cache.
                     continue;
@@ -326,12 +434,22 @@ impl DawApp {
                     self.set_status(format!("Imported {name}"), false, ui_time);
                 }
                 MediaUse::Tempo(_) => unreachable!("tempo render handled before media import"),
-                MediaUse::Import { track_id, tick } => {
-                    if !self
-                        .project
-                        .track(track_id)
-                        .is_some_and(daw_core::Track::accepts_clips)
+                MediaUse::Import {
+                    track_id,
+                    tick,
+                    destination,
+                } => {
+                    if destination.upgrade().is_none()
+                        || !self
+                            .project
+                            .track(track_id)
+                            .is_some_and(daw_core::Track::accepts_clips)
                     {
+                        self.set_status(
+                            format!("Import cancelled: the original track for {} is no longer available", path.display()),
+                            true,
+                            ui_time,
+                        );
                         continue;
                     }
                     if self.undo.gesture_in_progress {
@@ -433,7 +551,7 @@ impl DawApp {
                         // Cache the replacement before the CLAP resync so
                         // expansion reuses this decode instead of
                         // synchronously re-decoding the file on the UI
-                        // thread (matching SamplerSample / DrumPadSample).
+                        // thread (matching DeviceSample).
                         self.audio_cache.insert(path.clone(), Arc::clone(&buffer));
                         self.commit_edit(
                             &before,
@@ -444,6 +562,44 @@ impl DawApp {
                             },
                         );
                     }
+                    if path == previous {
+                        // A file restored in place has an identical compact
+                        // state blob, so ordinary state sync would skip it.
+                        self.audio_cache.insert(path.clone(), Arc::clone(&buffer));
+                        let mut failed = false;
+                        for rec in self.clap.mounted.values() {
+                            let cfg = &rec.config;
+                            if !daw_engine::sample_refs::sample_ref_paths(
+                                &cfg.plugin_id,
+                                &cfg.state_blob,
+                            )
+                            .iter()
+                            .any(|reference| Path::new(reference) == path)
+                            {
+                                continue;
+                            }
+                            let expanded = daw_engine::sample_refs::expand_for_plugin_reporting(
+                                &cfg.plugin_id,
+                                &cfg.state_blob,
+                                &mut self.audio_cache,
+                            );
+                            if !expanded.is_ok_and(|(state, _)| {
+                                self.clap
+                                    .instances
+                                    .get_mut(&rec.instance_id)
+                                    .is_some_and(|instance| instance.load_state(&state).is_ok())
+                            }) {
+                                failed = true;
+                            }
+                        }
+                        if failed {
+                            self.audio_cache
+                                .record_failure(path.clone(), "Instrument reload failed".into());
+                            self.set_status("The file was found but an instrument could not reload it. Retry Locate File.",true,ui_time);
+                            continue;
+                        }
+                    }
+                    self.files.media_scan = None;
                     self.clear_missing_export_error();
                     self.set_status(format!("Loaded {}", path.display()), false, ui_time);
                 }
@@ -471,6 +627,177 @@ fn references(project: &Project, path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use daw_engine::clap_host::ClapPluginRole::Instrument;
+
+    // Keep the real selection and poll paths, but deliver decoder replies
+    // in a controlled order without sleeps or worker scheduling assumptions.
+    fn sampler_fixture() -> (DawApp, Receiver<Request>, Sender<Reply>) {
+        let mut app = DawApp::new();
+        let (tx, requests) = mpsc::channel();
+        let (replies, rx) = mpsc::channel();
+        app.media_loader.requests = tx;
+        app.media_loader.replies = rx;
+        app.project.add_track("Second sampler").unwrap();
+        for t in app.project.tracks.iter_mut().take(2) {
+            t.clap_instrument = Some(daw_core::ClapPluginConfig {
+                plugin_id: daw_plugins::SAMPLER_ID.into(),
+                bundle_path: daw_core::BUILTIN_CLAP_BUNDLE.into(),
+                ..Default::default()
+            });
+        }
+        app.project.normalize_plugin_refs();
+        (app, requests, replies)
+    }
+
+    fn sampler_audio() -> Arc<DecodedAudio> {
+        Arc::new(DecodedAudio::from_channels(
+            8_000,
+            vec![0.1; 16],
+            vec![0.1; 16],
+            vec![],
+        ))
+    }
+
+    fn sample_path(app: &DawApp, track: u64) -> Option<String> {
+        let config = app.project.track(track)?.clap_instrument.as_ref()?;
+        daw_engine::sample_refs::sampler_sample_ref(&config.state_blob).map(|sample| sample.path)
+    }
+
+    #[test]
+    fn sampler_cached_choice_supersedes_pending_decode_and_its_error() {
+        let (mut app, requests, replies) = sampler_fixture();
+        let track = app.project.tracks[0].id;
+        app.audio_cache.insert("new.wav", sampler_audio());
+        for path in ["old.wav", "missing.wav", "new.wav"] {
+            app.load_sample_into_sampler(track, Instrument, path.into(), 0.);
+        }
+        assert_eq!(sample_path(&app, track).as_deref(), Some("new.wav"));
+        let status = app.status_messages_for_test();
+        for decoded in [Ok(sampler_audio()), Err("missing".into())] {
+            replies
+                .send(Reply {
+                    request: requests.try_recv().unwrap(),
+                    decoded,
+                })
+                .unwrap();
+        }
+        app.poll_media(0.);
+        assert_eq!(sample_path(&app, track).as_deref(), Some("new.wav"));
+        assert_eq!(app.status_messages_for_test(), status);
+        assert_eq!(app.undo.history.undo_len(), 1);
+        assert!(!app.media_loader.is_loading());
+    }
+
+    #[test]
+    fn sampler_latest_choice_wins_per_slot_even_if_replies_are_reversed() {
+        let (mut app, requests, replies) = sampler_fixture();
+        let a = app.project.tracks[0].id;
+        let b = app.project.tracks[1].id;
+        for (track, path) in [(a, "old.wav"), (b, "other.wav"), (a, "new.wav")] {
+            app.load_sample_into_sampler(track, Instrument, path.into(), 0.);
+        }
+        for request in requests.try_iter().collect::<Vec<_>>().into_iter().rev() {
+            replies
+                .send(Reply {
+                    request,
+                    decoded: Ok(sampler_audio()),
+                })
+                .unwrap();
+        }
+        app.poll_media(0.);
+        assert_eq!(sample_path(&app, a).as_deref(), Some("new.wav"));
+        assert_eq!(sample_path(&app, b).as_deref(), Some("other.wav"));
+        assert_eq!(app.undo.history.undo_len(), 2);
+        assert!(!app.media_loader.is_loading());
+    }
+
+    #[test]
+    fn sampler_skips_superseded_reply_even_when_latest_decode_fails() {
+        let (mut app, requests, replies) = sampler_fixture();
+        let track = app.project.tracks[0].id;
+        for path in ["old.wav", "missing.wav"] {
+            app.load_sample_into_sampler(track, Instrument, path.into(), 0.);
+        }
+        for decoded in [Ok(sampler_audio()), Err("missing".into())] {
+            replies
+                .send(Reply {
+                    request: requests.try_recv().unwrap(),
+                    decoded,
+                })
+                .unwrap();
+            app.poll_media(0.);
+            assert!(sample_path(&app, track).is_none());
+        }
+        assert!(
+            app.status_messages_for_test()
+                .iter()
+                .any(|msg| msg.contains("Could not load missing.wav"))
+        );
+        assert_eq!(app.undo.history.undo_len(), 0);
+        assert!(!app.media_loader.is_loading());
+    }
+
+    #[test]
+    fn sampler_decode_cannot_target_a_replacement_sampler() {
+        let (mut app, requests, replies) = sampler_fixture();
+        let track = app.project.tracks[0].id;
+        app.load_sample_into_sampler(track, Instrument, "old.wav".into(), 0.);
+        app.project
+            .track_mut(track)
+            .unwrap()
+            .clap_instrument
+            .as_mut()
+            .unwrap()
+            .uid = 0;
+        app.project.normalize_plugin_refs();
+        replies
+            .send(Reply {
+                request: requests.try_recv().unwrap(),
+                decoded: Ok(sampler_audio()),
+            })
+            .unwrap();
+        app.poll_media(0.);
+        assert!(sample_path(&app, track).is_none());
+        assert_eq!(app.undo.history.undo_len(), 0);
+        assert!(!app.media_loader.is_loading());
+    }
+
+    #[test]
+    fn sampler_undo_does_not_revive_a_decode_on_uid_reuse() {
+        let (mut app, requests, replies) = sampler_fixture();
+        let track = app.project.tracks[0].id;
+        let attach = |app: &mut DawApp| {
+            app.edit(crate::edit::Sync::PLUGINS, |app| {
+                let slot = &mut app.project.track_mut(track).unwrap().clap_instrument;
+                *slot = Some(daw_core::ClapPluginConfig {
+                    plugin_id: daw_plugins::SAMPLER_ID.into(),
+                    bundle_path: daw_core::BUILTIN_CLAP_BUNDLE.into(),
+                    ..Default::default()
+                });
+            });
+            app.project
+                .track(track)
+                .unwrap()
+                .clap_instrument
+                .as_ref()
+                .unwrap()
+                .uid
+        };
+        app.project.track_mut(track).unwrap().clap_instrument = None;
+        let old_uid = attach(&mut app);
+        app.load_sample_into_sampler(track, Instrument, "old.wav".into(), 0.);
+        app.perform_undo(0.);
+        assert_eq!(attach(&mut app), old_uid);
+        replies
+            .send(Reply {
+                request: requests.try_recv().unwrap(),
+                decoded: Ok(sampler_audio()),
+            })
+            .unwrap();
+        app.poll_media(0.);
+        assert!(sample_path(&app, track).is_none());
+        assert!(!app.media_loader.is_loading());
+    }
 
     #[test]
     fn relink_updates_inactive_take_paths() {
@@ -526,6 +853,55 @@ mod tests {
             !references(&app.project, &missing),
             "old missing path no longer referenced"
         );
+    }
+
+    #[test]
+    fn relink_same_path_reloads_a_silent_drum_pad() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kick.wav");
+        let mut app = crate::DawApp::new();
+        let track = app.project.tracks[0].id;
+        let slot = (track, daw_engine::clap_host::ClapPluginRole::Instrument);
+        app.project.track_mut(track).unwrap().clap_instrument = Some(daw_core::ClapPluginConfig {
+            plugin_id: daw_plugins::DRUM_RACK_ID.into(),
+            bundle_path: daw_core::BUILTIN_CLAP_BUNDLE.into(),
+            state_blob: daw_engine::sample_refs::set_pad_sample_ref(
+                &[],
+                0,
+                &daw_plugins::DrumPadMeta::default(),
+                daw_engine::sample_refs::SampleRef::whole(path.to_string_lossy()),
+            )
+            .into(),
+            ..Default::default()
+        });
+        app.project.normalize_plugin_refs();
+        let mut engine = crate::edit::tests::attach_engine(&mut app);
+        app.sync_clap_plugins_at_rate(48_000, None, false);
+        engine.render_interleaved_f32(&mut [0.; 512], 2);
+        let id = app.clap.mounted[&slot].instance_id;
+        let frames = |app: &mut crate::DawApp| {
+            daw_plugins::parse_pad_metas(
+                &app.clap
+                    .instances
+                    .get_mut(&id)
+                    .unwrap()
+                    .save_state()
+                    .unwrap(),
+            )[0]
+            .frame_count
+        };
+        assert_eq!(frames(&mut app), 0);
+        daw_engine::write_recording_wav(&path, 8_000, &[0.1; 1600]).unwrap();
+        app.relink_audio(path.clone(), path.clone());
+        for _ in 0..300 {
+            app.poll_media(0.);
+            if app.audio_cache.get_cached(&path).is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(frames(&mut app), 800);
+        assert!(app.audio_cache.cached_failure(&path).is_none());
     }
 
     #[test]
@@ -677,5 +1053,76 @@ mod tests {
                     .state_blob
             )[0] <= daw_plugins::MAX_PAD_FRAMES
         );
+    }
+
+    fn drain_imports(app: &mut DawApp) {
+        for _ in 0..300 {
+            app.poll_media(0.1);
+            if !app.media_loader.is_loading() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("media loader did not drain");
+    }
+
+    #[test]
+    fn pending_import_cannot_follow_a_reused_track_id_after_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.wav");
+        daw_engine::write_recording_wav(&path, 8_000, &[0.1; 1600]).unwrap();
+        let mut app = DawApp::new();
+        let add = |app: &mut DawApp| app.project.add_track("Guitar").unwrap();
+        let old = app.edit(crate::edit::Sync::TRACKS, add);
+        app.import_audio_at(path.clone(), old, 0);
+        // Even a fast decode cannot apply until the next poll.
+        app.perform_undo(0.);
+        assert!(app.project.track(old).is_none());
+        let new = app.edit(crate::edit::Sync::TRACKS, add);
+        assert_eq!(old, new, "the new track must exercise ID reuse");
+        let before = app.project.clone();
+        // A fresh drop on the replacement is still valid, even for the same WAV.
+        app.import_audio_at(path, new, 960);
+        drain_imports(&mut app);
+        let clips = &app.project.track(new).unwrap().audio_clips;
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].start_tick, 960);
+        assert!(
+            app.status_messages_for_test()
+                .iter()
+                .any(|message| message.contains("Import cancelled"))
+        );
+        app.perform_undo(0.2);
+        assert_eq!(
+            app.project, before,
+            "only the fresh drop should be undoable"
+        );
+    }
+
+    #[test]
+    fn pending_imports_survive_history_changes_only_for_surviving_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.wav");
+        daw_engine::write_recording_wav(&path, 8_000, &[0.1; 1600]).unwrap();
+        let mut app = DawApp::new();
+        let stable = app.project.tracks[0].id;
+        let initial = app.project.track(stable).unwrap().audio_clips.len();
+        let removed = app.edit(crate::edit::Sync::TRACKS, |app| {
+            app.project.add_track("Temporary").unwrap()
+        });
+        app.edit(crate::edit::Sync::NONE, |app| app.project.add_marker(960));
+        app.import_audio_at(path.clone(), stable, 0);
+        app.import_audio_at(path.clone(), removed, 240);
+        app.import_audio_at(path, stable, 480);
+        app.jump_history(-2, 0.);
+        assert!(app.project.track(removed).is_none());
+        app.perform_redo(0.);
+        assert!(app.project.track(removed).is_some());
+        drain_imports(&mut app);
+        assert_eq!(
+            app.project.track(stable).unwrap().audio_clips.len(),
+            initial + 2
+        );
+        assert!(app.project.track(removed).unwrap().audio_clips.is_empty());
     }
 }

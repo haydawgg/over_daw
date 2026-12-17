@@ -41,11 +41,11 @@ pub(crate) struct CoProducerState {
 }
 
 impl CoProducerState {
-    pub(crate) fn from_settings(enabled: bool, follow_ai: bool) -> Self {
+    pub(crate) fn from_settings(settings: &crate::app_settings::AppSettings) -> Self {
         Self {
-            enabled,
-            follow_ai,
-            read_only: false,
+            enabled: settings.coproducer_enabled,
+            follow_ai: settings.coproducer_follow_ai,
+            read_only: settings.coproducer_read_only,
             panel_open: false,
             last_error: None,
             activity_log: VecDeque::new(),

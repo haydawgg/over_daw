@@ -2,6 +2,15 @@
 
 use super::*;
 
+pub(super) fn finite32(value: &mut f32, fallback: f32) -> bool {
+    if !value.is_finite() {
+        *value = fallback;
+        true
+    } else {
+        false
+    }
+}
+
 impl Project {
     /// Sanitizes deserialized or imported project values into safe finite ranges, guarantees
     /// at least one track exists, and repairs any zero (`id == 0`) or duplicate entity IDs.
@@ -258,10 +267,14 @@ impl Project {
                 for note in clip.notes.iter().chain(&clip.trimmed_notes) {
                     max_id = max_id.max(note.id);
                 }
-                for point in &clip.control_events {
+                for point in clip
+                    .control_events
+                    .iter()
+                    .chain(&clip.trimmed_control_events)
+                {
                     max_id = max_id.max(point.id);
                 }
-                for take in &clip.takes {
+                for take in clip.takes.iter().chain(&clip.trimmed_takes) {
                     for note in &take.notes {
                         max_id = max_id.max(note.id);
                     }
@@ -589,14 +602,6 @@ impl Project {
     /// recovery snapshot). Idempotent; safe to call before serializing.
     /// Returns how many non-finite floats were replaced.
     pub fn sanitize_floats_for_save(&mut self) -> usize {
-        fn finite32(value: &mut f32, fallback: f32) -> bool {
-            if !value.is_finite() {
-                *value = fallback;
-                true
-            } else {
-                false
-            }
-        }
         fn finite64(value: &mut f64, fallback: f64) -> bool {
             if !value.is_finite() {
                 *value = fallback;
@@ -615,6 +620,12 @@ impl Project {
         }
         fn sanitize_audio_clip(clip: &mut AudioClip) -> usize {
             let mut repaired = usize::from(finite64(&mut clip.offset_secs, 0.0));
+            // Do not invent a dropout at zero or erase any valid marker
+            // when a recording's gap endpoint is unknown.
+            clip.recording_gaps.retain(|&(start, end)| {
+                repaired += usize::from(!start.is_finite()) + usize::from(!end.is_finite());
+                start.is_finite() && end.is_finite()
+            });
             repaired += usize::from(finite32(&mut clip.gain, 1.0));
             repaired += usize::from(finite32(&mut clip.detune_cents, 0.0));
             clip.pitch_semitones = clip.pitch_semitones.clamp(-24, 24);
@@ -644,6 +655,9 @@ impl Project {
             repaired += finite64(&mut point.bpm, DEFAULT_BPM) as usize;
         }
         repaired += finite32(&mut self.master_volume, default_master_volume()) as usize;
+        for snapshot in self.mixes.iter_mut().flatten() {
+            repaired += snapshot.sanitize_floats_for_save();
+        }
         repaired += sanitize_lane(&mut self.master_volume_automation);
         for param in &mut self.master_param_automation {
             repaired += finite64(&mut param.min, 0.0) as usize;
@@ -671,6 +685,10 @@ impl Project {
             repaired += finite32(&mut track.pan, 0.0) as usize;
             repaired += finite32(&mut track.input_trim_db, 0.0) as usize;
             repaired += finite32(&mut track.stereo_width, 1.0) as usize;
+            if track.lane_height.is_some_and(|h| !h.is_finite()) {
+                track.lane_height = None;
+                repaired += 1;
+            }
             repaired += finite32(&mut track.patch.gain, 0.25) as usize;
             repaired += [
                 track.patch.adsr.attack_secs,
@@ -812,6 +830,7 @@ impl RepairCounts {
 
 /// Replaces zero and duplicate entity IDs with fresh ones, in the order
 /// entities are visited, and counts the repairs.
+#[derive(Default)]
 struct IdRepairer {
     seen: HashSet<u64>,
     next_fresh: u64,
@@ -878,6 +897,7 @@ fn fallback_instrument_track(id: u64) -> Track {
         automation_mode: None,
         edit_group: 0,
         folder: String::new(),
+        lane_height: None,
         sends: Vec::new(),
         send_automation: Vec::new(),
         color: Some(0),
@@ -957,6 +977,10 @@ fn repair_track_mix(track: &mut Track) {
     } else {
         1.0
     };
+    track.lane_height = track
+        .lane_height
+        .filter(|h| h.is_finite())
+        .map(|h| h.clamp(MIN_LANE_HEIGHT, MAX_LANE_HEIGHT));
 }
 
 /// Clamps modulator sources and targets. Returns how many excess targets
@@ -1098,22 +1122,16 @@ fn repair_control_points(points: &mut Vec<MidiControlPoint>, ids: &mut IdRepaire
     points.sort_by_key(|point| (point.tick, point.kind.order_key(), point.channel));
 }
 
-fn repair_midi_clip(clip: &mut Clip, ids: &mut IdRepairer) {
-    ids.repair(&mut clip.id);
-    clip.length_ticks = clip.length_ticks.max(1);
-    if clip.color.is_some_and(|c| c >= TRACK_COLOR_COUNT) {
-        clip.color = None;
-    }
-    clip.loop_length_ticks = clip.loop_length_ticks.filter(|&cycle| cycle > 0);
+fn repair_notes(visible: &mut [MidiNote], hidden: &mut [MidiNote], ids: &mut IdRepairer) {
     // Trimmed-note halves share their visible note's ID: follow its repair.
     let mut repaired = std::collections::HashMap::new();
-    for note in &mut clip.notes {
+    for note in visible {
         let old = note.id;
         ids.repair(&mut note.id);
         repaired.insert(old, note.id);
         clamp_note(note);
     }
-    for note in &mut clip.trimmed_notes {
+    for note in hidden {
         if let Some(id) = repaired.remove(&note.id) {
             note.id = id;
         } else {
@@ -1121,6 +1139,37 @@ fn repair_midi_clip(clip: &mut Clip, ids: &mut IdRepairer) {
         }
         clamp_note(note);
     }
+}
+
+impl Clip {
+    /// Apply the same channel, note, controller and take rules as a loaded
+    /// project. The caller still assigns fresh IDs in the destination.
+    pub fn sanitize_for_paste(&mut self) {
+        repair_midi_clip(self, &mut IdRepairer::default());
+    }
+}
+
+impl AudioClip {
+    /// Validate source windows, gaps and takes before retiming a copied clip.
+    pub fn sanitize_for_paste(&mut self, tempo: &TempoMap) {
+        repair_audio_clip(
+            self,
+            &mut IdRepairer::default(),
+            CURRENT_FORMAT_VERSION,
+            tempo,
+        );
+    }
+}
+
+fn repair_midi_clip(clip: &mut Clip, ids: &mut IdRepairer) {
+    ids.repair(&mut clip.id);
+    clip.length_ticks = clip.length_ticks.max(1);
+    if clip.color.is_some_and(|c| c >= TRACK_COLOR_COUNT) {
+        clip.color = None;
+    }
+    clip.loop_length_ticks = clip.loop_length_ticks.filter(|&cycle| cycle > 0);
+    repair_notes(&mut clip.notes, &mut clip.trimmed_notes, ids);
+    repair_control_points(&mut clip.trimmed_control_events, ids);
     repair_control_points(&mut clip.control_events, ids);
     // The active take is a mirror of the clip's own notes and
     // controls and shares their IDs by design; it is
@@ -1129,13 +1178,19 @@ fn repair_midi_clip(clip: &mut Clip, ids: &mut IdRepairer) {
     // valid take clip as corrupt and dirty it on each open).
     clip.active_take = clip.active_take.min(clip.takes.len().saturating_sub(1));
     let active = clip.active_take;
+    clip.trimmed_takes.truncate(clip.takes.len());
+    if let Some(prefix) = clip.trimmed_takes.get_mut(active) {
+        *prefix = MidiTake::default();
+    }
     for (take_idx, take) in clip.takes.iter_mut().enumerate() {
         if take_idx == active {
             continue;
         }
-        for note in &mut take.notes {
-            ids.repair(&mut note.id);
-            clamp_note(note);
+        if let Some(prefix) = clip.trimmed_takes.get_mut(take_idx) {
+            repair_notes(&mut take.notes, &mut prefix.notes, ids);
+            repair_control_points(&mut prefix.control_events, ids);
+        } else {
+            repair_notes(&mut take.notes, &mut [], ids);
         }
         repair_control_points(&mut take.control_events, ids);
     }

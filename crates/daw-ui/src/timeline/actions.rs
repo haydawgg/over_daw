@@ -32,8 +32,24 @@ impl TimelineView {
         playhead: u64,
         out: &mut TimelineOutput,
     ) {
+        if self
+            .apply_range_action(ui, project, &action, selected_clip, out)
+            .is_some()
+        {
+            return;
+        }
         let meter = project.signature_map();
-        let group = self.selection.clone();
+        let mut group = self.selection.clone();
+        // Edits that change clips reach every linked take in an Edit group,
+        // like a drag. Refuse the whole action when any member cannot be matched.
+        if matches!(
+            action,
+            ClipAction::Cut | ClipAction::Delete | ClipAction::Duplicate | ClipAction::Repeat(_)
+        ) && !link_selection(project, &mut group)
+        {
+            out.status = Some(LINK_WARNING.into());
+            return;
+        }
         match action {
             ClipAction::AudioCommand(id, track, clip) => {
                 out.audio_command = Some((id, track, clip));
@@ -49,18 +65,34 @@ impl TimelineView {
                 }
             }
             ClipAction::Copy | ClipAction::Cut => {
-                let Some(item) = ClipboardItem::from_clips(project, &group) else {
+                let cut = matches!(action, ClipAction::Cut);
+                // Paste uses the selected row as the *top* of a group.
+                // A linked cut may have started on a lower microphone.
+                // Put the top row first so repeated pastes keep that anchor.
+                if cut && group.len() > 1 {
+                    group.sort_by_cached_key(|(track, _)| {
+                        project.tracks.iter().position(|row| row.id == *track)
+                    });
+                }
+                let item = if cut && self.auto_follow {
+                    ClipboardItem::for_cut(project, &group)
+                } else {
+                    ClipboardItem::from_clips(project, &group)
+                };
+                let Some(item) = item else {
                     out.status = Some("Select clips to copy".to_owned());
                     return;
                 };
                 let label = clipboard::clips_label(project, &group);
                 clipboard::store(ui.ctx(), item);
-                if matches!(action, ClipAction::Cut) {
+                if cut {
+                    out.sequence_dirty |= self.auto_follow;
                     mark_group_edit(out, &group);
                     clipboard::delete_clips(project, &group, self.auto_follow);
                     self.selection.clear();
+                    *selected_track = group.first().map(|&(track, _)| track);
                     *selected_clip = None;
-                    out.status = Some(format!("Cut {label}"));
+                    out.status.get_or_insert(format!("Cut {label}"));
                 } else {
                     out.status = Some(format!("Copied {label}"));
                 }
@@ -68,10 +100,11 @@ impl TimelineView {
             ClipAction::Delete => {
                 let label = clipboard::clips_label(project, &group);
                 mark_group_edit(out, &group);
+                out.sequence_dirty |= self.auto_follow;
                 clipboard::delete_clips(project, &group, self.auto_follow);
                 self.selection.clear();
                 *selected_clip = None;
-                out.status = Some(format!("Deleted {label}"));
+                out.status.get_or_insert(format!("Deleted {label}"));
             }
             ClipAction::Paste { track, tick, item } => {
                 if project.track(track).is_some_and(daw_core::Track::is_frozen) {
@@ -83,13 +116,47 @@ impl TimelineView {
                         Some("The clipboard holds notes: paste them in the piano roll".to_owned());
                     return;
                 };
-                let pasted = clipboard::paste_clips(project, track, tick, &clips);
+                let pasted = match clipboard::paste_clips(project, track, tick, &clips) {
+                    Ok(pasted) => pasted,
+                    Err(reason) => {
+                        out.status = Some(reason.into());
+                        return;
+                    }
+                };
+                out.sequence_dirty |= clips.iter().any(|clip| clip.has_automation());
                 out.status = Some(format!(
                     "Pasted {} at {}",
                     clipboard::clips_label(project, &pasted),
                     meter.position(tick)
                 ));
                 self.select_edited(ui, project, pasted, selected_track, selected_clip, out);
+            }
+            ClipAction::Repeat(extent) => {
+                let result = repeat::Plan::new(project, &group, extent).and_then(|plan| {
+                    let copies = plan.commit(project, &group, self.auto_follow)?;
+                    Ok((plan, copies))
+                });
+                match result {
+                    Ok((plan, mut copies)) => {
+                        // Select just the last repetition. Duplicate continues the phrase
+                        // instead of doubling the entire filled range.
+                        if let Some(index) = selected_track
+                            .zip(*selected_clip)
+                            .and_then(|primary| group.iter().position(|&c| c == primary))
+                        {
+                            copies.swap(0, index);
+                        }
+                        out.sequence_dirty |= self.auto_follow;
+                        out.status = Some(plan.label(&meter));
+                        self.select_edited(ui, project, copies, selected_track, selected_clip, out);
+                        if let (Some(view), Some(primary)) =
+                            (self.viewport_ticks, self.pending_scroll_tick)
+                        {
+                            self.pending_scroll_tick = Some(plan.reveal_tick(view, primary));
+                        }
+                    }
+                    Err(reason) => out.status = Some(reason.into()),
+                }
             }
             ClipAction::LoopSelection => {
                 if let Some((start, end)) = clipboard::group_span(project, &group) {
@@ -108,19 +175,30 @@ impl TimelineView {
             }
             ClipAction::Duplicate => {
                 let copies = clipboard::duplicate_clips(project, &group, self.auto_follow);
-                out.status = Some(format!(
+                out.sequence_dirty |= self.auto_follow && !copies.is_empty();
+                out.status.get_or_insert(format!(
                     "Duplicated {}",
                     clipboard::clips_label(project, &copies)
                 ));
                 self.select_edited(ui, project, copies, selected_track, selected_clip, out);
             }
-            ClipAction::Split => {
+            ClipAction::Split | ClipAction::SplitAt(_) => {
+                let at = match action {
+                    ClipAction::SplitAt(tick) => tick,
+                    _ => playhead,
+                };
                 if let (Some(track), Some(clip)) = (*selected_track, *selected_clip)
-                    && let Some(right) = linked_split(project, track, clip, playhead, out)
+                    && let Some((right, pieces)) = linked_split(project, track, clip, at, out)
                 {
                     mark_clip_edit(out, clip);
                     *selected_clip = Some(right);
-                    self.selection = vec![(track, right)];
+                    // Select every right-hand piece, so the next edit (often
+                    // Delete) keeps the linked takes together.
+                    self.selection = pieces;
+                } else if matches!(action, ClipAction::SplitAt(_)) {
+                    out.status.get_or_insert_with(|| {
+                        "Alt-click inside the clip, away from its edges, to split it".to_owned()
+                    });
                 } else {
                     out.status.get_or_insert_with(|| {
                         "Move the playhead inside the clip to split it".to_owned()
@@ -128,7 +206,20 @@ impl TimelineView {
                 }
             }
             ClipAction::Join => {
-                if let Some((track, ids)) = joinable_midi_clips(&self.selection)
+                let selection = joinable_midi_clips(&self.selection);
+                if let Some((track, ids)) = &selection {
+                    let mut states = ids
+                        .iter()
+                        .filter_map(|id| project.clip(*track, *id).map(|c| c.muted));
+                    if let Some(first) = states.next()
+                        && states.any(|muted| muted != first)
+                    {
+                        out.status =
+                            Some("Match the MIDI clips’ mute states before joining them".into());
+                        return;
+                    }
+                }
+                if let Some((track, ids)) = selection
                     && let Some(joined) = project.join_clips(track, &ids)
                 {
                     let clip = SelectedClip::Midi(joined);
@@ -201,7 +292,7 @@ impl TimelineView {
                         out.sequence_dirty = true;
                     }
                     out.discrete_edited = true;
-                    out.status = Some("Toggled clip mute (0)".to_owned());
+                    out.status = Some("Toggled clip mute".to_owned());
                 }
             }
             ClipAction::SetClipColor(color) => {
@@ -266,6 +357,7 @@ impl TimelineView {
                             // The copy materialises one take; it must not keep
                             // the source's take lane (stale mirror + dup ids).
                             if let Some(clip) = project.clip_mut(track, new_id) {
+                                clip.trimmed_takes.clear();
                                 clip.takes.clear();
                                 clip.active_take = 0;
                             }
@@ -308,6 +400,7 @@ impl TimelineView {
                     Some(SelectedClip::Midi(id)) => {
                         project.clip_mut(track, id).is_some_and(|clip| {
                             let changed = !clip.takes.is_empty();
+                            clip.trimmed_takes.clear();
                             clip.takes.clear();
                             clip.active_take = 0;
                             changed
@@ -328,7 +421,14 @@ impl TimelineView {
                 }
             }
             ClipAction::InsertSilence | ClipAction::DeleteTime | ClipAction::DuplicateTime => {
-                let region = project.transport.loop_region;
+                // The Range tool's span, else the loop.
+                let mut region = project.transport.loop_region;
+                if let Some(range) = self.active_range() {
+                    region.start_tick = range.start;
+                    region.end_tick = range.end;
+                    region.enabled = true;
+                }
+                let from_range = self.active_range().is_some();
                 if region.enabled && region.is_valid() {
                     let applied = match action {
                         ClipAction::InsertSilence => {
@@ -344,13 +444,17 @@ impl TimelineView {
                         out.audio_clips_dirty = true;
                         out.full_engine_sync = true;
                         out.discrete_edited = true;
+                        let what = if from_range { "range" } else { "loop" };
                         out.status = Some(match action {
                             ClipAction::InsertSilence => {
-                                "Inserted loop length of silence".to_owned()
+                                format!("Inserted {what} length of silence")
                             }
-                            ClipAction::DeleteTime => "Deleted loop time (ripple)".to_owned(),
-                            _ => "Duplicated loop section".to_owned(),
+                            ClipAction::DeleteTime => format!("Deleted {what} time (ripple)"),
+                            _ => format!("Duplicated {what} section"),
                         });
+                        if from_range {
+                            self.clear_range_selection();
+                        }
                     } else {
                         out.status = Some(
                             "Section edit refused: a looped clip expands too far to edit safely"
@@ -367,12 +471,9 @@ impl TimelineView {
             }
             ClipAction::NewClip { track, tick } => {
                 let number = project.track(track).map_or(0, |t| t.clips.len()) + 1;
-                if let Some(id) = project.add_clip(
-                    track,
-                    format!("Clip {number}"),
-                    tick,
-                    meter.shift_bars(tick, 2).saturating_sub(tick),
-                ) {
+                let len =
+                    project.new_clip_length(tick, meter.shift_bars(tick, 2).saturating_sub(tick));
+                if let Some(id) = project.add_clip(track, format!("Clip {number}"), tick, len) {
                     let clip = SelectedClip::Midi(id);
                     self.select_edited(
                         ui,
@@ -431,8 +532,11 @@ pub(super) enum ClipAction {
         item: ClipboardItem,
     },
     Duplicate,
+    Repeat(repeat::Extent),
     LoopSelection,
     Split,
+    /// Split the selected clip (and its linked takes) at this tick: Alt-click.
+    SplitAt(u64),
     Join,
     Delete,
     ToggleMute,
@@ -520,6 +624,23 @@ impl Id {
 }
 
 impl TimelineView {
+    fn command_group<'a>(&'a self, primary: &'a Option<ClipRef>) -> &'a [ClipRef] {
+        if primary.is_some_and(|c| self.selection.contains(&c)) {
+            &self.selection
+        } else {
+            primary.as_slice()
+        }
+    }
+
+    pub(crate) fn loop_repeat_count(
+        &self,
+        project: &Project,
+        primary: Option<ClipRef>,
+    ) -> Result<u64, &'static str> {
+        let primary = primary.filter(|&(t, c)| c.bounds(project, t).is_some());
+        repeat::Plan::loop_selection(project, self.command_group(&primary))
+    }
+
     pub(crate) fn command_enabled(
         &self,
         id: Id,
@@ -532,11 +653,7 @@ impl TimelineView {
         let primary = track
             .zip(clip)
             .filter(|&(t, c)| c.bounds(project, t).is_some());
-        let group = if primary.is_some_and(|c| self.selection.contains(&c)) {
-            self.selection.as_slice()
-        } else {
-            primary.as_slice()
-        };
+        let group = self.command_group(&primary);
         match id {
             Id::RenameTrack | Id::SaveTrackTemplate => {
                 track.is_some_and(|t| project.track(t).is_some())
@@ -564,8 +681,16 @@ impl TimelineView {
                     )
             }
             Id::InsertSilence | Id::DeleteTime | Id::DuplicateTime => {
-                project.transport.loop_region.enabled && project.transport.loop_region.is_valid()
+                self.active_range().is_some()
+                    || (project.transport.loop_region.enabled
+                        && project.transport.loop_region.is_valid())
             }
+            Id::Copy | Id::Cut | Id::Delete | Id::LoopSelection
+                if self.active_range().is_some() =>
+            {
+                true
+            }
+            Id::RepeatToLoopEnd => self.loop_repeat_count(project, primary).is_ok(),
             Id::Join => joinable_midi_clips(group).is_some(),
             Id::Rename => track.is_some(),
             Id::LoopClip | Id::EditClip => group.len() == 1,
@@ -634,6 +759,7 @@ impl TimelineView {
             Id::InsertSilence => ClipAction::InsertSilence,
             Id::DeleteTime => ClipAction::DeleteTime,
             Id::DuplicateTime => ClipAction::DuplicateTime,
+            Id::RepeatToLoopEnd => ClipAction::Repeat(repeat::Extent::LoopEnd),
             Id::LoopSelection => ClipAction::LoopSelection,
             Id::Split => ClipAction::Split,
             Id::Join => ClipAction::Join,

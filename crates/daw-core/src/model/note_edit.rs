@@ -146,8 +146,8 @@ impl Project {
         moved
     }
 
-    /// Time-scale targeted notes by `num/den` about the earliest targeted
-    /// start (Double-speed = 1/2 duration, Half-speed = 2/1). Returns notes scaled.
+    /// Scale a whole loop from its cycle start (including rests and
+    /// controllers), otherwise scale from the earliest targeted note.
     pub fn scale_notes_time(
         &mut self,
         track_id: u64,
@@ -167,54 +167,49 @@ impl Project {
         let Some(anchor) = targeted.iter().map(|&idx| clip.notes[idx].start_tick).min() else {
             return 0;
         };
-        let full_selection = note_ids.is_empty() || targeted.len() == clip.notes.len();
-        let scale = |value: u64| -> u64 {
-            ((u128::from(value) * u128::from(num)) / u128::from(den)) as u64
+        let scale = |value: u64, n: u64, d: u64| {
+            u64::try_from(u128::from(value) * u128::from(n) / u128::from(d)).unwrap_or(u64::MAX)
         };
-        for &idx in &targeted {
-            let note = &mut clip.notes[idx];
-            note.start_tick = anchor.saturating_add(scale(note.start_tick - anchor));
-            note.duration_ticks = scale(note.duration_ticks).max(1);
-        }
-        if clip.looped && full_selection {
-            // Scale the pattern cycle with the notes and keep the same
-            // repetition count, so compiled repetitions match editor lengths.
-            // A partial selection must not resize the clip's loop: the
-            // untargeted notes still define the cycle.
+        if clip.looped && targeted.len() == clip.notes.len() {
+            // A loop's leading silence belongs to its rhythm. Map timestamps
+            // using the actual integer cycle ratio, so even the last tick
+            // of an odd-sized loop remains strictly inside the new cycle.
             let old_cycle = clip.loop_cycle_ticks();
-            let new_cycle = scale(old_cycle).max(1);
-            let old_length = clip.length_ticks.max(1);
-            let scaled_len = (u128::from(old_length) * u128::from(new_cycle)
+            let new_cycle = scale(old_cycle, num, den).max(1);
+            let position = |tick| scale(tick, new_cycle, old_cycle);
+            for note in &mut clip.notes {
+                note.start_tick = position(note.start_tick);
+                note.duration_ticks = scale(note.duration_ticks, num, den).max(1);
+            }
+            for point in &mut clip.control_events {
+                point.tick = position(point.tick);
+            }
+            let scaled_len = (u128::from(clip.length_ticks) * u128::from(new_cycle)
                 + u128::from(old_cycle) / 2)
                 / u128::from(old_cycle);
             clip.loop_length_ticks = Some(new_cycle);
             clip.length_ticks = u64::try_from(scaled_len)
                 .unwrap_or(u64::MAX)
-                .max(1)
-                .min(loop_max_length(new_cycle));
+                .clamp(1, loop_max_length(new_cycle));
+            // Tails are clipped at the cycle boundary on playback. An
+            // overhanging note must not add an entire extra repetition.
+            return targeted.len();
         }
-        // Lengthen the clip to the next bar line when scaling pushed a note
-        // past its end, so the scaled notes stay inside/playable. Looped
-        // clips extend to a whole number of (scaled) cycles instead — but
-        // only when the whole pattern was scaled.
-        if let Some(max_end) = targeted.iter().map(|&idx| clip.notes[idx].end_tick()).max()
+        for &idx in &targeted {
+            let note = &mut clip.notes[idx];
+            note.start_tick = anchor.saturating_add(scale(note.start_tick - anchor, num, den));
+            note.duration_ticks = scale(note.duration_ticks, num, den).max(1);
+        }
+        if !clip.looped
+            && let Some(max_end) = targeted.iter().map(|&idx| clip.notes[idx].end_tick()).max()
             && max_end > clip.length_ticks
-            && (!clip.looped || full_selection)
         {
-            clip.length_ticks = if clip.looped {
-                let cycle = clip.loop_cycle_ticks();
-                max_end
-                    .div_ceil(cycle)
-                    .saturating_mul(cycle)
-                    .min(loop_max_length(cycle))
-            } else {
-                meter
-                    .next(
-                        clip.start_tick.saturating_add(max_end.saturating_sub(1)),
-                        GridDivision::Bar,
-                    )
-                    .saturating_sub(clip.start_tick)
-            };
+            clip.length_ticks = meter
+                .next(
+                    clip.start_tick.saturating_add(max_end.saturating_sub(1)),
+                    GridDivision::Bar,
+                )
+                .saturating_sub(clip.start_tick);
         }
         targeted.len()
     }
@@ -455,7 +450,7 @@ impl Project {
     }
 
     /// Moves a controller point to `(tick, value)`. If another point of the same
-    /// kind already occupies `tick`, that point is replaced (the moved point keeps
+    /// kind and channel occupies `tick`, that point is replaced (the moved point keeps
     /// its ID). Returns `true` if changed.
     pub fn move_control_point(
         &mut self,
@@ -472,15 +467,14 @@ impl Project {
             return false;
         };
         let kind = clip.control_events[index].kind;
+        let channel = clip.control_events[index].channel;
         let value = kind.clamp_value(value);
         if clip.control_events[index].tick == tick && clip.control_events[index].value == value {
             return false;
         }
-        if let Some(other) = clip
-            .control_events
-            .iter()
-            .position(|p| p.id != point_id && p.kind == kind && p.tick == tick)
-        {
+        if let Some(other) = clip.control_events.iter().position(|p| {
+            p.id != point_id && p.kind == kind && p.tick == tick && p.channel == channel
+        }) {
             clip.control_events.remove(other);
         }
         let index = clip
@@ -491,7 +485,7 @@ impl Project {
         clip.control_events[index].tick = tick;
         clip.control_events[index].value = value;
         clip.control_events
-            .sort_by_key(|p| (p.tick, p.kind.order_key()));
+            .sort_by_key(|p| (p.tick, p.kind.order_key(), p.channel));
         true
     }
 
@@ -608,7 +602,8 @@ impl Project {
             .filter(|clip| clip_ids.contains(&clip.id))
             .cloned()
             .collect();
-        if picked.len() < 2 {
+        // A single resulting clip cannot preserve two different mute states.
+        if picked.len() < 2 || picked.iter().any(|clip| clip.muted != picked[0].muted) {
             return None;
         }
         picked.sort_by_key(|clip| (clip.start_tick, clip.id));
@@ -670,6 +665,8 @@ impl Project {
         joined.takes.clear();
         joined.active_take = 0;
         joined.trimmed_notes.clear();
+        joined.trimmed_control_events.clear();
+        joined.trimmed_takes.clear();
         joined.offset_ticks = 0;
         // A joined clip is no longer the earliest clip's loop: keeping its
         // cycle would silently drop every note past the old cycle length.
@@ -761,6 +758,8 @@ impl Project {
         };
         if clip.notes.is_empty()
             && clip.trimmed_notes.is_empty()
+            && clip.trimmed_control_events.is_empty()
+            && clip.trimmed_takes.is_empty()
             && clip.control_events.is_empty()
             && clip.takes.is_empty()
         {
@@ -768,6 +767,8 @@ impl Project {
         }
         clip.notes.clear();
         clip.trimmed_notes.clear();
+        clip.trimmed_control_events.clear();
+        clip.trimmed_takes.clear();
         clip.control_events.clear();
         // Takes hold full-pattern snapshots; leaving them would resurrect
         // every note on the next sanitize/take switch.

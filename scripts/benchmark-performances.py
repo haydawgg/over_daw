@@ -74,7 +74,7 @@ def run(folder, args):
         mode = "song" if key == "Jupiter" else "melody" if key.startswith("en") else "guitar"
         if args.only and mode != args.only:
             continue
-        cmd = ["cargo", "test", "--locked", "-p", "daw-engine", "--test", "transcription_accuracy"]
+        cmd = ["cargo", "test", "--locked", "-p", "daw-transcribe", "--test", "transcription_accuracy"]
         if args.onnx:
             cmd += ["--features", "onnx"]
         subprocess.run(cmd+["labelled_recording", "--", "--ignored", "--nocapture"],

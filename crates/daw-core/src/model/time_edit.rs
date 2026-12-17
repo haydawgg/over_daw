@@ -3,6 +3,48 @@
 use super::*;
 
 impl Project {
+    /// Pins the value every automation lane plays at `ticks` with a
+    /// breakpoint, on the lanes an edit of `[start, end)` could reshape, so
+    /// ramps crossing the edit's edges keep their values on both sides.
+    fn anchor_automation_for_edit(&mut self, start: u64, end: u64, ticks: &[u64]) {
+        let pin = |lane: &mut AutomationLane| {
+            if lane.reshaped_by_span(start, end) {
+                lane.anchor_at(ticks);
+            }
+        };
+        for index in 0..self.tracks.len() {
+            let track = &*self.tracks[index];
+            let reshaped = |lane: &AutomationLane| lane.reshaped_by_span(start, end);
+            if !(reshaped(&track.volume_automation)
+                || reshaped(&track.pan_automation)
+                || track
+                    .send_automation
+                    .iter()
+                    .any(|send| reshaped(&send.lane))
+                || track
+                    .param_automation
+                    .iter()
+                    .any(|param| reshaped(&param.lane)))
+            {
+                // Untouched tracks stay shared with earlier snapshots.
+                continue;
+            }
+            let track = &mut *self.tracks[index];
+            pin(&mut track.volume_automation);
+            pin(&mut track.pan_automation);
+            for send in &mut track.send_automation {
+                pin(&mut send.lane);
+            }
+            for param in &mut track.param_automation {
+                pin(&mut param.lane);
+            }
+        }
+        pin(&mut self.master_volume_automation);
+        for param in &mut self.master_param_automation {
+            pin(&mut param.lane);
+        }
+    }
+
     /// Whether a section edit would have to materialize a loop past the
     /// per-clip cap, or split past the materialized length. Such an edit is
     /// refused before anything mutates.
@@ -45,6 +87,11 @@ impl Project {
         if self.loop_edit_refused(at_tick, at_tick) {
             return false;
         }
+        // A ramp across the insertion point would otherwise stretch over
+        // the gap: hold its value up to the point and resume it after.
+        let before = at_tick.checked_sub(1);
+        let edges: Vec<u64> = before.into_iter().chain([at_tick]).collect();
+        self.anchor_automation_for_edit(at_tick, at_tick, &edges);
         let tempo = self.tempo_map();
         // Allocate split IDs from a seeded counter (written back after the
         // track loop): the old fixed-size pool silently fell back to ID 0
@@ -183,6 +230,11 @@ impl Project {
         if self.loop_edit_refused(start_tick, end_tick) {
             return false;
         }
+        // Breakpoints inside the cut go with it; pin both sides first so the
+        // automation before and after plays as it did.
+        let before = start_tick.checked_sub(1);
+        let edges: Vec<u64> = before.into_iter().chain([end_tick]).collect();
+        self.anchor_automation_for_edit(start_tick, end_tick, &edges);
         let removed = end_tick - start_tick;
         let tempo = self.tempo_map();
         // The tempo map after deletion, precomputed so shifted
@@ -297,6 +349,8 @@ impl Project {
                         }
                     }
                     right.trimmed_notes.clear();
+                    right.trimmed_control_events.clear();
+                    right.trimmed_takes.clear();
                     right.takes = clip
                         .takes
                         .iter()
@@ -496,6 +550,14 @@ impl Project {
         if self.loop_edit_refused(start_tick, end_tick) {
             return false;
         }
+        // The copy takes only breakpoints inside the section: pin its first
+        // and last ticks so it plays exactly what the section plays, and the
+        // tick after it so the music that follows keeps its automation.
+        self.anchor_automation_for_edit(
+            start_tick,
+            end_tick,
+            &[start_tick, end_tick - 1, end_tick],
+        );
         let len = end_tick - start_tick;
         let tempo = self.tempo_map();
 
@@ -544,6 +606,8 @@ impl Project {
                     to - clip.start_tick,
                 );
                 copy.trimmed_notes.clear();
+                copy.trimmed_control_events.clear();
+                copy.trimmed_takes.clear();
                 copy.takes = copy
                     .takes
                     .iter()
@@ -765,7 +829,11 @@ impl Project {
                     return_id,
                     lane: AutomationLane::default(),
                 });
-                &mut track.send_automation.last_mut().unwrap().lane
+                &mut track
+                    .send_automation
+                    .last_mut()
+                    .expect("lane just pushed")
+                    .lane
             };
             lane.points.push(point);
             lane.points.sort_by_key(|p| p.tick);

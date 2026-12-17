@@ -1,4 +1,6 @@
 //! Session tools accessible from View and the command palette.
+mod take_compare;
+
 use crate::{BottomTab, DawApp, SelectedClip, edit::Sync};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -29,6 +31,7 @@ pub(crate) struct Studio {
     name: String,
     section: String,
     pub last_takes: Vec<String>,
+    pub(crate) take_preview: Option<take_compare::Preview>,
     target: f32,
     notice: String,
     measured: BTreeMap<u64, (daw_engine::clap_host::ProcessingStats, f64)>,
@@ -41,18 +44,24 @@ impl Studio {
             ..Self::default()
         }
     }
+    pub(crate) fn show_takes(&mut self) {
+        self.open = true;
+        self.tab = 1;
+        self.notice.clear();
+    }
+
     pub fn recorded(&mut self, name: String, secs: f64, dropped: u64, errors: u64) {
         self.last_takes.push(format!(
             "{name}   {secs:.2} s   ·   {dropped} lost frames   ·   {errors} stream errors"
         ));
         if dropped > 0 || errors > 0 {
-            self.open = true;
-            self.tab = 1;
+            self.show_takes();
         }
     }
 }
 impl DawApp {
     pub(crate) fn draw_studio(&mut self, ctx: &egui::Context) {
+        self.check_take_preview();
         if !self.studio.open {
             return;
         }
@@ -68,7 +77,7 @@ impl DawApp {
             .vscroll(true)
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    for (i, title) in ["Arrange", "Takes", "Mix", "Library", "Plug-ins"]
+                    for (i, title) in ["Sections", "Takes", "Snapshots", "Library", "Plug-ins"]
                         .iter()
                         .enumerate()
                     {
@@ -97,6 +106,7 @@ impl DawApp {
                 }
             });
         self.studio.open = open;
+        self.check_take_preview();
     }
 
     fn jump_to(&mut self, tick: u64) {
@@ -127,6 +137,7 @@ impl DawApp {
                         .project
                         .markers
                         .iter()
+                        .rev()
                         .find(|m| m.tick == tick)
                         .map(|m| m.id)
                         .unwrap_or_else(|| app.project.add_marker(tick));
@@ -136,52 +147,36 @@ impl DawApp {
                 });
             }
         });
-        let mut rows: Vec<_> = self
-            .project
-            .markers
-            .iter()
-            .map(|m| (m.tick, m.name.clone()))
-            .collect();
-        rows.dedup_by_key(|r| r.0);
-        if rows.first().is_none_or(|r| r.0 != 0) {
-            rows.insert(0, (0, "Start".into()));
-        }
+        // Use the same section bounds and duplicate-marker names as the
+        // timeline, including the bar-rounded tail of a short final clip.
+        let sections = self.project.sections();
         let meter = self.project.signature_map();
-        let last = rows.last().unwrap().0;
-        let end = self
-            .project
-            .tracks
-            .iter()
-            .flat_map(|t| {
-                t.clips
-                    .iter()
-                    .map(|c| c.start_tick.saturating_add(c.length_ticks))
-                    .chain(t.audio_clips.iter().map(|c| c.end_tick()))
-            })
-            .max()
-            .unwrap_or(0);
-        let end = if end <= last {
-            last.saturating_add(meter.at(last).ticks_per_bar())
-        } else {
-            end
+        let intro_end = match sections.first() {
+            Some(first) if first.start_tick != 0 => Some(first.start_tick),
+            Some(_) => None,
+            None => Some(self.project.sections_end_tick()),
         };
+        let rows = intro_end.into_iter().map(|end| (0, end, "Start")).chain(
+            sections
+                .iter()
+                .map(|s| (s.start_tick, s.end_tick, s.name.as_str())),
+        );
         let mut movement = None;
         ui.add_enabled_ui(unlocked, |ui| {
-            for (i, (start, label)) in rows.iter().enumerate() {
-                let stop = rows.get(i + 1).map_or(end, |r| r.0);
+            for (start, stop, label) in rows {
                 let row = ui.add_sized(
                     [ui.available_width(), 26.],
                     egui::Button::new(format!(
                         "≡     {}      {label}      →     {}",
-                        meter.position(*start),
+                        meter.position(start),
                         meter.position(stop)
                     ))
                     .sense(egui::Sense::click_and_drag()),
                 );
                 if row.clicked() {
-                    self.jump_to(*start);
+                    self.jump_to(start);
                 }
-                row.dnd_set_drag_payload((*start, stop));
+                row.dnd_set_drag_payload((start, stop));
                 let below = ui.input(|i| {
                     i.pointer
                         .hover_pos()
@@ -199,7 +194,7 @@ impl DawApp {
                     );
                 }
                 if let Some(source) = row.dnd_release_payload::<(u64, u64)>() {
-                    movement = Some((source.0, source.1, if below { stop } else { *start }));
+                    movement = Some((source.0, source.1, if below { stop } else { start }));
                 }
             }
         });
@@ -248,6 +243,7 @@ impl DawApp {
     }
 
     fn take_report(&mut self, ui: &mut egui::Ui, unlocked: bool) {
+        self.take_comparison(ui, unlocked);
         ui.heading("Latest recording");
         if self.studio.last_takes.is_empty() {
             ui.weak("No audio recorded in this session.");
@@ -306,6 +302,15 @@ impl DawApp {
             self.selected_clip = Some(SelectedClip::Audio(c));
             self.timeline.selection = vec![(t, SelectedClip::Audio(c))];
             self.bottom_tab = BottomTab::PianoRoll;
+            self.focus.editor = crate::EditorFocus::Timeline;
+            // The editor's tab-change handler already ran this frame: end a
+            // note drag here so its preview note cannot hang.
+            if let Some((tid, pitch)) = self.piano_roll.cancel_active_drag() {
+                self.send_command(daw_core::Command::NoteOff {
+                    track_id: tid,
+                    pitch,
+                });
+            }
             self.timeline.folded_folders.clear();
             self.timeline.collapsed_groups.clear();
             self.jump_to(a);
@@ -357,7 +362,8 @@ impl DawApp {
         });
         ui.separator();
         ui.heading("Master loudness");
-        ui.add(
+        crate::theme::native_slider(
+            ui,
             egui::Slider::new(&mut self.studio.target, -30.0..=-6.0)
                 .step_by(0.5)
                 .text("Target LUFS"),
@@ -458,6 +464,24 @@ impl DawApp {
                         2 => BottomTab::Mixer,
                         _ => BottomTab::PianoRoll,
                     };
+                    // Studio paints after the editor's tab-change handler.
+                    self.focus.editor = match self.bottom_tab {
+                        BottomTab::Mixer => crate::EditorFocus::Mixer,
+                        BottomTab::PianoRoll
+                            if matches!(self.selected_clip, Some(SelectedClip::Midi(_))) =>
+                        {
+                            crate::EditorFocus::PianoRoll
+                        }
+                        _ => crate::EditorFocus::Timeline,
+                    };
+                    // The editor's tab-change handler already ran this frame: end a
+                    // note drag here so its preview note cannot hang.
+                    if let Some((tid, pitch)) = self.piano_roll.cancel_active_drag() {
+                        self.send_command(daw_core::Command::NoteOff {
+                            track_id: tid,
+                            pitch,
+                        });
+                    }
                     self.set_sample_browser_open(l.samples);
                     self.transport.show_overview = l.overview;
                     self.timeline.pixels_per_beat = l.zoom.clamp(0.01, 160.);

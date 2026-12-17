@@ -22,12 +22,22 @@ mod canvas;
 mod drag;
 mod geometry;
 mod linked;
+pub(crate) use linked::members as linked_audio_members;
 use linked::*;
 mod gutter;
 mod menus;
 mod navigation;
 mod paint;
+mod punch;
+mod range;
+pub(crate) use range::{EditMode, TimeRange};
+mod repeat;
 mod ruler;
+mod sections;
+pub(crate) use gutter::normalize_folder;
+#[cfg(test)]
+pub(crate) use sections::SECTIONS_HEIGHT;
+pub(crate) use sections::{section_color, sections_lane_height};
 #[cfg(test)]
 mod tests;
 mod view;
@@ -40,6 +50,11 @@ use menus::*;
 pub(crate) use paint::draw_waveform;
 use paint::*;
 
+/// Include the empty bars at the end of the ruler when navigating.
+pub(crate) fn canvas_bars(display_bars: u32) -> u32 {
+    display_bars.saturating_add(2).max(8)
+}
+
 pub(crate) const TRACK_ROW_HEIGHT: f32 = 56.0;
 /// Small, medium (default), and large track rows.
 const ROW_HEIGHTS: [f32; 3] = [40.0, TRACK_ROW_HEIGHT, 88.0];
@@ -48,6 +63,8 @@ const ROW_HEIGHTS: [f32; 3] = [40.0, TRACK_ROW_HEIGHT, 88.0];
 #[derive(Debug, Default)]
 pub struct TimelineOutput {
     pub new_pattern: bool,
+    /// "Add > Drum Track": a new Drums track with a step pattern.
+    pub new_drum_track: bool,
     pub sequence_dirty: bool,
     pub audio_clips_dirty: bool,
     pub open_audio_import_modal: bool,
@@ -125,6 +142,17 @@ pub(crate) const AUTO_LANE_HEIGHT: f32 = 44.0;
 /// Height of one vertical take sub-lane row.
 const TAKE_LANE_HEIGHT: f32 = 34.0;
 
+/// A Ctrl+wheel zoom easing toward `target` pixels per beat while `anchor_tick`
+/// stays under the pointer at `local_x` points from the lanes' left edge.
+#[derive(Debug, Clone, Copy)]
+struct ZoomGlide {
+    target: f32,
+    anchor_tick: f32,
+    local_x: f32,
+    /// The zoom this glide last set; anything else changing it cancels the glide.
+    applied: f32,
+}
+
 /// An automation point or segment being dragged.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct AutoDrag {
@@ -141,10 +169,11 @@ pub struct TimelineView {
     pub pixels_per_beat: f32,
     pub snap: GridDivision,
     drag: TimelineDrag,
-    /// Warp markers snapshot at slip-drag start; each frame's markers are
-    /// recomputed from it (see `daw_core::shifted_warp_markers`), so drag
-    /// reversals stay lossless.
-    slip_start_warp_markers: Vec<daw_core::WarpMarker>,
+    /// Every clip a slip drag moves (the grabbed clip first, then its linked
+    /// Edit-group partners) with its source offset and warp markers at drag
+    /// start. Each frame is recomputed from these, so drag reversals stay
+    /// lossless and linked takes slip together.
+    slip_members: Vec<SlipMember>,
     last_ruler_seek: Option<u64>,
     revealed_track: Option<(u64, f32)>,
     menu_clip: Option<(u64, SelectedClip)>,
@@ -190,8 +219,20 @@ pub struct TimelineView {
     row_height_index: usize,
     /// Track whose header is being dragged to a new position.
     track_drag: Option<u64>,
+    /// Clips (drag clips, marquee) or Range (select a span of time).
+    pub(crate) edit_mode: EditMode,
+    /// The Range tool's selection.
+    pub(crate) range: Option<TimeRange>,
+    range_drag: Option<range::RangeDrag>,
+    /// Track whose bottom edge is being dragged to resize its row:
+    /// `(track id, row height when the drag began)`.
+    height_drag: Option<(u64, f32)>,
     /// Inline marker rename: `(marker_id, draft, focus already requested)`.
     marker_renaming: Option<(u64, String, bool)>,
+    // All three refer to the marker that starts the section.
+    selected_section: Option<u64>,
+    section_drag: Option<u64>,
+    section_menu: Option<u64>,
     /// Ruler right-click target: `(marker under the pointer, snapped tick)`.
     ruler_menu: (Option<u64>, u64),
     pub(crate) file_drop_target: Option<(u64, u64)>,
@@ -211,10 +252,17 @@ pub struct TimelineView {
     /// underlying (or the control's pre-gesture) value, in milliseconds.
     /// `0` jumps back immediately.
     pub touch_return_ms: f32,
+    pub(crate) fit_starter: bool,
     pending_scroll_tick: Option<u64>,
     /// Lanes + ruler viewport, its left edge, and horizontal scroll from the previous
     /// frame, used to keep the tick under the mouse fixed while Ctrl+wheel zooming.
     zoom_anchor: Option<(egui::Rect, f32, f32)>,
+    /// Follow-playhead page turn in flight: from and to (left-edge tick) and start time.
+    follow_scroll: Option<(f64, f64, f64)>,
+    /// Ctrl+wheel zoom easing toward its target, keeping one tick under the mouse.
+    zoom_glide: Option<ZoomGlide>,
+    /// Gaps that Strip Silence would remove, shaded over their clip.
+    pub(crate) strip_preview: Option<StripPreview>,
     /// First track header's rect from the last frame (test positioning).
     #[cfg(test)]
     pub(crate) last_track_header_rect: Option<egui::Rect>,
@@ -226,14 +274,24 @@ pub struct TimelineView {
     pub(crate) last_lane_rects: Vec<(u64, egui::Rect)>,
 }
 
+/// The arrangement preview of a pending Strip Silence edit.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct StripPreview {
+    pub(crate) track_id: u64,
+    pub(crate) clip_id: u64,
+    /// Song-tick ranges that would be removed.
+    pub(crate) removed: Vec<std::ops::Range<u64>>,
+}
+
 impl Default for TimelineView {
     fn default() -> Self {
         Self {
+            strip_preview: None,
             can_add_pattern: true,
             pixels_per_beat: 48.0,
             snap: GridDivision::Beat,
             drag: TimelineDrag::None,
-            slip_start_warp_markers: Vec::new(),
+            slip_members: Vec::new(),
             last_ruler_seek: None,
             revealed_track: None,
             menu_clip: None,
@@ -259,7 +317,14 @@ impl Default for TimelineView {
             track_templates: Vec::new(),
             row_height_index: 1,
             track_drag: None,
+            height_drag: None,
+            edit_mode: EditMode::Clips,
+            range: None,
+            range_drag: None,
             marker_renaming: None,
+            selected_section: None,
+            section_drag: None,
+            section_menu: None,
             ruler_menu: (None, 0),
             file_drop_target: None,
             browser_file_dragging: false,
@@ -269,8 +334,11 @@ impl Default for TimelineView {
             auto_follow: true,
             auto_write_mode: AutoWriteMode::Read,
             touch_return_ms: 0.0,
+            fit_starter: false,
             pending_scroll_tick: None,
             zoom_anchor: None,
+            follow_scroll: None,
+            zoom_glide: None,
             #[cfg(test)]
             last_track_header_rect: None,
             #[cfg(test)]
@@ -337,6 +405,7 @@ impl TimelineView {
 
     /// Resets transient per-project UI state when opening or creating a project.
     pub(crate) fn reset_project_state(&mut self) {
+        self.fit_starter = false;
         self.drag = TimelineDrag::None;
         self.last_ruler_seek = None;
         self.menu_clip = None;
@@ -353,13 +422,24 @@ impl TimelineView {
         self.renaming = None;
         self.clip_renaming = None;
         self.marker_renaming = None;
+        self.selected_section = None;
+        self.section_drag = None;
+        self.section_menu = None;
         self.track_drag = None;
+        self.height_drag = None;
+        self.range = None;
+        self.range_drag = None;
         self.tempo_lane = TempoLane::default();
     }
 
-    /// Height of one track row (lane and header).
+    /// Default height of a track row (lane and header): View zoom's row size.
     pub(crate) fn row_height(&self) -> f32 {
         ROW_HEIGHTS[self.row_height_index]
+    }
+
+    /// Height of `track`'s row: its own size if resized, else the default.
+    pub(crate) fn track_height(&self, track: &daw_core::Track) -> f32 {
+        track.lane_height.unwrap_or_else(|| self.row_height())
     }
 }
 
@@ -381,7 +461,7 @@ fn add_track(
 }
 
 /// Marker flags and their guide lines.
-const MARKER_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 150, 110);
+const MARKER_COLOR: egui::Color32 = theme::role::MARKER;
 
 /// Height of a clip's name strip (double-click it to rename).
 const CLIP_HEADER_HEIGHT: f32 = 15.0;
@@ -395,7 +475,7 @@ const CLIP_HEADER_RADIUS: egui::CornerRadius = egui::CornerRadius {
 };
 
 /// Unselected lane background (recessed below `palette::BG1`).
-const LANE_BG: egui::Color32 = egui::Color32::from_rgb(15, 18, 25);
+const LANE_BG: egui::Color32 = theme::grid::LANE;
 
 /// Clip bodies stay dark so their note previews and labels carry the contrast.
 fn clip_fill(accent: egui::Color32, selected: bool) -> egui::Color32 {
@@ -404,7 +484,7 @@ fn clip_fill(accent: egui::Color32, selected: bool) -> egui::Color32 {
 
 fn clip_outline(accent: egui::Color32, selected: bool) -> egui::Color32 {
     if selected {
-        lerp_color(accent, egui::Color32::WHITE, 0.6)
+        lerp_color(accent, theme::palette::HIGHLIGHT, 0.6)
     } else {
         accent
     }
@@ -471,6 +551,7 @@ struct TimelineFrame<'a> {
     actions: &'a mut Vec<ClipAction>,
     rename_rect: Option<egui::Rect>,
     clip_has_focus: bool,
+    section_time_locked: bool,
 }
 
 #[derive(Clone, Copy)]

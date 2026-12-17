@@ -49,7 +49,7 @@ impl TimelineView {
                     && !daw_core::Track::solo_audible(&project.tracks[track_idx], &project.tracks));
 
             let (lane_rect, lane_resp) = ui.allocate_exact_size(
-                egui::vec2(canvas_width, lane_height),
+                egui::vec2(canvas_width, self.track_height(&project.tracks[track_idx])),
                 egui::Sense::click_and_drag(),
             );
             let lane_label = format!("{} lane", project.tracks[track_idx].name);
@@ -74,10 +74,10 @@ impl TimelineView {
             if let Some((hit, _, _)) = hovered_clip {
                 self.hover_hint = Some(match hit {
                     SelectedClip::Audio(_) => {
-                        "Drag: Move · Edges: Trim · Alt+Drag: Slip · Dots: Fade · 0: Mute"
+                        "Ctrl/Cmd+drag: Copy · Add Shift: Repeat · Alt+drag: Slip · Edges: Trim · Dots: Fade"
                     }
                     SelectedClip::Midi(_) => {
-                        "Drag: Move · Edges: Trim · Double-click: Edit · 0: Mute"
+                        "Ctrl/Cmd+drag: Copy · Add Shift: Repeat · Edges: Trim · Double-click: Edit · 0: Mute"
                     }
                 });
             }
@@ -123,6 +123,24 @@ impl TimelineView {
                 *selected_clip = Some(pill_clip);
                 self.selection = vec![(pill_track, pill_clip)];
                 self.take_menu = Some((pill_track, pill_clip));
+            } else if self.edit_mode == EditMode::Range
+                && lane_resp.drag_started()
+                && let Some(pos) = ui
+                    .input(|i| i.pointer.press_origin())
+                    .or_else(|| lane_resp.interact_pointer_pos())
+            {
+                // Range tool: any drag on a lane selects time, over clips too.
+                *editor_focus = EditorFocus::Timeline;
+                ui.ctx().memory_mut(|m| m.stop_text_input());
+                *selected_track_id = Some(track_id);
+                *selected_clip = None;
+                let tick = meter.snap(pointer_tick(pos, lane_rect, px_per_tick), self.snap);
+                self.begin_range(track_id, tick);
+            } else if self.edit_mode == EditMode::Range && lane_resp.clicked() {
+                // A click drops the range and selects the track.
+                *editor_focus = EditorFocus::Timeline;
+                *selected_track_id = Some(track_id);
+                self.clear_range_selection();
             } else if lane_resp.drag_started()
                 && let Some(pos) = ui
                     .input(|i| i.pointer.press_origin())
@@ -161,7 +179,14 @@ impl TimelineView {
                     find_any_clip_hit(&project.tracks[track_idx], lane_rect, px_per_tick, pos)
                 {
                     if !self.selection.contains(&(track_id, hit)) {
-                        if additive {
+                        // Ctrl/Cmd-click still toggles selection. On a body drag the
+                        // same modifier means copy, not "include the old selection".
+                        let copying = is_resize.is_none()
+                            && ui.input(|i| {
+                                i.modifiers.command
+                                    && !(i.modifiers.alt && matches!(hit, SelectedClip::Audio(_)))
+                            });
+                        if additive && !copying {
                             self.selection.push((track_id, hit));
                         } else {
                             self.selection = vec![(track_id, hit)];
@@ -175,11 +200,10 @@ impl TimelineView {
                         {
                             project
                                 .audio_clip(track_id, cid)
-                                .map(|ac| TimelineDrag::Slip {
+                                .map(|_| TimelineDrag::Slip {
                                     track_id,
                                     clip_id: cid,
                                     start_x: pos.x,
-                                    start_offset_secs: ac.offset_secs,
                                 })
                         }
                         _ => None,
@@ -193,6 +217,7 @@ impl TimelineView {
                         None => TimelineDrag::Moving {
                             track_id,
                             clip: hit,
+                            repeating: false,
                             grab_offset_ticks: pointer_tick as i64 - cstart as i64,
                         },
                     });
@@ -202,9 +227,24 @@ impl TimelineView {
                         ..
                     } = self.drag
                     {
-                        self.slip_start_warp_markers = project
-                            .audio_clip(slip_track, slip_clip)
-                            .map_or_default(|ac| ac.warp_markers.clone());
+                        // Linked takes slip together; a group that no longer
+                        // lines up slips only the grabbed clip, with a warning.
+                        let ids = members(project, slip_track, slip_clip).unwrap_or_else(|| {
+                            out.status = Some(LINK_WARNING.into());
+                            vec![(slip_track, slip_clip)]
+                        });
+                        self.slip_members = ids
+                            .into_iter()
+                            .filter_map(|(track_id, clip_id)| {
+                                let ac = project.audio_clip(track_id, clip_id)?;
+                                Some(SlipMember {
+                                    track_id,
+                                    clip_id,
+                                    start_offset_secs: ac.offset_secs,
+                                    warp_markers: ac.warp_markers.clone(),
+                                })
+                            })
+                            .collect();
                     }
                 } else {
                     // Empty-lane drag: rubber-band (marquee)
@@ -249,12 +289,13 @@ impl TimelineView {
                         ((pos.x - lane_rect.left()).max(0.0) / px_per_tick).round() as u64;
                     let start_tick = meter.floor(raw_tick, self.snap);
                     let clip_num = project.tracks[track_idx].clips.len() + 1;
-                    if let Some(cid) = project.add_clip(
-                        track_id,
-                        format!("Clip {clip_num}"),
+                    let len = project.new_clip_length(
                         start_tick,
                         meter.shift_bars(start_tick, 2).saturating_sub(start_tick),
-                    ) {
+                    );
+                    if let Some(cid) =
+                        project.add_clip(track_id, format!("Clip {clip_num}"), start_tick, len)
+                    {
                         *selected_clip = Some(SelectedClip::Midi(cid));
                         out.sequence_dirty = true;
                         out.discrete_edited = true;
@@ -269,7 +310,20 @@ impl TimelineView {
                 let hit =
                     find_any_clip_hit(&project.tracks[track_idx], lane_rect, px_per_tick, pos)
                         .map(|(hit, _, _)| (track_id, hit));
+                // Alt-click splits the clip under the mouse at the snapped
+                // position (Alt-drag stays slip, Alt+arrows stay nudge).
+                let split_at = ui
+                    .input(|i| i.modifiers.alt && !i.modifiers.command && !i.modifiers.shift)
+                    .then(|| meter.snap(pointer_tick(pos, lane_rect, px_per_tick), self.snap));
                 match hit {
+                    Some(entry) if split_at.is_some() => {
+                        self.selection = vec![entry];
+                        *selected_track_id = Some(track_id);
+                        *selected_clip = Some(entry.1);
+                        if let Some(tick) = split_at {
+                            actions.push(ClipAction::SplitAt(tick));
+                        }
+                    }
                     Some(entry) if additive => {
                         if let Some(index) = self.selection.iter().position(|e| *e == entry) {
                             self.selection.remove(index);
@@ -331,6 +385,7 @@ impl TimelineView {
                         playhead_tick,
                         self.snap,
                         &group,
+                        frame.section_time_locked,
                     ) {
                         actions.push(action);
                     }
@@ -358,10 +413,10 @@ impl TimelineView {
             let lp = ui.painter_at(lane_rect);
             // Lanes sit below the panel surface so clips, not chrome, stand out.
             let lane_bg = if is_track_selected {
-                egui::Color32::from_rgb(24, 29, 38)
+                theme::grid::LANE_SELECTED
             } else if track_idx % 2 == 1 {
                 // Subtle zebra striping on odd lanes.
-                egui::Color32::from_rgb(19, 22, 30)
+                theme::grid::LANE_ALT
             } else {
                 LANE_BG
             };
@@ -392,9 +447,9 @@ impl TimelineView {
                     egui::Stroke::new(
                         1.0,
                         if is_bar {
-                            egui::Color32::from_rgb(48, 56, 70)
+                            theme::grid::MAJOR_LINE
                         } else {
-                            egui::Color32::from_rgb(31, 36, 46)
+                            theme::grid::MINOR_LINE
                         },
                     ),
                 );
@@ -404,7 +459,7 @@ impl TimelineView {
                     egui::pos2(lane_rect.left(), lane_rect.bottom()),
                     egui::pos2(lane_rect.right(), lane_rect.bottom()),
                 ],
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(40, 46, 58)),
+                egui::Stroke::new(1.0, theme::palette::LANE_DIVIDER),
             );
 
             let track_accent = crate::track_accent_color(&project.tracks[track_idx]);
@@ -414,7 +469,7 @@ impl TimelineView {
                 let fill = if decoded.is_some() {
                     clip_fill(track_accent, is_track_selected)
                 } else {
-                    egui::Color32::from_rgb(94, 44, 52)
+                    theme::role::MISSING
                 };
                 lp.rect_filled(cr, 4.0, fill);
                 let label = if decoded.is_some() {
@@ -427,7 +482,7 @@ impl TimelineView {
                     egui::Align2::LEFT_TOP,
                     label,
                     egui::FontId::proportional(11.0),
-                    egui::Color32::WHITE,
+                    theme::palette::HIGHLIGHT,
                 );
                 if let Some(buffer) = decoded {
                     let mut waveform = cr.shrink(4.0);
@@ -489,7 +544,7 @@ impl TimelineView {
                 }
                 let clip_accent = crate::clip_accent_color(&project.tracks[track_idx], clip.color);
                 let fill = if track_muted || clip.muted {
-                    egui::Color32::from_rgb(66, 72, 82)
+                    theme::palette::MUTED_FILL
                 } else {
                     clip_fill(clip_accent, selected)
                 };
@@ -503,10 +558,7 @@ impl TimelineView {
                                 egui::pos2(x, cr.bottom() - 3.0),
                                 egui::pos2(x + 8.0, cr.top() + 3.0),
                             ],
-                            egui::Stroke::new(
-                                1.0,
-                                egui::Color32::from_rgba_unmultiplied(200, 205, 215, 70),
-                            ),
+                            egui::Stroke::new(1.0, theme::alpha(theme::grid::CLIP_LINE, 70)),
                         );
                         x += 14.0;
                     }
@@ -548,7 +600,7 @@ impl TimelineView {
                 lp.rect_filled(
                     header_rect,
                     CLIP_HEADER_RADIUS,
-                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 56),
+                    theme::alpha(theme::palette::SHADOW, 56),
                 );
                 if self
                     .clip_renaming
@@ -563,7 +615,7 @@ impl TimelineView {
                     // The note preview already says "MIDI"; the header is for the name.
                     format!("{}{}", if clip.muted { "[Muted] " } else { "" }, clip.name),
                     egui::FontId::proportional(11.0),
-                    egui::Color32::WHITE,
+                    theme::palette::HIGHLIGHT,
                 );
                 if clip.takes.len() > 1 {
                     let rect = paint_take_pill(&lp, cr, clip.takes.len(), clip.active_take);
@@ -575,61 +627,12 @@ impl TimelineView {
                     egui::pos2(cr.left() + 2.0, cr.top() + header_h + 2.0),
                     egui::pos2(cr.right() - 2.0, cr.bottom() - 3.0),
                 );
-                if preview_rect.height() > 4.0 && !clip.notes.is_empty() {
-                    let (min_p, max_p) = clip.notes.iter().fold((127_u8, 0_u8), |(lo, hi), n| {
-                        (lo.min(n.pitch), hi.max(n.pitch))
-                    });
-                    let span = f32::from((max_p.saturating_sub(min_p)).max(12));
-                    let clip_len_f = clip.length_ticks.max(1) as f32;
-                    let pp = lp.with_clip_rect(preview_rect);
-                    let draw_note = |start_t: u64, end_t: u64, pitch: u8| {
-                        let x0 = preview_rect.left()
-                            + preview_rect.width() * (start_t as f32 / clip_len_f);
-                        let x1 = (preview_rect.left()
-                            + preview_rect.width() * (end_t as f32 / clip_len_f))
-                            .max(x0 + 2.0);
-                        let norm_y = 1.0 - (f32::from(pitch - min_p) / span);
-                        let y = preview_rect.top() + norm_y * (preview_rect.height() - 2.0);
-                        pp.line_segment(
-                            [egui::pos2(x0, y), egui::pos2(x1, y)],
-                            egui::Stroke::new(
-                                2.0,
-                                lerp_color(track_accent, egui::Color32::WHITE, 0.72),
-                            ),
-                        );
-                    };
-                    if clip.looped {
-                        let cycle = clip.loop_cycle_ticks().max(1);
-                        for n in &clip.notes {
-                            if n.start_tick >= cycle {
-                                continue;
-                            }
-                            let mut iter_start = 0_u64;
-                            let mut painted = 0_u64;
-                            while iter_start < clip.length_ticks
-                                && painted < daw_core::MAX_LOOP_ITERATIONS_PER_CLIP
-                            {
-                                let s = iter_start + n.start_tick;
-                                let e = (s + n.duration_ticks)
-                                    .min(iter_start + cycle)
-                                    .min(clip.length_ticks);
-                                if e > s {
-                                    draw_note(s, e, n.pitch);
-                                }
-                                iter_start = iter_start.saturating_add(cycle);
-                                painted += 1;
-                            }
-                        }
-                    } else {
-                        for n in &clip.notes {
-                            if n.start_tick >= clip.length_ticks {
-                                continue;
-                            }
-                            let end_t = (n.start_tick + n.duration_ticks).min(clip.length_ticks);
-                            draw_note(n.start_tick, end_t, n.pitch);
-                        }
-                    }
-                }
+                draw_midi_preview(
+                    &lp,
+                    preview_rect,
+                    clip,
+                    lerp_color(track_accent, theme::palette::HIGHLIGHT, 0.72),
+                );
                 if clip.looped {
                     paint_loop_dividers(&lp, cr, clip.length_ticks, clip.loop_cycle_ticks());
                 }
@@ -672,9 +675,9 @@ impl TimelineView {
 
                 let clip_accent = crate::clip_accent_color(&project.tracks[track_idx], ac.color);
                 let fill = if missing {
-                    egui::Color32::from_rgb(94, 44, 52)
+                    theme::role::MISSING
                 } else if track_muted || ac.muted {
-                    egui::Color32::from_rgb(66, 72, 82)
+                    theme::palette::MUTED_FILL
                 } else {
                     clip_fill(clip_accent, selected)
                 };
@@ -687,10 +690,7 @@ impl TimelineView {
                                 egui::pos2(x, cr.bottom() - 3.0),
                                 egui::pos2(x + 8.0, cr.top() + 3.0),
                             ],
-                            egui::Stroke::new(
-                                1.0,
-                                egui::Color32::from_rgba_unmultiplied(200, 205, 215, 70),
-                            ),
+                            egui::Stroke::new(1.0, theme::alpha(theme::grid::CLIP_LINE, 70)),
                         );
                         x += 14.0;
                     }
@@ -717,7 +717,7 @@ impl TimelineView {
                         if focused {
                             theme::role::FOCUS
                         } else if missing {
-                            egui::Color32::from_rgb(220, 108, 108)
+                            theme::role::MISSING_EDGE
                         } else {
                             clip_outline(clip_accent, selected)
                         },
@@ -733,7 +733,7 @@ impl TimelineView {
                 lp.rect_filled(
                     header_rect,
                     CLIP_HEADER_RADIUS,
-                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 56),
+                    theme::alpha(theme::palette::SHADOW, 56),
                 );
                 if self
                     .clip_renaming
@@ -763,7 +763,7 @@ impl TimelineView {
                     egui::Align2::LEFT_TOP,
                     title_label,
                     egui::FontId::proportional(11.0),
-                    egui::Color32::WHITE,
+                    theme::palette::HIGHLIGHT,
                 );
                 if ac.takes.len() > 1 {
                     let rect = paint_take_pill(&lp, cr, ac.takes.len(), ac.active_take);
@@ -785,7 +785,7 @@ impl TimelineView {
                         buf,
                         ac,
                         tempo,
-                        lerp_color(clip_accent, egui::Color32::WHITE, 0.72),
+                        lerp_color(clip_accent, theme::palette::HIGHLIGHT, 0.72),
                     );
                 }
                 paint_fades(&lp, cr, ac, px_per_tick);
@@ -805,9 +805,23 @@ impl TimelineView {
                         lp.rect_filled(
                             gap.intersect(cr),
                             0.,
-                            egui::Color32::from_rgba_unmultiplied(255, 76, 56, 190),
+                            theme::alpha(theme::role::DROPOUT, 190),
                         );
                     }
+                }
+                if let Some(preview) = self
+                    .strip_preview
+                    .as_ref()
+                    .filter(|p| p.track_id == track_id && p.clip_id == ac.id)
+                {
+                    paint_strip_preview(
+                        &lp,
+                        cr,
+                        header_h,
+                        lane_rect,
+                        px_per_tick,
+                        &preview.removed,
+                    );
                 }
                 if ac.looped {
                     paint_loop_dividers(&lp, cr, ac.length_ticks, ac.loop_cycle_ticks());
@@ -821,8 +835,8 @@ impl TimelineView {
                             lp.circle(
                                 center,
                                 4.0,
-                                egui::Color32::WHITE,
-                                egui::Stroke::new(1.0, egui::Color32::from_black_alpha(160)),
+                                theme::palette::HIGHLIGHT,
+                                egui::Stroke::new(1.0, theme::alpha(theme::palette::SHADOW, 160)),
                             );
                         }
                     }
@@ -849,7 +863,8 @@ impl TimelineView {
                     if x1 <= x0 || !lp.clip_rect().intersects(zone) {
                         continue;
                     }
-                    let stroke = egui::Stroke::new(1.0, egui::Color32::from_white_alpha(90));
+                    let stroke =
+                        egui::Stroke::new(1.0, theme::alpha(theme::palette::HIGHLIGHT, 90));
                     lp.line_segment(
                         [
                             egui::pos2(x0, lane_rect.top()),
@@ -872,11 +887,11 @@ impl TimelineView {
             {
                 let rec_len = playhead_tick.saturating_sub(rec_start).max(ticks_per_beat);
                 let rec_rect = clip_rect(lane_rect, rec_start, rec_len, px_per_tick);
-                lp.rect_filled(rec_rect, 4.0, egui::Color32::from_rgb(150, 38, 46));
+                lp.rect_filled(rec_rect, 4.0, theme::role::REC_FILL);
                 lp.rect_stroke(
                     rec_rect,
                     4.0,
-                    egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 118, 118)),
+                    egui::Stroke::new(2.0, theme::role::REC_EDGE),
                     egui::StrokeKind::Inside,
                 );
                 if let Some((peaks, rate)) = session.waveform(track_id) {
@@ -905,7 +920,7 @@ impl TimelineView {
                         wave.vline(
                             x,
                             (mid - h)..=(mid + h),
-                            egui::Stroke::new(1.0, egui::Color32::from_rgb(255, 214, 214)),
+                            egui::Stroke::new(1.0, theme::role::REC_WAVE),
                         );
                     }
                 }
@@ -914,7 +929,7 @@ impl TimelineView {
                     egui::Align2::LEFT_TOP,
                     "● Recording…",
                     egui::FontId::proportional(11.0),
-                    egui::Color32::WHITE,
+                    theme::palette::HIGHLIGHT,
                 );
             }
             if !frozen {
@@ -981,9 +996,9 @@ impl TimelineView {
                                 sub_rect,
                                 2.0,
                                 if take_idx % 2 == 0 {
-                                    egui::Color32::from_rgb(24, 29, 38)
+                                    theme::grid::LANE_SELECTED
                                 } else {
-                                    egui::Color32::from_rgb(20, 24, 32)
+                                    theme::grid::TAKE_ALT
                                 },
                             );
                             // Mini previews per clip on this take row.
@@ -1173,7 +1188,7 @@ impl TimelineView {
                 ui.allocate_exact_size(egui::vec2(canvas_width, lane_height), egui::Sense::hover());
             lanes_bottom = header_rect.bottom();
             let lp = ui.painter_at(header_rect);
-            lp.rect_filled(header_rect, 0.0, egui::Color32::from_rgb(28, 33, 42));
+            lp.rect_filled(header_rect, 0.0, theme::palette::WELL_RAISED);
             lp.text(
                 header_rect.left_center() + egui::vec2(8.0, 0.0),
                 egui::Align2::LEFT_CENTER,
@@ -1203,6 +1218,8 @@ impl TimelineView {
         }
 
         self.handle_lane_drag(ui, frame, grid, tempo, audio_cache, &lane_rects);
+        self.update_range_drag(ui, frame.project, &lane_rects, px_per_tick, frame.out);
+        self.paint_range(ui, &lane_rects, px_per_tick);
         let project = &*frame.project;
         // Loop boundaries across all lanes: dashed amber edges only. The
         // ruler carries the filled band; a wash over the lanes tinted every
@@ -1224,7 +1241,7 @@ impl TimelineView {
                             x,
                             top_y,
                             lanes_bottom,
-                            egui::Color32::from_rgb(250, 194, 72).gamma_multiply(0.7),
+                            theme::role::LOOP.gamma_multiply(0.7),
                         );
                     }
                 }
@@ -1244,8 +1261,38 @@ impl TimelineView {
                         egui::pos2(playhead_x, top_y),
                         egui::pos2(playhead_x, lanes_bottom),
                     ],
-                    egui::Stroke::new(1.8, egui::Color32::from_rgb(110, 232, 255)),
+                    egui::Stroke::new(1.8, theme::role::PLAYHEAD_LINE),
                 );
+            }
+        }
+    }
+}
+
+/// Shades the stretches Strip Silence would remove and marks where each
+/// kept part begins and ends, so the edit reads before it is applied.
+fn paint_strip_preview(
+    lp: &egui::Painter,
+    cr: egui::Rect,
+    header_h: f32,
+    lane_rect: egui::Rect,
+    px_per_tick: f32,
+    removed: &[std::ops::Range<u64>],
+) {
+    // Leave the clip's name strip readable.
+    let body = egui::Rect::from_x_y_ranges(cr.x_range(), (cr.top() + header_h)..=cr.bottom());
+    let edge = egui::Stroke::new(1.5, theme::role::ACCENT);
+    for range in removed {
+        let left = lane_rect.left() + range.start as f32 * px_per_tick;
+        let right = lane_rect.left() + range.end as f32 * px_per_tick;
+        let gap = egui::Rect::from_x_y_ranges(left..=right.max(left + 1.0), body.y_range())
+            .intersect(body);
+        if !gap.is_positive() {
+            continue;
+        }
+        lp.rect_filled(gap, 0.0, theme::alpha(theme::palette::SHADOW, 190));
+        for x in [left, right] {
+            if x > cr.left() + 0.5 && x < cr.right() - 0.5 {
+                lp.vline(x, body.y_range(), edge);
             }
         }
     }

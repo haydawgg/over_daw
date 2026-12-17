@@ -23,8 +23,12 @@ mod persistence;
 mod production;
 pub use production::*;
 mod routing;
+pub use routing::{SubmixError, SubmixOutput};
 mod sanitize;
+mod sections;
+pub use sections::SongSection;
 mod split;
+pub use split::RangePiece;
 mod time_edit;
 mod track;
 mod tracks;
@@ -44,6 +48,10 @@ pub const MAX_NOTE_FX: usize = 4;
 
 /// Maximum number of pre-allocated tracks (including buses) supported by the audio mixer.
 pub const MAX_TRACKS: usize = 128;
+/// Smallest arrangement row a track can be resized to, in UI points.
+pub const MIN_LANE_HEIGHT: f32 = 32.0;
+/// Largest arrangement row a track can be resized to, in UI points.
+pub const MAX_LANE_HEIGHT: f32 = 240.0;
 /// Insert-effect slots in each track's CLAP chain.
 pub const MAX_TRACK_EFFECTS: usize = 16;
 /// Return (send effect) tracks a project may have.
@@ -65,6 +73,8 @@ pub const MAX_COMPILED_NOTE_EVENTS: usize = 250_000;
 pub const MAX_COMPILED_CONTROL_EVENTS: usize = 250_000;
 /// Maximum scheduled audio-clip entries per project schedule.
 pub const MAX_SCHEDULED_AUDIO_CLIPS: usize = 65_536;
+/// Maximum decoded plug-in state blob accepted from project JSON.
+pub const MAX_STATE_BLOB_BYTES: usize = 64 * 1024 * 1024;
 
 /// Longest looped-clip length (ticks) for a given cycle at the iteration cap.
 fn loop_max_length(cycle: u64) -> u64 {
@@ -108,8 +118,10 @@ impl Default for TransportState {
 /// Current on-disk project schema version. Legacy files without
 /// `format_version` deserialize as 0 and upgrade silently; files from a
 /// newer version are rejected so they cannot be silently downgraded.
-/// Format 4 protects meter changes and editable step patterns from older readers.
-pub const CURRENT_FORMAT_VERSION: u32 = 4;
+/// Format 4 added meter changes and editable step patterns; format 5 adds
+/// per-note/controller channels and pressure, MPE zones, mix snapshots,
+/// folders/edit groups and recording gap metadata.
+pub const CURRENT_FORMAT_VERSION: u32 = 5;
 
 /// A device card operation on the active and inactive sounds.
 #[derive(Clone, Copy)]
@@ -274,10 +286,14 @@ impl Project {
                 for note in clip.notes.iter().chain(&clip.trimmed_notes) {
                     max_id = max_id.max(note.id);
                 }
-                for point in &clip.control_events {
+                for point in clip
+                    .control_events
+                    .iter()
+                    .chain(&clip.trimmed_control_events)
+                {
                     max_id = max_id.max(point.id);
                 }
-                for take in &clip.takes {
+                for take in clip.takes.iter().chain(&clip.trimmed_takes) {
                     for note in &take.notes {
                         max_id = max_id.max(note.id);
                     }
@@ -452,6 +468,8 @@ impl Project {
         let clip = Clip {
             pattern: None,
             trimmed_notes: Vec::new(),
+            trimmed_control_events: Vec::new(),
+            trimmed_takes: Vec::new(),
             offset_ticks: 0,
             id: clip_id,
             name: "4-Bar Synth Groove".to_owned(),
@@ -490,6 +508,7 @@ impl Project {
             automation_mode: None,
             edit_group: 0,
             folder: String::new(),
+            lane_height: None,
             sends: Vec::new(),
             send_automation: Vec::new(),
             color: Some(0),

@@ -1,0 +1,323 @@
+use super::*;
+use crate::EditorFocus;
+use egui::{Key, Modifiers};
+
+#[test]
+fn replacing_the_project_clears_controller_and_parameter_gestures() {
+    use crate::edit::ParamGestureKey;
+    let mut w = Window::new(1280., 800.);
+    w.app.midi_learn.mode = true;
+    w.app.midi_learn.target = Some(daw_core::MidiLearnTarget::TransportPlay);
+    w.app.midi_learn.high_ccs.insert((1, 2, 3));
+    assert!(w.app.begin_param_gesture(ParamGestureKey::DeviceChain));
+    let generation = w.app.doc.generation;
+    w.step(modified_key(Key::N, Modifiers::COMMAND));
+    assert_ne!(w.app.doc.generation, generation);
+    assert!(!w.app.midi_learn.mode);
+    assert!(w.app.midi_learn.target.is_none());
+    assert!(w.app.midi_learn.high_ccs.is_empty());
+    assert!(!w.app.undo.history.can_undo());
+    assert!(w.app.begin_param_gesture(ParamGestureKey::DeviceChain));
+}
+
+#[test]
+fn browser_arrows_audition_without_changing_the_arrangement() {
+    let mut w = Window::new(1280., 800.);
+    w.app.samples.open = true;
+    w.app.samples.files = vec!["a.wav".into(), "b.wav".into()];
+    w.app.samples.selected = Some(w.app.samples.files[0].clone());
+    w.app.focus.editor = EditorFocus::Timeline;
+    w.settle();
+    w.click_at(w.app.samples.panel_rect.min + egui::vec2(8., 8.));
+    assert!(w.app.samples.has_focus);
+    let before = (w.app.selected_track_id, w.app.selected_clip);
+    w.step(key_stroke(Key::ArrowDown));
+    assert_eq!(
+        w.app.samples.selected.as_ref(),
+        Some(&w.app.samples.files[1])
+    );
+    assert_eq!(before, (w.app.selected_track_id, w.app.selected_clip));
+    w.step(key_stroke(Key::ArrowUp));
+    assert_eq!(
+        w.app.samples.selected.as_ref(),
+        Some(&w.app.samples.files[0])
+    );
+    assert_eq!(before, (w.app.selected_track_id, w.app.selected_clip));
+    w.app.samples.filter = "no match".into();
+    w.step(key_stroke(Key::ArrowDown));
+    assert_eq!(before, (w.app.selected_track_id, w.app.selected_clip));
+    w.click_at(egui::pos2(1., 1.));
+    assert!(!w.app.samples.has_focus);
+    w.step(key_stroke(Key::ArrowDown));
+    assert_ne!(before.0, w.app.selected_track_id);
+}
+
+#[test]
+fn compact_inspector_allows_transport_and_owns_escape() {
+    let mut w = Window::new(900., 540.);
+    w.app.layout.show_compact_inspector = true;
+    w.settle();
+    let enabled = w.app.metronome.enabled;
+    w.step(key_stroke(Key::C));
+    assert_ne!(w.app.metronome.enabled, enabled);
+    // A real modal above the inspector still has exclusive ownership.
+    w.app.layout.show_audio_settings = true;
+    w.settle();
+    w.step(key_stroke(Key::C));
+    assert_ne!(w.app.metronome.enabled, enabled);
+    w.app.layout.show_audio_settings = false;
+    w.settle();
+    w.app.midi_learn.mode = true;
+    w.step(key_stroke(Key::Escape));
+    assert!(!w.app.layout.show_compact_inspector);
+    assert!(w.app.midi_learn.mode);
+}
+
+#[test]
+fn mixer_duplicate_and_device_shortcuts_match_the_command_palette() {
+    let mut w = Window::new(1280., 800.);
+    w.view(true);
+    w.settle();
+    assert_eq!(w.app.bottom_tab, BottomTab::Mixer);
+    let count = w.app.project.tracks.len();
+    w.step(modified_key(
+        Key::D,
+        Modifiers::COMMAND | Modifiers::CTRL | Modifiers::SHIFT,
+    ));
+    assert_eq!(w.app.project.tracks.len(), count + 1);
+    w.step(modified_key(Key::T, Modifiers::COMMAND));
+    assert_eq!(w.app.project.tracks.len(), count + 2);
+    w.step(modified_key(Key::Tab, Modifiers::SHIFT));
+    assert_eq!(w.app.bottom_tab, BottomTab::Devices);
+    assert_eq!(w.app.focus.editor, EditorFocus::Timeline);
+}
+
+#[test]
+fn compact_master_controls_fit() {
+    let mut w = Window::new(1280., 800.);
+    for (x, y) in [(1280., 800.), (384., 216.), (480., 270.)] {
+        w.screen.set_width(x);
+        w.screen.set_height(y);
+        w.settle();
+        if x == 384. {
+            let mixer = w
+                .nodes
+                .iter()
+                .find(|n| n.0 == "Mixer" && n.1 == Role::RadioButton)
+                .unwrap()
+                .2;
+            let audio = w
+                .nodes
+                .iter()
+                .find(|n| matches!(n.0.as_str(), "Set up audio" | "Audio") && n.1 == Role::Button)
+                .unwrap()
+                .2;
+            assert!(!mixer.intersects(audio), "{mixer:?} overlaps {audio:?}");
+        }
+        let rect = w
+            .nodes
+            .iter()
+            .find(|n| n.0.starts_with("Master level meter"))
+            .expect("master meter")
+            .2;
+        assert!(w.screen.contains_rect(rect), "{rect:?}");
+        if x <= 384. {
+            let more = w.find("More transport controls");
+            assert!(
+                w.screen.contains_rect(more) && rect.right() <= more.left(),
+                "{more:?}"
+            );
+            w.click_at(more.center());
+            assert!(w.ctx.any_popup_open() || egui::Popup::is_any_open(&w.ctx));
+            w.step(key_stroke(Key::Escape));
+        }
+    }
+}
+
+#[test]
+fn compact_export_actions_fit() {
+    let mut w = Window::new(1280., 800.);
+    w.app.files.export.open = true;
+    for (x, y) in [(1280., 800.), (384., 216.), (480., 270.)] {
+        w.screen.set_width(x);
+        w.screen.set_height(y);
+        w.settle();
+        let go = w.find("Export…");
+        let choose = w.find("Choose destination…");
+        assert!(
+            w.screen.contains_rect(go) && w.screen.contains_rect(choose) && !go.intersects(choose),
+            "{go:?} {choose:?}"
+        );
+    }
+}
+
+#[test]
+fn inspector_commits_each_midi_routing_drag_just_once() {
+    for label in ["Ch", "members", "st"] {
+        let mut w = Window::new(1280., 1000.);
+        w.app.layout.show_synth_panel = true;
+        w.app.project.tracks[0].midi_output_port = Some("Test".into());
+        w.app.project.tracks[0].patch.mpe.members = 8;
+        w.settle();
+        if label == "Ch" {
+            let at = w
+                .nodes
+                .iter()
+                .find(|n| n.0.starts_with("I/O & Routing"))
+                .unwrap()
+                .2
+                .center();
+            w.click_at(at);
+            w.settle();
+        }
+        let at = w
+            .nodes
+            .iter()
+            .find(|n| n.0 == label && n.1 == Role::SpinButton)
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing {label}: {:?}",
+                    w.nodes
+                        .iter()
+                        .filter(|n| n.1 == Role::SpinButton)
+                        .collect::<Vec<_>>()
+                )
+            })
+            .2
+            .center();
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let before = w.app.project.clone();
+        let history = w.app.undo.history.undo_len();
+        let mut engine = crate::edit::tests::attach_engine(&mut w.app);
+        let queued = |w: &Window| w.app.audio.engine.as_ref().unwrap().cmd_tx.queue_stats().0;
+        w.step(vec![]);
+        assert_eq!(queued(&w), 3 * before.tracks.len());
+        engine.render_interleaved_f32(&mut [0.; 256], 2);
+        w.step(vec![]);
+        assert_eq!(
+            queued(&w),
+            0,
+            "unchanged routing should not refill the ring"
+        );
+        w.step(vec![egui::Event::PointerMoved(at)]);
+        w.step(vec![press(at, true)]);
+        let mut end = at;
+        for dx in [7., 11., 14.] {
+            end = at + egui::vec2(dx, 0.);
+            w.step(vec![egui::Event::PointerMoved(end)]);
+            assert_eq!(queued(&w), 0, "sent a {label} update before release");
+            assert!(w.app.project == before, "published {label} during drag");
+        }
+        w.step(vec![press(end, false)]);
+        assert!(w.app.project != before, "no change to {label}");
+        // Only this track's changed output, or one MPE patch followed
+        // by the engine slot's three routing settings.
+        assert_eq!(queued(&w), if label == "Ch" { 1 } else { 4 });
+        assert_eq!(w.app.undo.history.undo_len(), history + 1);
+        w.step(modified_key(Key::Z, Modifiers::COMMAND));
+        assert!(w.app.project == before, "one undo did not restore {label}");
+    }
+}
+
+fn open_studio(w: &mut Window, tab: &str) {
+    w.app.studio.open = true;
+    w.settle();
+    let at = w.nodes.iter().find(|n| n.0 == tab).unwrap().2.center();
+    w.click_at(at);
+    w.settle();
+}
+
+#[test]
+fn studio_gap_jump_from_mixer_hands_keys_back_to_the_arrangement() {
+    let mut w = Window::new(1280., 800.);
+    let track = w.app.project.tracks[0].id;
+    let clip = w
+        .app
+        .project
+        .add_audio_clip(track, "Gaps", "demo.wav", 0, 3840)
+        .unwrap();
+    w.app
+        .project
+        .audio_clip_mut(track, clip)
+        .unwrap()
+        .recording_gaps = vec![(0.25, 0.375)];
+    w.view(true);
+    open_studio(&mut w, "Takes");
+    assert_eq!(w.app.focus.editor, EditorFocus::Mixer);
+    w.click_at(w.find("Jump to").center());
+    assert_eq!(w.app.selected_clip, Some(crate::SelectedClip::Audio(clip)));
+    assert_eq!(w.app.focus.editor, EditorFocus::Timeline);
+    w.step(key_stroke(Key::ArrowDown));
+    assert_ne!(w.app.selected_track_id, Some(track));
+}
+
+#[test]
+fn studio_layout_restore_selects_the_visible_editor() {
+    let mut w = Window::new(1280., 800.);
+    w.view(true);
+    open_studio(&mut w, "Library");
+    let field = w
+        .nodes
+        .iter()
+        .find(|(_, role, rect)| *role == Role::TextInput && rect.left() > 710.)
+        .expect("preset name")
+        .2;
+    w.click_at(field.center());
+    w.step(vec![egui::Event::Text("Mix test".into())]);
+    w.click_at(w.find("Save layout").center());
+    w.settle();
+    w.view(false);
+    assert_eq!(w.app.focus.editor, EditorFocus::Timeline);
+    w.click_at(w.find("Layout · Mix test").center());
+    assert_eq!(w.app.bottom_tab, BottomTab::Mixer);
+    assert_eq!(w.app.focus.editor, EditorFocus::Mixer);
+}
+
+#[test]
+fn studio_slider_arrows_do_not_navigate_the_arrangement_behind_it() {
+    let mut w = Window::new(1280., 800.);
+    w.app.focus.editor = EditorFocus::Timeline;
+    open_studio(&mut w, "Snapshots");
+    let mut out = w.ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(w.screen),
+            time: Some(w.time),
+            ..Default::default()
+        },
+        |ui| eframe::App::ui(&mut w.app, ui, &mut w.frame),
+    );
+    out.textures_delta.clear();
+    let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+    let (id, _) = nodes
+        .iter()
+        .find(|(_, node)| {
+            node.role() == Role::Slider
+                && nodes.iter().any(|(id, label)| {
+                    node.labelled_by().contains(id) && label.value() == Some("Target LUFS")
+                })
+        })
+        .expect("Target LUFS");
+    w.step(vec![egui::Event::AccessKitActionRequest(
+        egui::accesskit::ActionRequest {
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: *id,
+            action: egui::accesskit::Action::Focus,
+            data: None,
+        },
+    )]);
+    w.step(vec![]);
+    assert_eq!(
+        w.ctx.memory(|m| m.focused()).map(|f| f.accesskit_id()),
+        Some(*id)
+    );
+    let before = (w.app.selected_track_id, w.app.selected_clip);
+    w.step(key_stroke(Key::ArrowRight));
+    assert_eq!(before, (w.app.selected_track_id, w.app.selected_clip));
+    w.step(key_stroke(Key::ArrowDown));
+    assert_eq!(before, (w.app.selected_track_id, w.app.selected_clip));
+}

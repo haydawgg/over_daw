@@ -6,6 +6,8 @@
 //! `OVERDAW_CAPTURE_SCALE` overrides pixels per UI point for display-scale checks, and
 //! `OVERDAW_CAPTURE_SIZE=1280x720` sizes the window instead of maximizing it.
 
+mod sequence;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,8 +21,14 @@ use crate::{BottomTab, DawApp, ProjectAction, SelectedClip, clip_process, timeli
 pub(crate) enum Scenario {
     /// A new, empty project.
     Empty,
+    /// The start screen over an empty project.
+    Start,
     /// The starter demo in Arrange & Edit.
     Demo,
+    /// The song starter with named sections.
+    Sections,
+    /// Four bars of the demo inside a sixteen-bar loop.
+    Repeat,
     /// The demo with extra tracks and a multi-clip selection.
     Tracks,
     /// The demo in the Mixer tab.
@@ -29,6 +37,11 @@ pub(crate) enum Scenario {
     Palette,
     /// Generated shortcut reference over the demo.
     Shortcuts,
+    /// Help ▸ Quick Guide over the demo.
+    Guide,
+    /// The demo with the Range tool selecting bars 2–3 on two tracks, and
+    /// the bass row made taller.
+    Range,
     Bindings,
     Steps,
     Correction,
@@ -51,10 +64,18 @@ pub(crate) enum Scenario {
     ExpandedEq,
     /// The demo playing with the inspector tuner on.
     Tuner,
+    /// A spoken-style take with quiet room noise between phrases, selected
+    /// in the clip editor.
+    VocalTake,
+    /// The demo's first clip in the piano roll with its track's devices in
+    /// the strip below, and the library's instruments (one starred, one
+    /// recent) docked beside it; the inspector's Instrument tab links there.
+    DevicesUnder,
 }
 
 pub(crate) struct Capture {
     path: PathBuf,
+    pub(super) sequence: Option<sequence::Sequence>,
     pub scenario: Scenario,
     frames: u32,
     requested: bool,
@@ -65,7 +86,10 @@ impl Capture {
     pub(crate) fn from_env() -> Option<Self> {
         let path = PathBuf::from(std::env::var_os("OVERDAW_CAPTURE")?);
         let scenario = match std::env::var("OVERDAW_CAPTURE_SCENARIO").as_deref() {
+            Ok("repeat") => Scenario::Repeat,
             Ok("empty") => Scenario::Empty,
+            Ok("start") => Scenario::Start,
+            Ok("sections") => Scenario::Sections,
             Ok("tracks") => Scenario::Tracks,
             Ok("mixer") => Scenario::Mixer,
             Ok("palette") => Scenario::Palette,
@@ -77,6 +101,8 @@ impl Capture {
             Ok("steps") => Scenario::Steps,
             Ok("bindings") => Scenario::Bindings,
             Ok("shortcuts") => Scenario::Shortcuts,
+            Ok("guide") => Scenario::Guide,
+            Ok("range") => Scenario::Range,
             Ok("panels") => Scenario::Panels,
             Ok("recording") => Scenario::Recording,
             Ok("recorded") => Scenario::Recorded,
@@ -85,9 +111,16 @@ impl Capture {
             Ok("expanded-eq") => Scenario::ExpandedEq,
             Ok("spectrum") => Scenario::Spectrum,
             Ok("tuner") => Scenario::Tuner,
+            Ok("vocal-take") => Scenario::VocalTake,
+            Ok("devices-under") => Scenario::DevicesUnder,
             _ => Scenario::Demo,
         };
         Some(Self {
+            sequence: if path == std::path::Path::new("-") {
+                sequence::Sequence::from_env()
+            } else {
+                None
+            },
             path,
             scenario,
             frames: 0,
@@ -114,6 +147,10 @@ impl Capture {
             ctx.set_pixels_per_point(scale);
         }
         self.frames += 1;
+        if let Some(sequence) = &self.sequence {
+            sequence.tick(ctx);
+            return;
+        }
         if self.done.load(Ordering::Acquire) {
             std::process::exit(0);
         }
@@ -121,7 +158,7 @@ impl Capture {
         let settle = match self.scenario {
             Scenario::Recording => 150,
             Scenario::Recorded => 190,
-            Scenario::Stretch => 90,
+            Scenario::Stretch | Scenario::VocalTake => 90,
             Scenario::Spectrum | Scenario::ExpandedEq | Scenario::Tuner => 120,
             _ => 30,
         };
@@ -141,13 +178,17 @@ impl Capture {
 
 /// Writes an image as binary PPM (P6), which needs no image-encoding dependency.
 fn write_ppm(path: &std::path::Path, image: &egui::ColorImage) -> std::io::Result<()> {
+    std::fs::write(path, ppm(image))
+}
+
+fn ppm(image: &egui::ColorImage) -> Vec<u8> {
     let [width, height] = image.resolution();
     let mut bytes = format!("P6\n{width} {height}\n255\n").into_bytes();
     bytes.reserve(width * height * 3);
     for pixel in image.pixels() {
         bytes.extend_from_slice(&[pixel.r(), pixel.g(), pixel.b()]);
     }
-    std::fs::write(path, bytes)
+    bytes
 }
 
 impl DawApp {
@@ -158,8 +199,23 @@ impl DawApp {
         if scenario == Scenario::Empty {
             return;
         }
+        if scenario == Scenario::Start {
+            self.layout.show_start = true;
+            return;
+        }
+        if scenario == Scenario::Sections {
+            self.request_project_action(ProjectAction::Starter(crate::demo::Starter::Song), 0.0);
+            self.timeline.pixels_per_beat = 10.0;
+            return;
+        }
         self.request_project_action(ProjectAction::Demo, 0.0);
         match scenario {
+            Scenario::Sections => unreachable!(),
+            Scenario::Repeat => {
+                self.project.transport.loop_region.end_tick *= 4;
+                self.timeline.pixels_per_beat = 11.0;
+                self.sync_project_to_engine(false, None);
+            }
             Scenario::Mixer => {
                 self.bottom_tab = BottomTab::Mixer;
                 self.add_return(false, 0.0);
@@ -229,6 +285,21 @@ impl DawApp {
                 self.shortcuts.customize = true;
             }
             Scenario::Shortcuts => self.layout.show_shortcuts = true,
+            Scenario::Guide => self.layout.show_guide = true,
+            Scenario::Range => {
+                let bar = self.project.transport.time_signature.ticks_per_bar();
+                let ids: Vec<u64> = self.project.tracks.iter().map(|t| t.id).collect();
+                if let Some(track) = ids.get(2).and_then(|&id| self.project.track_mut(id)) {
+                    track.lane_height = Some(96.0);
+                }
+                self.timeline
+                    .set_edit_mode(crate::timeline::EditMode::Range);
+                self.timeline.range = Some(crate::timeline::TimeRange {
+                    start: bar,
+                    end: bar * 3,
+                    tracks: ids.iter().take(2).copied().collect(),
+                });
+            }
             Scenario::Panels => {
                 self.layout.show_keyboard_panel = true;
                 self.files.export.open = true;
@@ -439,7 +510,95 @@ impl DawApp {
                     0.0,
                 );
             }
-            Scenario::Empty | Scenario::Demo => {}
+            Scenario::VocalTake => {
+                self.capture_vocal_take();
+            }
+            Scenario::DevicesUnder => {
+                let first = self.project.tracks.first().map(|t| t.id);
+                self.selected_track_id = first;
+                self.selected_clip = first
+                    .and_then(|id| self.project.track(id))
+                    .and_then(|t| t.clips.first())
+                    .map(|c| SelectedClip::Midi(c.id));
+                self.bottom_tab = BottomTab::PianoRoll;
+                self.focus.editor = crate::EditorFocus::PianoRoll;
+                self.layout.devices_under = true;
+                self.layout.inspector_tab = crate::track_inspector::InspectorTab::Instrument;
+                self.samples.open = true;
+                self.samples.tab = crate::sample_browser::BrowserTab::Instruments;
+                self.samples.favorite_plugins = vec![daw_plugins::DRUMS_ID.to_owned()];
+                self.samples.recent_plugins = vec!["org.overdaw.fm-keys".to_owned()];
+            }
+            Scenario::Empty | Scenario::Start | Scenario::Demo => {}
         }
     }
+
+    /// Eight seconds of three sung phrases with breaths, short pauses and
+    /// room noise between them, on a new track starting at bar 2.
+    fn capture_vocal_take(&mut self) -> Option<(u64, u64)> {
+        let dir = std::env::var_os("OVERDAW_CAPTURE_PROJECT_DIR")
+            .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+        self.doc.path = Some(dir.join("Capture.json"));
+        let rate = 48_000_u32;
+        let take = vocal_take(rate);
+        let path = dir.join("Capture Vocal.wav");
+        daw_engine::write_recording_wav(&path, rate, &take).ok()?;
+        let bar = self.project.transport.time_signature.ticks_per_bar();
+        let track = self.project.add_track("Vocal")?;
+        let reference = path.to_string_lossy().into_owned();
+        let seconds = take.len() as f64 / 2.0 / f64::from(rate);
+        let tempo = self.project.tempo_map();
+        let length = tempo.seconds_to_tick(tempo.tick_to_seconds(bar) + seconds) - bar;
+        let clip = self
+            .project
+            .add_audio_clip(track, "Vocal", reference, bar, length)?;
+        if let Ok(decoded) = daw_engine::decode_audio_file(&path) {
+            self.audio_cache.insert(path, decoded);
+        }
+        self.sync_project_to_engine(false, None);
+        self.selected_track_id = Some(track);
+        self.selected_clip = Some(SelectedClip::Audio(clip));
+        self.timeline.selection = vec![(track, SelectedClip::Audio(clip))];
+        self.bottom_tab = BottomTab::PianoRoll;
+        self.timeline.pixels_per_beat = 28.0;
+        Some((track, clip))
+    }
+}
+
+/// Interleaved stereo: three phrases of a vibrato voice with syllables,
+/// a breath before the second phrase, and room noise at about -54 dBFS.
+pub(crate) fn vocal_take(rate: u32) -> Vec<f32> {
+    const PHRASES: [(f32, f32); 3] = [(0.30, 2.10), (2.95, 4.60), (5.80, 7.40)];
+    let frames = 8 * rate as usize;
+    let mut noise_state = 0x2545_f491_u32;
+    let mut noise = move || {
+        noise_state ^= noise_state << 13;
+        noise_state ^= noise_state >> 17;
+        noise_state ^= noise_state << 5;
+        noise_state as f32 / u32::MAX as f32 * 2.0 - 1.0
+    };
+    let mut breath_lp = 0.0_f32;
+    let mut out = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let t = i as f32 / rate as f32;
+        let mut s = 0.002 * noise();
+        if let Some(&(a, b)) = PHRASES.iter().find(|(a, b)| (*a..*b).contains(&t)) {
+            let edge = ((t - a).min(b - t) / 0.03).min(1.0);
+            // Syllables every 0.28 s, with short dips between them.
+            let syllable = 0.55 + 0.45 * (std::f32::consts::PI * (t - a) / 0.28).sin().abs();
+            let f0 = 196.0 * (1.0 + 0.012 * (t * 5.5 * std::f32::consts::TAU).sin());
+            let phase = t * f0 * std::f32::consts::TAU;
+            let voice = phase.sin() + 0.5 * (2.0 * phase).sin() + 0.25 * (3.0 * phase).sin();
+            s += 0.22 * edge * syllable * voice;
+        }
+        // A soft breath just before the second phrase.
+        let breath_at = PHRASES[1].0 - 0.22;
+        if (breath_at..breath_at + 0.18).contains(&t) {
+            breath_lp += 0.25 * (noise() - breath_lp);
+            let env = (std::f32::consts::PI * (t - breath_at) / 0.18).sin();
+            s += 0.05 * env * breath_lp;
+        }
+        out.extend_from_slice(&[s, s]);
+    }
+    out
 }

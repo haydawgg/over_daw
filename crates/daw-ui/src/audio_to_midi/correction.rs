@@ -2,8 +2,8 @@
 //! the user accepts it. Region detection owns only its immutable audio snapshot.
 use super::*;
 use crate::theme::{self, palette, role};
-use daw_engine::audio_to_midi::{TranscribedNote as Note, review::SourceAudio};
-use egui::{Color32, Rect, Sense, pos2, vec2};
+use daw_transcribe::{TranscribedNote as Note, review::SourceAudio};
+use egui::{Rect, Sense, pos2, vec2};
 
 type Span = (f64, f64);
 type Notes = Vec<Note>;
@@ -12,7 +12,7 @@ type Snapshot = (Notes, Notes, Controls);
 
 struct Detection {
     cancel: Arc<AtomicBool>,
-    rx: Receiver<Result<daw_engine::audio_to_midi::MelodicOutput, String>>,
+    rx: Receiver<Result<daw_transcribe::MelodicOutput, String>>,
 }
 impl Drop for Detection {
     fn drop(&mut self) {
@@ -822,7 +822,12 @@ impl Editor {
                 painter.hline(pad.x_range(), pad.top(), (2., role::SOLO));
             }
             if Some(i) == self.selected {
-                painter.rect_stroke(pad, 2., (2., Color32::WHITE), egui::StrokeKind::Outside);
+                painter.rect_stroke(
+                    pad,
+                    2.,
+                    (2., theme::palette::HIGHLIGHT),
+                    egui::StrokeKind::Outside,
+                );
             }
             if let Some(pos) = pointer
                 && pad.contains(pos)
@@ -1097,9 +1102,8 @@ impl DawApp {
         if let Err(e) = std::thread::Builder::new()
             .name("overdaw-clip-transcription".into())
             .spawn(move || {
-                let result = daw_engine::audio_to_midi::review::analyze_clip(
-                    &clip, &tempo, &source, kind, &flag,
-                );
+                let result =
+                    daw_transcribe::review::analyze_clip(&clip, &tempo, &source, kind, &flag);
                 let _ = tx.send(match result {
                     Ok(r) => PipelineProgress::Ready(Box::new(r)),
                     Err(e) => PipelineProgress::Error(e.to_string()),
@@ -1152,7 +1156,7 @@ impl DawApp {
         self.edit(crate::edit::Sync::TRACKS, |app| {
             let tid = app.project.add_track(name.clone()).unwrap();
             let t = app.project.track_mut(tid).unwrap();
-            daw_engine::audio_to_midi::configure_track_for_role(t, role, &profile, -16., false);
+            daw_transcribe::configure_track_for_role(t, role, &profile, -16., false);
             let cid = app.project.add_clip(tid, name, start, length).unwrap();
             for n in notes {
                 let a = tick(n.start_secs).min(length - 1);
@@ -1260,7 +1264,7 @@ impl DawApp {
 
 impl DawApp {
     pub(crate) fn capture_correction(&mut self) {
-        use daw_engine::audio_to_midi::{AudioBuffer, StemProfile, StemTranscription};
+        use daw_transcribe::{AudioBuffer, StemProfile, StemTranscription};
         let mut samples = vec![0f32; 22050 * 8];
         let mut notes = vec![];
         for (i, pitch) in [
@@ -1343,7 +1347,7 @@ mod tests {
         let kind = result.stems[0].kind;
         let cancel = AtomicBool::new(false);
         let mut mix = SourceAudio::from_mix(
-            &daw_engine::audio_to_midi::AudioBuffer::new(22050, vec![vec![0.; 22050]]),
+            &daw_transcribe::AudioBuffer::new(22050, vec![vec![0.; 22050]]),
             &cancel,
         )
         .unwrap();
@@ -1391,7 +1395,7 @@ mod tests {
             (missing.start_secs + 0.1, bend, 512),
             (missing.end_secs, bend, 0),
         ];
-        tx.send(Ok(daw_engine::audio_to_midi::MelodicOutput {
+        tx.send(Ok(daw_transcribe::MelodicOutput {
             notes: vec![e.notes[0], missing, e.notes[1]],
             control_events: curve.clone(),
             warning: None,

@@ -76,6 +76,12 @@ impl CompensationDelay {
         Some(wanted)
     }
 
+    /// The host could not accept the growth request (ring full); allow the
+    /// same request to be retried on a later callback.
+    pub(crate) fn cancel_growth_request(&mut self) {
+        self.requested = 0;
+    }
+
     pub(crate) fn awaiting_growth(&self, max_frames: usize) -> bool {
         self.wanted.min(max_frames) > self.buffer.len()
     }
@@ -87,11 +93,27 @@ impl CompensationDelay {
         if buffer.len() <= self.buffer.len() {
             return;
         }
+        let old_len = self.buffer.len();
+        let filled = self.filled.min(old_len);
+        let old_cursor = self.cursor;
         std::mem::swap(&mut self.buffer, buffer);
-        self.cursor = 0;
-        self.filled = 0;
-        self.fade_remaining = 0;
-        self.frames = 0;
+        let new_len = self.buffer.len();
+        self.buffer.fill([0.0; 2]);
+        if old_len > 0 && filled > 0 {
+            // Preserve the already-buffered ring history at the same ages
+            // behind the cursor instead of discarding it and going silent.
+            for age in 1..=filled {
+                let old_idx = (old_cursor + old_len - age) % old_len;
+                let new_idx = (old_cursor + new_len - age) % new_len;
+                self.buffer[new_idx] = buffer[old_idx];
+            }
+        }
+        self.cursor = if new_len == 0 {
+            0
+        } else {
+            old_cursor % new_len
+        };
+        self.filled = filled;
         if self.wanted <= self.buffer.len() {
             self.wanted = 0;
         }
@@ -246,6 +268,26 @@ impl StereoSvfFilter {
         self.ic2_l = 0.0;
         self.ic1_r = 0.0;
         self.ic2_r = 0.0;
+    }
+
+    /// Whether the filter's state is below -180 dBFS, so silence in gives
+    /// silence out.
+    pub(crate) fn is_silent(&self) -> bool {
+        const QUIET: f64 = 1e-9;
+        self.ic1_l.abs() < QUIET
+            && self.ic2_l.abs() < QUIET
+            && self.ic1_r.abs() < QUIET
+            && self.ic2_r.abs() < QUIET
+    }
+
+    /// Jumps parameter smoothing to its targets and clears the state, for a
+    /// track that skips rendering while it is silent: rendering silence
+    /// would only have moved these toward the same values.
+    pub(crate) fn settle(&mut self) {
+        self.current_cutoff = self.params.cutoff_hz;
+        self.current_resonance = self.params.resonance;
+        self.current_wet = if self.params.enabled { 1.0 } else { 0.0 };
+        self.reset();
     }
 
     /// Processes `frames` stereo samples in-place with zero allocations.

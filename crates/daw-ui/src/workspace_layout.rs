@@ -1,4 +1,4 @@
-//! Workspace layout presets (F2–F5, Feature 5): one-key arrangements of
+//! Workspace layout presets (F3–F6, Feature 5): one-key arrangements of
 //! inspector / sample browser / keyboard visibility, bottom tab, and
 //! arrangement height.
 
@@ -20,9 +20,9 @@ impl WorkspacePreset {
     #[must_use]
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::Arrange => "Arrange",
-            Self::Edit => "Edit",
-            Self::Mix => "Mix",
+            Self::Arrange => "Tracking",
+            Self::Edit => "Editing",
+            Self::Mix => "Mixing",
             Self::Focus => "Focus",
         }
     }
@@ -74,7 +74,7 @@ impl DawApp {
             }
         }
         self.save_settings();
-        self.set_status(format!("Workspace: {}", preset.label()), false, ui_time);
+        self.set_status(format!("Layout: {}", preset.label()), false, ui_time);
     }
 
     pub(crate) fn handle_workspace_hotkeys(
@@ -92,15 +92,9 @@ impl DawApp {
         if !crate::modal_focus::shortcuts_allowed(ctx) {
             return None;
         }
-        // F2 is the timeline's rename key while the Timeline owns shortcuts;
-        // workspace Arrange takes it only when focus is elsewhere.
-        let timeline_focused = self.focus.editor == EditorFocus::Timeline;
-        let map = crate::shortcuts::Keymap::get(ctx);
-        let shared = map.keys(CommandId::Rename) == map.keys(CommandId::WorkspaceArrange);
-        WorkspacePreset::ALL.into_iter().find(|&preset| {
-            !(shared && timeline_focused && preset == WorkspacePreset::Arrange)
-                && preset.command().consume(ctx)
-        })
+        WorkspacePreset::ALL
+            .into_iter()
+            .find(|&preset| preset.command().consume(ctx))
     }
 }
 
@@ -138,6 +132,13 @@ impl DawApp {
             favorite_samples: self.samples.favorites.clone(),
             coproducer_enabled: self.coproducer.enabled,
             coproducer_follow_ai: self.coproducer.follow_ai,
+            coproducer_read_only: self.coproducer.read_only,
+            reduce_motion: self.layout.reduce_motion,
+            devices_under_editor: self.layout.devices_under,
+            devices_under_height: self.layout.devices_under_height,
+            favorite_plugins: self.samples.favorite_plugins.clone(),
+            recent_plugins: self.samples.recent_plugins.clone(),
+            show_start_screen: self.layout.start_at_launch,
         }
     }
 
@@ -160,6 +161,8 @@ impl DawApp {
         let saved = self.layout.persisted_settings.clone();
         ctx.set_zoom_factor(saved.ui_zoom);
         self.layout.ui_zoom = saved.ui_zoom;
+        self.layout.reduce_motion = saved.reduce_motion;
+        crate::theme::set_reduced_motion(ctx, saved.reduce_motion);
         self.layout.show_synth_panel = saved.inspector_open;
         self.layout.show_keyboard_panel = saved.keyboard_open;
         self.layout.inspector_width = saved.inspector_width;

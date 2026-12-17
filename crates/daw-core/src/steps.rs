@@ -159,6 +159,7 @@ impl Clip {
             }) != p.duration()
             || self.offset_ticks != 0
             || !self.trimmed_notes.is_empty()
+            || !self.trimmed_control_events.is_empty()
             || !self.takes.is_empty()
             || !self.control_events.is_empty()
         {
@@ -208,7 +209,7 @@ impl Project {
         for note in notes.iter_mut().filter(|n| n.id == 0) {
             note.id = self.allocate_id();
         }
-        let clip = self.clip_mut(track, id).unwrap();
+        let clip = self.clip_mut(track, id).expect("clip was found above");
         if clip.looped {
             clip.loop_length_ticks = Some(pattern.duration());
         } else {

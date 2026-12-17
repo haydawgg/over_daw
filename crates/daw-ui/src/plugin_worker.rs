@@ -4,7 +4,7 @@ use daw_engine::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
     process::Command,
@@ -25,6 +25,10 @@ struct Render {
     /// Stem mode: render each `(track_id, destination)` to its own file.
     #[serde(default)]
     stems: Option<Vec<(u64, PathBuf)>>,
+    /// Only these stems existed when the user approved replacement. Never
+    /// treat the master-mix overwrite flag as permission for an entire batch.
+    #[serde(default)]
+    approved_stems: BTreeSet<PathBuf>,
     #[serde(default)]
     metadata: ExportMetadata,
     /// File whose appearance requests cooperative cancellation inside the
@@ -93,6 +97,42 @@ fn parse_progress(text: &str) -> Option<(u64, u64, u64)> {
     Some((done, total, rendered))
 }
 
+#[cfg(unix)]
+fn configure_worker_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn configure_worker_group(_command: &mut Command) {}
+
+/// Kills a worker and every child it spawned (e.g. ffmpeg). On Unix the
+/// worker is started in its own process group; on Windows taskkill /T walks
+/// the tree. Falls back to killing the worker process itself.
+fn kill_worker_tree(process: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = process.id();
+        let _ = Command::new("kill")
+            .arg("-KILL")
+            .arg(format!("-{pid}"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let pid = process.id().to_string();
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid, "/T", "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let _ = process.kill();
+    let _ = process.wait();
+}
+
 #[allow(clippy::too_many_arguments)]
 fn child(
     mode: &str,
@@ -111,10 +151,11 @@ fn child(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
-    let mut command = command.arg(mode).arg(input).arg(output);
+    command.arg(mode).arg(input).arg(output);
     if let Some(progress) = progress {
-        command = command.arg(progress);
+        command.arg(progress);
     }
+    configure_worker_group(&mut command);
     let mut process = command.spawn()?;
     let deadline = timeout.map(|timeout| Instant::now() + timeout);
     let mut watchdog = idle_timeout.map(IdleWatchdog::new);
@@ -138,8 +179,7 @@ fn child(
                 (None, _) => true,
             };
             if force_kill {
-                let _ = process.kill();
-                let _ = process.wait();
+                kill_worker_tree(&mut process);
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "Export cancelled",
@@ -147,8 +187,7 @@ fn child(
             }
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            let _ = process.kill();
-            let _ = process.wait();
+            kill_worker_tree(&mut process);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "Plugin worker did not finish in time",
@@ -170,8 +209,7 @@ fn child(
                 out_total.store(total, Ordering::Relaxed);
             }
             if watchdog.observe(Instant::now(), seen) {
-                let _ = process.kill();
-                let _ = process.wait();
+                kill_worker_tree(&mut process);
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
@@ -208,7 +246,9 @@ pub fn run_requested() -> Option<io::Result<()>> {
             .ok_or_else(|| io::Error::other("Missing worker output"))?;
         let progress_path = args.next().map(PathBuf::from);
         let bytes = if mode == "--scan-clap" {
-            serde_json::to_vec(&daw_engine::clap_host::scan_clap_plugins_in(&[input]))?
+            let plugins = daw_engine::clap_host::scan_clap_plugins_in_checked(&[input])
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            serde_json::to_vec(&plugins)?
         } else if mode == "--probe-clap" {
             // Hard stop: a hung plug-in must never outlive the check, even
             // when the app that started it has already quit (the parent's
@@ -240,7 +280,8 @@ pub fn run_requested() -> Option<io::Result<()>> {
                 let finished = std::sync::Arc::clone(&finished);
                 std::thread::spawn(move || {
                     let mut last_written: Option<(u64, u64, u64)> = None;
-                    while !finished.load(Ordering::Relaxed) {
+                    loop {
+                        let stopping = finished.load(Ordering::Acquire);
                         let total_now = total.load(Ordering::Relaxed);
                         let seen = (
                             done.load(Ordering::Relaxed),
@@ -255,7 +296,10 @@ pub fn run_requested() -> Option<io::Result<()>> {
                                 last_written = Some(seen);
                             }
                         }
-                        std::thread::sleep(Duration::from_millis(100));
+                        if stopping {
+                            break;
+                        }
+                        std::thread::park_timeout(Duration::from_millis(100));
                     }
                 })
             });
@@ -333,11 +377,10 @@ pub fn run_requested() -> Option<io::Result<()>> {
                 // Pre-flight collision check: without overwrite consent, fail
                 // before rendering any stem rather than clobbering (or
                 // half-writing) the set.
-                let mut failure: Option<ExportError> = (!job.overwrite
-                    && stems
-                        .iter()
-                        .any(|(_, path)| path.try_exists().unwrap_or(false)))
-                .then_some(ExportError::DestinationExists);
+                let mut failure: Option<ExportError> = stems
+                    .iter()
+                    .any(|(_, path)| !job.approved_stems.contains(path) && path.exists())
+                    .then_some(ExportError::DestinationExists);
                 // Preflight EVERY destination (protected media/project/
                 // bundles) before rendering stem 1, so a late protected
                 // destination cannot leave earlier stems committed.
@@ -403,7 +446,7 @@ pub fn run_requested() -> Option<io::Result<()>> {
                         let base = completed;
                         let base_rendered = completed_rendered;
                         std::thread::spawn(move || {
-                            while !stop.load(Ordering::Relaxed) {
+                            while !stop.load(Ordering::Acquire) {
                                 done.store(
                                     base + stem_done.load(Ordering::Relaxed),
                                     Ordering::Relaxed,
@@ -412,7 +455,7 @@ pub fn run_requested() -> Option<io::Result<()>> {
                                     base_rendered + stem_rendered.load(Ordering::Relaxed),
                                     Ordering::Relaxed,
                                 );
-                                std::thread::sleep(Duration::from_millis(50));
+                                std::thread::park_timeout(Duration::from_millis(50));
                             }
                         })
                     };
@@ -435,7 +478,10 @@ pub fn run_requested() -> Option<io::Result<()>> {
                         stem_options,
                         &[*track_id],
                     );
-                    stem_finished.store(true, Ordering::Relaxed);
+                    // Don't make each short stem wait for the remainder of
+                    // the progress poll interval before the next can start.
+                    stem_finished.store(true, Ordering::Release);
+                    forwarder.thread().unpark();
                     let _ = forwarder.join();
                     match result {
                         Ok(summary) => {
@@ -459,7 +505,7 @@ pub fn run_requested() -> Option<io::Result<()>> {
                 // Commit staged stems together (two-phase, with rollback),
                 // or clean them all up.
                 if failure.is_none() {
-                    failure = commit_staged_stems(&staged_paths, &stems, job.overwrite).err();
+                    failure = commit_staged_stems(&staged_paths, &stems, &job.approved_stems).err();
                 }
                 if failure.is_some() {
                     cleanup_staged(&staged_paths);
@@ -485,8 +531,10 @@ pub fn run_requested() -> Option<io::Result<()>> {
                     ),
                 }
             };
-            finished.store(true, Ordering::Relaxed);
+            finished.store(true, Ordering::Release);
             if let Some(heartbeat) = heartbeat {
+                // Publish the final counters without another polling delay.
+                heartbeat.thread().unpark();
                 let _ = heartbeat.join();
             }
             let result = match rendered {
@@ -523,6 +571,7 @@ pub fn export(
             allow_missing_media,
             track_id: None,
             stems: None,
+            approved_stems: BTreeSet::new(),
             metadata,
             cancel_path: None,
         },
@@ -549,6 +598,7 @@ pub fn render_track(
             allow_missing_media: false,
             track_id: Some(track_id),
             stems: None,
+            approved_stems: BTreeSet::new(),
             metadata: ExportMetadata::default(),
             cancel_path: None,
         },
@@ -557,61 +607,21 @@ pub fn render_track(
     )
 }
 
-/// Two-phase commit of staged stem files (Windows-safe: rename-over an
-/// existing destination is not atomic there, so it is never assumed).
-///
-/// Phase 1 moves every existing destination aside to a `.bak` sibling in
-/// the same directory; phase 2 renames each staged file into place. On
-/// any failure, newly placed destinations are removed, every `.bak` is
-/// restored to its original destination, and staged leftovers are
-/// cleaned up — the destination set is left exactly as it was. `.bak`
-/// files are deleted only after every stem succeeds.
+/// Move aside only the approved collisions, then publish every stem with
+/// no-replace semantics. An unapproved file may arrive at any point in a
+/// long render, even when *other* stems in this job may be overwritten.
 fn commit_staged_stems(
     staged_paths: &[PathBuf],
     stems: &[(u64, PathBuf)],
-    overwrite: bool,
+    approved_stems: &BTreeSet<PathBuf>,
 ) -> Result<(), ExportError> {
-    if !overwrite {
-        // The render preflight is only an optimization. Publish each file
-        // exclusively, keeping its identity in case a later stem fails.
-        let mut placed = Vec::new();
-        for (staged, (_, destination)) in staged_paths.iter().zip(stems) {
-            let publish = || -> io::Result<same_file::Handle> {
-                let identity = same_file::Handle::from_path(staged)?;
-                tempfile::TempPath::try_from_path(staged)?
-                    .persist_noclobber(destination)
-                    .map_err(|err| err.error)?;
-                Ok(identity)
-            };
-            match publish() {
-                Ok(identity) => placed.push((destination, identity)),
-                Err(err) => {
-                    for (path, identity) in placed {
-                        if same_file::Handle::from_path(path)
-                            .is_ok_and(|current| current == identity)
-                        {
-                            let _ = fs::remove_file(path);
-                        }
-                    }
-                    cleanup_staged_files(staged_paths);
-                    return Err(if err.kind() == io::ErrorKind::AlreadyExists {
-                        ExportError::DestinationExists
-                    } else {
-                        ExportError::Io(err)
-                    });
-                }
-            }
-        }
-        return Ok(());
-    }
-    // Phase 1: move existing destinations aside.
     let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
     for (index, (_, destination)) in stems.iter().enumerate() {
-        if !destination.try_exists().unwrap_or(false) {
+        if !approved_stems.contains(destination) || !destination.exists() {
             continue;
         }
         if destination.is_dir() {
-            rollback_stem_commit(&backups, &[]);
+            restore_stem_backups(&backups);
             cleanup_staged_files(staged_paths);
             return Err(ExportError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -622,21 +632,36 @@ fn commit_staged_stems(
         match fs::rename(destination, &bak) {
             Ok(()) => backups.push((destination.clone(), bak)),
             Err(err) => {
-                rollback_stem_commit(&backups, &[]);
+                restore_stem_backups(&backups);
                 cleanup_staged_files(staged_paths);
                 return Err(ExportError::Io(err));
             }
         }
     }
-    // Phase 2: rename staged files into place.
-    let mut placed: Vec<PathBuf> = Vec::new();
+    let mut placed = Vec::new();
     for (staged, (_, destination)) in staged_paths.iter().zip(stems) {
-        match fs::rename(staged, destination) {
-            Ok(()) => placed.push(destination.clone()),
+        let publish = || -> io::Result<same_file::Handle> {
+            let identity = same_file::Handle::from_path(staged)?;
+            tempfile::TempPath::try_from_path(staged)?
+                .persist_noclobber(destination)
+                .map_err(|err| err.error)?;
+            Ok(identity)
+        };
+        match publish() {
+            Ok(identity) => placed.push((destination, identity)),
             Err(err) => {
-                rollback_stem_commit(&backups, &placed);
+                for (path, identity) in placed {
+                    if same_file::Handle::from_path(path).is_ok_and(|current| current == identity) {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+                restore_stem_backups(&backups);
                 cleanup_staged_files(staged_paths);
-                return Err(ExportError::Io(err));
+                return Err(if err.kind() == io::ErrorKind::AlreadyExists {
+                    ExportError::DestinationExists
+                } else {
+                    ExportError::Io(err)
+                });
             }
         }
     }
@@ -646,13 +671,14 @@ fn commit_staged_stems(
     Ok(())
 }
 
-/// Removes newly placed destinations and restores every `.bak` backup.
-fn rollback_stem_commit(backups: &[(PathBuf, PathBuf)], placed: &[PathBuf]) {
-    for destination in placed {
-        let _ = fs::remove_file(destination);
-    }
+fn restore_stem_backups(backups: &[(PathBuf, PathBuf)]) {
     for (destination, bak) in backups {
-        let _ = fs::rename(bak, destination);
+        // If another writer filled the slot, preserve both its file and
+        // the original backup rather than replacing either during rollback.
+        if let Ok(mut backup) = tempfile::TempPath::try_from_path(bak) {
+            backup.disable_cleanup(true);
+            let _ = backup.persist_noclobber(destination);
+        }
     }
 }
 
@@ -694,7 +720,7 @@ pub fn export_stems(
     stems: Vec<(u64, PathBuf)>,
     origin: Option<PathBuf>,
     config: ExportConfig,
-    overwrite: bool,
+    approved_stems: BTreeSet<PathBuf>,
     allow_missing_media: bool,
     metadata: ExportMetadata,
     cancel: &AtomicBool,
@@ -710,7 +736,8 @@ pub fn export_stems(
             path: first_path,
             origin,
             config,
-            overwrite,
+            overwrite: false,
+            approved_stems,
             allow_missing_media,
             track_id: None,
             stems: Some(stems),
@@ -720,6 +747,90 @@ pub fn export_stems(
         Some(cancel),
         progress,
     )
+}
+
+fn export_artifact_dirs(job: &Render) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push = |path: &Path| {
+        let dir = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    if !job.path.as_os_str().is_empty() {
+        push(&job.path);
+    }
+    if let Some(stems) = &job.stems {
+        for (_, path) in stems {
+            push(path);
+        }
+    }
+    dirs
+}
+
+/// Restores an old destination parked behind a `.<name>.stembak-*.tmp`
+/// backup, or drops the backup when the new destination was already placed.
+fn recover_stem_backup(backup: &Path) {
+    let Some(dir) = backup.parent() else {
+        return;
+    };
+    let Some(name) = backup.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let Some(rest) = name.strip_prefix('.') else {
+        return;
+    };
+    let Some(marker) = rest.find(".stembak-") else {
+        return;
+    };
+    let original = &rest[..marker];
+    if original.is_empty() {
+        let _ = fs::remove_file(backup);
+        return;
+    }
+    let destination = dir.join(original);
+    if destination.try_exists().unwrap_or(false) {
+        let _ = fs::remove_file(backup);
+    } else {
+        // Keep the backup if restoring fails: it is the only copy.
+        let _ = fs::rename(backup, &destination);
+        if destination.try_exists().unwrap_or(false) {
+            daw_core::file_io::sync_parent_dir(&destination);
+        }
+    }
+}
+
+/// Cleans temporary export artifacts (intermediate WAV/normalize stages,
+/// staged stems) and recovers `.stembak` backups left by a worker that was
+/// killed between the two phases of a stem commit.
+fn cleanup_export_artifacts(dirs: &[PathBuf]) {
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut backups = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if name.starts_with(".overdaw-export-")
+                || name.starts_with(".overdaw-normalize-")
+                || name.contains(".stemstage-")
+            {
+                let _ = fs::remove_file(&path);
+            } else if name.starts_with('.') && name.contains(".stembak-") {
+                backups.push(path);
+            }
+        }
+        for backup in backups {
+            recover_stem_backup(&backup);
+        }
+    }
 }
 
 fn run_render(
@@ -735,8 +846,11 @@ fn run_render(
     if cancel.is_some() {
         job.cancel_path = Some(cancel_file.clone());
     }
+    let artifact_dirs = export_artifact_dirs(&job);
+    // Clean leftovers from a previously killed export before starting.
+    cleanup_export_artifacts(&artifact_dirs);
     serde_json::to_writer(fs::File::create(&input)?, &job).map_err(io::Error::other)?;
-    child(
+    let child_result = child(
         "--render-wav",
         &input,
         &output,
@@ -746,7 +860,13 @@ fn run_render(
         progress,
         cancel,
         job.cancel_path.as_deref(),
-    )?;
+    );
+    if child_result.is_err() {
+        // A timed-out/cancelled worker may have been force-killed before its
+        // destructors ran: remove its temp output and restore stem backups.
+        cleanup_export_artifacts(&artifact_dirs);
+    }
+    child_result?;
     render_outcome(serde_json::from_reader(fs::File::open(output)?).map_err(io::Error::other)?)
 }
 
@@ -935,16 +1055,16 @@ pub fn scan() -> Vec<DiscoveredClapPlugin> {
     };
     let output = dir.path().join("plugins.json");
     let blacklist = crate::app_settings::data_dir().map(|dir| dir.join("clap-scan-failures.json"));
-    let mut failed: BTreeMap<PathBuf, std::time::SystemTime> = blacklist
+    let mut failed: BTreeMap<PathBuf, String> = blacklist
         .as_ref()
         .and_then(|p| fs::File::open(p).ok())
         .and_then(|f| serde_json::from_reader(f).ok())
         .unwrap_or_default();
     for path in daw_engine::clap_host::clap_bundle_paths(&daw_engine::default_clap_search_paths()) {
-        let Ok(modified) = fs::metadata(&path).and_then(|m| m.modified()) else {
+        let Some(fingerprint) = crate::plugin_probe::bundle_fingerprint(&path) else {
             continue;
         };
-        if failed.get(&path) == Some(&modified) {
+        if failed.get(&path) == Some(&fingerprint) {
             continue;
         }
         // A plug-in that exits early without writing must not leave the previous
@@ -963,7 +1083,7 @@ pub fn scan() -> Vec<DiscoveredClapPlugin> {
         )
         .is_err()
         {
-            failed.insert(path, modified);
+            failed.insert(path, fingerprint);
         } else if let Ok(entries) = fs::File::open(&output).and_then(|f| {
             serde_json::from_reader::<_, Vec<DiscoveredClapPlugin>>(f).map_err(io::Error::other)
         }) {
@@ -1039,7 +1159,12 @@ mod tests {
         let staged = vec![staged_a.clone(), staged_b.clone()];
 
         assert!(
-            commit_staged_stems(&staged, &stems, true).is_err(),
+            commit_staged_stems(
+                &staged,
+                &stems,
+                &BTreeSet::from([dest_a.clone(), dest_b.clone()])
+            )
+            .is_err(),
             "stem B cannot be placed"
         );
         assert_eq!(
@@ -1078,7 +1203,14 @@ mod tests {
         let stems = vec![(1, dest_a.clone()), (2, dest_b.clone())];
         let staged = vec![staged_a.clone(), staged_b.clone()];
 
-        assert!(commit_staged_stems(&staged, &stems, true).is_err());
+        assert!(
+            commit_staged_stems(
+                &staged,
+                &stems,
+                &BTreeSet::from([dest_a.clone(), dest_b.clone()])
+            )
+            .is_err()
+        );
         assert_eq!(std::fs::read(&dest_a).unwrap(), b"OLD1");
         assert!(dest_b.is_dir(), "directory destination untouched");
         assert!(!staged_a.exists() && !staged_b.exists());
@@ -1097,7 +1229,7 @@ mod tests {
         std::fs::write(&staged, b"NEW-A").unwrap();
         let stems = vec![(1, dest.clone())];
 
-        let result = commit_staged_stems(std::slice::from_ref(&staged), &stems, false);
+        let result = commit_staged_stems(std::slice::from_ref(&staged), &stems, &BTreeSet::new());
         assert!(
             matches!(result, Err(ExportError::DestinationExists)),
             "no-overwrite commit must refuse a destination that appeared during rendering, got: {result:?}"
@@ -1111,6 +1243,50 @@ mod tests {
     }
 
     #[test]
+    fn mixed_stem_approval_preserves_late_arrivals_and_restores_approved_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let stems = [(1, dir.path().join("a.wav")), (2, dir.path().join("b.wav"))];
+        let staged = [dir.path().join("a.tmp"), dir.path().join("b.tmp")];
+        fs::write(&stems[0].1, b"original").unwrap();
+        let approved = BTreeSet::from([stems[0].1.clone()]);
+        for path in &staged {
+            fs::write(path, b"render").unwrap();
+        }
+        // A was approved, B arrived while the batch was rendering.
+        fs::write(&stems[1].1, b"late arrival").unwrap();
+        assert!(matches!(
+            commit_staged_stems(&staged, &stems, &approved),
+            Err(ExportError::DestinationExists)
+        ));
+        assert_eq!(fs::read(&stems[0].1).unwrap(), b"original");
+        assert_eq!(fs::read(&stems[1].1).unwrap(), b"late arrival");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+
+        // A mixed job with no new collision must still publish both files.
+        fs::remove_file(&stems[1].1).unwrap();
+        for path in &staged {
+            fs::write(path, b"render").unwrap();
+        }
+        commit_staged_stems(&staged, &stems, &approved).unwrap();
+        for (_, path) in &stems {
+            assert_eq!(fs::read(path).unwrap(), b"render");
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn stem_rollback_does_not_clobber_a_competing_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        let backup = dir.path().join("a.bak");
+        fs::write(&backup, b"original").unwrap();
+        fs::write(&path, b"other").unwrap();
+        restore_stem_backups(&[(path.clone(), backup.clone())]);
+        assert_eq!(fs::read(&path).unwrap(), b"other");
+        assert_eq!(fs::read(&backup).unwrap(), b"original");
+    }
+
+    #[test]
     fn no_replace_collision_rolls_back_only_this_jobs_stems() {
         let dir = tempfile::tempdir().unwrap();
         let stems = [(1, dir.path().join("a.wav")), (2, dir.path().join("b.wav"))];
@@ -1120,7 +1296,7 @@ mod tests {
         }
         fs::write(&stems[1].1, b"theirs").unwrap();
         assert!(matches!(
-            commit_staged_stems(&staged, &stems, false),
+            commit_staged_stems(&staged, &stems, &BTreeSet::new()),
             Err(ExportError::DestinationExists)
         ));
         assert!(!stems[0].1.exists());
@@ -1142,7 +1318,7 @@ mod tests {
                     fs::write(file, [tag]).unwrap();
                 }
                 start.wait();
-                match commit_staged_stems(&staged, &stems, false) {
+                match commit_staged_stems(&staged, &stems, &BTreeSet::new()) {
                     Ok(()) => Some(tag),
                     Err(ExportError::DestinationExists) => None,
                     Err(err) => panic!("{err}"),
@@ -1171,7 +1347,12 @@ mod tests {
         let stems = vec![(1, dest_a.clone()), (2, dest_b.clone())];
         let staged = vec![staged_a.clone(), staged_b.clone()];
 
-        commit_staged_stems(&staged, &stems, true).expect("both stems commit");
+        commit_staged_stems(
+            &staged,
+            &stems,
+            &BTreeSet::from([dest_a.clone(), dest_b.clone()]),
+        )
+        .expect("both stems commit");
         assert_eq!(std::fs::read(&dest_a).unwrap(), b"NEW-A");
         assert_eq!(std::fs::read(&dest_b).unwrap(), b"NEW-B");
         assert!(!staged_a.exists() && !staged_b.exists());

@@ -239,6 +239,8 @@ pub struct PianoRollView {
     pub row_height: f32,
     last_duration_ticks: u64,
     selected_notes: Vec<u64>,
+    /// The first click of an Edit double-click deselects before the second draws.
+    deselected_channel: Option<u8>,
     /// Advances on every Humanize so repeating it gives fresh variation.
     humanize_seed: u64,
     active_clip_key: Option<(u64, u64)>,
@@ -296,6 +298,7 @@ impl Default for PianoRollView {
             last_duration_ticks: 240,
             humanize_seed: 0,
             selected_notes: Vec::new(),
+            deselected_channel: None,
             active_clip_key: None,
             fitted_height: None,
             pending_center_scroll: None,
@@ -331,6 +334,36 @@ impl PianoRollView {
         self.active_clip_key = None;
         self.selected_notes.clear();
         self.cancel_active_drag()
+    }
+
+    fn follows_channel(&self, project: &Project, track_id: u64) -> bool {
+        self.follow_note_channel
+            || project
+                .track(track_id)
+                .is_some_and(|t| t.patch.mpe.members > 0)
+    }
+
+    /// Both the expression lane and note creation use the same selection.
+    fn expression_note<'a>(
+        &self,
+        project: &'a Project,
+        track_id: u64,
+        clip_id: u64,
+    ) -> Option<&'a MidiNote> {
+        let id = *self.selected_notes.first()?;
+        project
+            .clip(track_id, clip_id)?
+            .notes
+            .iter()
+            .find(|n| n.id == id)
+    }
+
+    fn draw_channel(&self, project: &Project, track_id: u64, clip_id: u64) -> Option<u8> {
+        if self.follows_channel(project, track_id) {
+            self.expression_note(project, track_id, clip_id)?.channel
+        } else {
+            None
+        }
     }
 
     /// Pitch snapped into the scale when Scale Lock is on (identity otherwise).
@@ -470,4 +503,37 @@ impl PianoRollView {
 fn focus_piano_roll(ui: &egui::Ui, editor_focus: &mut EditorFocus) {
     *editor_focus = EditorFocus::PianoRoll;
     ui.ctx().memory_mut(|m| m.stop_text_input());
+}
+
+/// Match against the original positions, once per gesture update. Updating
+/// pressure in the note loop could move it twice when keys swap or cross.
+fn move_poly_pressure(clip: &mut daw_core::Clip, moves: &[(MidiNote, MidiNote)]) {
+    if moves.is_empty() {
+        return;
+    }
+    for point in &mut clip.control_events {
+        let MidiControlKind::PolyPressure(pitch) = point.kind else {
+            continue;
+        };
+        let matches = |n: &MidiNote| {
+            n.pitch == pitch
+                && n.channel == point.channel
+                && (n.start_tick..n.end_tick()).contains(&point.tick)
+        };
+        let mut owners = moves.iter().filter(|(old, _)| matches(old));
+        let Some((old, new)) = owners.next() else {
+            continue;
+        };
+        // Per-key pressure shared with an unmoved note is ambiguous. Avoid
+        // stealing it from that note or assigning it to an arbitrary owner.
+        if owners.next().is_some()
+            || clip.notes.iter().any(|note| {
+                matches(note) && !moves.iter().any(|(original, _)| original.id == note.id)
+            })
+        {
+            continue;
+        }
+        point.kind = MidiControlKind::PolyPressure(new.pitch);
+        point.tick = new.start_tick.saturating_add(point.tick - old.start_tick);
+    }
 }

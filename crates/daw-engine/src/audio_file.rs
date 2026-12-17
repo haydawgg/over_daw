@@ -19,7 +19,10 @@ use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptio
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
-const MAX_WAVEFORM_PEAKS: usize = 1024;
+/// Frames per finest waveform peak bin: fine enough that a zoomed-in clip keeps
+/// its detail (coarser levels for zoomed-out views live in `DecodedAudio`).
+const WAVEFORM_FRAMES_PER_PEAK: usize = 256;
+const MAX_WAVEFORM_PEAKS: usize = 1 << 20;
 const MIN_WAVEFORM_PEAKS: usize = 64;
 
 /// Errors raised while probing or decoding an audio sample file.
@@ -113,8 +116,8 @@ const MEMORY_DECODE_MAX_FRAMES: usize = 64 * 1024 * 1024;
 /// Stereo channels memory-mapped from the temp files a mapped decode
 /// wrote. Dropping the last handle unmaps and removes the files.
 struct MappedFileChannels {
-    left_map: memmap2::Mmap,
-    right_map: memmap2::Mmap,
+    left_map: Option<memmap2::Mmap>,
+    right_map: Option<memmap2::Mmap>,
     frames: usize,
     left_path: PathBuf,
     right_path: PathBuf,
@@ -144,11 +147,31 @@ impl MappedFileChannels {
                     map.len()
                 )));
             }
+            // Ask the kernel to read the whole mapping ahead now, on this
+            // decode thread, rather than fault it in from the audio thread.
+            #[cfg(unix)]
+            let _ = map.advise(memmap2::Advice::WillNeed);
             Ok(map)
         };
+        let left_map = match open_map(&left_path) {
+            Ok(map) => map,
+            Err(err) => {
+                let _ = std::fs::remove_file(&left_path);
+                let _ = std::fs::remove_file(&right_path);
+                return Err(err);
+            }
+        };
+        let right_map = match open_map(&right_path) {
+            Ok(map) => map,
+            Err(err) => {
+                let _ = std::fs::remove_file(&left_path);
+                let _ = std::fs::remove_file(&right_path);
+                return Err(err);
+            }
+        };
         Ok(Self {
-            left_map: open_map(&left_path)?,
-            right_map: open_map(&right_path)?,
+            left_map: Some(left_map),
+            right_map: Some(right_map),
             frames,
             left_path,
             right_path,
@@ -158,13 +181,19 @@ impl MappedFileChannels {
 
 impl daw_core::MappedChannels for MappedFileChannels {
     fn left(&self) -> &[f32] {
+        let Some(map) = &self.left_map else {
+            return &[];
+        };
         // SAFETY: see `open` — length and alignment validated there.
-        unsafe { std::slice::from_raw_parts(self.left_map.as_ptr() as *const f32, self.frames) }
+        unsafe { std::slice::from_raw_parts(map.as_ptr() as *const f32, self.frames) }
     }
 
     fn right(&self) -> &[f32] {
+        let Some(map) = &self.right_map else {
+            return &[];
+        };
         // SAFETY: see `open` — length and alignment validated there.
-        unsafe { std::slice::from_raw_parts(self.right_map.as_ptr() as *const f32, self.frames) }
+        unsafe { std::slice::from_raw_parts(map.as_ptr() as *const f32, self.frames) }
     }
 
     fn frames(&self) -> usize {
@@ -174,8 +203,97 @@ impl daw_core::MappedChannels for MappedFileChannels {
 
 impl Drop for MappedFileChannels {
     fn drop(&mut self) {
+        // Close both mapping handles before unlinking (Windows refuses to
+        // delete a file while a mapped view/section is alive).
+        self.left_map.take();
+        self.right_map.take();
         let _ = std::fs::remove_file(&self.left_path);
         let _ = std::fs::remove_file(&self.right_path);
+    }
+}
+
+/// Keeps memory-mapped decodes resident while they are alive.
+///
+/// The audio thread reads mapped clips directly (`DecodedAudio::left_slice`).
+/// A page the OS has evicted would then be read from disk inside the
+/// output callback, which is an audible dropout. A background thread
+/// touches one byte in every page of every live mapping each
+/// [`WARM_INTERVAL`], so the pages stay recently used and the audio thread
+/// rarely faults. Under real memory pressure the OS can still evict; this
+/// narrows the window, it does not pin memory.
+mod residency {
+    use super::MappedFileChannels;
+    use daw_core::MappedChannels as _;
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+    use std::time::Duration;
+
+    pub(super) const WARM_INTERVAL: Duration = Duration::from_millis(500);
+    /// f32 samples per 4 KiB page: the smallest page size in use, so every
+    /// page is touched on 16 KiB-page systems too.
+    const PAGE_STRIDE: usize = 4096 / std::mem::size_of::<f32>();
+
+    fn registry() -> &'static Mutex<Vec<Weak<MappedFileChannels>>> {
+        static REGISTRY: OnceLock<Mutex<Vec<Weak<MappedFileChannels>>>> = OnceLock::new();
+        REGISTRY.get_or_init(|| {
+            // Best effort: without the thread mapped audio simply behaves
+            // as before (faulted in on demand).
+            let _ = std::thread::Builder::new()
+                .name("overdaw-mmap-warm".into())
+                .spawn(|| {
+                    loop {
+                        std::thread::sleep(WARM_INTERVAL);
+                        warm_once();
+                    }
+                });
+            Mutex::new(Vec::new())
+        })
+    }
+
+    /// Starts keeping `channels` resident until its last handle drops.
+    pub(super) fn register(channels: &Arc<MappedFileChannels>) {
+        registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::downgrade(channels));
+    }
+
+    /// Touches every page of every live mapping once and forgets dropped
+    /// ones. Returns how many mappings are still alive.
+    pub(super) fn warm_once() -> usize {
+        // Take strong handles under the lock and touch outside it, so a
+        // decode finishing elsewhere never waits for a warm pass.
+        let live: Vec<Arc<MappedFileChannels>> = {
+            let mut entries = registry().lock().unwrap_or_else(PoisonError::into_inner);
+            entries.retain(|weak| weak.strong_count() > 0);
+            entries.iter().filter_map(Weak::upgrade).collect()
+        };
+        for channels in &live {
+            touch(channels.left());
+            touch(channels.right());
+        }
+        // Any last handle dropped here unmaps and deletes its temp files on
+        // this background thread, never on the audio thread.
+        live.len()
+    }
+
+    /// Whether a live, registered mapping starts at `left_ptr`.
+    #[cfg(test)]
+    pub(super) fn tracks(left_ptr: usize) -> bool {
+        registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|channels| channels.left().as_ptr() as usize == left_ptr)
+    }
+
+    fn touch(samples: &[f32]) {
+        for index in (0..samples.len()).step_by(PAGE_STRIDE) {
+            std::hint::black_box(samples[index]);
+        }
+        if let Some(&last) = samples.last() {
+            std::hint::black_box(last);
+        }
     }
 }
 
@@ -188,31 +306,23 @@ impl Drop for MappedFileChannels {
 /// audio or SIGBUS), and dropping one handle would unlink the files from
 /// underneath the other. The cost is re-decoding instead of reusing a
 /// previous decode's temp files.
-fn mapped_temp_paths() -> Result<(PathBuf, PathBuf), AudioDecodeError> {
+fn mapped_temp_paths() -> Result<(tempfile::TempPath, tempfile::TempPath), AudioDecodeError> {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join("overdaw-decoded-cache");
     std::fs::create_dir_all(&dir)?;
     let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let make = |side: &str| -> Result<PathBuf, AudioDecodeError> {
-        tempfile::Builder::new()
+    let make = |side: &str| -> Result<tempfile::TempPath, AudioDecodeError> {
+        Ok(tempfile::Builder::new()
             .prefix(&format!(
                 "overdaw-{}-{sequence}-{side}-",
                 std::process::id()
             ))
             .suffix(".raw")
             .tempfile_in(&dir)?
-            .into_temp_path()
-            .keep()
-            .map_err(|err| AudioDecodeError::Io(err.error))
+            .into_temp_path())
     };
     let left = make("l")?;
-    let right = match make("r") {
-        Ok(right) => right,
-        Err(err) => {
-            let _ = std::fs::remove_file(&left);
-            return Err(err);
-        }
-    };
+    let right = make("r")?;
     Ok((left, right))
 }
 
@@ -226,8 +336,10 @@ enum DecodeSink {
     Mapped {
         left_writer: std::io::BufWriter<std::fs::File>,
         right_writer: std::io::BufWriter<std::fs::File>,
-        left_path: PathBuf,
-        right_path: PathBuf,
+        // Declared after the writers so dropping the sink closes the files
+        // before removing them (including every early error path).
+        left_guard: tempfile::TempPath,
+        right_guard: tempfile::TempPath,
         frames: usize,
     },
 }
@@ -314,10 +426,8 @@ fn decode_media_source(
     } else {
         None
     };
-    let mut sink = match &mapped_paths {
-        Some((left_path, right_path)) => {
-            let dir = left_path.parent().expect("temp path has a parent");
-            std::fs::create_dir_all(dir)?;
+    let mut sink = match mapped_paths {
+        Some((left_guard, right_guard)) => {
             let make_writer =
                 |path: &Path| -> Result<std::io::BufWriter<std::fs::File>, AudioDecodeError> {
                     let file = std::fs::OpenOptions::new()
@@ -327,11 +437,13 @@ fn decode_media_source(
                         .open(path)?;
                     Ok(std::io::BufWriter::new(file))
                 };
+            let left_path = left_guard.to_path_buf();
+            let right_path = right_guard.to_path_buf();
             DecodeSink::Mapped {
-                left_writer: make_writer(left_path)?,
-                right_writer: make_writer(right_path)?,
-                left_path: left_path.clone(),
-                right_path: right_path.clone(),
+                left_writer: make_writer(&left_path)?,
+                right_writer: make_writer(&right_path)?,
+                left_guard,
+                right_guard,
                 frames: 0,
             }
         }
@@ -509,8 +621,8 @@ fn decode_media_source(
         DecodeSink::Mapped {
             mut left_writer,
             mut right_writer,
-            left_path,
-            right_path,
+            left_guard,
+            right_guard,
             frames,
         } => {
             use std::io::Write as _;
@@ -518,12 +630,19 @@ fn decode_media_source(
             right_writer.flush()?;
             drop(left_writer);
             drop(right_writer);
-            let channels = MappedFileChannels::open(left_path, right_path, frames)?;
+            let left_path = left_guard
+                .keep()
+                .map_err(|err| AudioDecodeError::Io(err.error))?;
+            let right_path = right_guard
+                .keep()
+                .map_err(|err| AudioDecodeError::Io(err.error))?;
+            let channels = Arc::new(MappedFileChannels::open(left_path, right_path, frames)?);
             let peaks = compute_waveform_peaks(channels.left(), channels.right());
+            residency::register(&channels);
             Ok(Arc::new(DecodedAudio::from_mapped(
                 sample_rate,
                 peaks,
-                Arc::new(channels),
+                channels,
             )))
         }
     }
@@ -538,13 +657,15 @@ fn sanitize_sample(sample: f32) -> f32 {
     }
 }
 
-pub(crate) fn compute_waveform_peaks(left: &[f32], right: &[f32]) -> Vec<(f32, f32)> {
+/// Min/max peak bins over both channels (`WAVEFORM_FRAMES_PER_PEAK` frames each),
+/// so out-of-phase stereo material still shows its real level.
+pub fn compute_waveform_peaks(left: &[f32], right: &[f32]) -> Vec<(f32, f32)> {
     let total_frames = left.len().min(right.len());
     if total_frames == 0 {
         return Vec::new();
     }
 
-    let target_bins = (total_frames / 128)
+    let target_bins = (total_frames / WAVEFORM_FRAMES_PER_PEAK)
         .clamp(MIN_WAVEFORM_PEAKS, MAX_WAVEFORM_PEAKS)
         .min(total_frames);
     let mut peaks = Vec::with_capacity(target_bins);
@@ -556,10 +677,9 @@ pub(crate) fn compute_waveform_peaks(left: &[f32], right: &[f32]) -> Vec<(f32, f
             .min(total_frames);
         let mut lo = f32::INFINITY;
         let mut hi = f32::NEG_INFINITY;
-        for i in start..end {
-            let mono = 0.5 * (left[i] + right[i]);
-            lo = lo.min(mono);
-            hi = hi.max(mono);
+        for (&l, &r) in left[start..end].iter().zip(&right[start..end]) {
+            lo = lo.min(l.min(r));
+            hi = hi.max(l.max(r));
         }
         peaks.push((lo, hi));
     }
@@ -1248,6 +1368,8 @@ impl AudioBufferCache {
                                 }
                             };
                             clips.push(ScheduledAudioClip {
+                                joins_previous: false,
+                                joins_next: false,
                                 track_id: track.id,
                                 clip_id: clip.id,
                                 start_tick,
@@ -1301,6 +1423,16 @@ impl AudioBufferCache {
         // thread, so playback itself does no extra work). A longer explicit
         // fade keeps its own curve; an auto-extended fade uses EqualPower.
         clips.sort_by_key(|clip| (clip.track_id, clip.start_tick, clip.clip_id));
+        // Back-to-back cycles of one looped clip play as one continuous
+        // region: their shared edge gets no de-click dip to silence.
+        for index in 1..clips.len() {
+            let (before, after) = clips.split_at_mut(index);
+            let (a, b) = (&mut before[index - 1], &mut after[0]);
+            if a.track_id == b.track_id && a.clip_id == b.clip_id && a.end_tick == b.start_tick {
+                a.joins_next = true;
+                b.joins_previous = true;
+            }
+        }
         for index in 0..clips.len().saturating_sub(1) {
             let (a_end, b_start, b_end, same_track) = {
                 let a = &clips[index];
@@ -1604,6 +1736,15 @@ mod tests {
             (entries[1].fade_in_ticks, entries[1].fade_out_ticks),
             (0, 240)
         );
+        // The seam between cycles is continuous, not a pair of clip edges.
+        assert_eq!(
+            (entries[0].joins_previous, entries[0].joins_next),
+            (false, true)
+        );
+        assert_eq!(
+            (entries[1].joins_previous, entries[1].joins_next),
+            (true, false)
+        );
     }
 
     #[test]
@@ -1662,12 +1803,17 @@ mod tests {
     fn mapped_temp_paths_are_unique_per_decode() {
         let (left_a, right_a) = mapped_temp_paths().unwrap();
         let (left_b, right_b) = mapped_temp_paths().unwrap();
-        assert_ne!(left_a, left_b);
-        assert_ne!(right_a, right_b);
-        assert_ne!(left_a, right_a);
-        for path in [&left_a, &right_a, &left_b, &right_b] {
+        let (left_a_path, right_a_path) = (left_a.to_path_buf(), right_a.to_path_buf());
+        let (left_b_path, right_b_path) = (left_b.to_path_buf(), right_b.to_path_buf());
+        assert_ne!(left_a_path, left_b_path);
+        assert_ne!(right_a_path, right_b_path);
+        assert_ne!(left_a_path, right_a_path);
+        for path in [&left_a_path, &right_a_path, &left_b_path, &right_b_path] {
             assert!(path.exists(), "{} should be created", path.display());
-            let _ = std::fs::remove_file(path);
+        }
+        drop((left_a, right_a, left_b, right_b));
+        for path in [&left_a_path, &right_a_path, &left_b_path, &right_b_path] {
+            assert!(!path.exists(), "{} should be cleaned up", path.display());
         }
     }
 
@@ -1697,6 +1843,10 @@ mod tests {
             );
         }
         assert!(!decoded.peaks.is_empty());
+        assert!(
+            residency::warm_once() >= 1,
+            "a live mapped decode is kept resident"
+        );
 
         // A second handle decoding the same long file gets its own temp
         // files: dropping the first must not unlink or truncate the
@@ -1712,8 +1862,16 @@ mod tests {
             (got - expected).abs() < 0.01,
             "surviving handle corrupted after the other dropped: got {got}, expected ~{expected}"
         );
+        let mapped_left = again.left_slice().as_ptr() as usize;
         drop(again);
         let _ = std::fs::remove_file(&path);
+        // The warmer forgets dropped decodes (other tests may hold their
+        // own mapped decodes, so only check that this one is gone).
+        residency::warm_once();
+        assert!(
+            !residency::tracks(mapped_left),
+            "a dropped decode is no longer kept resident"
+        );
 
         // Small files stay heap-owned.
         let small = decode_audio_bytes(make_test_wav_bytes(sr, 8_000), Some("wav")).unwrap();

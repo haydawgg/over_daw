@@ -3,14 +3,14 @@
 use super::*;
 
 impl DawApp {
-    /// Keeps loop and tempo at their record-start values while a take is in
+    /// Keeps punch, loop, tempo and meter at their record-start values while a take is in
     /// progress or its asynchronous finalization is still placing the file.
     /// Engine commands are already pinned in `send_command`; this restores
     /// the model if any editor (ruler drag, Ctrl+L, tempo lane, …) changed
     /// it, so the take is never measured against a moved loop or a different
     /// tempo, and the UI shows what the engine plays.
     pub(crate) fn enforce_timing_lock(&mut self, ui_time: f64) {
-        if self.recording.session.is_none() && !self.recording.is_finalizing() {
+        if !self.recording.timing_locked() {
             self.recording.timing_lock = None;
             return;
         }
@@ -25,6 +25,7 @@ impl DawApp {
         let lock = lock.clone();
         let edited_tempo = self.project.tempo_map();
         self.project.transport.loop_region = lock.loop_region;
+        self.project.transport.punch_region = lock.punch_region;
         self.project.transport.bpm = lock.bpm;
         self.project.tempo_points = lock.tempo_points;
         self.project.transport.time_signature = lock.signature;
@@ -34,7 +35,7 @@ impl DawApp {
         self.sync_project_to_engine(false, Some(ui_time));
         self.update_dirty_state();
         self.set_status(
-            "Loop, tempo and meter are locked while recording",
+            "Punch, loop, tempo and meter are locked while recording",
             true,
             ui_time,
         );
@@ -56,27 +57,26 @@ impl DawApp {
             midi_host.drain_recorded_events(&mut hw_events);
         }
 
-        let engine_playing = self.latest_telemetry.is_some_and(|t| t.playing);
-        let playhead = self.transport.playhead_tick;
+        let crossed_loop = self.completed_take_loops().is_some_and(|wraps| wraps > 0);
         let mut finish_count_in = None;
         if let Some(session) = &mut self.recording.session {
             ctx.request_repaint_after(Duration::from_millis(16));
             if let RecordPhase::CountIn {
                 start_tick,
-                seen_stopped,
+                generation,
                 ..
-            } = &mut session.phase
+            } = session.phase
+                && self.latest_telemetry.is_some_and(|t| {
+                    t.applied_seek_generation >= generation
+                        && t.playing
+                        && t.count_in_beats_left == 0
+                })
             {
-                if !engine_playing {
-                    *seen_stopped = true;
-                    *start_tick = playhead;
-                } else if *seen_stopped {
-                    finish_count_in = Some(*start_tick);
-                }
+                finish_count_in = Some((start_tick, generation));
             }
         }
 
-        if let Some(start_tick) = finish_count_in
+        if let Some((start_tick, generation)) = finish_count_in
             && let Some(session) = &mut self.recording.session
         {
             let loop_len_ticks = {
@@ -96,6 +96,7 @@ impl DawApp {
                 session.phase = RecordPhase::PreRoll {
                     punch_in_tick,
                     punch_out_tick,
+                    generation,
                 };
                 self.set_status("Pre-roll…", false, ui_time);
             } else {
@@ -118,8 +119,12 @@ impl DawApp {
             && let RecordPhase::PreRoll {
                 punch_in_tick,
                 punch_out_tick,
+                generation,
             } = session.phase
-            && playhead >= punch_in_tick
+            && self
+                .latest_telemetry
+                .is_some_and(|t| t.playing && t.applied_seek_generation >= generation)
+            && (playhead >= punch_in_tick || crossed_loop)
         {
             let loop_len_ticks = {
                 let region = self.project.transport.loop_region;
@@ -142,7 +147,32 @@ impl DawApp {
             self.set_status(format!("Recording {source}…"), false, ui_time);
         }
         self.capture_audio_input();
+        self.stop_if_pending_audio_exceeds(super::MAX_PENDING_TAKE_BYTES, ui_time);
         self.process_recording_batch(&mut hw_events, ui_time);
+    }
+
+    /// Stops the recording, keeping its takes, once the audio not yet on
+    /// disk passes `limit` bytes across all of its takes.
+    pub(super) fn stop_if_pending_audio_exceeds(&mut self, limit: usize, ui_time: f64) {
+        let Some(session) = &self.recording.session else {
+            return;
+        };
+        let pending: usize = session
+            .audio
+            .iter()
+            .chain(session.extra_audio.iter().map(|(_, take)| take))
+            .map(|take| take.samples.len() * size_of::<f32>())
+            .sum();
+        if pending <= limit {
+            return;
+        }
+        self.finish_recording_as_edit(ui_time);
+        self.set_status(
+            "Recording stopped: the take couldn't be written to disk fast enough and \
+             filled the memory set aside for it. Everything recorded so far was kept.",
+            true,
+            ui_time,
+        );
     }
 
     /// Each port drains into its own run. Process in time order, including
@@ -158,8 +188,15 @@ impl DawApp {
             let connected = self.connected_midi_inputs();
             let tempo = self.project.tempo_map();
             for &(tagged, at_ns) in events.iter() {
-                if !self.handle_midi_learn(&tagged, ui_time) {
-                    self.apply_midi_mappings(&tagged, ui_time);
+                let consumed = if self.handle_midi_learn(&tagged, ui_time) {
+                    matches!(tagged.event, LiveMidiEvent::ControlChange { .. })
+                } else {
+                    self.apply_midi_mappings(&tagged, ui_time)
+                };
+                // Match the engine's learned-CC suppression for normal and
+                // retrospective capture. Unmapped channels still reach takes.
+                if consumed {
+                    continue;
                 }
                 let Some(RecordSession {
                     phase:
@@ -173,12 +210,18 @@ impl DawApp {
                     ..
                 }) = self.recording.session.as_ref()
                 else {
-                    self.retro.push(
-                        tagged.event,
-                        Some(tagged.channel),
-                        at_ns,
-                        self.retro_song_tick(),
-                    );
+                    if self.recording.session.is_none() {
+                        self.remember_played_midi(
+                            tagged.event,
+                            MidiSource::Hardware {
+                                port: tagged.port_index,
+                                channel: tagged.channel,
+                            },
+                            at_ns,
+                            &tempo,
+                            &connected,
+                        );
+                    }
                     continue;
                 };
                 if midi.is_empty() {
@@ -200,19 +243,7 @@ impl DawApp {
                     let Some(track) = self.project.track(take.track_id) else {
                         continue;
                     };
-                    let mask = crate::midi_input::in_port_mask(
-                        &connected,
-                        track.midi_input_port.as_deref(),
-                    );
-                    let zone = track.patch.mpe;
-                    if mask & bit != 0
-                        && (zone.members == 0
-                            || tagged.channel == zone.manager()
-                            || zone.member(tagged.channel))
-                        && track
-                            .midi_input_channel
-                            .is_none_or(|ch| ch == tagged.channel)
-                    {
+                    if accepts_midi_input(track, &connected, bit, tagged.channel) {
                         take.record(source, tagged.event, rel);
                     }
                 }

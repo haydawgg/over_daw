@@ -1,7 +1,7 @@
 use super::*;
 
 impl TimelineView {
-    /// Inline name field over a marker flag. Enter or clicking away keeps the name;
+    /// Inline name field over the section block. Enter or clicking away keeps the name;
     /// Escape cancels.
     pub(super) fn show_marker_rename(
         &mut self,
@@ -26,7 +26,7 @@ impl TimelineView {
             .show(ui.ctx(), |ui| {
                 ui.add(
                     egui::TextEdit::singleline(draft)
-                        .desired_width(rect.width().max(120.0))
+                        .desired_width(rect.width().clamp(120.0, 280.0))
                         .font(egui::TextStyle::Small)
                         .hint_text("Marker name"),
                 )
@@ -230,6 +230,7 @@ pub(super) fn clip_menu(
     playhead: u64,
     division: GridDivision,
     group: &[ClipRef],
+    recording: bool,
 ) -> Option<ClipAction> {
     let group_len = group.len();
     let ctx = ui.ctx().clone();
@@ -262,6 +263,7 @@ pub(super) fn clip_menu(
             Id::TranscribeClip,
             Id::TranscribeDrums,
             Id::SliceToDrumRack,
+            Id::StripSilence,
             Id::ConsolidateClip,
         ] {
             let hint = match id {
@@ -273,6 +275,7 @@ pub(super) fn clip_menu(
                     "Map up to 16 transients to pads, add a MIDI pattern and mute the original clip"
                 }
                 Id::ConsolidateClip => "Render selected audio on one track to a new clip",
+                Id::StripSilence => "Preview and remove the quiet gaps in this clip",
                 Id::TranscribeDrums => "Review detected drum hits before adding a MIDI track",
                 _ => "Review detected notes before adding a MIDI track",
             };
@@ -311,6 +314,25 @@ pub(super) fn clip_menu(
         .clicked()
     {
         action = Some(ClipAction::Duplicate);
+    }
+    let repeats = if recording {
+        Err(repeat::RECORDING)
+    } else {
+        repeat::Plan::loop_selection(project, group)
+    };
+    let repeat_label = match repeats {
+        Ok(count) => format!("Repeat to Loop End · {count}×"),
+        Err(_) => Id::RepeatToLoopEnd.menu_label().to_owned(),
+    };
+    let button = egui::Button::new(repeat_label).shortcut_text(Id::RepeatToLoopEnd.shortcut(&ctx));
+    let response = ui.add_enabled(repeats.is_ok(), button);
+    if let Err(reason) = repeats {
+        response.on_disabled_hover_text(reason);
+    } else if response
+        .on_hover_text("Repeat whole phrases without moving other clips. For a custom range, Ctrl/Cmd+Shift-drag right.")
+        .clicked()
+    {
+        action = Some(ClipAction::Repeat(repeat::Extent::LoopEnd));
     }
     if ui
         .add(

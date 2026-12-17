@@ -5,6 +5,7 @@ members = [
     "crates/daw-engine",
     "crates/daw-ui",
     "crates/daw-plugins",
+    "crates/daw-transcribe",
     "crates/overdaw-clap",
     "crates/daw-mcp",
 ]
@@ -12,6 +13,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
@@ -19,6 +21,7 @@ daw-core = { path = "crates/daw-core" }
 daw-engine = { path = "crates/daw-engine" }
 daw-mcp = { path = "crates/daw-mcp" }
 daw-plugins = { path = "crates/daw-plugins" }
+daw-transcribe = { path = "crates/daw-transcribe" }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 cpal = "0.18"
@@ -41,3 +44,13 @@ directories = "6.0.0"
 rustysynth = "1.3"
 sha2 = "0.10"
 ureq = { version = "2", default-features = false, features = ["tls"] }
+
+# Dependencies (DSP, decoders, egui) run optimized even in debug builds, so a
+# debug session plays audio without dropouts; workspace crates stay quick to
+# rebuild and easy to step through.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

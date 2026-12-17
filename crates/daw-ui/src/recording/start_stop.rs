@@ -38,6 +38,45 @@ impl DawApp {
             );
             return;
         }
+        let region = self.project.transport.loop_region;
+        let loop_len_ticks = if region.enabled && region.is_valid() {
+            region.length_ticks()
+        } else {
+            0
+        };
+        let punch_in_tick = if punch.punch_in {
+            punch.start_tick
+        } else {
+            self.transport.playhead_tick
+        };
+        let punch_out_tick =
+            (punch.punch_out && punch.end_tick > punch_in_tick).then_some(punch.end_tick);
+        let punch_seek = punch
+            .punch_in
+            .then(|| meter.shift_bars(punch_in_tick, -i64::from(self.recording.pre_roll_bars)));
+        let transport_start = punch_seek.unwrap_or(self.transport.playhead_tick);
+        // Reject unreachable punches before opening streams or journals.
+        // The loop end is exclusive for entering a take, inclusive for leaving it.
+        if loop_len_ticks > 0
+            && ((punch.punch_in && punch_in_tick >= region.end_tick)
+                || (punch.punch_out && punch.end_tick > region.end_tick))
+        {
+            self.set_status(
+                "Punch is outside the active loop. Move the punch or disable Loop.",
+                true,
+                ui_time,
+            );
+            return;
+        }
+        if punch.punch_out && !punch.punch_in && punch_out_tick.is_none() {
+            self.set_status(
+                "Move the playhead before Punch Out or disable Punch Out.",
+                true,
+                ui_time,
+            );
+            return;
+        }
+        self.stop_take_preview();
         let (midi, audio_tracks) = armed_inputs(&self.project, target_track);
         let mut takes = Vec::new();
         if !audio_tracks.is_empty() {
@@ -95,42 +134,31 @@ impl DawApp {
             .next()
             .map_or((target_track, None), |(id, take)| (id, Some(take)));
         let extra_audio = takes.collect();
-        let region = self.project.transport.loop_region;
-        let loop_len_ticks = if region.enabled && region.is_valid() {
-            region.length_ticks()
-        } else {
-            0
-        };
-        let punch_in_tick = if punch.punch_in {
-            punch.start_tick
-        } else {
-            self.transport.playhead_tick
-        };
-        let punch_out_tick =
-            (punch.punch_out && punch.end_tick > punch_in_tick).then_some(punch.end_tick);
-        let pre_roll_start =
-            meter.shift_bars(punch_in_tick, -i64::from(self.recording.pre_roll_bars));
-        let needs_pre_roll = punch.punch_in
-            && (pre_roll_start < punch_in_tick || self.transport.playhead_tick < punch_in_tick);
+        self.recording.wrap_origin = self
+            .audio
+            .engine
+            .as_ref()
+            .map(|engine| engine.telemetry.loop_wraps());
         self.recording.punch_out_tick = punch_out_tick;
         self.recording.pending_punch = Some((punch_in_tick, punch_out_tick));
-        let sig = meter.at(if needs_pre_roll {
-            pre_roll_start
-        } else {
-            self.transport.playhead_tick
-        });
+        let sig = meter.at(transport_start);
         let total_beats = u32::from(self.recording.count_in_bars) * u32::from(sig.numerator.max(1));
         self.recording.timing_lock = Some(TimingLock::of(&self.project));
         if total_beats > 0 {
             let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
-            if needs_pre_roll {
+            if let Some(tick) = punch_seek {
                 self.transport
-                    .issue_seek_tick(pre_roll_start, &mut self.project.transport, cmd_tx);
+                    .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
             }
-            let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
-            self.transport
-                .set_playing(&mut self.project.transport, false, cmd_tx);
-            self.send_command(Command::StartCountIn { beats: total_beats });
+            let generation = self.transport.begin_count_in(
+                &mut self
+                    .audio
+                    .engine
+                    .as_mut()
+                    .expect("engine checked at arm")
+                    .cmd_tx,
+                total_beats,
+            );
             self.recording.session = Some(RecordSession {
                 track_id,
                 audio,
@@ -139,12 +167,8 @@ impl DawApp {
                 phase: RecordPhase::CountIn {
                     started_at: ui_time,
                     total_beats,
-                    start_tick: if needs_pre_roll {
-                        pre_roll_start
-                    } else {
-                        self.transport.playhead_tick
-                    },
-                    seen_stopped: false,
+                    start_tick: transport_start,
+                    generation,
                 },
             });
             self.set_status(
@@ -152,13 +176,17 @@ impl DawApp {
                 false,
                 ui_time,
             );
-        } else if needs_pre_roll {
-            let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
-            self.transport
-                .issue_seek_tick(pre_roll_start, &mut self.project.transport, cmd_tx);
-            let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
-            self.transport
-                .set_playing(&mut self.project.transport, true, cmd_tx);
+        } else if let Some(tick) = punch_seek {
+            let generation = self.transport.begin_punch(
+                tick,
+                &mut self.project.transport,
+                &mut self
+                    .audio
+                    .engine
+                    .as_mut()
+                    .expect("engine checked at arm")
+                    .cmd_tx,
+            );
             self.recording.session = Some(RecordSession {
                 track_id,
                 audio,
@@ -167,9 +195,10 @@ impl DawApp {
                 phase: RecordPhase::PreRoll {
                     punch_in_tick,
                     punch_out_tick,
+                    generation,
                 },
             });
-            self.set_status("Pre-roll…", false, ui_time);
+            self.set_status("Waiting for Punch In…", false, ui_time);
         } else {
             let start_tick = self.transport.playhead_tick;
             let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
@@ -195,6 +224,7 @@ impl DawApp {
     }
 
     pub(crate) fn finish_recording(&mut self, ui_time: f64, commit: bool) -> bool {
+        self.poll_loop_wraps();
         let cum_rel_end = self.record_rel_tick(monotonic_ns());
         let reached_punch_out = self.reached_punch_out();
         let Some(session) = self.recording.session.take() else {
@@ -224,7 +254,12 @@ impl DawApp {
         else {
             self.recording.timing_lock = None;
             self.send_command(Command::CancelCountIn);
-            self.set_status("Cancelled count-in", false, ui_time);
+            let message = if matches!(phase, RecordPhase::CountIn { .. }) {
+                "Cancelled count-in"
+            } else {
+                "Cancelled before Punch In"
+            };
+            self.set_status(message, false, ui_time);
             return false;
         };
         if !commit {
@@ -243,6 +278,11 @@ impl DawApp {
             start_tick,
             loop_len_ticks,
             rel_end,
+            punch_in: self
+                .recording
+                .timing_lock
+                .as_ref()
+                .is_some_and(|lock| lock.punch_region.punch_in),
             punch_limit,
             overdub: self.recording.midi_overdub,
         };
@@ -331,6 +371,7 @@ impl DawApp {
             start_tick,
             loop_len_ticks,
             rel_end,
+            punch_in,
             punch_limit,
             overdub,
             ..
@@ -360,26 +401,51 @@ impl DawApp {
             return false;
         }
 
-        // Loop recording: partition cumulative ticks into passes and keep
-        // each as a take on a clip spanning exactly the loop region.
+        // A pass begun partway through the loop is shorter than a full
+        // cycle. Keep the existing linear/overdub behavior if all events
+        // fit before the first wrap (including a punch ending at the seam).
         let region = self.project.transport.loop_region;
-        if loop_len_ticks > 0
-            && region.enabled
-            && region.is_valid()
-            && region.start_tick == start_tick
-            && region.length_ticks() == loop_len_ticks
-        {
-            let loop_len = loop_len_ticks;
-            let max_cum_end = notes.iter().map(|n| n.end_tick()).max().unwrap_or(0).max(
+        let captured_end = notes
+            .iter()
+            .map(|note| note.end_tick())
+            .chain(
                 control_events
                     .iter()
-                    .map(|p| p.tick.saturating_add(1))
-                    .max()
-                    .unwrap_or(0),
-            );
+                    .map(|point| point.tick.saturating_add(1)),
+            )
+            .max()
+            .unwrap_or(0);
+        let loop_takes = loop_len_ticks > 0
+            && punch_limit.is_none_or(|limit| limit >= loop_len_ticks)
+            && region.enabled
+            && region.length_ticks() == loop_len_ticks
+            && (region.start_tick..region.end_tick).contains(&start_tick)
+            && (start_tick == region.start_tick || captured_end > region.end_tick - start_tick);
+
+        // Capture ticks are relative to Record, not to the clip. Restore
+        // the partial first pass's offset before splitting at loop edges.
+        let meter = self.project.signature_map();
+        let clip_start = if loop_takes {
+            region.start_tick
+        } else if punch_in {
+            start_tick
+        } else {
+            meter.floor(start_tick, daw_core::GridDivision::Bar)
+        };
+        let offset = start_tick - clip_start;
+        for note in &mut notes {
+            note.start_tick = note.start_tick.saturating_add(offset);
+        }
+        for point in &mut control_events {
+            point.tick = point.tick.saturating_add(offset);
+        }
+        let event_end = captured_end.saturating_add(offset);
+
+        if loop_takes {
+            let loop_len = loop_len_ticks;
             // The active take is the last pass with content; stopping just
             // after a wrap must not select the new empty pass.
-            let pass_count = (max_cum_end.div_ceil(loop_len)).max(1) as usize;
+            let pass_count = (event_end.div_ceil(loop_len)).max(1) as usize;
             let active_pass = pass_count - 1;
             let note_total = notes.len();
             let Some(clip_id) =
@@ -396,14 +462,16 @@ impl DawApp {
             let mut takes = Vec::new();
             for pass in 0..pass_count {
                 let base = pass as u64 * loop_len;
+                let pass_end = base.saturating_add(loop_len);
                 let mut take_notes = Vec::new();
                 for note in &notes {
-                    if note.start_tick < base || note.start_tick >= base + loop_len {
+                    // A sustained note belongs to each pass it intersects.
+                    // Keep both sides of the seam as independently playable notes.
+                    if note.end_tick() <= base || note.start_tick >= pass_end {
                         continue;
                     }
-                    let local_start = note.start_tick - base;
-                    let local_end =
-                        (note.end_tick().min(base + loop_len) - base).max(local_start + 1);
+                    let local_start = note.start_tick.saturating_sub(base);
+                    let local_end = note.end_tick().min(pass_end) - base;
                     let id = if pass == active_pass {
                         match self.project.add_note_with_channel(
                             track_id,
@@ -431,7 +499,7 @@ impl DawApp {
                 }
                 let mut take_controls = Vec::new();
                 for point in &control_events {
-                    if point.tick < base || point.tick >= base + loop_len {
+                    if point.tick < base || point.tick >= pass_end {
                         continue;
                     }
                     let local = point.tick - base;
@@ -479,28 +547,23 @@ impl DawApp {
             return true;
         }
 
-        let meter = self.project.signature_map();
-        let clip_start = meter.floor(start_tick, daw_core::GridDivision::Bar);
-        let offset = start_tick - clip_start;
-        let mut max_note_end = rel_end.saturating_add(offset);
-        for note in &mut notes {
-            note.start_tick = note.start_tick.saturating_add(offset);
-            max_note_end = max_note_end.max(note.end_tick());
-        }
-        for point in &mut control_events {
-            point.tick = point.tick.saturating_add(offset);
-            max_note_end = max_note_end.max(point.tick.saturating_add(1));
-        }
-        let last_tick = clip_start.saturating_add(max_note_end.saturating_sub(1));
-        let clip_len = meter
-            .next(last_tick, daw_core::GridDivision::Bar)
-            .saturating_sub(clip_start);
+        let max_note_end = event_end.max(rel_end.saturating_add(offset));
+        // A punch is an explicit edit window. Keep a newly recorded MIDI
+        // clip inside it, rather than rounding out to unrelated adjacent bars.
+        let clip_len = if punch_in || punch_limit.is_some() {
+            max_note_end.max(1)
+        } else {
+            let last_tick = clip_start.saturating_add(max_note_end.saturating_sub(1));
+            meter
+                .next(last_tick, daw_core::GridDivision::Bar)
+                .saturating_sub(clip_start)
+        };
         let note_count = notes.len();
         // Overdub: merge into the existing clip overlapping the take window
         // (committed at take end) instead of creating an overlapping duplicate.
         if overdub {
             let take_end = clip_start.saturating_add(clip_len);
-            // The bar-rounded take may overlap a clip that starts after
+            // The take window may overlap a clip that starts after
             // some of the performance. Keep the whole take in a new clip
             // when merging would lose a leading note or controller.
             let first_event = notes
@@ -510,6 +573,7 @@ impl DawApp {
                 .min()
                 .unwrap_or(0);
             let first_tick = clip_start.saturating_add(first_event);
+            let event_end_tick = clip_start.saturating_add(event_end);
             let existing = self.project.track(track_id).and_then(|track| {
                 track
                     .clips
@@ -518,6 +582,12 @@ impl DawApp {
                         clip.start_tick <= first_tick
                             && clip.start_tick < take_end
                             && clip.start_tick.saturating_add(clip.length_ticks) > clip_start
+                            // Later repetitions are playback copies. Keep the
+                            // whole take linear rather than hiding notes or
+                            // controllers beyond the editable source cycle.
+                            && (!clip.looped
+                                || event_end_tick
+                                    <= clip.start_tick.saturating_add(clip.loop_cycle_ticks()))
                     })
                     .min_by_key(|clip| clip.start_tick)
                     .map(|clip| {

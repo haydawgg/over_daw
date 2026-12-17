@@ -54,13 +54,8 @@ impl Keymap {
     }
 
     pub fn reference_label(&self, id: Id) -> &'static str {
-        let shared = !self.keys(Id::Rename).is_empty()
-            && self.keys(Id::Rename) == self.keys(Id::WorkspaceArrange);
-        match id {
-            Id::Rename if shared => "Rename clip or track (timeline focused)",
-            Id::WorkspaceArrange if shared => "Arrange workspace (outside timeline)",
-            _ => id.spec().label,
-        }
+        // No two default commands share a key, so every row reads as its label.
+        id.spec().label
     }
 
     pub fn matches(&self, id: Id, key: Key, modifiers: Modifiers) -> bool {
@@ -107,12 +102,6 @@ impl Keymap {
         for &id in Id::ALL {
             for &key in map.keys(id) {
                 if let Some(other) = seen.insert(key, id) {
-                    if (other, id) == (Id::WorkspaceArrange, Id::Rename)
-                        && key.logical_key == Key::F2
-                        && key.modifiers.is_none()
-                    {
-                        continue;
-                    }
                     return Err(format!(
                         "{} and {} share the same shortcut.",
                         other.spec().label,
@@ -194,7 +183,20 @@ fn decode(value: &str) -> Result<Shortcut, String> {
 }
 
 impl Editor {
-    pub fn new(preferences: Preferences) -> Self {
+    pub fn new(mut preferences: Preferences) -> Self {
+        // An older preset can already assign Cmd/Ctrl+G. Don't let a new
+        // default invalidate the entire keymap (or steal that assignment).
+        for bindings in
+            std::iter::once(&mut preferences.current).chain(preferences.presets.values_mut())
+        {
+            if !bindings.contains_key(Id::GoToBar.code())
+                && bindings.values().flatten().any(|key| {
+                    decode(key).is_ok_and(|chord| Id::GoToBar.spec().keys.contains(&chord))
+                })
+            {
+                bindings.insert(Id::GoToBar.code().into(), None);
+            }
+        }
         let map = Keymap::parse(&preferences.current);
         let mut editor = Self {
             preferences,
@@ -212,6 +214,9 @@ impl Editor {
     }
 
     pub fn install(&self, ctx: &Context) {
+        // Quit is rebindable. Do not let egui also close the window on
+        // its built-in Cmd/Ctrl+Q after the app has routed this pass.
+        ctx.options_mut(|o| o.quit_shortcuts.clear());
         ctx.data_mut(|d| d.insert_temp(slot(), self.map.clone()));
     }
 
@@ -508,7 +513,7 @@ impl Editor {
                 .map
                 .keys(id)
                 .iter()
-                .map(|k| ctx.format_shortcut(k))
+                .map(|k| display(&ctx, k))
                 .collect::<Vec<_>>()
                 .join(" / ");
             let group = match id.spec().group {
@@ -651,6 +656,20 @@ impl DawApp {
     }
 }
 
+/// Shortcut text for menus, tooltips and the palette. Like
+/// [`egui::Context::format_shortcut`], but punctuation keys read as the
+/// character itself ("Ctrl+/") instead of egui's key name ("Ctrl+Slash").
+pub(crate) fn display(ctx: &egui::Context, shortcut: &egui::KeyboardShortcut) -> String {
+    let text = ctx.format_shortcut(shortcut);
+    let name = shortcut.logical_key.name();
+    let symbol = shortcut.logical_key.symbol_or_name();
+    let punctuation = symbol.len() == 1 && symbol.bytes().all(|b| b.is_ascii_punctuation());
+    match text.strip_suffix(name) {
+        Some(prefix) if punctuation && name != symbol => format!("{prefix}{symbol}"),
+        _ => text,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -661,30 +680,28 @@ mod tests {
     }
 
     #[test]
-    fn reference_explains_shared_focus_only_until_remapped() {
-        let mut editor = Editor::default();
-        assert!(
-            editor
-                .map
-                .reference_label(Id::Rename)
-                .contains("timeline focused")
-        );
-        assert!(
-            editor
-                .map
-                .reference_label(Id::WorkspaceArrange)
-                .contains("outside timeline")
-        );
-        assign(&mut editor, Id::Rename, "F7");
-        for id in [Id::Rename, Id::WorkspaceArrange] {
-            assert_eq!(editor.map.reference_label(id), id.spec().label);
-        }
+    fn go_to_bar_preserves_legacy_custom_bindings_and_presets() {
+        let mut legacy = Preferences::default();
+        legacy
+            .current
+            .insert(Id::Capture.code().into(), Some("cmd+G".into()));
+        legacy
+            .current
+            .insert(Id::Mixer.code().into(), Some("F7".into()));
+        legacy.presets.insert("Live".into(), legacy.current.clone());
+        let mut editor = Editor::new(legacy);
+        assert!(editor.map.matches(Id::Capture, Key::G, Modifiers::COMMAND));
+        assert!(editor.map.matches(Id::Mixer, Key::F7, Modifiers::NONE));
+        assert!(editor.map.keys(Id::GoToBar).is_empty());
+        editor.load("Live").unwrap();
+        assert!(editor.map.matches(Id::Capture, Key::G, Modifiers::COMMAND));
+        assert!(editor.change(Id::GoToBar, Change::Reset).is_err());
     }
 
     #[test]
     fn conflicts_are_atomic_and_include_secondary_bindings() {
         let mut editor = Editor::default();
-        assign(&mut editor, Id::Stop, "F7");
+        assign(&mut editor, Id::Capture, "F7");
         for key in [
             "cmd+S",
             "cmd+Y",
@@ -696,16 +713,18 @@ mod tests {
             "cmd+Equals",
         ] {
             assert!(
-                editor.change(Id::Stop, Change::Assign(key.into())).is_err(),
+                editor
+                    .change(Id::Capture, Change::Assign(key.into()))
+                    .is_err(),
                 "{key}"
             );
-            assert!(editor.map.matches(Id::Stop, Key::F7, Modifiers::NONE));
+            assert!(editor.map.matches(Id::Capture, Key::F7, Modifiers::NONE));
         }
         editor.change(Id::Delete, Change::Clear).unwrap();
         assert!(editor.map.keys(Id::Delete).is_empty());
-        assign(&mut editor, Id::Stop, "Backspace");
+        assign(&mut editor, Id::Capture, "Backspace");
         assert!(editor.change(Id::Delete, Change::Reset).is_err());
-        editor.change(Id::Stop, Change::Clear).unwrap();
+        editor.change(Id::Capture, Change::Clear).unwrap();
         editor.change(Id::Delete, Change::Reset).unwrap();
         assert_eq!(editor.map.keys(Id::Delete).len(), 2);
         assert!(editor.preferences.current.is_empty());
@@ -714,9 +733,9 @@ mod tests {
     #[test]
     fn named_presets_survive_settings_round_trip_and_keep_independent_copies() {
         let mut editor = Editor::default();
-        assign(&mut editor, Id::Stop, "cmd+shift+F7");
+        assign(&mut editor, Id::Capture, "cmd+shift+F7");
         editor.save_as("Studio").unwrap();
-        assign(&mut editor, Id::Stop, "F9");
+        assign(&mut editor, Id::Capture, "F9");
         assert!(editor.save_as(" studio ").is_err());
         editor.save_as("Stage").unwrap();
         let saved = crate::app_settings::AppSettings {
@@ -727,14 +746,14 @@ mod tests {
         let restored: crate::app_settings::AppSettings = serde_json::from_str(&json).unwrap();
         let mut editor = Editor::new(restored.shortcuts);
         assert_eq!(editor.preset_name(), "Stage");
-        assert!(editor.map.matches(Id::Stop, Key::F9, Modifiers::NONE));
+        assert!(editor.map.matches(Id::Capture, Key::F9, Modifiers::NONE));
         editor.load("Studio").unwrap();
         assert!(editor.map.matches(
-            Id::Stop,
+            Id::Capture,
             Key::F7,
             Modifiers::COMMAND | Modifiers::SHIFT | Modifiers::CTRL
         ));
-        assert!(!editor.map.matches(Id::Stop, Key::F7, Modifiers::COMMAND));
+        assert!(!editor.map.matches(Id::Capture, Key::F7, Modifiers::COMMAND));
     }
 
     fn input(key: Key, modifiers: Modifiers) -> egui::RawInput {
@@ -765,10 +784,76 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_layout_menu_and_tooltip_bindings_match_key_events() {
+        for os in [
+            egui::os::OperatingSystem::Windows,
+            egui::os::OperatingSystem::Mac,
+        ] {
+            let ctx = Context::default();
+            ctx.set_os(os);
+            let editor = Editor::default();
+            editor.install(&ctx);
+            for &id in Id::ALL {
+                let keys = editor.map.keys(id);
+                let label = id.spec().label;
+                if keys.is_empty() {
+                    assert!(id.shortcut(&ctx).is_empty());
+                    assert_eq!(id.hint(&ctx, label), label);
+                    continue;
+                }
+                let primary = display(&ctx, &keys[0]);
+                assert_eq!(id.shortcut(&ctx), primary);
+                assert_eq!(id.hint(&ctx, label), format!("{label} ({primary})"));
+                for shortcut in keys {
+                    let mut mods = shortcut.modifiers;
+                    if mods.command {
+                        mods.mac_cmd = os == egui::os::OperatingSystem::Mac;
+                        mods.ctrl = !mods.mac_cmd;
+                    }
+                    let key = shortcut.logical_key;
+                    let mut output = ctx.run_ui(input(key, mods), |_| {
+                        let matches: Vec<_> = Id::ALL
+                            .iter()
+                            .copied()
+                            .filter(|&other| editor.map.matches(other, key, mods))
+                            .collect();
+                        assert_eq!(matches, [id], "{os:?} {label}");
+                        assert!(id.consume(&ctx), "{os:?} {label}");
+                        assert!(!id.consume(&ctx), "{os:?} {label}");
+                    });
+                    output.textures_delta.clear();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keyboard_layout_remapped_quit_follows_the_menu_not_eguis_default() {
+        let ctx = Context::default();
+        ctx.set_os(egui::os::OperatingSystem::Windows);
+        let mut app = DawApp::new();
+        assign(&mut app.shortcuts, Id::Quit, "alt+F8");
+        app.shortcuts.install(&ctx);
+        let mut closes = |key, mods| {
+            let mut output = ctx.run_ui(input(key, mods), |ui| {
+                app.handle_keyboard_input(ui.ctx(), 0.)
+            });
+            output.textures_delta.clear();
+            output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::Close))
+        };
+        assert_eq!(Id::Quit.shortcut(&ctx), "Alt+F8");
+        assert!(closes(Key::F8, Modifiers::ALT));
+        assert!(!closes(Key::Q, Modifiers::COMMAND));
+    }
+
+    #[test]
     fn recording_rejects_conflicts_and_escape_cancels_without_dispatch() {
         let ctx = Context::default();
         let mut editor = Editor {
-            recording: Some(Id::Stop),
+            recording: Some(Id::Capture),
             ..Default::default()
         };
         let record = |editor: &mut Editor, key, m| {
@@ -780,13 +865,13 @@ mod tests {
             .clear();
         };
         record(&mut editor, Key::S, Modifiers::COMMAND | Modifiers::CTRL);
-        assert!(editor.message.as_ref().unwrap().contains("Save project"));
+        assert!(editor.message.as_ref().unwrap().contains("Save Project"));
         record(&mut editor, Key::Escape, Modifiers::NONE);
         assert!(editor.recording.is_none());
-        assert!(editor.map.keys(Id::Stop).is_empty());
-        editor.recording = Some(Id::Stop);
+        assert!(editor.map.keys(Id::Capture).is_empty());
+        editor.recording = Some(Id::Capture);
         record(&mut editor, Key::F7, Modifiers::COMMAND | Modifiers::CTRL);
-        assert!(editor.map.matches(Id::Stop, Key::F7, Modifiers::COMMAND));
+        assert!(editor.map.matches(Id::Capture, Key::F7, Modifiers::COMMAND));
     }
 
     #[test]

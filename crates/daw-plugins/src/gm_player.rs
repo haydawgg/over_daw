@@ -396,6 +396,22 @@ fn load_soundfont_cached(path: &Path) -> Result<Arc<SoundFont>, SoundFontLoadErr
     {
         return Ok(existing);
     }
+    let sf = read_soundfont(path)?;
+    if let Ok(mut guard) = cache.lock() {
+        remember_weak(&mut guard, key, &sf);
+    }
+    Ok(sf)
+}
+
+/// Validate the selected file itself, not a previously cached instance
+/// at the same path. Called from setup or offline preflight, never render.
+pub fn validate_soundfont(path: &Path) -> Result<(), &'static str> {
+    read_soundfont(path)
+        .map(drop)
+        .map_err(SoundFontLoadError::message)
+}
+
+fn read_soundfont(path: &Path) -> Result<Arc<SoundFont>, SoundFontLoadError> {
     let metadata = std::fs::metadata(path).map_err(|_| SoundFontLoadError::Unreadable)?;
     if metadata.len() > MAX_SOUNDFONT_BYTES {
         return Err(SoundFontLoadError::TooLarge);
@@ -411,9 +427,6 @@ fn load_soundfont_cached(path: &Path) -> Result<Arc<SoundFont>, SoundFontLoadErr
         .map_err(|_| SoundFontLoadError::Unreadable)?;
     let mut reader = BufReader::new(file);
     let sf = Arc::new(SoundFont::new(&mut reader).map_err(|_| SoundFontLoadError::Parse)?);
-    if let Ok(mut guard) = cache.lock() {
-        remember_weak(&mut guard, key, &sf);
-    }
     Ok(sf)
 }
 
@@ -422,6 +435,9 @@ pub struct GmPlayer {
     synth: Option<Synthesizer>,
     last_program: i32,
     last_bank: i32,
+    /// RustySynth applies CC0 immediately; MIDI Bank Select is pending
+    /// until the next Program Change. The SoundFont bank is the coarse byte.
+    pending_bank_msb: i32,
     last_drum_mode: bool,
     last_reverb_cc: i32,
     last_chorus_cc: i32,
@@ -454,8 +470,10 @@ impl GmPlayer {
         let chorus_cc = (params[CHORUS].clamp(0.0, 1.0) * 127.0).round() as i32;
 
         if drum_mode != self.last_drum_mode {
-            synth.note_off_all(true);
+            synth.reset();
+            self.active_ids.fill(0);
             self.last_drum_mode = drum_mode;
+            self.pending_bank_msb = 0;
             self.last_program = -1;
             self.last_bank = -1;
             self.last_reverb_cc = -1;
@@ -467,9 +485,10 @@ impl GmPlayer {
             0
         };
         if bank != self.last_bank && !drum_mode {
+            // The host's Bank control still updates the instrument immediately.
             synth.process_midi_message(ch, 0xB0, 0, bank);
-            synth.process_midi_message(ch, 0xB0, 32, 0);
             self.last_bank = bank;
+            self.pending_bank_msb = bank;
             self.last_program = -1;
         }
         if program != self.last_program {
@@ -504,6 +523,7 @@ impl Kernel for GmPlayer {
             synth: None,
             last_program: -1,
             last_bank: -1,
+            pending_bank_msb: 0,
             last_drum_mode: false,
             last_reverb_cc: -1,
             last_chorus_cc: -1,
@@ -515,11 +535,13 @@ impl Kernel for GmPlayer {
 
     fn reset(&mut self) {
         if let Some(synth) = &mut self.synth {
-            synth.note_off_all(true);
-            synth.reset_all_controllers();
+            // Clear buffered audio, pedals, bend, bank, volume and pan. The
+            // cached parameter values below must be resynced on the next span.
+            synth.reset();
         }
         self.last_program = -1;
         self.last_bank = -1;
+        self.pending_bank_msb = 0;
         self.last_reverb_cc = -1;
         self.last_chorus_cc = -1;
         self.active_ids.fill(0);
@@ -528,23 +550,15 @@ impl Kernel for GmPlayer {
     }
 
     fn load_extra(&mut self, data: &[u8]) {
-        // A manually inserted GM Player (or a project whose stored path
-        // moved/corrupted) must not stay silent: fall back to any
-        // discovered SoundFont before giving up, but validate every
-        // candidate (size and SoundFont2 magic) first.
-        let stored = parse_soundfont_path(data)
-            .filter(|stored| Path::new(stored).is_file())
-            .map(PathBuf::from);
-        let discovered = find_available_soundfont();
-        let candidates = stored.into_iter().chain(
-            discovered
-                .into_iter()
-                .filter(|candidate| candidate.is_file()),
-        );
+        // Auto-discovery is for an unconfigured player only. Never
+        // substitute another bank when the project explicitly selected one.
+        let candidates = parse_soundfont_path(data)
+            .map(PathBuf::from)
+            .or_else(find_available_soundfont);
         let sr = (self.sample_rate.round() as i32).clamp(16_000, 192_000);
         let settings = SynthesizerSettings::new(sr);
         let mut last_error = SoundFontLoadError::Unreadable;
-        for path in candidates {
+        for path in candidates.into_iter() {
             let sf = match load_soundfont_cached(&path) {
                 Ok(sf) => sf,
                 Err(err) => {
@@ -557,6 +571,7 @@ impl Kernel for GmPlayer {
                 continue;
             };
             self.synth = Some(synth);
+            self.pending_bank_msb = 0;
             self.load_error = None;
             self.last_program = -1;
             self.last_bank = -1;
@@ -617,15 +632,25 @@ impl Kernel for GmPlayer {
     }
 
     fn control_change(&mut self, cc: u8, value: u8) {
+        if cc == 0 {
+            self.pending_bank_msb = i32::from(value.min(127));
+            return;
+        }
+        // RustySynth's SF2 bank mapping has no LSB. The sequencer still
+        // forwards both standard bank selectors to MIDI-capable receivers.
         let ch = self.channel();
         if let Some(synth) = &mut self.synth {
             synth.process_midi_message(ch, 0xB0, i32::from(cc.min(127)), i32::from(value.min(127)));
         }
     }
 
-    fn choke(&mut self) {
+    fn program_change(&mut self, program: u8) {
+        let ch = self.channel();
         if let Some(synth) = &mut self.synth {
-            synth.note_off_all(true);
+            // The parameter cache tracks host automation, not MIDI. A
+            // subsequent render must not immediately undo this patch.
+            synth.process_midi_message(ch, 0xb0, 0, self.pending_bank_msb);
+            synth.process_midi_message(ch, 0xc0, i32::from(program.min(127)), 0);
         }
     }
 
@@ -639,7 +664,9 @@ impl Kernel for GmPlayer {
     }
 
     fn tail_frames(&self, _params: &[f32]) -> u32 {
-        (2.0 * self.sample_rate).round() as u32
+        // SoundFont release envelopes plus rustysynth's reverb/chorus can
+        // exceed two seconds on pads and slow-attack patches.
+        (4.0 * self.sample_rate).round() as u32
     }
 
     fn render(&mut self, params: &[f32], left: &mut [f32], right: &mut [f32]) {
@@ -768,6 +795,37 @@ mod tests {
             SoundFontLoadError::Parse
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn gm_choke_clears_pending_ids_and_controller_state_before_retrigger() {
+        let mut player = GmPlayer::new(48_000.0, 256);
+        player.load_extra(&[]);
+        let params = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        player.sync_params(&params);
+        player.note_on_with_id(60, 0.9, Some(1));
+        player.control_change(64, 127);
+        player.control_change(7, 0);
+        player.pitch_bend(1.0);
+        assert_no_alloc(|| player.choke());
+        assert_eq!(player.active_ids[60], 0);
+        player.sync_params(&params);
+        player.note_on_with_id(60, 0.9, Some(2));
+        if player.synth.is_some() {
+            let mut l = [0.0; 256];
+            let mut r = [0.0; 256];
+            let mut peak = 0.0_f32;
+            for _ in 0..16 {
+                player.render(&params, &mut l, &mut r);
+                peak = l.iter().chain(&r).fold(peak, |p, s| p.max(s.abs()));
+            }
+            assert!(
+                peak > 0.0001,
+                "old channel volume must not mute the new voice"
+            );
+        }
+        player.note_off_with_id(60, Some(2));
+        assert_eq!(player.active_ids[60], 0);
     }
 
     #[test]

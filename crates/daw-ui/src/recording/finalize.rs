@@ -2,6 +2,31 @@
 
 use super::*;
 
+impl RecordingState {
+    /// The saved snapshot, not the potentially newer live project, determines
+    /// which recording transactions are now safe to complete.
+    pub(crate) fn release_saved_journals(&mut self, saved: &Project) {
+        if self.awaiting_save.is_empty() {
+            return;
+        }
+        let referenced: std::collections::HashSet<_> = saved
+            .tracks
+            .iter()
+            .flat_map(|track| track.all_media_paths().map(Path::new))
+            .collect();
+        for (_, journal) in self
+            .awaiting_save
+            .extract_if(.., |(path, _)| referenced.contains(path.as_path()))
+        {
+            let manifest = manifest_path_for(&journal.path);
+            // Leave the association with persisted media available until its
+            // redundant journal parts have been retired, not the other way around.
+            journal.remove();
+            let _ = std::fs::remove_file(manifest);
+        }
+    }
+}
+
 impl DawApp {
     /// Drains the residual input ring buffer (frames arrived since the
     /// last capture poll) exactly once, demuxing it into the primary take
@@ -22,8 +47,9 @@ impl DawApp {
         // as normal capture, even for a take shorter than a screen refresh.
         let now_ns = monotonic_ns();
         let tempo = self.project.tempo_map();
+        let capture_clock = self.capture_clock(&tempo);
         let elapsed_frames = |sample_rate: u32| {
-            if let Some(clock) = self.latest_telemetry.as_ref().filter(|t| t.playing) {
+            if let Some(clock) = &capture_clock {
                 capture_elapsed_frames(clock, now_ns, &tempo, start_tick, sample_rate)
             } else {
                 tempo
@@ -136,15 +162,31 @@ impl DawApp {
     ) {
         self.recording.finalization = None;
         let save = self.recording.save_after_finalization.take();
+        let save_as = self.recording.save_as_after_finalization.take();
         match result {
             Some(results) if generation == self.doc.generation => {
                 self.land_finalized_recordings(results, midi, ui_time);
-                if let Some(before_action) = save {
+                if save.is_some() || save_as.is_some() {
                     if self.recording.unsaved_takes.is_empty() {
                         self.finish_auto_write(ui_time);
-                        self.save_project_or_pick(before_action, ui_time);
+                        match (save_as, save) {
+                            (Some((path, overwrite, before_action)), _) => {
+                                self.finish_save(path, overwrite, before_action, ui_time);
+                            }
+                            (None, Some(before_action)) => {
+                                self.save_project_or_pick(before_action, ui_time);
+                            }
+                            (None, None) => {}
+                        }
                     } else {
                         self.files.pending_action = None;
+                        if save_as.is_some() {
+                            self.set_status(
+                                "Not saved: a recording couldn't be saved — Retry or Save Take As… first",
+                                true,
+                                ui_time,
+                            );
+                        }
                     }
                 }
             }
@@ -213,7 +255,7 @@ impl DawApp {
         let mut landed = !midi.tracks.is_empty() && self.land_midi(midi, ui_time);
         // Landed takes keep their journal + manifest until the project
         // edit is persisted in a recovery snapshot (see below).
-        let mut landed_takes: Vec<UnsavedTake> = Vec::new();
+        let mut landed_takes = Vec::new();
         for FinalizedTake {
             mut take,
             media,
@@ -224,6 +266,7 @@ impl DawApp {
                 warning = Some(message);
             }
             if let Some(media) = media {
+                let published = media.path.clone();
                 match self.place_audio_take(
                     take.track_id,
                     take.start_tick,
@@ -238,7 +281,7 @@ impl DawApp {
                 ) {
                     Ok(()) => {
                         landed = true;
-                        landed_takes.push(take);
+                        landed_takes.push((published, take));
                         continue;
                     }
                     Err(TakeCommitError::Orphan(path)) => {
@@ -259,15 +302,17 @@ impl DawApp {
             // Persist before releasing the journal/manifests: a crash from
             // here on recovers placement from the snapshot instead of
             // stranding the published WAV. If the snapshot could not be
-            // written, dropping the takes without discarding leaves both
-            // journal and manifest for startup reconciliation.
+            // written, keep the journal leased until a matching save lands
+            // or the session exits and startup recovery can reconcile it.
             // Only the synchronous write's own confirmation counts: a
             // snapshot file left by an older state must not release these
             // manifests before the landed placement is durable.
             let persisted = self.write_recovery_now(ui_time);
-            for take in landed_takes {
+            for (published, mut take) in landed_takes {
                 if persisted {
                     take.discard();
+                } else if let Some(journal) = take.recovery.take() {
+                    self.recording.awaiting_save.push((published, journal));
                 }
             }
         }

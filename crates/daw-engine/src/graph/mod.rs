@@ -38,6 +38,7 @@ mod live_midi;
 mod mixer;
 mod modulation;
 mod output_test;
+mod plan_cache;
 mod render;
 pub use clip_render::*;
 #[cfg(test)]
@@ -155,6 +156,65 @@ struct ModRuntime {
     env: f32,
 }
 
+/// What one source sent to a track's hardware output, by actual channel
+/// and post-NoteFX pitch. A seek retires only the sequencer's state; an
+/// output change retires both sources without cutting internal voices.
+#[derive(Clone, Copy, Default)]
+struct HardwareMidiState {
+    notes: [u128; 16],
+    damper: u16,
+    bent: u16,
+}
+
+impl HardwareMidiState {
+    /// A held live key or pedal may have started on a previous route.
+    /// Its eventual release must not cut a note on the new instrument.
+    fn unmatched_release(&self, [status, data1, data2]: [u8; 3]) -> bool {
+        let channel = usize::from(status & 0x0F);
+        match status & 0xF0 {
+            0x80 => self.notes[channel] & (1_u128 << data1) == 0,
+            0xB0 if data1 == 64 && data2 < 64 => self.damper & (1 << channel) == 0,
+            _ => false,
+        }
+    }
+
+    fn record(&mut self, [status, data1, data2]: [u8; 3]) {
+        let channel = usize::from(status & 0x0F);
+        let bit = 1_u16 << channel;
+        let key = 1_u128 << (data1 & 0x7F);
+        match status & 0xF0 {
+            0x90 if data2 > 0 => self.notes[channel] |= key,
+            0x80 | 0x90 => self.notes[channel] &= !key,
+            0xB0 if data1 == 64 && data2 >= 64 => self.damper |= bit,
+            0xB0 if data1 == 64 => self.damper &= !bit,
+            0xB0 if data1 == 123 => self.notes[channel] = 0,
+            // Centre is 0x2000: LSB 0, MSB 0x40.
+            0xE0 if data1 == 0 && data2 == 0x40 => self.bent &= !bit,
+            0xE0 => self.bent |= bit,
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct HardwareSequenced {
+    sent: HardwareMidiState,
+    /// Subset of notes with a direct (pre-NoteFX) sequence identity.
+    direct: [u128; 16],
+}
+
+impl HardwareSequenced {
+    fn record(&mut self, bytes: [u8; 3]) {
+        self.sent.record(bytes);
+        let channel = usize::from(bytes[0] & 0x0F);
+        match bytes[0] & 0xF0 {
+            0x80 | 0x90 => self.direct[channel] &= !(1_u128 << bytes[1]),
+            0xB0 if bytes[1] == 123 => self.direct[channel] = 0,
+            _ => {}
+        }
+    }
+}
+
 struct TrackChannel {
     in_use: bool,
     track_id: u64,
@@ -251,6 +311,11 @@ struct TrackChannel {
     /// Hardware MIDI output port and channel (`None` = no output).
     midi_out_port: Option<u8>,
     midi_out_channel: u8,
+    hardware_live: HardwareMidiState,
+    hardware_sequenced: HardwareSequenced,
+    /// Original sequence ID for each direct hardware key. Allocated once
+    /// off the audio thread; only keys set in `direct` have a valid entry.
+    hardware_note_ids: Box<[[u64; 128]]>,
     /// Post-fader (or pre-fader) sends `(return_id, target level, pre_fader)`; id 0 is unused.
     sends: [(u64, f32, bool); MAX_RETURNS],
     send_current: [f32; MAX_RETURNS],
@@ -366,6 +431,8 @@ struct TrackMixer {
     /// consumer sidechaining from a group/return hears that sub-slice's
     /// tap, stale by exactly this many frames (see `path_latencies`).
     last_render_frames: usize,
+    /// Routing plan (path latencies, render order) cached for one callback.
+    plan: plan_cache::PlanCache,
     /// One re-timing line per master insert. A master sidechain tap is
     /// captured at the source's output time; these lines delay it to the
     /// insert's input (master arrival plus every earlier master insert's
@@ -540,6 +607,10 @@ pub struct AudioEngine {
     output_test: Option<output_test::OutputTestTone>,
     /// Plug-in node swaps applied per callback (see `drain_clap_commands`).
     clap_swaps_per_callback: usize,
+    /// Total CLAP commands, core commands and MIDI events processed per call.
+    clap_commands_per_callback: usize,
+    command_budget: usize,
+    midi_event_budget: usize,
     gain_smooth_coeff: f32,
     scratch_left: Vec<f32>,
     scratch_right: Vec<f32>,

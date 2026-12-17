@@ -46,6 +46,11 @@ pub(crate) struct SampleBrowser {
     pub(crate) drop_candidate: Option<PathBuf>,
     /// Starred files (persisted in `AppSettings::favorite_samples`).
     pub(crate) favorites: Vec<PathBuf>,
+    /// Starred plug-in ids (persisted in `AppSettings::favorite_plugins`).
+    pub(crate) favorite_plugins: Vec<String>,
+    /// Plug-in ids loaded from the browser, newest first (persisted in
+    /// `AppSettings::recent_plugins`).
+    pub(crate) recent_plugins: Vec<String>,
     pub(crate) show_favorites_only: bool,
     /// A file row is being dragged right now (drives the timeline's
     /// drop-target highlight while the drag is in flight).
@@ -75,6 +80,8 @@ impl Default for SampleBrowser {
             preview_pending: None,
             drop_candidate: None,
             favorites: Vec::new(),
+            favorite_plugins: Vec::new(),
+            recent_plugins: Vec::new(),
             show_favorites_only: false,
             dragging: false,
             has_focus: false,
@@ -138,6 +145,31 @@ impl SampleBrowser {
         }
     }
 
+    /// Restores the plug-in favorites and recents saved in app settings.
+    pub(crate) fn with_plugin_lists(mut self, favorites: Vec<String>, recent: Vec<String>) -> Self {
+        self.favorite_plugins = favorites;
+        self.recent_plugins = recent;
+        self
+    }
+
+    pub(crate) fn toggle_favorite_plugin(&mut self, id: &str) {
+        if let Some(pos) = self.favorite_plugins.iter().position(|fav| fav == id) {
+            self.favorite_plugins.remove(pos);
+        } else {
+            self.favorite_plugins.push(id.to_owned());
+            self.favorite_plugins.sort();
+            self.favorite_plugins.dedup();
+        }
+    }
+
+    /// Moves `id` to the front of the Recent group.
+    pub(crate) fn note_recent_plugin(&mut self, id: &str) {
+        self.recent_plugins.retain(|recent| recent != id);
+        self.recent_plugins.insert(0, id.to_owned());
+        self.recent_plugins
+            .truncate(crate::app_settings::MAX_RECENT_PLUGINS);
+    }
+
     pub(crate) fn toggle_favorite(&mut self, path: &Path) {
         if let Some(pos) = self.favorites.iter().position(|fav| fav == path) {
             self.favorites.remove(pos);
@@ -199,7 +231,521 @@ fn collect_audio_files(folder: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Render a short, independent factory patch without mounting it in the project.
+fn patch_preview<K: daw_plugins::Kernel>(
+    pitch: u8,
+    overrides: &[(u32, f64)],
+) -> daw_core::DecodedAudio {
+    let params = K::INFO
+        .params
+        .iter()
+        .map(|p| {
+            overrides
+                .iter()
+                .find(|v| v.0 == p.id)
+                .map_or(p.default, |v| v.1) as f32
+        })
+        .collect::<Vec<_>>();
+    let mut voice = K::new(48000., 256);
+    voice.sync_params(&params);
+    voice.note_on(pitch, 0.7);
+    let mut left = vec![0.; 48000];
+    let mut right = left.clone();
+    for (i, (l, r)) in left.chunks_mut(256).zip(right.chunks_mut(256)).enumerate() {
+        if i == 90 {
+            voice.note_off(pitch);
+        }
+        voice.render(&params, l, r);
+    }
+    for channel in [&mut left, &mut right] {
+        for (i, v) in channel.iter_mut().rev().take(960).enumerate() {
+            *v *= i as f32 / 960.;
+        }
+    }
+    daw_core::DecodedAudio::from_channels(48000, left, right, vec![])
+}
+
+#[test]
+fn factory_previews_sound_and_end_at_zero() {
+    for audio in [
+        patch_preview::<daw_plugins::FmKeys>(60, &[]),
+        patch_preview::<daw_plugins::Drums>(36, &[]),
+    ] {
+        assert!(audio.left_slice().iter().any(|s| s.abs() > 0.001));
+        assert_eq!(audio.left_slice().last(), Some(&0.));
+    }
+}
+
+/// A plug-in, with an optional factory preset, dragged out of the browser.
+///
+/// Drop targets read it through [`egui::DragAndDrop`]. The Devices chain
+/// accepts it today; track headers and mixer strips can take the same
+/// payload later without the browser changing.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PluginDragPayload {
+    pub(crate) plugin: daw_engine::DiscoveredClapPlugin,
+    /// Dragged from the Instruments tab: it replaces the track's instrument
+    /// instead of adding an insert effect.
+    pub(crate) instrument: bool,
+    /// `(name, parameter overrides)` of the chosen factory preset.
+    pub(crate) preset: Option<(&'static str, &'static [(u32, f64)])>,
+}
+
+impl PluginDragPayload {
+    /// The plug-in name, with the preset when one is chosen.
+    pub(crate) fn label(&self) -> String {
+        match self.preset {
+            Some((preset, _)) => format!("{} · {preset}", self.plugin.name),
+            None => self.plugin.name.clone(),
+        }
+    }
+
+    /// The project slot config this payload mounts.
+    pub(crate) fn config(&self) -> daw_core::ClapPluginConfig {
+        daw_core::ClapPluginConfig {
+            state_blob: self
+                .preset
+                .and_then(|(_, params)| daw_plugins::preset_state(&self.plugin.id, params))
+                .unwrap_or_default()
+                .into(),
+            isolated: self.plugin.default_isolation(),
+            bundle_path: self.plugin.path.to_string_lossy().into_owned(),
+            plugin_id: self.plugin.id.clone(),
+            plugin_name: self.plugin.name.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+/// What a plug-in row asked for this frame.
+enum PluginRowAction {
+    Load(PluginDragPayload),
+    NewTrack(PluginDragPayload),
+    ToggleFavorite(String),
+}
+
+/// A star that toggles a plug-in's favorite state. Returns whether it was clicked.
+fn plugin_star(ui: &mut egui::Ui, favorite: bool, name: &str) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(18.0, 20.0), egui::Sense::click());
+    let label = if favorite {
+        format!("Unfavorite {name}")
+    } else {
+        format!("Favorite {name}")
+    };
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, favorite, &label));
+    let response = response.on_hover_text(if favorite {
+        "Remove from favorites"
+    } else {
+        "Add to favorites (listed first)"
+    });
+    let color = if favorite {
+        theme::role::ACCENT
+    } else if response.hovered() {
+        theme::palette::TEXT
+    } else {
+        theme::palette::TEXT_FAINT
+    };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        if favorite { "★" } else { "☆" },
+        egui::FontId::proportional(14.0),
+        color,
+    );
+    response.clicked()
+}
+
 impl DawApp {
+    fn draw_plugin_library(&mut self, ui: &mut egui::Ui, ui_time: f64) {
+        let want_inst = self.samples.tab == BrowserTab::Instruments;
+        let needle = self.samples.filter.trim().to_ascii_lowercase();
+        let plugins: Vec<daw_engine::DiscoveredClapPlugin> = self
+            .clap
+            .discovered
+            .iter()
+            .filter(|p| {
+                if want_inst {
+                    p.is_instrument
+                } else {
+                    p.is_effect
+                }
+            })
+            .filter(|p| {
+                needle.is_empty()
+                    || p.name.to_ascii_lowercase().contains(&needle)
+                    || p.vendor
+                        .as_deref()
+                        .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                    || p.features
+                        .iter()
+                        .any(|f| f.to_ascii_lowercase().contains(&needle))
+            })
+            .cloned()
+            .collect();
+        // Starred and recently loaded plug-ins come first; they also stay in
+        // their origin group so the full list never reshuffles.
+        let favorites: Vec<_> = plugins
+            .iter()
+            .filter(|p| self.samples.favorite_plugins.contains(&p.id))
+            .cloned()
+            .collect();
+        let recent: Vec<_> = self
+            .samples
+            .recent_plugins
+            .iter()
+            .filter_map(|id| plugins.iter().find(|p| &p.id == id))
+            .cloned()
+            .collect();
+        let (builtin, third_party): (Vec<_>, Vec<_>) = plugins
+            .iter()
+            .cloned()
+            .partition(|p| daw_engine::clap_host::is_builtin_bundle(&p.path));
+        let groups = [
+            ("Favorites", favorites),
+            ("Recent", recent),
+            ("OverDAW Built-in", builtin),
+            ("Third-Party", third_party),
+        ];
+
+        let mut action = None;
+        egui::ScrollArea::vertical()
+            .id_salt(("library_plugins_scroll", want_inst))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if plugins.is_empty() {
+                    ui.weak("No matching plug-ins. Click Scan to search plug-in folders.");
+                    return;
+                }
+                if !want_inst && self.master_selected() {
+                    ui.label("Insert on Master");
+                }
+                ui.label(
+                    egui::RichText::new("Drag onto Devices to add · ☆ keeps it at the top")
+                        .small()
+                        .color(theme::palette::TEXT_MUTED),
+                );
+                ui.add_space(4.0);
+                for (group_title, items) in &groups {
+                    if items.is_empty() {
+                        continue;
+                    }
+                    ui.label(theme::micro_heading(*group_title));
+                    ui.add_space(2.0);
+                    for plugin in items {
+                        ui.push_id((group_title, &plugin.path, &plugin.id), |ui| {
+                            if let Some(row) = self.plugin_row(ui, plugin, want_inst) {
+                                action = Some(row);
+                            }
+                        });
+                    }
+                    ui.add_space(6.0);
+                }
+            });
+
+        match action {
+            Some(PluginRowAction::ToggleFavorite(id)) => self.samples.toggle_favorite_plugin(&id),
+            Some(PluginRowAction::NewTrack(payload)) => {
+                self.add_browser_plugin_track(&payload, ui_time);
+            }
+            Some(PluginRowAction::Load(payload)) => {
+                self.load_browser_plugin(&payload, ui_time);
+            }
+            None => {}
+        }
+    }
+
+    /// One plug-in in the library: a star, then either an instrument card
+    /// (preset, Preview, Replace, New track) or an effect button. The name
+    /// drags a [`PluginDragPayload`].
+    fn plugin_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        plugin: &daw_engine::DiscoveredClapPlugin,
+        want_inst: bool,
+    ) -> Option<PluginRowAction> {
+        let is_builtin = daw_engine::clap_host::is_builtin_bundle(&plugin.path);
+        let favorite = self.samples.favorite_plugins.contains(&plugin.id);
+        let mut action = None;
+        if !want_inst {
+            let payload = PluginDragPayload {
+                plugin: plugin.clone(),
+                instrument: false,
+                preset: None,
+            };
+            ui.horizontal(|ui| {
+                if plugin_star(ui, favorite, &plugin.name) {
+                    action = Some(PluginRowAction::ToggleFavorite(plugin.id.clone()));
+                }
+                let resp = ui
+                    .add(
+                        egui::Button::new(if is_builtin {
+                            plugin.name.clone()
+                        } else {
+                            format!("{}  [{}]", plugin.name, plugin.format_name())
+                        })
+                        .sense(egui::Sense::click_and_drag())
+                        .min_size(egui::vec2((ui.available_width() - 8.0).max(80.0), 22.0)),
+                    )
+                    .on_hover_text(plugin.description.as_deref().unwrap_or(
+                        "Click to insert on the selected channel, or drag onto Devices",
+                    ));
+                if resp.clicked() {
+                    action = Some(PluginRowAction::Load(payload.clone()));
+                }
+                resp.dnd_set_drag_payload(payload);
+            });
+            return action;
+        }
+
+        let presets = if is_builtin {
+            daw_plugins::host_api::builtin_presets_for(&plugin.id)
+        } else {
+            vec![]
+        };
+        let key = ui.scope_id().with("preset");
+        let mut index = ui
+            .data(|d| d.get_temp::<usize>(key).unwrap_or(0))
+            .min(presets.len());
+        let preset = |index: usize| {
+            index
+                .checked_sub(1)
+                .map(|i| (presets[i].name, presets[i].params))
+        };
+        ui.horizontal(|ui| {
+            if plugin_star(ui, favorite, &plugin.name) {
+                action = Some(PluginRowAction::ToggleFavorite(plugin.id.clone()));
+            }
+            let title = ui
+                .add(
+                    egui::Label::new(theme::heading(&plugin.name))
+                        .truncate()
+                        .sense(egui::Sense::click_and_drag()),
+                )
+                .on_hover_text("Drag onto Devices to load it on the selected track");
+            if title.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+            title.dnd_set_drag_payload(PluginDragPayload {
+                plugin: plugin.clone(),
+                instrument: true,
+                preset: preset(index),
+            });
+        });
+        if !presets.is_empty() {
+            egui::ComboBox::from_id_salt("preset_choice")
+                .selected_text(index.checked_sub(1).map_or("Default", |i| presets[i].name))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut index, 0, "Default");
+                    for (i, p) in presets.iter().enumerate() {
+                        ui.selectable_value(&mut index, i + 1, p.name);
+                    }
+                });
+            ui.data_mut(|d| d.insert_temp(key, index));
+        }
+        let payload = PluginDragPayload {
+            plugin: plugin.clone(),
+            instrument: true,
+            preset: preset(index),
+        };
+        let params = payload.preset.map(|(_, params)| params);
+        ui.horizontal_wrapped(|ui| {
+            if is_builtin
+                && matches!(
+                    plugin.id.as_str(),
+                    "org.overdaw.fm-keys" | daw_plugins::DRUMS_ID
+                )
+                && ui.small_button("Preview").clicked()
+            {
+                let audio = if plugin.id == daw_plugins::DRUMS_ID {
+                    patch_preview::<daw_plugins::Drums>(36, params.unwrap_or_default())
+                } else {
+                    patch_preview::<daw_plugins::FmKeys>(60, params.unwrap_or_default())
+                };
+                self.stop_sample_preview();
+                self.send_command(Command::PreviewAudio(Some(Arc::new(audio))));
+            }
+            if let Some(t) = self.active_track_id().and_then(|id| self.project.track(id))
+                && t.accepts_clips()
+                && ui.small_button(format!("Replace on {}", t.name)).clicked()
+            {
+                action = Some(PluginRowAction::Load(payload.clone()));
+            }
+            if ui.small_button("New track").clicked() {
+                action = Some(PluginRowAction::NewTrack(payload.clone()));
+            }
+        });
+        ui.separator();
+        action
+    }
+
+    /// Creates a track playing a browser instrument (one undo step).
+    pub(crate) fn add_browser_plugin_track(
+        &mut self,
+        payload: &PluginDragPayload,
+        ui_time: f64,
+    ) -> bool {
+        let plugin = &payload.plugin;
+        if self.project.tracks.len() >= daw_core::MAX_TRACKS {
+            self.set_status("Maximum tracks reached", true, ui_time);
+            return false;
+        }
+        let cfg = payload.config();
+        self.edit(crate::edit::Sync::TRACKS, |app| {
+            if let Some(tid) = app.project.add_track(&plugin.name) {
+                if let Some(t) = app.project.track_mut(tid) {
+                    t.clap_instrument = Some(cfg);
+                }
+                app.selected_track_id = Some(tid);
+                app.selected_clip = None;
+            }
+        });
+        if self.undo.last_edit_rejected {
+            return false;
+        }
+        self.samples.note_recent_plugin(&plugin.id);
+        self.reveal_devices();
+        self.set_status(
+            format!("Created track with {}", plugin.name),
+            false,
+            ui_time,
+        );
+        true
+    }
+
+    /// Loads a browser plug-in on the selected channel in one undo step: an
+    /// instrument replaces the track's instrument, an effect adds an insert
+    /// (on Master when Master is selected). Returns whether it mounted.
+    pub(crate) fn load_browser_plugin(
+        &mut self,
+        payload: &PluginDragPayload,
+        ui_time: f64,
+    ) -> bool {
+        let plugin = &payload.plugin;
+        if self.master_selected() && !payload.instrument {
+            let before = self.project.master_effects.len();
+            self.insert_master_effect(plugin.clone(), ui_time);
+            let mounted = self.project.master_effects.len() > before;
+            if mounted {
+                self.samples.note_recent_plugin(&plugin.id);
+            }
+            return mounted;
+        }
+        let Some(tid) = self.active_track_id() else {
+            let message = if self.master_selected() {
+                format!("Select a track to load {}", plugin.name)
+            } else {
+                format!("Add a track to load {}", plugin.name)
+            };
+            self.set_status(message, true, ui_time);
+            return false;
+        };
+        let cfg = payload.config();
+        let instrument = payload.instrument;
+        let mut mounted = false;
+        self.edit(crate::edit::Sync::PLUGINS, |app| {
+            if let Some(track) = app.project.track_mut(tid) {
+                if instrument && track.accepts_clips() {
+                    track.clap_instrument = Some(cfg);
+                    mounted = true;
+                } else if !instrument
+                    && !track.is_frozen()
+                    && track.clap_effects.len() < daw_core::MAX_TRACK_EFFECTS
+                {
+                    track.clap_effects.push(cfg);
+                    mounted = true;
+                }
+            }
+        });
+        if !mounted || self.undo.last_edit_rejected {
+            self.set_status("Selected track cannot accept that plug-in", true, ui_time);
+            return false;
+        }
+        self.samples.note_recent_plugin(&plugin.id);
+        self.reveal_devices();
+        if !instrument
+            && let Some(t) = self.project.track(tid)
+            && let Some(fx) = t.clap_effects.last()
+        {
+            self.device_chain.reveal = Some((tid, fx.uid));
+            self.device_chain.insert_notice = Some((tid, fx.uid, ui_time + 5.));
+            self.set_status(
+                format!(
+                    "{} on {} · Slot {}",
+                    payload.label(),
+                    t.name,
+                    t.clap_effects.len()
+                ),
+                false,
+                ui_time,
+            );
+        } else {
+            self.set_status(format!("Loaded {}", payload.label()), false, ui_time);
+        }
+        true
+    }
+
+    /// Drop target for browser plug-ins over `zone` (the Devices chain):
+    /// highlights while one is dragged over it and loads it on release.
+    pub(crate) fn accept_plugin_drop(&mut self, ui: &egui::Ui, zone: egui::Rect, ui_time: f64) {
+        let Some(payload) = egui::DragAndDrop::payload::<PluginDragPayload>(ui.ctx()) else {
+            return;
+        };
+        let zone = zone.intersect(ui.clip_rect());
+        let over = ui
+            .ctx()
+            .pointer_latest_pos()
+            .is_some_and(|pos| zone.contains(pos));
+        let target = if self.master_selected() {
+            "Master".to_owned()
+        } else {
+            self.active_track_id()
+                .and_then(|id| self.project.track(id))
+                .map_or_else(|| "a track".to_owned(), |t| t.name.clone())
+        };
+        let painter = ui.painter_at(zone);
+        let stroke = if over {
+            egui::Stroke::new(2.0, theme::role::ACCENT)
+        } else {
+            egui::Stroke::new(1.0, theme::role::ACCENT.gamma_multiply(0.5))
+        };
+        painter.rect_stroke(zone.shrink(2.0), 4.0, stroke, egui::StrokeKind::Inside);
+        if over {
+            let verb = if payload.instrument { "Load" } else { "Add" };
+            painter.text(
+                zone.center_bottom() - egui::vec2(0.0, 14.0),
+                egui::Align2::CENTER_CENTER,
+                format!("{verb} {} on {target}", payload.label()),
+                theme::typography::label(),
+                theme::palette::TEXT,
+            );
+        }
+        if over
+            && ui.input(|i| i.pointer.any_released())
+            && let Some(payload) = egui::DragAndDrop::take_payload::<PluginDragPayload>(ui.ctx())
+        {
+            self.load_browser_plugin(&payload, ui_time);
+        }
+    }
+
+    /// The plug-in name follows the pointer while it is dragged.
+    fn draw_plugin_drag_preview(&self, ctx: &egui::Context) {
+        let Some(payload) = egui::DragAndDrop::payload::<PluginDragPayload>(ctx) else {
+            return;
+        };
+        let Some(pos) = ctx.pointer_latest_pos() else {
+            return;
+        };
+        egui::Area::new(egui::Id::unique("browser_plugin_drag_preview"))
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .fixed_pos(pos + egui::vec2(14.0, 10.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.label(payload.label());
+                });
+            });
+    }
+
     /// Stops any browser audition (engine preview) and clears preview state.
     pub(crate) fn stop_sample_preview(&mut self) {
         if self.samples.previewing.is_some() || self.samples.preview_pending.is_some() {
@@ -244,12 +790,14 @@ impl DawApp {
         }
     }
 
-    pub(super) fn draw_sample_browser(&mut self, ui: &mut egui::Ui, ui_time: f64) {
+    /// Return whether the browser made a discrete frame edit (loading a track template).
+    pub(super) fn draw_sample_browser(&mut self, ui: &mut egui::Ui, ui_time: f64) -> bool {
         if !self.samples.open {
             self.samples.has_focus = false;
             self.timeline.browser_file_dragging = false;
-            return;
+            return false;
         }
+        let mut edited = false;
         // Focus follows pointer presses against last frame's panel rect.
         if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
             self.samples.has_focus = self.samples.panel_rect.contains(origin);
@@ -447,140 +995,7 @@ ui.horizontal(|ui| {
                 }
                 match self.samples.tab {
 BrowserTab::Instruments | BrowserTab::Effects => {
-    let want_inst = self.samples.tab == BrowserTab::Instruments;
-    let needle = self.samples.filter.trim().to_ascii_lowercase();
-    let plugins: Vec<daw_engine::DiscoveredClapPlugin> = self
-        .clap
-        .discovered
-        .iter()
-        .filter(|p| if want_inst { p.is_instrument } else { p.is_effect })
-        .filter(|p| {
-            needle.is_empty()
-                || p.name.to_ascii_lowercase().contains(&needle)
-                || p.vendor
-                    .as_deref()
-                    .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
-                || p.features
-                    .iter()
-                    .any(|f| f.to_ascii_lowercase().contains(&needle))
-        })
-        .cloned()
-        .collect();
-
-    let mut apply_to_selected: Option<daw_engine::DiscoveredClapPlugin> = None;
-    let mut add_on_new_track: Option<daw_engine::DiscoveredClapPlugin> = None;
-
-    egui::ScrollArea::vertical()
-        .id_salt(("library_plugins_scroll", want_inst))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            if plugins.is_empty() {
-                ui.weak("No matching plug-ins. Click Scan to search plug-in folders.");
-                return;
-            }
-            for (group_title, is_builtin) in [("OverDAW Built-in", true), ("Third-Party", false)] {
-                let items: Vec<&daw_engine::DiscoveredClapPlugin> = plugins
-                    .iter()
-                    .filter(|p| daw_engine::clap_host::is_builtin_bundle(&p.path) == is_builtin)
-                    .collect();
-                if items.is_empty() {
-                    continue;
-                }
-                ui.label(theme::micro_heading(group_title));
-                ui.add_space(2.0);
-                for plugin in items {
-                    ui.horizontal(|ui| {
-                        let resp = ui
-                            .add(
-                                egui::Button::new(if is_builtin {plugin.name.clone()} else {format!("{}  [{}]",plugin.name,plugin.format_name())})
-                                    .min_size(egui::vec2((ui.available_width() - 32.0).max(80.0), 22.0)),
-                            )
-                            .on_hover_text(
-                                plugin
-                                    .description
-                                    .as_deref()
-                                    .unwrap_or(if want_inst {
-                                        "Click to load on selected track · + creates a new track"
-                                    } else {
-                                        "Click to insert on selected track"
-                                    }),
-                            );
-                        if resp.clicked() {
-                            apply_to_selected = Some(plugin.clone());
-                        }
-                        if want_inst
-                            && ui
-                                .add(
-                                    theme::Button::icon(theme::Icon::Plus)
-                                        .small()
-                                        .kind(theme::Kind::Ghost)
-                                        .tooltip("Create a new track with this instrument"),
-                                )
-                                .clicked()
-                        {
-                            add_on_new_track = Some(plugin.clone());
-                        }
-                    });
-                }
-                ui.add_space(6.0);
-            }
-        });
-
-    if let Some(plugin) = add_on_new_track {
-        if self.project.tracks.len() < daw_core::MAX_TRACKS {
-            let cfg = daw_core::ClapPluginConfig {
-                isolated: plugin.default_isolation(),
-                bundle_path: plugin.path.to_string_lossy().into_owned(),
-                plugin_id: plugin.id.clone(),
-                plugin_name: plugin.name.clone(),
-                ..Default::default()
-            };
-            self.edit(crate::edit::Sync::TRACKS, |app| {
-                if let Some(tid) = app.project.add_track(&plugin.name) {
-                    if let Some(t) = app.project.track_mut(tid) {
-                        t.clap_instrument = Some(cfg);
-                    }
-                    app.selected_track_id = Some(tid);
-                    app.selected_clip = None;
-                }
-            });
-            self.bottom_tab = crate::BottomTab::Devices;
-            self.set_status(format!("Created track with {}", plugin.name), false, ui_time);
-        } else {
-            self.set_status("Maximum tracks reached", true, ui_time);
-        }
-    } else if let Some(plugin) = apply_to_selected
-        && let Some(tid) = self.active_track_id()
-    {
-        let cfg = daw_core::ClapPluginConfig {
-            isolated: plugin.default_isolation(),
-            bundle_path: plugin.path.to_string_lossy().into_owned(),
-            plugin_id: plugin.id.clone(),
-            plugin_name: plugin.name.clone(),
-            ..Default::default()
-        };
-        let mut mounted = false;
-        self.edit(crate::edit::Sync::PLUGINS, |app| {
-            if let Some(track) = app.project.track_mut(tid) {
-                if want_inst && track.accepts_clips() {
-                    track.clap_instrument = Some(cfg);
-                    mounted = true;
-                } else if !want_inst
-                    && !track.is_frozen()
-                    && track.clap_effects.len() < daw_core::MAX_TRACK_EFFECTS
-                {
-                    track.clap_effects.push(cfg);
-                    mounted = true;
-                }
-            }
-        });
-        if mounted {
-            self.bottom_tab = crate::BottomTab::Devices;
-            self.set_status(format!("Loaded {}", plugin.name), false, ui_time);
-        } else {
-            self.set_status("Selected track cannot accept that plug-in", true, ui_time);
-        }
-    }
+self.draw_plugin_library(ui,ui_time);
 }
 BrowserTab::Templates => {
     ui.horizontal(|ui| {
@@ -624,7 +1039,7 @@ BrowserTab::Templates => {
             }
         });
     if let Some(path) = load_path {
-        self.add_track_from_template(&path, ui_time);
+        edited = self.add_track_from_template(&path, ui_time);
     }
 }
                 BrowserTab::Samples => {
@@ -635,13 +1050,22 @@ BrowserTab::Templates => {
                 // inside the panel) so arrows elsewhere keep their meaning.
                 if self.samples.has_focus
                     && crate::modal_focus::shortcuts_allowed(ui.ctx())
-                    && !files.is_empty()
+                    && !theme::slider_has_focus(ui.ctx())
                 {
-                    // Ignore key repeats: holding an arrow must not enqueue
-                    // a redundant full-file decode on every repeat tick.
+                    // Consume every arrow, including repeats and empty lists.
+                    // Horizontal arrows must not nudge notes behind the browser.
                     let down = crate::key_pressed_once(ui, egui::Key::ArrowDown);
                     let up = crate::key_pressed_once(ui, egui::Key::ArrowUp);
-                    if down || up {
+                    ui.input_mut(|input| {
+                        input.events.retain(|event| !matches!(event,
+                            egui::Event::Key {
+                                key: egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::ArrowLeft | egui::Key::ArrowRight,
+                                pressed: true, modifiers, ..
+                            } if !modifiers.ctrl && !modifiers.command
+                        ));
+                    });
+                    // Holding an arrow must not queue a decode on every repeat.
+                    if (down || up) && !files.is_empty() {
                         let current = self
                             .samples
                             .selected
@@ -733,9 +1157,11 @@ BrowserTab::Templates => {
         if !open {
             self.set_sample_browser_open(false);
         }
+        self.draw_plugin_drag_preview(ui.ctx());
         // The timeline (drawn later this frame) highlights its drop lane
         // while a browser drag is in flight.
         self.timeline.browser_file_dragging = self.samples.dragging;
+        edited
     }
 }
 

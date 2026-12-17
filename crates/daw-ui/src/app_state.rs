@@ -12,13 +12,16 @@ use daw_engine::clap_host::ClapPluginRole;
 use daw_engine::{AudioHost, AudioHostInfo, ClapParamInfo, HostId, OutputDeviceInfo};
 use eframe::egui;
 
-use crate::{ActiveEngine, app_settings, audio_settings, auto_write, edit, transport};
+use crate::{ActiveEngine, app_settings, audio_settings, auto_write, edit};
 
 /// The audio backend, the running engine and the device setup flow.
 pub(crate) struct AudioDevice {
     pub(crate) host: Option<AudioHost>,
     /// The running engine's command and telemetry channels.
     pub(crate) engine: Option<ActiveEngine>,
+    /// Identity of the preview voice shared by browser, takes and test tones.
+    /// Does not keep a retired recording alive.
+    pub(crate) preview_voice: std::sync::Weak<daw_core::DecodedAudio>,
     pub(crate) available_hosts: Vec<AudioHostInfo>,
     pub(crate) selected_host_id: Option<HostId>,
     pub(crate) available_devices: Vec<OutputDeviceInfo>,
@@ -47,6 +50,7 @@ impl AudioDevice {
         Self {
             host: None,
             engine: None,
+            preview_voice: Default::default(),
             available_hosts: Vec::new(),
             selected_host_id: None,
             available_devices: Vec::new(),
@@ -71,6 +75,8 @@ pub(crate) struct MidiOutputs {
 /// MIDI Learn mode and the gesture its mapped controllers feed.
 #[derive(Default)]
 pub(crate) struct MidiLearnState {
+    /// Held CC buttons by physical port, MIDI channel and controller.
+    pub(crate) high_ccs: std::collections::HashSet<(u8, u8, u8)>,
     pub(crate) mode: bool,
     pub(crate) target: Option<daw_core::MidiLearnTarget>,
     /// UI time of the last MIDI Learn CC folded into the open gesture.
@@ -162,10 +168,14 @@ pub(crate) struct Layout {
     pub(crate) arrange_height: Option<f32>,
     /// The tip strip was closed (persisted in app settings).
     pub(crate) tips_dismissed: bool,
+    /// View > Reduce Motion (persisted in app settings).
+    pub(crate) reduce_motion: bool,
     pub(crate) tip_index: usize,
     pub(crate) window_title: String,
     /// Keyboard Shortcuts window (F1).
     pub(crate) show_shortcuts: bool,
+    /// Help ▸ Quick Guide window.
+    pub(crate) show_guide: bool,
     pub(crate) show_audio_settings: bool,
     pub(crate) show_synth_panel: bool,
     /// Inspector in the Mixer view, kept apart so the strips get the width by
@@ -173,6 +183,17 @@ pub(crate) struct Layout {
     pub(crate) show_mixer_inspector: bool,
     pub(crate) show_compact_inspector: bool,
     pub(crate) show_keyboard_panel: bool,
+    /// The track inspector tab (not persisted).
+    pub(crate) inspector_tab: crate::track_inspector::InspectorTab,
+    /// The start screen is open (it waits behind audio setup and recovery).
+    pub(crate) show_start: bool,
+    /// Open the start screen at launch (persisted in app settings).
+    pub(crate) start_at_launch: bool,
+    /// The selected track's devices show as a strip under the clip editor
+    /// (View > Devices Under Clip Editor, persisted in app settings).
+    pub(crate) devices_under: bool,
+    /// Height of that strip in points (persisted in app settings).
+    pub(crate) devices_under_height: f32,
 }
 
 /// Transport meter and keyboard-flash state decayed each frame.
@@ -181,9 +202,10 @@ pub(crate) struct Meters {
     pub(crate) pitch_flash: [f32; 128],
     pub(crate) peak_left: f32,
     pub(crate) peak_right: f32,
-    /// Decaying peak-hold ticks for the transport master meter.
+    /// Decaying peak-hold ticks for the transport master meter (mirrors `holds`).
     pub(crate) hold_left: f32,
     pub(crate) hold_right: f32,
+    holds: [crate::ballistics::PeakHold; 2],
     /// Master output went over 0 dBFS; shown on the transport meter until clicked.
     pub(crate) master_clipped: bool,
 }
@@ -196,6 +218,7 @@ impl Default for Meters {
             peak_right: 0.0,
             hold_left: 0.0,
             hold_right: 0.0,
+            holds: Default::default(),
             master_clipped: false,
         }
     }
@@ -212,11 +235,13 @@ impl Meters {
     /// Folds one telemetry snapshot into the master meter: decaying peaks,
     /// peak-hold ticks, the clip latch and newly triggered pitches.
     pub(crate) fn absorb(&mut self, snap: &TelemetrySnapshot, dt_secs: f32) {
-        let decay = (-dt_secs / 0.12).exp();
-        self.peak_left = (self.peak_left * decay).max(snap.peak_left);
-        self.peak_right = (self.peak_right * decay).max(snap.peak_right);
-        self.hold_left = transport::peak_hold_decay(self.hold_left, snap.peak_left, dt_secs);
-        self.hold_right = transport::peak_hold_decay(self.hold_right, snap.peak_right, dt_secs);
+        use crate::ballistics::fall;
+        self.peak_left = fall(self.peak_left, snap.peak_left, dt_secs);
+        self.peak_right = fall(self.peak_right, snap.peak_right, dt_secs);
+        self.holds[0].update(snap.peak_left, dt_secs);
+        self.holds[1].update(snap.peak_right, dt_secs);
+        self.hold_left = self.holds[0].level;
+        self.hold_right = self.holds[1].level;
         self.master_clipped |= snap.peak_left.max(snap.peak_right) >= 1.0;
 
         for pitch in 0..128 {
@@ -227,9 +252,13 @@ impl Meters {
         }
     }
 
-    /// The master meter is still falling, so the UI must keep repainting.
+    /// A master bar, hold tick or keyboard flash is still moving, so the UI must
+    /// keep repainting until every one of them has settled.
     pub(crate) fn still_falling(&self) -> bool {
-        self.peak_left > 1e-4 || self.peak_right > 1e-4
+        self.peak_left > 0.0
+            || self.peak_right > 0.0
+            || self.holds.iter().any(crate::ballistics::PeakHold::active)
+            || self.pitch_flash.iter().any(|flash| *flash > 0.0)
     }
 }
 
@@ -372,13 +401,20 @@ mod tests {
         assert!(meters.still_falling());
 
         // Silence afterwards: peaks fall, the clip latch stays until clicked.
-        meters.absorb(&snapshot(0.0, 0.0, &[]), 0.12);
-        assert!((meters.peak_left - 0.5 * (-1.0_f32).exp()).abs() < 1e-6);
+        meters.absorb(&snapshot(0.0, 0.0, &[]), 0.5);
+        assert!((meters.peak_left - crate::ballistics::fall(0.5, 0.0, 0.5)).abs() < 1e-6);
+        assert_eq!(meters.hold_left, 0.5, "the hold tick waits before falling");
         assert!(meters.master_clipped);
+        meters.decay_pitch_flash(1.0);
         for _ in 0..200 {
             meters.absorb(&snapshot(0.0, 0.0, &[]), 0.12);
+            assert!(meters.hold_left >= meters.peak_left);
         }
-        assert!(!meters.still_falling());
+        assert!(
+            !meters.still_falling(),
+            "bars and hold ticks both settle at zero"
+        );
+        assert_eq!((meters.hold_left, meters.hold_right), (0.0, 0.0));
     }
 
     #[test]

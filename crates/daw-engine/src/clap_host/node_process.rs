@@ -129,6 +129,7 @@ impl ClapAudioNode {
     pub fn reset(&mut self) {
         self.input_events.clear();
         self.held_seq_notes.fill(None);
+        self.sequencer_channels = 0;
         match &mut self.processor {
             AudioInstance::Local(p) => p.reset(),
             #[cfg(plugin_bridge)]
@@ -310,31 +311,35 @@ impl ClapAudioNode {
             // parameter output only marks the plug-in's state dirty for the host.
             let mut output_events = OutputEvents::from_buffer(&mut param_output);
 
-            // Port 1 (sidechain): mark constant silence when no source is
-            // routed, variable when one is — plug-ins detect connection from
-            // the constant mask, not from signal level.
-            let sidechain_connected = sidechain.is_some();
-            let sidechain_port = in_map.sidechain;
-            let input_audio =
-                self.input_ports
-                    .with_input_buffers(self.in_bufs.iter_mut().enumerate().map(
-                        |(port_index, port)| {
-                            let constant_port =
-                                Some(port_index) == sidechain_port && !sidechain_connected;
-                            AudioPortBuffer {
-                                latency: 0,
-                                channels: AudioPortBufferType::f32_input_only(port.iter_mut().map(
-                                    move |b| {
-                                        if constant_port {
-                                            InputChannel::constant(&mut b[..frames])
-                                        } else {
-                                            InputChannel::variable(&mut b[..frames])
-                                        }
-                                    },
-                                )),
-                            }
-                        },
-                    ));
+            let input_audio = self
+                .input_ports
+                .with_input_buffers(self.in_bufs.iter_mut().map(|port| {
+                    AudioPortBuffer {
+                        latency: 0,
+                        channels: AudioPortBufferType::f32_input_only(
+                            port.iter_mut()
+                                .map(|b| InputChannel::variable(&mut b[..frames])),
+                        ),
+                    }
+                }));
+            // clack-host 0.2.0 sets the *port* bit for a constant channel.
+            // A disconnected stereo aux on port 1 would only mark the right
+            // channel. Correct its descriptor without touching the samples
+            // or mistaking a connected but momentarily silent key for no key.
+            let mut descriptors;
+            let input_audio = if let Some(port) = in_map.sidechain.filter(|_| sidechain.is_none()) {
+                let raw = input_audio.as_raw_buffers();
+                descriptors = [raw[port]; MAX_AUDIO_PORTS];
+                let ports = &mut descriptors[..raw.len()];
+                ports.copy_from_slice(raw);
+                ports[port].constant_mask = (1_u64 << ports[port].channel_count) - 1;
+                // SAFETY: Only the constant mask changed. The original port
+                // storage and all channels (each sliced to exactly `frames`)
+                // stay alive and unmodified until process() returns below.
+                unsafe { InputAudioBuffers::from_raw_buffers(ports, frames as u32) }
+            } else {
+                input_audio
+            };
             let mut output_audio =
                 self.output_ports
                     .with_output_buffers(self.out_bufs.iter_mut().map(|port| AudioPortBuffer {

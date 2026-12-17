@@ -82,7 +82,7 @@ def main():
                 with wave.open(stream, "rb") as src, wave.open(str(audio), "wb") as dst:
                     dst.setparams(src.getparams())
                     dst.writeframes(src.readframes(15*src.getframerate()))
-            cmd = ["cargo", "test", "--locked", "-p", "daw-engine", "--test", "transcription_accuracy"]
+            cmd = ["cargo", "test", "--locked", "-p", "daw-transcribe", "--test", "transcription_accuracy"]
             if args.onnx:
                 cmd.extend(["--features", "onnx"])
             subprocess.run(cmd + ["paired_recording", "--", "--ignored", "--nocapture"],

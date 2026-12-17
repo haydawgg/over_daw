@@ -9,7 +9,8 @@ use eframe::egui;
 
 use crate::theme::{self, Button, Icon, OnStyle, palette, role};
 
-const PEAK_HOLD_SECS: f32 = 1.2;
+mod send_faders;
+
 const CLIP_THRESHOLD: f32 = 0.999;
 
 /// User-facing label for a direct stereo hardware output pair.
@@ -51,6 +52,8 @@ pub struct MixerOutput {
     pub discrete_edited: bool,
     /// A plug-in slot was clicked: show the inspector, where plug-ins are chosen.
     pub show_inspector: bool,
+    pub(crate) inspector_tab: crate::track_inspector::InspectorTab,
+    pub(crate) focus_add_insert: bool,
     /// Track to copy below itself.
     pub duplicate_track_id: Option<u64>,
     pub track_render_action: Option<crate::track_render::TrackRenderAction>,
@@ -58,6 +61,8 @@ pub struct MixerOutput {
     pub add_return: Option<bool>,
     /// Add a group (submix) bus track.
     pub add_group: bool,
+    /// Show the multi-channel submix chooser.
+    pub open_submix: bool,
     /// The master-bus insert chain changed (add/remove/bypass): resync CLAP.
     pub master_effects_changed: bool,
     /// Deferred master-bus structural edits, applied by the app shell after
@@ -95,48 +100,41 @@ struct StereoMeterState {
     peak_r: f32,
     hold_l: f32,
     hold_r: f32,
-    hold_timer_l: f32,
-    hold_timer_r: f32,
+    holds: [crate::ballistics::PeakHold; 2],
     clipped: bool,
 }
 
 impl StereoMeterState {
+    /// Lets the bars and hold ticks fall for `dt_secs` (shared ballistics).
     fn decay(&mut self, dt_secs: f32) {
-        let peak_decay = (-dt_secs / 0.12).exp();
-        self.peak_l *= peak_decay;
-        self.peak_r *= peak_decay;
-
-        let hold_decay = (-dt_secs / 0.45).exp();
-        if self.hold_timer_l > 0.0 {
-            self.hold_timer_l = (self.hold_timer_l - dt_secs).max(0.0);
-        } else {
-            self.hold_l = (self.hold_l * hold_decay).max(self.peak_l);
-        }
-        if self.hold_timer_r > 0.0 {
-            self.hold_timer_r = (self.hold_timer_r - dt_secs).max(0.0);
-        } else {
-            self.hold_r = (self.hold_r * hold_decay).max(self.peak_r);
-        }
+        use crate::ballistics::fall;
+        self.peak_l = fall(self.peak_l, 0.0, dt_secs);
+        self.peak_r = fall(self.peak_r, 0.0, dt_secs);
+        self.holds[0].update(0.0, dt_secs);
+        self.holds[1].update(0.0, dt_secs);
+        self.sync_holds();
     }
 
+    /// Takes this frame's peaks: bars jump up, hold ticks latch new peaks.
     fn push(&mut self, left: f32, right: f32) {
-        if left >= self.peak_l {
-            self.peak_l = left;
-        }
-        if right >= self.peak_r {
-            self.peak_r = right;
-        }
-        if left >= self.hold_l {
-            self.hold_l = left;
-            self.hold_timer_l = PEAK_HOLD_SECS;
-        }
-        if right >= self.hold_r {
-            self.hold_r = right;
-            self.hold_timer_r = PEAK_HOLD_SECS;
-        }
+        self.peak_l = self.peak_l.max(left);
+        self.peak_r = self.peak_r.max(right);
+        self.holds[0].latch(left);
+        self.holds[1].latch(right);
+        self.sync_holds();
         if left >= CLIP_THRESHOLD || right >= CLIP_THRESHOLD {
             self.clipped = true;
         }
+    }
+
+    fn sync_holds(&mut self) {
+        self.hold_l = self.holds[0].level;
+        self.hold_r = self.holds[1].level;
+    }
+
+    /// A bar or hold tick is still moving.
+    fn moving(&self) -> bool {
+        self.peak_l > 0.0 || self.peak_r > 0.0 || self.holds.iter().any(|h| h.active())
     }
 }
 
@@ -156,6 +154,9 @@ pub struct MixerView {
     loudness_short_term: Option<f32>,
     loudness_momentary: Option<f32>,
     show_fx_in_compact: bool,
+    /// View-only: faders edit sends to this return instead of the main mix.
+    send_return: Option<u64>,
+    reveal_track: Option<u64>,
     /// Measured height of everything in a track strip except the fader, indexed by
     /// `show_fx`. A guess drifts whenever a control or font changes and clips the
     /// strip's bottom controls, so it is measured from the last frame instead.
@@ -185,12 +186,24 @@ fn track_continuous_undo(
 }
 
 impl MixerView {
+    /// Reveal a newly created group without moving the existing channels.
+    pub(crate) fn reveal_track(&mut self, track_id: u64) {
+        self.send_return = None;
+        self.reveal_track = Some(track_id);
+    }
+
     /// Whether a strip's name is being edited inline.
     pub fn is_renaming(&self) -> bool {
         self.renaming.is_some()
     }
 
     /// Updates decayed per-track and master stereo peak meters, peak hold, and clip latches.
+    /// A track or master meter bar or hold tick is still moving, so the UI
+    /// must keep repainting until it settles.
+    pub(crate) fn meters_moving(&self) -> bool {
+        self.master_meter.moving() || self.track_meters.values().any(StereoMeterState::moving)
+    }
+
     /// The track's current meter level (linear peak of both channels).
     pub fn track_level(&self, track_id: u64) -> f32 {
         self.track_meters
@@ -274,9 +287,17 @@ impl MixerView {
         let any_clipped =
             self.master_meter.clipped || self.track_meters.values().any(|m| m.clipped);
 
-        if compact || any_clipped {
-            ui.horizontal(|ui| {
+        self.send_return = self
+            .send_return
+            .filter(|&id| project.track(id).is_some_and(daw_core::Track::is_return));
+        let has_returns = project.return_count() != 0;
+        if compact || any_clipped || has_returns {
+            ui.horizontal_wrapped(|ui| {
+                if has_returns {
+                    self.send_picker(ui, project);
+                }
                 if compact
+                    && self.send_return.is_none()
                     && ui
                         .add(
                             Button::new("Effects")
@@ -306,6 +327,19 @@ impl MixerView {
             ui.add_space(4.0);
         }
 
+        if let Some(return_id) = self.send_return {
+            self.send_bank(
+                ui,
+                project,
+                return_id,
+                selected_track_id,
+                &mut out,
+                &learn_badges,
+            );
+            return out;
+        }
+
+        let reveal_track = self.reveal_track.take();
         let master_strip_w = if compact { 156.0_f32 } else { 184.0_f32 };
         let strip_h = ui.available_height().max(210.0);
         // Strip content (measured) plus the frame's margins and the outer gap.
@@ -325,7 +359,17 @@ impl MixerView {
                 120.0
             }))
         .clamp(64.0, 560.0);
+        // Until the strips have been measured once, fader heights are estimates;
+        // draw that first frame invisibly so the console never jumps on arrival.
+        let unmeasured = self.strip_overhead[usize::from(show_fx)].is_none();
         let mut measured_overhead: Option<f32> = None;
+        let head_id = egui::Id::unique(if show_fx {
+            "mixer_strip_head_fx"
+        } else {
+            "mixer_strip_head"
+        });
+        let head_h = ui.ctx().data(|d| d.get_temp::<f32>(head_id)).unwrap_or(0.0);
+        let mut measured_head = 0.0_f32;
         // Arming touches every track, so it is applied after the strip loop.
         let mut arm_request: Option<(u64, bool)> = None;
         let any_solo = project.tracks.iter().any(|t| t.solo && !t.is_return());
@@ -380,6 +424,32 @@ impl MixerView {
         let mut solo_request: Option<(u64, bool)> = None;
         let mut move_request: Option<(u64, usize)> = None;
 
+        // Arriving in the Mixer (it wasn't drawn last pass) starts the selected
+        // strip's identity glow, and hides a not-yet-measured first frame.
+        let pass = ui.ctx().cumulative_pass_nr();
+        let now = ui.input(|i| i.time);
+        let (last_pass, arrived_at) = ui
+            .ctx()
+            .data(|d| d.get_temp::<(u64, f64)>(egui::Id::unique("mixer_arrival")))
+            .unwrap_or((0, f64::NEG_INFINITY));
+        let arriving = last_pass + 1 < pass;
+        let arrived_at = if arriving { now } else { arrived_at };
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::unique("mixer_arrival"), (pass, arrived_at)));
+        let arrival_glow =
+            1.0 - crate::motion::ease_out_cubic(crate::motion::progress(ui.ctx(), arrived_at, 0.7));
+        // The console fades in where it will stay (nothing slides). Its first frame
+        // is fully transparent, which also hides estimated fader heights on a first
+        // visit, before the strips have been measured.
+        let fade_in =
+            crate::motion::ease_out_cubic(crate::motion::progress(ui.ctx(), arrived_at, 0.12));
+        if arriving && unmeasured {
+            ui.multiply_opacity(0.0);
+            ui.ctx().request_repaint();
+        } else if fade_in < 1.0 {
+            ui.multiply_opacity(fade_in);
+        }
+
         // Faders: no trailing fill (a filled rail reads like a level meter).
         ui.visuals_mut().slider_trailing_fill = false;
         ui.horizontal_top(|ui| {
@@ -389,7 +459,15 @@ impl MixerView {
                 egui::vec2(tracks_avail_w, strip_h),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    ui.label(theme::micro_heading("Tracks"));
+                    ui.horizontal(|ui| {
+                        ui.label(theme::micro_heading("Tracks"));
+                        ui.add_space(8.);
+                        out.open_submix = ui.add(
+                            Button::new("Create Submix…")
+                                .small()
+                                .tooltip("Route several channels into one new fader"),
+                        ).clicked();
+                    });
                     ui.add_space(2.0);
                     egui::ScrollArea::both()
                         .id_salt("mixer_tracks_scroll")
@@ -417,7 +495,7 @@ impl MixerView {
                                             if selected {
                                                 accent
                                             } else {
-                                                egui::Color32::from_rgb(44, 50, 62)
+                                                theme::palette::STRIP_BORDER
                                             },
                                         ))
                                         .corner_radius(4.0)
@@ -444,10 +522,26 @@ impl MixerView {
                                                     && (track.solo
                                                         || !any_solo
                                                         || solo_audible_ids.contains(&track.id));
+                                                // Bars fade rather than blink as solo and
+                                                // mute change what is heard.
+                                                let level = ui.ctx().animate_value_with_time(
+                                                    egui::Id::unique("mixer_bar_level").with(track.id),
+                                                    if audible { 1.0 } else { 0.3 },
+                                                    crate::motion::duration(ui.ctx(), 0.18),
+                                                );
+                                                let glow = if selected { arrival_glow } else { 0.0 };
+                                                if glow > 0.0 {
+                                                    ui.painter().rect_filled(
+                                                        bar_rect.expand2(egui::vec2(2.0, 2.0 * glow)),
+                                                        3.0,
+                                                        accent.gamma_multiply(0.35 * glow * level),
+                                                    );
+                                                }
                                                 ui.painter().rect_filled(
                                                     bar_rect,
                                                     2.0,
-                                                    if audible { accent } else { accent.gamma_multiply(0.3) },
+                                                    theme::lighten(accent, 0.4 * glow)
+                                                        .gamma_multiply(level),
                                                 );
                                                 ui.add_space(3.0);
 
@@ -475,7 +569,7 @@ impl MixerView {
                                                                     .truncate()
                                                                     .sense(egui::Sense::click()),
                                                                 )
-                                                                .on_hover_text("Click to select · double-click to rename");
+                                                                .on_hover_text(format!("{} · Click to select · double-click to rename", track.name));
                                                             title_rect = title.rect;
                                                             if title.clicked() {
                                                                 *selected_track_id = Some(track.id);
@@ -590,6 +684,13 @@ impl MixerView {
                                                     {
                                                         *selected_track_id = Some(track.id);
                                                         out.show_inspector = true;
+                                                        use crate::track_inspector::InspectorTab;
+                                                        out.inspector_tab = match caption {
+                                                            "FX" => InspectorTab::Fx,
+                                                            "INST" => InspectorTab::Instrument,
+                                                            "IN" => InspectorTab::Sends,
+                                                            _ => InspectorTab::Track,
+                                                        };
                                                     }
                                                 }
 
@@ -713,9 +814,127 @@ impl MixerView {
                                                     {
                                                         *selected_track_id = Some(track.id);
                                                         out.show_inspector = true;
+                                                        out.inspector_tab = crate::track_inspector::InspectorTab::Fx;
+                                                        out.focus_add_insert = true;
                                                     }
                                                 }
 
+                                                // Sends sit with the inserts, above the fader, the
+                                                // way signal flows; returns have none.
+                                                let mut sends_changed = false;
+                                                    if !track.is_return() {
+                                                        for (return_id, return_name) in &returns {
+                                                            let send_allowed = send_choices
+                                                                .iter()
+                                                                .find(|(id, _)| *id == track.id)
+                                                                .is_none_or(|(_, allowed)| {
+                                                                    allowed.contains(return_id)
+                                                                });
+                                                            if !send_allowed {
+                                                                continue;
+                                                            }
+                                                            let mut level = track.send_level(*return_id);
+                                                            // Compact single-row send bar with
+                                                            // an inline Pre/Post toggle (only
+                                                            // when a send entry already exists).
+                                                            let live_send = track
+                                                                .send_automation
+                                                                .iter()
+                                                                .find(|s| {
+                                                                    s.return_id == *return_id
+                                                                        && s.lane.is_active()
+                                                                })
+                                                                .and_then(|s| {
+                                                                    s.lane.value_at(
+                                                                        self.playhead_tick,
+                                                                    )
+                                                                });
+                                                            let pre_fader: Option<&mut bool> = track
+                                                                .sends
+                                                                .iter_mut()
+                                                                .find(|s| {
+                                                                    s.return_id == *return_id
+                                                                })
+                                                                .map(|s| &mut s.pre_fader);
+                                                            let (resp, pre_toggled) =
+                                                                compact_send_row(
+                                                                    ui,
+                                                                    return_name,
+                                                                    &mut level,
+                                                                    pre_fader,
+                                                                    (strip_w - 6.0).max(60.0),
+                                                                    live_send,
+                                                                );
+                                                            let resp = resp.on_hover_text(format!(
+                                                                "Send to “{return_name}”. Double-click to reset."
+                                                            ));
+                                                            if self.midi_learn_mode {
+                                                                let target = daw_core::MidiLearnTarget::TrackSend {
+                                                                    track_id: track.id,
+                                                                    return_id: *return_id,
+                                                                };
+                                                                crate::midi_learn::paint_learn_overlay(
+                                                                    ui,
+                                                                    resp.rect,
+                                                                    self.midi_learn_target.as_ref() == Some(&target),
+                                                                    badge_for(&target),
+                                                                );
+                                                                if resp.clicked() {
+                                                                    out.learn_target = Some(target);
+                                                                }
+                                                            }
+                                                            if resp.changed()
+                                                                || resp.dragged()
+                                                                || resp.double_clicked()
+                                                                || pre_toggled
+                                                            {
+                                                                track.set_send(*return_id, level);
+                                                                sends_changed = true;
+                                                            }
+                                                            if resp.double_clicked() || pre_toggled {
+                                                                out.discrete_edited = true;
+                                                            }
+                                                            if resp.dragged()
+                                                                || (resp.is_pointer_button_down_on()
+                                                                    && ui.input(|i| {
+                                                                        i.pointer.primary_down()
+                                                                    }))
+                                                            {
+                                                                out.auto_write = Some((
+                                                                    track.id,
+                                                                    crate::auto_write::AutoLaneKind::Send {
+                                                                        return_id: *return_id,
+                                                                    },
+                                                                    level,
+                                                                ));
+                                                            }
+                                                            track_continuous_undo(
+                                                                &resp,
+                                                                &mut out.gesture_active,
+                                                                &mut out.discrete_edited,
+                                                            );
+                                                        }
+                                                    }
+                                                if sends_changed {
+                                                    let (kind, output_bus, hardware_output, sends) =
+                                                        track.routing();
+                                                    out.commands.push(Command::SetTrackRouting {
+                                                        track_id: track.id,
+                                                        kind,
+                                                        output_bus,
+                                                        hardware_output,
+                                                        sends: Box::new(sends),
+                                                    });
+                                                }
+
+                                                // Pad every strip's plug-in and send area to the
+                                                // tallest one, so pans, buttons and faders line up
+                                                // across instrument, group and return strips.
+                                                let head_used = ui.cursor().top() - content_top;
+                                                measured_head = measured_head.max(head_used);
+                                                if head_h > head_used {
+                                                    ui.add_space(head_h - head_used);
+                                                }
                                                 ui.add_space(3.0);
 
                                                 // Pan slider (double-click resets to Center).
@@ -794,7 +1013,7 @@ impl MixerView {
                                                         ui.painter().rect_stroke(
                                                             pan_value.rect,
                                                             2.0,
-                                                            egui::Stroke::new(1.0, egui::Color32::from_rgb(120, 214, 255)),
+                                                            egui::Stroke::new(1.0, theme::role::AUTO_PAN),
                                                             egui::StrokeKind::Outside,
                                                         );
                                                     }
@@ -1156,7 +1375,7 @@ impl MixerView {
                                                     ui.painter().rect_stroke(
                                                         db_value.rect,
                                                         2.0,
-                                                        egui::Stroke::new(1.0, egui::Color32::from_rgb(255, 196, 96)),
+                                                        egui::Stroke::new(1.0, theme::role::AUTO_VOLUME),
                                                         egui::StrokeKind::Outside,
                                                     );
                                                 }
@@ -1282,7 +1501,12 @@ impl MixerView {
                                                                 out.discrete_edited = true;
                                                             }
                                                             let mut trim = track.input_trim_db;
-                                                            ui.spacing_mut().slider_width = 52.0;
+                                                            ui.label(
+                                                                egui::RichText::new("Trim")
+                                                                    .size(10.0)
+                                                                    .color(theme::palette::TEXT_MUTED),
+                                                            );
+                                                            ui.spacing_mut().slider_width = 44.0;
                                                             let resp = ui
                                                                 .add(
                                                                     theme::Slider::bipolar(
@@ -1379,25 +1603,13 @@ impl MixerView {
                                                         .map(|(_, choices)| choices.as_slice())
                                                         .unwrap_or(&[]);
                                                     // Only draw the separator when the
-                                                    // routing section renders something:
-                                                    // an output picker (bus/hardware choices
-                                                    // or an assigned route) or at least one
-                                                    // allowed send. A lone Return/Group strip
-                                                    // on a stereo device has neither.
-                                                    let has_sends = !track.is_return()
-                                                        && returns.iter().any(|(return_id, _)| {
-                                                            send_choices
-                                                                .iter()
-                                                                .find(|(id, _)| *id == track.id)
-                                                                .is_none_or(|(_, allowed)| {
-                                                                    allowed.contains(return_id)
-                                                                })
-                                                        });
+                                                    // routing section shows an output picker
+                                                    // (bus/hardware choices or an assigned route).
                                                     let show_output = !track_outputs.is_empty()
                                                         || track.output_bus.is_some()
                                                         || track.hardware_output.is_some()
                                                         || output_pairs > 1;
-                                                    if show_output || has_sends {
+                                                    if show_output {
                                                         ui.separator();
                                                     }
                                                     if show_output {
@@ -1554,99 +1766,6 @@ impl MixerView {
                                                             }
                                                         }
                                                     }
-                                                    if !track.is_return() {
-                                                        for (return_id, return_name) in &returns {
-                                                            let send_allowed = send_choices
-                                                                .iter()
-                                                                .find(|(id, _)| *id == track.id)
-                                                                .is_none_or(|(_, allowed)| {
-                                                                    allowed.contains(return_id)
-                                                                });
-                                                            if !send_allowed {
-                                                                continue;
-                                                            }
-                                                            let mut level = track.send_level(*return_id);
-                                                            // Compact single-row send bar with
-                                                            // an inline Pre/Post toggle (only
-                                                            // when a send entry already exists).
-                                                            let live_send = track
-                                                                .send_automation
-                                                                .iter()
-                                                                .find(|s| {
-                                                                    s.return_id == *return_id
-                                                                        && s.lane.is_active()
-                                                                })
-                                                                .and_then(|s| {
-                                                                    s.lane.value_at(
-                                                                        self.playhead_tick,
-                                                                    )
-                                                                });
-                                                            let pre_fader: Option<&mut bool> = track
-                                                                .sends
-                                                                .iter_mut()
-                                                                .find(|s| {
-                                                                    s.return_id == *return_id
-                                                                })
-                                                                .map(|s| &mut s.pre_fader);
-                                                            let (resp, pre_toggled) =
-                                                                compact_send_row(
-                                                                    ui,
-                                                                    return_name,
-                                                                    &mut level,
-                                                                    pre_fader,
-                                                                    (strip_w - 6.0).max(60.0),
-                                                                    live_send,
-                                                                );
-                                                            let resp = resp.on_hover_text(format!(
-                                                                "Send to “{return_name}”. Double-click to reset."
-                                                            ));
-                                                            if self.midi_learn_mode {
-                                                                let target = daw_core::MidiLearnTarget::TrackSend {
-                                                                    track_id: track.id,
-                                                                    return_id: *return_id,
-                                                                };
-                                                                crate::midi_learn::paint_learn_overlay(
-                                                                    ui,
-                                                                    resp.rect,
-                                                                    self.midi_learn_target.as_ref() == Some(&target),
-                                                                    badge_for(&target),
-                                                                );
-                                                                if resp.clicked() {
-                                                                    out.learn_target = Some(target);
-                                                                }
-                                                            }
-                                                            if resp.changed()
-                                                                || resp.dragged()
-                                                                || resp.double_clicked()
-                                                                || pre_toggled
-                                                            {
-                                                                track.set_send(*return_id, level);
-                                                                routing_changed = true;
-                                                            }
-                                                            if resp.double_clicked() || pre_toggled {
-                                                                out.discrete_edited = true;
-                                                            }
-                                                            if resp.dragged()
-                                                                || (resp.is_pointer_button_down_on()
-                                                                    && ui.input(|i| {
-                                                                        i.pointer.primary_down()
-                                                                    }))
-                                                            {
-                                                                out.auto_write = Some((
-                                                                    track.id,
-                                                                    crate::auto_write::AutoLaneKind::Send {
-                                                                        return_id: *return_id,
-                                                                    },
-                                                                    level,
-                                                                ));
-                                                            }
-                                                            track_continuous_undo(
-                                                                &resp,
-                                                                &mut out.gesture_active,
-                                                                &mut out.discrete_edited,
-                                                            );
-                                                        }
-                                                    }
                                                     if routing_changed {
                                                         let (
                                                             kind,
@@ -1673,6 +1792,16 @@ impl MixerView {
                                     // Any press inside a strip (fader, pan, buttons) selects
                                     // its track, so the inspector follows what you touch.
                                     let strip_rect = strip.response.rect;
+                                    if reveal_track == Some(track.id) {
+                                        // Reveal the new fader without moving the page underneath
+                                        // the pointer when Reduce Motion is enabled.
+                                        let animation = if crate::motion::reduced(ui.ctx()) {
+                                            egui::style::ScrollAnimation::none()
+                                        } else {
+                                            ui.style().scroll_animation
+                                        };
+                                        ui.scroll_to_rect_animation(strip_rect, Some(egui::Align::Min), animation);
+                                    }
                                     if ui.input(|i| {
                                         i.pointer.any_pressed()
                                             && i.pointer
@@ -1711,7 +1840,7 @@ impl MixerView {
                                             } else {
                                                 // Solid slate outline so the rail stays
                                                 // discoverable against the dark strips.
-                                                egui::Color32::from_rgb(44, 50, 62)
+                                                theme::palette::STRIP_BORDER
                                             },
                                         ),
                                         egui::StrokeKind::Inside,
@@ -1837,6 +1966,11 @@ impl MixerView {
             // snapshots live CLAP state before mutating (see main.rs).
             out.fx_remove_request = fx_remove_request;
             out.fx_drop_request = fx_drop_request;
+            if (measured_head - head_h).abs() > 0.5 {
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(head_id, measured_head));
+                ui.ctx().request_repaint();
+            }
             if let Some(overhead) = measured_overhead {
                 let slot = &mut self.strip_overhead[usize::from(show_fx)];
                 if slot.is_none_or(|old| (old - overhead).abs() > 0.5) {
@@ -1856,7 +1990,7 @@ impl MixerView {
                 .fill(palette::BG2)
                 .stroke(egui::Stroke::new(
                     1.0,
-                    egui::Color32::from_rgb(76, 118, 162),
+                    theme::palette::MASTER_EDGE,
                 ))
                 .corner_radius(4.0)
                 .inner_margin(egui::Margin::symmetric(10, 6))
@@ -1888,7 +2022,7 @@ impl MixerView {
                                                 .small()
                                                 .monospace()
                                                 .color(if self.master_meter.clipped {
-                                                    egui::Color32::from_rgb(245, 96, 96)
+                                                    theme::meter::HIGH
                                                 } else {
                                                     theme::role::DISPLAY
                                                 }),
@@ -2030,7 +2164,7 @@ impl MixerView {
                                         2.0,
                                         egui::Stroke::new(
                                             1.0,
-                                            egui::Color32::from_rgb(255, 196, 96),
+                                            theme::role::AUTO_VOLUME,
                                         ),
                                         egui::StrokeKind::Outside,
                                     );
@@ -2595,13 +2729,13 @@ fn paint_fader(
             egui::Rect::from_min_max(egui::pos2(x - 2.0, y), egui::pos2(x + 2.0, travel.max));
         painter.rect_filled(fill, 2.0, role::ACCENT.gamma_multiply(0.75));
     }
-    // Scale: ticks on the left of the trough, labels on the right. A tick
-    // stub right before a label read as a second minus sign ("- -6").
-    let tick_x0 = x - 10.0;
-    let tick_x1 = x - 6.0;
+    // Scale: notches across the trough, labels clear of them on the right.
+    // A free-standing stub beside a label read as a second minus ("- -6").
+    let tick_x0 = x - 5.0;
+    let tick_x1 = x + 5.0;
     let mut last_label_y = f32::NEG_INFINITY;
     for db in [0.0_f32, -6.0, -12.0, -24.0, -48.0] {
-        let ty = egui::lerp(travel, gain_to_fader(db_to_gain(db)));
+        let ty = egui::lerp(travel, level_position(db));
         painter.line_segment(
             [egui::pos2(tick_x0, ty), egui::pos2(tick_x1, ty)],
             egui::Stroke::new(1.0, palette::TEXT_FAINT),
@@ -2609,7 +2743,7 @@ fn paint_fader(
         if ty - last_label_y >= 13.0 {
             last_label_y = ty;
             painter.text(
-                egui::pos2(x + 9.0, ty),
+                egui::pos2(x + 12.0, ty),
                 egui::Align2::LEFT_CENTER,
                 format!("{}", db as i32),
                 egui::FontId::monospace(10.0),
@@ -2635,7 +2769,7 @@ fn paint_fader(
         painter.rect_stroke(
             cap,
             3.0,
-            egui::Stroke::new(1.5, egui::Color32::from_rgb(255, 196, 96)),
+            egui::Stroke::new(1.5, theme::role::AUTO_VOLUME),
             egui::StrokeKind::Outside,
         );
     }
@@ -2676,8 +2810,52 @@ fn draw_vertical_stereo_meter(ui: &mut egui::Ui, meter: &mut StereoMeterState, s
     }
 
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(16, 20, 26));
+    painter.rect_filled(rect, 3.0, theme::palette::WELL);
 
+    // The columns share the fader's travel (7 px insets, same dB taper), so a
+    // meter reading lines up with the fader position and scale beside it. The
+    // clip light covers the last couple of dB above 0.
+    let meter_top = rect.top() + 7.0;
+    let col_w = ((rect.width() - 6.0) * 0.5).max(4.0);
+    for (idx, (amp, hold)) in [(meter.peak_l, meter.hold_l), (meter.peak_r, meter.hold_r)]
+        .into_iter()
+        .enumerate()
+    {
+        let x0 = rect.left() + 2.0 + (idx as f32) * (col_w + 2.0);
+        let col_rect = egui::Rect::from_min_max(
+            egui::pos2(x0, meter_top),
+            egui::pos2(x0 + col_w, rect.bottom() - 7.0),
+        );
+        if !col_rect.is_positive() {
+            continue;
+        }
+        painter.rect_filled(col_rect, 1.5, theme::palette::WELL_RAISED);
+
+        paint_zoned_level(&painter, col_rect, amp, true);
+
+        if idx == 1 {
+            paint_meter_scale(ui, col_rect, rect.left(), rect.right());
+        }
+
+        // Peak-hold horizontal tick.
+        let hold_norm = gain_to_fader(hold);
+        if hold_norm > 0.01 {
+            let hold_y = (col_rect.bottom() - col_rect.height() * hold_norm)
+                .clamp(col_rect.top() + 1.0, col_rect.bottom() - 1.0);
+            let hold_color = if hold >= 0.97 {
+                theme::meter::HOLD_HOT
+            } else {
+                theme::meter::HOLD
+            };
+            painter.line_segment(
+                [
+                    egui::pos2(col_rect.left(), hold_y),
+                    egui::pos2(col_rect.right(), hold_y),
+                ],
+                egui::Stroke::new(2.0, hold_color),
+            );
+        }
+    }
     // Top persistent clipping indicator bar.
     let clip_h = 15.0_f32;
     let clip_rect = egui::Rect::from_min_max(
@@ -2688,9 +2866,9 @@ fn draw_vertical_stereo_meter(ui: &mut egui::Ui, meter: &mut StereoMeterState, s
         clip_rect,
         1.5,
         if meter.clipped {
-            egui::Color32::from_rgb(238, 62, 62)
+            theme::meter::CLIP
         } else {
-            egui::Color32::from_rgb(32, 37, 46)
+            theme::palette::WELL_RAISED
         },
     );
     if meter.clipped {
@@ -2699,54 +2877,8 @@ fn draw_vertical_stereo_meter(ui: &mut egui::Ui, meter: &mut StereoMeterState, s
             egui::Align2::CENTER_CENTER,
             "CLIP",
             egui::FontId::monospace(11.0),
-            egui::Color32::WHITE,
+            theme::palette::HIGHLIGHT,
         );
-    }
-
-    let meter_top = clip_rect.bottom() + 2.0;
-    let col_w = ((rect.width() - 6.0) * 0.5).max(4.0);
-    for (idx, (amp, hold)) in [(meter.peak_l, meter.hold_l), (meter.peak_r, meter.hold_r)]
-        .into_iter()
-        .enumerate()
-    {
-        let x0 = rect.left() + 2.0 + (idx as f32) * (col_w + 2.0);
-        let col_rect = egui::Rect::from_min_max(
-            egui::pos2(x0, meter_top),
-            egui::pos2(x0 + col_w, rect.bottom() - 2.0),
-        );
-        if !col_rect.is_positive() {
-            continue;
-        }
-        painter.rect_filled(col_rect, 1.5, egui::Color32::from_rgb(28, 33, 42));
-
-        let amp_to_norm = |a: f32| {
-            let db = if a > 1e-5 { 20.0 * a.log10() } else { -60.0 };
-            ((db + 60.0) / 60.0).clamp(0.0, 1.0)
-        };
-        paint_zoned_level(&painter, col_rect, amp, true);
-
-        if idx == 1 {
-            paint_meter_scale(ui, col_rect, rect.left(), rect.right());
-        }
-
-        // Peak-hold horizontal tick.
-        let hold_norm = amp_to_norm(hold);
-        if hold_norm > 0.01 {
-            let hold_y = (col_rect.bottom() - col_rect.height() * hold_norm)
-                .clamp(col_rect.top() + 1.0, col_rect.bottom() - 1.0);
-            let hold_color = if hold >= 0.97 {
-                egui::Color32::from_rgb(255, 110, 110)
-            } else {
-                egui::Color32::from_rgb(220, 238, 255)
-            };
-            painter.line_segment(
-                [
-                    egui::pos2(col_rect.left(), hold_y),
-                    egui::pos2(col_rect.right(), hold_y),
-                ],
-                egui::Stroke::new(2.0, hold_color),
-            );
-        }
     }
 }
 
@@ -2760,6 +2892,10 @@ const METER_SCALE_W: f32 = 28.0;
 pub(crate) fn gain_to_db(gain: f32) -> f32 {
     if gain <= db_to_gain(MIN_DB + 0.05) {
         MIN_DB
+    } else if gain >= db_to_gain(MAX_DB) {
+        // A log/pow round trip can undershoot by an ulp, magnified by
+        // the square-root taper at the top of the fader.
+        MAX_DB
     } else {
         (20.0 * gain.log10()).clamp(MIN_DB, MAX_DB)
     }
@@ -2843,17 +2979,17 @@ fn parse_pan(text: &str) -> Option<f64> {
     digits.trim().parse::<f64>().ok().map(|v| sign * v)
 }
 
-/// dB labels beside a meter column using the meter's `-60..0 dB` mapping.
+/// dB labels beside a meter column, on the fader's dB taper (see [`level_position`]).
 fn paint_meter_scale(ui: &egui::Ui, column: egui::Rect, meter_left: f32, x: f32) {
     let painter = ui.painter();
     let mut last_label_y = f32::NEG_INFINITY;
     for db in [0.0_f32, -6.0, -12.0, -24.0, -48.0] {
-        let y = column.bottom() - column.height() * ((db + 60.0) / 60.0);
+        let y = column.bottom() - column.height() * level_position(db);
         // Faint line across both meter columns rather than a stub beside the label,
         // which read as an extra minus sign ("--6").
         painter.line_segment(
             [egui::pos2(meter_left, y), egui::pos2(x, y)],
-            egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(8, 10, 14, 150)),
+            egui::Stroke::new(1.0, theme::alpha(theme::palette::SCRIM, 150)),
         );
         if y - last_label_y < 13.0 {
             continue;
@@ -2897,12 +3033,19 @@ fn format_lufs(value: Option<f32>) -> String {
     }
 }
 
-/// Meter zones on the `-60..0 dB` scale: (top of zone in dB, lit color).
+/// Meter zones on the fader's dB scale: (top of zone in dB, lit color).
 const METER_ZONES: [(f32, egui::Color32); 3] = [
-    (-12.0, egui::Color32::from_rgb(88, 212, 130)),
-    (-3.0, egui::Color32::from_rgb(245, 188, 66)),
-    (0.0, egui::Color32::from_rgb(235, 78, 78)),
+    (-12.0, theme::meter::LOW),
+    (-3.0, theme::meter::MID),
+    (MAX_DB, theme::meter::HIGH),
 ];
+
+/// Where a level sits on every fader, meter and scale, from 0 (silence) to 1
+/// (`MAX_DB`). One taper for all of them, so a meter at -12 dB lines up with a
+/// fader set to -12 dB and with the -12 mark of either scale.
+pub(crate) fn level_position(db: f32) -> f32 {
+    gain_to_fader(db_to_gain(db))
+}
 
 /// Paints a level meter whose fill keeps fixed green / amber / red zones (below -12 dB,
 /// -12 to -3 dB, above -3 dB), so headroom reads at a glance. Unlit zones show faintly.
@@ -2928,14 +3071,14 @@ fn plugin_slot(
         } else {
             palette::BG0
         },
-        egui::Stroke::new(1.0, egui::Color32::from_rgb(44, 50, 62)),
+        egui::Stroke::new(1.0, theme::palette::STRIP_BORDER),
         egui::StrokeKind::Inside,
     );
     painter.text(
         egui::pos2(rect.left() + 5.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         caption,
-        egui::FontId::proportional(9.0),
+        egui::FontId::proportional(10.0),
         palette::TEXT_FAINT,
     );
     // Ellipsize before the status dot at the right edge instead of cutting a
@@ -2979,12 +3122,7 @@ pub(crate) fn paint_zoned_level(
     amp: f32,
     vertical: bool,
 ) {
-    let db = if amp > 1e-5 {
-        20.0 * amp.log10()
-    } else {
-        -60.0
-    };
-    let level = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+    let level = gain_to_fader(amp);
     let span = |from: f32, to: f32| {
         if vertical {
             egui::Rect::from_min_max(
@@ -3000,7 +3138,7 @@ pub(crate) fn paint_zoned_level(
     };
     let mut from = 0.0_f32;
     for (top_db, color) in METER_ZONES {
-        let to = (top_db + 60.0) / 60.0;
+        let to = level_position(top_db);
         painter.rect_filled(span(from, to), 0.0, color.gamma_multiply(0.12));
         if level > from {
             painter.rect_filled(span(from, level.min(to)), 0.0, color);
@@ -3012,6 +3150,24 @@ pub(crate) fn paint_zoned_level(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meters_and_faders_share_one_db_scale() {
+        for db in [-48.0_f32, -24.0, -12.0, -6.0, 0.0, 3.0] {
+            assert!((level_position(db) - gain_to_fader(db_to_gain(db))).abs() < 1e-6);
+        }
+        assert_eq!(level_position(MIN_DB), 0.0);
+        assert_eq!(level_position(MAX_DB), 1.0);
+        assert_eq!(gain_to_fader(fader_to_gain(1.0)), 1.0);
+        assert_eq!(level_position(MAX_DB + 6.0), 1.0);
+        // Zones climb in order and the last one reaches the top of the scale.
+        let tops: Vec<f32> = METER_ZONES
+            .iter()
+            .map(|(db, _)| level_position(*db))
+            .collect();
+        assert!(tops.windows(2).all(|w| w[0] < w[1]));
+        assert!((tops[2] - 1.0).abs() < 1e-6);
+    }
 
     #[test]
     fn strip_names_drop_only_the_shared_builtin_prefix() {

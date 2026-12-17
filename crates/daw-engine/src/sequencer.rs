@@ -7,11 +7,17 @@ use daw_core::{
     next_loop_segment,
 };
 
+use daw_core::command::LegacyControlChase;
+
 use crate::synth::NoteSource;
 
 /// Song-timeline context supplied to [`NoteSink::render_chunk`].
 #[derive(Debug, Clone, Copy)]
 pub struct AudioRenderContext<'a> {
+    /// Playback reached the loop start by wrapping, not by playing into it
+    /// (or starting there): only then is the loop-start edge a jump that
+    /// needs a de-click.
+    pub loop_wrapped: bool,
     pub start_sample: u64,
     pub playing: bool,
     pub loop_region: LoopRegion,
@@ -67,6 +73,14 @@ pub trait NoteSink {
     ) {
     }
 
+    /// Resolves implicit channels to the same channel used by normal dispatch.
+    fn default_midi_channel(&self, _track_id: u64) -> u8 {
+        0
+    }
+
+    /// MIDI patch selection (sinks without program support may ignore it).
+    fn program_change(&mut self, _track_id: u64, _program: u8, _channel: Option<u8>) {}
+
     /// Sequencer/live pitch bend (`-8192..=8191`). Default: ignored.
     fn pitch_bend(
         &mut self,
@@ -119,14 +133,15 @@ pub struct Sequencer {
     notes_indexed: bool,
     chase_pending: bool,
     playing: bool,
+    /// See [`AudioRenderContext::loop_wrapped`].
+    loop_wrapped: bool,
+    /// Only rendered loop boundaries count, not explicit seeks.
+    pub(crate) loop_wraps: u64,
     tempo_map: TempoMap,
     sample_rate: u32,
     loop_region: LoopRegion,
-    /// Preallocated latest-per-key control events collected during a chase
-    /// (reverse scan), fired in forward order afterwards. Capacity covers
-    /// the maximum distinct keys from a sanitized project (`MAX_TRACKS`
-    /// tracks × 130 kinds), so chasing never allocates.
-    chase_scratch: Vec<ControlEvent>,
+    /// Scratch for legacy swaps that don't carry a prepared chase index.
+    legacy_controls: LegacyControlChase,
     /// Checkpointed controller-chase index of the current prepared sequence
     /// (stale after a legacy unprepared swap; see `ControlChaseIndex::covers`).
     controls: ControlChaseIndex,
@@ -157,6 +172,8 @@ impl Sequencer {
             controls,
             notes_indexed: true,
             chase_pending: false,
+            loop_wrapped: false,
+            loop_wraps: 0,
             playing: false,
             tempo_map: TempoMap::constant(DEFAULT_BPM),
             sample_rate: sample_rate.max(1),
@@ -164,7 +181,7 @@ impl Sequencer {
                 end_tick: loop_end_tick,
                 ..loop_region
             },
-            chase_scratch: Vec::with_capacity(daw_core::MAX_TRACKS * 130),
+            legacy_controls: LegacyControlChase::default(),
             playhead_sample: 0,
             next_event_idx: 0,
             next_control_idx: 0,
@@ -275,6 +292,7 @@ impl Sequencer {
     pub fn stop_and_rewind(&mut self, generation: u64, sink: &mut impl NoteSink) {
         self.playing = false;
         self.chase_pending = false;
+        self.loop_wrapped = false;
         sink.release_source(NoteSource::Sequencer);
         let target_tick = if self.loop_region.enabled {
             self.loop_region.start_tick
@@ -289,6 +307,7 @@ impl Sequencer {
     /// Seeks the playhead to `tick` and releases any sounding sequencer voices.
     pub fn seek_tick(&mut self, tick: u64, generation: u64, sink: &mut impl NoteSink) {
         sink.release_source(NoteSource::Sequencer);
+        self.loop_wrapped = false;
         self.playhead_sample = self.tick_to_sample(tick);
         self.resync_event_idx(self.playhead_sample);
         self.chase_pending = self.playing;
@@ -307,12 +326,18 @@ impl Sequencer {
 
     /// Enables or disables loop wrapping.
     pub fn set_loop_enabled(&mut self, enabled: bool) {
+        if self.loop_region.enabled != enabled {
+            self.loop_wrapped = false;
+        }
         self.loop_region.enabled = enabled;
     }
 
     /// Updates loop bounds in PPQ ticks (ignores degenerate zero-length ranges).
     pub fn set_loop_range(&mut self, start_tick: u64, end_tick: u64) {
         if end_tick > start_tick {
+            if (self.loop_region.start_tick, self.loop_region.end_tick) != (start_tick, end_tick) {
+                self.loop_wrapped = false;
+            }
             self.loop_region.start_tick = start_tick;
             self.loop_region.end_tick = end_tick;
         }
@@ -476,6 +501,7 @@ impl Sequencer {
     #[must_use]
     pub fn render_context(&self) -> AudioRenderContext<'_> {
         AudioRenderContext {
+            loop_wrapped: self.loop_wrapped,
             start_sample: self.playhead_sample,
             playing: self.playing,
             loop_region: self.loop_region,
@@ -538,6 +564,7 @@ impl Sequencer {
             }
 
             if step.seg_start_sample < self.playhead_sample {
+                self.loop_wrapped = true;
                 sink.release_source(NoteSource::Sequencer);
                 self.resync_event_idx(step.seg_start_sample);
                 self.chase_pending = true;
@@ -562,8 +589,14 @@ impl Sequencer {
                     .copied();
                 let note_sample = note_ev.map(|ev| self.tick_to_sample(ev.tick));
                 let ctrl_sample = ctrl_ev.map(|ev| self.tick_to_sample(ev.tick));
+                let poly_pressure_tie = ctrl_ev
+                    .is_some_and(|ev| matches!(ev.kind, MidiControlKind::PolyPressure(_)))
+                    && note_ev.is_some_and(|ev| ev.kind == NoteEventKind::NoteOn);
                 let (ev_sample, is_control) = match (ctrl_sample, note_sample) {
-                    (Some(c), Some(n)) if c <= n => (c, true),
+                    // Poly pressure at a note-on's tick must run after the
+                    // note exists (the synth/CLAP voice ignores pressure
+                    // before NoteOn); other controllers stay before notes.
+                    (Some(c), Some(n)) if c <= n && !(c == n && poly_pressure_tie) => (c, true),
                     (Some(c), None) => (c, true),
                     (None, Some(n)) => (n, false),
                     (Some(_), Some(n)) => (n, false),
@@ -629,6 +662,7 @@ impl Sequencer {
             }
 
             if step.hit_loop_end {
+                self.loop_wraps = self.loop_wraps.saturating_add(1);
                 while let Some(ctrl) = self
                     .sequence
                     .control_events
@@ -674,6 +708,7 @@ impl Sequencer {
                 sink.release_source(NoteSource::Sequencer);
                 self.resync_event_idx(loop_start_sample);
                 self.chase_pending = true;
+                self.loop_wrapped = true;
             }
 
             self.playhead_sample = step.next_cursor_sample;
@@ -684,6 +719,7 @@ impl Sequencer {
 
     fn audio_context(&self, start_sample: u64) -> AudioRenderContext<'_> {
         AudioRenderContext {
+            loop_wrapped: self.loop_wrapped,
             start_sample,
             playing: self.playing,
             loop_region: self.loop_region,
@@ -725,72 +761,21 @@ impl Sequencer {
         // and a recording sink must record the controller first.
         let controls = &self.sequence.control_events;
         let before = controls.partition_point(|ev| self.tick_to_sample(ev.tick) < target_sample);
+        let through = before
+            + controls[before..]
+                .partition_point(|ev| self.tick_to_sample(ev.tick) == target_sample);
+        let channel = |track_id| sink.default_midi_channel(track_id);
         if self.notes_indexed && self.controls.covers(controls) {
-            // Checkpointed index: at most one checkpoint span is scanned.
-            // Poly pressure is per-key performance data: it is never chased
-            // (the chased notes start with fresh pressure).
             self.controls
-                .visit_latest_before(controls, before, track, |ev| {
-                    if !matches!(ev.kind, MidiControlKind::PolyPressure(_)) {
-                        fire_control_event(ev, sink);
-                    }
-                });
-        } else {
-            // Legacy (unprepared) sequence: reverse scan. The first event met
-            // per (track, kind, channel) is the latest. Seen-set is a fixed
-            // per-track bitset (CC 0..=127 + pitch bend + channel pressure =
-            // 130 kinds (poly pressure is never chased), times 17
-            // channel slots: default plus 0..=15, <= MAX_TRACKS tracks) on the
-            // stack — linear in event count, zero allocation. Latest events
-            // are collected (reverse order) into the preallocated scratch,
-            // then fired in forward tick order.
-            const KIND_COUNT: usize = 130;
-            const CHANNEL_SLOTS: usize = 17;
-            const MASK_WORDS: usize = (KIND_COUNT * CHANNEL_SLOTS).div_ceil(64);
-            let mut seen: [(u64, [u64; MASK_WORDS]); daw_core::MAX_TRACKS] =
-                [(0, [0; MASK_WORDS]); daw_core::MAX_TRACKS];
-            let mut seen_count = 0_usize;
-            let scratch = &mut self.chase_scratch;
-            scratch.clear();
-            for ev in controls[..before].iter().rev() {
-                if track.is_some_and(|track| ev.track_id != track) {
-                    continue;
-                }
-                let kind_idx = match ev.kind {
-                    MidiControlKind::ControlChange(cc) => usize::from(cc),
-                    MidiControlKind::PitchBend => 128,
-                    MidiControlKind::ChannelPressure => 129,
-                    MidiControlKind::PolyPressure(_) => continue,
-                };
-                let channel_slot = ev
-                    .channel
-                    .map_or(0, |channel| usize::from(channel.min(15)) + 1);
-                let key_idx = channel_slot * KIND_COUNT + kind_idx;
-                let mask = match seen[..seen_count]
-                    .iter_mut()
-                    .find(|(id, _)| *id == ev.track_id)
-                {
-                    Some((_, mask)) => mask,
-                    None => {
-                        if seen_count >= seen.len() {
-                            continue;
-                        }
-                        seen[seen_count] = (ev.track_id, [0; MASK_WORDS]);
-                        seen_count += 1;
-                        &mut seen[seen_count - 1].1
-                    }
-                };
-                let bit = 1_u64 << (key_idx % 64);
-                if mask[key_idx / 64] & bit != 0 {
-                    continue;
-                }
-                mask[key_idx / 64] |= bit;
-                if scratch.len() < scratch.capacity() {
-                    scratch.push(*ev);
-                }
+                .collect(controls, before..through, track, channel);
+            for event in self.controls.events(controls) {
+                fire_control_event(event, sink);
             }
-            for ev in scratch.iter().rev() {
-                fire_control_event(*ev, sink);
+        } else {
+            self.legacy_controls
+                .collect(controls, before..through, track, channel);
+            for event in self.legacy_controls.events(controls) {
+                fire_control_event(event, sink);
             }
         }
 
@@ -839,6 +824,9 @@ impl Sequencer {
 /// Fires one sequencer controller event into `sink` (allocation-free).
 fn fire_control_event(ev: ControlEvent, sink: &mut impl NoteSink) {
     match ev.kind {
+        MidiControlKind::ProgramChange => {
+            sink.program_change(ev.track_id, ev.value.clamp(0, 127) as u8, ev.channel)
+        }
         MidiControlKind::ControlChange(cc) => {
             sink.control_change(
                 ev.track_id,
@@ -1948,6 +1936,36 @@ mod tests {
                 (0, MidiControlKind::ControlChange(1), 30),
                 (0, MidiControlKind::ControlChange(1), 31),
             ]
+        );
+    }
+
+    #[test]
+    fn only_a_wrap_marks_the_loop_start_as_a_jump() {
+        // 9.6 kHz at 120 BPM: 4_800 samples per beat; loop is beats 2..4.
+        let loop_region = LoopRegion {
+            enabled: true,
+            start_tick: 1_920,
+            end_tick: 3_840,
+        };
+        let mut sequencer = Sequencer::new(9_600, SequenceData::default(), loop_region);
+        let mut sink = RecordingSink::default();
+        let mut left = vec![0.0_f32; 4_000];
+        let mut right = vec![0.0_f32; 4_000];
+        sequencer.set_playing(true, &mut sink);
+        // Play from bar start into the loop (sample 9_600 is its start).
+        for _ in 0..3 {
+            sequencer.process_block(&mut sink, &mut left, &mut right, 4_000);
+        }
+        assert!(!sequencer.render_context().loop_wrapped, "played into it");
+        // Past the loop end (sample 19_200): wrapped.
+        for _ in 0..3 {
+            sequencer.process_block(&mut sink, &mut left, &mut right, 4_000);
+        }
+        assert!(sequencer.render_context().loop_wrapped);
+        sequencer.seek_tick(0, 1, &mut sink);
+        assert!(
+            !sequencer.render_context().loop_wrapped,
+            "a seek starts over"
         );
     }
 

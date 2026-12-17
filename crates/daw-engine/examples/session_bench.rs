@@ -1,5 +1,7 @@
 //! Device-free live graph benchmark. Durations are rendered seconds, not wall time.
 //! cargo run --release -p daw-engine --example session_bench -- [--full | --soak | --solo]
+
+#![allow(clippy::unwrap_used)]
 use daw_core::{Command, Project};
 use daw_engine::{AudioBufferCache, AudioEngine, write_recording_wav};
 use std::time::Instant;

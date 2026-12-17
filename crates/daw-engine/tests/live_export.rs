@@ -1,4 +1,6 @@
 //! Compare the live callback (including growable delay lines) with actual WAV bytes.
+
+#![allow(clippy::unwrap_used)]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -100,7 +102,7 @@ impl Live {
                     role,
                     RATE,
                     MAX_BLOCK_FRAMES,
-                    None,
+                    (!cfg.state_blob.is_empty()).then_some(cfg.state_blob.as_ref()),
                 )
                 .unwrap();
                 plugins.push(plugin);
@@ -338,4 +340,277 @@ fn live_bypass_changes_latency_and_seek_realigns_parallel_impulses() {
         .unwrap();
     let muted = live.capture(5000);
     assert!(muted[9800..].iter().all(|s| s.abs() < 0.001));
+}
+
+#[test]
+fn master_analyzer_excludes_monitor_click() {
+    let mut project = Project::default();
+    for t in &mut project.tracks {
+        t.clips.clear();
+        t.audio_clips.clear();
+    }
+    let (mut engine, mut channels) = daw_engine::AudioEngine::from_project(48000, &project);
+    channels
+        .telemetry
+        .set_selected_track_id(daw_core::MASTER_BUS_ID);
+    channels
+        .cmd_tx
+        .push(Command::SetMetronome {
+            enabled: true,
+            gain: 0.8,
+        })
+        .unwrap();
+    channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+    let mut buf = vec![0.0; 4096];
+    engine.render_interleaved_f32(&mut buf, 2);
+    let mut ring = vec![0.0_f32; 2048];
+    let (bus, frames) = channels.telemetry.read_analyzer(&mut ring).unwrap();
+    assert_eq!(bus, daw_core::MASTER_BUS_ID);
+    assert!(frames > 0);
+    let a = ring.iter().fold(0.0_f32, |p, s| p.max(s.abs()));
+    let m = channels.telemetry.monitor_peak();
+    let snap = channels.telemetry.read_and_reset_peaks();
+    println!(
+        "master metronome with no clips: meter {:.5}, analyzer {:.5}, monitor {:.5}, frames {}",
+        snap.peak_left, a, m, frames
+    );
+    assert_eq!(snap.peak_left, 0.);
+    assert!(m > 0.01);
+    assert_eq!(a, 0.0);
+}
+
+#[test]
+fn export_and_preview_preserve_treble_and_reject_ultrasonic_aliases() {
+    use std::f64::consts::TAU;
+    let temp = tempfile::tempdir().unwrap();
+    for (src, dst) in [(48_000_u32, 48_000_u32), (48_000, 44_100), (96_000, 48_000)] {
+        let mut baseline = 1.0;
+        let mut prev_base = 1.0;
+        for hz in [1000, 10000, 12000, 16000, 40000] {
+            if hz >= src / 2 {
+                continue;
+            }
+            let path = temp.path().join(format!("source-{src}-{dst}-{hz}.wav"));
+            let samples: Vec<f32> = (0..src / 4)
+                .flat_map(|i| {
+                    [(0.25 * (TAU * f64::from(i) * f64::from(hz) / f64::from(src)).sin()) as f32; 2]
+                })
+                .collect();
+            daw_engine::write_recording_wav(&path, src, &samples).unwrap();
+            let mut p = Project::default();
+            p.tracks[0].clips.clear();
+            p.transport.bpm = 120.0;
+            p.transport.loop_region.enabled = false;
+            p.add_audio_clip(p.tracks[0].id, "test", path.to_string_lossy(), 0, 480)
+                .unwrap();
+            let out_path = temp.path().join(format!("render-{src}-{dst}-{hz}.wav"));
+            let config = ExportConfig {
+                sample_rate: dst,
+                format: WavFormat::Float32,
+                range: ExportRange::FullSong,
+                tail_secs: 0.,
+                dither: false,
+                normalize_target_lufs: None,
+                normalize_peak_ceiling_db: None,
+                container: None,
+                auto_plugin_tail: false,
+            };
+            daw_engine::export_project_to_wav(&p, &out_path, config).unwrap();
+            let output = daw_engine::decode_audio_file(&out_path).unwrap();
+            let center = (dst / 20) as usize;
+            let end = center + (dst / 10) as usize;
+            let rms = |v: &[f32]| {
+                (v.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / v.len() as f64).sqrt()
+            };
+            let amp = rms(&output.left_slice()[center..end]);
+            let (mut engine, mut io) = AudioEngine::from_project(dst, &p);
+            io.cmd_tx
+                .push(Command::PreviewAudio(Some(
+                    daw_engine::decode_audio_file(&path).unwrap(),
+                )))
+                .unwrap();
+            let mut b = vec![0.0; 2 * end];
+            engine.render_interleaved_f32(&mut b, 2);
+            let prev = rms(&b[2 * center..2 * end]);
+            if hz == 1000 {
+                baseline = amp;
+                prev_base = prev;
+            }
+            println!(
+                "{src} -> {dst}, {hz:5} Hz : WAV {:+.2} dB vs 1k, preview {:+.2} dB vs 1k",
+                20.0 * (amp / baseline).log10(),
+                20.0 * (prev / prev_base).log10()
+            );
+            // Use the rendered 1 kHz tone, not the filter formula, as the reference.
+            if hz == 1000 {
+                assert!(baseline > 0.01 && prev_base > 0.01);
+            }
+            for relative in [amp / baseline, prev / prev_base] {
+                if hz == 40000 {
+                    // A 40 kHz sine in a 96 kHz file must not fold back to 8 kHz.
+                    assert!(relative < 0.001, "alias: {relative}");
+                } else {
+                    assert!((0.98..1.02).contains(&relative), "{hz} Hz: {relative}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dotted_eighth_tracks_host_tempo_in_live_playback_and_the_exported_file() {
+    let preset = daw_plugins::host_api::builtin_presets_for(daw_plugins::DELAY_ID)
+        .into_iter()
+        .find(|p| p.name == "Dotted Eighth")
+        .unwrap();
+    for (bpm, expected_delay) in [(120., 18_000), (96., 22_500)] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("pulse.wav");
+        let mut p = Project::demo_4bar();
+        p.master_volume = 1.;
+        p.tracks[0].volume = 1.;
+        p.tracks[0].pan = 0.;
+        p.transport.bpm = bpm;
+        p.transport.loop_region.enabled = false;
+        p.tempo_points.clear();
+        let mut pulse = vec![0.; RATE as usize * 2];
+        pulse[IMPULSE * 2..IMPULSE * 2 + 2].fill(0.25);
+        daw_engine::audio_input::write_recording_wav(&source, RATE, &pulse).unwrap();
+        let track = p.tracks[0].id;
+        p.tracks[0].clips.clear();
+        p.add_audio_clip(track, "Impulse", source.to_string_lossy(), 0, 1920)
+            .unwrap();
+        let mut delay = effect(daw_plugins::DELAY_ID);
+        delay.state_blob = daw_plugins::preset_state(&delay.plugin_id, preset.params)
+            .unwrap()
+            .into();
+        p.tracks[0].clap_effects.push(delay);
+        let path = dir.path().join("echo.wav");
+        export_project_to_wav(
+            &p,
+            &path,
+            ExportConfig {
+                sample_rate: RATE,
+                format: WavFormat::Float32,
+                range: ExportRange::FullSong,
+                tail_secs: 0.0,
+                dither: false,
+                normalize_target_lufs: None,
+                normalize_peak_ceiling_db: None,
+                container: None,
+                auto_plugin_tail: false,
+            },
+        )
+        .unwrap();
+        let capture = Live::new(&p).capture(RATE as usize);
+        let wav = hound::WavReader::open(path)
+            .unwrap()
+            .samples::<f32>()
+            .take(capture.len())
+            .map(Result::unwrap)
+            .collect::<Vec<_>>();
+        let first_echo = |samples: &[f32]| {
+            samples
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .enumerate()
+                .skip(IMPULSE + 2)
+                .find(|(_, frame)| frame.iter().any(|s| s.abs() > 0.001))
+                .map(|(i, _)| i - IMPULSE)
+        };
+        assert_eq!(
+            (first_echo(&capture), first_echo(&wav)),
+            (Some(expected_delay), Some(expected_delay)),
+            "BPM {bpm}"
+        );
+        assert_eq!(capture.len(), wav.len());
+        // The WAV writer clears residuals below -400 dBFS.
+        let residual = capture
+            .iter()
+            .zip(&wav)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(residual < 1e-18, "BPM {bpm}: live vs export {residual}");
+    }
+}
+
+/// Compare the old and current Delay on the same 48 kHz callback workload:
+/// `cargo test --release -p daw-engine --test live_export delay_budget -- --ignored --nocapture`
+#[test]
+#[ignore = "wall-clock benchmark, not a CI timing assertion"]
+fn delay_budget() {
+    use std::time::Instant;
+    for frames in [64usize, 128, 256] {
+        let mut project = Project::demo_4bar();
+        project.transport.loop_region.enabled = true;
+        project.transport.bpm = 120.;
+        project.tempo_points = vec![daw_core::TempoPoint {
+            tick: 7680,
+            bpm: 96.,
+        }];
+        let preset = daw_plugins::host_api::builtin_presets_for(daw_plugins::DELAY_ID)
+            .into_iter()
+            .find(|p| p.name == "Dotted Eighth")
+            .unwrap();
+        let mut params = preset.params.to_vec();
+        params.push((daw_plugins::host_api::delay::DUCK, 0.8));
+        let mut delay = effect(daw_plugins::DELAY_ID);
+        delay.state_blob = daw_plugins::preset_state(&delay.plugin_id, &params)
+            .unwrap()
+            .into();
+        project.tracks[0].clap_effects.push(delay);
+        let mut live = Live::new(&project);
+        let mut block = vec![0.; 2 * frames];
+        let mut times = Vec::with_capacity(12000);
+        for i in 0..12100 {
+            let start = Instant::now();
+            live.engine.render_interleaved_f32(&mut block, 2);
+            let elapsed = start.elapsed().as_secs_f64() * 1e6;
+            if i >= 100 {
+                times.push(elapsed);
+            }
+            std::hint::black_box(&block);
+        }
+        times.sort_by(f64::total_cmp);
+        let deadline = 1e6 * frames as f64 / f64::from(RATE);
+        let mean = times.iter().sum::<f64>() / times.len() as f64;
+        let late = times.iter().filter(|t| **t > deadline).count();
+        println!(
+            "{frames} frames, mean {mean:.2}us ({:.2}%), p99 {:.2}us, worst {:.2}us, {late}/12000 late",
+            mean * 100. / deadline,
+            times[11880],
+            times[11999]
+        );
+    }
+}
+
+#[test]
+fn older_delay_projects_restore_free_time_and_disable_duck_on_an_edited_instance() {
+    let mut state =
+        daw_plugins::preset_state(daw_plugins::DELAY_ID, &[(0, 500.), (4, 0.35)]).unwrap();
+    // Original five-id ODP1 state, before Sync and Duck were added.
+    state.truncate(8 + 5 * 12);
+    state[4..8].copy_from_slice(&5_u32.to_le_bytes());
+    use daw_plugins::host_api::delay::{DUCK, SYNC, TIME};
+    let edited =
+        daw_plugins::preset_state(daw_plugins::DELAY_ID, &[(SYNC, 6.), (DUCK, 0.8)]).unwrap();
+    let (mut plugin, node) = LoadedClapPlugin::load_from_path(
+        Path::new(BUILTIN_BUNDLE_PATH),
+        daw_plugins::DELAY_ID,
+        "",
+        ClapPluginRole::Effect(0),
+        RATE,
+        MAX_BLOCK_FRAMES,
+        Some(&edited),
+    )
+    .unwrap();
+    plugin.deactivate_node(node);
+    let canonical = plugin.save_state().unwrap();
+    plugin.load_state(&state).unwrap();
+    let params = plugin.list_params();
+    let read = |id| params.iter().find(|p| p.id == id).unwrap().value;
+    assert_eq!((read(TIME), read(SYNC), read(DUCK)), (500., 0., 0.));
+    plugin.load_state(&edited).unwrap();
+    assert_eq!(plugin.save_state().unwrap(), canonical);
 }

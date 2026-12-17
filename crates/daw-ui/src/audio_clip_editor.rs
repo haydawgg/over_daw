@@ -88,10 +88,6 @@ impl AudioClipEditor {
             self.scroll_secs = 0.0;
             self.drag = AudioEditorDrag::None;
         }
-        if !ui.input(|i| i.pointer.primary_down()) {
-            self.drag = AudioEditorDrag::None;
-        }
-
         let Some(track_name) = project.track(track_id).map(|t| t.name.clone()) else {
             return out;
         };
@@ -461,6 +457,11 @@ impl AudioClipEditor {
             playhead_tick,
             &mut out,
         );
+        // egui can deliver the final pointer movement on the release frame.
+        // Keep the active mode until the canvas has consumed that position.
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.drag = AudioEditorDrag::None;
+        }
         out
     }
 
@@ -541,7 +542,8 @@ impl AudioClipEditor {
                 self.scroll_secs = (at - length / 2.).clamp(0., (window_secs - length).max(0.));
             }
             if span < window_secs {
-                ui.add(
+                crate::theme::native_slider(
+                    ui,
                     egui::Slider::new(&mut self.scroll_secs, 0.0..=window_secs - span)
                         .show_value(false),
                 )
@@ -558,11 +560,11 @@ impl AudioClipEditor {
             self.canvas_rect = Some(wave_rect);
         }
         let wp = ui.painter_at(wave_rect);
-        wp.rect_filled(wave_rect, 4.0, egui::Color32::from_rgb(20, 26, 32));
+        wp.rect_filled(wave_rect, 4.0, theme::role::WAVE_WELL);
         wp.rect_stroke(
             wave_rect,
             4.0,
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(56, 84, 92)),
+            egui::Stroke::new(1.0, theme::role::WAVE_EDGE),
             egui::StrokeKind::Inside,
         );
 
@@ -620,9 +622,9 @@ impl AudioClipEditor {
             draw_waveform(
                 &wp,
                 wave_inner,
-                &buf.peaks,
+                buf,
                 clip.gain,
-                egui::Color32::from_rgb(138, 246, 222),
+                theme::role::WAVEFORM,
                 |u| {
                     let x = wave_inner.left() + u as f32 * wave_inner.width();
                     let frac = ((x - wave_rect.left()) / wave_rect.width().max(1.0)) as f64;
@@ -637,7 +639,7 @@ impl AudioClipEditor {
                 egui::Align2::CENTER_CENTER,
                 "Audio unavailable",
                 egui::FontId::proportional(12.0),
-                egui::Color32::from_rgb(155, 168, 185),
+                theme::palette::TEXT_DIM,
             );
         }
 
@@ -665,10 +667,7 @@ impl AudioClipEditor {
                             egui::pos2(x, wave_rect.top() + 14.0),
                             egui::pos2(x, wave_rect.bottom() - 4.0),
                         ],
-                        egui::Stroke::new(
-                            1.0,
-                            egui::Color32::from_rgba_unmultiplied(138, 246, 222, 65),
-                        ),
+                        egui::Stroke::new(1.0, theme::alpha(theme::role::WAVEFORM, 65)),
                     );
                 }
             }
@@ -714,13 +713,13 @@ impl AudioClipEditor {
                 poly.push(egui::pos2(from_x, top));
                 wp.add(egui::Shape::convex_polygon(
                     poly,
-                    egui::Color32::from_rgba_unmultiplied(8, 10, 14, 110),
+                    theme::alpha(theme::palette::SCRIM, 110),
                     egui::Stroke::NONE,
                 ));
                 for pair in points.windows(2) {
                     wp.line_segment(
                         [pair[0], pair[1]],
-                        egui::Stroke::new(1.5, egui::Color32::from_white_alpha(200)),
+                        egui::Stroke::new(1.5, theme::alpha(theme::palette::HIGHLIGHT, 200)),
                     );
                 }
             };
@@ -733,12 +732,12 @@ impl AudioClipEditor {
                 wp.circle_filled(
                     egui::pos2(x, wave_rect.center().y),
                     4.5,
-                    egui::Color32::WHITE,
+                    theme::palette::HIGHLIGHT,
                 );
                 wp.circle_stroke(
                     egui::pos2(x, wave_rect.center().y),
                     4.5,
-                    egui::Stroke::new(1.0, egui::Color32::from_black_alpha(160)),
+                    egui::Stroke::new(1.0, theme::alpha(theme::palette::SHADOW, 160)),
                 );
             }
         }
@@ -771,7 +770,7 @@ impl AudioClipEditor {
                         ],
                         egui::Stroke::new(
                             if is_bar { 1.0 } else { 0.6 },
-                            egui::Color32::from_white_alpha(if is_bar { 110 } else { 50 }),
+                            theme::alpha(theme::palette::HIGHLIGHT, if is_bar { 110 } else { 50 }),
                         ),
                     );
                     if is_bar {
@@ -779,8 +778,8 @@ impl AudioClipEditor {
                             egui::pos2(x + 3.0, wave_rect.top() + 7.0),
                             egui::Align2::LEFT_CENTER,
                             format!("{}", bar + 1),
-                            egui::FontId::monospace(9.0),
-                            egui::Color32::from_white_alpha(150),
+                            egui::FontId::monospace(10.0),
+                            theme::alpha(theme::palette::HIGHLIGHT, 150),
                         );
                     }
                 }
@@ -802,7 +801,7 @@ impl AudioClipEditor {
                     egui::pos2(x, cy + 4.0),
                     egui::pos2(x - 4.0, cy),
                 ],
-                egui::Color32::from_rgb(255, 196, 96),
+                theme::role::WARP,
                 egui::Stroke::NONE,
             ));
             wp.line_segment(
@@ -810,10 +809,7 @@ impl AudioClipEditor {
                     egui::pos2(x, wave_rect.top() + 12.0),
                     egui::pos2(x, wave_rect.bottom()),
                 ],
-                egui::Stroke::new(
-                    1.0,
-                    egui::Color32::from_rgba_unmultiplied(255, 196, 96, 110),
-                ),
+                egui::Stroke::new(1.0, theme::alpha(theme::role::WARP, 110)),
             );
         }
 
@@ -827,7 +823,7 @@ impl AudioClipEditor {
                         egui::pos2(x, wave_rect.top()),
                         egui::pos2(x, wave_rect.bottom()),
                     ],
-                    egui::Stroke::new(1.8, egui::Color32::from_rgb(110, 232, 255)),
+                    egui::Stroke::new(1.8, theme::role::PLAYHEAD_LINE),
                 );
             }
         }
@@ -842,7 +838,7 @@ impl AudioClipEditor {
                 wp.rect_filled(
                     rect.intersect(wave_rect),
                     0.,
-                    egui::Color32::from_rgba_unmultiplied(255, 76, 56, 155),
+                    theme::alpha(theme::role::DROPOUT, 155),
                 );
             }
         }
@@ -929,10 +925,15 @@ impl AudioClipEditor {
                 out.seek_tick = Some(tick_at_x(pos.x));
             }
         }
+        let dragging = wave_resp.dragged_by(egui::PointerButton::Primary);
         if self.drag != AudioEditorDrag::None
-            && wave_resp.dragged()
+            && (dragging || wave_resp.drag_stopped_by(egui::PointerButton::Primary))
             && let Some(pos) = wave_resp.interact_pointer_pos()
         {
+            if self.drag != AudioEditorDrag::Seek {
+                out.gesture_active |= dragging;
+                out.discrete_edited |= !dragging;
+            }
             match self.drag {
                 AudioEditorDrag::Seek => {
                     out.seek_tick = Some(tick_at_x(pos.x));
@@ -953,7 +954,6 @@ impl AudioClipEditor {
                             out.audio_clips_dirty = true;
                         }
                     }
-                    out.gesture_active = true;
                 }
                 AudioEditorDrag::Slip {
                     start_x,
@@ -1002,7 +1002,6 @@ impl AudioClipEditor {
                         );
                         out.audio_clips_dirty = true;
                     }
-                    out.gesture_active = true;
                 }
                 AudioEditorDrag::Warp(idx) => {
                     let alt = ui.input(|i| i.modifiers.alt);
@@ -1046,7 +1045,6 @@ impl AudioClipEditor {
                             }
                         }
                     }
-                    out.gesture_active = true;
                 }
                 AudioEditorDrag::None => {}
             }
@@ -1635,20 +1633,24 @@ mod tests {
             center + egui::vec2(12.0, 0.0),
         )]);
         harness.frame_full(vec![egui::Event::PointerMoved(
-            center + egui::vec2(rect.width() * 0.4, 0.0),
+            center + egui::vec2(rect.width() * 0.2, 0.0),
         )]);
-        harness.frame_full(vec![button(
+        // The last 20% of the motion is delivered only on release.
+        let release = harness.frame(vec![button(
             center + egui::vec2(rect.width() * 0.4, 0.0),
             false,
         )]);
+        assert!(release.audio_clips_dirty);
+        assert!(!release.gesture_active);
+        assert_eq!(harness.editor.drag, AudioEditorDrag::None);
         let offset = harness
             .project
             .audio_clip(harness.track, harness.clip)
             .unwrap()
             .offset_secs;
         assert!(
-            (0.0..0.9).contains(&offset),
-            "slipping right should decrease offset from 1.0, got {offset}"
+            (offset - 0.6).abs() < 0.001,
+            "slip should land at the release position, got offset {offset}"
         );
 
         // Drag far left: clamped at max_offset = full - window = 2 s.

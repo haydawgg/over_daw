@@ -23,6 +23,10 @@ const PARAMS: &[ParamSpec] = &[
     ParamSpec::new(6, "Mix", 0.0, 1.0, 1.0, Unit::Percent),
 ];
 
+/// Linear factor (about -0.009 dB) that keeps the quiet-detector shortcut
+/// strictly below the knee, whatever the rounding of `gain_to_db`.
+const QUIET_FLOOR_MARGIN: f32 = 0.999;
+
 pub struct Compressor {
     sample_rate: f32,
     /// Current gain reduction in dB (positive numbers reduce).
@@ -31,6 +35,10 @@ pub struct Compressor {
     mix: Smoothed,
     /// Per-sample sidechain peak levels for the current span (empty = none).
     sidechain_peak: Box<[f32]>,
+    /// Frames of `sidechain_peak` written by the last `set_sidechain`; the
+    /// rest reads as silence (clearing it per call cost a full max-block
+    /// fill every process).
+    sidechain_frames: usize,
     sidechain_active: bool,
     /// Explicit host connection signal (see `Kernel::set_sidechain_connected`).
     sidechain_connected: bool,
@@ -50,6 +58,18 @@ pub fn gain_reduction(level_db: f32, threshold: f32, ratio: f32, knee: f32) -> f
 }
 
 impl Compressor {
+    /// Sidechain detector level at `index`: silence past the frames the
+    /// last span supplied, and the last sample past the buffer's end.
+    fn sidechain_peak_at(&self, index: usize) -> f32 {
+        if index < self.sidechain_frames {
+            self.sidechain_peak[index]
+        } else if self.sidechain_frames == self.sidechain_peak.len() {
+            self.sidechain_peak[self.sidechain_frames - 1]
+        } else {
+            0.0
+        }
+    }
+
     /// The gain reduction the compressor is currently applying, in dB.
     pub fn reduction_db(&self) -> f32 {
         self.reduction
@@ -78,6 +98,7 @@ impl Kernel for Compressor {
             makeup: Smoothed::new(0.02, sample_rate),
             mix: Smoothed::new(0.02, sample_rate),
             sidechain_peak: vec![0.0; max_frames.max(1)].into_boxed_slice(),
+            sidechain_frames: 0,
             sidechain_active: false,
             sidechain_connected: false,
         }
@@ -88,6 +109,7 @@ impl Kernel for Compressor {
         self.makeup.reset();
         self.mix.reset();
         self.sidechain_peak.fill(0.0);
+        self.sidechain_frames = 0;
         self.sidechain_active = false;
         self.sidechain_connected = false;
     }
@@ -106,7 +128,7 @@ impl Kernel for Compressor {
             let peak = left[index].abs().max(right[index].abs());
             self.sidechain_peak[index] = if peak.is_finite() { peak } else { 0.0 };
         }
-        self.sidechain_peak[n..].fill(0.0);
+        self.sidechain_frames = n;
         // Connectedness is explicit (host constant-mask), never inferred
         // from level: a silent gap between kicks must release against the
         // sidechain detector, not fall back to self-compression.
@@ -116,6 +138,15 @@ impl Kernel for Compressor {
     fn render(&mut self, params: &[f32], left: &mut [f32], right: &mut [f32]) {
         let attack = smoothing_coefficient(params[ATTACK] * 0.001, self.sample_rate);
         let release = smoothing_coefficient(params[RELEASE] * 0.001, self.sample_rate);
+        // Below the knee's lower edge the curve is exactly zero, so a
+        // detector under this linear floor (kept a hair low so rounding in
+        // the dB conversion can't matter) skips the per-sample log.
+        let quiet_floor =
+            db_to_gain(params[THRESHOLD] - params[KNEE].max(0.0) * 0.5) * QUIET_FLOOR_MARGIN;
+        // `db_to_gain` of an unchanged argument is reused: once makeup and
+        // reduction settle, the per-sample `powf` disappears.
+        let mut last_gain_db = f32::NAN;
+        let mut last_gain = 1.0;
         for (index, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
             // Non-finite samples are silenced, never passed through.
             if !l.is_finite() {
@@ -127,12 +158,16 @@ impl Kernel for Compressor {
             // A connected sidechain drives the detector instead
             // of the effect's own input (the input is never passed through).
             let detector = if self.sidechain_active {
-                self.sidechain_peak[index.min(self.sidechain_peak.len() - 1)]
+                self.sidechain_peak_at(index)
             } else {
                 l.abs().max(r.abs())
             };
-            let level = gain_to_db(detector);
-            let target = gain_reduction(level, params[THRESHOLD], params[RATIO], params[KNEE]);
+            let target = if detector < quiet_floor {
+                0.0
+            } else {
+                let level = gain_to_db(detector);
+                gain_reduction(level, params[THRESHOLD], params[RATIO], params[KNEE])
+            };
             let coefficient = if target > self.reduction {
                 attack
             } else {
@@ -140,7 +175,12 @@ impl Kernel for Compressor {
             };
             self.reduction += (target - self.reduction) * coefficient;
             let mix = self.mix.next(params[MIX]);
-            let gain = db_to_gain(self.makeup.next(params[MAKEUP]) - self.reduction);
+            let gain_db = self.makeup.next(params[MAKEUP]) - self.reduction;
+            if gain_db != last_gain_db {
+                last_gain_db = gain_db;
+                last_gain = db_to_gain(gain_db);
+            }
+            let gain = last_gain;
             let wet = 1.0 - mix + mix * gain;
             *l *= wet;
             *r *= wet;

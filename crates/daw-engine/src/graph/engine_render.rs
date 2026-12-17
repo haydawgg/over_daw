@@ -11,13 +11,26 @@ impl AudioEngine {
         &mut self,
         output: &mut [T],
         channels: usize,
-        mut convert: impl FnMut(f32) -> T,
+        convert: impl FnMut(f32) -> T,
     ) {
         let started_ns = monotonic_ns();
         self.flush_garbage_overflow();
         self.drain_commands();
         self.drain_clap_commands();
         self.drain_midi_events();
+        // Routing is settled for this callback: cache the plan until it ends.
+        self.mixer.plan.begin();
+        self.render_drained(output, channels, convert, started_ns);
+        self.mixer.plan.end();
+    }
+
+    fn render_drained<T: Copy>(
+        &mut self,
+        output: &mut [T],
+        channels: usize,
+        mut convert: impl FnMut(f32) -> T,
+        started_ns: u64,
+    ) {
         self.mixer.reset_block_peaks();
 
         // A fresh play resets the integrated loudness measurement.
@@ -36,6 +49,10 @@ impl AudioEngine {
         if total_frames == 0 {
             self.publish_telemetry(0.0, 0.0, started_ns);
             return;
+        }
+
+        if let Some(feed) = &mut self.mixer.monitor {
+            feed.begin_output_callback(total_frames);
         }
 
         let mut peak_left = 0.0_f32;
@@ -64,15 +81,17 @@ impl AudioEngine {
                     .apply_master_automation(sequencer.master_param_automation(), |delay| {
                         sequencer.tick_delayed_by(delay)
                     });
-                self.auto_master_volume = if self.mixer.stem_taps_active() {
-                    None
-                } else {
-                    daw_core::automation_value(
-                        sequencer.master_volume_automation(),
-                        sequencer.tick_delayed_by(self.output_latency_frames() as u64),
-                    )
-                    .map(sanitize_volume)
-                };
+                let master_volume = sequencer.master_volume_automation();
+                self.auto_master_volume =
+                    if self.mixer.stem_taps_active() || master_volume.is_empty() {
+                        None
+                    } else {
+                        daw_core::automation_value(
+                            master_volume,
+                            sequencer.tick_delayed_by(self.output_latency_frames() as u64),
+                        )
+                        .map(sanitize_volume)
+                    };
             }
             let target_master = if self.mixer.stem_taps_active() {
                 1.0
@@ -128,7 +147,8 @@ impl AudioEngine {
                 // to this insert's input (the compensated master arrival plus
                 // every earlier master insert) with one line per master slot,
                 // so a compressor's detector hears the same audio it ducks.
-                let master_paths = self.mixer.path_latencies();
+                // Only a master insert with a sidechain needs the path plan.
+                let mut master_paths: Option<PathLatencies> = None;
                 for fx_index in 0..daw_core::MAX_TRACK_EFFECTS {
                     let source_id = self
                         .mixer
@@ -142,6 +162,8 @@ impl AudioEngine {
                     });
                     match src_index.flatten() {
                         Some(src_index) => {
+                            let master_paths =
+                                master_paths.get_or_insert_with(|| self.mixer.path_latencies());
                             let source_delay = master_paths
                                 .master
                                 .saturating_sub(master_paths.out_time[src_index])
@@ -203,6 +225,18 @@ impl AudioEngine {
                 }
             }
 
+            // Master-bus selection: feed the analyzer and scope from the
+            // final post-FX, post-gain master signal (the per-channel
+            // scope path only knows track channels, never the master).
+            let master_selected = self.telemetry.get_selected_track_id() == daw_core::MASTER_BUS_ID
+                && !self.mixer.stem_taps_active();
+            let mut master_analyzer_buf = [0.0_f32; 128];
+            let mut master_analyzer_len = 0_usize;
+            if master_selected {
+                let scope_len = self.mixer.scope_scratch.len();
+                self.mixer.scope_scratch[..chunk_frames.min(scope_len)].fill(0.0);
+            }
+
             // Master fader and mono check apply to the instrument mix only:
             // the metronome and sample preview are monitor signals and must
             // not move LUFS, master peaks, the fader reading, or mono.
@@ -227,6 +261,21 @@ impl AudioEngine {
                 };
                 peak_left = peak_left.max(l.abs());
                 peak_right = peak_right.max(r.abs());
+                if master_selected {
+                    let mono = 0.5 * (l + r);
+                    if i < self.mixer.scope_scratch.len() {
+                        self.mixer.scope_scratch[i] = mono;
+                    }
+                    master_analyzer_buf[master_analyzer_len] = mono;
+                    master_analyzer_len += 1;
+                    if master_analyzer_len == master_analyzer_buf.len() {
+                        self.telemetry.push_analyzer(
+                            daw_core::MASTER_BUS_ID,
+                            master_analyzer_buf.iter().copied(),
+                        );
+                        master_analyzer_len = 0;
+                    }
+                }
                 self.loudness.push_frame(l, r);
                 self.scratch_left[i] = l;
                 self.scratch_right[i] = r;
@@ -256,18 +305,6 @@ impl AudioEngine {
             let out_slice =
                 &mut output[frame_offset * channels..(frame_offset + chunk_frames) * channels];
 
-            // Master-bus selection: feed the analyzer and scope from the
-            // final post-FX, post-gain master signal (the per-channel
-            // scope path only knows track channels, never the master).
-            let master_selected = self.telemetry.get_selected_track_id() == daw_core::MASTER_BUS_ID
-                && !self.mixer.stem_taps_active();
-            let mut master_analyzer_buf = [0.0_f32; 128];
-            let mut master_analyzer_len = 0_usize;
-            if master_selected {
-                let scope_len = self.mixer.scope_scratch.len();
-                self.mixer.scope_scratch[..chunk_frames.min(scope_len)].fill(0.0);
-            }
-
             let direct_active = !self.mixer.stem_taps_active()
                 && self
                     .mixer
@@ -288,31 +325,14 @@ impl AudioEngine {
                 } else {
                     (d0_l, d0_r)
                 };
+                // Out 1/2 shares the main speakers, not the master bus.
+                // Direct audio and test tones belong only in the monitor peak.
                 let (l, r) = (master_l + d0_l, master_r + d0_r);
-                if direct_active {
-                    peak_left = peak_left.max(d0_l.abs());
-                    peak_right = peak_right.max(d0_r.abs());
-                }
                 let (l, r) = if self.output_soft_clip && !self.mixer.stem_taps_active() {
                     (soft_clip(l), soft_clip(r))
                 } else {
                     (l, r)
                 };
-                if master_selected {
-                    let mono = 0.5 * (l + r);
-                    if i < self.mixer.scope_scratch.len() {
-                        self.mixer.scope_scratch[i] = mono;
-                    }
-                    master_analyzer_buf[master_analyzer_len] = mono;
-                    master_analyzer_len += 1;
-                    if master_analyzer_len == master_analyzer_buf.len() {
-                        self.telemetry.push_analyzer(
-                            daw_core::MASTER_BUS_ID,
-                            master_analyzer_buf.iter().copied(),
-                        );
-                        master_analyzer_len = 0;
-                    }
-                }
                 let base = i * channels;
                 if channels == 1 {
                     let mono = 0.5 * (l + r);
@@ -394,15 +414,18 @@ impl AudioEngine {
     /// Asks the host for larger buffers for delay lines that had to clamp
     /// their delay this block (growable engines; allocation-free here).
     fn request_delay_growth(&mut self) -> bool {
+        // The queue only fills through the pushes below (its consumer only
+        // drains it), so check it once up front and after each push rather
+        // than with an atomic load per delay line.
+        if self.delay_grow_tx.is_full() {
+            return true;
+        }
         let mut growing = false;
         for (slot, channel) in self.mixer.channels.iter_mut().enumerate() {
             if !channel.in_use {
                 continue;
             }
             for (line, max) in DELAY_LINE_MAX.iter().enumerate() {
-                if self.delay_grow_tx.is_full() {
-                    return true;
-                }
                 let Some(delay) = channel.delay_line_mut(line as u8) else {
                     continue;
                 };
@@ -410,11 +433,22 @@ impl AudioEngine {
                 if let Some(frames) = delay.growth_request(*max) {
                     // Round up so small latency changes don't re-grow.
                     let frames = frames.next_power_of_two().min(*max);
-                    let _ = self.delay_grow_tx.push(DelayGrowRequest {
-                        slot: slot as u16,
-                        line: line as u8,
-                        frames: frames as u32,
-                    });
+                    if self
+                        .delay_grow_tx
+                        .push(DelayGrowRequest {
+                            slot: slot as u16,
+                            line: line as u8,
+                            frames: frames as u32,
+                        })
+                        .is_err()
+                    {
+                        // Ring full: let the same request retry next callback.
+                        delay.cancel_growth_request();
+                        return true;
+                    }
+                    if self.delay_grow_tx.is_full() {
+                        return true;
+                    }
                 }
             }
         }
@@ -435,7 +469,9 @@ impl AudioEngine {
             let (id, mask) = if channel.in_use {
                 (
                     channel.track_id,
-                    self.mixer.clap_rack.failed_mask(channel.track_id),
+                    self.mixer
+                        .clap_rack
+                        .failed_mask_hinted(channel.track_id, slot),
                 )
             } else {
                 (0, 0)
@@ -459,6 +495,7 @@ impl AudioEngine {
             &track_peaks,
             timing,
             daw_core::TelemetryBlockExtras {
+                loop_wraps: self.sequencer.loop_wraps,
                 output_latency_frames: u32::try_from(self.output_latency_frames())
                     .unwrap_or(u32::MAX),
                 latency_capped: self.mixer.latency_capped() || self.mixer.master_latency_capped(),
@@ -469,7 +506,7 @@ impl AudioEngine {
         );
     }
 
-    /// Mixes the audition preview into the scratch buffers (linear-interp
+    /// Mixes the audition preview into the scratch buffers (band-limited downsampling, linear
     /// resampling from the buffer's rate to the engine rate). A finished
     /// preview retires its buffer through the garbage queue — dropping it
     /// here could deallocate on the audio thread.
@@ -488,17 +525,22 @@ impl AudioEngine {
         }
         let step = f64::from(buffer.sample_rate.max(1)) / f64::from(self.sample_rate.max(1));
         let mut finished = false;
+        let (left, right) = (buffer.left_slice(), buffer.right_slice());
         for i in 0..frames {
             let index = self.preview_pos.floor() as usize;
             if index + 1 >= total {
                 finished = true;
                 break;
             }
-            let frac = (self.preview_pos - index as f64) as f32;
-            let l =
-                buffer.left_slice()[index] * (1.0 - frac) + buffer.left_slice()[index + 1] * frac;
-            let r =
-                buffer.right_slice()[index] * (1.0 - frac) + buffer.right_slice()[index + 1] * frac;
+            let (l, r) = if step > 1.0 {
+                sinc_at_stereo(left, right, self.preview_pos, step)
+            } else {
+                let frac = (self.preview_pos - index as f64) as f32;
+                (
+                    left[index] * (1.0 - frac) + left[index + 1] * frac,
+                    right[index] * (1.0 - frac) + right[index + 1] * frac,
+                )
+            };
             self.scratch_left[i] += l * self.preview_gain;
             self.scratch_right[i] += r * self.preview_gain;
             self.preview_pos += step;

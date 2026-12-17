@@ -9,9 +9,6 @@
 //! - Each on-state color has exactly one meaning (see [`role`]).
 //! - Heights come from [`Size`] (20 / 24 / 32 pt); radii from [`radius`] (4 / 8 / 12 / 16 pt).
 
-// The full kit is ported ahead of the surfaces that use it; later passes adopt the rest.
-#![allow(dead_code)]
-
 use std::sync::Arc;
 
 use eframe::egui::{
@@ -41,8 +38,6 @@ pub mod palette {
     pub const CANVAS: Color32 = Color32::from_rgb(13, 16, 23);
     /// Alternate bar shading on the canvas (zebra bars).
     pub const CANVAS_ALT: Color32 = Color32::from_rgb(17, 21, 30);
-    /// Pinned ruler strips above editing canvases.
-    pub const RULER: Color32 = Color32::from_rgb(20, 24, 33);
     /// Primary panels (`surface`).
     pub const BG1: Color32 = Color32::from_rgb(20, 24, 33);
     /// Tonal cards sitting on `BG1` (`surface_container`).
@@ -55,8 +50,6 @@ pub mod palette {
     pub const BG4: Color32 = Color32::from_rgb(51, 61, 79);
     /// Subtle structural hairline between sections (`outline_variant`, ~7% white).
     pub const DIVIDER: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18);
-    /// Subtle hairline for tonal outlines (~7% white).
-    pub const CARD_BORDER: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18);
     /// Control borders and text inputs (`outline`, ~16% white).
     pub const BORDER: Color32 = Color32::from_rgba_premultiplied(41, 41, 41, 41);
     /// Borders on hover / emphasis (~28% white).
@@ -65,11 +58,177 @@ pub mod palette {
     pub const TEXT: Color32 = Color32::from_rgb(228, 233, 241);
     /// Secondary text and labels (≥ 7:1 on BG1).
     pub const TEXT_MUTED: Color32 = Color32::from_rgb(166, 176, 194);
+    /// Recessed display wells: device graphs, meter bodies, velocity lanes.
+    pub const WELL: Color32 = Color32::from_rgb(18, 22, 28);
+    /// Unlit meter columns and lane headers, one step above a well.
+    pub const WELL_RAISED: Color32 = Color32::from_rgb(28, 33, 42);
+    /// Hairline around mixer strips and track headers when not selected.
+    pub const STRIP_BORDER: Color32 = Color32::from_rgb(44, 50, 62);
     /// Hints and disabled text (≥ 4.5:1 on BG0 through BG3).
     pub const TEXT_FAINT: Color32 = Color32::from_rgb(146, 156, 176);
     /// Text on light fills (amber, gold, teal).
     pub const TEXT_ON_LIGHT: Color32 = Color32::from_rgb(16, 19, 25);
+    /// Brightest text: track names and active key labels.
+    pub const TEXT_BRIGHT: Color32 = Color32::from_rgb(224, 232, 242);
+    /// Placeholder text inside editors ("Audio unavailable").
+    pub const TEXT_DIM: Color32 = Color32::from_rgb(155, 168, 185);
+    /// Pure white for selected handles, text on colored clips and light tints.
+    /// Use [`super::alpha`] for the translucent hairlines and glints.
+    pub const HIGHLIGHT: Color32 = Color32::WHITE;
+    /// Pure black for handle outlines and shading, usually through [`super::alpha`].
+    pub const SHADOW: Color32 = Color32::BLACK;
+    /// Near-black wash for out-of-range areas, fade masks and tick shadows.
+    pub const SCRIM: Color32 = Color32::from_rgb(8, 10, 14);
+    /// Outline of editor wells, velocity lanes and device meters.
+    pub const LINE: Color32 = Color32::from_rgb(42, 48, 60);
+    /// Center and guide lines inside device displays and lanes.
+    pub const LINE_SOFT: Color32 = Color32::from_rgb(64, 72, 86);
+    /// Line between arrangement lanes, and idle grips.
+    pub const LANE_DIVIDER: Color32 = Color32::from_rgb(40, 46, 58);
+    /// Sunken strips: rulers, the piano-roll key gutter, lane labels.
+    pub const SUNKEN: Color32 = Color32::from_rgb(24, 28, 36);
+    /// Section headers in the track list, and idle drum pads.
+    pub const HEADER: Color32 = Color32::from_rgb(30, 35, 44);
+    /// Automation lane headers in the track list.
+    pub const LANE_HEADER: Color32 = Color32::from_rgb(32, 38, 48);
+    /// The master bus's automation lane headers.
+    pub const MASTER_LANE_HEADER: Color32 = Color32::from_rgb(28, 38, 46);
+    /// Selected row in the track list.
+    pub const SELECTED_ROW: Color32 = Color32::from_rgb(40, 48, 62);
+    /// Filler below the last track.
+    pub const SPACER: Color32 = Color32::from_rgb(26, 30, 38);
+    /// Outline of the pinned master strip.
+    pub const MASTER_EDGE: Color32 = Color32::from_rgb(76, 118, 162);
+    /// Muted clips.
+    pub const MUTED_FILL: Color32 = Color32::from_rgb(66, 72, 82);
+    /// Notes and velocity bars past the clip's end.
+    pub const DISABLED: Color32 = Color32::from_rgb(76, 82, 92);
 }
+
+/// Editor grids: piano-roll rows, arrangement lanes and rulers.
+pub mod grid {
+    use eframe::egui::Color32;
+
+    /// Piano-roll row (white key).
+    pub const ROW: Color32 = Color32::from_rgb(20, 24, 31);
+    /// Piano-roll row for each C.
+    pub const ROW_C: Color32 = Color32::from_rgb(24, 29, 38);
+    /// Piano-roll row (black key).
+    pub const ROW_BLACK: Color32 = super::palette::BG0;
+    /// Rows in the chosen scale, the root and the rest.
+    pub const ROW_ROOT: Color32 = Color32::from_rgb(33, 42, 58);
+    pub const ROW_IN_SCALE: Color32 = Color32::from_rgb(23, 28, 37);
+    /// Rows outside the chosen scale.
+    pub const ROW_OFF_SCALE: Color32 = Color32::from_rgb(11, 13, 18);
+    /// Octave lines in the piano roll, bar lines in the arrangement.
+    pub const MAJOR_LINE: Color32 = Color32::from_rgb(48, 56, 70);
+    /// Row lines in the piano roll, beat lines in the arrangement.
+    pub const MINOR_LINE: Color32 = Color32::from_rgb(31, 36, 46);
+    /// Piano-roll vertical lines: bar, beat and subdivision.
+    pub const BAR_LINE: Color32 = Color32::from_rgb(84, 96, 118);
+    pub const BEAT_LINE: Color32 = Color32::from_rgb(52, 60, 74);
+    pub const SUB_LINE: Color32 = Color32::from_rgb(34, 40, 50);
+    /// Arrangement lane background.
+    pub const LANE: Color32 = Color32::from_rgb(15, 18, 25);
+    /// Lane of the selected track.
+    pub const LANE_SELECTED: Color32 = Color32::from_rgb(24, 29, 38);
+    /// Odd lanes (zebra striping).
+    pub const LANE_ALT: Color32 = Color32::from_rgb(19, 22, 30);
+    /// Odd take lanes.
+    pub const TAKE_ALT: Color32 = Color32::from_rgb(20, 24, 32);
+    /// The piano roll's ruler strip.
+    pub const RULER: Color32 = Color32::from_rgb(30, 38, 50);
+    /// Bar numbers on the rulers.
+    pub const RULER_TEXT: Color32 = Color32::from_rgb(192, 204, 220);
+    /// Ruler ticks for bars and beats.
+    pub const RULER_BAR: Color32 = Color32::from_rgb(108, 122, 144);
+    pub const RULER_BEAT: Color32 = Color32::from_rgb(56, 64, 78);
+    /// End of a MIDI clip and its loop repeats in the piano roll.
+    pub const CLIP_END: Color32 = Color32::from_rgb(200, 120, 80);
+    /// Rubber-band selection.
+    pub const MARQUEE: Color32 = Color32::from_rgb(122, 224, 255);
+    /// Note preview lines inside clips (used translucent).
+    pub const CLIP_LINE: Color32 = Color32::from_rgb(200, 205, 215);
+    /// Outline of unselected notes.
+    pub const NOTE_EDGE: Color32 = Color32::from_rgb(24, 58, 86);
+}
+
+/// Keys: the piano roll's keyboard and the on-screen typing keyboard.
+pub mod keys {
+    use eframe::egui::Color32;
+
+    /// Piano-roll white key and the lighter key used in other views.
+    pub const WHITE: Color32 = Color32::from_rgb(214, 220, 230);
+    pub const WHITE_ALT: Color32 = Color32::from_rgb(203, 210, 222);
+    /// Piano-roll black key and its top edge.
+    pub const BLACK: Color32 = Color32::from_rgb(26, 31, 40);
+    pub const BLACK_TOP: Color32 = Color32::from_rgb(58, 66, 80);
+    /// Divider between white keys.
+    pub const DIVIDER: Color32 = Color32::from_rgb(120, 128, 142);
+    /// Line under each key row.
+    pub const ROW_EDGE: Color32 = Color32::from_rgb(66, 74, 88);
+    /// On-screen typing keyboard: white and black keys, idle and held.
+    pub const TYPING_WHITE: Color32 = Color32::from_rgb(238, 241, 246);
+    pub const TYPING_WHITE_ACTIVE: Color32 = Color32::from_rgb(104, 212, 255);
+    pub const TYPING_BLACK: Color32 = Color32::from_rgb(28, 32, 40);
+    pub const TYPING_BLACK_ACTIVE: Color32 = Color32::from_rgb(66, 178, 238);
+    /// Typing keyboard outlines.
+    pub const TYPING_EDGE: Color32 = Color32::from_rgb(70, 78, 92);
+    pub const TYPING_BLACK_EDGE: Color32 = Color32::from_rgb(12, 15, 20);
+    /// Typing keyboard labels: octave names and key hints.
+    pub const TYPING_LABEL: Color32 = Color32::from_rgb(48, 56, 68);
+    pub const TYPING_HINT: Color32 = Color32::from_rgb(110, 120, 136);
+    pub const TYPING_BLACK_HINT: Color32 = Color32::from_rgb(200, 210, 224);
+    /// Drum-kit rows in the piano roll's key gutter.
+    pub const DRUM: Color32 = Color32::from_rgb(32, 38, 48);
+}
+
+/// Track identity colors. The hues stay clear of the role colors that sit
+/// beside them on track headers (record red, solo amber, loop gold, monitor
+/// teal, mute magenta), so a track color never reads as a button state.
+pub mod track {
+    use eframe::egui::Color32;
+
+    pub const SKY: Color32 = Color32::from_rgb(76, 178, 232);
+    pub const ROSE: Color32 = Color32::from_rgb(232, 128, 156);
+    pub const EMERALD: Color32 = Color32::from_rgb(92, 198, 124);
+    pub const VIOLET: Color32 = Color32::from_rgb(164, 134, 240);
+    pub const LIME: Color32 = Color32::from_rgb(174, 206, 92);
+    pub const PERIWINKLE: Color32 = Color32::from_rgb(118, 144, 244);
+    pub const SAGE: Color32 = Color32::from_rgb(148, 186, 140);
+    pub const STEEL: Color32 = Color32::from_rgb(150, 166, 192);
+}
+
+/// Level meters, peak holds and gain reduction.
+pub mod meter {
+    use eframe::egui::Color32;
+
+    /// Lit meter zones: up to -12 dB, up to -3 dB, and above.
+    pub const LOW: Color32 = Color32::from_rgb(88, 212, 130);
+    pub const MID: Color32 = Color32::from_rgb(245, 188, 66);
+    pub const HIGH: Color32 = Color32::from_rgb(235, 78, 78);
+    /// Clip light.
+    pub const CLIP: Color32 = Color32::from_rgb(238, 62, 62);
+    /// Peak-hold line, normally and near 0 dB.
+    pub const HOLD: Color32 = Color32::from_rgb(220, 238, 255);
+    pub const HOLD_HOT: Color32 = Color32::from_rgb(255, 110, 110);
+    /// Compressor gain reduction.
+    pub const REDUCTION: Color32 = Color32::from_rgb(245, 118, 102);
+    /// Spectrum analyzer fill, edge and peak hold (used translucent).
+    pub const SPECTRUM: Color32 = Color32::from_rgb(120, 170, 255);
+    pub const SPECTRUM_EDGE: Color32 = Color32::from_rgb(140, 185, 255);
+    pub const SPECTRUM_PEAK: Color32 = Color32::from_rgb(168, 210, 255);
+}
+
+/// `c` with alpha `a` (0 to 255), for the translucent forms of a token.
+pub fn alpha(c: Color32, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+/// Height of the loop band along the top of the arrangement and clip rulers.
+pub const LOOP_BAND_H: f32 = 4.0;
+/// Height of that band's end brackets.
+pub const LOOP_BRACKET_H: f32 = 10.0;
 
 /// One color per meaning (Material 3 Dark semantic tokens).
 pub mod role {
@@ -123,6 +282,35 @@ pub mod role {
     pub const AUTO_VOLUME: Color32 = Color32::from_rgb(242, 192, 104);
     pub const AUTO_PAN: Color32 = Color32::from_rgb(128, 206, 246);
     pub const AUTO_PARAM: Color32 = Color32::from_rgb(192, 152, 246);
+    /// The playhead line across the editors and the overview needle.
+    pub const PLAYHEAD_LINE: Color32 = Color32::from_rgb(110, 232, 255);
+    /// A take being recorded: fill, outline and live waveform.
+    pub const REC_FILL: Color32 = Color32::from_rgb(150, 38, 46);
+    pub const REC_EDGE: Color32 = Color32::from_rgb(255, 118, 118);
+    pub const REC_WAVE: Color32 = Color32::from_rgb(255, 214, 214);
+    /// A clip whose audio file is missing: fill and outline.
+    pub const MISSING: Color32 = Color32::from_rgb(94, 44, 52);
+    pub const MISSING_EDGE: Color32 = Color32::from_rgb(220, 108, 108);
+    /// Dropouts found in recorded audio (used translucent).
+    pub const DROPOUT: Color32 = Color32::from_rgb(255, 76, 56);
+    /// MIDI Learn: armed glow, armed badge and the learn panel.
+    pub const LEARN: Color32 = Color32::from_rgb(168, 120, 255);
+    pub const LEARN_LINE: Color32 = Color32::from_rgb(196, 150, 255);
+    pub const LEARN_BADGE: Color32 = Color32::from_rgb(130, 82, 220);
+    pub const LEARN_PANEL: Color32 = Color32::from_rgb(88, 58, 170);
+    /// MIDI Learn: a mapped control's glow and badge.
+    pub const MAPPED: Color32 = Color32::from_rgb(92, 198, 255);
+    pub const MAPPED_BADGE: Color32 = Color32::from_rgb(28, 76, 112);
+    /// The visible window in the song overview.
+    pub const OVERVIEW_WINDOW: Color32 = Color32::from_rgb(136, 178, 205);
+    /// Drop preview when placing a file in the arrangement (used translucent).
+    pub const PLACEMENT: Color32 = Color32::from_rgb(90, 180, 214);
+    /// Audio clip editor: waveform, its well and its outline.
+    pub const WAVEFORM: Color32 = Color32::from_rgb(138, 246, 222);
+    pub const WAVE_WELL: Color32 = Color32::from_rgb(20, 26, 32);
+    pub const WAVE_EDGE: Color32 = Color32::from_rgb(56, 84, 92);
+    /// Warp markers.
+    pub const WARP: Color32 = Color32::from_rgb(255, 196, 96);
 }
 
 /// Soft shadow for popovers, menus, and snackbars.
@@ -153,11 +341,6 @@ pub(crate) fn medium() -> FontFamily {
 /// 5-step Material 3 Pro Studio type scale (zero sub-10 pt text).
 pub mod typography {
     use super::*;
-
-    /// 15 pt JetBrains Mono tabular readout (Position, BPM, Meter, Loop bounds).
-    pub fn readout() -> FontId {
-        FontId::new(15.0, FontFamily::Monospace)
-    }
 
     /// 15 pt Inter SemiBold (Window titles, empty-state heading, Inspector track title).
     pub fn title() -> FontId {
@@ -314,8 +497,27 @@ fn apply_style(style: &mut egui::Style) {
     s.menu_margin = Margin::same(8);
     s.window_margin = Margin::same(16);
     s.slider_rail_height = 4.0;
+    // Floating scroll bars drew their thumb in near-white text ink at up to full
+    // opacity, the brightest thing on screen. Keep them a quiet grey that only
+    // brightens while hovered or dragged.
+    s.scroll.active_handle_opacity = 0.35;
+    s.scroll.interact_handle_opacity = 0.6;
     style.drag_value_text_style = egui::TextStyle::Monospace;
-    style.animation_time = 0.12;
+    style.animation_time = ANIMATION_TIME;
+}
+
+/// Seconds for egui's eased transitions and the app's own glides.
+const ANIMATION_TIME: f32 = 0.12;
+
+/// Reduce Motion: zero animation time turns off egui's eased transitions, the
+/// timeline's zoom and follow glides, and the pulsing record indicators.
+pub fn set_reduced_motion(ctx: &egui::Context, reduced: bool) {
+    let time = if reduced { 0.0 } else { ANIMATION_TIME };
+    ctx.style_mut_of(egui::Theme::Dark, |style| style.animation_time = time);
+}
+
+fn reduced_motion(ctx: &egui::Context) -> bool {
+    crate::motion::reduced(ctx)
 }
 
 /// Control heights on the 20 / 24 / 32 scale.
@@ -351,7 +553,7 @@ impl Size {
         }
     }
 
-    const fn radius(self) -> u8 {
+    pub(crate) const fn radius(self) -> u8 {
         match self {
             Self::Small | Self::Medium | Self::Large => radius::SM,
         }
@@ -399,8 +601,6 @@ pub enum Icon {
     ChevronDown,
     Close,
     Fit,
-    #[allow(dead_code)] // Part of the icon set; kept available for help affordances.
-    Help,
     Window,
     Alert,
     /// Speaker: input monitoring.
@@ -411,10 +611,7 @@ pub enum Icon {
     Search,
     Undo,
     Redo,
-    #[allow(dead_code)] // Part of the icon set; not drawn anywhere yet.
-    Check,
     Music,
-    #[allow(dead_code)] // Part of the icon set; kept available for audio input headers.
     Mic,
     /// Vertical 3-dot overflow menu (`⋮`).
     MoreVert,
@@ -552,12 +749,6 @@ impl Button {
         self
     }
 
-    /// Overrides the corner radii (joined split buttons square their inner edges).
-    pub fn corners(mut self, corners: CornerRadius) -> Self {
-        self.corners = Some(corners);
-        self
-    }
-
     /// Exact width, even narrower than the height (split-button chevrons).
     pub fn fixed_width(mut self, width: f32) -> Self {
         self.fixed_width = Some(width);
@@ -572,6 +763,11 @@ impl Button {
 }
 
 /// Mixes two colors in gamma space (`t = 0` → `a`).
+/// `color` moved `t` of the way toward white (highlights, flashes, glints).
+pub fn lighten(color: Color32, t: f32) -> Color32 {
+    mix(color, Color32::WHITE, t)
+}
+
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     a.lerp_to_gamma(b, t.clamp(0.0, 1.0))
 }
@@ -855,9 +1051,22 @@ impl Widget for Button {
                 } else {
                     look.text
                 };
+                // The glyph (never the button) squeezes while held and springs back
+                // past its rest size once on release.
+                let squeeze = crate::motion::spring(
+                    ctx,
+                    response.id.with("icon_press"),
+                    if response.is_pointer_button_down_on() && enabled {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    crate::motion::Spring::PRESS,
+                );
+                let glyph_w = icon_w * (1.0 - 0.14 * squeeze);
                 match (icon, self.morph) {
-                    (Icon::Play, Some(t)) => paint_play_pause(painter, center, icon_w, tint, t),
-                    _ => paint_icon(painter, icon, center, icon_w, tint),
+                    (Icon::Play, Some(t)) => paint_play_pause(painter, center, glyph_w, tint, t),
+                    _ => paint_icon(painter, icon, center, glyph_w, tint),
                 }
                 x += icon_w + if galley.is_some() { gap } else { 0.0 };
             }
@@ -1189,46 +1398,78 @@ pub fn segmented_with_tips<T: PartialEq + Copy>(
         x += *w;
     }
 
+    // Resolve the click before painting anything, so every label and the indicator
+    // agree on one selection in the frame the click lands.
     let mut changed = false;
     let mut responses = Vec::with_capacity(options.len());
-    for (index, ((option, label), seg)) in options.iter().zip(&seg_rects).enumerate() {
+    for (index, ((option, _), seg)) in options.iter().zip(&seg_rects).enumerate() {
         let mut response = ui.interact(*seg, base_id.with(index), Sense::click());
         if let Some(tip) = tips.get(index).filter(|tip| !tip.is_empty()) {
             response = response.on_hover_text(*tip);
         }
+        if response.clicked() && *value != *option {
+            *value = *option;
+            changed = true;
+        }
+        responses.push(response);
+    }
+    for (response, (option, label)) in responses.iter().zip(options) {
         let selected = *value == *option;
         response.widget_info(|| {
             egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, *label)
         });
-        if response.clicked() && !selected {
-            *value = *option;
-            changed = true;
-        }
-        responses.push((response, *option == *value));
     }
 
+    // The indicator's two edges are springs: the edge in the direction of travel
+    // leads and the other catches up, so the pill stretches toward the new label
+    // and settles into it. A click mid-slide turns it around with its momentum.
     let seg_radius = CornerRadius::same(radius::XS);
-    if let Some(sel_idx) = options.iter().position(|(opt, _)| *opt == *value) {
+    let selected_index = options.iter().position(|(opt, _)| *opt == *value);
+    let mut indicator_span = None;
+    if let Some(sel_idx) = selected_index {
+        let ctx = ui.ctx();
         let target = seg_rects[sel_idx];
-        let rel_x = target.left() - rect.left();
-        let anim_x = ui
-            .ctx()
-            .animate_value_with_time(base_id.with("slide_x"), rel_x, 0.14);
-        let anim_w =
-            ui.ctx()
-                .animate_value_with_time(base_id.with("slide_w"), target.width(), 0.14);
-        let indicator = Rect::from_min_size(
-            pos2(rect.left() + anim_x, rect.top() + 2.0),
-            vec2(anim_w, rect.height() - 4.0),
+        let (target_l, target_r) = (target.left() - rect.left(), target.right() - rect.left());
+        let dir_id = base_id.with("slide_dir");
+        let (last_idx, dir) = ctx
+            .data(|d| d.get_temp::<(usize, f32)>(dir_id))
+            .unwrap_or((sel_idx, 0.0));
+        let dir = if sel_idx == last_idx {
+            dir
+        } else if sel_idx > last_idx {
+            1.0
+        } else {
+            -1.0
+        };
+        ctx.data_mut(|d| d.insert_temp(dir_id, (sel_idx, dir)));
+        let (left_spring, right_spring) = if dir > 0.0 {
+            (crate::motion::Spring::TRAIL, crate::motion::Spring::LEAD)
+        } else {
+            (crate::motion::Spring::LEAD, crate::motion::Spring::TRAIL)
+        };
+        let max_x = rect.width() - 2.0;
+        let l = crate::motion::spring(ctx, base_id.with("edge_l"), target_l, left_spring)
+            .clamp(2.0, max_x);
+        let r = crate::motion::spring(ctx, base_id.with("edge_r"), target_r, right_spring)
+            .clamp(l + 4.0, max_x.max(l + 4.0));
+        let indicator = Rect::from_min_max(
+            pos2(rect.left() + l, rect.top() + 2.0),
+            pos2(rect.left() + r, rect.bottom() - 2.0),
         );
         painter.rect_filled(indicator, seg_radius, role::PRIMARY_CONTAINER);
+        indicator_span = Some((indicator.left(), indicator.right()));
     }
 
-    for ((seg, galley), (response, selected)) in seg_rects.iter().zip(galleys).zip(responses) {
+    for ((seg, galley), (response, (option, _))) in seg_rects
+        .iter()
+        .zip(galleys)
+        .zip(responses.iter().zip(options))
+    {
+        let selected = *value == *option;
         let hover = ui.ctx().animate_bool_with_time(
             response.id.with("hover"),
             response.hovered() && !selected,
-            0.09,
+            crate::motion::duration(ui.ctx(), 0.09),
         );
         if !selected && hover > 0.0 {
             painter.rect_filled(
@@ -1237,9 +1478,11 @@ pub fn segmented_with_tips<T: PartialEq + Copy>(
                 mix(Color32::TRANSPARENT, palette::BG3, hover),
             );
         }
-        let focus =
-            ui.ctx()
-                .animate_bool_with_time(response.id.with("focus"), response.has_focus(), 0.10);
+        let focus = ui.ctx().animate_bool_with_time(
+            response.id.with("focus"),
+            response.has_focus(),
+            crate::motion::duration(ui.ctx(), 0.10),
+        );
         if focus > 0.0 {
             painter.rect_stroke(
                 *seg,
@@ -1248,12 +1491,37 @@ pub fn segmented_with_tips<T: PartialEq + Copy>(
                 StrokeKind::Inside,
             );
         }
-        let text = if selected {
-            role::ON_PRIMARY_CONTAINER
+        // Labels light exactly where the indicator covers them, so the color edge
+        // travels across the letters with the pill.
+        let pos = seg.center() - galley.size() / 2.0;
+        let text_rect = Rect::from_min_size(pos, galley.size());
+        let lit_rect = indicator_span.map_or(Rect::NOTHING, |(l, r)| {
+            Rect::from_x_y_ranges(l..=r, text_rect.y_range()).intersect(text_rect)
+        });
+        let unlit = mix(palette::TEXT_MUTED, palette::TEXT, hover);
+        if lit_rect.width() <= 0.5 {
+            painter.galley(pos, galley.clone(), unlit);
         } else {
-            mix(palette::TEXT_MUTED, palette::TEXT, hover)
-        };
-        painter.galley(seg.center() - galley.size() / 2.0, galley, text);
+            // The uncovered parts on either side of the pill.
+            for x in [
+                text_rect.left()..=lit_rect.left(),
+                lit_rect.right()..=text_rect.right(),
+            ] {
+                if x.end() - x.start() > 0.5 {
+                    painter
+                        .with_clip_rect(
+                            Rect::from_x_y_ranges(x, text_rect.y_range())
+                                .intersect(painter.clip_rect()),
+                        )
+                        .galley(pos, galley.clone(), unlit);
+                }
+            }
+        }
+        if lit_rect.width() > 0.5 {
+            painter
+                .with_clip_rect(lit_rect.intersect(painter.clip_rect()))
+                .galley(pos, galley, role::ON_PRIMARY_CONTAINER);
+        }
         if response.hovered() && !selected {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -1287,18 +1555,8 @@ impl<'a> Switch<'a> {
         self
     }
 
-    pub fn color(mut self, color: Color32) -> Self {
-        self.color = color;
-        self
-    }
-
     pub fn tooltip(mut self, text: impl Into<String>) -> Self {
         self.tooltip = Some(text.into());
-        self
-    }
-
-    pub fn accessible_label(mut self, text: impl Into<String>) -> Self {
-        self.accessible_label = Some(text.into());
         self
     }
 }
@@ -1336,7 +1594,7 @@ impl Widget for Switch<'_> {
             let anim = ctx.animate_bool_with_time_and_easing(
                 response.id.with("switch"),
                 *self.on,
-                0.12,
+                crate::motion::duration(ctx, 0.12),
                 emath_ease_out,
             );
             let hover = ctx.animate_bool_with_time(
@@ -1466,18 +1724,11 @@ impl Dropdown {
         self
     }
 
-    #[allow(dead_code)]
-    pub fn min_width(mut self, min_width: f32) -> Self {
-        self.min_width = min_width;
-        self
-    }
-
     pub fn tooltip(mut self, text: impl Into<String>) -> Self {
         self.tooltip = Some(text.into());
         self
     }
 
-    #[allow(dead_code)]
     pub fn accessible_label(mut self, text: impl Into<String>) -> Self {
         self.accessible_label = Some(text.into());
         self
@@ -1600,54 +1851,17 @@ pub fn dialog_frame() -> egui::Frame {
         .inner_margin(Margin::same(16))
 }
 
-/// Borderless Material 3 dialog header bar: 15 pt title on left, optional badge, Ghost Close on right.
-/// Returns `true` when closed via the Close button.
-pub fn dialog_header(
-    ui: &mut Ui,
-    title: &str,
-    status_badge: Option<(&str, Color32)>,
-    open: &mut bool,
-) -> bool {
-    let mut closed = false;
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(title)
-                .family(semibold())
-                .size(15.0)
-                .color(palette::TEXT),
-        );
-        if let Some((text, color)) = status_badge {
-            ui.add_space(4.0);
-            badge(ui, text, color);
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .add(
-                    Button::icon(Icon::Close)
-                        .kind(Kind::Ghost)
-                        .tooltip("Close (Esc)")
-                        .accessible_label(format!("Close {title}")),
-                )
-                .clicked()
-            {
-                *open = false;
-                closed = true;
-            }
-        });
-    });
-    ui.add_space(8.0);
-    closed
-}
-
 /// Determinate Material 3 linear progress bar (`4 px` rounded track, animated primary fill).
 pub fn linear_progress(ui: &mut Ui, fraction: f32) {
     let width = ui.available_width().max(48.0);
     let (rect, _) = ui.allocate_exact_size(vec2(width, 6.0), Sense::hover());
     if ui.is_rect_visible(rect) {
         let clamped = fraction.clamp(0.0, 1.0);
-        let animated =
-            ui.ctx()
-                .animate_value_with_time(ui.scope_id().with("linear_progress"), clamped, 0.16);
+        let animated = ui.ctx().animate_value_with_time(
+            ui.scope_id().with("linear_progress"),
+            clamped,
+            crate::motion::duration(ui.ctx(), 0.16),
+        );
         let painter = ui.painter();
         let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.0));
         painter.rect_filled(track, CornerRadius::same(radius::XS), palette::BG0);
@@ -1808,28 +2022,6 @@ pub fn param_with_reset(
     .inner
 }
 
-/// A captioned parameter row without an explicit reset point.
-pub fn param(
-    ui: &mut Ui,
-    label: &str,
-    value: &mut f32,
-    range: std::ops::RangeInclusive<f32>,
-    unit: Unit,
-    logarithmic: bool,
-) -> Response {
-    param_with_reset(ui, label, value, range, unit, logarithmic, None)
-}
-
-/// One caption plus an arbitrary widget on the same row.
-pub fn labeled(ui: &mut Ui, text: &str, add: impl FnOnce(&mut Ui) -> Response) -> Response {
-    ui.horizontal(|ui| {
-        caption_fixed(ui, text);
-        ui.spacing_mut().slider_width = (ui.available_width() - 62.0).max(48.0);
-        add(ui)
-    })
-    .inner
-}
-
 /// Pane title for the editor that owns note or clip shortcuts. The focused pane gets a single
 /// 6 px focus dot left of its title (its workspace well also gets a focus perimeter).
 pub fn editor_heading(ui: &mut Ui, text: &str, active: bool) -> Response {
@@ -1905,23 +2097,6 @@ pub fn dashed_button(ui: &mut Ui, text: &str) -> Response {
     let galley = painter.layout_no_wrap(format!("+  {text}"), typography::label_regular(), ink);
     painter.galley(rect.center() - galley.size() / 2.0, galley, ink);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// Rounded workspace well behind an editor pane (arrangement, editors, mixer).
-pub fn workspace_well(painter: &egui::Painter, rect: Rect, fill: Color32) {
-    painter.rect_filled(rect, CornerRadius::same(radius::SM), fill);
-}
-
-/// Focus perimeter drawn over a workspace well whose editor owns the keyboard.
-pub fn workspace_focus(painter: &egui::Painter, rect: Rect, active: bool) {
-    if active {
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(radius::SM),
-            Stroke::new(1.0, role::FOCUS.gamma_multiply(0.45)),
-            StrokeKind::Inside,
-        );
-    }
 }
 
 /// Section heading in semibold (15 pt Title).
@@ -2170,12 +2345,7 @@ impl Widget for Slider<'_> {
             if response.has_focus() {
                 // Editors drawn before this slider's panel consult
                 // `slider_has_focus` so their arrow shortcuts don't steal keys.
-                ui.ctx().data_mut(|data| {
-                    data.insert_persisted(
-                        egui::Id::NULL.with("theme_slider_focus"),
-                        response.id.value(),
-                    );
-                });
+                remember_slider(&response);
                 let (presses, fine) = ui.input_mut(|i| {
                     let modifiers = i.modifiers;
                     if modifiers.command || modifiers.ctrl || modifiers.alt {
@@ -2405,7 +2575,23 @@ impl Widget for Slider<'_> {
     }
 }
 
-/// Whether a themed slider currently owns keyboard focus. Editors drawn
+fn remember_slider(response: &Response) {
+    response.ctx.data_mut(|data| {
+        data.insert_temp(egui::Id::NULL.with("theme_slider_focus"), response.id);
+    });
+}
+
+/// A native egui slider, including its number field, participates in the
+/// same arrow-key ownership as the themed faders.
+pub(crate) fn native_slider(ui: &mut Ui, slider: egui::Slider<'_>) -> Response {
+    let response = ui.add(slider);
+    if response.has_focus() {
+        remember_slider(&response);
+    }
+    response
+}
+
+/// Whether a slider currently owns keyboard focus. Editors drawn
 /// before the panel containing the focused slider (the audio-clip panel and
 /// floating plug-in windows paint after the editors) consult this so their
 /// arrow-key shortcuts do not steal keys from the slider. The focused
@@ -2415,8 +2601,8 @@ pub fn slider_has_focus(ctx: &egui::Context) -> bool {
     let Some(focused) = ctx.memory(|memory| memory.focused()) else {
         return false;
     };
-    ctx.data_mut(|data| data.get_persisted::<u64>(egui::Id::NULL.with("theme_slider_focus")))
-        .is_some_and(|slider| slider == focused.value())
+    ctx.data(|data| data.get_temp::<egui::Id>(egui::Id::NULL.with("theme_slider_focus")))
+        == Some(focused)
 }
 
 /// Paints the play triangle morphing into pause bars (`t` 0 → 1).
@@ -2527,15 +2713,6 @@ pub fn paint_icon(painter: &egui::Painter, icon: Icon, center: Pos2, size: f32, 
                 painter.line_segment([corner, corner - vec2(0.0, 0.3 * sy) * size], thin);
             }
         }
-        Icon::Help => {
-            painter.text(
-                center,
-                egui::Align2::CENTER_CENTER,
-                "?",
-                FontId::new(size * 1.15, semibold()),
-                color,
-            );
-        }
         Icon::Window => {
             let r = Rect::from_center_size(center, vec2(size * 0.95, size * 0.8));
             painter.rect_stroke(r, 1.5, thin, StrokeKind::Inside);
@@ -2612,12 +2789,6 @@ pub fn paint_icon(painter: &egui::Painter, icon: Icon, center: Pos2, size: f32, 
                 thin,
             ));
         }
-        Icon::Check => {
-            painter.add(egui::Shape::line(
-                vec![p(-0.38, 0.02), p(-0.10, 0.30), p(0.42, -0.28)],
-                thin,
-            ));
-        }
         Icon::Music => {
             painter.circle_filled(p(-0.26, 0.30), size * 0.15, color);
             painter.circle_filled(p(0.26, 0.20), size * 0.15, color);
@@ -2681,7 +2852,11 @@ pub fn paint_icon(painter: &egui::Painter, icon: Icon, center: Pos2, size: f32, 
 }
 
 /// 0..=1 brightness of a once-per-second pulse (for "recording").
+/// Holds steady at full brightness when motion is reduced.
 pub fn pulse(ctx: &egui::Context, hz: f64) -> f32 {
+    if reduced_motion(ctx) {
+        return 1.0;
+    }
     ctx.request_repaint_after(std::time::Duration::from_millis(33));
     let t = ctx.input(|i| i.time) * hz;
     (0.5 + 0.5 * (t * std::f64::consts::TAU).cos()) as f32
@@ -2713,6 +2888,56 @@ fn stepped_nudge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Colors live in this file only: every other module names a token, so a
+    /// palette change is one edit here.
+    #[test]
+    fn colors_are_only_defined_in_the_theme() {
+        fn visit(dir: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    visit(&path, found);
+                } else if path.extension().is_some_and(|ext| ext == "rs")
+                    && path.file_name().is_some_and(|name| name != "theme.rs")
+                {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    for (n, line) in text.lines().enumerate() {
+                        let literal = [
+                            "Color32::from_rgb(",
+                            "Color32::from_rgba_unmultiplied(",
+                            "Color32::from_rgba_premultiplied(",
+                            "Color32::from_gray(",
+                            "Color32::from_white_alpha(",
+                            "Color32::from_black_alpha(",
+                            "Color32::WHITE",
+                            "Color32::BLACK",
+                        ]
+                        .iter()
+                        .any(|pat| {
+                            line.split(pat).skip(1).any(|rest| {
+                                // A blend of two colors computed at run time is fine.
+                                !pat.ends_with('(')
+                                    || rest.starts_with(|c: char| c.is_ascii_digit())
+                            })
+                        });
+                        if literal {
+                            found.push(format!("{}:{}", path.display(), n + 1));
+                        }
+                    }
+                }
+            }
+        }
+        let mut found = Vec::new();
+        visit(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        assert!(
+            found.is_empty(),
+            "hard-coded colors outside theme.rs: {found:?}"
+        );
+    }
 
     #[test]
     fn text_colors_meet_wcag_aa_on_the_surfaces_they_sit_on() {
@@ -2922,6 +3147,192 @@ mod tests {
         ] {
             check(Button::new(format!("{color:?}")).toggled(true, color, OnStyle::Solid));
         }
+    }
+
+    /// A two-option segmented control driven one 60 Hz frame at a time.
+    struct Segments {
+        ctx: egui::Context,
+        choice: u8,
+        time: f64,
+    }
+
+    /// One frame: the indicator, and for each label the x-span painted lit (if any)
+    /// and whether any part was painted unlit.
+    struct SegFrame {
+        indicator: Rect,
+        lit: [Option<egui::Rangef>; 2],
+        unlit: [bool; 2],
+        text_width: [f32; 2],
+    }
+
+    impl SegFrame {
+        fn fully_lit(&self, label: usize) -> bool {
+            !self.unlit[label]
+                && self.lit[label].is_some_and(|x| x.span() >= self.text_width[label] - 0.5)
+        }
+    }
+
+    impl Segments {
+        fn new(reduced: bool) -> Self {
+            let ctx = egui::Context::default();
+            install(&ctx);
+            set_reduced_motion(&ctx, reduced);
+            let mut segments = Self {
+                ctx,
+                choice: 0,
+                time: 0.0,
+            };
+            segments.frame(vec![]);
+            segments
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> SegFrame {
+            self.time += 1.0 / 60.0;
+            let choice = &mut self.choice;
+            let mut output = self.ctx.run_ui(
+                egui::RawInput {
+                    time: Some(self.time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    segmented(
+                        ui,
+                        "view_test",
+                        choice,
+                        &[(0, "Arrange"), (1, "Mixer")],
+                        Size::Medium,
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            let mut frame = SegFrame {
+                indicator: Rect::NOTHING,
+                lit: [None; 2],
+                unlit: [false; 2],
+                text_width: [0.0; 2],
+            };
+            for clipped in &output.shapes {
+                match &clipped.shape {
+                    egui::Shape::Rect(r) if r.fill == role::PRIMARY_CONTAINER => {
+                        frame.indicator = r.rect;
+                    }
+                    egui::Shape::Text(t) => {
+                        let label = match t.galley.text() {
+                            "Arrange" => 0,
+                            "Mixer" => 1,
+                            _ => continue,
+                        };
+                        frame.text_width[label] = t.galley.size().x;
+                        let shown = Rect::from_min_size(t.pos, t.galley.size())
+                            .intersect(clipped.clip_rect);
+                        if t.fallback_color == role::ON_PRIMARY_CONTAINER {
+                            frame.lit[label] = Some(shown.x_range());
+                        } else {
+                            frame.unlit[label] = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            frame
+        }
+
+        /// Press and release at `x` on one row of the control.
+        fn click(&mut self, x: f32) -> SegFrame {
+            let at = pos2(x, 12.0);
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(vec![egui::Event::PointerMoved(at), button(true)]);
+            self.frame(vec![button(false)])
+        }
+    }
+
+    #[test]
+    fn segmented_labels_are_lit_only_under_the_indicator() {
+        // CR-133: on release the old label used to stay lit beside the new one even
+        // though the indicator had not moved; now light follows the indicator.
+        let mut seg = Segments::new(false);
+        let rest = seg.frame(vec![]);
+        assert!(rest.fully_lit(0) && rest.lit[1].is_none());
+        let mixer_x = rest.indicator.right() + 20.0;
+        let mut frames = vec![seg.click(mixer_x)];
+        assert_eq!(seg.choice, 1);
+        for _ in 0..40 {
+            frames.push(seg.frame(vec![]));
+        }
+        for (n, frame) in frames.iter().enumerate() {
+            let pill = frame.indicator.x_range();
+            for lit in frame.lit.iter().flatten() {
+                assert!(
+                    lit.min >= pill.min - 0.5 && lit.max <= pill.max + 0.5,
+                    "frame {n}: lit text {lit:?} outside the indicator {pill:?}"
+                );
+            }
+        }
+        assert!(
+            frames[0].indicator.left() < rest.indicator.right(),
+            "the click frame starts the slide rather than jumping"
+        );
+    }
+
+    #[test]
+    fn segmented_pill_stretches_toward_the_new_label_then_settles_on_it() {
+        let mut seg = Segments::new(false);
+        let rest = seg.frame(vec![]).indicator;
+        seg.click(rest.right() + 20.0);
+        let mut stretched = false;
+        let mut last = rest;
+        for _ in 0..60 {
+            let now = seg.frame(vec![]).indicator;
+            // The leading edge runs ahead, so mid-way the pill is wider than at rest.
+            stretched |= now.width() > rest.width() + 8.0;
+            last = now;
+        }
+        assert!(stretched, "the pill stretched while travelling");
+        let settled = seg.frame(vec![]);
+        assert_eq!(settled.indicator, last, "settled and stopped moving");
+        assert!(
+            settled.indicator.left() >= rest.right() - 0.5,
+            "sits on Mixer"
+        );
+        assert!(settled.fully_lit(1) && settled.lit[0].is_none());
+    }
+
+    #[test]
+    fn segmented_pill_reverses_mid_slide_without_queueing() {
+        let mut seg = Segments::new(false);
+        let rest = seg.frame(vec![]).indicator;
+        seg.click(rest.right() + 20.0);
+        seg.frame(vec![]);
+        // Back to Arrange before the pill arrives.
+        seg.click(rest.center().x);
+        assert_eq!(seg.choice, 0);
+        for _ in 0..60 {
+            seg.frame(vec![]);
+        }
+        let settled = seg.frame(vec![]);
+        assert!((settled.indicator.left() - rest.left()).abs() < 0.01);
+        assert!((settled.indicator.right() - rest.right()).abs() < 0.01);
+        assert!(settled.fully_lit(0) && settled.lit[1].is_none());
+    }
+
+    #[test]
+    fn reduced_motion_puts_the_segmented_pill_in_place_on_the_click_frame() {
+        // CR-132: the indicator used to slide for 140 ms even with Reduce Motion on.
+        let mut seg = Segments::new(true);
+        let rest = seg.frame(vec![]).indicator;
+        let now = seg.click(rest.right() + 20.0);
+        assert!(
+            now.indicator.left() >= rest.right() - 0.5,
+            "{:?}",
+            now.indicator
+        );
+        assert!(now.fully_lit(1) && now.lit[0].is_none());
     }
 
     #[test]

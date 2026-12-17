@@ -63,8 +63,12 @@ pub(super) fn find_note_hit<'a>(
     // Drum-kit rows are short-stroked: widen the hitbox on the left in
     // DrumKit mode so notes are grabbable at their head. The caller passes
     // the view mode explicitly (pitch-list equality misfires).
+    if visible.is_empty() || !grid_rect.contains(pos) {
+        return None;
+    }
+    let pitch = y_to_pitch(grid_rect.top(), pos.y, row_height, visible);
     for note in notes.iter().rev() {
-        if note.pitch > MAX_PITCH || !visible.contains(&note.pitch) {
+        if note.pitch > MAX_PITCH || note.pitch != pitch {
             continue;
         }
         let nr = note_rect(note, grid_rect, px_per_tick, row_height, visible);
@@ -76,7 +80,7 @@ pub(super) fn find_note_hit<'a>(
         } else {
             nr
         };
-        if hit_rect.contains(pos) {
+        if hit_rect.x_range().contains(pos.x) {
             let handle_w = (nr.width() * 0.35).clamp(3.0, 8.0);
             let is_resize = pos.x >= nr.right() - handle_w;
             return Some((note, is_resize));

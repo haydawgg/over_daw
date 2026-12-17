@@ -180,6 +180,7 @@ impl DawApp {
 
         armed_track_id.store(0, Ordering::Relaxed);
 
+        self.midi_learn.high_ccs.clear();
         self.midi.attach(midi_in_txs);
         // A prior output host belongs to the old engine queue; replace it.
         self.midi_out.host = Some(daw_engine::MidiOutputHost::new(midi_out_rx));
@@ -238,7 +239,13 @@ impl DawApp {
         let (errors, detail) = match &self.audio.host {
             Some(host) => (
                 host.error_count.load(Ordering::Relaxed),
-                host.last_stream_error(),
+                // A later driver error must not hide that the engine has
+                // stopped and the output is silent until a restart.
+                if host.engine_panicked() {
+                    Some(daw_engine::host::ENGINE_PANIC_MESSAGE.to_owned())
+                } else {
+                    host.last_stream_error()
+                },
             ),
             None => (0, None),
         };

@@ -26,6 +26,7 @@ impl ClapAudioNode {
         let vel_byte = velocity.min(127);
         let clap_id = match note_id {
             Some(nid) => {
+                self.sequencer_channels |= 1 << channel;
                 let clap_id = self.next_clap_note_id;
                 self.next_clap_note_id = (clap_id + 1) & CLAP_NOTE_ID_MASK;
                 if let Some(slot) = self.held_seq_notes.iter_mut().find(|s| s.is_none()) {
@@ -171,7 +172,7 @@ impl ClapAudioNode {
             return;
         }
         // Pedal-up / all-notes-off are releases and may use the reserve.
-        let release = value == 0 && matches!(cc, 64 | 123);
+        let release = (cc == 64 && value < 64) || matches!(cc, 120 | 123);
         if !(self.has_room() || release && self.has_release_room()) {
             return;
         }
@@ -232,7 +233,7 @@ impl ClapAudioNode {
         if self.bypassed || !(self.supports_midi_notes || self.supports_clap_notes) {
             return;
         }
-        if !self.has_room() {
+        if !(self.has_room() || bend == 0 && self.has_release_room()) {
             return;
         }
         let channel = channel.unwrap_or(self.midi_channel).min(15);
@@ -333,10 +334,10 @@ impl ClapAudioNode {
         // Reset controllers on every channel this node sounded on, not only
         // the track default: a multi-channel clip may have left a pedal or
         // bend latched on a member channel.
-        let mut channels = 1_u16 << self.midi_channel.min(15);
+        let channels =
+            std::mem::take(&mut self.sequencer_channels) | (1_u16 << self.midi_channel.min(15));
         for i in 0..self.held_seq_notes.len() {
             if let Some(held) = self.held_seq_notes[i].take() {
-                channels |= 1_u16 << held.channel.min(15);
                 self.push_note_off(
                     0,
                     held.pitch,

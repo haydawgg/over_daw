@@ -1,5 +1,7 @@
 //! Opt-in loopback measurement. Use a dedicated line loop or the private
 //! PipeWire test server. No input monitoring, raw samples stay in memory.
+
+#![allow(clippy::unwrap_used)]
 use daw_core::{Command, Project};
 use daw_engine::{
     AudioHost, AudioInput, AudioOutputOptions, InputChannelMap, recording_to_decoded,

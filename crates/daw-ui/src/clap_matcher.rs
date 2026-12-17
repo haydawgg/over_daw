@@ -1,5 +1,6 @@
 use daw_core::ClapPluginConfig;
-use daw_engine::{DiscoveredClapPlugin, InstrumentChoice, InstrumentRole};
+use daw_engine::DiscoveredClapPlugin;
+use daw_transcribe::{InstrumentChoice, InstrumentRole};
 
 /// Minimum score for an automatic match. Only a role-specific hit (a known
 /// synth/sampler for the role, or a drum plug-in for drums) clears it; a

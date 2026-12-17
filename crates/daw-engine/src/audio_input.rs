@@ -3,7 +3,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, HostId, SampleFormat, SizedSample, StreamConfig};
@@ -147,9 +147,12 @@ impl AudioInput {
         let channel_map = Arc::new(AtomicU32::new(channel_map.encode()));
         let (monitor_producer, monitor_consumer) =
             RingBuffer::new(MONITOR_CAPACITY_FRAMES * capture_channels);
+        let monitor_feed =
+            MonitorFeed::with_channels(monitor_consumer, sample_rate, capture_channels);
         let shared = Capture {
             producer,
             monitor: monitor_producer,
+            monitor_burst: Arc::clone(&monitor_feed.burst_frames),
             channels: usize::from(channels.max(1)),
             capture_channels,
             dropped: Arc::clone(&dropped),
@@ -183,11 +186,7 @@ impl AudioInput {
             peak,
             channel_peaks,
             errors,
-            monitor_feed: Some(MonitorFeed::with_channels(
-                monitor_consumer,
-                sample_rate,
-                capture_channels,
-            )),
+            monitor_feed: Some(monitor_feed),
             channel_map,
         })
     }
@@ -288,6 +287,7 @@ struct Capture {
     producer: Producer<f32>,
     /// Monitoring copy; when full (nobody listening) frames are simply not copied.
     monitor: Producer<f32>,
+    monitor_burst: Arc<AtomicUsize>,
     channels: usize,
     capture_channels: usize,
     dropped: Arc<AtomicU64>,
@@ -303,6 +303,10 @@ impl Capture {
         T: SizedSample,
         f32: FromSample<T>,
     {
+        // Publish before the ring writes: a single fresh callback is not stale
+        // audio, even when the engine consumes it in much smaller slices.
+        self.monitor_burst
+            .store(data.len() / self.channels, Ordering::Relaxed);
         let map = InputChannelMap::decode(self.channel_map.load(Ordering::Relaxed));
         let sample_at = |frame: &[T], index: usize| {
             sanitize(<f32 as FromSample<T>>::from_sample_(frame[index]))
@@ -421,6 +425,10 @@ pub struct MonitorFeed {
     ready: Option<usize>,
     consumer: Consumer<f32>,
     primed: bool,
+    /// Most recent hardware input callback length, in input frames.
+    burst_frames: Arc<AtomicUsize>,
+    /// Input frames needed by the entire output callback, before render slicing.
+    output_demand: usize,
     input_rate: u32,
     /// Input frames per output frame.
     step: f64,
@@ -451,6 +459,8 @@ impl MonitorFeed {
             ready: None,
             consumer,
             primed: false,
+            burst_frames: Arc::new(AtomicUsize::new(0)),
+            output_demand: 0,
             input_rate: input_rate.max(1),
             step: 1.0,
             phase: 0.0,
@@ -518,13 +528,29 @@ impl MonitorFeed {
         out
     }
 
+    /// Input and output devices choose their callback sizes independently.
+    /// Several input bursts may be fresh when one output callback begins.
+    pub(crate) fn begin_output_callback(&mut self, frames: usize) {
+        self.output_demand = (frames as f64 * self.step).ceil() as usize;
+    }
+
     /// Cushion and backlog limits in input frames, scaled for faster inputs.
     fn limits(&self) -> (usize, usize) {
         let scale = self.step.max(1.0);
-        (
-            (MONITOR_PRIME_FRAMES as f64 * scale) as usize,
-            (MONITOR_MAX_BACKLOG_FRAMES as f64 * scale) as usize,
-        )
+        // Allow a callback plus a cushion for clock drift and scheduling
+        // jitter. Use both callback sizes, not queue depth: a stalled
+        // listener must still discard old input when it resumes.
+        let burst = self
+            .burst_frames
+            .load(Ordering::Relaxed)
+            .max(self.output_demand)
+            .min(MONITOR_CAPACITY_FRAMES);
+        let prime = ((MONITOR_PRIME_FRAMES as f64 * scale) as usize).max(burst);
+        let max_backlog = ((MONITOR_MAX_BACKLOG_FRAMES as f64 * scale) as usize)
+            .max(2 * burst)
+            .min(MONITOR_CAPACITY_FRAMES - 1)
+            .max(prime);
+        (prime, max_backlog)
     }
 
     fn pop_frame(&mut self) -> Option<InputFrame> {
@@ -544,6 +570,12 @@ impl MonitorFeed {
     }
 
     pub fn add_into(&mut self, left: &mut [f32], right: &mut [f32], frames: usize) {
+        self.begin_output_callback(
+            frames
+                .min(left.len())
+                .min(right.len())
+                .min(crate::graph::MAX_BLOCK_FRAMES),
+        );
         self.begin_chunk();
         self.mix_route(InputChannelMap::default(), left, right, frames);
     }
@@ -576,13 +608,15 @@ impl MonitorFeed {
     }
 
     fn prepare(&mut self, frames: usize) {
-        let (prime, max_backlog) = self.limits();
         let mut available = self.consumer.slots() / self.channels;
+        let (prime, max_backlog) = self.limits();
         if available > max_backlog {
             let skip = available - prime;
             if let Ok(chunk) = self.consumer.read_chunk(skip * self.channels) {
                 chunk.commit_all();
             }
+            // Interpolation must not replay the two frames from before the skip.
+            self.primed = false;
             available = prime;
         }
         if !self.primed {
@@ -782,6 +816,7 @@ mod tests {
                 Capture {
                     producer,
                     monitor,
+                    monitor_burst: Arc::new(AtomicUsize::new(0)),
                     channels: 4,
                     capture_channels: 4,
                     dropped: Arc::new(AtomicU64::new(0)),
@@ -875,6 +910,122 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn monitor_keeps_large_input_callbacks_but_skips_stale_audio() {
+        use crate::graph::CONTROL_BLOCK_FRAMES;
+
+        for burst in [512, 1_024, 2_048] {
+            let (monitor, consumer) = RingBuffer::new(MONITOR_CAPACITY_FRAMES * 2);
+            let (producer, _recording) = RingBuffer::new(32 * burst * 2);
+            let mut feed = MonitorFeed::new(consumer, 48_000);
+            let mut capture = Capture {
+                producer,
+                monitor,
+                monitor_burst: Arc::clone(&feed.burst_frames),
+                channels: 2,
+                capture_channels: 2,
+                dropped: Arc::new(AtomicU64::new(0)),
+                peak: Arc::new(AtomicU32::new(0)),
+                channel_peaks: Arc::new(std::array::from_fn(|_| AtomicU32::new(0))),
+                channel_map: Arc::new(AtomicU32::new(InputChannelMap::default().encode())),
+            };
+            let mut left = [0.0; CONTROL_BLOCK_FRAMES];
+            let mut right = [0.0; CONTROL_BLOCK_FRAMES];
+            let input = [0.25_f32, -0.25].repeat(burst);
+            for _ in 0..16 {
+                assert_no_alloc::assert_no_alloc(|| capture.push(&input));
+                for _ in 0..burst / CONTROL_BLOCK_FRAMES {
+                    left.fill(0.0);
+                    right.fill(0.0);
+                    assert_no_alloc::assert_no_alloc(|| {
+                        feed.add_into(&mut left, &mut right, CONTROL_BLOCK_FRAMES)
+                    });
+                    assert_eq!(left, [0.25; CONTROL_BLOCK_FRAMES]);
+                    assert_eq!(right, [-0.25; CONTROL_BLOCK_FRAMES]);
+                }
+            }
+            // Simulate a stopped listener. Only the newest callback should
+            // be heard, not an old backlog or a cached interpolation sample.
+            capture.push(&input);
+            capture.push(&input);
+            capture.push(&vec![0.75_f32; burst * 2]);
+            left.fill(0.0);
+            right.fill(0.0);
+            feed.add_into(&mut left, &mut right, CONTROL_BLOCK_FRAMES);
+            assert_eq!(left, [0.75; CONTROL_BLOCK_FRAMES]);
+            assert_eq!(right, [0.75; CONTROL_BLOCK_FRAMES]);
+        }
+    }
+
+    #[test]
+    fn monitor_keeps_small_input_bursts_for_the_whole_output_callback() {
+        use crate::clap_host::ClapTrackCommand;
+        use crate::graph::CONTROL_BLOCK_FRAMES;
+
+        // The device's 2,048-frame callback is split into 128-frame slices.
+        // Eight smaller input callbacks may all be fresh when rendering starts.
+        const OUTPUT: usize = 2_048;
+        const INPUT: usize = 256;
+        let project = daw_core::Project::default();
+        let (mut engine, mut io) = crate::AudioEngine::from_project(48_000, &project);
+        let (feed, mut writer) = MonitorFeed::for_test(0, 0.0);
+        feed.burst_frames.store(INPUT, Ordering::Relaxed);
+        io.clap_cmd_tx
+            .push(ClapTrackCommand::SetMonitor {
+                feed: Some(Box::new(feed)),
+            })
+            .unwrap();
+        io.clap_cmd_tx
+            .push(ClapTrackCommand::SetMonitorTrack {
+                track_id: project.tracks[0].id,
+            })
+            .unwrap();
+
+        let mut out = [0.0_f32; OUTPUT * 2];
+        for block in 0..4 {
+            if block == 2 {
+                // A stalled listener left two full output buffers of stale
+                // input. Skip them, but keep the fresh buffer that follows.
+                for _ in 0..2 * OUTPUT * 2 {
+                    writer.push(-0.25).unwrap();
+                }
+            }
+            for _ in 0..OUTPUT / INPUT {
+                for _ in 0..INPUT * 2 {
+                    writer.push(0.25).unwrap();
+                }
+            }
+            assert_no_alloc::assert_no_alloc(|| engine.render_interleaved_f32(&mut out, 2));
+            for (index, slice) in out
+                .as_chunks::<{ CONTROL_BLOCK_FRAMES * 2 }>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                assert!(
+                    slice.iter().all(|&sample| sample > 0.01),
+                    "missing or stale input at output callback {block}, slice {index}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn monitor_callback_demand_uses_input_clock_and_adapts_to_buffer_changes() {
+        let (mut feed, _writer) = MonitorFeed::for_test(0, 0.0);
+        feed.set_output_rate(24_000);
+        feed.begin_output_callback(2_048);
+        assert_eq!(feed.limits().0, 4_096);
+        feed.set_output_rate(96_000);
+        feed.begin_output_callback(2_049);
+        assert_eq!(feed.limits().0, 1_025);
+        feed.begin_output_callback(128);
+        assert_eq!(
+            feed.limits(),
+            (MONITOR_PRIME_FRAMES, MONITOR_MAX_BACKLOG_FRAMES)
+        );
     }
 
     #[test]

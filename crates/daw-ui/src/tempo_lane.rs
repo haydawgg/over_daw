@@ -156,7 +156,11 @@ impl TempoLane {
         painter.hline(prior.x..=rect.right().max(prior.x), prior.y, stroke);
         if let Some(drag) = self.drag {
             let at = pos(drag.point);
-            painter.circle_stroke(at, 5.0, egui::Stroke::new(2.0, egui::Color32::WHITE));
+            painter.circle_stroke(
+                at,
+                5.0,
+                egui::Stroke::new(2.0, crate::theme::palette::HIGHLIGHT),
+            );
             painter.text(
                 at + egui::vec2(7.0, 0.0),
                 egui::Align2::LEFT_CENTER,
@@ -269,7 +273,7 @@ pub(crate) fn ruler_marks(
                 egui::pos2(x + 3.0, y),
                 egui::Align2::LEFT_TOP,
                 format!("{:.1} BPM", point.bpm),
-                egui::FontId::proportional(9.0),
+                egui::FontId::proportional(10.0),
                 role::ACCENT,
             );
             next_label = x + 58.0;
@@ -316,5 +320,40 @@ mod tests {
         }
         assert!(!app.timeline.tempo_lane.editing());
         assert!(app.project.tempo_points.is_empty());
+    }
+
+    #[test]
+    fn escape_closes_the_tempo_editor_on_the_devices_tab_too() {
+        let mut app = crate::DawApp::new();
+        let ctx = egui::Context::default();
+        app.bottom_tab = crate::BottomTab::Devices;
+        app.timeline.tempo_lane.visible = true;
+        app.timeline.tempo_lane.editor = Some(TempoEdit {
+            previous_tick: None,
+            point: TempoPoint {
+                tick: 480,
+                bpm: 90.,
+            },
+        });
+        let raw = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                pressed: true,
+                physical_key: None,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        ctx.run_ui(raw, |ui| {
+            app.handle_keyboard_input(ui.ctx(), 0.);
+            assert!(!crate::modal_focus::shortcuts_allowed(ui.ctx()));
+        })
+        .textures_delta
+        .clear();
+        assert!(
+            !app.timeline.tempo_lane.editing(),
+            "Escape must close the tempo window, not release notes behind it"
+        );
     }
 }

@@ -57,12 +57,12 @@ impl PianoRollView {
                 .scale
                 .map(|(root, kind)| scale_degree(pitch, root, kind))
             {
-                Some(Some(true)) => egui::Color32::from_rgb(33, 42, 58),
-                Some(Some(false)) => egui::Color32::from_rgb(23, 28, 37),
-                Some(None) => egui::Color32::from_rgb(11, 13, 18),
-                None if is_black => egui::Color32::from_rgb(14, 17, 23),
-                None if pitch % 12 == 0 => egui::Color32::from_rgb(24, 29, 38),
-                None => egui::Color32::from_rgb(20, 24, 31),
+                Some(Some(true)) => theme::grid::ROW_ROOT,
+                Some(Some(false)) => theme::grid::ROW_IN_SCALE,
+                Some(None) => theme::grid::ROW_OFF_SCALE,
+                None if is_black => theme::grid::ROW_BLACK,
+                None if pitch % 12 == 0 => theme::grid::ROW_C,
+                None => theme::grid::ROW,
             };
             painter.rect_filled(row_rect, 0.0, row_color);
             painter.line_segment(
@@ -73,9 +73,9 @@ impl PianoRollView {
                 egui::Stroke::new(
                     0.5,
                     if pitch % 12 == 0 {
-                        egui::Color32::from_rgb(48, 56, 70)
+                        theme::grid::MAJOR_LINE
                     } else {
-                        egui::Color32::from_rgb(31, 36, 46)
+                        theme::grid::MINOR_LINE
                     },
                 ),
             );
@@ -114,11 +114,11 @@ impl PianoRollView {
                 );
             }
             let (width, color) = if is_bar {
-                (1.0, egui::Color32::from_rgb(84, 96, 118))
+                (1.0, theme::grid::BAR_LINE)
             } else if meter.position(tick).tick == 0 {
-                (1.0, egui::Color32::from_rgb(52, 60, 74))
+                (1.0, theme::grid::BEAT_LINE)
             } else {
-                (0.7, egui::Color32::from_rgb(34, 40, 50))
+                (0.7, theme::grid::SUB_LINE)
             };
             painter.line_segment(
                 [egui::pos2(x, vis.top()), egui::pos2(x, vis.bottom())],
@@ -141,11 +141,7 @@ impl PianoRollView {
                 vis.max,
             );
             if oob_rect.is_positive() {
-                painter.rect_filled(
-                    oob_rect,
-                    0.0,
-                    egui::Color32::from_rgba_unmultiplied(8, 10, 14, 130),
-                );
+                painter.rect_filled(oob_rect, 0.0, theme::alpha(theme::palette::SCRIM, 130));
             }
             if clip_end_x >= vis.left() {
                 painter.line_segment(
@@ -153,7 +149,7 @@ impl PianoRollView {
                         egui::pos2(clip_end_x, vis.top()),
                         egui::pos2(clip_end_x, vis.bottom()),
                     ],
-                    egui::Stroke::new(1.5, egui::Color32::from_rgb(200, 120, 80)),
+                    egui::Stroke::new(1.5, theme::grid::CLIP_END),
                 );
             }
         }
@@ -170,21 +166,14 @@ impl PianoRollView {
                 egui::pos2(clip_end_x.min(vis.right()), vis.bottom()),
             );
             if repeat_rect.is_positive() {
-                painter.rect_filled(
-                    repeat_rect,
-                    0.0,
-                    egui::Color32::from_rgba_unmultiplied(200, 120, 80, 36),
-                );
+                painter.rect_filled(repeat_rect, 0.0, theme::alpha(theme::grid::CLIP_END, 36));
                 let mut boundary = cycle;
                 while boundary < clip_length_ticks {
                     let x = grid_rect.left() + boundary as f32 * px_per_tick;
                     if x >= vis.left() && x <= vis.right() {
                         painter.line_segment(
                             [egui::pos2(x, vis.top()), egui::pos2(x, vis.bottom())],
-                            egui::Stroke::new(
-                                1.0,
-                                egui::Color32::from_rgba_unmultiplied(200, 120, 80, 120),
-                            ),
+                            egui::Stroke::new(1.0, theme::alpha(theme::grid::CLIP_END, 120)),
                         );
                     }
                     boundary = boundary.saturating_add(cycle);
@@ -278,9 +267,9 @@ impl PianoRollView {
 
                 let vel_t = (f32::from(note.velocity) / 127.0).clamp(0.15, 1.0);
                 let fill = if out_of_bounds {
-                    egui::Color32::from_rgb(76, 82, 92)
+                    theme::palette::DISABLED
                 } else if selected {
-                    note_accent.lerp_to_gamma(egui::Color32::WHITE, 0.55)
+                    note_accent.lerp_to_gamma(theme::palette::HIGHLIGHT, 0.55)
                 } else {
                     theme::mix(note_accent.gamma_multiply(0.55), note_accent, vel_t)
                 };
@@ -302,9 +291,9 @@ impl PianoRollView {
                         egui::Stroke::new(
                             if selected { 1.5 } else { 1.0 },
                             if selected {
-                                egui::Color32::WHITE
+                                theme::palette::HIGHLIGHT
                             } else {
-                                egui::Color32::from_rgb(24, 58, 86)
+                                theme::grid::NOTE_EDGE
                             },
                         ),
                     ));
@@ -315,7 +304,7 @@ impl PianoRollView {
                                 egui::pos2(grip_x, nr.top() + 3.0),
                                 egui::pos2(grip_x, nr.bottom() - 3.0),
                             ],
-                            egui::Stroke::new(1.0, egui::Color32::from_rgb(24, 58, 86)),
+                            egui::Stroke::new(1.0, theme::grid::NOTE_EDGE),
                         );
                     }
                     continue;
@@ -332,9 +321,9 @@ impl PianoRollView {
                     egui::Stroke::new(
                         if selected { 1.5 } else { 1.0 },
                         if selected {
-                            egui::Color32::WHITE
+                            theme::palette::HIGHLIGHT
                         } else {
-                            egui::Color32::from_rgb(24, 58, 86)
+                            theme::grid::NOTE_EDGE
                         },
                     ),
                     egui::StrokeKind::Inside,
@@ -399,7 +388,7 @@ impl PianoRollView {
                             egui::pos2(grip_x, nr.top() + 3.0),
                             egui::pos2(grip_x, nr.bottom() - 3.0),
                         ],
-                        egui::Stroke::new(1.0, egui::Color32::from_rgb(24, 58, 86)),
+                        egui::Stroke::new(1.0, theme::grid::NOTE_EDGE),
                     );
                 }
             }
@@ -410,15 +399,11 @@ impl PianoRollView {
         } = &self.drag
         {
             let band = egui::Rect::from_two_pos(grid_rect.min + *origin, grid_rect.min + *current);
-            painter.rect_filled(
-                band,
-                1.0,
-                egui::Color32::from_rgba_unmultiplied(122, 224, 255, 28),
-            );
+            painter.rect_filled(band, 1.0, theme::alpha(theme::grid::MARQUEE, 28));
             painter.rect_stroke(
                 band,
                 1.0,
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(122, 224, 255)),
+                egui::Stroke::new(1.0, theme::grid::MARQUEE),
                 egui::StrokeKind::Inside,
             );
         }
@@ -431,7 +416,7 @@ impl PianoRollView {
             if px >= vis.left() && px <= vis.right() {
                 painter.line_segment(
                     [egui::pos2(px, vis.top()), egui::pos2(px, vis.bottom())],
-                    egui::Stroke::new(1.8, egui::Color32::from_rgb(110, 232, 255)),
+                    egui::Stroke::new(1.8, theme::role::PLAYHEAD_LINE),
                 );
             }
         }
@@ -527,26 +512,20 @@ pub(super) fn paint_piano_ruler(
         egui::pos2(viewport.right(), ruler.bottom()),
     );
     let painter = ui.painter_at(ruler);
-    painter.rect_filled(ruler, 3.0, egui::Color32::from_rgb(30, 38, 50));
+    painter.rect_filled(ruler, 3.0, theme::grid::RULER);
     if let Some((start, end)) = loop_band {
         let x0 = ruler.left() + start * px_per_tick - scroll_x;
         let x1 = ruler.left() + end * px_per_tick - scroll_x;
+        // Same thin band as the arrangement ruler (see `theme::LOOP_BAND_H`).
         painter.rect_filled(
-            egui::Rect::from_x_y_ranges(x0..=x1, ruler.y_range()),
+            egui::Rect::from_x_y_ranges(x0..=x1, ruler.top()..=ruler.top() + theme::LOOP_BAND_H),
             0.0,
-            egui::Color32::from_rgba_unmultiplied(250, 194, 72, 42),
-        );
-        painter.line_segment(
-            [
-                egui::pos2(x0, ruler.top() + 1.0),
-                egui::pos2(x1, ruler.top() + 1.0),
-            ],
-            egui::Stroke::new(3.0, egui::Color32::from_rgb(250, 194, 72)),
+            theme::role::LOOP.gamma_multiply(0.85),
         );
         for x in [x0, x1] {
             painter.vline(
                 x,
-                ruler.y_range(),
+                ruler.top()..=ruler.top() + theme::LOOP_BRACKET_H,
                 egui::Stroke::new(2.0, theme::role::LOOP),
             );
         }
@@ -569,12 +548,12 @@ pub(super) fn paint_piano_ruler(
             egui::Align2::LEFT_CENTER,
             (bar + 1).to_string(),
             egui::FontId::monospace(11.0),
-            egui::Color32::from_rgb(193, 212, 231),
+            theme::grid::RULER_TEXT,
         );
         painter.vline(
             x,
             ruler.y_range(),
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(106, 121, 145)),
+            egui::Stroke::new(1.0, theme::grid::RULER_BAR),
         );
     }
 }

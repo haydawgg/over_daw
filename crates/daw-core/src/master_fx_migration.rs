@@ -59,6 +59,9 @@ fn delay_config(delay: MasterDelayParams) -> ClapPluginConfig {
             (2, 0.0),
             (3, 20_000.0),
             (4, ratio / (1.0 + ratio)),
+            // Older master echoes always used milliseconds and never ducked.
+            (5, 0.0),
+            (6, 0.0),
         ],
     )
 }
@@ -176,6 +179,7 @@ mod tests {
             &[(0, 500.0), (1, 0.5), (2, 0.0), (3, 20_000.0)]
         );
         // Old wet/dry ratio 0.4 / (1 - 0.2) = 0.5 -> m / (1 - m) = 0.5.
+        assert_eq!(&delay_params[5..], &[(5, 0.0), (6, 0.0)]);
         let m = delay_params[4].1;
         assert!((m / (1.0 - m) - 0.5).abs() < 1e-6, "delay mix {m}");
         let reverb_params = params_of(reverb);
