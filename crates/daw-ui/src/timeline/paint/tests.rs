@@ -56,7 +56,7 @@ fn line_shapes(
     viewport: egui::Rect,
 ) -> Vec<([egui::Pos2; 2], egui::Stroke)> {
     let ctx = egui::Context::default();
-    let frame = ctx.run_ui(
+    let mut frame = ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(preview.expand(10.0)),
             ..Default::default()
@@ -75,6 +75,8 @@ fn line_shapes(
             );
         },
     );
+    // Headless geometry tests have no renderer to upload font textures.
+    frame.textures_delta.clear();
     frame
         .shapes
         .into_iter()
@@ -163,7 +165,7 @@ fn offscreen_audio_loops_keep_the_same_visible_partial_waveform() {
     let viewport = rect(area.right() - 900.75, 10., 1_000., 42.);
     let draw = |viewport_culled| {
         let ctx = egui::Context::default();
-        let frame = ctx.run_ui(
+        let mut frame = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(area.expand(100.)),
                 ..Default::default()
@@ -206,6 +208,7 @@ fn offscreen_audio_loops_keep_the_same_visible_partial_waveform() {
                 }
             },
         );
+        frame.textures_delta.clear();
         frame.shapes
     };
     let old_shapes = draw(false);

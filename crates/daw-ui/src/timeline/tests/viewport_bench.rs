@@ -70,7 +70,7 @@ fn arrangement_viewport_frame_perf() {
         let mut shapes = Vec::new();
         for frame in 0..WARMUP + SAMPLES {
             let start = std::time::Instant::now();
-            let output = ctx.run_ui(
+            let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -101,6 +101,8 @@ fn arrangement_viewport_frame_perf() {
             let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
             std::hint::black_box(&primitives);
             let tess_time = tess_start.elapsed();
+            // Texture upload is deliberately outside this CPU-only benchmark.
+            output.textures_delta.clear();
             if frame >= WARMUP {
                 paint.push(paint_time.as_secs_f64() * 1_000.);
                 tess.push(tess_time.as_secs_f64() * 1_000.);
