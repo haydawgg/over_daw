@@ -395,6 +395,7 @@ impl DawApp {
                             (true, _) if self.audio.requested_output.safe_mode => "Safe mode",
                             (true, false) => "Audio & MIDI",
                             (true, true) => "Audio",
+                            (false, _) if width < 430. => "Audio",
                             (false, false) => "Audio Offline",
                             (false, true) => "Set up audio",
                         };

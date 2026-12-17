@@ -560,7 +560,8 @@ impl DawApp {
                                 discrete_edited = true;
                             }
                             if filter.enabled {
-                                let resp = ui.add(
+                                let resp = crate::theme::native_slider(
+                                    ui,
                                     egui::Slider::new(&mut filter.cutoff_hz, 40.0..=18_000.0)
                                         .text("Cutoff"),
                                 );
@@ -1201,7 +1202,10 @@ impl DawApp {
                             }
                         });
                     let mut depth = target.depth;
-                    let resp = ui.add(egui::Slider::new(&mut depth, -1.0..=1.0).text("Depth"));
+                    let resp = crate::theme::native_slider(
+                        ui,
+                        egui::Slider::new(&mut depth, -1.0..=1.0).text("Depth"),
+                    );
                     crate::track_slider_undo(&resp, &mut gesture, &mut discrete);
                     if (resp.changed() || chosen.is_some())
                         && let Some(track) = self.project.track_mut(track_id)
@@ -1441,7 +1445,10 @@ impl DawApp {
             discrete |= changed;
             if chance_on {
                 let mut p = probability;
-                let resp = ui.add(egui::Slider::new(&mut p, 0.0..=1.0).text("Probability"));
+                let resp = crate::theme::native_slider(
+                    ui,
+                    egui::Slider::new(&mut p, 0.0..=1.0).text("Probability"),
+                );
                 crate::track_slider_undo(&resp, &mut gesture, &mut discrete);
                 if resp.changed()
                     && let Some(track) = self.project.track_mut(track_id)
@@ -1589,13 +1596,17 @@ impl DawApp {
                 ("Sustain", &mut adsr.sustain_level, 0.0..=1.0_f32),
                 ("Release", &mut adsr.release_secs, 0.005..=2.5_f32),
             ] {
-                let resp = ui.add(egui::Slider::new(value, range).text(label));
+                let resp =
+                    crate::theme::native_slider(ui, egui::Slider::new(value, range).text(label));
                 changed |= resp.changed();
                 crate::track_slider_undo(&resp, &mut *gesture, &mut *discrete);
             }
             patch.adsr = adsr;
             let mut gain = patch.gain;
-            let resp = ui.add(egui::Slider::new(&mut gain, 0.0..=1.0).text("Level"));
+            let resp = crate::theme::native_slider(
+                ui,
+                egui::Slider::new(&mut gain, 0.0..=1.0).text("Level"),
+            );
             changed |= resp.changed();
             crate::track_slider_undo(&resp, &mut *gesture, &mut *discrete);
             patch.gain = gain;
@@ -2850,7 +2861,8 @@ impl DawApp {
                     continue;
                 };
                 let mut value = param.value;
-                let resp = ui.add(
+                let resp = crate::theme::native_slider(
+                    ui,
                     egui::Slider::new(&mut value, param.min_value..=param.max_value)
                         .text(&param.name),
                 );

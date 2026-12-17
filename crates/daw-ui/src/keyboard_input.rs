@@ -4,7 +4,7 @@ use daw_core::{Command, monotonic_ns};
 use eframe::egui;
 
 use crate::modal_focus::Escape;
-use crate::{BottomTab, CommandId as Id, DawApp, theme};
+use crate::{CommandId as Id, DawApp, theme};
 
 impl DawApp {
     pub(crate) fn handle_keyboard_input(&mut self, ctx: &egui::Context, ui_time: f64) {
@@ -43,7 +43,7 @@ impl DawApp {
         // has focus. Leave customized non-Tab shortcuts alone.
         let traversing =
             ctx.memory(|m| m.focused().is_some()) && ctx.input(|i| i.key_pressed(egui::Key::Tab));
-        if !traversing && Id::ToggleDevices.consume(ctx) && self.bottom_tab != BottomTab::Mixer {
+        if !traversing && Id::ToggleDevices.consume(ctx) {
             self.run_command(Id::ToggleDevices, ctx, ui_time);
         }
         // Transport keys work in every view, like Space.

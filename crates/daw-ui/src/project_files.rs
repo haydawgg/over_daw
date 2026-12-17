@@ -302,19 +302,28 @@ impl ExportDialog {
         let format = self.config.effective_format();
         let stems = self.mode == ExportMode::Stems;
         ui.horizontal_wrapped(|ui| {
-            crate::theme::caption_fixed(ui, "Preset");
+            let compact = ui.available_width() < 440.;
+            if compact {
+                crate::theme::caption(ui, "Preset");
+            } else {
+                crate::theme::caption_fixed(ui, "Preset");
+            }
             for (preset, label, on) in [
                 (
                     ExportPreset::Wav,
-                    "High-quality WAV",
+                    if compact { "WAV" } else { "High-quality WAV" },
                     !stems && format == ExportFormat::Wav(WavFormat::Pcm24),
                 ),
                 (
                     ExportPreset::Mp3,
-                    "Share MP3",
+                    if compact { "MP3" } else { "Share MP3" },
                     !stems && format == ExportFormat::Mp3 { bitrate_kbps: 320 },
                 ),
-                (ExportPreset::Stems, "Separate tracks", stems),
+                (
+                    ExportPreset::Stems,
+                    if compact { "Stems" } else { "Separate tracks" },
+                    stems,
+                ),
             ] {
                 if ui
                     .add(Button::new(label).toggled(on, role::ACCENT, OnStyle::Tint))
@@ -430,9 +439,15 @@ impl ExportDialog {
             ""
         };
         let duration = frames as f64 / f64::from(rate) + f64::from(self.config.tail_secs);
-        theme::card_with_margin(ui, egui::Margin::symmetric(12, 9), |ui| {
+        let tight = ui.ctx().content_rect().height() < 400.;
+        let margin = if tight {
+            egui::Margin::symmetric(8, 4)
+        } else {
+            egui::Margin::symmetric(12, 9)
+        };
+        theme::card_with_margin(ui, margin, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 4.;
+            ui.spacing_mut().item_spacing.y = if tight { 2. } else { 4. };
             ui.horizontal(|ui| {
                 ui.colored_label(theme::role::ACCENT, egui::RichText::new(mode).strong());
                 ui.label(format!("{format}  ·  {} kHz", rate as f64 / 1000.0));
@@ -922,7 +937,6 @@ impl DawApp {
                     // path. Do not open the old song, even for a single frame.
                     resolve_project_paths(&mut project, &path);
                     self.replace_project(project, None, false, ui_time);
-                    self.midi_learn = Default::default();
                     self.timeline.scroll_to(0);
                     self.selected_track_id = self
                         .project
@@ -978,6 +992,10 @@ impl DawApp {
         ui_time: f64,
     ) {
         self.flush_midi_learn_gesture();
+        // Learn targets, held CC edges and active plug-in gestures all
+        // belong to the previous document, even when track IDs are reused.
+        self.midi_learn = Default::default();
+        self.undo.param_gesture = None;
         self.doc.generation = self.doc.generation.wrapping_add(1);
         self.files.media_scan = None;
         self.clear_recovery();
@@ -2534,26 +2552,35 @@ impl DawApp {
         let running = export.is_running();
         let finding_version = matches!(export.state, ExportState::FindingVersion(_));
         let waiting = picker_open || export.start_after_pick || finding_version;
-        let height = (ctx.content_rect().height() - 28.).clamp(210., 620.);
+        let screen = ctx.content_rect().size();
+        let short = screen.y < 400.;
+        let narrow = screen.x < 480.;
+        let height = (screen.y - if short { 8. } else { 28. }).clamp(100., 620.);
+        let mut frame = egui::Frame::window(&ctx.global_style());
+        if short || narrow {
+            frame.inner_margin = egui::Margin::same(8);
+        }
         egui::Window::new("Export Audio")
             .id(crate::modal_focus::Window::Export.id())
+            .frame(frame)
             .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
             .open(&mut open)
             .collapsible(false)
             .default_width(508.)
-            .min_width(424.)
+            .min_width((screen.x - 36.).clamp(200., 424.))
             .default_height(height)
             .min_height(height.min(300.))
             .max_height(height)
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 6.;
+                ui.spacing_mut().item_spacing.y = if short { 3. } else { 6. };
+                let mut body = |ui: &mut egui::Ui| {
                 let mut settings_changed = false;
                 let missing_audio = matches!(export.state, ExportState::Finished(Err(ExportError::MissingMedia(_))));
-                // Only the editable details scroll. Even in a short window the
-                // file, summary, error recovery, and primary action stay together.
+                // On desktop scroll just the settings. At high zoom one
+                // scrollable body keeps even tall warnings reachable.
                 let details_height = (ui.available_height() - 196.).max(48.);
                 ui.add_enabled_ui(!running && !waiting, |ui| {
-                    egui::ScrollArea::vertical()
+                    egui::ScrollArea::new([narrow, !short])
                         .id_salt(("export_settings", missing_audio))
                         .min_scrolled_height(48.)
                         .max_height(details_height)
@@ -2574,7 +2601,12 @@ impl DawApp {
                             let advanced = ui.make_persistent_id("export_advanced");
                             let mut expanded = ui.data(|d| d.get_temp::<bool>(advanced).unwrap_or_default());
                             ui.horizontal_wrapped(|ui| {
-                                theme::caption_fixed(ui, "Range");
+                                let compact = ui.available_width() < 440.;
+                                if compact {
+                                    theme::caption(ui, "Range");
+                                } else {
+                                    theme::caption_fixed(ui, "Range");
+                                }
                                 settings_changed |= theme::segmented(
                                     ui,
                                     "export_range",
@@ -2586,7 +2618,7 @@ impl DawApp {
                                     theme::Size::Small,
                                 );
                                 let icon = if expanded { theme::Icon::ChevronUp } else { theme::Icon::ChevronDown };
-                                if ui.add(Button::new("Advanced settings").with_icon(icon)
+                                if ui.add(Button::new(if compact { "Advanced" } else { "Advanced settings" }).with_icon(icon)
                                     .toggled(expanded, role::ACCENT, OnStyle::Tint).small()).clicked() {
                                     expanded = !expanded;
                                     ui.data_mut(|d| d.insert_temp(advanced, expanded));
@@ -2866,14 +2898,14 @@ impl DawApp {
                 export.draw_summary(ui, &self.project, items.len());
                 if running {
                     export.draw_progress(ui);
-                    return;
+                    return None;
                 }
                 if finding_version {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label("Finding the next available version…");
                     });
-                    return;
+                    return None;
                 }
 
                 ui.add_enabled_ui(!waiting, |ui| {
@@ -2881,7 +2913,6 @@ impl DawApp {
                     let needs_encoder = format.requires_ffmpeg() && !*export.ffmpeg_available.get_or_insert_with(daw_engine::ffmpeg_available);
                     let protected = matches!(export.state, ExportState::Finished(Err(ExportError::ProtectedDestination)));
                     let collision = !protected && export.draw_collisions(ui, items);
-                    let retry = matches!(export.state, ExportState::Finished(Err(_)));
                     let warn = ui.visuals().warn_fg_color;
                     if needs_encoder {
                         ui.horizontal(|ui| {
@@ -2919,10 +2950,28 @@ impl DawApp {
                             _ => {}
                         }
                     }
+                    Some((collision || protected, needs_encoder, empty))
+                }).inner
+                };
+                // Keep actions pinned even if warnings and collision details
+                // need more height than a high-zoom viewport can provide.
+                let result = if short {
+                    egui::ScrollArea::vertical()
+                        .id_salt("export_body")
+                        .min_scrolled_height(32.)
+                        .max_height((ui.available_height() - theme::Size::Large.height() - 6.).max(32.))
+                        .auto_shrink([false, true])
+                        .show(ui, body).inner
+                } else {
+                    body(ui)
+                };
+                let Some((choose_again, needs_encoder, empty)) = result else { return; };
+                ui.add_enabled_ui(!waiting, |ui| {
                     theme::footer(ui, |ui| {
                         // If overwrite was not approved, the primary action
                         // always offers a safe path out, never an implicit replace.
-                        let choose_again = collision || protected;
+                        let stems = export.mode == ExportMode::Stems;
+                        let retry = matches!(export.state, ExportState::Finished(Err(_)));
                         let needs_destination = export.destination.is_none();
                         let replacing = export.overwrite_mix || export.approved_stems.is_some();
                         let label = if choose_again {
@@ -4257,7 +4306,16 @@ mod tests {
     // Use the actual painted button location; a node below the viewport
     // must not pass this check merely because it is in the accessibility tree.
     fn export_control(app: &mut DawApp, ctx: &egui::Context, text: &str, click: bool) {
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(768., 432.));
+        export_control_at(app, ctx, text, click, egui::vec2(768., 432.));
+    }
+    fn export_control_at(
+        app: &mut DawApp,
+        ctx: &egui::Context,
+        text: &str,
+        click: bool,
+        size: egui::Vec2,
+    ) {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
         let mut draw = |events| {
             let mut frame = ctx.run_ui(
                 egui::RawInput {
@@ -4347,6 +4405,23 @@ mod tests {
         assert_eq!(std::fs::read(mix).unwrap(), b"original");
         assert_eq!(std::fs::read(second).unwrap(), b"previous");
         assert_eq!(std::fs::read(third).unwrap(), b"late");
+    }
+
+    #[test]
+    fn compact_export_footer_is_painted_and_clickable_at_high_zoom() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut app = DawApp::new();
+        app.files.export.open = true;
+        let size = egui::vec2(384., 216.);
+        export_control_at(&mut app, &ctx, "Choose destination…", true, size);
+        assert!(matches!(app.files.picker, Some(FilePicker::ExportWav(_))));
+        assert!(!app.files.export.start_after_pick);
+        export_picker_result(&mut app, &ctx, None);
+        export_control_at(&mut app, &ctx, "Advanced", true, size);
+        export_control_at(&mut app, &ctx, "Export…", true, size);
+        assert!(matches!(app.files.picker, Some(FilePicker::ExportWav(_))));
+        assert!(app.files.export.start_after_pick);
     }
 
     #[test]

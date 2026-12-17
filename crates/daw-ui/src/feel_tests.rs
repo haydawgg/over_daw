@@ -2,6 +2,7 @@
 //! the same control, and switching views never moves the transport or slides the
 //! console sideways.
 
+mod keyboard_focus;
 mod take_compare;
 
 use eframe::egui;

@@ -172,7 +172,11 @@ impl ModalStack {
             || self
                 .windows
                 .iter()
-                .any(|&(w, open)| open && !matches!(w, Window::Plugin | Window::Studio))
+                // The inspector is a modeless panel at every zoom. Keep
+                // it in the stack for Escape, not as a transport lock.
+                .any(|&(w, open)| {
+                    open && !matches!(w, Window::Plugin | Window::Studio | Window::Inspector)
+                })
     }
 
     fn top_window(&self, ctx: &Context) -> Option<Window> {
@@ -530,7 +534,6 @@ mod tests {
             "missing",
             "guard",
             "picker",
-            "inspector",
         ] {
             app.layout.show_audio_settings = surface == "settings";
             app.reliability.open = surface == "reliability";
@@ -539,7 +542,6 @@ mod tests {
             app.files.show_missing_media = surface == "missing";
             app.files.pending_action = (surface == "guard").then_some(ProjectAction::New);
             app.files.picker = (surface == "picker").then_some(FilePicker::OpenProject);
-            app.layout.show_compact_inspector = surface == "inspector";
             let mut raw = input(events.clone());
             raw.screen_rect = Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,

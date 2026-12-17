@@ -542,7 +542,8 @@ impl AudioClipEditor {
                 self.scroll_secs = (at - length / 2.).clamp(0., (window_secs - length).max(0.));
             }
             if span < window_secs {
-                ui.add(
+                crate::theme::native_slider(
+                    ui,
                     egui::Slider::new(&mut self.scroll_secs, 0.0..=window_secs - span)
                         .show_value(false),
                 )
