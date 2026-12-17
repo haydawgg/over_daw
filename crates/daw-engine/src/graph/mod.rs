@@ -156,37 +156,60 @@ struct ModRuntime {
     env: f32,
 }
 
-/// Notes, sustain and pitch bend the sequencer sent to a track's hardware
-/// MIDI output, per channel. Loop wraps and seeks release exactly these, so
-/// a key or pedal the player is holding through to the same synth survives.
+/// What one source sent to a track's hardware output, by actual channel
+/// and post-NoteFX pitch. A seek retires only the sequencer's state; an
+/// output change retires both sources without cutting internal voices.
 #[derive(Clone, Copy, Default)]
-struct HardwareSequenced {
+struct HardwareMidiState {
     notes: [u128; 16],
-    /// Subset of notes with a direct (pre-NoteFX) sequence identity.
-    direct: [u128; 16],
     damper: u16,
     bent: u16,
 }
 
-impl HardwareSequenced {
-    fn record(&mut self, status: u8, data1: u8, data2: u8) {
+impl HardwareMidiState {
+    /// A held live key or pedal may have started on a previous route.
+    /// Its eventual release must not cut a note on the new instrument.
+    fn unmatched_release(&self, [status, data1, data2]: [u8; 3]) -> bool {
+        let channel = usize::from(status & 0x0F);
+        match status & 0xF0 {
+            0x80 => self.notes[channel] & (1_u128 << data1) == 0,
+            0xB0 if data1 == 64 && data2 < 64 => self.damper & (1 << channel) == 0,
+            _ => false,
+        }
+    }
+
+    fn record(&mut self, [status, data1, data2]: [u8; 3]) {
         let channel = usize::from(status & 0x0F);
         let bit = 1_u16 << channel;
         let key = 1_u128 << (data1 & 0x7F);
         match status & 0xF0 {
-            0x90 if data2 > 0 => {
-                self.notes[channel] |= key;
-                self.direct[channel] &= !key;
-            }
-            0x80 | 0x90 => {
-                self.notes[channel] &= !key;
-                self.direct[channel] &= !key;
-            }
+            0x90 if data2 > 0 => self.notes[channel] |= key,
+            0x80 | 0x90 => self.notes[channel] &= !key,
             0xB0 if data1 == 64 && data2 >= 64 => self.damper |= bit,
             0xB0 if data1 == 64 => self.damper &= !bit,
+            0xB0 if data1 == 123 => self.notes[channel] = 0,
             // Centre is 0x2000: LSB 0, MSB 0x40.
             0xE0 if data1 == 0 && data2 == 0x40 => self.bent &= !bit,
             0xE0 => self.bent |= bit,
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct HardwareSequenced {
+    sent: HardwareMidiState,
+    /// Subset of notes with a direct (pre-NoteFX) sequence identity.
+    direct: [u128; 16],
+}
+
+impl HardwareSequenced {
+    fn record(&mut self, bytes: [u8; 3]) {
+        self.sent.record(bytes);
+        let channel = usize::from(bytes[0] & 0x0F);
+        match bytes[0] & 0xF0 {
+            0x80 | 0x90 => self.direct[channel] &= !(1_u128 << bytes[1]),
+            0xB0 if bytes[1] == 123 => self.direct[channel] = 0,
             _ => {}
         }
     }
@@ -288,7 +311,7 @@ struct TrackChannel {
     /// Hardware MIDI output port and channel (`None` = no output).
     midi_out_port: Option<u8>,
     midi_out_channel: u8,
-    /// What the sequencer left sounding on that hardware output.
+    hardware_live: HardwareMidiState,
     hardware_sequenced: HardwareSequenced,
     /// Original sequence ID for each direct hardware key. Allocated once
     /// off the audio thread; only keys set in `direct` have a valid entry.

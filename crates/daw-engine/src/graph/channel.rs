@@ -106,6 +106,7 @@ impl TrackChannel {
             monitor_map: None,
             midi_out_port: None,
             midi_out_channel: 0,
+            hardware_live: HardwareMidiState::default(),
             hardware_sequenced: HardwareSequenced::default(),
             hardware_note_ids: vec![[0; 128]; 16].into_boxed_slice(),
             sends: [(0, 0.0, false); MAX_RETURNS],
@@ -181,6 +182,7 @@ impl TrackChannel {
         self.monitor_map = None;
         self.midi_out_port = None;
         self.midi_out_channel = 0;
+        self.hardware_live = HardwareMidiState::default();
         self.hardware_sequenced = HardwareSequenced::default();
         self.sends = [(0, 0.0, false); MAX_RETURNS];
         self.send_current = [0.0; MAX_RETURNS];

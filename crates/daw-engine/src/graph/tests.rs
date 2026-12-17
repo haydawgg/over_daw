@@ -1545,6 +1545,98 @@ fn stopping_playback_releases_hardware_midi_out() {
 }
 
 #[test]
+fn rerouting_hardware_releases_live_state_only_on_the_old_output() {
+    let project = Project::demo_4bar();
+    let track_id = project.tracks[0].id;
+    let route = |port_index, channel| Command::SetTrackMidiOutput {
+        track_id,
+        port_index,
+        channel,
+    };
+    let key = LiveMidiEvent::NoteOn {
+        pitch: 60,
+        velocity: 110,
+    };
+    let up = LiveMidiEvent::NoteOff { pitch: 60 };
+    let pedal = |value| LiveMidiEvent::ControlChange { cc: 64, value };
+    for (port, channel) in [(Some(1), 2), (Some(3), 4), (None, 2)] {
+        let (mut engine, mut channels) = AudioEngine::from_project_live(48_000, &project);
+        channels.cmd_tx.push(route(Some(3), 2)).unwrap();
+        let mut send = |event| send_hardware_event(&mut engine, &mut channels, (0, 0), event);
+        assert_eq!(send(key), [(3, [0x92, 60, 110], 3)]);
+        assert_eq!(send(pedal(127)), [(3, [0xB2, 64, 127], 3)]);
+        assert_eq!(
+            send(LiveMidiEvent::PitchBend(4096)),
+            [(3, [0xE2, 0, 96], 3)]
+        );
+
+        // Syncing the same route must not interrupt a performance.
+        channels.cmd_tx.push(route(Some(3), 2)).unwrap();
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut [0.0; 128], 2));
+        assert!(drain_midi_out_packets(&mut channels).is_empty());
+        channels.cmd_tx.push(route(port, channel)).unwrap();
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut [0.0; 128], 2));
+        assert_eq!(
+            drain_midi_out_packets(&mut channels),
+            [
+                (3, [0x82, 60, 0], 3),
+                (3, [0xB2, 64, 0], 3),
+                (3, [0xE2, 0, 64], 3)
+            ]
+        );
+        assert_eq!(engine.active_voice_count(), 1, "local monitoring survives");
+
+        // The physical key and pedal still belong to the internal synth,
+        // not the new external route. New notes use that route normally.
+        let mut send = |event| send_hardware_event(&mut engine, &mut channels, (0, 0), event);
+        assert!(send(up).is_empty());
+        assert!(send(pedal(0)).is_empty());
+        if let Some(port) = port {
+            assert_eq!(send(key), [(port, [0x90 | channel, 60, 110], 3)]);
+            assert_eq!(send(up), [(port, [0x80 | channel, 60, 0], 3)]);
+        }
+    }
+}
+
+#[test]
+fn rerouting_hardware_releases_transformed_live_keys_on_each_mpe_member() {
+    let mut project = Project::demo_4bar();
+    let track = &mut project.tracks[0];
+    track.armed = true;
+    track.monitor_input = true;
+    track.patch.mpe.members = 2;
+    track.note_fx = vec![daw_core::NoteFxConfig::ScaleEnforcer {
+        enabled: true,
+        root: 0,
+        kind: 0,
+    }];
+    let track_id = track.id;
+    let route = |port| Command::SetTrackMidiOutput {
+        track_id,
+        port_index: Some(port),
+        channel: 0,
+    };
+    let (mut engine, mut channels) = AudioEngine::from_project_live(48_000, &project);
+    channels.cmd_tx.push(route(0)).unwrap();
+    let key = LiveMidiEvent::NoteOn {
+        pitch: 61,
+        velocity: 90,
+    };
+    for member in [1, 2] {
+        assert_eq!(
+            send_hardware_event(&mut engine, &mut channels, (0, member), key),
+            [(0, [0x90 | member, 62, 90], 3)]
+        );
+    }
+    channels.cmd_tx.push(route(1)).unwrap();
+    assert_no_alloc(|| engine.render_interleaved_f32(&mut [0.0; 128], 2));
+    assert_eq!(
+        drain_midi_out_packets(&mut channels),
+        [(0, [0x81, 62, 0], 3), (0, [0x82, 62, 0], 3)]
+    );
+}
+
+#[test]
 fn sequence_edit_releases_only_removed_hardware_notes_without_allocating() {
     for prepared in [true, false] {
         let mut project = Project::demo_4bar();
@@ -1590,8 +1682,8 @@ fn sequence_edit_releases_only_removed_hardware_notes_without_allocating() {
             assert_no_alloc(|| engine.render_interleaved_f32(&mut buffer, 2));
             assert_eq!(drain_midi_out_packets(&mut channels), expected);
         }
-        // Re-routing must release the remaining sequenced voice on its
-        // previous port. Do not send its note-off to the new instrument.
+        // Unlike editing, re-routing must release both the remaining
+        // sequenced voice and the live preview on their previous port.
         channels
             .cmd_tx
             .push(Command::SetTrackMidiOutput {
@@ -1603,7 +1695,7 @@ fn sequence_edit_releases_only_removed_hardware_notes_without_allocating() {
         assert_no_alloc(|| engine.render_interleaved_f32(&mut buffer, 2));
         assert_eq!(
             drain_midi_out_packets(&mut channels),
-            vec![(3, [0x82, 48, 0], 3)]
+            vec![(3, [0x82, 48, 0], 3), (3, [0x82, 72, 0], 3)]
         );
     }
 }
