@@ -5,6 +5,9 @@ use super::*;
 
 impl DawApp {
     pub(crate) fn update_dirty_state(&mut self) {
+        // Edits, Undo, Redo and history jumps all pass through here. Retire
+        // pending imports as soon as their destination leaves the project.
+        self.media_loader.retain_import_targets(&self.project);
         let was_dirty = self.doc.dirty;
         self.doc.dirty = self
             .doc
