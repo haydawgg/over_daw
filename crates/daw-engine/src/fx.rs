@@ -76,6 +76,12 @@ impl CompensationDelay {
         Some(wanted)
     }
 
+    /// The host could not accept the growth request (ring full); allow the
+    /// same request to be retried on a later callback.
+    pub(crate) fn cancel_growth_request(&mut self) {
+        self.requested = 0;
+    }
+
     pub(crate) fn awaiting_growth(&self, max_frames: usize) -> bool {
         self.wanted.min(max_frames) > self.buffer.len()
     }
@@ -87,11 +93,27 @@ impl CompensationDelay {
         if buffer.len() <= self.buffer.len() {
             return;
         }
+        let old_len = self.buffer.len();
+        let filled = self.filled.min(old_len);
+        let old_cursor = self.cursor;
         std::mem::swap(&mut self.buffer, buffer);
-        self.cursor = 0;
-        self.filled = 0;
-        self.fade_remaining = 0;
-        self.frames = 0;
+        let new_len = self.buffer.len();
+        self.buffer.fill([0.0; 2]);
+        if old_len > 0 && filled > 0 {
+            // Preserve the already-buffered ring history at the same ages
+            // behind the cursor instead of discarding it and going silent.
+            for age in 1..=filled {
+                let old_idx = (old_cursor + old_len - age) % old_len;
+                let new_idx = (old_cursor + new_len - age) % new_len;
+                self.buffer[new_idx] = buffer[old_idx];
+            }
+        }
+        self.cursor = if new_len == 0 {
+            0
+        } else {
+            old_cursor % new_len
+        };
+        self.filled = filled;
         if self.wanted <= self.buffer.len() {
             self.wanted = 0;
         }

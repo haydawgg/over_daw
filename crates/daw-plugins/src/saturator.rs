@@ -139,6 +139,7 @@ impl Kernel for Saturator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use assert_no_alloc::assert_no_alloc;
 
     const SR: f32 = 48_000.0;
 
@@ -274,6 +275,21 @@ mod tests {
             (ratio / expected - 1.0).abs() < 0.01,
             "+12 dB output should scale by {expected}, got {ratio}"
         );
+    }
+
+    #[test]
+    fn render_is_allocation_free() {
+        let mut saturator = Saturator::new(SR, 512);
+        let mut params = defaults();
+        let input = sine(440.0, 0.25, 0.8);
+        let (mut left, mut right) = (input.clone(), input);
+        assert_no_alloc(|| {
+            saturator.render(&params, &mut left, &mut right);
+            params[DRIVE] = 18.0;
+            params[TONE] = 0.25;
+            saturator.render(&params, &mut left, &mut right);
+        });
+        assert!(left.iter().chain(&right).all(|s| s.is_finite()));
     }
 
     #[test]

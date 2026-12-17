@@ -239,6 +239,12 @@ pub(crate) fn shortcuts_allowed(ctx: &Context) -> bool {
     editors_enabled(ctx) && !ctx.text_edit_focused()
 }
 
+/// Whether a foreground modal or blocking floating window currently owns the
+/// UI (used to keep OS drag-and-drop behind open dialogs).
+pub(crate) fn modal_surface_open(app: &DawApp, ctx: &Context) -> bool {
+    ModalStack::read(app, ctx).blocks_editors()
+}
+
 impl DawApp {
     /// A toolbar action may open another surface after the initial key dispatch.
     pub(super) fn capture_new_dialogs(&self, ctx: &Context) {

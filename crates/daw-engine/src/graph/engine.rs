@@ -212,6 +212,9 @@ impl AudioEngine {
             output_soft_clip: true,
             output_test: None,
             clap_swaps_per_callback: MAX_CLAP_SWAPS_PER_CALLBACK,
+            clap_commands_per_callback: 256,
+            command_budget: 1024,
+            midi_event_budget: 1024,
             gain_smooth_coeff: compute_gain_smooth_coeff(sample_rate),
             scratch_left: vec![0.0; MAX_BLOCK_FRAMES],
             scratch_right: vec![0.0; MAX_BLOCK_FRAMES],
@@ -340,6 +343,9 @@ impl AudioEngine {
     /// plug-ins are mounted before the first rendered frame.
     pub(crate) fn disable_clap_swap_budget(&mut self) {
         self.clap_swaps_per_callback = usize::MAX;
+        self.clap_commands_per_callback = usize::MAX;
+        self.command_budget = usize::MAX;
+        self.midi_event_budget = usize::MAX;
     }
 
     /// Preserve pre-master headroom for floating-point track renders.

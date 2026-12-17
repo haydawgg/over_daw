@@ -16,6 +16,91 @@ impl Project {
         lanes
     }
 
+    /// Points that represent a lane's shape over `[span_start, span_end)`
+    /// shifted by `delta_ticks`: the explicit points inside the span plus
+    /// evaluated edge anchors when the span boundary falls on an implicit
+    /// ramp, so sparse automation follows clips too.
+    fn span_automation_points(
+        lane: &AutomationLane,
+        span_start: u64,
+        span_end: u64,
+        delta_ticks: i64,
+    ) -> Vec<AutomationPoint> {
+        if lane.points.is_empty() {
+            return Vec::new();
+        }
+        let mut points: Vec<AutomationPoint> = lane
+            .points
+            .iter()
+            .filter(|point| (span_start..span_end).contains(&point.tick))
+            .map(|point| AutomationPoint {
+                tick: point.tick.saturating_add_signed(delta_ticks),
+                ..*point
+            })
+            .collect();
+        let dest_start = span_start.saturating_add_signed(delta_ticks);
+        let dest_end = span_end.saturating_add_signed(delta_ticks);
+        let start_value = lane.value_at(span_start);
+        let earliest_value = points
+            .iter()
+            .min_by_key(|point| point.tick)
+            .map(|point| point.value);
+        if !points.iter().any(|point| point.tick == dest_start)
+            && let Some(value) = start_value
+            && earliest_value.is_none_or(|first| (first - value).abs() > 1e-6)
+        {
+            points.push(AutomationPoint {
+                tick: dest_start,
+                value,
+                curve: 0.0,
+            });
+        }
+        if let Some(end_value) = lane.value_at(span_end) {
+            let last_value = points
+                .iter()
+                .max_by_key(|point| point.tick)
+                .map_or(start_value, |point| Some(point.value));
+            let needs_end = last_value.is_none_or(|value| (value - end_value).abs() > 1e-6);
+            if needs_end && !points.iter().any(|point| point.tick == dest_end) {
+                points.push(AutomationPoint {
+                    tick: dest_end,
+                    value: end_value,
+                    curve: 0.0,
+                });
+            }
+        }
+        points.sort_by_key(|point| point.tick);
+        points
+    }
+
+    /// Removes points in `[start_tick, end_tick]` from a named destination
+    /// lane (duplicate follow overwrites the copied clip's span).
+    fn clear_automation_span_for_key(
+        track: &mut Track,
+        key: &AutoLaneKey,
+        start_tick: u64,
+        end_tick: u64,
+    ) {
+        let lane = match key {
+            AutoLaneKey::Volume => Some(&mut track.volume_automation),
+            AutoLaneKey::Pan => Some(&mut track.pan_automation),
+            AutoLaneKey::Send { return_id } => track
+                .send_automation
+                .iter_mut()
+                .find(|send| send.return_id == *return_id)
+                .map(|send| &mut send.lane),
+            AutoLaneKey::Param { slot, param_id } => track
+                .param_automation
+                .iter_mut()
+                .find(|param| param.slot == *slot && param.param_id == *param_id)
+                .map(|param| &mut param.lane),
+        };
+        if let Some(lane) = lane {
+            lane.points
+                .retain(|point| point.tick < start_tick || point.tick > end_tick);
+        }
+    }
+
     /// Moves automation points inside `[span_start, span_end)` on
     /// `from_track` to `to_track`, shifted by `delta_ticks` (clip-move follow).
     pub fn carry_automation_on_move(
@@ -61,8 +146,8 @@ impl Project {
         &self,
         from_track: u64,
         to_track: u64,
-        span_start: u64,
-        span_end: u64,
+        _span_start: u64,
+        _span_end: u64,
         new_lanes: &mut std::collections::HashMap<u64, HashSet<(u8, u32)>>,
     ) -> HashSet<(u8, u32)> {
         let mut allowed = HashSet::new();
@@ -85,12 +170,7 @@ impl Project {
             .collect();
         let projected = new_lanes.entry(to_track).or_default();
         for param in &src.param_automation {
-            if !param
-                .lane
-                .points
-                .iter()
-                .any(|point| (span_start..span_end).contains(&point.tick))
-            {
+            if param.lane.points.is_empty() {
                 continue;
             }
             let key = (param.slot, param.param_id);
@@ -122,8 +202,8 @@ impl Project {
         &self,
         from_track: u64,
         to_track: u64,
-        span_start: u64,
-        span_end: u64,
+        _span_start: u64,
+        _span_end: u64,
         new_lanes: &mut std::collections::HashMap<u64, HashSet<u64>>,
     ) -> HashSet<u64> {
         let mut allowed = HashSet::new();
@@ -145,12 +225,7 @@ impl Project {
         }
         let projected = new_lanes.entry(to_track).or_default();
         for send in &src.send_automation {
-            if !send
-                .lane
-                .points
-                .iter()
-                .any(|point| (span_start..span_end).contains(&point.tick))
-            {
+            if send.lane.points.is_empty() {
                 continue;
             }
             let return_id = send.return_id;
@@ -232,19 +307,14 @@ impl Project {
         };
         let mut copied: Vec<AutomationTransfer> = Vec::new();
         let mut collect = |lane: &AutomationLane, key: AutoLaneKey, template: Option<ParamLane>| {
-            for point in &lane.points {
-                if (span_start..span_end).contains(&point.tick) {
-                    copied.push(AutomationTransfer {
-                        key: key.clone(),
-                        template: template.clone(),
-                        enabled: lane.enabled,
-                        point: AutomationPoint {
-                            tick: point.tick.saturating_add_signed(delta_ticks),
-                            ..*point
-                        },
-                        source_track: from_track,
-                    });
-                }
+            for point in Self::span_automation_points(lane, span_start, span_end, delta_ticks) {
+                copied.push(AutomationTransfer {
+                    key: key.clone(),
+                    template: template.clone(),
+                    enabled: lane.enabled,
+                    point,
+                    source_track: from_track,
+                });
             }
         };
         collect(&track.volume_automation, AutoLaneKey::Volume, None);
@@ -267,6 +337,19 @@ impl Project {
                 },
                 Some(param.clone()),
             );
+        }
+        let dest_start = span_start.saturating_add_signed(delta_ticks);
+        let dest_end = span_end.saturating_add_signed(delta_ticks);
+        let mut keys: Vec<AutoLaneKey> = Vec::new();
+        for transfer in &copied {
+            if !keys.contains(&transfer.key) {
+                keys.push(transfer.key.clone());
+            }
+        }
+        if let Some(track) = self.track_mut(to_track) {
+            for key in &keys {
+                Self::clear_automation_span_for_key(track, key, dest_start, dest_end);
+            }
         }
         self.insert_automation_points(to_track, copied);
     }
@@ -324,24 +407,18 @@ impl Project {
             out: &mut Vec<AutomationTransfer>,
         ) {
             let enabled = lane.enabled;
-            let mut keep = Vec::new();
-            for point in lane.points.drain(..) {
-                if (span_start..span_end).contains(&point.tick) {
-                    out.push(AutomationTransfer {
-                        key: key.clone(),
-                        template: template.clone(),
-                        enabled,
-                        point: AutomationPoint {
-                            tick: point.tick.saturating_add_signed(delta_ticks),
-                            ..point
-                        },
-                        source_track,
-                    });
-                } else {
-                    keep.push(point);
-                }
+            let points = Project::span_automation_points(lane, span_start, span_end, delta_ticks);
+            for point in points {
+                out.push(AutomationTransfer {
+                    key: key.clone(),
+                    template: template.clone(),
+                    enabled,
+                    point,
+                    source_track,
+                });
             }
-            lane.points = keep;
+            lane.points
+                .retain(|point| !(span_start..span_end).contains(&point.tick));
         }
         take(
             &mut track.volume_automation,

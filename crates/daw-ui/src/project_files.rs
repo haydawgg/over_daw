@@ -1852,7 +1852,14 @@ impl DawApp {
                 .map(|file| file.path().to_path_buf())
                 .collect()
         });
-        if self.files.pending_action.is_some() {
+        if self.files.pending_action.is_some()
+            || self.files.modal_open()
+            || crate::modal_focus::modal_surface_open(self, ctx)
+            || self.audio_to_midi.open
+            || self.palette.is_open()
+        {
+            // A drop behind a blocking picker/recovery/guard/export surface
+            // must never replace or edit the project out from under it.
             return;
         }
         if let Some(path) = paths.iter().find(|path| extension_is(path, &["json"])) {
