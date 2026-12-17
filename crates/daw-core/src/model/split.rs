@@ -235,6 +235,8 @@ impl Project {
             }
         }
         right.trimmed_notes.clear();
+        right.trimmed_control_events.clear();
+        right.trimmed_takes.clear();
         right.active_take = if right.takes.is_empty() {
             0
         } else {

@@ -670,6 +670,8 @@ impl Project {
         joined.takes.clear();
         joined.active_take = 0;
         joined.trimmed_notes.clear();
+        joined.trimmed_control_events.clear();
+        joined.trimmed_takes.clear();
         joined.offset_ticks = 0;
         // A joined clip is no longer the earliest clip's loop: keeping its
         // cycle would silently drop every note past the old cycle length.
@@ -761,6 +763,8 @@ impl Project {
         };
         if clip.notes.is_empty()
             && clip.trimmed_notes.is_empty()
+            && clip.trimmed_control_events.is_empty()
+            && clip.trimmed_takes.is_empty()
             && clip.control_events.is_empty()
             && clip.takes.is_empty()
         {
@@ -768,6 +772,8 @@ impl Project {
         }
         clip.notes.clear();
         clip.trimmed_notes.clear();
+        clip.trimmed_control_events.clear();
+        clip.trimmed_takes.clear();
         clip.control_events.clear();
         // Takes hold full-pattern snapshots; leaving them would resurrect
         // every note on the next sanitize/take switch.

@@ -349,6 +349,8 @@ impl Project {
                         }
                     }
                     right.trimmed_notes.clear();
+                    right.trimmed_control_events.clear();
+                    right.trimmed_takes.clear();
                     right.takes = clip
                         .takes
                         .iter()
@@ -604,6 +606,8 @@ impl Project {
                     to - clip.start_tick,
                 );
                 copy.trimmed_notes.clear();
+                copy.trimmed_control_events.clear();
+                copy.trimmed_takes.clear();
                 copy.takes = copy
                     .takes
                     .iter()

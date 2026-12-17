@@ -316,6 +316,7 @@ impl TimelineView {
                             // The copy materialises one take; it must not keep
                             // the source's take lane (stale mirror + dup ids).
                             if let Some(clip) = project.clip_mut(track, new_id) {
+                                clip.trimmed_takes.clear();
                                 clip.takes.clear();
                                 clip.active_take = 0;
                             }
@@ -358,6 +359,7 @@ impl TimelineView {
                     Some(SelectedClip::Midi(id)) => {
                         project.clip_mut(track, id).is_some_and(|clip| {
                             let changed = !clip.takes.is_empty();
+                            clip.trimmed_takes.clear();
                             clip.takes.clear();
                             clip.active_take = 0;
                             changed
