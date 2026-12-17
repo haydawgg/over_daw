@@ -19,6 +19,9 @@ pub(crate) struct AudioDevice {
     pub(crate) host: Option<AudioHost>,
     /// The running engine's command and telemetry channels.
     pub(crate) engine: Option<ActiveEngine>,
+    /// Identity of the preview voice shared by browser, takes and test tones.
+    /// Does not keep a retired recording alive.
+    pub(crate) preview_voice: std::sync::Weak<daw_core::DecodedAudio>,
     pub(crate) available_hosts: Vec<AudioHostInfo>,
     pub(crate) selected_host_id: Option<HostId>,
     pub(crate) available_devices: Vec<OutputDeviceInfo>,
@@ -47,6 +50,7 @@ impl AudioDevice {
         Self {
             host: None,
             engine: None,
+            preview_voice: Default::default(),
             available_hosts: Vec::new(),
             selected_host_id: None,
             available_devices: Vec::new(),

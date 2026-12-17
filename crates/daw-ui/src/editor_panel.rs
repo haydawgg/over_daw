@@ -147,9 +147,17 @@ impl DawApp {
                 && let (Some(track), Some(SelectedClip::Audio(id))) =
                     (self.selected_track_id, self.selected_clip)
                 && let Some(clip) = self.project.audio_clip(track, id)
-                && ui.small_button("Play from clip").clicked()
             {
-                self.play_from_take(clip.start_tick, &ctx, ui_time);
+                if clip.takes.len() > 1
+                    && !clip.looped
+                    && self.recording.session.is_none()
+                    && ui.small_button("Compare takes").clicked()
+                {
+                    self.studio.show_takes();
+                }
+                if ui.small_button("Play from clip").clicked() {
+                    self.play_from_take(clip.start_tick, &ctx, ui_time);
+                }
             }
             if self.bottom_tab == BottomTab::Devices {
                 let name = if self.selected_track_id == Some(daw_core::MASTER_BUS_ID) {
