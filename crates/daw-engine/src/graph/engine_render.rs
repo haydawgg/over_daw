@@ -81,15 +81,17 @@ impl AudioEngine {
                     .apply_master_automation(sequencer.master_param_automation(), |delay| {
                         sequencer.tick_delayed_by(delay)
                     });
-                self.auto_master_volume = if self.mixer.stem_taps_active() {
-                    None
-                } else {
-                    daw_core::automation_value(
-                        sequencer.master_volume_automation(),
-                        sequencer.tick_delayed_by(self.output_latency_frames() as u64),
-                    )
-                    .map(sanitize_volume)
-                };
+                let master_volume = sequencer.master_volume_automation();
+                self.auto_master_volume =
+                    if self.mixer.stem_taps_active() || master_volume.is_empty() {
+                        None
+                    } else {
+                        daw_core::automation_value(
+                            master_volume,
+                            sequencer.tick_delayed_by(self.output_latency_frames() as u64),
+                        )
+                        .map(sanitize_volume)
+                    };
             }
             let target_master = if self.mixer.stem_taps_active() {
                 1.0

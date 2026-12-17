@@ -43,6 +43,13 @@ impl TrackMixer {
     /// event splits), so the *reported* path latency can flap between
     /// sub-slices without any plug-in changing its latency.
     pub(super) fn path_latencies_with_stale(&self, stale_frames: usize) -> PathLatencies {
+        // With no plug-in latency or track-sidechain retiming, every path
+        // is already aligned regardless of routing. Include the master:
+        // hardware-direct outputs still need its look-ahead delay.
+        if self.clap_rack.master_latency() == 0 && !self.clap_rack.has_track_latency_or_sidechain()
+        {
+            return PathLatencies::EMPTY;
+        }
         let count = self.channels.len().min(MAX_TRACKS);
         let mut paths = PathLatencies::EMPTY;
         let mut own_base = [0_u32; MAX_TRACKS];

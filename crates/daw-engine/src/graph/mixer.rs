@@ -161,13 +161,9 @@ impl TrackMixer {
         const {
             assert!(MAX_TRACKS <= SlotMask::EMPTY.0.len() * u64::BITS as usize);
         }
-        let slot_of = |track_id: u64| {
-            self.channels
-                .iter()
-                .position(|c| c.in_use && c.track_id == track_id)
-        };
+        let slots = &self.channels[..self.channels.len().min(MAX_TRACKS)];
         let mut audible = SlotMask::EMPTY;
-        for (index, channel) in self.channels.iter().enumerate().take(MAX_TRACKS) {
+        for (index, channel) in slots.iter().enumerate() {
             if channel.in_use && channel.solo && !channel.is_return {
                 audible.insert(index);
             }
@@ -175,61 +171,61 @@ impl TrackMixer {
         if audible.is_empty() {
             return audible;
         }
-        // Pass 1: a soloed bus brings all of its descendants with it.
-        loop {
-            let before = audible;
-            for (index, channel) in self.channels.iter().enumerate().take(MAX_TRACKS) {
-                if !channel.in_use || audible.contains(index) || channel.output_bus == 0 {
-                    continue;
-                }
-                if slot_of(channel.output_bus).is_some_and(|parent| audible.contains(parent)) {
-                    audible.insert(index);
-                }
-            }
-            if audible == before {
-                break;
+
+        // Track ids are unique and nonzero for occupied slots. Index them
+        // once so neither traversal has to scan the rack for each edge.
+        let mut indexed = [(0, 0); MAX_TRACKS];
+        let mut occupied = 0;
+        for (idx, channel) in slots.iter().enumerate() {
+            if channel.in_use {
+                indexed[occupied] = (channel.track_id, idx);
+                occupied += 1;
             }
         }
-        // Pass 2: every bus/return that carries an audible signal must open,
-        // but opening it must not pull its other children in (pass 1 is over).
-        loop {
-            let before = audible;
-            for (index, channel) in self.channels.iter().enumerate().take(MAX_TRACKS) {
-                if !channel.in_use || audible.contains(index) {
-                    continue;
-                }
-                let ancestor_of_audible =
-                    self.channels
-                        .iter()
-                        .enumerate()
-                        .take(MAX_TRACKS)
-                        .any(|(i, other)| {
-                            other.in_use
-                                && audible.contains(i)
-                                && other.output_bus == channel.track_id
-                        });
-                let fed_by_audible =
-                    self.channels
-                        .iter()
-                        .enumerate()
-                        .take(MAX_TRACKS)
-                        .any(|(i, other)| {
-                            other.in_use
-                                && audible.contains(i)
-                                && other.sends.iter().enumerate().any(
-                                    |(send_index, &(return_id, level, _))| {
-                                        return_id == channel.track_id
-                                            && (level > 0.0
-                                                || other.auto_sends[send_index].is_some())
-                                    },
-                                )
-                        });
-                if ancestor_of_audible || fed_by_audible {
-                    audible.insert(index);
-                }
+        let indexed = &mut indexed[..occupied];
+        indexed.sort_unstable_by_key(|&(id, _)| id);
+        let slot_of = |track_id: u64| {
+            if track_id == 0 {
+                return None;
             }
-            if audible == before {
-                break;
+            indexed
+                .binary_search_by_key(&track_id, |&(id, _)| id)
+                .ok()
+                .map(|pos| indexed[pos].1)
+        };
+
+        // Descend from explicitly soloed buses. Don't descend again after
+        // opening an output target, or soloing a member opens its siblings.
+        let mut children = [SlotMask::EMPTY; MAX_TRACKS];
+        for (idx, channel) in slots.iter().enumerate() {
+            if channel.in_use
+                && let Some(parent) = slot_of(channel.output_bus)
+            {
+                children[parent].insert(idx);
+            }
+        }
+        let mut pending = audible;
+        while let Some(idx) = pending.take_first() {
+            let found = children[idx].and_not(audible);
+            audible = audible.union(found);
+            pending = pending.union(found);
+        }
+
+        // Walk upstream by following edges out of already audible slots.
+        // Mark a slot before enqueuing it so cycles cannot grow this worklist.
+        pending = audible;
+        while let Some(idx) = pending.take_first() {
+            let channel = &slots[idx];
+            let sends = channel.sends.iter().zip(&channel.auto_sends).filter_map(
+                |(&(id, level, _), automated)| (level > 0.0 || automated.is_some()).then_some(id),
+            );
+            for id in std::iter::once(channel.output_bus).chain(sends) {
+                if let Some(target) = slot_of(id)
+                    && !audible.contains(target)
+                {
+                    audible.insert(target);
+                    pending.insert(target);
+                }
             }
         }
         audible

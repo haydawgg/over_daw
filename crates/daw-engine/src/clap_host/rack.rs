@@ -722,6 +722,21 @@ impl ClapPluginRack {
         }
     }
 
+    /// A track might need path alignment due to plug-in latency or a stale
+    /// sidechain tap. Read live node latency: bypass and isolated failure can
+    /// change it even though the node is still mounted.
+    pub(crate) fn has_track_latency_or_sidechain(&self) -> bool {
+        self.slots.iter().any(|slot| {
+            slot.track_id != 0
+                && (slot.sidechain_sources.iter().any(|&id| id != 0)
+                    || slot
+                        .instrument
+                        .as_ref()
+                        .is_some_and(|node| node.latency() > 0)
+                    || slot.effects.iter().flatten().any(|node| node.latency() > 0))
+        })
+    }
+
     /// Whether any track-mounted insert has a sidechain source configured.
     #[must_use]
     pub fn has_track_sidechain_sources(&self) -> bool {
