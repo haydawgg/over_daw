@@ -207,7 +207,7 @@ fn main() {
     times.sort_unstable();
     let budget_ns = block as f64 / rate as f64 * 1e9;
     let p50 = times[times.len() / 2];
-    let percentile = |p| times[(times.len() * p).div_ceil(100) - 1];
+    let percentile = |p: usize| times[(times.len() * p).div_ceil(100) - 1];
     let late = times.len() - times.partition_point(|&ns| (ns as f64) <= budget_ns);
     println!(
         "{scenario},{count},{block},{rate},{clip_rate},p50_us={:.1},p95_us={:.1},p99_us={:.1},max_us={:.1},late={late}/{},load_p50={:.1}%,realtime_x={:.1},peak={peak:.3},pdc_frames={latency},hash={hash:016x}",
