@@ -10,7 +10,8 @@
 //! marked crashed, ready to be reloaded.
 //!
 //! Protocol (little-endian, length-prefixed strings/blobs):
-//! parent → child: `1` INIT, `6` BLOCK, `3` SAVE_STATE, `4` LOAD_STATE,
+//! parent → child: `1` INIT, `6` BLOCK with sidechain, `7` BLOCK without,
+//! `3` SAVE_STATE, `4` LOAD_STATE,
 //! `5` SHUTDOWN. Child → parent: `101` INIT_OK, `102` BLOCK_OUT,
 //! `103` STATE (u32::MAX length = error), `255` ERROR.
 //!
@@ -34,10 +35,11 @@ use crate::plugin_isolation::{HostProcessor, IsolatedClient, IsolationEvent};
 /// Wire-format version exchanged in the INIT handshake. Bump it whenever
 /// the parent/child byte layout changes so a stale `overdaw-plugin-host`
 /// binary is rejected at startup instead of silently misparsing events.
-const CHILD_PROTOCOL_VERSION: u32 = 3;
+const CHILD_PROTOCOL_VERSION: u32 = 4;
 
 const MSG_INIT: u8 = 1;
-const MSG_BLOCK: u8 = 6; // Includes transport. Older helpers must reject this frame.
+const MSG_BLOCK: u8 = 6; // Includes two sidechain planes, even for a silent key.
+const MSG_BLOCK_NO_SIDECHAIN: u8 = 7;
 const MSG_SAVE_STATE: u8 = 3;
 const MSG_LOAD_STATE: u8 = 4;
 const MSG_SHUTDOWN: u8 = 5;
@@ -268,10 +270,16 @@ enum ControlRequest {
     LoadState(Vec<u8>, mpsc::Sender<bool>),
 }
 
+struct PendingSave {
+    edit: u32,
+    response: mpsc::Receiver<Option<Vec<u8>>>,
+}
+
 /// Main-thread access to the audio instance. The audio node owns teardown.
 #[derive(Clone)]
 pub(crate) struct ChildState {
     control_tx: mpsc::Sender<ControlRequest>,
+    pending_save: Arc<Mutex<Option<PendingSave>>>,
     worker: std::thread::Thread,
     crashed: Arc<AtomicBool>,
     last_edit: Arc<AtomicU32>,
@@ -292,20 +300,55 @@ impl ChildState {
         if self.crashed() || requested != self.applied_edit.load(Ordering::Acquire) {
             return None;
         }
+        // Main thread only. A slow SAVE is not proof of a dead child.
+        // Keep one reply across UI polls; never queue more work behind it
+        // or pay another timeout while a snapshot is still in flight.
+        let mut pending = self.pending_save.try_lock().ok()?;
+        if let Some(previous) = pending.as_ref() {
+            match previous.response.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.crashed.store(true, Ordering::Release);
+                    return None;
+                }
+                Ok(blob) => {
+                    let current = previous.edit == requested;
+                    *pending = None;
+                    if current {
+                        return self.current_snapshot(requested, blob);
+                    }
+                    // A newer edit superseded the late response. Ask again.
+                }
+            }
+        }
         let (tx, rx) = mpsc::channel();
-        self.control_tx.send(ControlRequest::SaveState(tx)).ok()?;
+        if self.control_tx.send(ControlRequest::SaveState(tx)).is_err() {
+            self.crashed.store(true, Ordering::Release);
+            return None;
+        }
         self.worker.unpark();
         match rx.recv_timeout(timeout) {
-            // The audio thread can enqueue another edit during the IPC round trip.
-            Ok(state) if !self.crashed() && self.last_edit.load(Ordering::Acquire) == requested => {
-                state
+            Ok(blob) => self.current_snapshot(requested, blob),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                *pending = Some(PendingSave {
+                    edit: requested,
+                    response: rx,
+                });
+                None
             }
-            Ok(_) => None,
-            Err(_) => {
-                // Prevent an unresponsive child from stalling every UI poll.
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 self.crashed.store(true, Ordering::Release);
                 None
             }
+        }
+    }
+
+    fn current_snapshot(&self, edit: u32, blob: Option<Vec<u8>>) -> Option<Vec<u8>> {
+        // The audio thread can enqueue another edit during the IPC round trip.
+        if !self.crashed() && self.last_edit.load(Ordering::Acquire) == edit {
+            blob
+        } else {
+            None
         }
     }
 }
@@ -530,10 +573,9 @@ impl<W: Write + Send + 'static, R: Read + Send + 'static> HostProcessor
         output_r: &mut [f32],
         events: &[IsolationEvent],
     ) {
-        let silence = vec![0.0_f32; input_l.len()];
-        self.process_sc(
-            input_l, input_r, &silence, &silence, output_l, output_r, events,
-        );
+        // Transport quanta are non-empty. No sidechain planes means no route,
+        // not a connected source which happens to be silent.
+        self.process_sc(input_l, input_r, &[], &[], output_l, output_r, events);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -554,7 +596,12 @@ impl<W: Write + Send + 'static, R: Read + Send + 'static> HostProcessor
         }
         let frames = input_l.len() as u32;
         let send = (|| -> std::io::Result<()> {
-            self.writer.write_all(&[MSG_BLOCK])?;
+            let tag = if sidechain_l.is_empty() {
+                MSG_BLOCK_NO_SIDECHAIN
+            } else {
+                MSG_BLOCK
+            };
+            self.writer.write_all(&[tag])?;
             write_u64(&mut self.writer, 0)?; // sequence (informational)
             write_u32(&mut self.writer, frames)?;
             write_transport(&mut self.writer, self.transport)?;
@@ -893,6 +940,7 @@ fn spawn_isolated_node_from(
     Ok(IsolatedBackend {
         state: ChildState {
             worker: client.worker(),
+            pending_save: Arc::default(),
             control_tx,
             crashed: Arc::clone(&crashed),
             last_edit: Arc::new(AtomicU32::new(0)),
@@ -1065,7 +1113,7 @@ pub fn run_child_host() -> i32 {
                     return 1;
                 }
             }
-            MSG_BLOCK => {
+            MSG_BLOCK | MSG_BLOCK_NO_SIDECHAIN => {
                 let Some(node) = node.as_mut() else {
                     return 1;
                 };
@@ -1085,13 +1133,16 @@ pub fn run_child_host() -> i32 {
                     Ok(v) => v,
                     Err(_) => return 0,
                 };
-                let sc_l = match read_f32s(&mut input, frames) {
-                    Ok(v) => v,
-                    Err(_) => return 0,
-                };
-                let sc_r = match read_f32s(&mut input, frames) {
-                    Ok(v) => v,
-                    Err(_) => return 0,
+                let sidechain = if tag[0] == MSG_BLOCK {
+                    let Ok(left) = read_f32s(&mut input, frames) else {
+                        return 0;
+                    };
+                    let Ok(right) = read_f32s(&mut input, frames) else {
+                        return 0;
+                    };
+                    Some((left, right))
+                } else {
+                    None
                 };
                 let count = read_u32(&mut input).unwrap_or(0) as usize;
                 let mut events = Vec::with_capacity(count.min(1024));
@@ -1110,7 +1161,9 @@ pub fn run_child_host() -> i32 {
                 node.process_block_sc(
                     &in_l,
                     &in_r,
-                    Some((&sc_l, &sc_r)),
+                    sidechain
+                        .as_ref()
+                        .map(|(l, r)| (l.as_slice(), r.as_slice())),
                     &mut out_l,
                     &mut out_r,
                     frames,

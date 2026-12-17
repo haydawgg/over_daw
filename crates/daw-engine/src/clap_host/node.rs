@@ -123,10 +123,12 @@ impl ClapAudioNode {
             input_events: EventBuffer::with_capacity(CLAP_EVENT_CAPACITY),
             steady_time: 0,
             held_seq_notes: [None; MAX_HELD_SEQ_NOTES],
+            sequencer_channels: 0,
             next_clap_note_id: 0,
             midi_channel: 0,
             isolated: None,
             iso_events: crate::plugin_isolation::Events::new(),
+            dropped_mirror_events: 0,
             iso_scratch_l: vec![0.0; max_frames],
             iso_scratch_r: vec![0.0; max_frames],
             iso_silence: vec![0.0; max_frames],
@@ -262,7 +264,8 @@ impl ClapAudioNode {
         channel: Option<u8>,
     ) {
         if self.isolated.is_some() {
-            self.iso_events
+            let dropped = self
+                .iso_events
                 .push(crate::plugin_isolation::IsolationEvent {
                     sample_offset,
                     kind,
@@ -272,7 +275,14 @@ impl ClapAudioNode {
                     note_id,
                     channel,
                 });
+            self.dropped_mirror_events = self.dropped_mirror_events.saturating_add(dropped);
         }
+    }
+
+    /// Events discarded by this node before entering the isolation ring.
+    #[must_use]
+    pub const fn dropped_mirror_events(&self) -> u64 {
+        self.dropped_mirror_events
     }
 
     /// The child exited, hung, or the plug-in failed to start or process.

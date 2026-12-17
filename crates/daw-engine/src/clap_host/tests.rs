@@ -2550,3 +2550,263 @@ fn held_note_table_overflow_refuses_the_note_on_instead_of_leaking() {
         "the refused note-off must not steal a held voice"
     );
 }
+
+#[test]
+fn isolated_compressor_distinguishes_disconnected_and_connected_silence() {
+    let path = Path::new(BUILTIN_BUNDLE_PATH);
+    let load = || {
+        LoadedClapPlugin::load_from_path(
+            path,
+            "org.overdaw.compressor",
+            "",
+            ClapPluginRole::Effect(0),
+            48_000,
+            256,
+            None,
+        )
+        .unwrap()
+    };
+    let (mut native, mut direct) = load();
+    let (mut remote, mut isolated) = load();
+    isolated.isolate(path, 48_000, None).unwrap();
+    assert_eq!(direct.latency(), 0);
+    assert_eq!(isolated.latency(), 512);
+    let silence = [0.; 128];
+    let mut expected = Vec::new();
+    let mut actual = Vec::new();
+    for block in 0..36 {
+        // Assemble each 256-frame quantum from two callbacks. Route a
+        // silent detector, disconnect it, then deliberately reconnect.
+        let sc = (!(8..24).contains(&block)).then_some((&silence[..], &silence[..]));
+        for (node, output) in [(&mut direct, &mut expected), (&mut isolated, &mut actual)] {
+            let (mut left, mut right) = ([0.; 128], [0.; 128]);
+            assert_no_alloc(|| {
+                node.process_block_sc(
+                    &[0.9; 128],
+                    &[-0.7; 128],
+                    sc,
+                    &mut left,
+                    &mut right,
+                    128,
+                    None,
+                )
+            });
+            output.extend_from_slice(&left);
+            output.extend_from_slice(&right);
+        }
+        if block % 2 == 1 {
+            wait_for_iso_quanta(&isolated, block / 2 + 1);
+        }
+    }
+    assert!(actual[..2 * 512].iter().all(|&s| s == 0.));
+    assert!(
+        (expected[7 * 256] - 0.9).abs() < 1e-5,
+        "silent key must not self-compress"
+    );
+    assert!(
+        expected[23 * 256] < expected[7 * 256] * 0.6,
+        "self-compression must be audible"
+    );
+    let diff = expected
+        .iter()
+        .zip(&actual[2 * 512..])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0_f32, f32::max);
+    assert!(diff < 1e-5, "isolated detector diverged by {diff}");
+    native.deactivate_node(direct);
+    remote.deactivate_node(isolated);
+}
+
+#[test]
+fn isolated_state_deadline_allows_retry_and_never_returns_a_stale_edit() {
+    use std::time::{Duration, Instant};
+    let path = Path::new(BUILTIN_BUNDLE_PATH);
+    let (mut loaded, mut node) = LoadedClapPlugin::load_from_path(
+        path,
+        "org.overdaw.compressor",
+        "",
+        ClapPluginRole::Effect(0),
+        48_000,
+        256,
+        None,
+    )
+    .unwrap();
+    node.isolate(path, 48_000, None).unwrap();
+    let original = loaded.save_state().unwrap();
+    // Use the actual child with a short caller budget, not a mock slow plugin.
+    let expire = |node: &ClapAudioNode| {
+        let backend = node.isolated.as_ref().unwrap();
+        for _ in 0..16 {
+            if backend.save_state(Duration::ZERO).is_none() {
+                assert!(
+                    !backend.crashed(),
+                    "missing a state deadline is not a crash"
+                );
+                return;
+            }
+        }
+        panic!("expected a zero-budget save to miss a deadline");
+    };
+    let retry = |loaded: &mut LoadedClapPlugin| {
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(blob) = loaded.save_state() {
+                break blob;
+            }
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    expire(&node);
+    assert_eq!(retry(&mut loaded), original);
+    expire(&node);
+    node.queue_param_value(0, -36.);
+    assert!(loaded.save_state().is_err());
+    node.process_block(
+        &[0.2; 256],
+        &[-0.2; 256],
+        &mut [0.; 256],
+        &mut [0.; 256],
+        256,
+        None,
+    );
+    wait_for_iso_quanta(&node, 1);
+    assert_ne!(
+        retry(&mut loaded),
+        original,
+        "a timed-out snapshot predating an edit must be discarded"
+    );
+    assert!(!node.processing_failed());
+    loaded.deactivate_node(node);
+}
+
+#[test]
+fn isolated_event_saturation_keeps_pedal_up_and_bend_center() {
+    use crate::plugin_isolation::{EVENT_CC, EVENT_NOTE_OFF, EVENT_PITCH_BEND, MAX_EVENTS};
+    let path = Path::new(BUILTIN_BUNDLE_PATH);
+    let (mut loaded, mut node) = LoadedClapPlugin::load_from_path(
+        path,
+        "org.overdaw.fm-keys",
+        "",
+        ClapPluginRole::Instrument,
+        48_000,
+        256,
+        None,
+    )
+    .unwrap();
+    node.isolate(path, 48_000, None).unwrap();
+    assert!(node.supports_midi_notes);
+    assert_no_alloc(|| {
+        node.queue_note_on(0, 60, 100, Some(4), Some(3));
+        node.queue_control_change(0, 64, 127, Some(4));
+        node.queue_pitch_bend(0, 512, Some(4));
+        for _ in 0..MAX_EVENTS {
+            node.queue_channel_pressure(2, 80, Some(4));
+        }
+        node.queue_note_off(3, 60, Some(4), Some(3));
+        node.queue_control_change(4, 64, 0, Some(4));
+        node.queue_pitch_bend(5, 0, Some(4));
+    });
+    assert!(node.dropped_mirror_events() > 0);
+    let events = node.iso_events.as_slice();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == EVENT_NOTE_OFF && e.note_id == Some(3))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == EVENT_CC && e.a == 64 && e.b == 0 && e.channel == Some(4))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == EVENT_PITCH_BEND && e.a == 0 && e.channel == Some(4))
+    );
+    loaded.deactivate_node(node);
+}
+
+#[test]
+fn sequencer_stop_clears_member_controllers_even_after_note_off() {
+    let (mut loaded, mut node) = LoadedClapPlugin::load_from_path(
+        Path::new(BUILTIN_BUNDLE_PATH),
+        "org.overdaw.fm-keys",
+        "",
+        ClapPluginRole::Instrument,
+        48_000,
+        256,
+        None,
+    )
+    .unwrap();
+    assert!(node.supports_midi_notes);
+    node.queue_note_on(0, 60, 100, Some(7), Some(1));
+    node.queue_control_change(1, 64, 127, Some(7));
+    node.queue_bend_with_range(2, 2048, Some(7), 48);
+    node.queue_note_off(3, 60, Some(7), Some(1));
+    node.queue_note_on(4, 62, 100, Some(8), None);
+    node.process_block(&[], &[], &mut [0.; 256], &mut [0.; 256], 256, None);
+    assert_no_alloc(|| node.release_sequencer_notes());
+    let events: Vec<_> = node
+        .input_events
+        .iter()
+        .filter_map(|e| e.as_event::<MidiEvent>().map(|m| m.data()))
+        .collect();
+    assert!(events.contains(&[0xB7, 64, 0]), "{events:?}");
+    assert!(events.contains(&[0xE7, 0, 64]), "{events:?}");
+    assert!(
+        !events.iter().any(|e| e[0] & 15 == 8),
+        "don't touch a live-only member channel"
+    );
+    loaded.deactivate_node(node);
+}
+
+#[test]
+fn controller_only_lanes_reset_on_stop_but_live_only_lanes_do_not() {
+    use crate::synth::NoteSource;
+    let (mut loaded, node) = LoadedClapPlugin::load_from_path(
+        Path::new(BUILTIN_BUNDLE_PATH),
+        "org.overdaw.fm-keys",
+        "",
+        ClapPluginRole::Instrument,
+        48_000,
+        256,
+        None,
+    )
+    .unwrap();
+    let mut rack = ClapPluginRack::new(256);
+    rack.swap_node(42, ClapPluginRole::Instrument, Some(node))
+        .unwrap();
+    assert_no_alloc(|| {
+        rack.queue_control_change_from(42, Some(9), 64, 127, NoteSource::Sequencer);
+        rack.queue_bend_with_range(42, Some(10), 2048, 48, NoteSource::Sequencer);
+        rack.queue_control_change_from(42, Some(11), 64, 127, NoteSource::Live);
+        rack.queue_bend_with_range(42, Some(12), 2048, 48, NoteSource::Live);
+        rack.release_sequencer_notes();
+    });
+    let mut node = rack
+        .swap_node(42, ClapPluginRole::Instrument, None)
+        .unwrap()
+        .unwrap();
+    let events: Vec<_> = node
+        .input_events
+        .iter()
+        .filter_map(|e| e.as_event::<MidiEvent>().map(|m| m.data()))
+        .collect();
+    assert!(
+        events.contains(&[0xB9, 64, 0]) && events.contains(&[0xEA, 0, 64]),
+        "{events:?}"
+    );
+    assert!(
+        !events.contains(&[0xBB, 64, 0]) && !events.contains(&[0xEC, 0, 64]),
+        "{events:?}"
+    );
+    node.input_events.clear();
+    node.release_sequencer_notes();
+    assert_eq!(
+        node.input_events.len(),
+        2,
+        "only default-channel resets remain"
+    );
+    loaded.deactivate_node(node);
+}

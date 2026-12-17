@@ -356,16 +356,40 @@ impl ClapPluginRack {
 
     /// Queues a sequenced/live CC on `track_id`'s CLAP instrument.
     pub fn queue_control_change(&mut self, track_id: u64, channel: Option<u8>, cc: u8, value: u8) {
+        self.queue_control_change_from(
+            track_id,
+            channel,
+            cc,
+            value,
+            crate::synth::NoteSource::Live,
+        );
+    }
+
+    pub(crate) fn queue_control_change_from(
+        &mut self,
+        track_id: u64,
+        channel: Option<u8>,
+        cc: u8,
+        value: u8,
+        source: crate::synth::NoteSource,
+    ) {
         if let Some(slot) = self.find_slot_mut(track_id)
             && let Some(inst) = &mut slot.instrument
         {
+            if source == crate::synth::NoteSource::Sequencer
+                && cc == 64
+                && value >= 64
+                && !inst.is_bypassed()
+            {
+                inst.sequencer_channels |= 1 << channel.unwrap_or(inst.midi_channel).min(15);
+            }
             inst.queue_control_change(0, cc, value, channel);
         }
     }
 
     /// Queues a sequenced/live pitch bend on `track_id`'s CLAP instrument.
     pub fn queue_pitch_bend(&mut self, track_id: u64, channel: Option<u8>, bend: i16) {
-        self.queue_bend_with_range(track_id, channel, bend, 2);
+        self.queue_bend_with_range(track_id, channel, bend, 2, crate::synth::NoteSource::Live);
     }
 
     pub(crate) fn queue_bend_with_range(
@@ -374,10 +398,14 @@ impl ClapPluginRack {
         channel: Option<u8>,
         bend: i16,
         range: u8,
+        source: crate::synth::NoteSource,
     ) {
         if let Some(slot) = self.find_slot_mut(track_id)
             && let Some(inst) = &mut slot.instrument
         {
+            if source == crate::synth::NoteSource::Sequencer && bend != 0 && !inst.is_bypassed() {
+                inst.sequencer_channels |= 1 << channel.unwrap_or(inst.midi_channel).min(15);
+            }
             inst.queue_bend_with_range(0, bend, channel, range);
         }
     }
