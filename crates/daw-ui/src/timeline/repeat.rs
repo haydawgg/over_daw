@@ -94,6 +94,26 @@ impl Plan {
                 return Err("Destination occupied · clear space first");
             }
         }
+        // Fixed-time audio can occupy a different number of beats at its
+        // destination. Check every copy, not just its start tempo or the last
+        // repeat. Keep hovering read-only; no project, clip or take clones.
+        if !project.tempo_points.is_empty() {
+            let mut tempo = None;
+            for &(track, clip) in group {
+                if let SelectedClip::Audio(id) = clip
+                    && let Some(audio) = project.audio_clip(track, id)
+                    && !audio.follow_tempo
+                {
+                    let map = tempo.get_or_insert_with(|| project.tempo_map());
+                    if (1..=count).any(|i| {
+                        audio.moved_length_ticks(map, audio.start_tick + stride * i)
+                            != audio.length_ticks
+                    }) {
+                        return Err(clipboard::REPEAT_TEMPO_MISMATCH);
+                    }
+                }
+            }
+        }
         Ok(Self {
             count,
             stride,

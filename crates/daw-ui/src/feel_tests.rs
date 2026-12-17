@@ -4,6 +4,7 @@
 
 mod keyboard_focus;
 mod section_move;
+mod submix;
 mod take_compare;
 
 use eframe::egui;

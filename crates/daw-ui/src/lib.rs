@@ -59,6 +59,7 @@ mod start_screen;
 mod status_bar;
 mod step_editor;
 mod studio;
+mod submix;
 mod tempo_lane;
 mod theme;
 mod timeline;
@@ -229,6 +230,7 @@ struct DawApp {
     shortcuts: shortcuts::Editor,
     palette: command_palette::Palette,
     go_to_bar: Option<go_to_bar::Prompt>,
+    submix_prompt: Option<submix::Prompt>,
     status_bar: StatusBar,
     reliability: reliability::Dashboard,
     engine_track_ids: Vec<u64>,
@@ -363,6 +365,7 @@ impl DawApp {
             shortcuts: shortcuts::Editor::new(settings.shortcuts.clone()),
             palette: Default::default(),
             go_to_bar: None,
+            submix_prompt: None,
             status_bar: StatusBar::default(),
             reliability: Default::default(),
             engine_track_ids,

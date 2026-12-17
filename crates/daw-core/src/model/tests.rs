@@ -32,6 +32,38 @@ fn audio_duration_stays_fixed_across_tempo_edits_and_moves() {
     );
 }
 
+#[test]
+fn moved_audio_length_matches_placement_across_a_tempo_boundary() {
+    let mut p = Project::demo_4bar();
+    let track = p.tracks[0].id;
+    let id = p.add_audio_clip(track, "Mic", "mic.wav", 0, 1200).unwrap();
+    let clip = p.audio_clip_mut(track, id).unwrap();
+    let map = TempoMap::new(
+        120.,
+        &[TempoPoint {
+            tick: 2400,
+            bpm: 60.,
+        }],
+    );
+    // Some starts cross the marker mid-window. Include fractional numbers
+    // of cycles, clips with no stored window and the Follow Tempo bypass.
+    for cycle in [None, Some(480)] {
+        clip.looped = cycle.is_some();
+        clip.loop_length_ticks = cycle;
+        for source_secs in [None, Some(0.35)] {
+            clip.source_window_secs = source_secs;
+            for follows in [false, true] {
+                clip.follow_tempo = follows;
+                for start in [0, 1199, 1200, 1999, 2400, 4097] {
+                    let mut placed = clip.clone();
+                    placed.retime(&map, &map, start);
+                    assert_eq!(clip.moved_length_ticks(&map, start), placed.length_ticks);
+                }
+            }
+        }
+    }
+}
+
 fn trim_fixture() -> Clip {
     let note = |id, pitch, start_tick, duration_ticks| MidiNote {
         id,

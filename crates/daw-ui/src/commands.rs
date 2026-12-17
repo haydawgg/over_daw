@@ -68,6 +68,7 @@ commands! {
     ReverbReturn, General, "Add Reverb Return";
     DelayReturn, General, "Add Delay Return";
     GroupBus, General, "Add Group Bus";
+    CreateSubmix, General, "Create Submix…";
     NewPattern, General, "New Step Pattern";
     ConvertPattern, General, "Convert Step Pattern to MIDI";
     CreateClip, General, "Create MIDI Clip";
@@ -217,6 +218,7 @@ impl CommandId {
             Self::InputSettings => &["mic", "microphone", "input"],
             Self::SampleBrowser => &["library", "samples"],
             Self::SetTempo => &["bpm", "tempo"],
+            Self::CreateSubmix => &["group channels", "mixer", "routing", "bus"],
             Self::GoToBar => &["jump", "go to", "position", "seek", "locate"],
             Self::ShareMp3 => &["mp3", "share mp3"],
             Self::ExportAudio => &["render", "wav", "mixdown"],
@@ -647,6 +649,7 @@ impl DawApp {
                 app.project.add_marker(app.transport.playhead_tick);
             }),
             GroupBus => self.edit(edit::Sync::NONE, |app| app.add_group(time)),
+            CreateSubmix => self.open_submix(),
             NewPattern => self.new_pattern(),
             ConvertPattern => {
                 if let Some((t, c)) = self.pattern_target() {
