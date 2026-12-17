@@ -43,13 +43,13 @@ impl Starter {
     pub(crate) fn summary(self) -> &'static str {
         match self {
             Self::Beat => {
-                "Drums with a step pattern, a bass line and a reverb return. Press Space and start programming."
+                "Drums with a step pattern, a bass line and a reverb return. Start playback and program the beat."
             }
             Self::Song => {
                 "Chords on keys, a drum beat from the verse, and empty bass and lead tracks, with section markers laid out."
             }
             Self::Record => {
-                "An armed audio track on your configured input. Check the level, then press R to record."
+                "An armed audio track on your configured input. Check the level, then start recording."
             }
         }
     }

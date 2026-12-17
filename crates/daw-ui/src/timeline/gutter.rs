@@ -86,14 +86,7 @@ impl TimelineView {
                 self.renaming = Some((track_id, track_name.clone(), false));
             }
             row_resp.context_menu(|ui| {
-                if ui
-                    .add(
-                        Id::RenameTrack
-                            .button(ui.ctx())
-                            .shortcut_text(Id::Rename.shortcut(ui.ctx())),
-                    )
-                    .clicked()
-                {
+                if ui.add(Id::RenameTrack.button(ui.ctx())).clicked() {
                     self.renaming = Some((track_id, track_name.clone(), false));
                     ui.close();
                 }
@@ -350,7 +343,7 @@ impl TimelineView {
                         } else {
                             ""
                         },
-                        Id::Rename.hint(ui.ctx(), "Double-click to rename")
+                        Id::RenameTrack.hint(ui.ctx(), "Double-click to rename")
                     ));
                     // No hover-only delete ×: track deletion
                     // lives in the header context menu, keeping

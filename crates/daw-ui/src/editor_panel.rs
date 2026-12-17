@@ -99,9 +99,9 @@ impl DawApp {
                 .add_enabled(
                     active || (ready && !busy && !invalid),
                     theme::Button::primary(if active {
-                        "Stop recording"
+                        "Stop recording".to_owned()
                     } else {
-                        "Record (R)"
+                        CommandId::Record.hint(ui.ctx(), "Record")
                     }),
                 )
                 .clicked()

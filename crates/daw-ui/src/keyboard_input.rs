@@ -31,13 +31,14 @@ impl DawApp {
         let mut toggle_play = false;
         let mut command = None;
         let mut octave_delta: i8 = 0;
-        // The visible timeline handles these inside its own edit transaction.
-        if !self.timeline_visible(crate::modal_focus::compact(ctx)) {
-            for id in [Id::AddTrack, Id::DuplicateTrack] {
-                if id.consume(ctx) {
-                    self.run_command(id, ctx, ui_time);
-                }
-            }
+        // The visible timeline handles Add in its own edit transaction.
+        if !self.timeline_visible(crate::modal_focus::compact(ctx)) && Id::AddTrack.consume(ctx) {
+            self.run_command(Id::AddTrack, ctx, ui_time);
+        }
+        // Duplicate Track targets the selected track, not the editor that
+        // owns clip/note shortcuts. Consume once before either editor draws.
+        if Id::DuplicateTrack.consume(ctx) {
+            self.run_command(Id::DuplicateTrack, ctx, ui_time);
         }
         // Shift+Tab belongs to backward focus traversal while a widget
         // has focus. Leave customized non-Tab shortcuts alone.
@@ -59,6 +60,7 @@ impl DawApp {
                 Id::Redo,
                 Id::Undo,
                 Id::NewProject,
+                Id::Quit,
                 Id::OpenProject,
                 Id::Save,
                 Id::MidiLearn,
@@ -418,9 +420,11 @@ impl DawApp {
                                     role::ACCENT,
                                     OnStyle::Solid,
                                 )
-                                .tooltip(
-                                    "Play notes with A–; on your keyboard (Z / X change octave)",
-                                ),
+                                .tooltip(format!(
+                                    "Play notes with A–; on your keyboard.\n{} · {}",
+                                    Id::OctaveDown.hint(ui.ctx(), "Octave down"),
+                                    Id::OctaveUp.hint(ui.ctx(), "Octave up"),
+                                )),
                         )
                         .clicked()
                     {

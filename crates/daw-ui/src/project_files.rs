@@ -457,7 +457,13 @@ impl ExportDialog {
         changed
     }
 
-    fn draw_summary(&self, ui: &mut egui::Ui, project: &Project, count: usize) {
+    fn draw_summary(
+        &self,
+        ui: &mut egui::Ui,
+        project: &Project,
+        count: usize,
+        compact_recovery: bool,
+    ) {
         use crate::theme;
         let mode = match self.mode {
             ExportMode::MasterMix => "Master mix".to_owned(),
@@ -486,29 +492,41 @@ impl ExportDialog {
         let duration = frames as f64 / f64::from(rate) + f64::from(self.config.tail_secs);
         let tight = ui.ctx().content_rect().height() < 400.;
         let margin = if tight {
-            egui::Margin::symmetric(8, 4)
+            egui::Margin::symmetric(6, 3)
         } else {
             egui::Margin::symmetric(12, 9)
         };
         theme::card_with_margin(ui, margin, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = if tight { 2. } else { 4. };
+            ui.spacing_mut().item_spacing.y = if tight { 1. } else { 4. };
+            let duration_detail = format!(
+                "{}  ·  {} to {}  ·  {minimum}{duration:.2} s including tail",
+                self.config.range.label(),
+                meter.position(start),
+                meter.position(end)
+            );
+            let rate_khz = rate as f64 / 1000.0;
+            if compact_recovery && let Some(path) = &self.destination {
+                // Seeing the file matters more than a second format line
+                // when the user is deciding how to handle an existing mix.
+                ui.horizontal(|ui| {
+                    theme::caption(ui, "Existing file");
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(media_name(path)).monospace())
+                            .truncate(),
+                    )
+                    .on_hover_text(format!(
+                        "{}\n{format} · {rate_khz} kHz\n{duration_detail}",
+                        path.display()
+                    ));
+                });
+                return;
+            }
             ui.horizontal(|ui| {
                 ui.colored_label(theme::role::ACCENT, egui::RichText::new(mode).strong());
-                ui.label(format!("{format}  ·  {} kHz", rate as f64 / 1000.0));
+                ui.label(format!("{format}  ·  {rate_khz} kHz"));
             });
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(format!(
-                        "{}  ·  {} to {}  ·  {minimum}{duration:.2} s including tail",
-                        self.config.range.label(),
-                        meter.position(start),
-                        meter.position(end)
-                    ))
-                    .size(12.),
-                )
-                .truncate(),
-            );
+            ui.add(egui::Label::new(egui::RichText::new(duration_detail).size(12.)).truncate());
             if let Some(path) = &self.destination {
                 let full = path.display().to_string();
                 ui.horizontal(|ui| {
@@ -553,7 +571,12 @@ impl ExportDialog {
 
     /// Keep consent beside the file and the primary action, not at the
     /// bottom of a potentially very long track list. Return true if blocked.
-    fn draw_collisions(&mut self, ui: &mut egui::Ui, items: Vec<(u64, PathBuf)>) -> bool {
+    fn draw_collisions(
+        &mut self,
+        ui: &mut egui::Ui,
+        items: Vec<(u64, PathBuf)>,
+        compact_recovery: bool,
+    ) -> bool {
         let Some(path) = &self.destination else {
             return false;
         };
@@ -571,7 +594,7 @@ impl ExportDialog {
                         .tooltip("Choose a free numbered filename in this folder. Review it before exporting."),
                 ).clicked();
                 ui.checkbox(&mut self.overwrite_mix, "Replace existing file");
-                if complete {
+                if complete || compact_recovery {
                     return;
                 }
                 let note = format!("{} already exists", media_name(path));
@@ -2625,16 +2648,29 @@ impl DawApp {
             .max_height(height)
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = if short { 3. } else { 6. };
+                // Reserve space directly above the pinned primary action for
+                // recovery. Otherwise a long summary/settings body can hide
+                // the checks needed to proceed, even with no advanced options.
+                let pin_mix_recovery = short && !running && !finding_version
+                    && export.mode == ExportMode::MasterMix && export.existing_mix
+                    && export.destination.is_some()
+                    && !matches!(export.state, ExportState::Finished(Err(ExportError::ProtectedDestination)));
+                let compact_recovery = pin_mix_recovery && screen.y < 280.;
                 let mut body = |ui: &mut egui::Ui| {
                 let mut settings_changed = false;
                 let missing_audio = matches!(export.state, ExportState::Finished(Err(ExportError::MissingMedia(_))));
-                // On desktop scroll just the settings. At high zoom one
-                // scrollable body keeps even tall warnings reachable.
-                let details_height = (ui.available_height() - 196.).max(48.);
+                // When a filename collides, keep the destination and its
+                // recovery controls in view even with Advanced settings open.
+                // Short-window body scrolling remains a fallback for tall warnings.
+                let details_height = if pin_mix_recovery {
+                    (height - 154.).max(32.)
+                } else {
+                    (ui.available_height() - 196.).max(48.)
+                };
                 ui.add_enabled_ui(!running && !waiting, |ui| {
-                    egui::ScrollArea::new([narrow, !short])
+                    egui::ScrollArea::new([narrow, !short || pin_mix_recovery])
                         .id_salt(("export_settings", missing_audio))
-                        .min_scrolled_height(48.)
+                        .min_scrolled_height(details_height.min(48.))
                         .max_height(details_height)
                         .show(ui, |ui| {
                             if let ExportState::Finished(Err(ExportError::MissingMedia(missing))) = &export.state {
@@ -2947,7 +2983,7 @@ impl DawApp {
                 let stems = export.mode == ExportMode::Stems;
                 let items = if stems { export.stem_items(&self.project) } else { Vec::new() };
                 let empty = stems && items.is_empty();
-                export.draw_summary(ui, &self.project, items.len());
+                export.draw_summary(ui, &self.project, items.len(), compact_recovery);
                 if running {
                     export.draw_progress(ui);
                     return None;
@@ -2964,7 +3000,11 @@ impl DawApp {
                     let format = export.config.effective_format();
                     let needs_encoder = format.requires_ffmpeg() && !*export.ffmpeg_available.get_or_insert_with(daw_engine::ffmpeg_available);
                     let protected = matches!(export.state, ExportState::Finished(Err(ExportError::ProtectedDestination)));
-                    let collision = !protected && export.draw_collisions(ui, items);
+                    let collision = !protected && if pin_mix_recovery && !stems {
+                        export.existing_mix && !export.overwrite_mix
+                    } else {
+                        export.draw_collisions(ui, items, false)
+                    };
                     let warn = ui.visuals().warn_fg_color;
                     if needs_encoder {
                         ui.horizontal(|ui| {
@@ -3002,23 +3042,32 @@ impl DawApp {
                             _ => {}
                         }
                     }
-                    Some((collision || protected, needs_encoder, empty))
+                    Some((collision || protected, needs_encoder, empty, protected))
                 }).inner
                 };
                 // Keep actions pinned even if warnings and collision details
                 // need more height than a high-zoom viewport can provide.
                 let result = if short {
+                    let recovery_height = if pin_mix_recovery {
+                        theme::Size::Small.height() + ui.spacing().item_spacing.y
+                    } else {
+                        0.
+                    };
                     egui::ScrollArea::vertical()
                         .id_salt("export_body")
                         .min_scrolled_height(32.)
-                        .max_height((ui.available_height() - theme::Size::Large.height() - 6.).max(32.))
+                        .max_height((ui.available_height() - theme::Size::Large.height() - 6. - recovery_height).max(32.))
                         .auto_shrink([false, true])
                         .show(ui, body).inner
                 } else {
                     body(ui)
                 };
-                let Some((choose_again, needs_encoder, empty)) = result else { return; };
+                let Some((mut choose_again, needs_encoder, empty, protected)) = result else { return; };
                 ui.add_enabled_ui(!waiting, |ui| {
+                    if pin_mix_recovery && !protected && export.mode == ExportMode::MasterMix {
+                        // Same widget/consent rules as the regular layout.
+                        choose_again = export.draw_collisions(ui, Vec::new(), compact_recovery);
+                    }
                     theme::footer(ui, |ui| {
                         // If overwrite was not approved, the primary action
                         // always offers a safe path out, never an implicit replace.
@@ -4406,6 +4455,29 @@ mod tests {
                 }]);
             }
         }
+    }
+
+    #[test]
+    fn keyboard_layout_compact_existing_destination_keeps_recovery_and_primary_visible() {
+        let size = egui::vec2(384., 216.);
+        let mut app = DawApp::new();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        app.files.export.open = true;
+        app.files.export.destination = Some("Song.wav".into());
+        app.files.export.existing_mix = true;
+
+        export_control_at(&mut app, &ctx, "Use next version", false, size);
+        export_control_at(&mut app, &ctx, "Advanced", true, size);
+        export_control_at(&mut app, &ctx, "Song.wav", false, size);
+        export_control_at(&mut app, &ctx, "Use next version", false, size);
+        export_control_at(&mut app, &ctx, "Replace existing file", true, size);
+        assert!(app.files.export.overwrite_mix);
+        export_control_at(&mut app, &ctx, "Replace & export", false, size);
+        export_control_at(&mut app, &ctx, "Replace existing file", true, size);
+        assert!(!app.files.export.overwrite_mix);
+        export_control_at(&mut app, &ctx, "Choose another file…", true, size);
+        assert!(app.files.picker.is_some() && !app.files.export.start_after_pick);
     }
 
     #[test]

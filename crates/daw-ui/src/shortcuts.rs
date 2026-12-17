@@ -214,6 +214,9 @@ impl Editor {
     }
 
     pub fn install(&self, ctx: &Context) {
+        // Quit is rebindable. Do not let egui also close the window on
+        // its built-in Cmd/Ctrl+Q after the app has routed this pass.
+        ctx.options_mut(|o| o.quit_shortcuts.clear());
         ctx.data_mut(|d| d.insert_temp(slot(), self.map.clone()));
     }
 
@@ -778,6 +781,72 @@ mod tests {
             ],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn keyboard_layout_menu_and_tooltip_bindings_match_key_events() {
+        for os in [
+            egui::os::OperatingSystem::Windows,
+            egui::os::OperatingSystem::Mac,
+        ] {
+            let ctx = Context::default();
+            ctx.set_os(os);
+            let editor = Editor::default();
+            editor.install(&ctx);
+            for &id in Id::ALL {
+                let keys = editor.map.keys(id);
+                let label = id.spec().label;
+                if keys.is_empty() {
+                    assert!(id.shortcut(&ctx).is_empty());
+                    assert_eq!(id.hint(&ctx, label), label);
+                    continue;
+                }
+                let primary = display(&ctx, &keys[0]);
+                assert_eq!(id.shortcut(&ctx), primary);
+                assert_eq!(id.hint(&ctx, label), format!("{label} ({primary})"));
+                for shortcut in keys {
+                    let mut mods = shortcut.modifiers;
+                    if mods.command {
+                        mods.mac_cmd = os == egui::os::OperatingSystem::Mac;
+                        mods.ctrl = !mods.mac_cmd;
+                    }
+                    let key = shortcut.logical_key;
+                    let mut output = ctx.run_ui(input(key, mods), |_| {
+                        let matches: Vec<_> = Id::ALL
+                            .iter()
+                            .copied()
+                            .filter(|&other| editor.map.matches(other, key, mods))
+                            .collect();
+                        assert_eq!(matches, [id], "{os:?} {label}");
+                        assert!(id.consume(&ctx), "{os:?} {label}");
+                        assert!(!id.consume(&ctx), "{os:?} {label}");
+                    });
+                    output.textures_delta.clear();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keyboard_layout_remapped_quit_follows_the_menu_not_eguis_default() {
+        let ctx = Context::default();
+        ctx.set_os(egui::os::OperatingSystem::Windows);
+        let mut app = DawApp::new();
+        assign(&mut app.shortcuts, Id::Quit, "alt+F8");
+        app.shortcuts.install(&ctx);
+        let mut closes = |key, mods| {
+            let mut output = ctx.run_ui(input(key, mods), |ui| {
+                app.handle_keyboard_input(ui.ctx(), 0.)
+            });
+            output.textures_delta.clear();
+            output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::Close))
+        };
+        assert_eq!(Id::Quit.shortcut(&ctx), "Alt+F8");
+        assert!(closes(Key::F8, Modifiers::ALT));
+        assert!(!closes(Key::Q, Modifiers::COMMAND));
     }
 
     #[test]

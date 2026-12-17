@@ -472,10 +472,14 @@ impl DawApp {
                         _ => BottomTab::PianoRoll,
                     };
                     // Studio paints after the editor's tab-change handler.
-                    self.focus.editor = if self.bottom_tab == BottomTab::Mixer {
-                        crate::EditorFocus::Mixer
-                    } else {
-                        crate::EditorFocus::Timeline
+                    self.focus.editor = match self.bottom_tab {
+                        BottomTab::Mixer => crate::EditorFocus::Mixer,
+                        BottomTab::PianoRoll
+                            if matches!(self.selected_clip, Some(SelectedClip::Midi(_))) =>
+                        {
+                            crate::EditorFocus::PianoRoll
+                        }
+                        _ => crate::EditorFocus::Timeline,
                     };
                     self.set_sample_browser_open(l.samples);
                     self.transport.show_overview = l.overview;

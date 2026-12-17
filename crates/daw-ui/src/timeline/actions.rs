@@ -251,7 +251,7 @@ impl TimelineView {
                         out.sequence_dirty = true;
                     }
                     out.discrete_edited = true;
-                    out.status = Some("Toggled clip mute (0)".to_owned());
+                    out.status = Some("Toggled clip mute".to_owned());
                 }
             }
             ClipAction::SetClipColor(color) => {

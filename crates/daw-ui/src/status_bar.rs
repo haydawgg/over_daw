@@ -211,8 +211,10 @@ impl DawApp {
                                 // Route to Audio & MIDI Settings when there is
                                 // no output, or when the input failed to open
                                 // (the error text alone is a dead end).
-                                if (self.audio.host.is_none()
-                                    || message.starts_with("Can't open the audio input"))
+                                // The same setup action is always in the header.
+                                if ui.ctx().content_rect().width() >= 560.
+                                    && (self.audio.host.is_none()
+                                        || message.starts_with("Can't open the audio input"))
                                     && ui.add(theme::Button::new("Set Up Audio").small()).clicked()
                                 {
                                     self.layout.show_audio_settings = true;
@@ -239,54 +241,11 @@ impl DawApp {
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let detail = self.audio.host.as_ref().map_or_else(
-                            || "No audio output".to_owned(),
-                            |host| {
-                                format!(
-                                    "{} · {:.1} kHz · {}",
-                                    host.device_name,
-                                    f64::from(host.sample_rate) / 1000.0,
-                                    host.host_id.name()
-                                )
-                            },
-                        );
-                        // Bounded budget: in a right-to-left layout an unsized
-                        // truncating label claims the whole row width and pushes
-                        // the DSP meter left over the message pill. Fit the text
-                        // when the row has room (a maximized window) and fall
-                        // back to 240 pt on narrow ones.
-                        let text_width = ui
-                            .painter()
-                            .layout_no_wrap(
-                                detail.clone(),
-                                egui::FontId::proportional(11.0),
-                                palette::TEXT_FAINT,
-                            )
-                            .size()
-                            .x
-                            + 2.0;
-                        let budget = (ui.available_width() - 280.0).max(240.0);
-                        ui.add_sized(
-                            [
-                                text_width.clamp(120.0, budget),
-                                ui.spacing().interact_size.y,
-                            ],
-                            egui::Label::new(
-                                egui::RichText::new(&detail)
-                                    .size(11.0)
-                                    .color(palette::TEXT_FAINT),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(detail);
-                        theme::status_dot(
-                            ui,
-                            if self.audio.host.is_some() {
-                                role::ONLINE
-                            } else {
-                                role::DANGER
-                            },
-                        );
+                        // At high zoom reserve the remaining space for controls,
+                        // not device text that would paint over Dismiss and Undo.
+                        if ui.available_width() > 280.0 + solo_reserve {
+                            self.draw_output_detail(ui);
+                        }
                         if self.media_loader.is_loading() {
                             ui.spinner().on_hover_text("Loading audio");
                         }
@@ -365,7 +324,9 @@ impl DawApp {
                             ui.add_space(10.0);
                             input_meter(ui, self.recording.input_level);
                         }
-                        if let Some(summary) = self.selection_summary() {
+                        if ui.available_width() > 200.
+                            && let Some(summary) = self.selection_summary()
+                        {
                             ui.add_space(14.0);
                             ui.label(
                                 egui::RichText::new(summary)
@@ -376,6 +337,58 @@ impl DawApp {
                     });
                 });
             });
+    }
+
+    fn draw_output_detail(&self, ui: &mut egui::Ui) {
+        use theme::{palette, role};
+        let detail = self.audio.host.as_ref().map_or_else(
+            || "No audio output".to_owned(),
+            |host| {
+                format!(
+                    "{} · {:.1} kHz · {}",
+                    host.device_name,
+                    f64::from(host.sample_rate) / 1000.0,
+                    host.host_id.name()
+                )
+            },
+        );
+        // Bounded budget: in a right-to-left layout an unsized
+        // truncating label claims the whole row width and pushes
+        // the DSP meter left over the message pill. Fit the text
+        // when the row has room (a maximized window) and fall
+        // back to 240 pt on narrow ones.
+        let text_width = ui
+            .painter()
+            .layout_no_wrap(
+                detail.clone(),
+                egui::FontId::proportional(11.0),
+                palette::TEXT_FAINT,
+            )
+            .size()
+            .x
+            + 2.0;
+        let budget = (ui.available_width() - 280.0).max(240.0);
+        ui.add_sized(
+            [
+                text_width.clamp(120.0, budget),
+                ui.spacing().interact_size.y,
+            ],
+            egui::Label::new(
+                egui::RichText::new(&detail)
+                    .size(11.0)
+                    .color(palette::TEXT_FAINT),
+            )
+            .truncate(),
+        )
+        .on_hover_text(detail);
+        theme::status_dot(
+            ui,
+            if self.audio.host.is_some() {
+                role::ONLINE
+            } else {
+                role::DANGER
+            },
+        );
     }
 
     /// Status-bar summary of what is selected in the focused editor.
