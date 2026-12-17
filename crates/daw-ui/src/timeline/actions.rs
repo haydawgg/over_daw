@@ -176,15 +176,23 @@ impl TimelineView {
                 ));
                 self.select_edited(ui, project, copies, selected_track, selected_clip, out);
             }
-            ClipAction::Split => {
+            ClipAction::Split | ClipAction::SplitAt(_) => {
+                let at = match action {
+                    ClipAction::SplitAt(tick) => tick,
+                    _ => playhead,
+                };
                 if let (Some(track), Some(clip)) = (*selected_track, *selected_clip)
-                    && let Some((right, pieces)) = linked_split(project, track, clip, playhead, out)
+                    && let Some((right, pieces)) = linked_split(project, track, clip, at, out)
                 {
                     mark_clip_edit(out, clip);
                     *selected_clip = Some(right);
                     // Select every right-hand piece, so the next edit (often
                     // Delete) keeps the linked takes together.
                     self.selection = pieces;
+                } else if matches!(action, ClipAction::SplitAt(_)) {
+                    out.status.get_or_insert_with(|| {
+                        "Alt-click inside the clip, away from its edges, to split it".to_owned()
+                    });
                 } else {
                     out.status.get_or_insert_with(|| {
                         "Move the playhead inside the clip to split it".to_owned()
@@ -510,6 +518,8 @@ pub(super) enum ClipAction {
     Repeat(repeat::Extent),
     LoopSelection,
     Split,
+    /// Split the selected clip (and its linked takes) at this tick: Alt-click.
+    SplitAt(u64),
     Join,
     Delete,
     ToggleMute,

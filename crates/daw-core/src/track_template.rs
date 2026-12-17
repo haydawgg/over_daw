@@ -199,6 +199,7 @@ impl Project {
         // or cross-track references that mean nothing in this project.
         let mut track = template.track.clone();
         strip_for_template(&mut track);
+        track.name = self.unique_track_name(&track.name);
         let original_tracks = self.tracks.clone();
         let mut candidate = self.clone();
         track.id = candidate.allocate_id();

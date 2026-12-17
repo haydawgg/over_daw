@@ -90,6 +90,7 @@ pub(crate) enum Window {
     Settings,
     Plugin,
     Shortcuts,
+    Guide,
     Export,
     MissingMedia,
 }
@@ -104,6 +105,7 @@ impl Window {
             Self::Settings => egui::Id::unique("Audio & MIDI Settings"),
             Self::Plugin => egui::Id::NULL.with("clap_plugin_editor_window"),
             Self::Shortcuts => egui::Id::unique("Keyboard Shortcuts"),
+            Self::Guide => egui::Id::unique("Quick Guide"),
             Self::Export => egui::Id::unique("Export Audio"),
             Self::MissingMedia => egui::Id::unique("Missing Media"),
         }
@@ -126,7 +128,7 @@ pub(crate) enum Modal {
 /// but still allows transport shortcuts while auditioning a sound.
 struct ModalStack {
     foreground: Option<Modal>,
-    windows: [(Window, bool); 9],
+    windows: [(Window, bool); 10],
 }
 
 impl ModalStack {
@@ -165,6 +167,7 @@ impl ModalStack {
                 (Window::Settings, app.layout.show_audio_settings),
                 (Window::Plugin, app.clap.editor_slot.is_some()),
                 (Window::Shortcuts, app.layout.show_shortcuts),
+                (Window::Guide, app.layout.show_guide),
                 (Window::Export, app.files.export.open),
                 (Window::MissingMedia, app.files.show_missing_media),
             ],
@@ -330,6 +333,7 @@ impl DawApp {
             Some(Window::Reliability) => self.reliability.open = false,
             Some(Window::Settings) => self.layout.show_audio_settings = false,
             Some(Window::Shortcuts) => self.layout.show_shortcuts = false,
+            Some(Window::Guide) => self.layout.show_guide = false,
             Some(Window::Tempo) => self.timeline.tempo_lane.cancel_editor(),
             Some(Window::Plugin) => self.clap.editor_slot = None,
             Some(Window::Inspector) => self.layout.show_compact_inspector = false,

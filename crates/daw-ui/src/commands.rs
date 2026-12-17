@@ -111,6 +111,7 @@ commands! {
     DrumTrack, General, "Add Drum Track";
     AudioSettings, General, "Audio Settings";
     Shortcuts, General, "Keyboard Shortcuts", plain(Key::F1);
+    Guide, General, "Quick Guide";
     SampleBrowser, General, "Toggle Sample Browser";
     CollectMedia, General, "Collect All Media…";
     #[cfg(feature = "youtube")]
@@ -149,6 +150,7 @@ commands! {
     ZoomOut, General, "Zoom Out", zoom::ZOOM_OUT;
     ActualSize, General, "Actual Size", zoom::ZOOM_RESET;
     Overview, General, "Song Overview";
+    ClockTime, General, "Show Time as Minutes:Seconds";
     Tips, General, "Tips Strip";
     ReduceMotion, General, "Reduce Motion";
     Rename, Arrangement, "Rename Clip or Track", plain(Key::F2);
@@ -501,6 +503,7 @@ impl DawApp {
             }
             MissingMedia => self.files.show_missing_media = true,
             Overview => self.transport.show_overview = !self.transport.show_overview,
+            ClockTime => self.transport.show_clock = !self.transport.show_clock,
             Tips => {
                 self.layout.tips_dismissed = !self.layout.tips_dismissed;
                 self.save_settings();
@@ -815,6 +818,7 @@ impl DawApp {
             }
             AudioSettings => self.layout.show_audio_settings = true,
             Shortcuts => self.layout.show_shortcuts = !self.layout.show_shortcuts,
+            Guide => self.layout.show_guide = !self.layout.show_guide,
             SampleBrowser => {
                 let open = !self.samples.open;
                 self.set_sample_browser_open(open);

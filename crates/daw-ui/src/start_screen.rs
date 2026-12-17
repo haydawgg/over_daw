@@ -26,6 +26,7 @@ enum Choice {
     UseSetup(PathBuf),
     BrowseSetup,
     Shortcuts,
+    Guide,
     Palette,
     AudioSettings,
 }
@@ -277,6 +278,9 @@ fn start_footer(ui: &mut egui::Ui, at_launch: &mut bool, choice: &mut Option<Cho
         if ui.link("Open the demo song").clicked() {
             *choice = Some(Choice::Demo);
         }
+        if ui.link("Quick guide").clicked() {
+            *choice = Some(Choice::Guide);
+        }
         if ui.link("Keyboard shortcuts").clicked() {
             *choice = Some(Choice::Shortcuts);
         }
@@ -425,6 +429,7 @@ impl DawApp {
             }
             Choice::BrowseSetup => self.files.picker = Some(FilePicker::SetupFromStart),
             Choice::Shortcuts => self.layout.show_shortcuts = true,
+            Choice::Guide => self.layout.show_guide = true,
             Choice::Palette => self.palette.open(),
             Choice::AudioSettings => {
                 // Back to the start screen once the settings close.

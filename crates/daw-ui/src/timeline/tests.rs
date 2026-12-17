@@ -2666,3 +2666,62 @@ fn punch_ruler_preview_cancel_resize_and_undo_leave_loop_and_playhead_alone() {
         crate::punch::both(ppq, 5 * ppq)
     );
 }
+
+#[test]
+fn alt_click_splits_the_clip_at_the_mouse() {
+    let ctx = egui::Context::default();
+    let mut view = TimelineView::default();
+    let mut project = crate::empty_project();
+    let t1 = project.tracks[0].id;
+    let clip = project.add_clip(t1, "A", 0, 1_920).unwrap();
+    let mut selected_track = Some(t1);
+    let mut selected_clip = None;
+    let mut focus = EditorFocus::Timeline;
+    let mut frame = |view: &mut TimelineView, project: &mut Project, events| {
+        run_timeline_frame(
+            &ctx,
+            view,
+            project,
+            &mut selected_track,
+            &mut selected_clip,
+            &mut focus,
+            events,
+        )
+        .0
+    };
+    frame(&mut view, &mut project, vec![]);
+    let lane = view.last_lane_rects[0].1;
+    // Halfway through the two-beat clip, below its name strip.
+    let at = egui::pos2(
+        lane.left() + 960.0 * view.pixels_per_beat / f32::from(daw_core::PPQ as u16),
+        lane.center().y + 8.0,
+    );
+    let button = |pressed| egui::Event::PointerButton {
+        pos: at,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::ALT,
+    };
+    frame(&mut view, &mut project, vec![egui::Event::PointerMoved(at)]);
+    let out = frame(
+        &mut view,
+        &mut project,
+        vec![
+            egui::Event::ModifiersChanged(egui::Modifiers::ALT),
+            button(true),
+            button(false),
+        ],
+    );
+    let mut spans: Vec<_> = project.tracks[0]
+        .clips
+        .iter()
+        .map(|c| (c.start_tick, c.length_ticks))
+        .collect();
+    spans.sort_unstable();
+    assert_eq!(spans, vec![(0, 960), (960, 960)], "{:?}", out.status);
+    assert!(out.discrete_edited || out.sequence_dirty);
+    assert!(
+        project.clip(t1, clip).is_some(),
+        "the left piece keeps its id"
+    );
+}

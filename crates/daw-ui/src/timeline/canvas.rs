@@ -292,7 +292,20 @@ impl TimelineView {
                 let hit =
                     find_any_clip_hit(&project.tracks[track_idx], lane_rect, px_per_tick, pos)
                         .map(|(hit, _, _)| (track_id, hit));
+                // Alt-click splits the clip under the mouse at the snapped
+                // position (Alt-drag stays slip, Alt+arrows stay nudge).
+                let split_at = ui
+                    .input(|i| i.modifiers.alt && !i.modifiers.command && !i.modifiers.shift)
+                    .then(|| meter.snap(pointer_tick(pos, lane_rect, px_per_tick), self.snap));
                 match hit {
+                    Some(entry) if split_at.is_some() => {
+                        self.selection = vec![entry];
+                        *selected_track_id = Some(track_id);
+                        *selected_clip = Some(entry.1);
+                        if let Some(tick) = split_at {
+                            actions.push(ClipAction::SplitAt(tick));
+                        }
+                    }
                     Some(entry) if additive => {
                         if let Some(index) = self.selection.iter().position(|e| *e == entry) {
                             self.selection.remove(index);

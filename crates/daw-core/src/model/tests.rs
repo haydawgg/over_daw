@@ -6107,3 +6107,30 @@ fn safe_loop_speed_preserves_late_entries_and_their_expression() {
         assert_eq!(p.clip(track, clip).unwrap().length_ticks, new_cycle * 3);
     }
 }
+
+#[test]
+fn new_tracks_never_repeat_a_name() {
+    let mut project = Project::demo_4bar();
+    let bass = project.add_track("Bass").unwrap();
+    let bass_2 = project.add_track("Bass").unwrap();
+    let bass_3 = project.add_track("Bass").unwrap();
+    let ret = project.add_return_track("Bass").unwrap();
+    let copy = project.duplicate_track(bass).unwrap();
+    let copy_2 = project.duplicate_track(bass).unwrap();
+    let track_7 = project.add_track("Track 7").unwrap();
+    let track_8 = project.add_track("Track 7").unwrap();
+    let name = |id| project.track(id).unwrap().name.clone();
+    assert_eq!(name(bass), "Bass");
+    assert_eq!(name(bass_2), "Bass 2");
+    assert_eq!(name(bass_3), "Bass 3");
+    assert_eq!(name(ret), "Bass 4");
+    assert_eq!(name(copy), "Bass copy");
+    assert_eq!(name(copy_2), "Bass copy 2");
+    // A trailing number counts on instead of stacking ("Track 7 2").
+    assert_eq!(name(track_7), "Track 7");
+    assert_eq!(name(track_8), "Track 8");
+    let mut names: Vec<_> = project.tracks.iter().map(|t| t.name.clone()).collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), project.tracks.len());
+}

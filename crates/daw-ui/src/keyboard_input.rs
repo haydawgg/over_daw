@@ -451,10 +451,12 @@ impl DawApp {
                     if ui
                         .add_enabled(
                             self.command_enabled(Id::Capture, ui.ctx()),
-                            Button::new("Capture").small().tooltip(Id::Capture.hint(
-                                ui.ctx(),
-                                "Keep the phrase you just played on its original instruments",
-                            )),
+                            Button::new("Capture MIDI")
+                                .small()
+                                .tooltip(Id::Capture.hint(
+                                    ui.ctx(),
+                                    "Keep the phrase you just played on its original instruments",
+                                )),
                         )
                         .on_disabled_hover_text(
                             "Play notes outside an active take to capture them here",
@@ -569,6 +571,7 @@ impl DawApp {
                 vec![
                     ("Double-click lane".into(), "New MIDI clip"),
                     ("Shift+drag ruler".into(), "Draw a loop"),
+                    ("Alt-click clip".into(), "Split at the mouse"),
                     ("Alt+drag grid".into(), "Draw a note with its length"),
                     ("Shift+drag velocity".into(), "Draw a velocity ramp"),
                     ("Alt+drag automation".into(), "Bend an automation segment"),

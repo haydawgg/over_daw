@@ -490,11 +490,12 @@ Right-click: set a punch locator or add a marker",
             )));
         });
 
+        let sections_h = sections_lane_height(project);
         let section_response = ui
             .horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 let (header, _) = ui.allocate_exact_size(
-                    egui::vec2(gutter_width, SECTIONS_HEIGHT),
+                    egui::vec2(gutter_width, sections_h),
                     egui::Sense::hover(),
                 );
                 ui.painter()
@@ -517,7 +518,7 @@ Right-click: set a punch locator or add a marker",
                 }
                 let plus = egui::Rect::from_center_size(
                     header.right_center() - egui::vec2(16.0, 0.0),
-                    egui::vec2(24.0, 22.0),
+                    egui::vec2(24.0, (sections_h - 4.0).max(16.0)),
                 );
                 let append = project.markers.iter().any(|m| m.tick == playhead_tick);
                 if ui
@@ -543,7 +544,7 @@ Right-click: set a punch locator or add a marker",
                     *editor_focus = EditorFocus::Timeline;
                 }
                 ui.allocate_exact_size(
-                    egui::vec2(ruler_viewport_rect.width(), SECTIONS_HEIGHT),
+                    egui::vec2(ruler_viewport_rect.width(), sections_h),
                     // Keyboard targets belong to the sections, not this pointer surface.
                     egui::Sense::CLICK | egui::Sense::DRAG,
                 )

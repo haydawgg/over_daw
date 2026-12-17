@@ -125,6 +125,11 @@ impl TimelineView {
                     move_request = Some((track_id, idx + 1));
                     ui.close();
                 }
+                if let Some(folder) = move_to_folder_menu(ui, project, idx) {
+                    project.tracks[idx].folder = folder;
+                    out.discrete_edited = true;
+                    ui.close();
+                }
                 ui.separator();
                 let open: Vec<AutoParam> = self
                     .automation_lanes
@@ -832,4 +837,73 @@ impl TimelineView {
             }
         }
     }
+}
+
+/// Normalizes a typed folder path: trims each `/` level and drops empty ones.
+pub(crate) fn normalize_folder(path: &str) -> String {
+    path.split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// "Move to Folder" submenu for the track at `idx`: the project's existing
+/// folders, a field for a new one, and "Remove from Folder". Returns the
+/// chosen folder path ("" removes it).
+fn move_to_folder_menu(ui: &mut egui::Ui, project: &Project, idx: usize) -> Option<String> {
+    let current = project.tracks[idx].folder.clone();
+    let mut folders: Vec<&str> = project
+        .tracks
+        .iter()
+        .map(|t| t.folder.as_str())
+        .filter(|f| !f.is_empty())
+        .collect();
+    folders.sort_unstable();
+    folders.dedup();
+    let mut chosen = None;
+    ui.menu_button("Move to Folder", |ui| {
+        for folder in &folders {
+            if ui
+                .add(egui::Button::selectable(
+                    current == *folder,
+                    folder.replace('/', " / "),
+                ))
+                .clicked()
+                && current != *folder
+            {
+                chosen = Some((*folder).to_owned());
+            }
+        }
+        if !folders.is_empty() {
+            ui.separator();
+        }
+        let id = ui.scope_id().with("new_folder");
+        let mut text: String = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut text)
+                .hint_text("New folder, e.g. Drums / Room")
+                .char_limit(96)
+                .desired_width(200.0),
+        );
+        let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let path = normalize_folder(&text);
+        if ui
+            .add_enabled(!path.is_empty(), egui::Button::new("Create and Move"))
+            .clicked()
+            || (entered && !path.is_empty())
+        {
+            chosen = Some(path);
+            text.clear();
+        }
+        ui.data_mut(|d| d.insert_temp(id, text));
+        ui.separator();
+        if ui
+            .add_enabled(!current.is_empty(), egui::Button::new("Remove from Folder"))
+            .clicked()
+        {
+            chosen = Some(String::new());
+        }
+    });
+    chosen
 }

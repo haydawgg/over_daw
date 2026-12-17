@@ -32,7 +32,10 @@ mod punch;
 mod repeat;
 mod ruler;
 mod sections;
-pub(crate) use sections::{SECTIONS_HEIGHT, section_color};
+pub(crate) use gutter::normalize_folder;
+#[cfg(test)]
+pub(crate) use sections::SECTIONS_HEIGHT;
+pub(crate) use sections::{section_color, sections_lane_height};
 #[cfg(test)]
 mod tests;
 mod view;
