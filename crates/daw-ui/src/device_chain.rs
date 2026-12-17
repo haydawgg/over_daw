@@ -450,7 +450,9 @@ impl DawApp {
                 if ui
                     .horizontal(|ui| {
                         ui.label(label);
-                        ui.small_button("Undo insert").clicked()
+                        ui.add_enabled(!t.is_frozen(), egui::Button::new("Undo insert").small())
+                            .on_disabled_hover_text("Unfreeze the track to undo this insert")
+                            .clicked()
                     })
                     .inner
                     && !t.is_frozen()
@@ -1250,6 +1252,10 @@ impl DawApp {
                 changed = true;
                 discrete = true;
             }
+            let mods_full = self
+                .project
+                .track(track_id)
+                .is_some_and(|t| t.modulators.len() >= daw_core::MAX_MODULATORS);
             ui.horizontal(|ui| {
                 for (label, source) in [
                     (
@@ -1271,7 +1277,13 @@ impl DawApp {
                     ),
                     ("+ Macro", daw_core::ModSource::Macro { value: 0.5 }),
                 ] {
-                    if ui.add(Button::new(label).small()).clicked()
+                    if ui
+                        .add_enabled(!mods_full, Button::new(label).small())
+                        .on_disabled_hover_text(format!(
+                            "Up to {} modulators per track. Remove one to add another",
+                            daw_core::MAX_MODULATORS
+                        ))
+                        .clicked()
                         && let Some(track) = self.project.track_mut(track_id)
                         && track.modulators.len() < daw_core::MAX_MODULATORS
                     {
