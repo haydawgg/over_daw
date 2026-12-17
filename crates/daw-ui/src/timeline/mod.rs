@@ -28,6 +28,7 @@ mod gutter;
 mod menus;
 mod navigation;
 mod paint;
+mod punch;
 mod repeat;
 mod ruler;
 mod sections;

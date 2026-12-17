@@ -5,8 +5,8 @@ use crate::engine_commands::EngineCommands;
 use crate::theme::{self, Button, Icon, OnStyle, Size, palette, role};
 use crate::timeline::AutoWriteMode;
 use daw_core::{
-    Command, GridDivision, MAX_BPM, MIN_BPM, SignatureMap, TelemetrySnapshot, TempoMap,
-    TimeSignature, TransportState,
+    Command, MAX_BPM, MIN_BPM, SignatureMap, TelemetrySnapshot, TempoMap, TimeSignature,
+    TransportState,
 };
 use eframe::egui;
 
@@ -126,6 +126,7 @@ pub struct TransportRecordUi<'a> {
     pub count_in_bars: &'a mut u8,
     pub pre_roll_bars: &'a mut u8,
     pub punch_region: &'a mut daw_core::PunchRegion,
+    pub punch_locked: bool,
     pub loop_region: daw_core::LoopRegion,
     /// Record the audio input (true) or MIDI (false).
     pub record_audio: &'a mut bool,
@@ -361,21 +362,6 @@ pub(crate) const TIME_SIGNATURES: [(u8, u8); 8] = [
 
 /// Tempo from tap times: the average of the last (up to) four intervals, or `None`
 /// until there are two taps.
-/// Seeds a usable punch range when the user enables Punch In/Out without
-/// having set one. Prefer the loop, then the current bar.
-pub(crate) fn default_punch_range(
-    loop_region: daw_core::LoopRegion,
-    playhead_tick: u64,
-    meter: &SignatureMap,
-) -> (u64, u64) {
-    if loop_region.enabled && loop_region.is_valid() {
-        return (loop_region.start_tick, loop_region.end_tick);
-    }
-    let start = meter.floor(playhead_tick, GridDivision::Bar);
-    let end = start.saturating_add(meter.at(start).ticks_per_bar());
-    (start, end)
-}
-
 pub(crate) fn tap_tempo(taps: &[f64]) -> Option<f64> {
     let recent = &taps[taps.len().saturating_sub(5)..];
     if recent.len() < 2 {
@@ -776,6 +762,19 @@ impl TransportBar {
         self.pending_seek_generation
     }
 
+    /// A real Punch In owns the start point even with zero pre-roll or an
+    /// already rolling transport. Do not capture until the seek is acknowledged.
+    pub(crate) fn begin_punch(
+        &mut self,
+        tick: u64,
+        transport: &mut TransportState,
+        tx: &mut EngineCommands,
+    ) -> u64 {
+        self.issue_seek_tick(tick, transport, Some(tx));
+        self.set_playing(transport, true, Some(tx));
+        self.pending_seek_generation
+    }
+
     /// Toggles Play/Pause and dispatches the command to the audio engine.
     pub fn toggle_play(
         &mut self,
@@ -1165,6 +1164,43 @@ impl TransportBar {
                         );
                     }
                     ui.add_space(6.0);
+                    ui.label(theme::heading("Auto Punch"));
+                    ui.label(crate::punch::label(*record.punch_region, &meter));
+                    ui.add_enabled_ui(!record.punch_locked, |ui| {
+                        ui.horizontal(|ui| {
+                            let punch_in = ui.checkbox(&mut record.punch_region.punch_in, "Punch In");
+                            let punch_out = ui.checkbox(&mut record.punch_region.punch_out, "Punch Out");
+                            if (punch_in.changed() || punch_out.changed())
+                                && crate::punch::active(*record.punch_region)
+                                && !record.punch_region.is_valid()
+                            {
+                                let (start, end) = crate::punch::seeded(
+                                    record.loop_region,
+                                    record.playhead_tick,
+                                    &meter,
+                                );
+                                record.punch_region.start_tick = start;
+                                record.punch_region.end_tick = end;
+                            }
+                            if ui
+                                .add_enabled(record.loop_region.is_valid(),
+                                    Button::new("Set Punch = Loop").small())
+                                .on_disabled_hover_text("Set a valid loop range first")
+                                .clicked()
+                            {
+                                *record.punch_region = crate::punch::both(
+                                    record.loop_region.start_tick,
+                                    record.loop_region.end_tick,
+                                );
+                            }
+                        });
+                    });
+                    if record.punch_locked {
+                        ui.weak(crate::punch::LOCKED);
+                    } else {
+                        ui.weak("Drag with Ctrl/⌘+Shift on the arrangement ruler to set a range without changing Loop.");
+                    }
+                    ui.add_space(6.0);
                     ui.label(theme::heading("Count-in"));
                     let mut bars = *record.count_in_bars;
                     if theme::segmented(
@@ -1186,33 +1222,6 @@ impl TransportBar {
                         Size::Small,
                     ) {
                         *record.pre_roll_bars = pre_roll.min(4);
-                    }
-                    ui.add_space(6.0);
-                    ui.label(theme::heading("Auto Punch"));
-                    let punch_in =
-                        ui.checkbox(&mut record.punch_region.punch_in, "Punch In");
-                    let punch_out =
-                        ui.checkbox(&mut record.punch_region.punch_out, "Punch Out");
-                    if (punch_in.changed() || punch_out.changed())
-                        && (record.punch_region.punch_in || record.punch_region.punch_out)
-                        && !record.punch_region.is_valid()
-                    {
-                        let (start, end) = default_punch_range(
-                            record.loop_region,
-                            record.playhead_tick,
-                            &meter,
-                        );
-                        record.punch_region.start_tick = start;
-                        record.punch_region.end_tick = end;
-                    }
-                    if ui
-                        .add(Button::new("Set Punch = Loop").small())
-                        .clicked()
-                    {
-                        record.punch_region.start_tick = record.loop_region.start_tick;
-                        record.punch_region.end_tick = record.loop_region.end_tick;
-                        record.punch_region.punch_in = true;
-                        record.punch_region.punch_out = true;
                     }
                     ui.add_space(6.0);
                     ui.label(theme::heading("Metronome level"));
@@ -1970,14 +1979,14 @@ mod tests {
     #[test]
     fn punch_defaults_to_the_loop_or_one_bar_from_the_playhead() {
         let meter = SignatureMap::new(TimeSignature::FOUR_FOUR, &[]);
-        let (start, end) = default_punch_range(
+        let (start, end) = crate::punch::seeded(
             daw_core::LoopRegion::bars(2, 4, TimeSignature::FOUR_FOUR, true),
             0,
             &meter,
         );
         assert_eq!((start, end), (7_680, 15_360));
 
-        let (start, end) = default_punch_range(
+        let (start, end) = crate::punch::seeded(
             daw_core::LoopRegion {
                 enabled: false,
                 ..daw_core::LoopRegion::default()
@@ -2034,6 +2043,7 @@ mod tests {
                             count_in_bars: &mut count_in_bars,
                             pre_roll_bars: &mut 0,
                             punch_region: &mut daw_core::PunchRegion::default(),
+                            punch_locked: false,
                             loop_region: daw_core::LoopRegion::default(),
                             record_audio: &mut false,
                             target_id: None,

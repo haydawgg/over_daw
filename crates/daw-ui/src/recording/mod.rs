@@ -137,10 +137,12 @@ impl MidiSource {
 }
 
 enum RecordPhase {
-    /// Context playback before a punch-in; captured input is discarded.
+    /// Context playback (or a pending seek) before Punch In. Input is discarded
+    /// until the engine acknowledges this pass and reaches the locator.
     PreRoll {
         punch_in_tick: u64,
         punch_out_tick: Option<u64>,
+        generation: u64,
     },
     /// The engine plays the count-in clicks and starts playback on the exact frame it ends.
     CountIn {
@@ -220,6 +222,7 @@ struct StoppedMidi {
     start_tick: u64,
     loop_len_ticks: u64,
     rel_end: u64,
+    punch_in: bool,
     punch_limit: Option<u64>,
     overdub: bool,
 }
@@ -528,6 +531,7 @@ struct RecordingFinalization {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TimingLock {
     pub(crate) loop_region: daw_core::LoopRegion,
+    punch_region: daw_core::PunchRegion,
     pub(crate) bpm: f64,
     pub(crate) tempo_points: Vec<daw_core::TempoPoint>,
     signature: daw_core::TimeSignature,
@@ -538,6 +542,7 @@ impl TimingLock {
     fn of(project: &daw_core::Project) -> Self {
         Self {
             loop_region: project.transport.loop_region,
+            punch_region: project.transport.punch_region,
             bpm: project.transport.bpm,
             tempo_points: project.tempo_points.clone(),
             signature: project.transport.time_signature,
@@ -638,6 +643,10 @@ impl RecordingState {
 
     pub(crate) fn is_finalizing(&self) -> bool {
         self.finalization.is_some()
+    }
+
+    pub(crate) fn timing_locked(&self) -> bool {
+        self.session.is_some() || self.is_finalizing()
     }
 
     /// Starts with the record settings saved in `settings`.

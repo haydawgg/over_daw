@@ -343,6 +343,8 @@ impl TimelineView {
                     | TimelineDrag::Marquee { .. }
                     | TimelineDrag::LoopEdge { .. }
                     | TimelineDrag::LoopNew { .. }
+                    | TimelineDrag::PunchNew { .. }
+                    | TimelineDrag::PunchEdge(_)
             );
         if !dragging
             || !viewport.is_positive()

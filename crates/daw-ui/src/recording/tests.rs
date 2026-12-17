@@ -2789,6 +2789,7 @@ fn section_edits_preserve_song_and_history_when_count_in_starts_mid_drag() {
                 app.recording.session.as_mut().unwrap().phase = RecordPhase::PreRoll {
                     punch_in_tick: 960,
                     punch_out_tick: None,
+                    generation: 0,
                 }
             }
             2 => app.recording.session = Some(midi_recording_session(before.tracks[0].id)),
@@ -2852,6 +2853,7 @@ fn go_to_bar_respects_the_take_from_count_in_through_finalization() {
     app.recording.session.as_mut().unwrap().phase = RecordPhase::PreRoll {
         punch_in_tick: 960,
         punch_out_tick: None,
+        generation: 0,
     };
     locked(&mut app);
     app.recording.session = None;
@@ -3845,9 +3847,13 @@ fn unreachable_punch_is_rejected_before_recording() {
     let (mut app, _engine) = begin_loop_recording(Some((0, 960)), 0);
     app.finish_recording(0., false);
     app.project.transport.loop_region.enabled = false;
+    app.project.transport.punch_region.punch_in = false;
     app.transport.playhead_tick = 1440;
     app.start_recording(0.);
-    assert!(app.recording.session.is_none());
+    assert!(
+        app.recording.session.is_none(),
+        "Punch Out alone cannot be behind the playhead"
+    );
 }
 
 #[test]
@@ -3944,3 +3950,102 @@ fn audio_passes_survive_a_missed_ui_poll_and_reload() {
 }
 
 mod deferred_save;
+
+#[test]
+fn punch_starts_at_its_locator_not_the_cursor_with_or_without_preroll_and_loop() {
+    const IN: u64 = 4_800;
+    const OUT: u64 = 5_760;
+    for (lead, count, loop_on) in [(0, 0, false), (1, 0, false), (0, 1, true), (1, 1, true)] {
+        let mut app = DawApp::new();
+        let track = app.project.tracks[0].id;
+        app.project.tracks[0].armed = true;
+        app.project.transport.bpm = 120.0;
+        app.project.transport.loop_region = daw_core::LoopRegion {
+            enabled: loop_on,
+            start_tick: 0,
+            end_tick: OUT,
+        };
+        app.project.transport.punch_region = crate::punch::both(IN, OUT);
+        app.recording.pre_roll_bars = lead;
+        app.recording.count_in_bars = count;
+        app.recording.midi_overdub = false;
+        let mut engine = crate::edit::tests::attach_engine(&mut app);
+        // A late cursor must not shorten the take or use stale engine counters.
+        set_midi_clock(&mut app, IN + 480);
+        app.start_recording(0.);
+        let seek = IN - u64::from(lead) * 3_840;
+        assert_eq!(
+            app.transport.playhead_tick, seek,
+            "lead {lead}, count {count}"
+        );
+        let ctx = egui::Context::default();
+        app.poll_recording(&ctx, 0.);
+        assert!(
+            !app.is_recording(),
+            "stale playback did not activate capture"
+        );
+        app.record_note_on(33, 96, 1_000_000_000);
+        app.record_note_off(33, 1_020_000_000);
+        // Four audible count-in beats and exactly one bar of pre-roll at 120 BPM.
+        let warmup = (usize::from(lead) + usize::from(count)) * 96_000;
+        render_then_poll(&mut app, &mut engine, warmup + 1_200);
+        assert!(
+            matches!(
+                app.recording.session.as_ref().unwrap().phase,
+                RecordPhase::Recording { start_tick: IN, .. }
+            ),
+            "lead {lead}, count {count}"
+        );
+        let elapsed = 1_000_000_000;
+        set_midi_clock(&mut app, IN);
+        // The block has reached the cut but this key is a millisecond earlier:
+        // do not silently pin it to the first sample of the saved take.
+        app.record_note_on(38, 96, elapsed - 1_000_000);
+        app.record_note_off(38, elapsed + 5_000_000);
+        app.record_note_on(64, 96, elapsed + 20_000_000);
+        app.record_note_off(64, elapsed + 110_000_000);
+        render_then_poll(&mut app, &mut engine, 24_000);
+        assert!(
+            app.recording.session.is_none(),
+            "both punch modes stop at Punch Out"
+        );
+        let reloaded = Project::from_json(&app.project.to_json_pretty().unwrap()).unwrap();
+        let takes = &reloaded.track(track).unwrap().clips;
+        assert_eq!(takes.len(), 1);
+        assert_eq!(takes[0].start_tick, IN);
+        assert_eq!(takes[0].length_ticks, OUT - IN);
+        assert_eq!(takes[0].notes.len(), 1, "no pre-punch MIDI survived");
+        assert_eq!(takes[0].notes[0].pitch, 64);
+        assert_eq!(takes[0].notes[0].start_tick, 38);
+        assert_eq!(reloaded.transport.loop_region.enabled, loop_on);
+    }
+}
+
+#[test]
+fn punch_commands_and_timing_lock_do_not_change_a_running_take() {
+    let mut app = DawApp::new();
+    let ctx = egui::Context::default();
+    let track = app.project.tracks[0].id;
+    app.project.transport.punch_region = crate::punch::both(480, 960);
+    app.recording.session = Some(midi_recording_session(track));
+    app.enforce_timing_lock(0.);
+    for id in [
+        crate::CommandId::TogglePunch,
+        crate::CommandId::PunchSelection,
+        crate::CommandId::PunchInPlayhead,
+        crate::CommandId::PunchOutPlayhead,
+    ] {
+        assert!(!app.command_enabled(id, &ctx), "{id:?}");
+        app.run_command(id, &ctx, 0.);
+    }
+    assert_eq!(
+        app.project.transport.punch_region,
+        crate::punch::both(480, 960)
+    );
+    app.project.transport.punch_region = crate::punch::both(20, 40);
+    app.enforce_timing_lock(0.);
+    assert_eq!(
+        app.project.transport.punch_region,
+        crate::punch::both(480, 960)
+    );
+}

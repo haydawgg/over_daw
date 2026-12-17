@@ -97,6 +97,27 @@ Click the song overview in the transport to seek or drag the outlined
 window to scroll without changing playback. Use the View menu for the
 full-width overview when space is tight.
 
+## Record a specific passage with Auto Punch
+
+Hold **Ctrl+Shift** (**⌘⇧** on Mac) and drag on the arrangement ruler.
+The red Punch In/Out range is independent of the gold playback loop. Drag
+a red locator to resize the range, or press **Esc** before release to
+cancel. One completed gesture is one Undo.
+
+To use existing clips as boundaries, select them and choose **Transport →
+Auto Punch → Set Punch Range from Selected Clips**. Right-click the ruler
+for **Set Punch In Here** and **Set Punch Out Here**. For exact off-grid
+positions, use **Go to Bar…** followed by the Punch In/Out at Playhead
+commands. All four commands are also searchable and remappable. Open
+**Recording options** beside the Record button to see the range or switch
+either locator off without discarding its position.
+
+With **Punch In** on, start recording from anywhere. OverDAW seeks to the
+locator, or plays the selected pre-roll before it. The take begins at the
+locator, not at your previous cursor position. **Punch Out** stops capture.
+With Loop on, the punch must be reachable before the loop wraps. Punch
+edits are locked from count-in through take finalization.
+
 ## Mixing one return at a time
 
 In **Mixer**, choose **Sends on Faders** and pick a return. Each fader now

@@ -3,14 +3,14 @@
 use super::*;
 
 impl DawApp {
-    /// Keeps loop and tempo at their record-start values while a take is in
+    /// Keeps punch, loop, tempo and meter at their record-start values while a take is in
     /// progress or its asynchronous finalization is still placing the file.
     /// Engine commands are already pinned in `send_command`; this restores
     /// the model if any editor (ruler drag, Ctrl+L, tempo lane, …) changed
     /// it, so the take is never measured against a moved loop or a different
     /// tempo, and the UI shows what the engine plays.
     pub(crate) fn enforce_timing_lock(&mut self, ui_time: f64) {
-        if self.recording.session.is_none() && !self.recording.is_finalizing() {
+        if !self.recording.timing_locked() {
             self.recording.timing_lock = None;
             return;
         }
@@ -25,6 +25,7 @@ impl DawApp {
         let lock = lock.clone();
         let edited_tempo = self.project.tempo_map();
         self.project.transport.loop_region = lock.loop_region;
+        self.project.transport.punch_region = lock.punch_region;
         self.project.transport.bpm = lock.bpm;
         self.project.tempo_points = lock.tempo_points;
         self.project.transport.time_signature = lock.signature;
@@ -34,7 +35,7 @@ impl DawApp {
         self.sync_project_to_engine(false, Some(ui_time));
         self.update_dirty_state();
         self.set_status(
-            "Loop, tempo and meter are locked while recording",
+            "Punch, loop, tempo and meter are locked while recording",
             true,
             ui_time,
         );
@@ -71,11 +72,11 @@ impl DawApp {
                         && t.count_in_beats_left == 0
                 })
             {
-                finish_count_in = Some(start_tick);
+                finish_count_in = Some((start_tick, generation));
             }
         }
 
-        if let Some(start_tick) = finish_count_in
+        if let Some((start_tick, generation)) = finish_count_in
             && let Some(session) = &mut self.recording.session
         {
             let loop_len_ticks = {
@@ -95,6 +96,7 @@ impl DawApp {
                 session.phase = RecordPhase::PreRoll {
                     punch_in_tick,
                     punch_out_tick,
+                    generation,
                 };
                 self.set_status("Pre-roll…", false, ui_time);
             } else {
@@ -117,7 +119,11 @@ impl DawApp {
             && let RecordPhase::PreRoll {
                 punch_in_tick,
                 punch_out_tick,
+                generation,
             } = session.phase
+            && self
+                .latest_telemetry
+                .is_some_and(|t| t.playing && t.applied_seek_generation >= generation)
             && (playhead >= punch_in_tick || crossed_loop)
         {
             let loop_len_ticks = {

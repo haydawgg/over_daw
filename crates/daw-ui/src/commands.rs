@@ -53,6 +53,10 @@ commands! {
     Capture, General, "Capture Recent MIDI";
     Metronome, General, "Toggle Metronome", plain(Key::C);
     ToggleLoop, General, "Toggle Loop", plain(Key::Slash);
+    TogglePunch, General, "Toggle Auto Punch";
+    PunchSelection, General, "Set Punch Range from Selected Clips";
+    PunchInPlayhead, General, "Set Punch In at Playhead";
+    PunchOutPlayhead, General, "Set Punch Out at Playhead";
     MasterReverb, General, "Add Master Reverb";
     MasterDelay, General, "Add Master Delay";
     ReleaseNotes, General, "Release All Notes", plain(Key::Escape);
@@ -321,7 +325,11 @@ impl DawApp {
             {
                 false
             }
-            GoToBar => self.recording.session.is_none() && !self.recording.is_finalizing(),
+            GoToBar => !self.recording.timing_locked(),
+            TogglePunch | PunchInPlayhead | PunchOutPlayhead => !self.recording.timing_locked(),
+            PunchSelection => {
+                !self.recording.timing_locked() && self.punch_selection_span().is_some()
+            }
             DrumTrack => !self.undo.gesture_in_progress && !self.is_recording() && room,
             ScanPlugins => self.clap.scan_rx.is_none(),
             AddTrack => room && !self.undo.gesture_in_progress,
@@ -598,6 +606,9 @@ impl DawApp {
             Metronome => {
                 self.metronome.enabled = !self.metronome.enabled;
                 self.send_metronome_params();
+            }
+            TogglePunch | PunchSelection | PunchInPlayhead | PunchOutPlayhead => {
+                self.run_punch_command(id, time);
             }
             ToggleLoop => {
                 let enabled = !self.project.transport.loop_region.enabled;
