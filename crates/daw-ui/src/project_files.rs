@@ -1146,6 +1146,15 @@ impl DawApp {
             self.set_status(message, true, ui_time);
             return;
         }
+        // Saving mid-drag is an undo boundary. Clearing only the UI flag
+        // leaves the pre-drag snapshot behind for the next gesture. Commit
+        // it now so even a failed write leaves the change dirty and undoable.
+        if self.undo.gesture_in_progress {
+            self.undo.history.end_gesture(&self.project);
+            self.undo.gesture_in_progress = false;
+            self.undo.rebase_frame(&self.project);
+            self.update_dirty_state();
+        }
         let snapshot = self.project.clone();
         let mut saved = snapshot.clone();
         if let Some(folder) = path.parent().and_then(|dir| std::path::absolute(dir).ok()) {
@@ -1156,7 +1165,6 @@ impl DawApp {
                 }
             }
         }
-        self.undo.gesture_in_progress = false;
         let checked = snapshot.clone();
         let destination = path.clone();
         let write = move || {
@@ -4387,6 +4395,103 @@ mod tests {
         assert!(app.files.pending_action.is_none());
         assert!(!app.doc.dirty);
         std::fs::remove_file(path).unwrap();
+    }
+
+    fn drag_master(app: &mut DawApp, volume: f32) {
+        app.undo.frame_before = Some(app.project.clone());
+        app.project.master_volume = volume;
+        app.commit_frame_edits(true, false);
+        assert!(app.undo.gesture_in_progress);
+    }
+
+    fn check_save_during_drag(save_as: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("song.overdaw.json");
+        let mut app = DawApp::new();
+        let original = app.project.master_volume;
+        app.files.background_saves = true;
+        drag_master(&mut app, 0.3);
+        if save_as {
+            app.save_project_as(path.clone(), false, false, 0.0);
+        } else {
+            app.doc.path = Some(path.clone());
+            app.run_command(crate::CommandId::Save, &egui::Context::default(), 0.0);
+        }
+        assert!(app.poll_pending_save(true, 0.1));
+        assert_eq!(Project::load_from_file(&path).unwrap().master_volume, 0.3);
+        app.commit_frame_edits(false, false); // Release the saved drag.
+        assert!(!app.doc.dirty);
+
+        app.edit(crate::edit::Sync::NONE, |app| {
+            app.project.name = "Mix".into()
+        });
+        drag_master(&mut app, 0.5);
+        app.commit_frame_edits(false, false);
+        app.perform_undo(0.2);
+        assert_eq!(
+            app.project.name, "Mix",
+            "Undo should only revert the last drag"
+        );
+        assert_eq!(app.project.master_volume, 0.3);
+        assert!(app.doc.dirty);
+        app.perform_undo(0.3);
+        assert!(
+            !app.doc.dirty,
+            "Undoing the rename returns to the saved mix"
+        );
+        app.perform_undo(0.4);
+        assert_eq!(app.project.master_volume, original);
+        assert!(!app.undo.history.can_undo());
+        app.perform_redo(0.5);
+        assert!(!app.doc.dirty);
+        app.perform_redo(0.6);
+        app.perform_redo(0.7);
+        assert_eq!(app.project.name, "Mix");
+        assert_eq!(app.project.master_volume, 0.5);
+    }
+
+    #[test]
+    fn save_during_drag_keeps_later_edits_separate() {
+        check_save_during_drag(false);
+    }
+
+    #[test]
+    fn save_as_during_drag_keeps_later_edits_separate() {
+        check_save_during_drag(true);
+    }
+
+    #[test]
+    fn failed_save_during_drag_keeps_the_edit_dirty_and_undoable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing.overdaw.json");
+        std::fs::write(&path, b"existing").unwrap();
+        let mut app = DawApp::new();
+        let original = app.project.master_volume;
+        drag_master(&mut app, 0.3);
+        app.save_project_as(path.clone(), false, false, 0.0);
+        app.commit_frame_edits(false, false);
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+        assert!(app.doc.dirty);
+        app.perform_undo(0.1);
+        assert_eq!(app.project.master_volume, original);
+        assert!(!app.doc.dirty);
+    }
+
+    #[test]
+    fn save_during_unchanged_drag_preserves_redo() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = DawApp::new();
+        app.edit(crate::edit::Sync::NONE, |app| {
+            app.project.name = "Mix".into()
+        });
+        app.perform_undo(0.0);
+        let original = app.project.master_volume;
+        drag_master(&mut app, original);
+        app.save_project_as(dir.path().join("song.overdaw.json"), false, false, 0.1);
+        app.commit_frame_edits(false, false);
+        assert!(!app.undo.history.can_undo());
+        app.perform_redo(0.2);
+        assert_eq!(app.project.name, "Mix");
     }
 
     #[test]
