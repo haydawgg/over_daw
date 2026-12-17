@@ -38,6 +38,44 @@ impl DawApp {
             );
             return;
         }
+        let region = self.project.transport.loop_region;
+        let loop_len_ticks = if region.enabled && region.is_valid() {
+            region.length_ticks()
+        } else {
+            0
+        };
+        let punch_in_tick = if punch.punch_in {
+            punch.start_tick
+        } else {
+            self.transport.playhead_tick
+        };
+        let punch_out_tick =
+            (punch.punch_out && punch.end_tick > punch_in_tick).then_some(punch.end_tick);
+        let pre_roll_start =
+            meter.shift_bars(punch_in_tick, -i64::from(self.recording.pre_roll_bars));
+        let needs_pre_roll = punch.punch_in
+            && (pre_roll_start < punch_in_tick || self.transport.playhead_tick < punch_in_tick);
+        // Reject unreachable punches before opening streams or journals.
+        // The loop end is exclusive for entering a take, inclusive for leaving it.
+        if loop_len_ticks > 0
+            && ((punch.punch_in && punch_in_tick >= region.end_tick)
+                || (punch.punch_out && punch.end_tick > region.end_tick))
+        {
+            self.set_status(
+                "Punch is outside the active loop. Move the punch or disable Loop.",
+                true,
+                ui_time,
+            );
+            return;
+        }
+        if punch.punch_out && !needs_pre_roll && self.transport.playhead_tick >= punch.end_tick {
+            self.set_status(
+                "Move the playhead before Punch Out or disable Punch Out.",
+                true,
+                ui_time,
+            );
+            return;
+        }
         let (midi, audio_tracks) = armed_inputs(&self.project, target_track);
         let mut takes = Vec::new();
         if !audio_tracks.is_empty() {
@@ -95,23 +133,11 @@ impl DawApp {
             .next()
             .map_or((target_track, None), |(id, take)| (id, Some(take)));
         let extra_audio = takes.collect();
-        let region = self.project.transport.loop_region;
-        let loop_len_ticks = if region.enabled && region.is_valid() {
-            region.length_ticks()
-        } else {
-            0
-        };
-        let punch_in_tick = if punch.punch_in {
-            punch.start_tick
-        } else {
-            self.transport.playhead_tick
-        };
-        let punch_out_tick =
-            (punch.punch_out && punch.end_tick > punch_in_tick).then_some(punch.end_tick);
-        let pre_roll_start =
-            meter.shift_bars(punch_in_tick, -i64::from(self.recording.pre_roll_bars));
-        let needs_pre_roll = punch.punch_in
-            && (pre_roll_start < punch_in_tick || self.transport.playhead_tick < punch_in_tick);
+        self.recording.wrap_origin = self
+            .audio
+            .engine
+            .as_ref()
+            .map(|engine| engine.telemetry.loop_wraps());
         self.recording.punch_out_tick = punch_out_tick;
         self.recording.pending_punch = Some((punch_in_tick, punch_out_tick));
         let sig = meter.at(if needs_pre_roll {
@@ -127,10 +153,15 @@ impl DawApp {
                 self.transport
                     .issue_seek_tick(pre_roll_start, &mut self.project.transport, cmd_tx);
             }
-            let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
-            self.transport
-                .set_playing(&mut self.project.transport, false, cmd_tx);
-            self.send_command(Command::StartCountIn { beats: total_beats });
+            let generation = self.transport.begin_count_in(
+                &mut self
+                    .audio
+                    .engine
+                    .as_mut()
+                    .expect("engine checked at arm")
+                    .cmd_tx,
+                total_beats,
+            );
             self.recording.session = Some(RecordSession {
                 track_id,
                 audio,
@@ -144,7 +175,7 @@ impl DawApp {
                     } else {
                         self.transport.playhead_tick
                     },
-                    seen_stopped: false,
+                    generation,
                 },
             });
             self.set_status(
@@ -195,6 +226,7 @@ impl DawApp {
     }
 
     pub(crate) fn finish_recording(&mut self, ui_time: f64, commit: bool) -> bool {
+        self.poll_loop_wraps();
         let cum_rel_end = self.record_rel_tick(monotonic_ns());
         let reached_punch_out = self.reached_punch_out();
         let Some(session) = self.recording.session.take() else {

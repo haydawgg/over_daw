@@ -860,6 +860,8 @@ pub struct TelemetrySnapshot {
     /// Plug-in delay compensation applied to the whole mix: what is heard lags the
     /// playhead by this many frames.
     pub output_latency_frames: u32,
+    /// Cumulative completed playback loops on this engine, never inferred from cursor jumps.
+    pub loop_wraps: u64,
     /// A plug-in chain is longer than the mixer compensates for, so it plays late.
     pub latency_capped: bool,
     /// Highest audio-callback load since the previous UI read: render time divided by the
@@ -969,6 +971,7 @@ pub struct SharedTelemetry {
     count_in_beats_left: AtomicU32,
     published_at_ns: AtomicU64,
     block_frames: AtomicU32,
+    loop_wraps: AtomicU64,
     output_latency_frames: AtomicU32,
     latency_capped: AtomicBool,
     dsp_load_bits: AtomicU32,
@@ -1012,6 +1015,11 @@ impl Default for SharedTelemetry {
 }
 
 impl SharedTelemetry {
+    /// Establish a recording baseline without consuming peak meters.
+    pub fn loop_wraps(&self) -> u64 {
+        self.loop_wraps.load(Ordering::Relaxed)
+    }
+
     /// Initializes shared telemetry with startup audio parameters.
     #[must_use]
     pub fn new(sample_rate: u32, bpm: f64, loop_enabled: bool) -> Self {
@@ -1036,6 +1044,7 @@ impl SharedTelemetry {
             count_in_beats_left: AtomicU32::new(0),
             published_at_ns: AtomicU64::new(0),
             block_frames: AtomicU32::new(0),
+            loop_wraps: AtomicU64::new(0),
             output_latency_frames: AtomicU32::new(0),
             latency_capped: AtomicBool::new(false),
             dsp_load_bits: AtomicU32::new(0),
@@ -1138,6 +1147,7 @@ impl SharedTelemetry {
         self.active_voices.store(active_voices, Ordering::Relaxed);
         self.applied_seek_generation
             .store(applied_seek_generation, Ordering::Relaxed);
+        self.loop_wraps.store(extras.loop_wraps, Ordering::Relaxed);
         self.output_latency_frames
             .store(extras.output_latency_frames, Ordering::Relaxed);
         self.latency_capped
@@ -1396,6 +1406,7 @@ impl SharedTelemetry {
                 count_in_beats_left: self.count_in_beats_left.load(Ordering::Relaxed),
                 published_at_ns: self.published_at_ns.load(Ordering::Relaxed),
                 block_frames: self.block_frames.load(Ordering::Relaxed),
+                loop_wraps: self.loop_wraps.load(Ordering::Relaxed),
                 output_latency_frames: self.output_latency_frames.load(Ordering::Relaxed),
                 latency_capped: self.latency_capped.load(Ordering::Relaxed),
                 dsp_load,
@@ -1431,6 +1442,8 @@ pub type TrackSendTable = [(u64, f32, bool); crate::model::MAX_RETURNS];
 pub struct TelemetryBlockExtras {
     /// See [`TelemetrySnapshot::output_latency_frames`].
     pub output_latency_frames: u32,
+    /// Cumulative completed playback loops on this engine, never inferred from cursor jumps.
+    pub loop_wraps: u64,
     pub latency_capped: bool,
     pub momentary_lufs: f32,
     pub short_term_lufs: f32,
@@ -1726,6 +1739,7 @@ mod tests {
             &t_peaks_2,
             (0, 0, 0),
             TelemetryBlockExtras {
+                loop_wraps: 17,
                 output_latency_frames: 64,
                 latency_capped: true,
                 momentary_lufs: -14.0,
@@ -1736,6 +1750,7 @@ mod tests {
 
         let snap = telemetry.read_and_reset_peaks();
         assert_eq!(snap.sample_position, 1024);
+        assert_eq!(snap.loop_wraps, 17);
         assert_eq!(
             (
                 snap.output_latency_frames,

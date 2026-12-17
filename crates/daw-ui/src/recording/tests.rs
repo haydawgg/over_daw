@@ -1202,7 +1202,7 @@ fn escape_cancels_count_in_unless_a_dialog_owns_escape() {
             started_at: 0.0,
             total_beats: 4,
             start_tick: 0,
-            seen_stopped: false,
+            generation: 0,
         },
         audio: None,
     };
@@ -2635,7 +2635,7 @@ fn section_edits_preserve_song_and_history_when_count_in_starts_mid_drag() {
         started_at: 0.,
         total_beats: 4,
         start_tick: 0,
-        seen_stopped: false,
+        generation: 0,
     };
     app.recording.session = Some(session);
     draw(
@@ -3551,5 +3551,152 @@ fn parked_finalizer_handoff_retains_written_prefix_and_unsent_tail() {
         let samples = read_parked_take(&saved).unwrap();
         assert_eq!(samples[..4800 * 2], vec![0.25; 4800 * 2]);
         assert_eq!(samples[4800 * 2..], vec![0.75; 1200 * 2]);
+    }
+}
+
+fn begin_loop_recording(
+    punch: Option<(u64, u64)>,
+    pre_roll: u8,
+) -> (DawApp, daw_engine::AudioEngine) {
+    let mut app = DawApp::new();
+    app.project.tracks[0].armed = true;
+    app.project.transport.bpm = 120.0;
+    app.project.transport.loop_region = daw_core::LoopRegion {
+        enabled: true,
+        start_tick: 0,
+        end_tick: 960,
+    };
+    if let Some((st, en)) = punch {
+        app.project.transport.punch_region = daw_core::PunchRegion {
+            punch_in: true,
+            punch_out: true,
+            start_tick: st,
+            end_tick: en,
+        };
+    }
+    app.recording.count_in_bars = 0;
+    app.recording.pre_roll_bars = pre_roll;
+    app.recording.midi_overdub = false;
+    let engine = crate::edit::tests::attach_engine(&mut app);
+    app.start_recording(0.0);
+    (app, engine)
+}
+
+fn render_then_poll(app: &mut DawApp, engine: &mut daw_engine::AudioEngine, n: usize) {
+    for slice in vec![0.0; n * 2].chunks_mut(2 * 256) {
+        engine.render_interleaved_f32(slice, 2);
+    }
+    let t = app
+        .audio
+        .engine
+        .as_ref()
+        .unwrap()
+        .telemetry
+        .read_and_reset_peaks();
+    app.transport
+        .sync_from_telemetry(&t, &mut app.project.transport);
+    app.latest_telemetry = Some(t);
+    app.poll_recording(&egui::Context::default(), 0.0);
+}
+#[test]
+fn unreachable_punch_is_rejected_before_recording() {
+    for bars in [0, 1] {
+        for range in [(960, 1920), (1920, 2880), (0, 1920)] {
+            let (app, _engine) = begin_loop_recording(Some(range), bars);
+            assert!(app.recording.session.is_none());
+            assert!(app.recording.timing_lock.is_none());
+        }
+        let (app, _engine) = begin_loop_recording(Some((120, 960)), bars);
+        assert!(app.recording.session.is_some());
+    }
+    let (mut app, _engine) = begin_loop_recording(Some((0, 960)), 0);
+    app.finish_recording(0., false);
+    app.project.transport.loop_region.enabled = false;
+    app.transport.playhead_tick = 1440;
+    app.start_recording(0.);
+    assert!(app.recording.session.is_none());
+}
+
+#[test]
+fn same_cursor_after_multiple_loops_does_not_drop_passes() {
+    let (mut app, mut engine) = begin_loop_recording(None, 0);
+    render_then_poll(&mut app, &mut engine, 2400);
+    let start = app.transport.playhead_tick;
+    render_then_poll(&mut app, &mut engine, 72000);
+    assert_eq!(start, app.transport.playhead_tick);
+    app.poll_loop_wraps();
+    let RecordPhase::Recording { wrap_count, .. } = app.recording.session.as_ref().unwrap().phase
+    else {
+        panic!()
+    };
+    assert_eq!(wrap_count, 3);
+}
+
+#[test]
+fn count_in_can_complete_before_the_first_poll_but_not_on_stale_playback() {
+    let mut app = DawApp::new();
+    app.project.tracks[0].armed = true;
+    app.project.transport.bpm = 120.0;
+    app.project.transport.loop_region.enabled = false;
+    app.recording.count_in_bars = 1;
+    let mut engine = crate::edit::tests::attach_engine(&mut app);
+    app.start_recording(0.0);
+    set_midi_clock(&mut app, 960);
+    app.poll_recording(&egui::Context::default(), 0.);
+    assert!(matches!(
+        app.recording.session.as_ref().unwrap().phase,
+        RecordPhase::CountIn { .. }
+    ));
+    render_then_poll(&mut app, &mut engine, 100000);
+    assert!(app.project.transport.playing);
+    assert!(matches!(
+        app.recording.session.as_ref().unwrap().phase,
+        RecordPhase::Recording { start_tick: 0, .. }
+    ));
+}
+
+#[test]
+fn audio_passes_survive_a_missed_ui_poll_and_reload() {
+    for stalled in [false, true] {
+        let (mut app, mut engine) = begin_loop_recording(None, 0);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Result.overdaw.json");
+        app.doc.path = Some(path.clone());
+        let id = app.project.tracks[0].id;
+        app.recording.session.as_mut().unwrap().audio = Some(AudioTake {
+            sample_rate: 48000,
+            started: true,
+            ..Default::default()
+        });
+        let mut run = |size: usize, value: f32| {
+            app.recording
+                .session
+                .as_mut()
+                .unwrap()
+                .audio
+                .as_mut()
+                .unwrap()
+                .append_interleaved(&vec![value; size * 2]);
+            render_then_poll(&mut app, &mut engine, size);
+        };
+        run(2400, 0.125);
+        if stalled {
+            run(24000, 0.25);
+        } else {
+            for _ in 0..30 {
+                run(800, 0.25);
+            }
+        }
+        assert!(!app.finish_recording(0.0, true));
+        wait_for_recording(&mut app);
+        app.project.save_to_file(&path).unwrap();
+        let reloaded = Project::load_from_file(&path).unwrap();
+        let clip = &reloaded.track(id).unwrap().audio_clips[0];
+        let dur = hound::WavReader::open(dir.path().join(&clip.file_path))
+            .unwrap()
+            .duration();
+        assert_eq!(clip.takes[1].offset_secs, 0.5);
+        assert_eq!(dur, 26400);
+        assert_eq!(clip.takes.len(), 2);
     }
 }

@@ -149,7 +149,7 @@ enum RecordPhase {
         /// Playhead while the engine is stopped for the count-in; recording starts here.
         start_tick: u64,
         /// Guards against stale "playing" telemetry from before the count-in was queued.
-        seen_stopped: bool,
+        generation: u64,
     },
     Recording {
         start_tick: u64,
@@ -575,6 +575,8 @@ pub(crate) struct RecordingState {
     pub(crate) pre_roll_bars: u8,
     /// `(punch_in_tick, punch_out_tick)` after the count-in.
     pending_punch: Option<(u64, Option<u64>)>,
+    /// Engine loop counter at arm, so earlier playback never enters this take.
+    wrap_origin: Option<u64>,
     /// Tick where an in-progress punch recording stops automatically.
     punch_out_tick: Option<u64>,
     /// MIDI takes merge into an existing overlapping clip (overdub) instead of a new clip.
@@ -644,6 +646,7 @@ impl RecordingState {
             count_in_bars: settings.count_in_bars,
             pre_roll_bars: settings.pre_roll_bars,
             pending_punch: None,
+            wrap_origin: None,
             punch_out_tick: None,
             midi_overdub: settings.midi_overdub,
             input_device: settings.input_device.clone(),

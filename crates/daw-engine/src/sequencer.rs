@@ -125,6 +125,8 @@ pub struct Sequencer {
     playing: bool,
     /// See [`AudioRenderContext::loop_wrapped`].
     loop_wrapped: bool,
+    /// Only rendered loop boundaries count, not explicit seeks.
+    pub(crate) loop_wraps: u64,
     tempo_map: TempoMap,
     sample_rate: u32,
     loop_region: LoopRegion,
@@ -164,6 +166,7 @@ impl Sequencer {
             notes_indexed: true,
             chase_pending: false,
             loop_wrapped: false,
+            loop_wraps: 0,
             playing: false,
             tempo_map: TempoMap::constant(DEFAULT_BPM),
             sample_rate: sample_rate.max(1),
@@ -646,6 +649,7 @@ impl Sequencer {
             }
 
             if step.hit_loop_end {
+                self.loop_wraps = self.loop_wraps.saturating_add(1);
                 while let Some(ctrl) = self
                     .sequence
                     .control_events

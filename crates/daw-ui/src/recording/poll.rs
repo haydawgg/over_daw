@@ -56,23 +56,22 @@ impl DawApp {
             midi_host.drain_recorded_events(&mut hw_events);
         }
 
-        let engine_playing = self.latest_telemetry.is_some_and(|t| t.playing);
-        let playhead = self.transport.playhead_tick;
+        let crossed_loop = self.completed_take_loops().is_some_and(|wraps| wraps > 0);
         let mut finish_count_in = None;
         if let Some(session) = &mut self.recording.session {
             ctx.request_repaint_after(Duration::from_millis(16));
             if let RecordPhase::CountIn {
                 start_tick,
-                seen_stopped,
+                generation,
                 ..
-            } = &mut session.phase
+            } = session.phase
+                && self.latest_telemetry.is_some_and(|t| {
+                    t.applied_seek_generation >= generation
+                        && t.playing
+                        && t.count_in_beats_left == 0
+                })
             {
-                if !engine_playing {
-                    *seen_stopped = true;
-                    *start_tick = playhead;
-                } else if *seen_stopped {
-                    finish_count_in = Some(*start_tick);
-                }
+                finish_count_in = Some(start_tick);
             }
         }
 
@@ -119,7 +118,7 @@ impl DawApp {
                 punch_in_tick,
                 punch_out_tick,
             } = session.phase
-            && playhead >= punch_in_tick
+            && (playhead >= punch_in_tick || crossed_loop)
         {
             let loop_len_ticks = {
                 let region = self.project.transport.loop_region;
