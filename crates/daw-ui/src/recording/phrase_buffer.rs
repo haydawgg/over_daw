@@ -67,7 +67,10 @@ impl RetrospectiveMidiBuffer {
 
     pub(super) fn remember(&mut self, mut e: RetroEvent, pos: Position, tempo: &TempoMap) {
         let changed = self.domain.is_some_and(|d| d != pos.domain);
-        if changed && !matches!(e.event, LiveMidiEvent::NoteOn { .. }) {
+        if !e.playable_onset() && matches!(e.event, LiveMidiEvent::NoteOn { .. }) {
+            return;
+        }
+        if changed && !e.playable_onset() {
             // A release just after Stop (or a seek) still closes the held
             // performance, not a one-tick note at the new cursor.
             if let Some(prev) = self.events.back() {
@@ -162,16 +165,40 @@ impl RetrospectiveMidiBuffer {
         let floor = last
             .linear
             .map(|t| t.saturating_sub(ticks_per_bar.max(1).saturating_mul(8)));
-        let mut first = self.events.len();
-        let mut next = last;
-        for e in self.events.iter().rev() {
-            if floor.zip(e.linear).is_some_and(|(floor, t)| t < floor)
-                || (next.at_ns.saturating_sub(e.at_ns) > PHRASE_GAP_NS && next.playable_onset())
-            {
-                break;
+        // A controller can lead a new phrase. Commit the split only once
+        // a playable note follows, and never split across a held key.
+        let mut first = 0;
+        let mut candidate = 0;
+        let mut held = std::collections::BTreeMap::new();
+        let mut previous = 0;
+        for (index, e) in self.events.iter().enumerate() {
+            if held.is_empty() && e.at_ns.saturating_sub(previous) > PHRASE_GAP_NS {
+                candidate = index;
             }
-            first -= 1;
-            next = e;
+            previous = e.at_ns;
+            let key = |pitch| (e.port, e.channel, pitch);
+            match e.event {
+                LiveMidiEvent::NoteOn { pitch, .. } => {
+                    first = candidate;
+                    *held.entry(key(pitch)).or_insert(0usize) += 1;
+                }
+                LiveMidiEvent::NoteOff { pitch } => {
+                    if let Some(count) = held.get_mut(&key(pitch)) {
+                        *count -= 1;
+                        if *count == 0 {
+                            held.remove(&key(pitch));
+                        }
+                    }
+                }
+                LiveMidiEvent::AllNotesOff => {
+                    held.retain(|&(port, channel, _), _| (port, channel) != (e.port, e.channel));
+                }
+                _ => {}
+            }
+            if floor.zip(e.linear).is_some_and(|(floor, t)| t < floor) {
+                first = index + 1;
+                candidate = first;
+            }
         }
         let base = self
             .events
