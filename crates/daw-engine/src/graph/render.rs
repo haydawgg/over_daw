@@ -187,6 +187,13 @@ impl NoteSink for TrackMixer {
             .queue_bend_with_range(track_id, channel, bend, range, source);
     }
 
+    fn default_midi_channel(&self, track_id: u64) -> u8 {
+        self.channels
+            .iter()
+            .find(|slot| slot.in_use && slot.track_id == track_id)
+            .map_or(0, |slot| slot.midi_out_channel)
+    }
+
     fn program_change(&mut self, track_id: u64, program: u8, channel: Option<u8>) {
         let Some(slot) = self.find_slot_mut(track_id) else {
             return;

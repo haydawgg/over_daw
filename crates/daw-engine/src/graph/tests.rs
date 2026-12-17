@@ -1,4 +1,5 @@
 use super::*;
+use daw_core::MidiControlKind;
 
 /// Sends a live MIDI event on input port 0, channel 1.
 fn push_live(
@@ -1110,6 +1111,312 @@ fn imported_programs_precede_notes_and_chase_the_latest_patch_on_seek() {
         .copied()
         .collect();
     assert_eq!(programs, [(0, [0xc2, 48, 0], 2)]);
+}
+
+/// Captures the real hardware-out stream, without opening a MIDI device.
+fn bank_program_and_expression(channels: &mut EngineChannels) -> Vec<[u8; 3]> {
+    drain_midi_out_packets(channels)
+        .into_iter()
+        .filter_map(|(_, bytes, _)| {
+            (bytes[0] & 0xf0 == 0xc0 || bytes[0] & 0xf0 == 0xb0 && matches!(bytes[1], 0 | 11 | 32))
+                .then_some(bytes)
+        })
+        .collect()
+}
+
+fn bank_seek_fixture() -> Project {
+    // PPQ 960, one track. Two bank selectors at 0, a program, two later
+    // selectors at 24, then a program at 48 with no new bank messages.
+    let bytes = b"MThd\0\0\0\x06\0\0\0\x01\x03\xc0MTrk\0\0\0\x26\
+        \0\xb2\0\x03\0\xb2\x20\x05\0\xc2\x28\0\x92\x3c\x60\
+        \x0c\xb2\x0b\x64\x0c\xb2\0\x07\0\xb2\x20\x09\
+        \x18\xc2\x30\x10\x82\x3c\0\0\xff\x2f\0";
+    let mut project = Project::default();
+    project.tracks.clear();
+    assert_eq!(
+        project
+            .import_midi(daw_core::import_midi_bytes(bytes).unwrap())
+            .len(),
+        1
+    );
+    project
+}
+
+#[test]
+fn midi_seek_and_loop_restore_the_selected_bank_then_the_pending_bank() {
+    let project = bank_seek_fixture();
+    let track_id = project.tracks[0].id;
+    let first = [
+        [0xb2, 0, 3],
+        [0xb2, 32, 5],
+        [0xc2, 40, 0],
+        [0xb2, 11, 100],
+        [0xb2, 0, 7],
+        [0xb2, 32, 9],
+    ];
+    for legacy in [false, true] {
+        let (mut engine, mut io) = AudioEngine::from_project_live(48_000, &project);
+        io.cmd_tx
+            .push(Command::SetTrackMidiOutput {
+                track_id,
+                port_index: Some(0),
+                channel: 7,
+            })
+            .unwrap();
+        if legacy {
+            io.cmd_tx
+                .push(Command::SwapSequence(Box::new(project.compile_sequence())))
+                .unwrap();
+        }
+        io.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut audio = [0.0; 2_500]; // 50 ticks (25 frames/tick).
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut audio, 2));
+        let mut linear = first.to_vec();
+        linear.push([0xc2, 48, 0]);
+        assert_eq!(bank_program_and_expression(&mut io), linear, "linear");
+
+        // Backward seek after bank selects for program 48 already played.
+        // Patch 40 used bank 3:5; the next patch must still get bank 7:9,
+        // even though its Program Change has no accompanying selectors.
+        io.cmd_tx
+            .push(Command::SeekTick {
+                tick: 36,
+                generation: 1,
+            })
+            .unwrap();
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut audio[..64], 2));
+        assert_eq!(
+            bank_program_and_expression(&mut io),
+            first,
+            "seek, legacy={legacy}"
+        );
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut audio[..640], 2));
+        assert_eq!(
+            bank_program_and_expression(&mut io),
+            [[0xc2, 48, 0]],
+            "next program"
+        );
+
+        io.cmd_tx
+            .push(Command::SetLoopRange {
+                start_tick: 36,
+                end_tick: 48,
+            })
+            .unwrap();
+        io.cmd_tx.push(Command::SetLoopEnabled(true)).unwrap();
+        io.cmd_tx
+            .push(Command::SeekTick {
+                tick: 36,
+                generation: 2,
+            })
+            .unwrap();
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut audio[..700], 2));
+        assert_eq!(
+            bank_program_and_expression(&mut io),
+            [first, first].concat(),
+            "wrap excludes the program exactly at loop end, legacy={legacy}"
+        );
+    }
+}
+
+#[test]
+fn midi_bank_chase_resolves_the_current_output_channel_and_missing_selector() {
+    let mut project = Project::default();
+    project.tracks.clear();
+    let track_id = project.add_track("Patch test").unwrap();
+    let clip_id = project.add_clip(track_id, "Programs", 0, 960).unwrap();
+    for (tick, kind, value, channel) in [
+        (0, MidiControlKind::ControlChange(32), 44, Some(6)),
+        (12, MidiControlKind::ProgramChange, 35, None),
+        (15, MidiControlKind::ControlChange(11), 100, None),
+        (20, MidiControlKind::ControlChange(0), 12, Some(6)),
+        (20, MidiControlKind::ControlChange(32), 99, None),
+        (25, MidiControlKind::ControlChange(0), 8, Some(11)),
+        (30, MidiControlKind::ProgramChange, 55, Some(6)),
+    ] {
+        project
+            .add_control_point_with_channel(track_id, clip_id, kind, tick, value, channel)
+            .unwrap();
+    }
+    for legacy in [false, true] {
+        let (mut engine, mut io) = AudioEngine::from_project_live(48_000, &project);
+        if legacy {
+            io.cmd_tx
+                .push(Command::SwapSequence(Box::new(project.compile_sequence())))
+                .unwrap();
+        }
+        let mut audio = [0.0; 64];
+        io.cmd_tx
+            .push(Command::SetTrackMidiOutput {
+                track_id,
+                port_index: Some(0),
+                channel: 6,
+            })
+            .unwrap();
+        io.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        io.cmd_tx
+            .push(Command::SeekTick {
+                tick: 26,
+                generation: 1,
+            })
+            .unwrap();
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut audio, 2));
+        assert_eq!(
+            bank_program_and_expression(&mut io),
+            [
+                [0xb6, 32, 44],
+                [0xb6, 0, 0],
+                [0xc6, 35, 0],
+                [0xb6, 11, 100],
+                [0xb6, 0, 12],
+                [0xb6, 32, 99],
+                [0xbb, 0, 8]
+            ],
+            "legacy={legacy}; ambiguous default must resolve at chase time"
+        );
+        io.cmd_tx
+            .push(Command::SeekTick {
+                tick: 36,
+                generation: 2,
+            })
+            .unwrap();
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut audio, 2));
+        assert_eq!(
+            bank_program_and_expression(&mut io),
+            [
+                [0xb6, 11, 100],
+                [0xb6, 0, 12],
+                [0xb6, 32, 99],
+                [0xbb, 0, 8],
+                [0xc6, 55, 0]
+            ],
+            "do not chase an earlier program on the same physical channel"
+        );
+        io.cmd_tx
+            .push(Command::SetTrackMidiOutput {
+                track_id,
+                port_index: Some(0),
+                channel: 8,
+            })
+            .unwrap();
+        io.cmd_tx
+            .push(Command::SeekTick {
+                tick: 36,
+                generation: 3,
+            })
+            .unwrap();
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut audio, 2));
+        assert_eq!(
+            bank_program_and_expression(&mut io),
+            [
+                [0xb6, 32, 44],
+                [0xb8, 32, 0],
+                [0xc8, 35, 0],
+                [0xb8, 11, 100],
+                [0xb6, 0, 12],
+                [0xb8, 32, 99],
+                [0xbb, 0, 8],
+                [0xc6, 55, 0]
+            ],
+            "default and explicit remain separate after retargeting the output channel"
+        );
+    }
+}
+
+#[test]
+fn gm_player_uses_the_sounding_bank_until_the_next_program_in_playback_and_on_seek() {
+    use crate::clap_host::LoadedClapPlugin;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bank_path = dir.path().join("two-banks.sf2");
+    std::fs::write(
+        &bank_path,
+        include_bytes!("../../tests/fixtures/two-banks.sf2"),
+    )
+    .unwrap();
+    let mut project = Project::default();
+    project.tracks.clear();
+    let track_id = project.add_track("Two banks").unwrap();
+    let clip_id = project.add_clip(track_id, "Bank Change", 0, 960).unwrap();
+    for (tick, kind, value) in [
+        (0, MidiControlKind::ControlChange(0), 0),
+        (0, MidiControlKind::ProgramChange, 0),
+        (24, MidiControlKind::ControlChange(0), 1),
+        // Program 0 is available in two *different* sounding banks.
+        (72, MidiControlKind::ProgramChange, 0),
+    ] {
+        project
+            .add_control_point_with_channel(track_id, clip_id, kind, tick, value, Some(2))
+            .unwrap();
+    }
+    for tick in [36, 84] {
+        project
+            .add_note_with_channel(track_id, clip_id, 60, 100, tick, 24, Some(2))
+            .unwrap();
+    }
+
+    let render = |start_tick| {
+        let (_plugin, node) = LoadedClapPlugin::load_from_path(
+            std::path::Path::new(daw_core::BUILTIN_CLAP_BUNDLE),
+            daw_plugins::GM_PLAYER_ID,
+            "GM Player",
+            ClapPluginRole::Instrument,
+            48_000,
+            MAX_BLOCK_FRAMES,
+            Some(&daw_plugins::pack_gm_state(
+                &bank_path.to_string_lossy(),
+                0,
+                false,
+                0,
+                0.0,
+                0.0,
+                0.0,
+            )),
+        )
+        .unwrap();
+        let (mut engine, mut io) = AudioEngine::from_project_live(48_000, &project);
+        io.clap_cmd_tx
+            .push(ClapTrackCommand::SetNode {
+                track_id,
+                role: ClapPluginRole::Instrument,
+                node: Some(node),
+            })
+            .unwrap();
+        io.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        if start_tick != 0 {
+            io.cmd_tx
+                .push(Command::SeekTick {
+                    tick: start_tick,
+                    generation: 1,
+                })
+                .unwrap();
+        }
+        let offset = start_tick as usize;
+        let mut audio = vec![0.0; (108 - offset) * 25 * 2];
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut audio, 2));
+        assert!(engine.failed_plugin().is_none());
+        let peak = |start, end| {
+            audio[(start - offset) * 50..(end - offset) * 50]
+                .iter()
+                .fold(0.0_f32, |max, &s| max.max(s.abs()))
+        };
+        (peak(46, 56), peak(94, 104))
+    };
+
+    let linear = render(0);
+    let seek = render(36);
+    assert!(
+        linear.0 > 1e-4 && linear.1 > linear.0 * 4.0,
+        "a pending bank must not change the sound until the next program: {linear:?}"
+    );
+    assert!(
+        seek.0 > 1e-4 && seek.1 > seek.0 * 4.0,
+        "a seek must hear the old patch then the pending bank: {seek:?}"
+    );
+    assert!(
+        (linear.0 - seek.0).abs() < linear.0 * 0.05 && (linear.1 - seek.1).abs() < linear.1 * 0.05,
+        "playback and seek must agree: {linear:?} vs {seek:?}"
+    );
 }
 
 #[test]

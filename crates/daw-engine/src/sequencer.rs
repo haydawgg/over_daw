@@ -7,6 +7,8 @@ use daw_core::{
     next_loop_segment,
 };
 
+use daw_core::command::LegacyControlChase;
+
 use crate::synth::NoteSource;
 
 /// Song-timeline context supplied to [`NoteSink::render_chunk`].
@@ -71,6 +73,11 @@ pub trait NoteSink {
     ) {
     }
 
+    /// Resolves implicit channels to the same channel used by normal dispatch.
+    fn default_midi_channel(&self, _track_id: u64) -> u8 {
+        0
+    }
+
     /// MIDI patch selection (sinks without program support may ignore it).
     fn program_change(&mut self, _track_id: u64, _program: u8, _channel: Option<u8>) {}
 
@@ -133,11 +140,8 @@ pub struct Sequencer {
     tempo_map: TempoMap,
     sample_rate: u32,
     loop_region: LoopRegion,
-    /// Preallocated latest-per-key control events collected during a chase
-    /// (reverse scan), fired in forward order afterwards. Capacity covers
-    /// the maximum distinct keys from a sanitized project (`MAX_TRACKS`
-    /// tracks × 131 kinds), so chasing never allocates.
-    chase_scratch: Vec<ControlEvent>,
+    /// Scratch for legacy swaps that don't carry a prepared chase index.
+    legacy_controls: LegacyControlChase,
     /// Checkpointed controller-chase index of the current prepared sequence
     /// (stale after a legacy unprepared swap; see `ControlChaseIndex::covers`).
     controls: ControlChaseIndex,
@@ -177,7 +181,7 @@ impl Sequencer {
                 end_tick: loop_end_tick,
                 ..loop_region
             },
-            chase_scratch: Vec::with_capacity(daw_core::MAX_TRACKS * 131),
+            legacy_controls: LegacyControlChase::default(),
             playhead_sample: 0,
             next_event_idx: 0,
             next_control_idx: 0,
@@ -751,73 +755,21 @@ impl Sequencer {
         // and a recording sink must record the controller first.
         let controls = &self.sequence.control_events;
         let before = controls.partition_point(|ev| self.tick_to_sample(ev.tick) < target_sample);
+        let through = before
+            + controls[before..]
+                .partition_point(|ev| self.tick_to_sample(ev.tick) == target_sample);
+        let channel = |track_id| sink.default_midi_channel(track_id);
         if self.notes_indexed && self.controls.covers(controls) {
-            // Checkpointed index: at most one checkpoint span is scanned.
-            // Poly pressure is per-key performance data: it is never chased
-            // (the chased notes start with fresh pressure).
             self.controls
-                .visit_latest_before(controls, before, track, |ev| {
-                    if !matches!(ev.kind, MidiControlKind::PolyPressure(_)) {
-                        fire_control_event(ev, sink);
-                    }
-                });
-        } else {
-            // Legacy (unprepared) sequence: reverse scan. The first event met
-            // per (track, kind, channel) is the latest. Seen-set is a fixed
-            // per-track bitset (CC 0..=127 + bend + channel pressure + program =
-            // 131 kinds (poly pressure is never chased), times 17
-            // channel slots: default plus 0..=15, <= MAX_TRACKS tracks) on the
-            // stack — linear in event count, zero allocation. Latest events
-            // are collected (reverse order) into the preallocated scratch,
-            // then fired in forward tick order.
-            const KIND_COUNT: usize = 131;
-            const CHANNEL_SLOTS: usize = 17;
-            const MASK_WORDS: usize = (KIND_COUNT * CHANNEL_SLOTS).div_ceil(64);
-            let mut seen: [(u64, [u64; MASK_WORDS]); daw_core::MAX_TRACKS] =
-                [(0, [0; MASK_WORDS]); daw_core::MAX_TRACKS];
-            let mut seen_count = 0_usize;
-            let scratch = &mut self.chase_scratch;
-            scratch.clear();
-            for ev in controls[..before].iter().rev() {
-                if track.is_some_and(|track| ev.track_id != track) {
-                    continue;
-                }
-                let kind_idx = match ev.kind {
-                    MidiControlKind::ControlChange(cc) => usize::from(cc),
-                    MidiControlKind::PitchBend => 128,
-                    MidiControlKind::ChannelPressure => 129,
-                    MidiControlKind::ProgramChange => 130,
-                    MidiControlKind::PolyPressure(_) => continue,
-                };
-                let channel_slot = ev
-                    .channel
-                    .map_or(0, |channel| usize::from(channel.min(15)) + 1);
-                let key_idx = channel_slot * KIND_COUNT + kind_idx;
-                let mask = match seen[..seen_count]
-                    .iter_mut()
-                    .find(|(id, _)| *id == ev.track_id)
-                {
-                    Some((_, mask)) => mask,
-                    None => {
-                        if seen_count >= seen.len() {
-                            continue;
-                        }
-                        seen[seen_count] = (ev.track_id, [0; MASK_WORDS]);
-                        seen_count += 1;
-                        &mut seen[seen_count - 1].1
-                    }
-                };
-                let bit = 1_u64 << (key_idx % 64);
-                if mask[key_idx / 64] & bit != 0 {
-                    continue;
-                }
-                mask[key_idx / 64] |= bit;
-                if scratch.len() < scratch.capacity() {
-                    scratch.push(*ev);
-                }
+                .collect(controls, before..through, track, channel);
+            for event in self.controls.events(controls) {
+                fire_control_event(event, sink);
             }
-            for ev in scratch.iter().rev() {
-                fire_control_event(*ev, sink);
+        } else {
+            self.legacy_controls
+                .collect(controls, before..through, track, channel);
+            for event in self.legacy_controls.events(controls) {
+                fire_control_event(event, sink);
             }
         }
 
