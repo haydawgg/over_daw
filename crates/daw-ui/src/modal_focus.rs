@@ -136,7 +136,7 @@ impl ModalStack {
                 Some(Modal::Files)
             } else if app.audio_to_midi.open {
                 Some(Modal::AudioImport)
-            } else if app.youtube_import.open {
+            } else if app.youtube_import_open() {
                 Some(Modal::YouTubeImport)
             } else if app.palette.is_open() {
                 Some(Modal::Palette)

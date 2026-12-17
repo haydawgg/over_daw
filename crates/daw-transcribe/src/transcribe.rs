@@ -2168,7 +2168,7 @@ impl OnePoleState {
 
 /// Extracts smoothed MIDI PitchBend (±2 semitones) events from Basic Pitch's 264-bin contour
 /// activation map (`3` bins/semitone, centered at `pitch_index * 3 + 1`).
-#[allow(dead_code)]
+#[cfg_attr(not(feature = "onnx"), allow(dead_code))]
 fn extract_contour_pitch_bends(
     notes: &[TranscribedNote],
     contour: &[f32],

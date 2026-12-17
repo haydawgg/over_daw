@@ -76,7 +76,16 @@ impl DawApp {
                             self.command_item(ui, id, ui_time);
                         }
                         ui.separator();
-                        for id in [Id::ImportMidi, Id::ImportAudio, Id::ImportYouTube, Id::AudioToMidi, Id::ExportMidi, Id::ExportAudio, Id::ExportStems] {
+                        for id in [
+                            Id::ImportMidi,
+                            Id::ImportAudio,
+                            #[cfg(feature = "youtube")]
+                            Id::ImportYouTube,
+                            Id::AudioToMidi,
+                            Id::ExportMidi,
+                            Id::ExportAudio,
+                            Id::ExportStems,
+                        ] {
                             self.command_item(ui, id, ui_time);
                         }
                         ui.separator();
@@ -519,19 +528,6 @@ impl DawApp {
                 let pre_roll_before = self.recording.pre_roll_bars;
                 let punch_locked = self.recording.timing_locked();
                 let count_in_flash = self.count_in_flash(ui_time);
-                let (toast_message, toast_allow_undo) = self.toast_state();
-                let toast_idle_context = {
-                    let selected_name = self
-                        .selected_track_id
-                        .and_then(|tid| self.project.track(tid))
-                        .map(|track| track.name.clone());
-                    match selected_name {
-                        Some(name) => {
-                            format!("{name} · {} tracks", self.project.tracks.len())
-                        }
-                        None => format!("{} tracks", self.project.tracks.len()),
-                    }
-                };
                 let active_track = self.active_track_id();
                 let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
                 // The song overview never renders in the Mixer view.
@@ -624,12 +620,6 @@ impl DawApp {
                         clipped: &mut self.meters.master_clipped,
                         loudness_short_term: self.mixer.loudness_short_term(),
                         loudness_integrated: self.mixer.loudness_integrated(),
-                    },
-                    transport::TransportToastUi {
-                        message: toast_message,
-                        idle_context: toast_idle_context,
-                        allow_undo: toast_allow_undo,
-                        can_undo: self.undo.history.can_undo(),
                     },
                     cmd_tx,
                 );

@@ -98,6 +98,7 @@ impl DawApp {
 
     /// Status-pill state: `(message, allow_undo)`. Errors win over info
     /// and never offer Undo.
+    #[cfg(test)]
     pub(super) fn toast_state(&self) -> (Option<String>, bool) {
         if let Some(error) = self.status_bar.errors.last() {
             return (Some(error.clone()), false);

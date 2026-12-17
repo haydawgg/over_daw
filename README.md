@@ -44,6 +44,8 @@ Optional features, passed to `daw-ui`:
 - `jack`, `pipewire`, `asio`: extra audio backends.
 - `onnx`: neural stem separation and transcription through ONNX Runtime.
   `cuda`, `directml`, `coreml`, `rocm` and `migraphx` add GPU providers.
+- `youtube`: import audio from a YouTube or other video URL through `yt-dlp`
+  and `ffmpeg`. Off by default; check the site's terms before downloading.
 
 ## Start a new song from an existing setup
 
