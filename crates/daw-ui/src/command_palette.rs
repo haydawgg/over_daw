@@ -461,7 +461,11 @@ impl PaletteEntry {
             RepeatToLoopEnd if app.recording.session.is_some() || app.recording.is_finalizing() => {
                 "Finish recording first"
             }
-            RepeatToLoopEnd => "Select clips inside a longer loop",
+            RepeatToLoopEnd => app
+                .timeline
+                .loop_repeat_count(&app.project, app.selected_track_id.zip(app.selected_clip))
+                .err()
+                .unwrap_or("Select clips in Arrange"),
             InsertSilence | DeleteTime | DuplicateTime => "Enable a loop region",
             Split => "Place playhead inside a clip",
             Join => "Select MIDI clips to join",
@@ -930,6 +934,37 @@ mod tests {
             enabled: true,
             action: PaletteAction::Command(CommandId::Play),
         }
+    }
+
+    #[test]
+    fn phrase_repeat_palette_explains_a_tempo_mismatch() {
+        let mut app = DawApp::new();
+        app.project = crate::empty_project();
+        let track = app.project.tracks[0].id;
+        let audio = app
+            .project
+            .add_audio_clip(track, "Mic", "mic.wav", 0, 960)
+            .unwrap();
+        app.project.tempo_points.push(daw_core::TempoPoint {
+            tick: 1920,
+            bpm: 60.0,
+        });
+        app.project.transport.loop_region = daw_core::LoopRegion {
+            enabled: true,
+            start_tick: 0,
+            end_tick: 2880,
+        };
+        app.selected_track_id = Some(track);
+        app.selected_clip = Some(crate::SelectedClip::Audio(audio));
+        app.focus.editor = crate::EditorFocus::Timeline;
+        let ctx = egui::Context::default();
+        let entries = app.palette_entries(&ctx);
+        let repeat = entries
+            .iter()
+            .find(|e| e.action == PaletteAction::Command(CommandId::RepeatToLoopEnd))
+            .unwrap();
+        assert!(!repeat.enabled);
+        assert_eq!(repeat.hint(&app), crate::clipboard::REPEAT_TEMPO_MISMATCH);
     }
 
     #[test]
