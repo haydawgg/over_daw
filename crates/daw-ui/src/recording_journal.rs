@@ -265,7 +265,8 @@ impl FinishedJournal {
 /// to Recovered Takes instead of stranding it unreferenced.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RecordingManifest {
-    /// The published take WAV in the project Recordings folder.
+    /// The completed WAV: the sealed journal during single-part publication,
+    /// then the published file in the project Recordings folder.
     pub published_path: PathBuf,
     pub track_id: u64,
     pub start_tick: u64,
@@ -1239,6 +1240,13 @@ fn recover_orphans_inner(journal: &Path, recovered: &Path, persisted: &[PathBuf]
     // have succeeded just before a crash, with no snapshot left. Recover a
     // copy and never move an already published WAV out of a song.
     for manifest_path in entries.iter().filter(|path| is_manifest_path(path)) {
+        // A live finalizer can retarget the same manifest from its sealed
+        // journal to the project WAV. Read or retire it only under its
+        // primary lease, including when the old target appears absent.
+        let journal_path = journal_path_for_manifest(manifest_path);
+        let Some(primary_lease) = journal_lock(&journal_path) else {
+            continue;
+        };
         let Some(manifest) = read_manifest(manifest_path) else {
             continue;
         };
@@ -1248,7 +1256,6 @@ fn recover_orphans_inner(journal: &Path, recovered: &Path, persisted: &[PathBuf]
             let _ = std::fs::remove_file(manifest_path);
             continue;
         }
-        let journal_path = journal_path_for_manifest(manifest_path);
         // Every journal part (rolled parts included, and part 1's lock
         // sidecar even after the WAV itself moved to its published name)
         // must be unlocked before touching the published file: a held
@@ -1258,9 +1265,9 @@ fn recover_orphans_inner(journal: &Path, recovered: &Path, persisted: &[PathBuf]
         if !check_parts.contains(&journal_path) {
             check_parts.push(journal_path.clone());
         }
-        let mut probe_leases: Vec<JournalLease> = Vec::new();
+        let mut probe_leases = vec![primary_lease];
         let mut live_owned = false;
-        for part in &check_parts {
+        for part in check_parts.iter().filter(|part| *part != &journal_path) {
             match journal_lock(part) {
                 Some(lease) => probe_leases.push(lease),
                 None => {
@@ -1280,10 +1287,10 @@ fn recover_orphans_inner(journal: &Path, recovered: &Path, persisted: &[PathBuf]
                 .unwrap_or(false)
         });
         if already_persisted {
-            let _ = std::fs::remove_file(manifest_path);
             for part in &check_parts {
                 let _ = std::fs::remove_file(part);
             }
+            let _ = std::fs::remove_file(manifest_path);
             continue;
         }
         let Some(name) = manifest
@@ -1296,7 +1303,14 @@ fn recover_orphans_inner(journal: &Path, recovered: &Path, persisted: &[PathBuf]
         if let Ok(target) =
             daw_core::file_io::copy_file_unique(&manifest.published_path, recovered, name)
         {
-            if let Ok(bytes) = std::fs::read(manifest_path) {
+            if manifest.published_path == journal_path {
+                // A prepared take has no durable project destination yet. Its
+                // journal name is about to be retired, so point the rescued
+                // placement at the recovered WAV that actually survives.
+                let mut rescued = manifest;
+                rescued.published_path = target.clone();
+                let _ = write_manifest(&target, &rescued);
+            } else if let Ok(bytes) = std::fs::read(manifest_path) {
                 let _ = daw_core::file_io::write_atomically(
                     &target.with_extension("manifest.json"),
                     &bytes,
@@ -1327,6 +1341,11 @@ fn recover_orphans_inner(journal: &Path, recovered: &Path, persisted: &[PathBuf]
         };
         if !path.exists() {
             // Another instance finished it while we waited for the lock.
+            continue;
+        }
+        // The directory snapshot may have missed a manifest created while
+        // scanning. Never move its source as a second, unplaced raw take.
+        if read_manifest(&manifest_path_for(path)).is_some_and(|m| m.published_path.is_file()) {
             continue;
         }
         let frames = match repair_wav_header_from_file_len(path) {
