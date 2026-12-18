@@ -1,5 +1,6 @@
 use super::*;
-use daw_core::steps::{Hit, PITCHES, TICKS};
+use daw_core::steps::{Hit, PITCHES, Pattern, TICKS};
+use egui::{Rect, Sense, pos2, vec2};
 
 const LANES: [&str; 16] = [
     "Kick",
@@ -83,14 +84,52 @@ impl DawApp {
         changed && !self.undo.last_edit_rejected
     }
 
-    pub(super) fn desk_rack(&mut self, ui: &mut Ui, time: f64) {
+    /// One frame of an Accent Press stroke. The frame edit system folds the
+    /// whole drag into one Undo, like the step editor's lane.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn desk_press_velocity(
+        &mut self,
+        tid: u64,
+        cid: u64,
+        bank: u8,
+        lane: u8,
+        from: (u8, u8),
+        to: (u8, u8),
+        edits: &mut FrameEdits,
+    ) -> bool {
+        if self.recording.timing_locked()
+            || !self.project.track(tid).is_some_and(|t| t.accepts_clips())
+        {
+            return false;
+        }
+        let Some(source) = self
+            .project
+            .clip(tid, cid)
+            .and_then(|c| c.pattern.as_deref())
+        else {
+            return false;
+        };
+        let mut draft = source.clone();
+        draft.press_velocity(bank, lane, from, to);
+        if draft == *source || !self.project.update_pattern(tid, cid, draft) {
+            return false;
+        }
+        edits.discrete = true;
+        self.undo.queue_sync(edit::Sync::SEQUENCE);
+        true
+    }
+
+    pub(super) fn desk_rack(&mut self, ui: &mut Ui, time: f64, edits: &mut FrameEdits) {
         let mut edit_cell = None;
+        let mut stroke = None;
         let mut to_native = false;
         let mut to_playlist = false;
         let mut listen = false;
         let target = self.pattern_target();
         let shallow = ui.ctx().input(|i| i.content_rect().height() < 520.);
         let locked = self.desk_edit_lock().is_some();
+        // The lane's own stroke holds the drag lock; nothing else may.
+        let lane_enabled = self.desk.press.is_some() || !locked;
         region().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             if !shallow {
@@ -209,7 +248,9 @@ impl DawApp {
                 } else {
                     None
                 };
-                let max_h = ui.available_height().clamp(153., 530.);
+                let lane_h = crate::step_editor::lane_height(ui.available_height());
+                let max_h = (ui.available_height() - lane_h - 6.).clamp(153., 530.);
+                let mut cols = Vec::with_capacity(usize::from(per_page));
                 egui::ScrollArea::vertical()
                     .id_salt("desk_voices")
                     .max_height(max_h)
@@ -232,7 +273,7 @@ impl DawApp {
                                 .truncate(),
                             );
                             for col in 0..per_page {
-                                ui.add_sized(
+                                let header = ui.add_sized(
                                     [cell_w, 15.],
                                     egui::Label::new(
                                         RichText::new(format!("{:02}", offset + col + 1))
@@ -245,18 +286,40 @@ impl DawApp {
                                             }),
                                     ),
                                 );
+                                cols.push(header.rect.x_range());
                             }
                         });
                         for lane in 0..16 {
                             ui.horizontal(|ui| {
-                                ui.add_sized(
-                                    [lane_w, 21.],
-                                    egui::Label::new(
-                                        RichText::new(name(lane)).size(12.).color(PAPER),
+                                let chosen = self.desk.lane == lane as u8;
+                                let voice = ui
+                                    .add_sized(
+                                        [lane_w, 21.],
+                                        egui::Label::new(
+                                            RichText::new(name(lane)).size(12.).color(if chosen {
+                                                BRASS
+                                            } else {
+                                                PAPER
+                                            }),
+                                        )
+                                        .truncate()
+                                        .sense(Sense::click()),
                                     )
-                                    .truncate(),
-                                )
-                                .on_hover_text(name(lane));
+                                    .on_hover_text(format!(
+                                        "{}: click to show its velocities below",
+                                        name(lane)
+                                    ));
+                                voice.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::Role::Button,
+                                        true,
+                                        chosen,
+                                        format!("Show {} velocities", name(lane)),
+                                    )
+                                });
+                                if voice.clicked() {
+                                    self.desk.lane = lane as u8;
+                                }
                                 for col in 0..per_page {
                                     let step = col + offset;
                                     let hit = p.hit(bank, lane as u8, step);
@@ -271,12 +334,16 @@ impl DawApp {
                                         Some(_) => "•",
                                         None => "",
                                     };
-                                    let label = format!(
-                                        "{} step {}: {}",
-                                        name(lane),
-                                        step + 1,
-                                        if hit.is_some() { "on" } else { "off" }
-                                    );
+                                    let label = match hit {
+                                        Some(h) => format!(
+                                            "{} step {}: on, velocity {}{}",
+                                            name(lane),
+                                            step + 1,
+                                            h.velocity,
+                                            if h.accent { ", accent" } else { "" }
+                                        ),
+                                        None => format!("{} step {}: off", name(lane), step + 1),
+                                    };
                                     let response = ui
                                         .add_enabled(
                                             !locked,
@@ -301,6 +368,7 @@ impl DawApp {
                                         )
                                     });
                                     if response.clicked() {
+                                        self.desk.lane = lane as u8;
                                         edit_cell = Some((
                                             tid,
                                             cid,
@@ -316,6 +384,22 @@ impl DawApp {
                             });
                         }
                     });
+                let lane = self.desk.lane.min(15);
+                let view = LaneView {
+                    pattern: p,
+                    bank,
+                    lane,
+                    name: name(usize::from(lane)),
+                    cols: &cols,
+                    offset,
+                };
+                let (pressed, _plot) =
+                    velocity_lane(ui, &view, lane_h, lane_enabled, &mut self.desk.press);
+                #[cfg(test)]
+                {
+                    self.desk.lane_plot = Some((_plot, cols.clone()));
+                }
+                stroke = pressed.map(|(from, to)| (tid, cid, bank, lane, from, to));
             } else {
                 self.desk_clip_preview(ui);
                 ui.horizontal_wrapped(|ui| {
@@ -332,6 +416,10 @@ impl DawApp {
                 });
             }
         });
+        if let Some((tid, cid, bank, lane, from, to)) = stroke {
+            self.desk_press_velocity(tid, cid, bank, lane, from, to, edits);
+        }
+        edits.gesture |= self.desk.press.is_some();
         if let Some((t, c, cell)) = edit_cell
             && !self.desk_hit(t, c, cell)
         {
@@ -369,6 +457,157 @@ impl DawApp {
             ui.weak("Add a drum channel to write steps, or choose an existing clip in Channels.");
         }
     }
+}
+
+/// What the rack's velocity lane shows: one voice on the visible page.
+struct LaneView<'a> {
+    pattern: &'a Pattern,
+    bank: u8,
+    lane: u8,
+    name: &'a str,
+    /// The rack's step columns on screen, so bars sit under their pads.
+    cols: &'a [egui::Rangef],
+    offset: u8,
+}
+
+/// One frame of a velocity stroke: from (step, velocity) to (step, velocity).
+type Stroke = ((u8, u8), (u8, u8));
+
+/// Accent Press under the rack: draw a contour across the steps a drag
+/// crosses; empty steps become hits. Returns this frame's stroke segment.
+fn velocity_lane(
+    ui: &mut Ui,
+    view: &LaneView<'_>,
+    height: f32,
+    enabled: bool,
+    press: &mut Option<(u8, u8)>,
+) -> (Option<Stroke>, Rect) {
+    let width = ui.available_width();
+    let (_, rect) = ui.allocate_space(vec2(width, height));
+    let (Some(first), Some(last)) = (view.cols.first(), view.cols.last()) else {
+        return (None, rect);
+    };
+    let plot = Rect::from_min_max(
+        pos2(first.min, rect.top() + 3.),
+        pos2(last.max, rect.bottom() - 3.),
+    );
+    let r = ui.interact(
+        plot,
+        egui::Id::NULL.with("desk velocity lane"),
+        if enabled {
+            Sense::click_and_drag()
+        } else {
+            Sense::hover()
+        },
+    );
+    let column_at = |x: f32| {
+        view.cols
+            .iter()
+            .position(|c| x < c.max + 1.5)
+            .unwrap_or(view.cols.len() - 1) as u8
+    };
+    let mut stroke = None;
+    if enabled
+        && let Some(pos) = r.interact_pointer_pos()
+        && ((r.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down()))
+            || (r.clicked() && press.is_none()))
+    {
+        let to = (
+            view.offset + column_at(pos.x),
+            crate::step_editor::velocity_at(plot, pos.y),
+        );
+        stroke = Some((press.unwrap_or(to), to));
+        *press = Some(to);
+    }
+    if !ui.input(|i| i.pointer.primary_down()) {
+        *press = None;
+    }
+
+    let painter = ui.painter();
+    let gutter = Rect::from_min_max(rect.min, pos2(first.min - 3., rect.bottom()));
+    let names = painter.with_clip_rect(gutter.intersect(ui.clip_rect()));
+    names.text(
+        gutter.left_top() + vec2(2., 4.),
+        egui::Align2::LEFT_TOP,
+        view.name,
+        egui::FontId::proportional(12.),
+        BRASS,
+    );
+    names.text(
+        gutter.left_top() + vec2(2., 20.),
+        egui::Align2::LEFT_TOP,
+        "Velocity",
+        egui::FontId::proportional(11.),
+        SOFT,
+    );
+    painter.rect_filled(plot, 4., SLATE);
+    let level = |velocity: f32| plot.bottom() - plot.height() * (velocity - 1.) / 126.;
+    painter.hline(plot.x_range(), level(64.), (1., EDGE));
+    for (col, x) in view.cols.iter().enumerate() {
+        let step = view.offset + col as u8;
+        let column = Rect::from_x_y_ranges(*x, (plot.top() + 1.)..=(plot.bottom() - 1.));
+        if col / 4 % 2 == 1 {
+            painter.rect_filled(column, 2., STRIPE);
+        }
+        let Some(h) = view.pattern.hit(view.bank, view.lane, step) else {
+            painter.circle_stroke(
+                pos2(column.center().x, column.bottom() - 4.),
+                2.,
+                (1., SOFT.gamma_multiply(0.5)),
+            );
+            continue;
+        };
+        let tint = if h.accent { BRASS } else { MINT };
+        let top = level(f32::from(h.velocity)).min(column.bottom() - 2.);
+        let bar = Rect::from_min_max(pos2(column.left() + 1., top), column.right_bottom());
+        let strength = 0.3 + 0.5 * f32::from(h.velocity) / 127.;
+        let strength = if enabled { strength } else { strength * 0.5 };
+        painter.rect_filled(bar, 2., tint.gamma_multiply(strength));
+        painter.hline(bar.x_range(), top, (2., tint));
+        if column.width() >= 30. {
+            let inside = top - plot.top() < 13.;
+            painter.text(
+                pos2(bar.center().x, if inside { top + 3. } else { top - 2. }),
+                if inside {
+                    egui::Align2::CENTER_TOP
+                } else {
+                    egui::Align2::CENTER_BOTTOM
+                },
+                h.velocity.to_string(),
+                egui::FontId::monospace(10.),
+                if inside { INK } else { SOFT },
+            );
+        }
+    }
+    if enabled && let Some(pos) = r.hover_pos().filter(|pos| plot.contains(*pos)) {
+        let velocity = crate::step_editor::velocity_at(plot, pos.y);
+        painter.hline(
+            plot.x_range(),
+            level(f32::from(velocity)),
+            (1., SOFT.gamma_multiply(0.6)),
+        );
+        painter.text(
+            pos2(plot.right() - 4., plot.top() + 2.),
+            egui::Align2::RIGHT_TOP,
+            format!("vel {velocity}"),
+            egui::FontId::monospace(10.),
+            PAPER,
+        );
+    }
+    let span = (view.offset + 1, view.offset + view.cols.len() as u8);
+    r.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Group,
+            enabled,
+            format!("{} velocity, steps {}–{}", view.name, span.0, span.1),
+        )
+    });
+    r.on_hover_text(format!(
+        "Drag across the steps to draw {} velocities. Steps you cross become hits. \
+         One drag is one Undo. Click a voice name to show another.",
+        view.name
+    ));
+    (stroke, plot)
 }
 
 /// A source thumbnail, not the rendered waveform. Sample at most 600 real note

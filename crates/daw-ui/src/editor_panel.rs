@@ -252,7 +252,7 @@ impl DawApp {
             if self.desk.open {
                 self.desk_nav(ui);
                 if self.on_desk_board() {
-                    self.draw_pattern_board(ui, ui_time);
+                    self.draw_pattern_board(ui, ui_time, edits);
                     return;
                 }
             }
