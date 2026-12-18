@@ -5,6 +5,8 @@ edits audio and MIDI, hosts CLAP plug-ins (optionally in a separate process),
 ships its own instruments and effects, and can turn recorded or imported audio
 into MIDI.
 
+For the optional native **Sound Field** stereo mixer and **Cue Desk** section launcher, see the [hands-on preview guide](docs/live-views/README.md).
+
 ## Workspace
 
 | Crate | What it holds |

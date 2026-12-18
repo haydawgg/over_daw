@@ -200,6 +200,7 @@ impl AudioEngine {
         ));
 
         let engine = Self {
+            cues: Default::default(),
             sequencer,
             mixer: TrackMixer::new(sample_rate, midi_out_tx, growable, Arc::clone(&telemetry)),
             sample_rate,

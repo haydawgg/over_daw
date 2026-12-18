@@ -124,6 +124,7 @@ pub(crate) enum Modal {
     Palette,
     GoToBar,
     Submix,
+    LiveViews,
     Start,
 }
 
@@ -150,6 +151,8 @@ impl ModalStack {
                 Some(Modal::GoToBar)
             } else if app.submix_prompt.is_some() {
                 Some(Modal::Submix)
+            } else if app.live_views.view.is_some() {
+                Some(Modal::LiveViews)
             } else if app.start_screen_visible() {
                 Some(Modal::Start)
             } else {

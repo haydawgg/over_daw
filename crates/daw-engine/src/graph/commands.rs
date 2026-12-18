@@ -10,7 +10,26 @@ impl AudioEngine {
                 break;
             };
             processed += 1;
+            // Normal transport always wins, including count-in, external seeks,
+            // project replacement and record start. Never leak a temporary loop.
+            match &cmd {
+                Command::StopAndRewind { .. }
+                | Command::SeekTick { .. }
+                | Command::SetPlaying(false)
+                | Command::SetPlayingAcknowledged { playing: false, .. }
+                | Command::StartCountIn { .. }
+                | Command::SetLoopEnabled(_)
+                | Command::SetLoopRange { .. } => self.end_cue_session(),
+                // A changed clock invalidates the old absolute-frame deadline.
+                Command::SetBpm(_) | Command::SwapTempoMap(_) | Command::SwapSignatureMap(_) => {
+                    self.cancel_cue()
+                }
+                _ => {}
+            }
             match cmd {
+                Command::QueueSection { token, start, end } => self.queue_cue(token, start, end),
+                Command::CancelSection => self.cancel_cue(),
+                Command::HoldSection(range) => self.hold_cue(range),
                 Command::NoteOn {
                     track_id,
                     pitch,

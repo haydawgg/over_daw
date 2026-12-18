@@ -198,6 +198,7 @@ impl DawApp {
     /// Commits or cancels any recording before the engine is replaced, so a count-in
     /// can't wait forever on an engine that no longer exists.
     pub(crate) fn end_recording_for_engine_restart(&mut self) {
+        self.clear_live_cues();
         let ui_time = self.last_ui_time;
         match self
             .recording

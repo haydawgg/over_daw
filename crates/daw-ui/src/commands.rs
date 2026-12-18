@@ -101,6 +101,8 @@ commands! {
     ChooseReference, General, "Choose Reference Audio…";
     ToggleReference, General, "Switch A/B Reference Monitoring";
     ClearReference, General, "Clear Reference Audio";
+    SoundField, General, "Sound Field";
+    CueDesk, General, "Cue Desk";
     Studio, General, "Studio · Sections, Folders, Takes and Mix";
     Reliability, General, "Session Reliability";
     InputSettings, General, "Audio Input Settings";
@@ -802,6 +804,8 @@ impl DawApp {
             ChooseReference => self.choose_reference(),
             ToggleReference => self.toggle_reference(),
             ClearReference => self.clear_reference(),
+            SoundField => self.open_live_view(live_views::View::Field),
+            CueDesk => self.open_live_view(live_views::View::Desk),
             Studio => self.studio.open = !self.studio.open,
             Reliability => self.reliability.open = true,
             InputSettings => self.open_input_settings(),

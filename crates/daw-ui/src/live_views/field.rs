@@ -1,0 +1,446 @@
+use super::*;
+use crate::{auto_write::AutoLaneKind, mixer, track_colors::track_accent_color, track_slider_undo};
+use egui::{Align2, Color32, FontId, Key, Pos2, Rect, RichText, Stroke, pos2, vec2};
+
+struct Source {
+    id: u64,
+    name: String,
+    color: Color32,
+    pan: f32,
+    gain: f32,
+    fixed: bool,
+    pan_read: bool,
+    level_read: bool,
+    muted: bool,
+    peak: f32,
+}
+
+impl DawApp {
+    fn field_sources(&self) -> Vec<Source> {
+        let tick = self.transport.playhead_tick;
+        self.project
+            .tracks
+            .iter()
+            .map(|t| {
+                let pan_lane = t.pan_automation.is_active();
+                let level_lane = t.volume_automation.is_active();
+                let read = self.project.transport.playing && !self.auto_writes_track(t.id);
+                let pan_read = read && pan_lane;
+                let level_read = read && level_lane;
+                let (l, r) = self
+                    .latest_telemetry
+                    .as_ref()
+                    .map_or((0., 0.), |s| s.track_peak(t.id));
+                Source {
+                    id: t.id,
+                    name: t.name.clone(),
+                    color: track_accent_color(t),
+                    muted: t.muted,
+                    fixed: t.is_frozen(),
+                    pan: if pan_read {
+                        t.pan_automation.value_at(tick).unwrap_or(t.pan)
+                    } else {
+                        t.pan
+                    },
+                    gain: if level_read {
+                        t.volume_automation.value_at(tick).unwrap_or(t.volume)
+                    } else {
+                        t.volume
+                    },
+                    pan_read,
+                    level_read,
+                    peak: l.max(r),
+                }
+            })
+            .collect()
+    }
+
+    /// One two-axis gesture shares the main editor's frame transaction. Never
+    /// upsert/rebuild the track to move a dot: routing, sends and arming stay put.
+    pub(super) fn set_field_mix(
+        &mut self,
+        id: u64,
+        pan: Option<f32>,
+        gain: Option<f32>,
+        time: f64,
+    ) {
+        let live_write = self.auto_writes_track(id);
+        let read = self.project.transport.playing && !live_write;
+        let Some(t) = self.project.track(id) else {
+            return;
+        };
+        if t.is_frozen() {
+            return;
+        }
+        let pan = pan
+            .filter(|v| v.is_finite() && !(read && t.pan_automation.is_active()))
+            .map(|x| x.clamp(-1., 1.))
+            .filter(|v| (*v - t.pan).abs() > 0.00001);
+        let gain = gain
+            .filter(|v| v.is_finite() && !(read && t.volume_automation.is_active()))
+            .map(|x| x.clamp(0., 1.5))
+            .filter(|v| (*v - t.volume).abs() > 0.00001);
+        if pan.is_none() && gain.is_none() {
+            return;
+        }
+        let before = if live_write {
+            self.undo.frame_before.clone()
+        } else {
+            None
+        };
+        let Some(t) = self.project.track_mut(id) else {
+            return;
+        };
+        if let Some(p) = pan {
+            t.pan = p;
+        }
+        if let Some(v) = gain {
+            t.volume = v;
+        }
+        if let Some(p) = pan {
+            self.send_command(Command::SetTrackPan {
+                track_id: id,
+                pan: p,
+            });
+            if live_write {
+                self.note_auto_write_with_snapshot(id, AutoLaneKind::Pan, p, time, before.clone());
+            }
+        }
+        if let Some(v) = gain {
+            self.send_command(Command::SetTrackVolume {
+                track_id: id,
+                volume: v,
+            });
+            if live_write {
+                self.note_auto_write_with_snapshot(id, AutoLaneKind::Volume, v, time, before);
+            }
+        }
+    }
+
+    pub(super) fn sound_field(&mut self, ui: &mut egui::Ui, time: f64, edits: &mut FrameEdits) {
+        let sources = self.field_sources();
+        eyebrow(ui, "MIX ROOM    /    STEREO PLACEMENT", FIELD);
+        ui.label(RichText::new("Sound Field").size(32.).strong());
+        ui.label("Place a source by ear. Left and right set pan; height sets level.");
+        self.live_transport(ui, time);
+        ui.add_space(6.);
+        if sources.is_empty() {
+            ui.label("Add a track in the arrangement to start mixing.");
+            return;
+        }
+        if !sources.iter().any(|s| Some(s.id) == self.live_views.source) {
+            self.live_views.source = Some(sources[0].id);
+        }
+        if ui.available_width() >= 620. {
+            ui.columns(2, |col| {
+                self.field_plot(&mut col[0], &sources, time, edits);
+                self.field_controls(&mut col[1], &sources, time, edits);
+            });
+        } else {
+            self.field_plot(ui, &sources, time, edits);
+            ui.add_space(6.);
+            self.field_controls(ui, &sources, time, edits);
+        }
+    }
+
+    fn field_plot(
+        &mut self,
+        ui: &mut egui::Ui,
+        sources: &[Source],
+        time: f64,
+        edits: &mut FrameEdits,
+    ) {
+        let h = (ui.available_width() * 0.72).clamp(154., 290.);
+        let (outer, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), h), egui::Sense::click_and_drag());
+        let painter = ui.painter_at(outer);
+        let bg = Color32::from_rgb(14, 31, 30);
+        painter.rect_filled(outer, 8., bg);
+        let plot = Rect::from_min_max(outer.min + vec2(41., 20.), outer.max - vec2(20., 23.));
+        if !plot.is_positive() {
+            return;
+        }
+        let center = plot.center();
+        let grid = Color32::from_rgb(47, 78, 67);
+        for p in [-1., -0.5, 0., 0.5, 1.] {
+            let x = point(plot, p, 1.).x;
+            painter.line_segment(
+                [pos2(x, plot.top()), pos2(x, plot.bottom())],
+                Stroke::new(1., grid),
+            );
+        }
+        for (db, label) in [
+            (3.5, "+3.5"),
+            (0., "0 dB"),
+            (-12., "−12"),
+            (-24., "−24"),
+            (-60., "−∞"),
+        ] {
+            let y = point(plot, 0., mixer::db_to_gain(db)).y;
+            painter.line_segment([pos2(plot.left(), y), pos2(plot.right(), y)], (1., grid));
+            painter.text(
+                pos2(plot.left() - 4., y),
+                Align2::RIGHT_CENTER,
+                label,
+                FontId::monospace(9.),
+                MUTED,
+            );
+        }
+        for (x, s) in [
+            (plot.left(), "L"),
+            (center.x, "CENTER"),
+            (plot.right(), "R"),
+        ] {
+            painter.text(
+                pos2(x, outer.bottom() - 12.),
+                Align2::CENTER_CENTER,
+                s,
+                FontId::monospace(10.),
+                FIELD,
+            );
+        }
+        for selected in [false, true] {
+            for (n, s) in sources
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| (Some(s.id) == self.live_views.source) == selected)
+            {
+                let p = point(plot, s.pan, s.gain);
+                let c = if s.muted { MUTED } else { s.color };
+                let r = if selected { 11. } else { 8. };
+                if selected {
+                    painter.circle_stroke(p, r + 4., (1.5, FIELD));
+                }
+                if s.peak > 0.005 && !s.muted {
+                    painter.circle_stroke(
+                        p,
+                        r + 5. + s.peak.min(1.) * 6.,
+                        (1., c.gamma_multiply(0.65)),
+                    );
+                }
+                painter.circle(p, r, bg, Stroke::new(if selected { 2. } else { 1. }, c));
+                painter.text(
+                    p,
+                    Align2::CENTER_CENTER,
+                    (n + 1).to_string(),
+                    FontId::monospace(9.),
+                    c,
+                );
+            }
+        }
+        if response.clicked() || response.drag_started() {
+            let hit = ui
+                .input(|i| i.pointer.press_origin())
+                .or(response.interact_pointer_pos());
+            if let Some(p) = hit {
+                // A roster-selected dot wins ties when sources have identical positions.
+                if let Some(s) = sources
+                    .iter()
+                    .filter(|s| point(plot, s.pan, s.gain).distance(p) <= 18.)
+                    .min_by(|a, b| {
+                        point(plot, a.pan, a.gain)
+                            .distance_sq(p)
+                            .total_cmp(&point(plot, b.pan, b.gain).distance_sq(p))
+                            .then_with(|| {
+                                (Some(b.id) == self.live_views.source)
+                                    .cmp(&(Some(a.id) == self.live_views.source))
+                            })
+                    })
+                {
+                    self.live_views.source = Some(s.id);
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(
+                            response.id.with("drag"),
+                            (s.id, point(plot, s.pan, s.gain) - p),
+                        )
+                    });
+                } else {
+                    ui.ctx()
+                        .data_mut(|d| d.remove::<(u64, egui::Vec2)>(response.id.with("drag")));
+                }
+            }
+            response.request_focus();
+        }
+        if response.dragged()
+            && let Some(p) = response.interact_pointer_pos()
+            && let Some((id, offset)) = ui
+                .ctx()
+                .data(|d| d.get_temp::<(u64, egui::Vec2)>(response.id.with("drag")))
+        {
+            let (pan, gain) = values(plot, p + offset);
+            self.set_field_mix(id, Some(pan), Some(gain), time);
+            edits.gesture = true;
+        }
+        if response.drag_stopped() {
+            ui.ctx()
+                .data_mut(|d| d.remove::<(u64, egui::Vec2)>(response.id.with("drag")));
+        }
+        if response.has_focus()
+            && let Some(s) = sources
+                .iter()
+                .find(|s| Some(s.id) == self.live_views.source)
+        {
+            let (dx, dy, fine) = ui.input_mut(|i| {
+                let mods = i.modifiers;
+                if mods.command || mods.alt || mods.ctrl {
+                    return (0, 0, false);
+                }
+                let dx = i32::from(i.consume_key(mods, Key::ArrowRight))
+                    - i32::from(i.consume_key(mods, Key::ArrowLeft));
+                let dy = i32::from(i.consume_key(mods, Key::ArrowUp))
+                    - i32::from(i.consume_key(mods, Key::ArrowDown));
+                (dx, dy, mods.shift)
+            });
+            if dx != 0 || dy != 0 {
+                self.set_field_mix(
+                    s.id,
+                    (dx != 0).then(|| s.pan + dx as f32 * if fine { 0.01 } else { 0.05 }),
+                    (dy != 0).then(|| {
+                        mixer::db_to_gain(
+                            mixer::gain_to_db(s.gain) + dy as f32 * if fine { 0.1 } else { 1. },
+                        )
+                    }),
+                    time,
+                );
+                edits.discrete = true;
+            }
+        }
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Group,
+                true,
+                "Stereo field: arrow keys adjust selected source pan and level",
+            )
+        });
+        ui.label(
+            RichText::new("Drag a dot · arrows nudge · Shift for fine steps")
+                .size(11.)
+                .color(MUTED),
+        );
+    }
+
+    fn field_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        sources: &[Source],
+        time: f64,
+        edits: &mut FrameEdits,
+    ) {
+        eyebrow(ui, "SOURCE ROSTER", FIELD);
+        egui::ScrollArea::vertical()
+            .id_salt("field_roster")
+            .max_height(112.)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (i, s) in sources.iter().enumerate() {
+                        if ui
+                            .selectable_label(
+                                Some(s.id) == self.live_views.source,
+                                format!("{:02}  {}", i + 1, s.name),
+                            )
+                            .clicked()
+                        {
+                            self.live_views.source = Some(s.id);
+                        }
+                    }
+                });
+            });
+        if let Some(s) = sources
+            .iter()
+            .find(|s| Some(s.id) == self.live_views.source)
+        {
+            ui.separator();
+            ui.label(RichText::new(&s.name).size(19.).strong());
+            if s.fixed {
+                ui.label("Frozen track · unfreeze to move it");
+            }
+            if s.pan_read || s.level_read {
+                ui.label("Read automation controls the marked axis during playback.");
+            }
+            if self.auto_writes_track(s.id) {
+                ui.label(format!(
+                    "{:?} automation write",
+                    self.effective_auto_mode(s.id)
+                ));
+            }
+            let mut pan = s.pan * 100.;
+            let mut db = mixer::gain_to_db(s.gain);
+            let pan_label = ui.label(if s.pan_read {
+                "Pan · automated"
+            } else {
+                "Stereo pan (%)"
+            });
+            let r = ui
+                .add_enabled(
+                    !s.fixed && !s.pan_read,
+                    egui::Slider::new(&mut pan, -100.0..=100.).step_by(1.),
+                )
+                .labelled_by(pan_label.id);
+            if r.changed() {
+                self.set_field_mix(s.id, Some(pan / 100.), None, time);
+            }
+            track_slider_undo(&r, &mut edits.gesture, &mut edits.discrete);
+            let level_label = ui.label(if s.level_read {
+                "Level · automated"
+            } else {
+                "Output level (dB)"
+            });
+            let r = ui
+                .add_enabled(
+                    !s.fixed && !s.level_read,
+                    egui::Slider::new(&mut db, -60.0..=3.5).step_by(0.1),
+                )
+                .labelled_by(level_label.id);
+            if r.changed() {
+                self.set_field_mix(s.id, None, Some(mixer::db_to_gain(db)), time);
+            }
+            track_slider_undo(&r, &mut edits.gesture, &mut edits.discrete);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button(if s.muted {
+                        "Unmute source"
+                    } else {
+                        "Mute source"
+                    })
+                    .clicked()
+                {
+                    for cmd in crate::track_actions::click_mute(&mut self.project, s.id, false) {
+                        self.send_command(cmd);
+                    }
+                    edits.discrete = true;
+                }
+                if ui
+                    .add_enabled(
+                        self.undo.history.can_undo() && !self.recording.timing_locked(),
+                        egui::Button::new("Undo"),
+                    )
+                    .clicked()
+                {
+                    self.perform_undo(time);
+                }
+                if ui
+                    .add_enabled(
+                        self.undo.history.can_redo() && !self.recording.timing_locked(),
+                        egui::Button::new("Redo"),
+                    )
+                    .clicked()
+                {
+                    self.perform_redo(time);
+                }
+            });
+        }
+    }
+}
+
+fn point(r: Rect, pan: f32, gain: f32) -> Pos2 {
+    pos2(
+        r.left() + r.width() * (pan.clamp(-1., 1.) + 1.) * 0.5,
+        r.bottom() - r.height() * mixer::gain_to_fader(gain),
+    )
+}
+fn values(r: Rect, p: Pos2) -> (f32, f32) {
+    (
+        ((p.x - r.left()) / r.width() * 2. - 1.).clamp(-1., 1.),
+        mixer::fader_to_gain((r.bottom() - p.y) / r.height()),
+    )
+}

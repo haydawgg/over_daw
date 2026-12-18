@@ -31,6 +31,7 @@ mod channel;
 mod chunk;
 mod clip_render;
 mod commands;
+mod cues;
 mod engine;
 mod engine_render;
 mod latency;
@@ -591,6 +592,7 @@ fn midi_slots(mut mask: SlotMask) -> impl Iterator<Item = usize> {
 
 /// Real-time audio engine driving the sequencer, multi-track mixer, effects, and lock-free IPC.
 pub struct AudioEngine {
+    cues: cues::CueState,
     sequencer: Sequencer,
     mixer: TrackMixer,
     sample_rate: u32,

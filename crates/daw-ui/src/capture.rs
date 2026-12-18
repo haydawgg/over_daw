@@ -27,6 +27,8 @@ pub(crate) enum Scenario {
     Demo,
     /// The song starter with named sections.
     Sections,
+    SoundField,
+    CueDesk,
     /// Four bars of the demo inside a sixteen-bar loop.
     Repeat,
     /// The demo with extra tracks and a multi-clip selection.
@@ -90,6 +92,8 @@ impl Capture {
             Ok("empty") => Scenario::Empty,
             Ok("start") => Scenario::Start,
             Ok("sections") => Scenario::Sections,
+            Ok("sound-field") => Scenario::SoundField,
+            Ok("cue-desk") => Scenario::CueDesk,
             Ok("tracks") => Scenario::Tracks,
             Ok("mixer") => Scenario::Mixer,
             Ok("palette") => Scenario::Palette,
@@ -203,14 +207,22 @@ impl DawApp {
             self.layout.show_start = true;
             return;
         }
-        if scenario == Scenario::Sections {
+        if matches!(
+            scenario,
+            Scenario::Sections | Scenario::SoundField | Scenario::CueDesk
+        ) {
             self.request_project_action(ProjectAction::Starter(crate::demo::Starter::Song), 0.0);
             self.timeline.pixels_per_beat = 10.0;
+            match scenario {
+                Scenario::SoundField => self.open_live_view(crate::live_views::View::Field),
+                Scenario::CueDesk => self.open_live_view(crate::live_views::View::Desk),
+                _ => {}
+            }
             return;
         }
         self.request_project_action(ProjectAction::Demo, 0.0);
         match scenario {
-            Scenario::Sections => unreachable!(),
+            Scenario::Sections | Scenario::SoundField | Scenario::CueDesk => unreachable!(),
             Scenario::Repeat => {
                 self.project.transport.loop_region.end_tick *= 4;
                 self.timeline.pixels_per_beat = 11.0;

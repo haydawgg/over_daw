@@ -136,6 +136,8 @@ impl DawApp {
                         let inspector_open = *self.inspector_open_mut(compact);
                         self.command_toggle(ui, Id::Inspector, inspector_open, ui_time);
                         self.command_item(ui,Id::Studio,ui_time);
+                        self.command_item(ui,Id::SoundField,ui_time);
+                        self.command_item(ui,Id::CueDesk,ui_time);
                         self.command_toggle(ui, Id::Overview, self.transport.show_overview, ui_time);
                         self.command_toggle(ui, Id::ClockTime, self.transport.show_clock, ui_time);
                         self.command_toggle(ui, Id::SampleBrowser, self.samples.open, ui_time);

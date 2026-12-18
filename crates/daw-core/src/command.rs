@@ -519,6 +519,15 @@ pub enum Command {
         tick: u64,
         generation: u64,
     },
+    /// One-shot section launch, quantized against the audio thread's current bar.
+    QueueSection {
+        token: u64,
+        start: u64,
+        end: u64,
+    },
+    CancelSection,
+    /// A temporary performance loop; never mutates the saved project loop.
+    HoldSection(Option<(u64, u64)>),
     /// Enable the playback metronome click and set its linear level (`0.0..=1.0`).
     SetMetronome {
         enabled: bool,
@@ -703,6 +712,11 @@ pub struct TrackPeakSnapshot {
 /// Snapshot of real-time engine telemetry read by the UI thread.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TelemetrySnapshot {
+    /// Last section request retired (cancelled/rejected or performed); zero means none.
+    pub cue_retired: u64,
+    /// Last section request actually launched by the engine.
+    pub cue_launched: u64,
+    pub cue_held: bool,
     /// Monotonic count of audio sample frames rendered by the engine.
     pub sample_position: u64,
     /// Current song/loop cursor in sample frames.
@@ -829,6 +843,9 @@ impl Default for CallbackHistory {
 /// reads the latest snapshot and atomically resets peaks with `swap(0)`.
 #[derive(Debug)]
 pub struct SharedTelemetry {
+    cue_retired: AtomicU64,
+    cue_launched: AtomicU64,
+    cue_held: AtomicBool,
     callbacks: CallbackHistory,
     monitor_peak: AtomicU32,
     /// Callback entry time of the most recent audition start.
@@ -903,6 +920,9 @@ impl SharedTelemetry {
     #[must_use]
     pub fn new(sample_rate: u32, bpm: f64, loop_enabled: bool) -> Self {
         Self {
+            cue_retired: AtomicU64::new(0),
+            cue_launched: AtomicU64::new(0),
+            cue_held: AtomicBool::new(false),
             callbacks: CallbackHistory::default(),
             monitor_peak: AtomicU32::new(0),
             preview_started_ns: AtomicU64::new(0),
@@ -1026,6 +1046,11 @@ impl SharedTelemetry {
         self.active_voices.store(active_voices, Ordering::Relaxed);
         self.applied_seek_generation
             .store(applied_seek_generation, Ordering::Relaxed);
+        self.cue_retired
+            .store(extras.cue_retired, Ordering::Relaxed);
+        self.cue_launched
+            .store(extras.cue_launched, Ordering::Relaxed);
+        self.cue_held.store(extras.cue_held, Ordering::Relaxed);
         self.loop_wraps.store(extras.loop_wraps, Ordering::Relaxed);
         self.output_latency_frames
             .store(extras.output_latency_frames, Ordering::Relaxed);
@@ -1269,6 +1294,9 @@ impl SharedTelemetry {
                 continue;
             }
             let snapshot = TelemetrySnapshot {
+                cue_retired: self.cue_retired.load(Ordering::Relaxed),
+                cue_launched: self.cue_launched.load(Ordering::Relaxed),
+                cue_held: self.cue_held.load(Ordering::Relaxed),
                 sample_position: self.sample_position.load(Ordering::Relaxed),
                 playhead_sample: self.playhead_sample.load(Ordering::Relaxed),
                 playhead_tick: self.playhead_tick.load(Ordering::Relaxed),
@@ -1319,6 +1347,11 @@ pub type TrackSendTable = [(u64, f32, bool); crate::model::MAX_RETURNS];
 /// Per-block values published with [`SharedTelemetry::publish`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TelemetryBlockExtras {
+    /// Last section request retired (cancelled/rejected or performed); zero means none.
+    pub cue_retired: u64,
+    /// Last section request actually launched by the engine.
+    pub cue_launched: u64,
+    pub cue_held: bool,
     /// See [`TelemetrySnapshot::output_latency_frames`].
     pub output_latency_frames: u32,
     /// Cumulative completed playback loops on this engine, never inferred from cursor jumps.
@@ -1638,6 +1671,9 @@ mod tests {
             &t_peaks_2,
             (0, 0, 0),
             TelemetryBlockExtras {
+                cue_retired: 4,
+                cue_launched: 3,
+                cue_held: true,
                 loop_wraps: 17,
                 output_latency_frames: 64,
                 latency_capped: true,
