@@ -13,6 +13,7 @@ into MIDI.
 | `daw-engine` | The real-time audio graph, sequencer, synth, effects, audio file decoding, export, MIDI input and output, audio devices, and CLAP hosting. |
 | `daw-plugins` | The built-in instruments and effects, listed in [plugins/README.md](plugins/README.md). |
 | `daw-transcribe` | Audio to MIDI: stem separation, transcription and import. See [AUDIO_TO_MIDI.md](AUDIO_TO_MIDI.md). |
+| `daw-mcp` | Live Co-Producer tools, musical notation, offline analysis and the local MCP bridge. |
 | `daw-ui` | The egui desktop application. |
 | `overdaw-clap` | Packages the built-in plug-ins as `OverDAW.clap` for other hosts. |
 
@@ -46,6 +47,26 @@ Optional features, passed to `daw-ui`:
   `cuda`, `directml`, `coreml`, `rocm` and `migraphx` add GPU providers.
 - `youtube`: import audio from a YouTube or other video URL through `yt-dlp`
   and `ffmpeg`. Off by default; check the site's terms before downloading.
+
+## Live Co-Producer
+
+Open **View → Co-Producer MCP** and choose **Enable Server**. The server
+starts disabled on a fresh install. Use **Copy stdio MCP config** to connect
+a local MCP client, or copy the loopback HTTP URL and bearer token. Keep the
+token private. The stdio bridge connects to the most recently published window
+on its first live request. Reconnect and inspect the project again after
+switching windows or opening another project.
+
+Start with **Read-Only Lock** to inspect the arrangement and meters. OverDAW
+remembers the lock across restarts. Unlock to edit, control playback or bounce.
+A batch is one undo step. Updating a drum grid preserves manual MIDI by
+default. Explicitly passing `replace_modified_midi: true` discards that clip's
+manual edits, controllers and takes.
+
+Bounces use a separate worker. Supply a new `.wav` path or keep the unique
+temporary file returned in `wav_path`. Existing files cannot be replaced.
+Check `stem_failures` for tracks that could not be measured. If a request
+times out after starting, inspect the project before retrying.
 
 ## Start a new song from an existing setup
 

@@ -4378,3 +4378,39 @@ fn phrase_keeps_controller_lead_in_after_gap() {
     b.push(on, None, 16_000_000_000, None);
     assert_eq!(b.phrase(3840).len(), 3, "a held key spans the gap");
 }
+
+#[test]
+fn coproducer_transport_cannot_interrupt_a_take_or_bypass_read_only() {
+    use daw_mcp::tools::{LiveHostBackend, TransportCommand::*};
+    let (mut app, id) = midi_test_app();
+    let _engine = crate::edit::tests::attach_engine(&mut app);
+    for recording in [true, false] {
+        app.recording.session = recording.then(|| midi_recording_session(id));
+        app.coproducer.read_only = !recording;
+        let before = app.project.clone();
+        let click = app.metronome.enabled;
+        for cmd in [
+            Play,
+            Pause,
+            TogglePlay,
+            Stop,
+            SeekTick(720),
+            SetLoopEnabled(true),
+            SetMetronome {
+                enabled: Some(!click),
+                gain: Some(0.5),
+            },
+        ] {
+            let mut host = crate::coproducer::DawAppMcpAdapter {
+                app: &mut app,
+                ui_time: 1.,
+            };
+            let err = host.run_transport(cmd).unwrap_err();
+            assert!(err.contains(if recording { "recording" } else { "Read-Only" }));
+            assert_eq!(app.recording.session.is_some(), recording);
+            assert_eq!(app.metronome.enabled, click);
+            assert_eq!(app.project, before);
+            assert_eq!(app.undo.history.undo_len(), 0);
+        }
+    }
+}

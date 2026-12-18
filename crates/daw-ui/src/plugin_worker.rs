@@ -155,6 +155,26 @@ fn child(
     if let Some(progress) = progress {
         command.arg(progress);
     }
+    supervise_worker(
+        command,
+        progress,
+        timeout,
+        idle_timeout,
+        progress_out,
+        cancel,
+        cancel_file,
+    )
+}
+
+fn supervise_worker(
+    mut command: Command,
+    progress: Option<&Path>,
+    timeout: Option<Duration>,
+    idle_timeout: Option<Duration>,
+    progress_out: Option<(&AtomicU64, &AtomicU64)>,
+    cancel: Option<&AtomicBool>,
+    cancel_file: Option<&Path>,
+) -> io::Result<()> {
     configure_worker_group(&mut command);
     let mut process = command.spawn()?;
     let deadline = timeout.map(|timeout| Instant::now() + timeout);
@@ -230,10 +250,50 @@ fn child(
     }
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) struct McpBounce {
+    pub project: Project,
+    pub origin: Option<PathBuf>,
+    pub args: serde_json::Map<String, serde_json::Value>,
+}
+
+// Supervise the entire job (including every stem). A native plug-in can hang
+// in setup or processing before the render loop can observe cancellation.
+const MCP_WORKER_TIMEOUT: Duration = Duration::from_secs(55);
+
+pub(crate) fn mcp_bounce(job: McpBounce) -> Result<serde_json::Value, String> {
+    let workspace =
+        daw_mcp::analysis::bounce_workspace(&job.project, job.origin.as_deref(), &job.args)?;
+    fn run(job: McpBounce, workspace: &Path) -> io::Result<Result<serde_json::Value, String>> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("bounce.json");
+        let output = dir.path().join("result.json");
+        serde_json::to_writer(fs::File::create(&input)?, &job)?;
+        drop(job);
+        child(
+            "--mcp-bounce",
+            &input,
+            &output,
+            Some(workspace),
+            Some(MCP_WORKER_TIMEOUT),
+            None,
+            None,
+            None,
+            None,
+        )?;
+        Ok(serde_json::from_reader(fs::File::open(output)?)?)
+    }
+    run(job, workspace.path()).map_err(|err| format!("Offline bounce worker failed: {err}"))?
+}
+
 pub fn run_requested() -> Option<io::Result<()>> {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next()?;
-    if mode != "--scan-clap" && mode != "--render-wav" && mode != "--probe-clap" {
+    if mode != "--scan-clap"
+        && mode != "--render-wav"
+        && mode != "--probe-clap"
+        && mode != "--mcp-bounce"
+    {
         return None;
     }
     Some((|| {
@@ -249,6 +309,21 @@ pub fn run_requested() -> Option<io::Result<()>> {
             let plugins = daw_engine::clap_host::scan_clap_plugins_in_checked(&[input])
                 .map_err(|err| io::Error::other(err.to_string()))?;
             serde_json::to_vec(&plugins)?
+        } else if mode == "--mcp-bounce" {
+            // The worker must also stop if the desktop exits during a hung plug-in call.
+            std::thread::spawn(|| {
+                std::thread::sleep(MCP_WORKER_TIMEOUT + Duration::from_secs(5));
+                std::process::exit(3);
+            });
+            let job: McpBounce = serde_json::from_reader(fs::File::open(input)?)?;
+            let workspace =
+                progress_path.ok_or_else(|| io::Error::other("Missing bounce directory"))?;
+            serde_json::to_vec(&daw_mcp::analysis::bounce_in_worker(
+                &job.project,
+                job.origin.as_deref(),
+                &job.args,
+                &workspace,
+            ))?
         } else if mode == "--probe-clap" {
             // Hard stop: a hung plug-in must never outlive the check, even
             // when the app that started it has already quit (the parent's
@@ -1106,6 +1181,33 @@ pub fn scan() -> Vec<DiscoveredClapPlugin> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_worker_exit_and_stall_are_contained() {
+        // Run the fixture only in a spawned copy of this test executable.
+        const FIXTURE: &str = "OVERDAW_TEST_MCP_WORKER";
+        match std::env::var(FIXTURE).as_deref() {
+            Ok("exit") => std::process::exit(17),
+            Ok("stall") => std::thread::sleep(Duration::from_secs(30)),
+            _ => {}
+        }
+        for (mode, timeout, kind) in [
+            ("exit", Duration::from_secs(10), io::ErrorKind::Other),
+            ("stall", Duration::from_millis(250), io::ErrorKind::TimedOut),
+        ] {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "plugin_worker::tests::mcp_worker_exit_and_stall_are_contained",
+                ])
+                .env(FIXTURE, mode)
+                .stdout(std::process::Stdio::null());
+            let err =
+                supervise_worker(command, None, Some(timeout), None, None, None, None).unwrap_err();
+            assert_eq!(err.kind(), kind, "{err}");
+        }
+    }
 
     #[test]
     fn watchdog_times_out_when_no_heartbeat_ever_arrives() {

@@ -1,0 +1,975 @@
+//! Loopback Streamable HTTP server for live OverDAW hosting and `--mcp-stdio`
+//! client bridge for standard CLI MCP hosts.
+
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+
+use crate::protocol::{JsonRpcRequest, JsonRpcResponse, handle_stateless};
+use crate::{
+    DiscoveryInfo, default_discovery_path, generate_session_token, read_discovery_file,
+    remove_discovery_file_if_matches, write_discovery_file,
+};
+
+const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const DISPATCH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Live MCP request forwarded from the HTTP worker to the UI main loop.
+pub struct LiveRpcEnvelope {
+    pub request: JsonRpcRequest,
+    pub reply_tx: mpsc::Sender<Option<JsonRpcResponse>>,
+    deadline: Instant,
+    claimed: Arc<AtomicBool>,
+    server_stopped: Arc<AtomicBool>,
+}
+
+impl LiveRpcEnvelope {
+    /// Cheap check before scheduling slow preparation. Only try_start grants
+    /// permission to actually execute the request.
+    #[must_use]
+    pub fn is_pending(&self) -> bool {
+        !self.server_stopped.load(Ordering::Acquire)
+            && Instant::now() < self.deadline
+            && !self.claimed.load(Ordering::Acquire)
+    }
+
+    /// Call once immediately before execution, or after side-effect-free worker
+    /// preparation just before committing. Drop the envelope if this returns false.
+    #[must_use]
+    pub fn try_start(&self) -> bool {
+        self.is_pending() && !self.claimed.swap(true, Ordering::AcqRel)
+    }
+}
+
+/// Running loopback Streamable HTTP MCP server owned by the desktop app.
+pub struct LiveHttpServer {
+    addr: SocketAddr,
+    token: String,
+    discovery_path: Option<PathBuf>,
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl LiveHttpServer {
+    /// Starts the loopback MCP server on `127.0.0.1:0` (or `requested_port`), publishing
+    /// a bearer-authenticated discovery file when `discovery_path` is `Some`.
+    pub fn start(
+        requested_port: Option<u16>,
+        discovery_path: Option<PathBuf>,
+        rpc_tx: mpsc::Sender<LiveRpcEnvelope>,
+        wake_ui: Arc<dyn Fn() + Send + Sync>,
+    ) -> io::Result<Self> {
+        let bind_addr = SocketAddr::from(([127, 0, 0, 1], requested_port.unwrap_or(0)));
+        let listener = TcpListener::bind(bind_addr)?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        let token = generate_session_token()?;
+
+        if let Some(path) = &discovery_path {
+            let started_epoch_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            write_discovery_file(
+                path,
+                &DiscoveryInfo {
+                    pid: std::process::id(),
+                    port: addr.port(),
+                    token: token.clone(),
+                    started_epoch_secs,
+                },
+            )?;
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let auth_token = token.clone();
+        let join = thread::Builder::new()
+            .name("overdaw-mcp-http".to_owned())
+            .spawn(move || {
+                accept_loop(listener, stop_flag, auth_token, rpc_tx, wake_ui);
+            })?;
+
+        Ok(Self {
+            addr,
+            token,
+            discovery_path,
+            stop,
+            join: Some(join),
+        })
+    }
+
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.addr.port()
+    }
+
+    #[must_use]
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/mcp", self.addr.port())
+    }
+
+    #[must_use]
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+}
+
+impl Drop for LiveHttpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(path) = &self.discovery_path {
+            let _ = remove_discovery_file_if_matches(path, std::process::id(), &self.token);
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn accept_loop(
+    listener: TcpListener,
+    stop: Arc<AtomicBool>,
+    token: String,
+    rpc_tx: mpsc::Sender<LiveRpcEnvelope>,
+    wake_ui: Arc<dyn Fn() + Send + Sync>,
+) {
+    while !stop.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _peer)) => {
+                let token = token.clone();
+                let rpc_tx = rpc_tx.clone();
+                let wake_ui = Arc::clone(&wake_ui);
+                let stop = Arc::clone(&stop);
+                let _ = thread::spawn(move || {
+                    let _ = handle_http_connection(
+                        stream,
+                        &token,
+                        &rpc_tx,
+                        &*wake_ui,
+                        stop,
+                        DISPATCH_TIMEOUT,
+                    );
+                });
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    host: Option<String>,
+    auth: Option<String>,
+    body: Vec<u8>,
+}
+
+fn handle_http_connection(
+    mut stream: TcpStream,
+    expected_token: &str,
+    rpc_tx: &mpsc::Sender<LiveRpcEnvelope>,
+    wake_ui: &(dyn Fn() + Send + Sync),
+    server_stopped: Arc<AtomicBool>,
+    dispatch_timeout: Duration,
+) -> io::Result<()> {
+    // macOS can inherit the listener's nonblocking mode on accept. Each
+    // connection has its own worker and must wait for the next request chunk.
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(HTTP_IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(HTTP_IO_TIMEOUT))?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let Some(req) = read_http_request(&mut reader)? else {
+        return Ok(());
+    };
+
+    if !is_loopback_host(req.host.as_deref()) {
+        return write_http_response(
+            &mut stream,
+            403,
+            "Forbidden",
+            "application/json",
+            br#"{"error":"non-local Host header rejected"}"#,
+        );
+    }
+
+    let provided_token = req
+        .auth
+        .as_deref()
+        .and_then(|h| {
+            h.strip_prefix("Bearer ")
+                .or_else(|| h.strip_prefix("bearer "))
+        })
+        .map(str::trim);
+    if server_stopped.load(Ordering::Acquire) || provided_token != Some(expected_token) {
+        return write_http_response(
+            &mut stream,
+            401,
+            "Unauthorized",
+            "application/json",
+            br#"{"error":"missing or invalid bearer token"}"#,
+        );
+    }
+
+    let path_only = req.path.split('?').next().unwrap_or(&req.path);
+    if path_only == "/health" && req.method == "GET" {
+        return write_http_response(
+            &mut stream,
+            200,
+            "OK",
+            "application/json",
+            br#"{"ok":true}"#,
+        );
+    }
+    if path_only != "/mcp" {
+        return write_http_response(
+            &mut stream,
+            404,
+            "Not Found",
+            "application/json",
+            br#"{"error":"not found"}"#,
+        );
+    }
+
+    match req.method.as_str() {
+        "GET" => write_http_response(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            "application/json",
+            br#"{"error":"GET SSE stream not offered; use POST /mcp"}"#,
+        ),
+        "DELETE" => write_http_response(&mut stream, 200, "OK", "application/json", br#"{}"#),
+        "POST" => {
+            let rpc: JsonRpcRequest = match serde_json::from_slice(&req.body) {
+                Ok(rpc) => rpc,
+                Err(err) => {
+                    let resp =
+                        JsonRpcResponse::err(Value::Null, -32700, format!("parse error: {err}"));
+                    let bytes = serde_json::to_vec(&resp).unwrap_or_default();
+                    return write_http_response(&mut stream, 200, "OK", "application/json", &bytes);
+                }
+            };
+            let rpc = match handle_stateless(rpc) {
+                Ok(None) => {
+                    return write_http_response(
+                        &mut stream,
+                        202,
+                        "Accepted",
+                        "application/json",
+                        b"",
+                    );
+                }
+                Ok(Some(resp)) => {
+                    let bytes = serde_json::to_vec(&resp).unwrap_or_default();
+                    return write_http_response(&mut stream, 200, "OK", "application/json", &bytes);
+                }
+                Err(rpc) => rpc,
+            };
+
+            let req_id = rpc.id.clone().unwrap_or(Value::Null);
+            let (reply_tx, reply_rx) = mpsc::channel();
+            let deadline = Instant::now() + dispatch_timeout;
+            let claimed = Arc::new(AtomicBool::new(false));
+            if rpc_tx
+                .send(LiveRpcEnvelope {
+                    request: rpc,
+                    reply_tx,
+                    deadline,
+                    claimed: Arc::clone(&claimed),
+                    server_stopped,
+                })
+                .is_err()
+            {
+                let resp = JsonRpcResponse::err(req_id, -32603, "OverDAW live UI loop unavailable");
+                let bytes = serde_json::to_vec(&resp).unwrap_or_default();
+                return write_http_response(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    "application/json",
+                    &bytes,
+                );
+            }
+            wake_ui();
+            match reply_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Some(resp)) => {
+                    let bytes = serde_json::to_vec(&resp).unwrap_or_default();
+                    write_http_response(&mut stream, 200, "OK", "application/json", &bytes)
+                }
+                Ok(None) => {
+                    write_http_response(&mut stream, 202, "Accepted", "application/json", b"")
+                }
+                Err(err) => {
+                    // Exactly one of cancellation and try_start can claim the request.
+                    // A started edit may finish even if its reply never arrives.
+                    let (status, reason, code, message) = if claimed.swap(true, Ordering::AcqRel) {
+                        (
+                            200,
+                            "OK",
+                            -32003,
+                            "OverDAW request already started and may still be in progress. \
+                             Outcome unknown. Check the project before retrying.",
+                        )
+                    } else if err == mpsc::RecvTimeoutError::Timeout || Instant::now() >= deadline {
+                        (
+                            504,
+                            "Gateway Timeout",
+                            -32002,
+                            "OverDAW request timed out and was cancelled before execution.",
+                        )
+                    } else {
+                        (
+                            503,
+                            "Service Unavailable",
+                            -32603,
+                            "OverDAW live UI loop unavailable. Request cancelled before execution.",
+                        )
+                    };
+                    let resp = JsonRpcResponse::err(req_id, code, message);
+                    let bytes = serde_json::to_vec(&resp).unwrap_or_default();
+                    write_http_response(&mut stream, status, reason, "application/json", &bytes)
+                }
+            }
+        }
+        _ => write_http_response(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            "application/json",
+            br#"{"error":"method not allowed"}"#,
+        ),
+    }
+}
+
+fn is_loopback_host(host: Option<&str>) -> bool {
+    let Some(host) = host.map(str::trim) else {
+        return true;
+    };
+    let hostname = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host.split(':').next().unwrap_or("")
+    };
+    hostname.eq_ignore_ascii_case("localhost") || hostname == "127.0.0.1" || hostname == "::1"
+}
+
+fn read_http_request(reader: &mut BufReader<TcpStream>) -> io::Result<Option<HttpRequest>> {
+    let mut request_line = String::new();
+    let n = reader.read_line(&mut request_line)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_ascii_uppercase();
+    let path = parts.next().unwrap_or("/").to_owned();
+
+    let mut header_bytes = request_line.len();
+    let mut content_length = 0_usize;
+    let mut chunked = false;
+    let mut host = None;
+    let mut auth = None;
+    loop {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line)?;
+        if read == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        header_bytes += read;
+        if header_bytes > MAX_HTTP_HEADER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP headers too large",
+            ));
+        }
+        if let Some((name, val)) = line.split_once(':') {
+            let name = name.trim();
+            let val = val.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = val.parse().unwrap_or(0);
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                chunked = val.to_ascii_lowercase().contains("chunked");
+            } else if name.eq_ignore_ascii_case("host") {
+                host = Some(val.to_owned());
+            } else if name.eq_ignore_ascii_case("authorization") {
+                auth = Some(val.to_owned());
+            }
+        }
+    }
+    let body = if chunked {
+        read_chunked_body(reader)?
+    } else {
+        if content_length > MAX_HTTP_BODY_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP body too large",
+            ));
+        }
+        let mut body = vec![0_u8; content_length];
+        if content_length > 0 {
+            reader.read_exact(&mut body)?;
+        }
+        body
+    };
+    Ok(Some(HttpRequest {
+        method,
+        path,
+        host,
+        auth,
+        body,
+    }))
+}
+
+fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        if reader.read_line(&mut size_line)? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF in chunked body",
+            ));
+        }
+        let hex = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(hex, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
+        if size == 0 {
+            loop {
+                let mut trailer = String::new();
+                let n = reader.read_line(&mut trailer)?;
+                if n == 0 || trailer == "\r\n" || trailer == "\n" {
+                    break;
+                }
+            }
+            break;
+        }
+        if out.len().saturating_add(size) > MAX_HTTP_BODY_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chunked HTTP body too large",
+            ));
+        }
+        let prev = out.len();
+        out.resize(prev + size, 0);
+        reader.read_exact(&mut out[prev..])?;
+        let mut crlf = [0_u8; 2];
+        reader.read_exact(&mut crlf)?;
+        if &crlf != b"\r\n" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing CRLF after chunk payload",
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+) -> io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+/// Runs the stdio JSON-RPC MCP bridge, pinning the GUI on the first live request.
+pub fn run_stdio_bridge(discovery_path: Option<&Path>) -> io::Result<()> {
+    let owned_default;
+    let discovery_path = match discovery_path {
+        Some(p) => Some(p),
+        None => {
+            owned_default = default_discovery_path();
+            owned_default.as_deref()
+        }
+    };
+
+    serve_stdio(discovery_path, io::stdin().lock(), io::stdout().lock())
+}
+
+fn serve_stdio(
+    discovery_path: Option<&Path>,
+    mut reader: impl BufRead,
+    mut writer: impl Write,
+) -> io::Result<()> {
+    let mut target = StdioTarget::Unbound;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
+            Ok(req) => req,
+            Err(err) => {
+                let resp = JsonRpcResponse::err(Value::Null, -32700, format!("parse error: {err}"));
+                serde_json::to_writer(&mut writer, &resp)?;
+                writer.write_all(b"\n")?;
+                writer.flush()?;
+                continue;
+            }
+        };
+        let rpc = match handle_stateless(req) {
+            Ok(None) => continue,
+            Ok(Some(resp)) => {
+                serde_json::to_writer(&mut writer, &resp)?;
+                writer.write_all(b"\n")?;
+                writer.flush()?;
+                continue;
+            }
+            Err(rpc) => rpc,
+        };
+
+        let resp = forward_to_live_gui(&mut target, discovery_path, trimmed, rpc);
+        serde_json::to_writer(&mut writer, &resp)?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+    }
+    Ok(())
+}
+
+enum StdioTarget {
+    Unbound,
+    Pinned(DiscoveryInfo),
+    Changed,
+}
+
+impl StdioTarget {
+    fn resolve(&mut self, path: &Path) -> Result<DiscoveryInfo, &'static str> {
+        match (&*self, read_discovery_file(path)) {
+            (Self::Unbound, Ok(info)) => {
+                *self = Self::Pinned(info.clone());
+                Ok(info)
+            }
+            (Self::Unbound, Err(_)) => Err(
+                "OverDAW desktop window is not running (or Co-Producer MCP is disabled). \
+                 Open OverDAW and turn on Co-Producer in the top bar.",
+            ),
+            (Self::Pinned(pinned), Ok(info)) if *pinned == info => Ok(info),
+            _ => {
+                // A window or project switch invalidates this whole stdio session.
+                *self = Self::Changed;
+                Err("The OverDAW window or project changed or disconnected. \
+                     Reconnect the MCP bridge and inspect the project before continuing.")
+            }
+        }
+    }
+}
+
+fn forward_to_live_gui(
+    target: &mut StdioTarget,
+    discovery_path: Option<&Path>,
+    raw_json: &str,
+    rpc: JsonRpcRequest,
+) -> JsonRpcResponse {
+    let id = rpc.id.unwrap_or(Value::Null);
+    let method = rpc.method.as_str();
+    let Some(path) = discovery_path else {
+        return tool_or_rpc_error(
+            id,
+            method,
+            "Could not locate OverDAW data directory for live-mcp.json.",
+        );
+    };
+    let info = match target.resolve(path) {
+        Ok(info) => info,
+        Err(message) => return tool_or_rpc_error(id, method, message),
+    };
+    match post_mcp_http(info.port, &info.token, raw_json.as_bytes()) {
+        Ok((status, body)) if (200..300).contains(&status) => {
+            match serde_json::from_slice::<JsonRpcResponse>(&body) {
+                Ok(resp) => resp,
+                Err(err) => tool_or_rpc_error(
+                    id,
+                    method,
+                    format!("Invalid JSON response from OverDAW ({status}): {err}"),
+                ),
+            }
+        }
+        Ok((status, body)) => {
+            let msg = String::from_utf8_lossy(&body);
+            tool_or_rpc_error(
+                id,
+                method,
+                format!("OverDAW live MCP returned HTTP {status}: {msg}"),
+            )
+        }
+        Err(err) => tool_or_rpc_error(
+            id,
+            method,
+            format!(
+                "Could not connect to running OverDAW live MCP on port {} ({err}). \
+                 Check that OverDAW is open and Co-Producer is enabled.",
+                info.port
+            ),
+        ),
+    }
+}
+
+fn tool_or_rpc_error(id: Value, method: &str, msg: impl Into<String>) -> JsonRpcResponse {
+    let msg = msg.into();
+    if method == "tools/call" {
+        JsonRpcResponse::ok(
+            id,
+            json!({
+                "content": [{ "type": "text", "text": msg }],
+                "isError": true,
+            }),
+        )
+    } else {
+        JsonRpcResponse::err(id, -32001, msg)
+    }
+}
+
+/// Sends a single JSON-RPC POST over loopback TCP to `127.0.0.1:port/mcp`.
+pub fn post_mcp_http(port: u16, token: &str, body: &[u8]) -> io::Result<(u16, Vec<u8>)> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+    stream.set_read_timeout(Some(DISPATCH_TIMEOUT + Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(HTTP_IO_TIMEOUT))?;
+
+    let req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(req.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()?;
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP response"))?;
+    let header_str = String::from_utf8_lossy(&raw[..sep]);
+    let status = header_str
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP status code"))?;
+    Ok((status, raw[sep + 4..].to_vec()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::handle_request;
+    use crate::tools::tests::TestHost;
+    use std::sync::Mutex;
+
+    const CREATE_TRACK: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_track","arguments":{"name":"New track","plugin":"drums"}}}"#;
+
+    #[test]
+    fn stdio_refuses_to_edit_a_second_window_until_reconnected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live-mcp.json");
+        let (tx, rx) = mpsc::channel();
+        let first = LiveHttpServer::start(None, Some(path.clone()), tx, Arc::new(|| {})).unwrap();
+        let (tx, second_rx) = mpsc::channel();
+        let second_path = path.clone();
+        let ui = thread::spawn(move || {
+            let env = rx.recv_timeout(HTTP_IO_TIMEOUT).unwrap();
+            assert!(env.try_start());
+            let resp = handle_request(&mut TestHost::default(), env.request);
+            // Publish window B before the bridge can send its next request.
+            let second =
+                LiveHttpServer::start(None, Some(second_path), tx, Arc::new(|| {})).unwrap();
+            env.reply_tx.send(resp).unwrap();
+            (second, rx)
+        });
+        let overview = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_session_overview","arguments":{}}}"#;
+        let input = format!("{overview}\n{CREATE_TRACK}\n");
+        let mut output = Vec::new();
+        serve_stdio(Some(&path), input.as_bytes(), &mut output).unwrap();
+        let (second, first_rx) = ui.join().unwrap();
+        let responses: Vec<Value> = serde_json::Deserializer::from_slice(&output)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(responses[0]["result"]["isError"], false);
+        assert_eq!(responses[1]["result"]["isError"], true);
+        assert!(
+            responses[1]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Reconnect")
+        );
+        assert!(first_rx.try_recv().is_err());
+        assert!(second_rx.try_recv().is_err());
+        assert_ne!(first.port(), second.port());
+        assert_eq!(
+            StdioTarget::Unbound.resolve(&path).unwrap().port,
+            second.port()
+        );
+    }
+
+    #[test]
+    fn restart_rotates_credentials_and_invalidates_pinned_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live-mcp.json");
+        let (tx, _rx) = mpsc::channel();
+        let start = || {
+            LiveHttpServer::start(None, Some(path.clone()), tx.clone(), Arc::new(|| {})).unwrap()
+        };
+        let server = start();
+        let mut target = StdioTarget::Unbound;
+        let old = target.resolve(&path).unwrap();
+        assert_eq!(target.resolve(&path).unwrap(), old);
+        drop(server);
+        let restarted = start();
+        assert_ne!(restarted.token(), old.token);
+        let ping = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        assert_eq!(
+            post_mcp_http(restarted.port(), &old.token, ping).unwrap().0,
+            401
+        );
+        assert_eq!(
+            post_mcp_http(restarted.port(), restarted.token(), ping)
+                .unwrap()
+                .0,
+            200
+        );
+        // Even with port and PID reuse the new token must force reconnection.
+        let mut rotated = old.clone();
+        rotated.token = restarted.token().to_owned();
+        write_discovery_file(&path, &rotated).unwrap();
+        assert!(target.resolve(&path).is_err());
+        write_discovery_file(&path, &old).unwrap();
+        assert!(target.resolve(&path).is_err());
+    }
+
+    // Use the production HTTP handler with a short deadline to exercise queue races.
+    fn post_edit(tx: mpsc::Sender<LiveRpcEnvelope>, timeout: Duration) -> (u16, JsonRpcResponse) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let worker = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_http_connection(
+                stream,
+                "test",
+                &tx,
+                &|| {},
+                Arc::new(AtomicBool::new(false)),
+                timeout,
+            )
+            .unwrap();
+        });
+        let (status, body) = post_mcp_http(port, "test", CREATE_TRACK.as_bytes()).unwrap();
+        worker.join().unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[test]
+    fn late_poll_skips_expired_edit_and_retry_executes_once() {
+        let (tx, rx) = mpsc::channel();
+        let (status, response) = post_edit(tx.clone(), Duration::ZERO);
+        assert_eq!(status, 504);
+        let error = response.error.unwrap();
+        assert_eq!(error.code, -32002);
+        assert!(error.message.contains("cancelled"));
+        let retry = thread::spawn(move || post_edit(tx, HTTP_IO_TIMEOUT));
+        let mut host = TestHost::default();
+        let before = host.project.tracks.len();
+        let expired = rx.recv_timeout(HTTP_IO_TIMEOUT).unwrap();
+        assert!(expired.claimed.load(Ordering::Acquire));
+        assert!(!expired.try_start());
+        let env = rx.recv_timeout(HTTP_IO_TIMEOUT).unwrap();
+        assert!(env.try_start());
+        assert!(!env.try_start());
+        env.reply_tx
+            .send(handle_request(&mut host, env.request))
+            .unwrap();
+        let (status, response) = retry.join().unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(response.result.unwrap()["isError"], false);
+        assert_eq!(host.project.tracks.len(), before + 1);
+    }
+
+    #[test]
+    fn timeout_after_start_reports_unknown_outcome() {
+        let (tx, rx) = mpsc::channel();
+        let client = thread::spawn(move || post_edit(tx, Duration::from_secs(1)));
+        let env = rx.recv_timeout(HTTP_IO_TIMEOUT).unwrap();
+        assert!(env.try_start());
+        let (status, response) = client.join().unwrap();
+        assert_eq!(status, 200);
+        let error = response.error.unwrap();
+        assert_eq!(error.code, -32003);
+        assert!(error.message.contains("in progress"));
+        assert!(env.reply_tx.send(None).is_err());
+    }
+
+    #[test]
+    fn deferred_commit_cannot_start_after_server_shutdown() {
+        let (tx, rx) = mpsc::channel();
+        let server = LiveHttpServer::start(None, None, tx, Arc::new(|| {})).unwrap();
+        let port = server.port();
+        let token = server.token().to_owned();
+        let client =
+            thread::spawn(move || post_mcp_http(port, &token, CREATE_TRACK.as_bytes()).unwrap());
+        let env = rx.recv_timeout(HTTP_IO_TIMEOUT).unwrap();
+        drop(server);
+        assert!(!env.try_start());
+        drop(env);
+        assert_eq!(client.join().unwrap().0, 503);
+    }
+
+    #[test]
+    fn live_http_server_authenticates_and_forwards_mcp_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let disc = dir.path().join("live-mcp.json");
+        let (tx, rx) = mpsc::channel::<LiveRpcEnvelope>();
+        let host = Arc::new(Mutex::new(TestHost::default()));
+        let host_worker = Arc::clone(&host);
+
+        let ui_thread = thread::spawn(move || {
+            while let Ok(env) = rx.recv() {
+                if !env.try_start() {
+                    continue;
+                }
+                let mut h = host_worker.lock().unwrap();
+                let resp = handle_request(&mut *h, env.request);
+                let _ = env.reply_tx.send(resp);
+            }
+        });
+
+        let server = LiveHttpServer::start(None, Some(disc.clone()), tx, Arc::new(|| {})).unwrap();
+        let saved = read_discovery_file(&disc).unwrap();
+        assert_eq!(saved.port, server.port());
+        assert_eq!(saved.token, server.token());
+
+        // Reject missing/bad bearer token.
+        let (status, _) = post_mcp_http(server.port(), "wrong-token", b"{}").unwrap();
+        assert_eq!(status, 401);
+
+        // Create a beat via batch over HTTP!
+        let rpc = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "batch",
+                "arguments": {
+                    "actions": [
+                        { "tool": "create_track", "args": { "name": "HTTP Drums", "plugin": "drums" } },
+                        { "tool": "upsert_drum_pattern", "args": { "track": "HTTP Drums", "lanes": { "kick": "x...x...x...x..." } } }
+                    ]
+                }
+            }
+        });
+        let (status, body) =
+            post_mcp_http(server.port(), server.token(), rpc.to_string().as_bytes()).unwrap();
+        assert_eq!(status, 200);
+        let resp: JsonRpcResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(resp.result.unwrap()["isError"], false);
+
+        {
+            let h = host.lock().unwrap();
+            assert!(h.project.tracks.iter().any(|t| t.name == "HTTP Drums"));
+        }
+
+        drop(server);
+        assert!(!disc.exists(), "discovery file is cleaned up on drop");
+        let _ = ui_thread.join();
+    }
+
+    #[test]
+    fn http_worker_waits_for_remaining_chunks_on_inherited_nonblocking_socket() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        // Simulate macOS accept() semantics on every platform.
+        stream.set_nonblocking(true).unwrap();
+        client
+            .write_all(b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .unwrap();
+        let (done, result) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let (tx, _rx) = mpsc::channel();
+            done.send(handle_http_connection(
+                stream,
+                "test",
+                &tx,
+                &|| {},
+                Arc::new(AtomicBool::new(false)),
+                DISPATCH_TIMEOUT,
+            ))
+            .unwrap();
+        });
+        // A pause between headers and the first chunk must not end the request.
+        let early = result.recv_timeout(Duration::from_millis(100));
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "{early:?}"
+        );
+        let payload = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        write!(client, "{:x}\r\n{payload}\r\n0\r\n\r\n", payload.len()).unwrap();
+        result.recv_timeout(HTTP_IO_TIMEOUT).unwrap().unwrap();
+        worker.join().unwrap();
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200 OK"));
+        assert!(raw.contains("\"result\":{}"));
+    }
+
+    #[test]
+    fn http_server_reads_chunked_transfer_encoding() {
+        let (tx, rx) = mpsc::channel::<LiveRpcEnvelope>();
+        let ui_thread = thread::spawn(move || {
+            if let Ok(env) = rx.recv() {
+                assert!(env.try_start());
+                let mut h = TestHost::default();
+                let resp = handle_request(&mut h, env.request);
+                let _ = env.reply_tx.send(resp);
+            }
+        });
+        let server = LiveHttpServer::start(None, None, tx, Arc::new(|| {})).unwrap();
+        let mut stream =
+            TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], server.port()))).unwrap();
+        let payload = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_session_overview","arguments":{}}}"#;
+        let split = payload.len() / 2;
+        let chunked = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost:{}\r\nAuthorization: Bearer {}\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            server.port(),
+            server.token(),
+            split,
+            std::str::from_utf8(&payload[..split]).unwrap(),
+            payload.len() - split,
+            std::str::from_utf8(&payload[split..]).unwrap(),
+        );
+        stream.write_all(chunked.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200 OK"));
+        assert!(raw.contains("\"isError\":false"));
+        drop(server);
+        let _ = ui_thread.join();
+    }
+}
