@@ -274,6 +274,8 @@ struct TrackChannel {
     vca: u64,
     /// The VCA's gain this control block (`1.0` without a VCA).
     vca_gain: f32,
+    /// A VCA mute gates the member (including pre-fader sends); zero gain does not.
+    vca_muted: bool,
     auto_pan: Option<f32>,
     /// Send-level automation overrides, indexed like `sends`.
     auto_sends: [Option<f32>; MAX_RETURNS],

@@ -72,6 +72,8 @@ pub(super) struct StepEditor {
     press: Option<(u8, u8)>,
     reveal_cursor: bool,
     expanded: bool,
+    /// Open this selected clip below the arrangement, even on a compact screen.
+    split_on_open: Option<(u64, u64)>,
     // Compare before re-rendering. A dense 16-slot chain can contain 65,536 notes.
     verified: Option<daw_core::Clip>,
     /// Pads changed recently, for their pop or fade.
@@ -213,7 +215,7 @@ impl DawApp {
                 });
             *view = StepEditor {
                 clip: Some((tid, cid)),
-                expanded: modal_focus::compact(ui.ctx()),
+                expanded: view.expanded((tid, cid), modal_focus::compact(ui.ctx())),
                 bank: source.chain.first().copied().unwrap_or(source.solo),
                 lane,
                 step,
@@ -401,11 +403,19 @@ impl StepEditor {
         };
     }
 
+    pub(super) fn show_arrangement_for(&mut self, target: (u64, u64)) {
+        if self.clip == Some(target) {
+            self.expanded = false;
+        } else {
+            self.split_on_open = Some(target);
+        }
+    }
+
     pub(super) fn expanded(&self, target: (u64, u64), compact: bool) -> bool {
         if self.clip == Some(target) {
             self.expanded
         } else {
-            compact
+            compact && self.split_on_open != Some(target)
         }
     }
 

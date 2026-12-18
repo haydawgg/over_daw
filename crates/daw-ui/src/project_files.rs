@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::{DawApp, empty_project, first_selected_clip};
 
 mod mix_version;
+#[cfg(test)]
+mod soundfont_relink_tests;
 
 const AUDIO_EXTENSIONS: &[&str] = &["wav", "flac", "mp3", "ogg"];
 
@@ -2339,6 +2341,12 @@ impl DawApp {
                     "Import Audio for MIDI".to_owned(),
                     "Audio files",
                     AUDIO_EXTENSIONS,
+                    None,
+                ),
+                RelinkAudio(previous) if self.is_soundfont_reference(previous) => (
+                    "Locate SoundFont".to_owned(),
+                    "SoundFont2",
+                    &["sf2"][..],
                     None,
                 ),
                 RelinkAudio(_) => (

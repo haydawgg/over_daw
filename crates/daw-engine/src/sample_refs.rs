@@ -24,6 +24,7 @@
 //! - Drum Rack: the `ODDR` rack with every referenced pad's PCM removed,
 //!   followed by `ODPR` + count (u8) + `pad (u8)` + [`SampleRef`] entries.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use daw_core::DecodedAudio;
@@ -679,7 +680,20 @@ pub fn remap_project_sample_paths(
     project: &mut daw_core::Project,
     mut map: impl FnMut(&str) -> Option<String>,
 ) -> usize {
-    remap_project_sample_paths_inner(project, &mut |path| map(path).map(|path| (path, None)))
+    remap_project_sample_paths_inner(project, |_| true, &mut |path| {
+        map(path).map(|path| (path, None))
+    })
+}
+
+/// Relink only GM Player banks; PCM clip/sampler references are not SoundFonts.
+pub fn relink_project_soundfont(
+    project: &mut daw_core::Project,
+    previous: &Path,
+    replacement: &Path,
+) {
+    remap_project_sample_paths_inner(project, is_gm_player, &mut |path| {
+        (Path::new(path) == previous).then(|| (replacement.to_string_lossy().into_owned(), None))
+    });
 }
 
 /// Like [`remap_project_sample_paths`], but the map also returns the new
@@ -689,16 +703,32 @@ pub fn remap_project_sample_paths_with_frames(
     project: &mut daw_core::Project,
     mut map: impl FnMut(&str) -> Option<(String, Option<u32>)>,
 ) -> usize {
-    remap_project_sample_paths_inner(project, &mut map)
+    remap_project_sample_paths_inner(project, |_| true, &mut map)
+}
+
+/// A decoded audio file can replace sampler and drum references, but never a GM bank.
+pub fn relink_project_pcm(
+    project: &mut daw_core::Project,
+    previous: &Path,
+    replacement: &Path,
+    pad_frames: u32,
+) -> usize {
+    remap_project_sample_paths_inner(project, |id| !is_gm_player(id), &mut |path| {
+        (Path::new(path) == previous)
+            .then(|| (replacement.to_string_lossy().into_owned(), Some(pad_frames)))
+    })
 }
 
 fn remap_project_sample_paths_inner(
     project: &mut daw_core::Project,
+    include: impl Fn(&str) -> bool,
     map: &mut RelinkMap<'_>,
 ) -> usize {
     let mut changed = 0;
     let apply = |cfg: &mut daw_core::ClapPluginConfig, map: &mut RelinkMap<'_>| {
-        if let Some(blob) = remap_sample_ref_paths_with_frames(&cfg.plugin_id, &cfg.state_blob, map)
+        if include(&cfg.plugin_id)
+            && let Some(blob) =
+                remap_sample_ref_paths_with_frames(&cfg.plugin_id, &cfg.state_blob, map)
         {
             cfg.state_blob = blob.into();
             true
@@ -711,7 +741,7 @@ fn remap_project_sample_paths_inner(
             .clap_instrument
             .iter()
             .chain(&shared.clap_effects)
-            .any(|cfg| has_sample_refs(&cfg.plugin_id, &cfg.state_blob));
+            .any(|cfg| include(&cfg.plugin_id) && has_sample_refs(&cfg.plugin_id, &cfg.state_blob));
         if !needs {
             continue;
         }

@@ -156,16 +156,30 @@ impl Project {
         num: u64,
         den: u64,
     ) -> usize {
+        self.try_scale_notes_time(track_id, clip_id, note_ids, num, den)
+            .unwrap_or(0)
+    }
+
+    /// Returns the reason if stretching a selection would place a note
+    /// outside the playable source. A rejected edit never changes the clip.
+    pub fn try_scale_notes_time(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        note_ids: &[u64],
+        num: u64,
+        den: u64,
+    ) -> Result<usize, &'static str> {
         if den == 0 || num == 0 {
-            return 0;
+            return Ok(0);
         }
         let meter = self.signature_map();
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
-            return 0;
+            return Ok(0);
         };
         let targeted = Self::targeted_indices(clip, note_ids);
         let Some(anchor) = targeted.iter().map(|&idx| clip.notes[idx].start_tick).min() else {
-            return 0;
+            return Ok(0);
         };
         let scale = |value: u64, n: u64, d: u64| {
             u64::try_from(u128::from(value) * u128::from(n) / u128::from(d)).unwrap_or(u64::MAX)
@@ -193,11 +207,26 @@ impl Project {
                 .clamp(1, loop_max_length(new_cycle));
             // Tails are clipped at the cycle boundary on playback. An
             // overhanging note must not add an entire extra repetition.
-            return targeted.len();
+            return Ok(targeted.len());
+        }
+        let position = |tick: u64| anchor.saturating_add(scale(tick - anchor, num, den));
+        if clip.looped {
+            let limit = clip.editable_midi_ticks();
+            // All repeats share these notes. Don't partially stretch the
+            // phrase or lengthen the cycle (which would move other voices).
+            // Notes already past an arranged window are silent either way.
+            if targeted.iter().any(|&i| {
+                let start = clip.notes[i].start_tick;
+                start < limit && position(start) >= limit
+            }) {
+                return Err(
+                    "Selected notes would start outside the loop cycle. Select the whole pattern to resize it, or turn off looping.",
+                );
+            }
         }
         for &idx in &targeted {
             let note = &mut clip.notes[idx];
-            note.start_tick = anchor.saturating_add(scale(note.start_tick - anchor, num, den));
+            note.start_tick = position(note.start_tick);
             note.duration_ticks = scale(note.duration_ticks, num, den).max(1);
         }
         if !clip.looped
@@ -211,7 +240,7 @@ impl Project {
                 )
                 .saturating_sub(clip.start_tick);
         }
-        targeted.len()
+        Ok(targeted.len())
     }
 
     /// Mirror targeted notes' positions within their span. Returns notes moved.
@@ -725,12 +754,32 @@ impl Project {
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
             return 0;
         };
-        let last_start = clip.length_ticks.saturating_sub(1);
+        let source_end = clip.editable_midi_ticks();
         let mut changed = 0;
         for note in &mut clip.notes {
             if !note_ids.is_empty() && !note_ids.contains(&note.id) {
                 continue;
             }
+            let last_start = if clip.looped {
+                if note.start_tick >= source_end {
+                    // The arranged window may end before the first cycle.
+                    // Don't pull a currently hidden note into every repeat.
+                    continue;
+                }
+                let remaining = source_end - note.start_tick;
+                if note.duration_ticks.max(1) < remaining {
+                    // Delay a short hit only as far as it can keep its whole
+                    // duration. Clamping its onset to the final tick makes a click.
+                    source_end - note.duration_ticks.max(1)
+                } else {
+                    // A note that rings to the cycle end is gated there anyway.
+                    // Let it move late too (or Humanize only rushes), keeping
+                    // at least the humanize window audible.
+                    source_end.saturating_sub(timing_ticks).max(note.start_tick)
+                }
+            } else {
+                source_end.saturating_sub(1)
+            };
             let mut rng = splitmix64(seed ^ note.id.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let mut offset = |range: u64| -> i64 {
                 rng = splitmix64(rng);
