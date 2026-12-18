@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use daw_core::{ClapPluginConfig, Project};
 use daw_engine::sample_refs::{SampleRef, pack_sampler_ref_state, project_sample_paths};
@@ -193,14 +193,14 @@ fn saved_paths_are_relative_and_resolve_after_the_folder_moves() {
         Path::new(&reopened.master_effects[0].bundle_path),
         moved.join("Plugins/Limiter.clap")
     );
+    // Compare as paths: on Windows the joined folder uses `\` and the
+    // saved relative part `/`, which are the same path.
     assert_eq!(
-        project_sample_paths(&reopened),
-        vec![
-            moved
-                .join("Samples/snare.wav")
-                .to_string_lossy()
-                .into_owned()
-        ]
+        project_sample_paths(&reopened)
+            .iter()
+            .map(PathBuf::from)
+            .collect::<Vec<_>>(),
+        vec![moved.join("Samples/snare.wav")]
     );
     assert_eq!(
         reopened
