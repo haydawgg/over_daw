@@ -85,6 +85,7 @@ impl TrackChannel {
             is_vca: false,
             vca: 0,
             vca_gain: 1.0,
+            vca_muted: false,
             auto_pan: None,
             auto_sends: [None; MAX_RETURNS],
             muted: false,
@@ -152,6 +153,7 @@ impl TrackChannel {
         self.is_vca = false;
         self.vca = 0;
         self.vca_gain = 1.0;
+        self.vca_muted = false;
         self.auto_pan = None;
         self.auto_sends = [None; MAX_RETURNS];
         self.muted = params.muted;
@@ -203,7 +205,7 @@ impl TrackChannel {
     /// Mute/solo gate for pre-fader taps: returns are solo-safe, and
     /// anything `solo_audible` (full routing walk) stays in.
     pub(super) fn target_gate(&self, any_solo: bool, solo_audible: bool) -> f32 {
-        if !self.muted && (self.is_return || !any_solo || solo_audible) {
+        if !self.muted && !self.vca_muted && (self.is_return || !any_solo || solo_audible) {
             1.0
         } else {
             0.0

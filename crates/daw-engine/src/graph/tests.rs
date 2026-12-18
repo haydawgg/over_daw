@@ -5516,6 +5516,59 @@ fn nested_group_buses_render_and_apply_each_stage_gain() {
 }
 
 #[test]
+fn release_regression_vca_mute_gates_headphone_send_but_zero_fader_does_not() {
+    let mut project = Project::demo_4bar();
+    project.tracks.truncate(1);
+    let track = project.tracks[0].id;
+    let clip = project.tracks[0].clips[0].id;
+    project.tracks[0].clips[0].notes.clear();
+    project.add_note(track, clip, 60, 120, 0, 7680).unwrap();
+    let cue = project.add_return_track("Headphone cue").unwrap();
+    let vca = project.add_vca_track("Band").unwrap();
+    assert!(project.set_track_vca(track, Some(vca)));
+    assert!(project.set_send_level(track, cue, 0.8));
+    assert!(project.set_send_pre_fader(track, cue, true));
+    project.track_mut(track).unwrap().volume = 0.0;
+    project.track_mut(vca).unwrap().volume = 0.0;
+
+    let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+    channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+    let mut out = vec![0.0; 8192 * 2];
+    let mut rms = || {
+        assert_no_alloc(|| {
+            for block in out.chunks_mut(512) {
+                engine.render_interleaved_f32(block, 2);
+            }
+        });
+        rms_range(&out, 4096, 8192)
+    };
+    let set_mute = |track_id, muted| Command::SetTrackMute { track_id, muted };
+
+    // The only audible path is a pre-fader send; neither fader should scale it.
+    let open = rms();
+    assert!(open > 0.005, "pre-fader cue at zero gain: {open}");
+    channels.cmd_tx.push(set_mute(vca, true)).unwrap();
+    let muted = rms();
+    assert!(muted < 1e-5, "VCA mute leaked into cue: {muted} RMS");
+    channels.cmd_tx.push(set_mute(track, true)).unwrap();
+    channels.cmd_tx.push(set_mute(vca, false)).unwrap();
+    assert!(rms() < 1e-5, "unmuting VCA must not unmute a muted member");
+    channels.cmd_tx.push(set_mute(track, false)).unwrap();
+    assert!(rms() > 0.005, "unmuting restores the independent cue");
+
+    channels.cmd_tx.push(set_mute(vca, true)).unwrap();
+    assert!(rms() < 1e-5);
+    channels
+        .cmd_tx
+        .push(Command::SetTrackVca {
+            track_id: track,
+            vca: None,
+        })
+        .unwrap();
+    assert!(rms() > 0.005, "unlinking a member releases the VCA mute");
+}
+
+#[test]
 fn vca_scales_its_members_by_fader_lane_and_mute() {
     use daw_core::{AutomationLane, AutomationPoint};
     let mut project = Project::demo_4bar();

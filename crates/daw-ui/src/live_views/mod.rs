@@ -27,8 +27,8 @@ pub(super) struct LiveViews {
     notice: String,
     /// Whether the Cue panel was open last frame, to clear cues on close.
     cue_was_open: bool,
-    /// The pointer is over the Cue panel, so 1–9 pick sections there and
-    /// never reach the arrangement or the editors.
+    /// The pointer is over the Cue panel and no text field, dialog or popup
+    /// owns the keyboard: only then may a digit launch a section.
     cue_keys: bool,
 }
 
@@ -60,7 +60,10 @@ impl DawApp {
                     self.selected_track_id = self.project.tracks.first().map(|t| t.id);
                 }
             }
-            View::Desk => self.timeline.cue_panel_open = true,
+            View::Desk => {
+                self.reveal_timeline();
+                self.timeline.cue_panel_open = true;
+            }
         }
     }
 
@@ -92,7 +95,8 @@ impl DawApp {
 
     /// The Cue Desk bar docked above the arrangement and its Sections lane.
     pub(super) fn draw_cue_panel(&mut self, ui: &mut egui::Ui) {
-        self.live_views.cue_keys = ui.rect_contains_pointer(ui.max_rect());
+        self.live_views.cue_keys = ui.rect_contains_pointer(ui.max_rect())
+            && crate::modal_focus::shortcuts_allowed(ui.ctx());
         egui::Frame::new()
             .fill(theme::palette::BG1)
             .stroke(egui::Stroke::new(1.0, theme::palette::STRIP_BORDER))

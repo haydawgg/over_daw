@@ -223,15 +223,26 @@ impl PianoRollView {
                         ),
                         "Strummed up",
                     ),
-                    NoteAction::DoubleSpeed => (
-                        // Double speed = half the durations (scale is num/den).
-                        project.scale_notes_time(track_id, clip_id, &self.selected_notes, 1, 2),
-                        "Doubled speed of",
-                    ),
-                    NoteAction::HalfSpeed => (
-                        project.scale_notes_time(track_id, clip_id, &self.selected_notes, 2, 1),
-                        "Halved speed of",
-                    ),
+                    NoteAction::DoubleSpeed | NoteAction::HalfSpeed => {
+                        let (num, den, verb) = if matches!(action, NoteAction::DoubleSpeed) {
+                            (1, 2, "Doubled speed of")
+                        } else {
+                            (2, 1, "Halved speed of")
+                        };
+                        match project.try_scale_notes_time(
+                            track_id,
+                            clip_id,
+                            &self.selected_notes,
+                            num,
+                            den,
+                        ) {
+                            Ok(changed) => (changed, verb),
+                            Err(reason) => {
+                                out.status = Some(reason.to_owned());
+                                return;
+                            }
+                        }
+                    }
                     NoteAction::Reverse => (
                         project.reverse_notes(track_id, clip_id, &self.selected_notes),
                         "Reversed",

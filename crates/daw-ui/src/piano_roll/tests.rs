@@ -1059,6 +1059,45 @@ fn select_all_copy_paste_and_duplicate_shortcuts() {
 }
 
 #[test]
+fn release_regression_half_speed_refusal_keeps_selection_and_undo_clean() {
+    let mut editor = Editor::new();
+    let (track, clip) = (editor.track, editor.clip);
+    assert!(editor.project.set_clip_looped(track, clip, true));
+    assert!(editor.project.resize_clip(track, clip, 11_520));
+    let a = editor
+        .project
+        .add_note(track, clip, 36, 100, 0, 120)
+        .unwrap();
+    let b = editor
+        .project
+        .add_note(track, clip, 36, 110, 1_920, 120)
+        .unwrap();
+    editor
+        .project
+        .add_note(track, clip, 38, 90, 960, 120)
+        .unwrap();
+    editor.frame(vec![]);
+    editor.view.selected_notes = vec![a, b];
+    let before = editor.project.clone();
+
+    let mut out = PianoRollOutput::default();
+    editor.view.apply_note_action(
+        &editor.ctx,
+        &mut editor.project,
+        track,
+        clip,
+        NoteAction::HalfSpeed,
+        0,
+        240,
+        &mut out,
+    );
+    assert!(out.status.as_deref().unwrap().contains("loop cycle"));
+    assert!(!out.sequence_dirty && !out.discrete_edited);
+    assert_eq!(editor.view.selected_notes, [a, b]);
+    assert_eq!(editor.project, before);
+}
+
+#[test]
 fn looped_duplicate_and_paste_never_create_silent_notes() {
     let mut editor = Editor::new();
     let (track, clip) = (editor.track, editor.clip);

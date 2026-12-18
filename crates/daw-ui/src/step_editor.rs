@@ -17,12 +17,12 @@ fn columns(width: f32) -> (f32, f32) {
 }
 
 /// A shorter velocity lane on a short panel, so the grid keeps its rows.
-fn lane_height(available: f32) -> f32 {
+pub(crate) fn lane_height(available: f32) -> f32 {
     if available < 300. { 46. } else { 66. }
 }
 
 /// Lane height to velocity, 1 at the bottom and 127 at the top.
-fn velocity_at(plot: Rect, y: f32) -> u8 {
+pub(crate) fn velocity_at(plot: Rect, y: f32) -> u8 {
     (((plot.bottom() - y) / plot.height() * 126.).round() + 1.).clamp(1., 127.) as u8
 }
 
@@ -72,6 +72,8 @@ pub(super) struct StepEditor {
     press: Option<(u8, u8)>,
     reveal_cursor: bool,
     expanded: bool,
+    /// Open this selected clip below the arrangement, even on a compact screen.
+    split_on_open: Option<(u64, u64)>,
     // Compare before re-rendering. A dense 16-slot chain can contain 65,536 notes.
     verified: Option<daw_core::Clip>,
     /// Pads changed recently, for their pop or fade.
@@ -213,7 +215,7 @@ impl DawApp {
                 });
             *view = StepEditor {
                 clip: Some((tid, cid)),
-                expanded: modal_focus::compact(ui.ctx()),
+                expanded: view.expanded((tid, cid), modal_focus::compact(ui.ctx())),
                 bank: source.chain.first().copied().unwrap_or(source.solo),
                 lane,
                 step,
@@ -401,11 +403,19 @@ impl StepEditor {
         };
     }
 
+    pub(super) fn show_arrangement_for(&mut self, target: (u64, u64)) {
+        if self.clip == Some(target) {
+            self.expanded = false;
+        } else {
+            self.split_on_open = Some(target);
+        }
+    }
+
     pub(super) fn expanded(&self, target: (u64, u64), compact: bool) -> bool {
         if self.clip == Some(target) {
             self.expanded
         } else {
-            compact
+            compact && self.split_on_open != Some(target)
         }
     }
 

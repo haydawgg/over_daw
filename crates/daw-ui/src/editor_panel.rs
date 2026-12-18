@@ -209,6 +209,19 @@ impl DawApp {
         ui.add_space(2.0);
     }
 
+    /// Reveal the actual arrangement, not just its flag: a pattern board, the
+    /// full-width Mixer or an expanded step editor can each cover the timeline.
+    pub(super) fn reveal_timeline(&mut self) {
+        self.desk.board = None;
+        if self.bottom_tab == BottomTab::Mixer {
+            self.bottom_tab = self.last_pane_tab;
+        }
+        if let Some(target) = self.pattern_target() {
+            self.step_editor.show_arrangement_for(target);
+        }
+        self.focus.editor = EditorFocus::Timeline;
+    }
+
     pub(super) fn timeline_visible(&self, compact: bool) -> bool {
         if self.on_desk_board() {
             return false;
@@ -252,7 +265,7 @@ impl DawApp {
             if self.desk.open {
                 self.desk_nav(ui);
                 if self.on_desk_board() {
-                    self.draw_pattern_board(ui, ui_time);
+                    self.draw_pattern_board(ui, ui_time, edits);
                     return;
                 }
             }
