@@ -418,7 +418,7 @@ impl DawApp {
             transport: TransportBar::default(),
             timeline: TimelineView::default(),
             tuner: tuner::Tuner::default(),
-            piano_roll: PianoRollView::default(),
+            piano_roll: PianoRollView::with_saved_grooves(settings.studio.grooves.clone()),
             audio_editor: audio_clip_editor::AudioClipEditor::default(),
             mixer: MixerView::default(),
             files: FileWorkflow::new(),
@@ -775,12 +775,12 @@ impl eframe::App for DawApp {
 
         let frame_before = self.commit_frame_edits(edits.gesture, edits.discrete);
         self.flush_queued_sync();
+        self.apply_mixer_requests(ui_time);
 
         self.draw_audio_to_midi_panel(&ctx, ui_time);
         #[cfg(feature = "youtube")]
         self.draw_youtube_import(&ctx, ui_time);
         self.draw_reliability(&ctx);
-        self.draw_studio(&ctx);
         self.draw_audio_settings(&ctx, ui_time);
         if !self.layout.show_audio_settings {
             // Every close path (window X, Escape, top-bar toggle) lands here;

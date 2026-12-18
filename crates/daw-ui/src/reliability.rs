@@ -10,9 +10,25 @@ use egui::{RichText, Ui, vec2};
 use serde::Serialize;
 use std::sync::atomic::Ordering;
 
+mod session_tools;
+pub(crate) mod take_compare;
+
+/// The pages of Session Reliability.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Page {
+    /// Engine health, routing and project checks.
+    #[default]
+    Engine,
+    /// Take comparison, the session's recordings and their gaps.
+    Takes,
+    /// Audio-thread cost of each mounted plug-in.
+    Plugins,
+}
+
 #[derive(Default)]
 pub(super) struct Dashboard {
     pub open: bool,
+    pub(crate) page: Page,
     generation: u64,
     started_ns: u64,
 }
@@ -263,6 +279,11 @@ impl DawApp {
     }
 
     pub(super) fn draw_reliability(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.studio.takes_requested) {
+            self.reliability.open = true;
+            self.reliability.page = Page::Takes;
+        }
+        self.check_take_preview();
         if !self.reliability.open {
             return;
         }
@@ -310,6 +331,42 @@ impl DawApp {
                     ui.weak("Paths and names excluded");
                 });
                 ui.add_space(4.);
+                if theme::segmented_with_tips(
+                    ui,
+                    "reliability_page",
+                    &mut self.reliability.page,
+                    &[
+                        (Page::Engine, "Engine"),
+                        (Page::Takes, "Takes"),
+                        (Page::Plugins, "Plug-ins"),
+                    ],
+                    &[
+                        "Callback timing, devices, routing and project checks",
+                        "Compare takes, review recordings and jump to input gaps",
+                        "Audio-thread cost and latency of each plug-in",
+                    ],
+                    theme::Size::Small,
+                ) {
+                    self.studio.notice.clear();
+                }
+                ui.add_space(4.);
+                if self.reliability.page != Page::Engine {
+                    let unlocked = self.session_tools_unlocked();
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if self.reliability.page == Page::Takes {
+                                self.take_report(ui, unlocked);
+                            } else {
+                                self.plugin_tools(ui, unlocked);
+                            }
+                            if !self.studio.notice.is_empty() {
+                                ui.separator();
+                                ui.label(&self.studio.notice);
+                            }
+                        });
+                    return;
+                }
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -353,6 +410,7 @@ impl DawApp {
                     });
             });
         self.reliability.open &= open;
+        self.check_take_preview();
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
 }

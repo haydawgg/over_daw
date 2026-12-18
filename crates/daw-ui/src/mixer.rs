@@ -10,6 +10,9 @@ use eframe::egui;
 use crate::theme::{self, Button, Icon, OnStyle, palette, role};
 
 mod send_faders;
+mod vca;
+
+pub(crate) use vca::MixerRequest;
 
 const CLIP_THRESHOLD: f32 = 0.999;
 
@@ -171,6 +174,13 @@ pub struct MixerView {
     /// Global toolbar automation write mode, mirrored for the master
     /// strip's mode picker label.
     pub global_auto_mode: crate::timeline::AutoWriteMode,
+    /// Snapshot, VCA and delete requests for the app shell, applied after
+    /// the frame's edits (see [`crate::DawApp::apply_mixer_requests`]).
+    pub(crate) requests: Vec<MixerRequest>,
+    /// The snapshot last recalled or stored here, for A/B compare.
+    last_mix: Option<usize>,
+    /// Integrated loudness target in LUFS (`None` = the -14 LUFS default).
+    loudness_target: Option<f32>,
 }
 
 fn track_continuous_undo(
@@ -291,41 +301,42 @@ impl MixerView {
             .send_return
             .filter(|&id| project.track(id).is_some_and(daw_core::Track::is_return));
         let has_returns = project.return_count() != 0;
-        if compact || any_clipped || has_returns {
-            ui.horizontal_wrapped(|ui| {
-                if has_returns {
-                    self.send_picker(ui, project);
+        ui.horizontal_wrapped(|ui| {
+            if has_returns {
+                self.send_picker(ui, project);
+            }
+            if compact
+                && self.send_return.is_none()
+                && ui
+                    .add(
+                        Button::new("Effects")
+                            .small()
+                            .toggled(self.show_fx_in_compact, role::ACCENT, OnStyle::Tint)
+                            .tooltip("Show filter and delay controls on each strip"),
+                    )
+                    .clicked()
+            {
+                self.show_fx_in_compact = !self.show_fx_in_compact;
+            }
+            if any_clipped
+                && ui
+                    .add(
+                        Button::new("Clear Clip Lights")
+                            .small()
+                            .tooltip("Reset the red CLIP indicators"),
+                    )
+                    .clicked()
+            {
+                self.master_meter.clipped = false;
+                for meter in self.track_meters.values_mut() {
+                    meter.clipped = false;
                 }
-                if compact
-                    && self.send_return.is_none()
-                    && ui
-                        .add(
-                            Button::new("Effects")
-                                .small()
-                                .toggled(self.show_fx_in_compact, role::ACCENT, OnStyle::Tint)
-                                .tooltip("Show filter and delay controls on each strip"),
-                        )
-                        .clicked()
-                {
-                    self.show_fx_in_compact = !self.show_fx_in_compact;
-                }
-                if any_clipped
-                    && ui
-                        .add(
-                            Button::new("Clear Clip Lights")
-                                .small()
-                                .tooltip("Reset the red CLIP indicators"),
-                        )
-                        .clicked()
-                {
-                    self.master_meter.clipped = false;
-                    for meter in self.track_meters.values_mut() {
-                        meter.clipped = false;
-                    }
-                }
-            });
-            ui.add_space(4.0);
-        }
+            }
+            ui.add_space(8.0);
+            self.snapshot_controls(ui, project);
+            self.loudness_target_menu(ui);
+        });
+        ui.add_space(4.0);
 
         if let Some(return_id) = self.send_return {
             self.send_bank(
@@ -390,6 +401,24 @@ impl MixerView {
             .iter()
             .filter(|t| t.is_group())
             .map(|t| (t.id, t.name.clone()))
+            .collect();
+        let vcas: Vec<(u64, String)> = project
+            .tracks
+            .iter()
+            .filter(|t| t.is_vca())
+            .map(|t| (t.id, t.name.clone()))
+            .collect();
+        let vca_members: Vec<(u64, Vec<String>)> = vcas
+            .iter()
+            .map(|(id, _)| {
+                let names = project
+                    .tracks
+                    .iter()
+                    .filter(|t| t.vca == Some(*id))
+                    .map(|t| t.name.clone())
+                    .collect();
+                (*id, names)
+            })
             .collect();
         let output_choices: Vec<(u64, Vec<(u64, String)>)> = project
             .tracks
@@ -467,6 +496,17 @@ impl MixerView {
                                 .small()
                                 .tooltip("Route several channels into one new fader"),
                         ).clicked();
+                        if ui
+                            .add_enabled(
+                                vcas.len() < daw_core::MAX_VCAS && track_count < MAX_TRACKS,
+                                Button::new("Add VCA")
+                                    .small()
+                                    .tooltip("Add a fader that scales the level of every track assigned to it"),
+                            )
+                            .clicked()
+                        {
+                            self.requests.push(MixerRequest::AddVca);
+                        }
                     });
                     ui.add_space(2.0);
                     egui::ScrollArea::both()
@@ -484,6 +524,24 @@ impl MixerView {
                                         ui.add_space(4.0);
                                     }
                                     prev_kind = Some(track.kind);
+                                    if track.is_vca() {
+                                        let members = vca_members
+                                            .iter()
+                                            .find(|(id, _)| *id == track.id)
+                                            .map_or(&[][..], |(_, names)| names.as_slice());
+                                        self.vca_strip(
+                                            ui,
+                                            track,
+                                            members,
+                                            selected_track_id,
+                                            if compact { 126.0 } else { 138.0 },
+                                            strip_h,
+                                            fader_h,
+                                            &mut mute_request,
+                                            &mut out,
+                                        );
+                                        continue;
+                                    }
                                     let selected = *selected_track_id == Some(track.id);
                                     let accent = crate::track_accent_color(track);
                                     let meter = self.track_meters.entry(track.id).or_default();
@@ -1593,6 +1651,7 @@ impl MixerView {
                                                 }
                                                 if !returns.is_empty()
                                                     || !groups.is_empty()
+                                                    || !vcas.is_empty()
                                                     || track.hardware_output.is_some()
                                                     || output_pairs > 1
                                                 {
@@ -1606,6 +1665,7 @@ impl MixerView {
                                                     // routing section shows an output picker
                                                     // (bus/hardware choices or an assigned route).
                                                     let show_output = !track_outputs.is_empty()
+                                                        || !vcas.is_empty()
                                                         || track.output_bus.is_some()
                                                         || track.hardware_output.is_some()
                                                         || output_pairs > 1;
@@ -1647,6 +1707,8 @@ impl MixerView {
                                                             );
                                                         let mut chosen: Option<OutputChoice> =
                                                             None;
+                                                        let mut chosen_vca: Option<Option<u64>> =
+                                                            None;
                                                         theme::Dropdown::new(
                                                             format!("mixer_output_{}", track.id),
                                                             format!("Output: {current}"),
@@ -1654,7 +1716,7 @@ impl MixerView {
                                                         .small()
                                                         .width(118.0)
                                                         .tooltip(
-                                                            "Route to Master, a group/return bus, or a direct hardware output pair (bypasses Master)",
+                                                            "Route to Master, a group/return bus, or a direct hardware output pair (bypasses Master), and choose the VCA that scales this track",
                                                         )
                                                         .show(ui, |ui| {
                                                             let master_selected = current_hw
@@ -1686,6 +1748,26 @@ impl MixerView {
                                                                         OutputChoice::Bus(*gid),
                                                                     );
                                                                     ui.close();
+                                                                }
+                                                            }
+                                                            if !vcas.is_empty() {
+                                                                ui.separator();
+                                                                ui.label(theme::micro_heading("VCA"));
+                                                                if ui
+                                                                    .selectable_label(track.vca.is_none(), "No VCA")
+                                                                    .clicked()
+                                                                {
+                                                                    chosen_vca = Some(None);
+                                                                    ui.close();
+                                                                }
+                                                                for (vid, vname) in &vcas {
+                                                                    if ui
+                                                                        .selectable_label(track.vca == Some(*vid), vname)
+                                                                        .clicked()
+                                                                    {
+                                                                        chosen_vca = Some(Some(*vid));
+                                                                        ui.close();
+                                                                    }
                                                                 }
                                                             }
                                                             ui.separator();
@@ -1721,6 +1803,21 @@ impl MixerView {
                                                                 }
                                                             }
                                                         });
+                                                        if let Some(vca) = chosen_vca
+                                                            && track.vca != vca
+                                                        {
+                                                            track.vca = vca;
+                                                            out.commands.push(Command::SetTrackVca {
+                                                                track_id: track.id,
+                                                                vca,
+                                                            });
+                                                            out.discrete_edited = true;
+                                                        }
+                                                        if let Some(vca_name) = track.vca.and_then(|id| {
+                                                            vcas.iter().find(|(v, _)| *v == id)
+                                                        }) {
+                                                            theme::caption(ui, &format!("VCA: {}", vca_name.1));
+                                                        }
                                                         if let Some(choice) = chosen {
                                                             let changed = match choice {
                                                                 OutputChoice::Master => {

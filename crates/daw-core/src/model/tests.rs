@@ -4420,7 +4420,10 @@ fn trim_unwarped_follow_tempo_clip_updates_duration() {
 #[test]
 fn legacy_project_without_format_version_upgrades_silently() {
     let json = Project::demo_4bar().to_json_pretty().unwrap();
-    let stamp = format!("\"format_version\": {CURRENT_FORMAT_VERSION}");
+    let stamp = format!(
+        "\"format_version\": {}",
+        Project::demo_4bar().required_format_version()
+    );
     assert!(json.contains(&stamp), "stamped on save");
     let legacy = json.replace(&format!("{stamp},\n"), "");
     assert!(!legacy.contains("format_version"));
@@ -4448,7 +4451,10 @@ fn whole_span_loop_window_migrates_only_from_old_formats() {
     // Pre-invariant shape: the window holds the whole arranged span.
     clip.source_window_secs = Some(2.0);
     let json = project.to_json_pretty().unwrap();
-    let stamp = format!("\"format_version\": {CURRENT_FORMAT_VERSION}");
+    let stamp = format!(
+        "\"format_version\": {}",
+        Project::demo_4bar().required_format_version()
+    );
     let old = json.replace(&stamp, "\"format_version\": 1");
     let migrated = Project::from_json(&old).unwrap();
     assert_eq!(
@@ -4479,7 +4485,10 @@ fn format_1_absolute_warp_markers_load_clip_relative() {
     // A format-1 file stored the song tick under `clip_tick`.
     let legacy = json
         .replace(
-            &format!("\"format_version\": {CURRENT_FORMAT_VERSION}"),
+            &format!(
+                "\"format_version\": {}",
+                Project::demo_4bar().required_format_version()
+            ),
             "\"format_version\": 1",
         )
         .replace("\"offset_ticks\": 480", "\"clip_tick\": 1440");
@@ -4525,7 +4534,10 @@ fn version_three_projects_upgrade_and_save_meter_and_pattern_data() {
 fn future_format_version_is_rejected() {
     let json = Project::demo_4bar().to_json_pretty().unwrap();
     let future = json.replace(
-        &format!("\"format_version\": {CURRENT_FORMAT_VERSION}"),
+        &format!(
+            "\"format_version\": {}",
+            Project::demo_4bar().required_format_version()
+        ),
         "\"format_version\": 999",
     );
     let err = Project::from_json_with_report(&future).unwrap_err();
@@ -6134,4 +6146,105 @@ fn new_tracks_never_repeat_a_name() {
     names.sort();
     names.dedup();
     assert_eq!(names.len(), project.tracks.len());
+}
+
+#[test]
+fn vca_links_and_write_trim_modes_round_trip_through_json() {
+    let mut project = Project::demo_4bar();
+    let member = project.tracks[0].id;
+    let vca = project.add_vca_track("Drums VCA").unwrap();
+    assert!(project.set_track_vca(member, Some(vca)));
+    project.track_mut(vca).unwrap().volume = 0.5;
+    project.track_mut(member).unwrap().automation_mode = Some(AutomationMode::Write);
+    project.master_automation_mode = Some(AutomationMode::Trim);
+    let json = project.to_json_pretty().unwrap();
+    assert!(json.contains("\"format_version\": 6"), "VCAs need format 6");
+    let loaded = Project::from_json(&json).unwrap();
+    assert_eq!(loaded.track(vca).unwrap().kind, TrackKind::Vca);
+    assert_eq!(loaded.track(member).unwrap().vca, Some(vca));
+    assert_eq!(loaded.vca_members(vca), vec![member]);
+    assert_eq!(
+        loaded.track(member).unwrap().automation_mode,
+        Some(AutomationMode::Write)
+    );
+    assert_eq!(loaded.master_automation_mode, Some(AutomationMode::Trim));
+    assert_eq!(loaded.to_json_pretty().unwrap(), json);
+}
+
+#[test]
+fn projects_without_vcas_or_new_modes_stay_readable_by_format_five_builds() {
+    let mut project = Project::demo_4bar();
+    project.tracks[0].automation_mode = Some(AutomationMode::Latch);
+    let json = project.to_json_pretty().unwrap();
+    assert!(json.contains("\"format_version\": 5"));
+    assert!(!json.contains("\"vca\""), "no VCA field is written");
+    // A format-5 file (no `vca` anywhere) loads with no links.
+    let loaded = Project::from_json(&json).unwrap();
+    assert!(loaded.tracks.iter().all(|t| t.vca.is_none() && !t.is_vca()));
+    // A format-6 file is refused by a build that only knows format 5, with
+    // the newer-version message rather than a field-level parse error.
+    let mut with_vca = project.clone();
+    with_vca.add_vca_track("VCA").unwrap();
+    let six = with_vca.to_json_pretty().unwrap();
+    assert!(six.contains("\"format_version\": 6"));
+    assert!(with_vca.required_format_version() > 5);
+}
+
+#[test]
+fn loading_repairs_vca_links_and_strips_a_vcas_audio() {
+    let mut project = Project::demo_4bar();
+    let a = project.tracks[0].id;
+    let b = project.add_track("Second").unwrap();
+    let vca = project.add_vca_track("VCA").unwrap();
+    {
+        let t = project.track_mut(vca).unwrap();
+        t.solo = true;
+        t.output_bus = Some(a);
+        t.vca = Some(vca);
+        t.sends.push(TrackSend {
+            return_id: a,
+            level: 0.5,
+            pre_fader: false,
+        });
+    }
+    project.track_mut(a).unwrap().vca = Some(vca);
+    // A link to a track that is not a VCA, and to one that doesn't exist.
+    project.track_mut(b).unwrap().vca = Some(a);
+    let json = serde_json::to_string(&project).unwrap();
+    let loaded = Project::from_json(&json).unwrap();
+    let v = loaded.track(vca).unwrap();
+    assert!(!v.solo && v.output_bus.is_none() && v.vca.is_none() && v.sends.is_empty());
+    assert_eq!(loaded.track(a).unwrap().vca, Some(vca));
+    assert_eq!(loaded.track(b).unwrap().vca, None);
+    // Routing refuses to give a VCA an output or sends.
+    let mut loaded = loaded;
+    let group = loaded.add_group_track("Bus").unwrap();
+    assert!(!loaded.set_output_bus(vca, Some(group)));
+    assert!(loaded.send_targets(vca).is_empty());
+    assert!(
+        !loaded.set_track_vca(b, Some(a)),
+        "only a VCA can be assigned"
+    );
+}
+
+#[test]
+fn deleting_a_vca_clears_every_members_link() {
+    let mut project = Project::demo_4bar();
+    let vca = project.add_vca_track("VCA").unwrap();
+    project.add_track("Second").unwrap();
+    let members: Vec<u64> = project
+        .tracks
+        .iter()
+        .filter(|t| !t.is_vca())
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(members.len(), 2);
+    for &id in &members {
+        assert!(project.set_track_vca(id, Some(vca)));
+    }
+    assert!((project.vca_gain_at(vca, 0) - 1.0).abs() < 1e-6);
+    project.track_mut(vca).unwrap().muted = true;
+    assert_eq!(project.vca_gain_at(vca, 0), 0.0);
+    assert!(project.delete_track(vca));
+    assert!(project.tracks.iter().all(|t| t.vca.is_none()));
 }
