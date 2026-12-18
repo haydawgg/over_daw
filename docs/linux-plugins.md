@@ -87,8 +87,10 @@ Linux VST3 builds. A public release has to cover LV2 first, then VST3.
   quantum on a wall-clock deadline and a faster-than-real-time render would
   miss them all.
 - **Audio:** stereo in and out on the DAW side. A mono plug-in input hears
-  (L+R)/2 and a mono output feeds both sides. Ports beyond two, CV inputs and
-  extra atom inputs get silence or empty sequences.
+  (L+R)/2 and a mono output feeds both sides. Ports beyond two and CV inputs
+  get silence. Atom inputs other than the MIDI one carry only the editor's
+  messages (see "Editors"). Each atom port's buffer is 32 KiB, or the port's
+  `rsz:minimumSize` when larger (up to 64 MiB).
 - **MIDI:** notes, CC, pitch bend, channel and poly pressure go to the first
   atom input that supports `midi:MidiEvent`, at their sample offsets.
   All-notes-off sends CC 123 and a sustain release on all 16 channels.
@@ -112,18 +114,14 @@ Linux VST3 builds. A public release has to cover LV2 first, then VST3.
   open, which is what most current LV2 plug-ins ship (x42, LSP, DPF-based
   plug-ins). Others keep the generic controls. x42's meters, for example,
   ship only an external OpenGL editor, so they report no editor.
-- Atom-protocol editor messages (`ui:portNotification` on atom ports,
-  `patch:Set`). Editors that need them to drive the plug-in do not work.
-  LSP's LV2 editors open and their controls work, but their graphs stay
-  empty and their samplers cannot load files: use LSP's CLAP or VST3 builds,
-  which have neither gap.
 - Time and transport (`time:Position` atoms) for tempo-synced plug-ins.
 - Sidechain inputs, multi-bus output, CV, MIDI output.
 - Presets (`pset:Preset`) in the browser. State save and restore works.
 - Plug-in-written files in state (`state:makePath`, `state:mapPath`).
   Plug-ins that save sample paths keep absolute paths.
-- Parameter output from plug-ins (`patch:Set` on atom outputs, control
-  outputs other than latency).
+- Parameter output from plug-ins as DAW parameters (`patch:Set` on atom
+  outputs, control outputs other than latency). The plug-in's own editor
+  gets both; the generic controls and automation do not.
 
 ## Editors, in the child
 
@@ -146,7 +144,15 @@ window's state in each `BLOCK_OUT`. Wire version 5 → 6.
   `ui:noUserResize`/`fixedSize`, `options` (sample rate, update rate, scale
   factor), `instance-access`, and `urid:map`/`unmap` shared with the DSP.
   Control values flow both ways through shared state. Editor edits mark the
-  state dirty, so the DAW's controls follow at the next save.
+  state dirty, so the DAW's controls follow at the next save. Atom messages
+  (`atom:eventTransfer`) flow both ways through two preallocated byte rings:
+  what the editor writes to an atom input becomes an event at the start of
+  the DSP's next block, and while an editor is open, every event the DSP
+  writes to an atom output reaches it at its next idle. The audio thread
+  never blocks or allocates for this. A full ring drops the newest
+  messages; DSP messages from before an editor opened are discarded. This
+  is how LSP's LV2 editors draw their graphs and how its samplers load
+  files.
 - **VST3:** `IPlugView` embedded in our window, with the host `IRunLoop` its
   frame provides (see below).
 
@@ -257,9 +263,13 @@ process. Their licenses (x42 and LSP are GPL) do not affect OverDAW's.
   when there is none.
 - The crash test kills the child mid-playback and checks that the node turns
   silent and reports a crash.
-- The LV2 fixture has an X11 editor (`overdaw_test_ui.c`). It draws nothing,
-  but it writes a control value back, so the test checks that an editor edit
-  reaches the DSP and the DAW's controls. It skips without a display.
+- The LV2 fixture has X11 editors (`overdaw_test_ui.c`). They draw nothing.
+  The gain's editor writes a control value back, so the test checks that an
+  editor edit reaches the DSP and the DAW's controls. The echo plug-in's
+  editor sends an atom message. The DSP plays it as a level and replies on
+  its atom output, but only when that output got its `rsz:minimumSize`.
+  Hearing the reply, the editor sends a second message. So the test covers
+  atoms in both directions and the buffer size. Both skip without a display.
 - The VST3 tests bundle the `vst3_test_gain` example
   (`tests/fixtures/vst3/gain.rs`, built by `cargo test`). They cover the
   scan, a broken module, offline and live audio, automation, state in the
@@ -277,9 +287,13 @@ process. Their licenses (x42 and LSP are GPL) do not affect OverDAW's.
   # editors by exact name, all formats, with screenshots
   OVERDAW_EDITORS="Surge XT|Compressor Stereo" OVERDAW_EDITOR_SHOTS=/tmp/shots \
     cargo test -p daw-engine --lib installed_editors_open -- --ignored --nocapture
+  # LSP Sampler (LV2) loads a file sent the way its editor sends it
+  cargo test -p daw-engine --lib installed_lsp_sampler -- --ignored
   ```
 
   `OVERDAW_SWEEP=<text>` limits the sweep to names, IDs or paths containing
   that text. On 2026-12-18 it passed all 675 plug-ins from LSP 1.2.37,
   Surge XT 1.3.4 and x42-plugins (200 CLAP, 275 LV2, 200 VST3), and the
   X11 editors of Surge XT, LSP and x42 opened in every format they ship.
+  With atom messages, LSP's LV2 editors draw their graphs (compressor,
+  equalizer, spectrum analyzer) like its CLAP and VST3 builds.

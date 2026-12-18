@@ -27,8 +27,55 @@ const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const DOAP_NAME: &str = "http://usefulinc.com/ns/doap#name";
 /// Subject URI of the saved state (any stable URI works for lilv).
 const STATE_SUBJECT: &str = "urn:overdaw:lv2-state";
-/// Bytes per atom sequence buffer: room for hundreds of MIDI events.
+/// Bytes per atom sequence buffer: room for hundreds of MIDI events. A
+/// port that declares `rsz:minimumSize` gets at least that.
 const ATOM_CAPACITY: usize = 32 * 1024;
+/// The most bytes given to one atom port, whatever it asks for.
+const MAX_ATOM_CAPACITY: usize = 64 * 1024 * 1024;
+const MINIMUM_SIZE: &str = "http://lv2plug.in/ns/ext/resize-port#minimumSize";
+/// `LV2_Atom_Event` header: a frame time and an `LV2_Atom`.
+const ATOM_EVENT_HEADER: usize = 16;
+/// `LV2_Atom_Sequence` header: an `LV2_Atom` and the sequence body header.
+const SEQUENCE_HEADER: usize = 16;
+
+/// Appends one event to `sequence` from a body that may arrive in two
+/// pieces. Returns false, leaving the sequence as it was, when it is full.
+fn append_atom_event(
+    sequence: &mut LV2AtomSequence,
+    time: i64,
+    atom_type: u32,
+    body: [&[u8]; 2],
+) -> bool {
+    let size = body[0].len() + body[1].len();
+    let Ok(size_u32) = u32::try_from(size) else {
+        return false;
+    };
+    let padded = (ATOM_EVENT_HEADER + size).next_multiple_of(8);
+    // `size()` counts the sequence's own atom header; the buffer is that
+    // header, the sequence body header and `capacity()` bytes.
+    let end = sequence.size();
+    if end + padded > sequence.capacity() + SEQUENCE_HEADER {
+        return false;
+    }
+    let base = sequence.as_mut_ptr().cast::<u8>();
+    let mut event = [0_u8; ATOM_EVENT_HEADER];
+    event[..8].copy_from_slice(&time.to_ne_bytes());
+    event[8..12].copy_from_slice(&size_u32.to_ne_bytes());
+    event[12..].copy_from_slice(&atom_type.to_ne_bytes());
+    // SAFETY: the check above keeps every write inside the sequence's
+    // buffer, past its last event; then the sequence's size grows to cover
+    // the new event, padded to 8 bytes as LV2 requires.
+    unsafe {
+        let at = base.add(end);
+        std::ptr::copy_nonoverlapping(event.as_ptr(), at, ATOM_EVENT_HEADER);
+        let at = at.add(ATOM_EVENT_HEADER);
+        std::ptr::copy_nonoverlapping(body[0].as_ptr(), at, body[0].len());
+        std::ptr::copy_nonoverlapping(body[1].as_ptr(), at.add(body[0].len()), body[1].len());
+        let header = &mut (*sequence.as_mut_ptr()).atom;
+        header.size += padded as u32;
+    }
+    true
+}
 
 /// `file://` URI of a bundle directory, with the trailing slash lilv wants.
 pub(crate) fn bundle_uri(bundle: &Path) -> String {
@@ -140,6 +187,11 @@ pub(crate) struct Lv2Instance {
     atom_out: Vec<LV2AtomSequence>,
     /// Index into `atom_in` of the port that takes MIDI.
     midi_port: Option<usize>,
+    /// The port index of each `atom_in` and `atom_out` buffer.
+    atom_in_ports: Vec<u32>,
+    atom_out_ports: Vec<u32>,
+    /// The DSP's ends of the editor's atom rings, once one is attached.
+    ui_atoms: Option<crate::lv2_ui::DspAtoms>,
     midi_urid: u32,
     cv_in: Vec<Vec<f32>>,
     cv_out: Vec<Vec<f32>>,
@@ -255,9 +307,32 @@ impl Lv2Instance {
             .position(|port| takes_midi(&plugin, &port, &midi));
         let midi_urid = features.midi_urid();
         let block = |count: usize| vec![vec![0.0_f32; crate::MAX_BLOCK_FRAMES]; count];
-        let sequences = |count: usize| {
-            (0..count)
-                .map(|_| LV2AtomSequence::new(&features, ATOM_CAPACITY))
+        let minimum_size = raw_world.new_uri(MINIMUM_SIZE);
+        let atom_ports = |port_type: PortType| -> Vec<(u32, usize)> {
+            plugin
+                .ports_with_type(port_type)
+                .map(|port| {
+                    let wanted = plugin
+                        .raw()
+                        .port_by_index(port.index.0)
+                        .and_then(|raw| raw.get(&minimum_size))
+                        .and_then(|size| size.as_int())
+                        .map_or(0, |size| size.max(0) as usize);
+                    (
+                        port.index.0 as u32,
+                        wanted.clamp(ATOM_CAPACITY, MAX_ATOM_CAPACITY),
+                    )
+                })
+                .collect()
+        };
+        let (atom_in_ports, atom_out_ports) = (
+            atom_ports(PortType::AtomSequenceInput),
+            atom_ports(PortType::AtomSequenceOutput),
+        );
+        let sequences = |ports: &[(u32, usize)]| {
+            ports
+                .iter()
+                .map(|&(_, capacity)| LV2AtomSequence::new(&features, capacity))
                 .collect()
         };
         let latency_port = plugin.raw().latency_port_index();
@@ -277,8 +352,11 @@ impl Lv2Instance {
             ui_edited: false,
             audio_in: block(counts.audio_inputs),
             audio_out: block(counts.audio_outputs),
-            atom_in: sequences(counts.atom_sequence_inputs),
-            atom_out: sequences(counts.atom_sequence_outputs),
+            atom_in: sequences(&atom_in_ports),
+            atom_out: sequences(&atom_out_ports),
+            atom_in_ports: atom_in_ports.iter().map(|&(port, _)| port).collect(),
+            atom_out_ports: atom_out_ports.iter().map(|&(port, _)| port).collect(),
+            ui_atoms: None,
             cv_in: block(counts.cv_inputs),
             cv_out: block(counts.cv_outputs),
             world,
@@ -322,18 +400,19 @@ impl Lv2Instance {
         if !crate::child_editor::x11_available() {
             return false;
         }
-        let Some(spec) = self.editor_spec() else {
+        let Some((spec, atoms)) = self.editor_spec() else {
             return false;
         };
         self.ui = Some(Arc::clone(&spec.shared));
+        self.ui_atoms = atoms;
         self.publish_controls();
         main.send(crate::child_main::MainRequest::AttachLv2Ui(Box::new(spec)))
     }
 
     /// The plug-in's first X11 editor whose required features the host
-    /// provides.
-    fn editor_spec(&self) -> Option<crate::lv2_ui::Lv2UiSpec> {
-        use crate::lv2_ui::{Lv2UiSpec, UiShared, X11_UI, supported_ui_feature};
+    /// provides, and the DSP's ends of its atom rings.
+    fn editor_spec(&self) -> Option<(crate::lv2_ui::Lv2UiSpec, Option<crate::lv2_ui::DspAtoms>)> {
+        use crate::lv2_ui::{Lv2UiSpec, UiShared, X11_UI, atom_rings, supported_ui_feature};
         use std::ffi::CString;
         let plugin = self.world.plugin_by_uri(&self.uri)?;
         let raw_world = self.world.raw();
@@ -397,18 +476,41 @@ impl Lv2Instance {
                 .collect();
             let instance_handle =
                 instance_access.then(|| self.instance.raw().instance().handle() as usize);
-            return Some(Lv2UiSpec {
+            let mut is_atom_input = vec![false; port_count];
+            for &index in &self.atom_in_ports {
+                if let Some(slot) = is_atom_input.get_mut(index as usize) {
+                    *slot = true;
+                }
+            }
+            // Room for a few of the largest messages each way: an editor's
+            // writes are small, but a DSP may send whole graphs per block.
+            let largest = |sequences: &[LV2AtomSequence]| {
+                sequences.iter().map(LV2AtomSequence::capacity).max()
+            };
+            let (ui_atoms, dsp_atoms) = match (largest(&self.atom_in), largest(&self.atom_out)) {
+                (None, None) => (None, None),
+                (to_dsp, to_ui) => {
+                    let (ui, dsp) = atom_rings(
+                        to_dsp.unwrap_or(0).clamp(64 * 1024, 4 * 1024 * 1024),
+                        (2 * to_ui.unwrap_or(0)).clamp(1024 * 1024, MAX_ATOM_CAPACITY),
+                    );
+                    (Some(Arc::new(std::sync::Mutex::new(ui))), Some(dsp))
+                }
+            };
+            let spec = Lv2UiSpec {
                 plugin_uri: CString::new(self.uri.clone()).ok()?,
                 ui_uri: CString::new(ui_uri).ok()?,
                 bundle_path: CString::new(bundle_path).ok()?,
                 binary,
                 features: Arc::clone(&self.features),
                 instance_handle,
-                shared: Arc::new(UiShared::new(is_control)),
+                shared: Arc::new(UiShared::new(is_control, is_atom_input)),
+                atoms: ui_atoms,
                 port_symbols,
                 sample_rate: self.sample_rate as f32,
                 resizable,
-            });
+            };
+            return Some((spec, dsp_atoms));
         }
         None
     }
@@ -440,6 +542,71 @@ impl Lv2Instance {
                 continue;
             }
             self.ui_edited = true;
+        }
+    }
+
+    /// Moves the editor's atom messages into the DSP's atom inputs, at the
+    /// start of the block. Messages that do not fit wait for the next one.
+    fn apply_ui_atoms(&mut self) {
+        let Some(atoms) = &mut self.ui_atoms else {
+            return;
+        };
+        loop {
+            // Look before taking: a message stays queued while its port's
+            // buffer is full.
+            let Ok(chunk) = atoms.from_ui.read_chunk(12) else {
+                return;
+            };
+            let (first, second) = chunk.as_slices();
+            let mut header = [0_u8; 12];
+            header[..first.len()].copy_from_slice(first);
+            header[first.len()..].copy_from_slice(second);
+            let size = u32::from_le_bytes(header[8..].try_into().expect("4 bytes")) as usize;
+            let port = u32::from_le_bytes(header[..4].try_into().expect("4 bytes"));
+            let event = (ATOM_EVENT_HEADER + size).next_multiple_of(8);
+            // A message too big for even an empty buffer is dropped, so it
+            // cannot hold up the ones behind it.
+            let target = self
+                .atom_in_ports
+                .iter()
+                .position(|&known| known == port)
+                .filter(|&index| event <= self.atom_in[index].capacity());
+            if let Some(index) = target {
+                let sequence = &self.atom_in[index];
+                if sequence.size() + event > sequence.capacity() + SEQUENCE_HEADER {
+                    return;
+                }
+            }
+            let atom_in = &mut self.atom_in;
+            crate::lv2_ui::pop_atom(&mut atoms.from_ui, |_, atom_type, body| {
+                if let Some(index) = target {
+                    append_atom_event(&mut atom_in[index], 0, atom_type, body);
+                }
+            });
+        }
+    }
+
+    /// Sends the editor the events the DSP wrote to its atom outputs.
+    fn forward_atom_outputs(&mut self) {
+        let (Some(atoms), Some(ui)) = (&mut self.ui_atoms, &self.ui) else {
+            return;
+        };
+        if !ui.open.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        for (sequence, &port) in self.atom_out.iter().zip(&self.atom_out_ports) {
+            for event in sequence.iter() {
+                // A full ring drops the rest of this block's messages; the
+                // editor gets fresh ones next block.
+                if !crate::lv2_ui::push_atom(
+                    &mut atoms.to_ui,
+                    port,
+                    event.event.body.type_,
+                    event.data,
+                ) {
+                    return;
+                }
+            }
         }
     }
 
@@ -560,6 +727,10 @@ impl Lv2Instance {
             .min(out_l.len())
             .min(out_r.len())
             .min(crate::MAX_BLOCK_FRAMES);
+        // Editor messages go first: atom events must be in time order.
+        if !(self.bypassed || self.failed) {
+            self.apply_ui_atoms();
+        }
         let mut last_offset = 0_i64;
         for event in events {
             match event.kind {
@@ -627,6 +798,7 @@ impl Lv2Instance {
             passthrough(out_l, out_r, self.role);
             return false;
         }
+        self.forward_atom_outputs();
         let clean = |sample: f32| if sample.is_finite() { sample } else { 0.0 };
         match self.audio_out.as_slice() {
             [] => {
@@ -713,6 +885,198 @@ mod tests {
         assert_eq!(
             bundle_uri(Path::new("/tmp/é.lv2")),
             "file:///tmp/%C3%A9.lv2/"
+        );
+    }
+
+    #[test]
+    fn editor_atoms_join_the_input_sequence_until_it_is_full() {
+        let world = livi::World::new();
+        let features = world
+            .try_build_features(livi::FeaturesBuilder {
+                min_block_length: 1,
+                max_block_length: 64,
+            })
+            .unwrap();
+        let mut sequence = LV2AtomSequence::new(&features, 64);
+        let body = [1_u8, 2, 3, 4, 5];
+        // Two 24-byte events fit in 64 bytes; a third does not.
+        assert!(append_atom_event(
+            &mut sequence,
+            0,
+            7,
+            [&body[..2], &body[2..]]
+        ));
+        assert!(append_atom_event(&mut sequence, 3, 8, [&body, &[]]));
+        assert!(!append_atom_event(&mut sequence, 4, 9, [&body, &[]]));
+        let events: Vec<(i64, u32, Vec<u8>)> = sequence
+            .iter()
+            .map(|event| {
+                (
+                    event.event.time_in_frames,
+                    event.event.body.type_,
+                    event.data.to_vec(),
+                )
+            })
+            .collect();
+        assert_eq!(events, [(0, 7, body.to_vec()), (3, 8, body.to_vec())]);
+    }
+
+    /// Writes a 48 kHz mono WAV of a 440 Hz tone.
+    fn write_tone(path: &Path) {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(path, spec).unwrap();
+        for i in 0..48_000 {
+            let phase = i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0;
+            writer
+                .write_sample((phase.sin() * 0.5 * f32::from(i16::MAX)) as i16)
+                .unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+
+    /// Plays notes 24..=108 for a few blocks and returns the peak level.
+    fn peak_of_notes(lv2: &mut Lv2Instance) -> f32 {
+        let notes: Vec<IsolationEvent> = (24..=108)
+            .map(|note| IsolationEvent {
+                sample_offset: 0,
+                kind: crate::plugin_isolation::EVENT_NOTE_ON,
+                a: note,
+                b: 100,
+                value: 0.0,
+                note_id: None,
+                channel: None,
+            })
+            .collect();
+        let (silence, mut l, mut r) = (vec![0.0; 512], vec![0.0; 512], vec![0.0; 512]);
+        let mut peak = 0.0_f32;
+        for block in 0..40 {
+            let events = if block == 0 { &notes[..] } else { &[] };
+            assert!(lv2.process(&silence, &silence, &mut l, &mut r, 512, events));
+            peak = l.iter().chain(&r).fold(peak, |peak, s| peak.max(s.abs()));
+        }
+        let offs: Vec<IsolationEvent> = notes
+            .iter()
+            .map(|event| IsolationEvent {
+                kind: crate::plugin_isolation::EVENT_NOTE_OFF,
+                ..*event
+            })
+            .collect();
+        for block in 0..40 {
+            let events = if block == 0 { &offs[..] } else { &[] };
+            lv2.process(&silence, &silence, &mut l, &mut r, 512, events);
+        }
+        peak
+    }
+
+    /// Opt-in: `cargo test -p daw-engine --lib lsp_sampler -- --ignored`
+    /// with lsp-plugins-lv2 installed. Sends LSP Sampler the `patch:Set`
+    /// its editor sends when the user picks a file, through the same rings,
+    /// and checks the sample plays and comes back with the saved state.
+    #[test]
+    #[ignore = "needs lsp-plugins-lv2 installed"]
+    fn installed_lsp_sampler_loads_a_file_its_editor_sends() {
+        use crate::lv2_ui::{UiAtoms, push_atom};
+        use std::sync::atomic::Ordering;
+        let bundle = Path::new("/usr/lib/lv2/lsp-plugins.lv2");
+        assert!(bundle.exists(), "lsp-plugins-lv2 is not installed");
+        const ID: &str = "lv2:http://lsp-plug.in/plugins/lv2/sampler_mono";
+        let dir = std::env::temp_dir().join(format!("overdaw-lsp-sampler-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("tone.wav");
+        write_tone(&wav);
+
+        let load = |state: Option<&[u8]>| {
+            let mut lv2 = Lv2Instance::load(
+                bundle,
+                ID,
+                ClapPluginRole::Instrument,
+                48_000,
+                512,
+                0,
+                state,
+            )
+            .unwrap();
+            let (spec, dsp) = lv2.editor_spec().expect("LSP Sampler has an X11 editor");
+            lv2.ui = Some(Arc::clone(&spec.shared));
+            lv2.ui_atoms = dsp;
+            spec.shared.open.store(true, Ordering::Release);
+            (lv2, spec.atoms.expect("LSP Sampler has atom ports"))
+        };
+        let drain = |ui: &mut UiAtoms| {
+            while crate::lv2_ui::pop_atom(&mut ui.from_dsp, |_, _, _| ()).is_some() {}
+        };
+
+        let (mut lv2, ui) = load(None);
+        let silent = peak_of_notes(&mut lv2);
+        assert!(silent < 1e-4, "an empty sampler played {silent}");
+
+        // patch:Set { patch:property ports#sf_0, patch:value "<path>" }.
+        let urid = |uri: &str| {
+            lv2.features
+                .urid(&std::ffi::CString::new(uri).unwrap())
+                .to_ne_bytes()
+        };
+        let mut path = wav.to_str().unwrap().as_bytes().to_vec();
+        path.push(0);
+        let mut body = Vec::new();
+        body.extend_from_slice(&0_u32.to_ne_bytes());
+        body.extend_from_slice(&urid("http://lv2plug.in/ns/ext/patch#Set"));
+        body.extend_from_slice(&urid("http://lv2plug.in/ns/ext/patch#property"));
+        body.extend_from_slice(&0_u32.to_ne_bytes());
+        body.extend_from_slice(&4_u32.to_ne_bytes());
+        body.extend_from_slice(&urid("http://lv2plug.in/ns/ext/atom#URID"));
+        body.extend_from_slice(&urid(
+            "http://lsp-plug.in/plugins/lv2/sampler_mono/ports#sf_0",
+        ));
+        body.extend_from_slice(&[0; 4]);
+        body.extend_from_slice(&urid("http://lv2plug.in/ns/ext/patch#value"));
+        body.extend_from_slice(&0_u32.to_ne_bytes());
+        body.extend_from_slice(&(path.len() as u32).to_ne_bytes());
+        body.extend_from_slice(&urid("http://lv2plug.in/ns/ext/atom#Path"));
+        body.extend_from_slice(&path);
+        body.resize(body.len().next_multiple_of(8), 0);
+        let object = u32::from_ne_bytes(urid("http://lv2plug.in/ns/ext/atom#Object"));
+        let port = lv2.atom_in_ports[0];
+        assert!(push_atom(
+            &mut ui.lock().unwrap().to_dsp,
+            port,
+            object,
+            &body
+        ));
+
+        // LSP loads the file on its worker thread.
+        let mut played = 0.0;
+        for _ in 0..50 {
+            drain(&mut ui.lock().unwrap());
+            played = peak_of_notes(&mut lv2);
+            if played > 0.01 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(played > 0.01, "the loaded sample never played");
+
+        let state = lv2.save_state().expect("LSP Sampler saves its state");
+        drop(lv2);
+        let (mut restored, ui) = load(Some(&state));
+        let mut replayed = 0.0;
+        for _ in 0..50 {
+            drain(&mut ui.lock().unwrap());
+            replayed = peak_of_notes(&mut restored);
+            if replayed > 0.01 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            replayed > 0.01,
+            "the sample did not come back with the state"
         );
     }
 }

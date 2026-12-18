@@ -199,6 +199,7 @@ fn lv2_fixture() -> Option<(tempfile::TempDir, PathBuf)> {
 
 const GAIN: &str = "lv2:urn:overdaw:test:gain";
 const BEEP: &str = "lv2:urn:overdaw:test:beep";
+const ECHO: &str = "lv2:urn:overdaw:test:echo";
 
 #[test]
 fn lv2_discovery_lists_the_fixture_as_an_instrument_and_an_effect() {
@@ -219,12 +220,12 @@ fn lv2_discovery_lists_the_fixture_as_an_instrument_and_an_effect() {
 
     let found = scan_clap_plugins_in_checked(&[root]).expect(HOST_REQUIRED);
     let ids: Vec<_> = found.iter().map(|p| p.id.as_str()).collect();
-    assert_eq!(ids, [BEEP, GAIN], "sorted by name");
+    assert_eq!(ids, [BEEP, ECHO, GAIN], "sorted by name");
     let beep = &found[0];
     assert!(beep.is_instrument && !beep.is_effect);
     assert_eq!(beep.format_name(), "LV2");
     assert!(beep.default_isolation(), "LV2 always runs in the child");
-    let gain = &found[1];
+    let gain = &found[2];
     assert!(gain.is_effect && !gain.is_instrument);
     assert_eq!(gain.vendor.as_deref(), Some("OverDAW tests"));
     assert!(gain.features.iter().any(|f| f == "amplifier"));
@@ -570,6 +571,61 @@ fn lv2_editor_opens_in_the_child_and_its_knob_moves_reach_the_dsp() {
     loaded.close_editor();
     render(&mut node, 0.25, 4);
     assert!(!loaded.editor_open());
+    loaded.deactivate_node(node);
+}
+
+// Editors open only where the helper has an X11 main loop.
+#[cfg(target_os = "linux")]
+#[test]
+fn lv2_editor_atom_messages_reach_the_dsp_and_its_replies_reach_the_editor() {
+    let Some((_dir, bundle)) = lv2_fixture() else {
+        return;
+    };
+    let (mut loaded, mut node) = spawn_child_node(
+        &bundle.display().to_string(),
+        ECHO,
+        "Echo",
+        ClapPluginRole::Effect(0),
+        48_000,
+        256,
+        None,
+        true,
+    )
+    .expect(HOST_REQUIRED);
+    if !crate::child_editor::x11_available() {
+        return;
+    }
+    let (left, _) = render(&mut node, 0.25, 2);
+    assert!(left.iter().all(|&s| s == 0.0), "silent until a message");
+    if loaded.open_editor("OverDAW test — Echo").is_err() {
+        eprintln!("skipping: the X server refused the editor window");
+        return;
+    }
+    // The editor sends 42 (DC 0.42); the DSP replies 43 on its notify
+    // port, only if that port got its rsz:minimumSize; hearing it, the
+    // editor sends 44.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut heard = Vec::new();
+    loop {
+        let (left, right) = render(&mut node, 0.25, 2);
+        let level = left[left.len() - 1];
+        assert_eq!(level, right[right.len() - 1]);
+        if heard.last() != Some(&level) {
+            heard.push(level);
+        }
+        if (level - 0.44).abs() < 1e-6 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        loaded.poll_editor();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the round trip stalled; levels heard: {heard:?}"
+        );
+    }
+    assert_eq!(heard.len(), 3, "0, then 0.42, then 0.44: {heard:?}");
+    assert!((heard[1] - 0.42).abs() < 1e-6, "{heard:?}");
+    loaded.close_editor();
     loaded.deactivate_node(node);
 }
 

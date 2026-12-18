@@ -11,6 +11,10 @@
  *                        "shape" (set by CC 70 >= 64) is on. The shape is
  *                        not a port: it is saved through the State
  *                        extension, so restoring it proves state works.
+ * urn:overdaw:test:echo  Editor messages. Each atom:Int n on its control
+ *                        port sets a DC output of n / 100 and, when the
+ *                        host gave the notify port its rsz:minimumSize,
+ *                        replies with atom:Int n + 1 there.
  *
  * SPDX-License-Identifier: MIT OR Apache-2.0
  */
@@ -109,6 +113,84 @@ static void gain_run(LV2_Handle h, uint32_t n) {
             g->out[c][i] = g->in[c][i] * k;
     if (g->latency)
         *g->latency = 7.0f;
+}
+
+/* ---- echo ---- */
+
+/* The notify port's rsz:minimumSize in plugins.ttl. */
+#define ECHO_NOTIFY_SIZE 65536u
+
+typedef struct {
+    const LV2_Atom_Sequence *control;
+    LV2_Atom_Sequence *notify;
+    const float *in[2];
+    float *out[2];
+    LV2_URID atom_int, atom_sequence;
+    float level;
+} Echo;
+
+static LV2_Handle echo_instantiate(const LV2_Descriptor *d, double rate, const char *path,
+                                   const LV2_Feature *const *features) {
+    (void)d;
+    (void)rate;
+    (void)path;
+    const LV2_URID_Map *map = NULL;
+    for (int i = 0; features && features[i]; ++i)
+        if (!strcmp(features[i]->URI, URID_MAP))
+            map = features[i]->data;
+    if (!map)
+        return NULL;
+    Echo *e = calloc(1, sizeof(Echo));
+    e->atom_int = map->map(map->handle, "http://lv2plug.in/ns/ext/atom#Int");
+    e->atom_sequence = map->map(map->handle, "http://lv2plug.in/ns/ext/atom#Sequence");
+    return e;
+}
+
+static void echo_connect(LV2_Handle h, uint32_t port, void *data) {
+    Echo *e = h;
+    switch (port) {
+    case 0: e->control = data; break;
+    case 1: e->notify = data; break;
+    case 2: e->in[0] = data; break;
+    case 3: e->in[1] = data; break;
+    case 4: e->out[0] = data; break;
+    case 5: e->out[1] = data; break;
+    }
+}
+
+static void echo_run(LV2_Handle h, uint32_t n) {
+    Echo *e = h;
+    /* The host hands over an empty chunk whose size is the room it has. */
+    uint32_t room = e->notify->atom.size;
+    e->notify->atom.type = e->atom_sequence;
+    e->notify->atom.size = sizeof(LV2_Atom_Sequence_Body);
+    e->notify->body.unit = 0;
+    e->notify->body.pad = 0;
+    const uint8_t *body = (const uint8_t *)&e->control->body;
+    uint32_t size = e->control->atom.size;
+    uint32_t offset = sizeof(LV2_Atom_Sequence_Body);
+    while (offset + sizeof(LV2_Atom_Event) <= size) {
+        const LV2_Atom_Event *ev = (const LV2_Atom_Event *)(body + offset);
+        if (ev->body.type == e->atom_int && ev->body.size == sizeof(int32_t)) {
+            int32_t value = *(const int32_t *)(ev + 1);
+            e->level = (float)value / 100.0f;
+            uint32_t used = e->notify->atom.size;
+            uint32_t event = (sizeof(LV2_Atom_Event) + sizeof(int32_t) + 7u) & ~7u;
+            if (room >= ECHO_NOTIFY_SIZE && used + event <= room) {
+                LV2_Atom_Event *reply =
+                    (LV2_Atom_Event *)((uint8_t *)&e->notify->body + used);
+                reply->frames = 0;
+                reply->body.size = sizeof(int32_t);
+                reply->body.type = e->atom_int;
+                *(int32_t *)(reply + 1) = value + 1;
+                e->notify->atom.size = used + event;
+            }
+        }
+        offset += (sizeof(LV2_Atom_Event) + ev->body.size + 7u) & ~7u;
+    }
+    for (int c = 0; c < 2; ++c)
+        for (uint32_t i = 0; i < n; ++i)
+            e->out[c][i] = e->level;
 }
 
 /* ---- beep ---- */
@@ -232,8 +314,10 @@ static const LV2_Descriptor descriptors[] = {
      no_extension},
     {"urn:overdaw:test:beep", beep_instantiate, beep_connect, nothing, beep_run, nothing, free,
      beep_extension},
+    {"urn:overdaw:test:echo", echo_instantiate, echo_connect, nothing, echo_run, nothing, free,
+     no_extension},
 };
 
 __attribute__((visibility("default"))) const LV2_Descriptor *lv2_descriptor(uint32_t index) {
-    return index < 2 ? &descriptors[index] : NULL;
+    return index < 3 ? &descriptors[index] : NULL;
 }
