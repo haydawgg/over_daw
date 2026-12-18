@@ -3,10 +3,26 @@
 
 /// Iterative radix-2 FFT magnitudes (bins `0..magnitudes.len()`, at most
 /// `len/2`) of a real signal whose length is a power of two. Allocates its
-/// scratch, so never call it on the audio thread.
+/// scratch, so never call it on the audio thread. Bins past `len` are left
+/// untouched.
+///
+/// # Panics
+///
+/// Panics if `input.len()` is not a power of two (including zero).
 pub fn fft_magnitudes(input: &[f32], magnitudes: &mut [f32]) {
     let n = input.len();
-    assert!(n.is_power_of_two());
+    assert!(
+        n.is_power_of_two(),
+        "fft_magnitudes needs a power-of-two length, got {n}"
+    );
+    if n == 1 {
+        // A one-point transform is the sample itself; the bit-reversal
+        // shift below would overflow for zero index bits.
+        if let Some(dc) = magnitudes.first_mut() {
+            *dc = input[0].abs();
+        }
+        return;
+    }
     let mut re: Vec<f32> = input.to_vec();
     let mut im = vec![0.0_f32; n];
     // Bit-reversal permutation.
@@ -44,7 +60,7 @@ pub fn fft_magnitudes(input: &[f32], magnitudes: &mut [f32]) {
         }
         len *= 2;
     }
-    for (bin, slot) in magnitudes.iter_mut().enumerate() {
+    for (bin, slot) in magnitudes.iter_mut().take(n).enumerate() {
         *slot = (re[bin] * re[bin] + im[bin] * im[bin]).sqrt();
     }
 }
@@ -70,5 +86,24 @@ mod tests {
             .0;
         assert_eq!(peak, bin);
         assert!((magnitudes[bin] - n as f32 / 2.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn tiny_inputs_and_oversized_outputs_do_not_panic() {
+        let mut one = [9.0_f32; 4];
+        fft_magnitudes(&[-0.5], &mut one);
+        assert_eq!(one, [0.5, 9.0, 9.0, 9.0]);
+
+        let mut two = [9.0_f32; 4];
+        fft_magnitudes(&[1.0, 1.0], &mut two);
+        assert_eq!(two, [2.0, 0.0, 9.0, 9.0]);
+
+        fft_magnitudes(&[1.0, 0.0, 0.0, 0.0], &mut []);
+    }
+
+    #[test]
+    #[should_panic(expected = "power-of-two")]
+    fn empty_input_is_rejected_with_a_message() {
+        fft_magnitudes(&[], &mut [0.0]);
     }
 }
