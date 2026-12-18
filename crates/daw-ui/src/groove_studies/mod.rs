@@ -321,6 +321,9 @@ impl Lab {
         if pressed(Key::P) {
             self.audition(ctx);
         }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::E)) {
+            self.export();
+        }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Z)) {
             self.undo();
         }
