@@ -15,9 +15,10 @@ use std::sync::{Arc, Mutex};
 
 use clack_host::events::event_types::{TransportEvent, TransportFlags};
 use plughost_core::{
-    AudioBusRole, AudioDirection, BarPosition, BlockContext, Event, Events, HostIdentity, Layout,
-    LoopRegion, ParameterChange, ParameterEvent, PluginKind, PluginState, ProcessConfig,
-    ProcessMode, SampleFormat, StatePurpose, TimeSignature, Transport,
+    AudioBusConfig, AudioBusRole, AudioConfig, AudioDirection, BarPosition, BlockContext, Event,
+    EventConfig, Events, HostIdentity, Layout, LoopRegion, ParameterChange, ParameterEvent,
+    PluginKind, PluginState, ProcessConfig, ProcessMode, SampleFormat, StatePurpose, TimeSignature,
+    Transport,
 };
 use plughost_formats::{BlockProcessor, EditorRequest, EditorView, HostedPlugin, ResizeRequest};
 
@@ -111,6 +112,9 @@ pub(crate) struct Vst3Main {
     plugin: plughost_formats::vst3::Plugin,
     shown: Shown,
     config: ProcessConfig,
+    /// With a sidechain, every bus it was prepared with: a restart prepares
+    /// the same buses again.
+    sidechain_config: Option<AudioConfig>,
     scales: Vec<(u32, ParamScale)>,
     /// Each control's unit label (`ParameterInfo::units`), when it has one.
     units: HashMap<u32, String>,
@@ -131,8 +135,14 @@ pub(crate) struct Vst3Audio {
     in_channels: usize,
     /// Prepared output channels: 1 (copied to both sides) or 2.
     out_channels: usize,
+    /// The auxiliary input bus fed by the sidechain, when one is prepared.
+    sidechain: Option<SidechainBus>,
     /// The averaged input for a mono plug-in; never grows.
     mono_in: Vec<f32>,
+    /// The averaged sidechain for a mono auxiliary bus; never grows.
+    mono_side: Vec<f32>,
+    /// What an unrouted sidechain hears; never written.
+    silence: Vec<f32>,
     midi_channel: u8,
     sample_rate: f64,
     bypassed: bool,
@@ -146,6 +156,111 @@ pub(crate) struct Vst3Audio {
     restart: Arc<AtomicBool>,
     shown: Shown,
     latency: Arc<AtomicU32>,
+}
+
+/// The auxiliary input bus prepared as the sidechain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SidechainBus {
+    /// 1 (fed L+R averaged) or 2.
+    channels: usize,
+    /// The plug-in numbers it before its main input bus, so its channels
+    /// come first.
+    first: bool,
+}
+
+/// Prepares an effect again with its first auxiliary input bus active
+/// beside the main buses of `config`, as its sidechain, the way the
+/// Windows/macOS bridge does. `Ok(None)` leaves it prepared with `config`
+/// alone: it has no such bus, or refused it. `Err` when it then refuses
+/// `config` too.
+fn prepare_sidechain(
+    hosted: &mut dyn HostedPlugin,
+    config: &ProcessConfig,
+) -> Result<Option<(AudioConfig, SidechainBus)>, String> {
+    let Some(found) = sidechain_config(hosted, config) else {
+        return Ok(None);
+    };
+    let (audio, bus, main_id, aux_id, side) = found;
+    let refused = match hosted.prepare_audio(&audio) {
+        Ok(negotiated) => {
+            // Only a plug-in that kept both buses as asked is fed this way.
+            let kept = |id, layout: Layout| {
+                negotiated.iter().any(|bus| {
+                    bus.direction == AudioDirection::Input
+                        && bus.id == id
+                        && bus.active != Some(false)
+                        && bus.channels as usize == layout.channels()
+                })
+            };
+            if kept(main_id, config.input) && kept(aux_id, side) {
+                return Ok(Some((audio, bus)));
+            }
+            "it changed the buses".to_owned()
+        }
+        Err(err) => err.to_string(),
+    };
+    eprintln!("overdaw-plugin-host: VST3 sidechain bus not used: {refused}");
+    hosted
+        .prepare(config)
+        .map(|()| None)
+        .map_err(|err| format!("the plug-in refused its audio layout: {err}"))
+}
+
+/// The buses [`prepare_sidechain`] asks for, with the sidechain bus, the
+/// main input and auxiliary bus IDs and the auxiliary layout; `None` when
+/// the effect has no auxiliary input bus.
+fn sidechain_config(
+    hosted: &mut dyn HostedPlugin,
+    config: &ProcessConfig,
+) -> Option<(AudioConfig, SidechainBus, u64, u64, Layout)> {
+    let buses = hosted.audio_buses().ok()?;
+    let find = |direction, role| {
+        buses
+            .iter()
+            .find(|bus| bus.direction == direction && bus.role == role)
+    };
+    let main_in = find(AudioDirection::Input, AudioBusRole::Main)?;
+    let main_out = find(AudioDirection::Output, AudioBusRole::Main)?;
+    let aux =
+        find(AudioDirection::Input, AudioBusRole::Auxiliary).filter(|bus| bus.channels > 0)?;
+    if config.input == Layout::None {
+        return None;
+    }
+    let side = if aux.channels == 1 {
+        Layout::Mono
+    } else {
+        Layout::Stereo
+    };
+    // The event ports main-bus preparation activates: the first of each.
+    let ports = hosted.event_ports().unwrap_or_default();
+    let first = |direction| -> Vec<u64> {
+        ports
+            .iter()
+            .any(|port| port.direction == direction)
+            .then_some(0)
+            .into_iter()
+            .collect()
+    };
+    let audio = AudioConfig::new(
+        config.sample_rate,
+        config.max_block_size,
+        config.sample_format,
+        vec![
+            AudioBusConfig::new(main_in.id, config.input, true),
+            AudioBusConfig::new(aux.id, side, true),
+        ],
+        vec![AudioBusConfig::new(main_out.id, config.output, true)],
+    )
+    .with_mode(config.mode)
+    .with_events(EventConfig::new(
+        first(AudioDirection::Input),
+        first(AudioDirection::Output),
+    ));
+    let bus = SidechainBus {
+        channels: side.channels(),
+        first: aux.index < main_in.index,
+    };
+    Some((audio, bus, main_in.id, aux.id, side))
 }
 
 /// Loads `spec` on the main thread.
@@ -214,6 +329,11 @@ pub(crate) fn load(spec: &LoadSpec) -> Result<(Vst3Main, Box<Vst3Audio>, LoadRep
         }
     }
     let config = prepared.map_err(|err| format!("the plug-in refused its audio layout: {err}"))?;
+    let sidechain = if instrument {
+        None
+    } else {
+        prepare_sidechain(hosted, &config)?
+    };
     // Restore only once the plug-in knows its sample rate and block size, as
     // the Windows/macOS bridge does: LSP's VST3s crash (SIGFPE, SIGSEGV)
     // when given a state before setupProcessing.
@@ -229,7 +349,7 @@ pub(crate) fn load(spec: &LoadSpec) -> Result<(Vst3Main, Box<Vst3Audio>, LoadRep
         audio_inputs: if config.input == Layout::None { 0 } else { 2 },
         audio_outputs: 2,
         midi_input: true,
-        sidechain_inputs: 0,
+        sidechain_inputs: sidechain.as_ref().map_or(0, |(_, bus)| bus.channels as u8),
         params: Vec::new(),
     };
     let mut scales = Vec::new();
@@ -312,7 +432,10 @@ pub(crate) fn load(spec: &LoadSpec) -> Result<(Vst3Main, Box<Vst3Audio>, LoadRep
         role: spec.role,
         in_channels: config.input.channels(),
         out_channels: config.output.channels(),
+        sidechain: sidechain.as_ref().map(|&(_, bus)| bus),
         mono_in: vec![0.0; crate::MAX_BLOCK_FRAMES],
+        mono_side: vec![0.0; crate::MAX_BLOCK_FRAMES],
+        silence: vec![0.0; crate::MAX_BLOCK_FRAMES],
         midi_channel: spec.midi_channel,
         sample_rate,
         bypassed: false,
@@ -330,6 +453,7 @@ pub(crate) fn load(spec: &LoadSpec) -> Result<(Vst3Main, Box<Vst3Audio>, LoadRep
         plugin,
         shown,
         config,
+        sidechain_config: sidechain.map(|(audio, _)| audio),
         scales,
         units,
         edited,
@@ -399,7 +523,11 @@ impl Vst3Main {
             self.edited.store(true, Ordering::Release);
         }
         if self.restart.load(Ordering::Acquire) {
-            match HostedPlugin::prepare(&mut self.plugin, &self.config) {
+            let prepared = match &self.sidechain_config {
+                Some(audio) => HostedPlugin::prepare_audio(&mut self.plugin, audio).map(drop),
+                None => HostedPlugin::prepare(&mut self.plugin, &self.config),
+            };
+            match prepared {
                 Ok(()) => {
                     // A restart is how VST3 applies a new latency: publish
                     // it before processing resumes.
@@ -473,6 +601,7 @@ impl Vst3Audio {
         &mut self,
         in_l: &[f32],
         in_r: &[f32],
+        sidechain: Option<(&[f32], &[f32])>,
         out_l: &mut [f32],
         out_r: &mut [f32],
         frames: usize,
@@ -570,13 +699,42 @@ impl Vst3Audio {
                 *mono = 0.5 * (l + r);
             }
         }
-        let stereo_in: [&[f32]; 2] = [&in_l[..frames], &in_r[..frames]];
-        let mono_in: [&[f32]; 1] = [&self.mono_in[..frames]];
-        let inputs: &[&[f32]] = match self.in_channels {
-            0 => &[],
-            1 => &mono_in,
-            _ => &stereo_in,
+        // An unrouted sidechain is silence.
+        let (side_l, side_r) = sidechain
+            .filter(|(l, r)| l.len() >= frames && r.len() >= frames)
+            .unwrap_or((&self.silence, &self.silence));
+        if self.sidechain.is_some_and(|bus| bus.channels == 1) {
+            for ((mono, l), r) in self.mono_side[..frames]
+                .iter_mut()
+                .zip(&side_l[..frames])
+                .zip(&side_r[..frames])
+            {
+                *mono = 0.5 * (l + r);
+            }
+        }
+        let main: [&[f32]; 2] = match self.in_channels {
+            0 => [&[], &[]],
+            1 => [&self.mono_in[..frames], &[]],
+            _ => [&in_l[..frames], &in_r[..frames]],
         };
+        let side: [&[f32]; 2] = match self.sidechain {
+            None => [&[], &[]],
+            Some(bus) if bus.channels == 1 => [&self.mono_side[..frames], &[]],
+            Some(_) => [&side_l[..frames], &side_r[..frames]],
+        };
+        let main = &main[..self.in_channels.min(2)];
+        let side = &side[..self.sidechain.map_or(0, |bus| bus.channels.min(2))];
+        // Native bus order; a fixed array keeps the block free of allocation.
+        let (first, second) = if self.sidechain.is_some_and(|bus| bus.first) {
+            (side, main)
+        } else {
+            (main, side)
+        };
+        let mut ordered: [&[f32]; 4] = [&[]; 4];
+        for (slot, channel) in ordered.iter_mut().zip(first.iter().chain(second)) {
+            *slot = channel;
+        }
+        let inputs = &ordered[..first.len() + second.len()];
         let result = if self.out_channels == 1 {
             let mut outputs: [&mut [f32]; 1] = [&mut out_l[..frames]];
             self.processor.process_audio_f32(

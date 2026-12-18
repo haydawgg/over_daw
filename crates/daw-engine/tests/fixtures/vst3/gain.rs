@@ -2,8 +2,9 @@
 // (https://github.com/coupler-rs/vst3-rs, MIT OR Apache-2.0), with this
 // header, the lint allowance below, edition-2024 `unsafe(no_mangle)`, and an
 // OverDAW addition: on Linux the controller keeps its component handler and
-// offers a test editor view (`mod view` at the end), and the gain shows in
-// decibels. Built by `cargo test` as
+// offers a test editor view (`mod view` at the end), the gain shows in
+// decibels, and an auxiliary input bus ("Sidechain", off by default, as wide
+// as the main bus) is added to the output. Built by `cargo test` as
 // the `vst3_test_gain` example; the Linux VST3 tests bundle it as a .vst3 and
 // load it in overdaw-plugin-host.
 #![allow(unsafe_op_in_unsafe_fn, clippy::all, clippy::unwrap_used)]
@@ -118,7 +119,7 @@ impl IComponentTrait for GainProcessor {
     unsafe fn getBusCount(&self, mediaType: MediaType, dir: BusDirection) -> i32 {
         match mediaType as BusDirections {
             MediaTypes_::kAudio => match dir as BusDirections {
-                BusDirections_::kInput => 1,
+                BusDirections_::kInput => 2,
                 BusDirections_::kOutput => 1,
                 _ => 0,
             },
@@ -146,6 +147,18 @@ impl IComponentTrait for GainProcessor {
                         copy_wstring("Input", &mut bus.name);
                         bus.busType = BusTypes_::kMain as BusType;
                         bus.flags = BusInfo_::BusFlags_::kDefaultActive as u32;
+
+                        kResultOk
+                    }
+                    1 => {
+                        let bus = &mut *bus;
+
+                        bus.mediaType = MediaTypes_::kAudio as MediaType;
+                        bus.direction = BusDirections_::kInput as BusDirection;
+                        bus.channelCount = self.channels;
+                        copy_wstring("Sidechain", &mut bus.name);
+                        bus.busType = BusTypes_::kAux as BusType;
+                        bus.flags = 0;
 
                         kResultOk
                     }
@@ -239,11 +252,12 @@ impl IAudioProcessorTrait for GainProcessor {
         outputs: *mut SpeakerArrangement,
         num_outs: i32,
     ) -> tresult {
-        if num_ins != 1 || num_outs != 1 {
+        if !(1..=2).contains(&num_ins) || num_outs != 1 {
             return kResultFalse;
         }
 
-        if *inputs != self.arrangement() || *outputs != self.arrangement() {
+        let inputs = slice::from_raw_parts(inputs, num_ins as usize);
+        if inputs.iter().any(|&arr| arr != self.arrangement()) || *outputs != self.arrangement() {
             return kResultFalse;
         }
 
@@ -258,7 +272,7 @@ impl IAudioProcessorTrait for GainProcessor {
     ) -> tresult {
         match dir as BusDirections {
             BusDirections_::kInput => {
-                if index == 0 {
+                if index == 0 || index == 1 {
                     *arr = self.arrangement();
                     kResultOk
                 } else {
@@ -334,7 +348,7 @@ impl IAudioProcessorTrait for GainProcessor {
 
         let num_samples = process_data.numSamples as usize;
 
-        if process_data.numInputs != 1 || process_data.numOutputs != 1 {
+        if !(1..=2).contains(&process_data.numInputs) || process_data.numOutputs != 1 {
             return kResultOk;
         }
 
@@ -357,11 +371,18 @@ impl IAudioProcessorTrait for GainProcessor {
             output_buses[0].numChannels as usize,
         );
 
-        for (&input, &output) in input_channels.iter().zip(output_channels) {
+        // The sidechain, when the host activated it at full width.
+        let side_channels = input_buses
+            .get(1)
+            .filter(|bus| bus.numChannels == channels)
+            .map(|bus| slice::from_raw_parts(bus.__field0.channelBuffers32, channels as usize));
+
+        for (index, (&input, &output)) in input_channels.iter().zip(output_channels).enumerate() {
             let input = slice::from_raw_parts(input, num_samples);
             let output = slice::from_raw_parts_mut(output, num_samples);
+            let side = side_channels.map(|side| slice::from_raw_parts(side[index], num_samples));
             for i in 0..num_samples {
-                output[i] = gain * input[i];
+                output[i] = gain * input[i] + side.map_or(0.0, |side| side[i]);
             }
         }
 

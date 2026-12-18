@@ -97,9 +97,17 @@ Linux VST3 builds. A public release has to cover LV2 first, then VST3.
 - **Parameters:** each input control port is one generic parameter, with the
   port index as ID, through the existing generic-controls path. Toggled,
   integer and enumeration ports are stepped. Scale points become value
-  labels. Modulation adds to the base value, clamped to the range.
+  labels. A port's `units:unit` sets how its value shows: the units
+  extension's own units (dB, Hz, ms and so on), or the plug-in's
+  `units:render` template or `units:symbol`. Modulation adds to the base
+  value, clamped to the range.
 - **Latency:** read from the `lv2:latency` control output after one silent
-  block at load, the way jalv does it.
+  block at load, the way jalv does it, and again after every block. Each
+  block's reply carries it to the DAW, so delay compensation follows a
+  change without reopening the project.
+- **Sidechain:** audio inputs with `lv2:isSideChain` are fed from the
+  track's sidechain route (a mono one hears both sides averaged, an unrouted
+  one hears silence). They are not counted as main inputs.
 - **State:** the LV2 State extension through lilv, including port values.
   The blob saved in the project is `ODLV2` + version + a port-value table +
   the lilv state as Turtle. The value table refreshes the generic controls
@@ -115,7 +123,7 @@ Linux VST3 builds. A public release has to cover LV2 first, then VST3.
   plug-ins). Others keep the generic controls. x42's meters, for example,
   ship only an external OpenGL editor, so they report no editor.
 - Time and transport (`time:Position` atoms) for tempo-synced plug-ins.
-- Sidechain inputs, multi-bus output, CV, MIDI output.
+- Multi-bus output, CV, MIDI output.
 - Presets (`pset:Preset`) in the browser. State save and restore works.
 - Plug-in-written files in state (`state:makePath`, `state:mapPath`).
   Plug-ins that save sample paths keep absolute paths.
@@ -192,12 +200,20 @@ bridge keeps using them through `plughost`.
 - **Audio:** the plug-in's own main-bus widths first, then stereo
   (instruments: no input, or stereo when the plug-in insists). A mono input
   hears the average of both sides, and a mono output plays on both, as for
-  CLAP. MIDI as for LV2.
+  CLAP. MIDI as for LV2. An effect's first auxiliary input bus is prepared
+  beside the main buses, as the Windows/macOS bridge does, and fed from the
+  track's sidechain route (silence when unrouted). A plug-in that refuses it
+  runs on its main buses alone.
 - **State is restored after the plug-in is prepared**, as the bridge does.
   LSP's VST3s crash when given a state before `setupProcessing`.
 - **Parameters:** visible, writable parameters become generic controls,
   0..1 for continuous ones and whole steps (with the plug-in's choice names
-  up to 128 steps) for stepped ones. Bypass is the host's.
+  up to 128 steps) for stepped ones. Bypass is the host's. Values show as
+  the plug-in's own text with its units (`-6.0 dB`), refreshed with each
+  state save. Values between saves show as numbers.
+- **Latency:** a latency change arrives as a restart request; the child
+  prepares the plug-in again and reports the new latency with the next
+  blocks.
 - **Search paths:** `VST3_PATH`, then `~/.vst3`, `/usr/lib/vst3`,
   `/usr/local/lib/vst3`.
 
@@ -205,13 +221,9 @@ bridge keeps using them through `plughost`.
 
 - Gestures made in a plug-in's own editor are not recorded as automation; the
   edit itself is kept (it is in the plug-in's state).
-- Latency changes and restart requests after load are not reported to the DAW
-  for child-only plug-ins (LV2, Linux VST3). A VST3 restart is handled in the
-  child: processing holds, the main thread prepares it again, and audio
-  resumes.
-- Parameter text uses the generic display (numbers, or the step names), not
-  the plug-in's own formatting.
-- Sidechain inputs, multi-bus output and MIDI output.
+- Multi-bus output and MIDI output.
+- A latency change during an offline export stops the export with a latency
+  error, as for CLAP, rather than rendering misaligned audio.
 - An isolated CLAP plug-in still loads an inactive copy in the DAW process
   for its parameter list (the "shadow" instance). LV2 and VST3 do not.
 
@@ -256,8 +268,9 @@ process. Their licenses (x42 and LSP are GPL) do not affect OverDAW's.
 - Unit tests: search-path assembly, manifest filtering, classification, the
   scan record format, the descriptor and state-blob formats.
 - A tiny C test plug-in pair (`crates/daw-engine/tests/fixtures/lv2/`) is
-  compiled with `cc` during the tests: a stereo gain effect and a MIDI-driven
-  instrument. The round-trip, state, MIDI and crash tests use them and skip
+  compiled with `cc` during the tests: a stereo gain effect (with a unit, a
+  mode that changes its latency, and a mono sidechain input) and a
+  MIDI-driven instrument. The round-trip, state, MIDI and crash tests use them and skip
   when no C compiler is available.
 - A smoke test loads the first installed stereo LV2 effect it finds and skips
   when there is none.

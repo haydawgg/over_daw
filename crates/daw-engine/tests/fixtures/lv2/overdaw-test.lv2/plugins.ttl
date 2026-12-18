@@ -65,6 +65,12 @@
         lv2:scalePoint [ rdfs:label "Clean" ; rdf:value 0 ] ,
                        [ rdfs:label "Invert" ; rdf:value 1 ] ,
                        [ rdfs:label "Hot" ; rdf:value 2 ]
+    ] , [
+        a lv2:InputPort, lv2:AudioPort ;
+        lv2:index 7 ;
+        lv2:symbol "key" ;
+        lv2:name "Key" ;
+        lv2:portProperty lv2:isSideChain
     ] .
 
 <urn:overdaw:test:beep>

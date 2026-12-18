@@ -28,6 +28,16 @@ fn wait_for_child_exit(loaded: &LoadedClapPlugin) {
 /// Feeds `blocks` blocks of `input` through `node`; returns the left and
 /// right outputs. Live (ring) nodes are paced so the child keeps up.
 fn render(node: &mut ClapAudioNode, input: f32, blocks: usize) -> (Vec<f32>, Vec<f32>) {
+    render_sc(node, input, None, blocks)
+}
+
+/// Like [`render`], with a routed sidechain of constant `(left, right)`.
+fn render_sc(
+    node: &mut ClapAudioNode,
+    input: f32,
+    sidechain: Option<(f32, f32)>,
+    blocks: usize,
+) -> (Vec<f32>, Vec<f32>) {
     const FRAMES: usize = 64;
     let live = node
         .isolated
@@ -41,9 +51,11 @@ fn render(node: &mut ClapAudioNode, input: f32, blocks: usize) -> (Vec<f32>, Vec
     let (mut left, mut right) = (Vec::new(), Vec::new());
     for block in 0..blocks {
         let (mut l, mut r) = ([0.0_f32; FRAMES], [0.0_f32; FRAMES]);
-        node.process_block(
+        let side = sidechain.map(|(sl, sr)| ([sl; FRAMES], [sr; FRAMES]));
+        node.process_block_sc(
             &[input; FRAMES],
             &[input; FRAMES],
+            side.as_ref().map(|(sl, sr)| (sl.as_slice(), sr.as_slice())),
             &mut l,
             &mut r,
             FRAMES,
@@ -318,6 +330,23 @@ fn lv2_effect_round_trips_audio_parameters_latency_and_state() {
     assert_eq!(restored.list_params()[0].value, 0.5);
     drop(node);
 
+    // The isSideChain port is a sidechain, not a third main input: a
+    // routed key reaches it (mono, so L and R averaged), an unrouted one is
+    // silence.
+    let (sidechained, mut node) = load(Some(&saved));
+    assert!(sidechained.has_sidechain() && node.has_sidechain());
+    let (left, right) = render_sc(&mut node, 0.25, Some((0.5, 0.1)), 2);
+    assert!(
+        left.iter()
+            .chain(&right)
+            .all(|s| (s - (-0.125 + 0.3)).abs() < 1e-6),
+        "{:?}",
+        &left[..4]
+    );
+    let (left, _) = render(&mut node, 0.25, 1);
+    assert!(left.iter().all(|s| (s + 0.125).abs() < 1e-6));
+    drop(node);
+
     // A bypassed child-only effect passes audio through untouched.
     let (_loaded, mut node) = load(Some(&saved));
     node.set_bypassed(true);
@@ -469,6 +498,18 @@ fn lv2_latency_change_in_live_playback_reaches_delay_compensation() {
         }
     }
     assert_eq!(node.latency(), 64 + 512, "no reload is needed");
+
+    // Live playback carries the sidechain to the child too.
+    let (left, right) = render_sc(&mut node, 0.25, Some((0.5, 0.5)), 24);
+    let tail = left.len() - 256;
+    assert!(
+        left[tail..]
+            .iter()
+            .chain(&right[tail..])
+            .all(|s| (s - 0.75).abs() < 1e-6),
+        "{:?}",
+        &left[tail..tail + 4]
+    );
 }
 
 #[test]
@@ -795,6 +836,20 @@ fn vst3_effect_round_trips_audio_parameters_and_state() {
         );
         assert!(!node.processing_failed());
 
+        // The auxiliary input bus is the sidechain: a routed key is added
+        // to the output side by side, an unrouted one is silence.
+        assert!(loaded.has_sidechain() && node.has_sidechain());
+        let (left, right) = render_sc(&mut node, 0.25, Some((0.5, 0.1)), blocks);
+        assert!(
+            tail(&left).iter().all(|s| (s - 0.625).abs() < 1e-6)
+                && tail(&right).iter().all(|s| (s - 0.225).abs() < 1e-6),
+            "the sidechain reaches the aux bus (live={live}): {:?} {:?}",
+            tail(&left)[..2].to_vec(),
+            tail(&right)[..2].to_vec()
+        );
+        let (left, _) = render(&mut node, 0.25, blocks);
+        assert!(tail(&left).iter().all(|s| (s - 0.125).abs() < 1e-6));
+
         let saved = loaded.save_state_if_dirty().unwrap().unwrap();
         assert!(
             plughost_core::PluginState::from_bytes(&saved).is_ok(),
@@ -861,6 +916,17 @@ fn vst3_mono_effect_runs_on_mono_buses_and_restores() {
             .chain(&right[last..])
             .all(|s| (s - 0.125).abs() < 1e-6),
         "the gain reaches both sides"
+    );
+    // A mono aux bus hears the sidechain's two sides averaged.
+    assert!(node.has_sidechain());
+    let (left, right) = render_sc(&mut node, 0.25, Some((0.5, 0.1)), 4);
+    assert!(
+        left[last..]
+            .iter()
+            .chain(&right[last..])
+            .all(|s| (s - 0.425).abs() < 1e-6),
+        "{:?}",
+        &left[last..last + 2]
     );
     // The controller hears the change from the host's main thread; each
     // save refreshes the controls from it.

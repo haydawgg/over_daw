@@ -258,7 +258,7 @@ pub(crate) fn spawn_child_node(
         audio_inputs,
         audio_outputs,
         midi_input,
-        sidechain_inputs: _,
+        sidechain_inputs,
         params,
     } = child.descriptor;
     // Dropping the backend on any error below kills the child.
@@ -340,8 +340,13 @@ pub(crate) fn spawn_child_node(
     specs.sort_by_key(|spec| spec.0);
 
     // The DAW side always speaks stereo. The child mixes to and from the
-    // plug-in's own channel count.
-    let inputs: &[(usize, bool)] = if role.is_effect() { &[(2, true)] } else { &[] };
+    // plug-in's own channel count, sidechain included.
+    let has_sidechain = role.is_effect() && sidechain_inputs > 0;
+    let inputs: &[(usize, bool)] = match (role.is_effect(), has_sidechain) {
+        (true, true) => &[(2, true), (2, false)],
+        (true, false) => &[(2, true)],
+        (false, _) => &[],
+    };
     let name = Some(plugin_name.trim())
         .filter(|name| !name.is_empty())
         .unwrap_or(plugin_id)
@@ -379,7 +384,7 @@ pub(crate) fn spawn_child_node(
             texts,
             dirty,
         })),
-        has_sidechain: false,
+        has_sidechain,
         gui_open: false,
         dirty: false,
         tail_frames: node.tail_frames(),

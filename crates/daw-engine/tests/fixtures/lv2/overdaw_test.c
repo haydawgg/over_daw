@@ -7,7 +7,8 @@
  * urn:overdaw:test:gain  Stereo gain. Reports 7 samples of latency, or 64
  *                        in mode 2 ("Hot"), so tests can change it live.
  *                        "Mode" is an enumeration; mode 1 inverts the
- *                        polarity.
+ *                        polarity. A mono sidechain input ("Key") is
+ *                        added to both outputs.
  * urn:overdaw:test:beep  Instrument. Outputs a DC level while a note is
  *                        held: level * velocity / 127, negated when the
  *                        "shape" (set by CC 70 >= 64) is on. The shape is
@@ -81,6 +82,7 @@ typedef struct {
     const float *gain;
     const float *mode;
     const float *in[2];
+    const float *key;
     float *out[2];
     float *latency;
 } Gain;
@@ -104,6 +106,7 @@ static void gain_connect(LV2_Handle h, uint32_t port, void *data) {
     case 4: g->out[1] = data; break;
     case 5: g->latency = data; break;
     case 6: g->mode = data; break;
+    case 7: g->key = data; break;
     }
 }
 
@@ -112,7 +115,7 @@ static void gain_run(LV2_Handle h, uint32_t n) {
     float k = *g->gain * (*g->mode > 0.5f && *g->mode < 1.5f ? -1.0f : 1.0f);
     for (int c = 0; c < 2; ++c)
         for (uint32_t i = 0; i < n; ++i)
-            g->out[c][i] = g->in[c][i] * k;
+            g->out[c][i] = g->in[c][i] * k + (g->key ? g->key[i] : 0.0f);
     if (g->latency)
         *g->latency = *g->mode > 1.5f ? 64.0f : 7.0f;
 }

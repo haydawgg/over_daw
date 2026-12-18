@@ -1530,15 +1530,16 @@ impl Hosted {
             }
             #[cfg(lv2_host)]
             Self::Lv2(instance) => {
-                let _ = (sidechain, transport);
-                let ok = instance.process(in_l, in_r, out_l, out_r, frames, events);
+                let _ = transport;
+                let ok = instance.process(in_l, in_r, sidechain, out_l, out_r, frames, events);
                 let param_output = instance.take_ui_edits();
                 u8::from(param_output) | (u8::from(!ok) * BLOCK_FLAG_PROCESS_FAILED)
             }
             #[cfg(target_os = "linux")]
             Self::Vst3(audio) => {
-                let _ = sidechain;
-                let ok = audio.process(in_l, in_r, out_l, out_r, frames, transport, events);
+                let ok = audio.process(
+                    in_l, in_r, sidechain, out_l, out_r, frames, transport, events,
+                );
                 u8::from(audio.take_edits()) | (u8::from(!ok) * BLOCK_FLAG_PROCESS_FAILED)
             }
         }
