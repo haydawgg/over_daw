@@ -5,6 +5,7 @@
 @prefix midi:  <http://lv2plug.in/ns/ext/midi#> .
 @prefix rdf:   <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
 @prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix rsz:   <http://lv2plug.in/ns/ext/resize-port#> .
 @prefix state: <http://lv2plug.in/ns/ext/state#> .
 @prefix urid:  <http://lv2plug.in/ns/ext/urid#> .
 
@@ -103,4 +104,54 @@
     a <http://lv2plug.in/ns/extensions/ui#X11UI> ;
     <http://lv2plug.in/ns/extensions/ui#binary> <overdaw_test_ui.so> ;
     lv2:requiredFeature <http://lv2plug.in/ns/extensions/ui#idleInterface> ;
+    lv2:extensionData <http://lv2plug.in/ns/extensions/ui#idleInterface> .
+
+<urn:overdaw:test:echo>
+    a lv2:Plugin, lv2:UtilityPlugin ;
+    doap:name "OverDAW Test Echo" ;
+    lv2:requiredFeature urid:map ;
+    lv2:port [
+        a lv2:InputPort, atom:AtomPort ;
+        atom:bufferType atom:Sequence ;
+        atom:supports atom:Int ;
+        lv2:designation lv2:control ;
+        lv2:index 0 ;
+        lv2:symbol "control" ;
+        lv2:name "Control"
+    ] , [
+        a lv2:OutputPort, atom:AtomPort ;
+        atom:bufferType atom:Sequence ;
+        atom:supports atom:Int ;
+        lv2:designation lv2:control ;
+        rsz:minimumSize 65536 ;
+        lv2:index 1 ;
+        lv2:symbol "notify" ;
+        lv2:name "Notify"
+    ] , [
+        a lv2:InputPort, lv2:AudioPort ;
+        lv2:index 2 ;
+        lv2:symbol "in_l" ;
+        lv2:name "In L"
+    ] , [
+        a lv2:InputPort, lv2:AudioPort ;
+        lv2:index 3 ;
+        lv2:symbol "in_r" ;
+        lv2:name "In R"
+    ] , [
+        a lv2:OutputPort, lv2:AudioPort ;
+        lv2:index 4 ;
+        lv2:symbol "out_l" ;
+        lv2:name "Out L"
+    ] , [
+        a lv2:OutputPort, lv2:AudioPort ;
+        lv2:index 5 ;
+        lv2:symbol "out_r" ;
+        lv2:name "Out R"
+    ] ;
+    <http://lv2plug.in/ns/extensions/ui#ui> <urn:overdaw:test:echo#ui> .
+
+<urn:overdaw:test:echo#ui>
+    a <http://lv2plug.in/ns/extensions/ui#X11UI> ;
+    <http://lv2plug.in/ns/extensions/ui#binary> <overdaw_test_ui.so> ;
+    lv2:requiredFeature urid:map, <http://lv2plug.in/ns/extensions/ui#idleInterface> ;
     lv2:extensionData <http://lv2plug.in/ns/extensions/ui#idleInterface> .

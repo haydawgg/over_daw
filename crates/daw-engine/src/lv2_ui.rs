@@ -4,15 +4,19 @@
 //! editor lives on the main thread, embedded in the child's X11 window
 //! (`child_editor.rs`). They meet in [`UiShared`]: the DSP publishes every
 //! control port's value after each block, and the editor's knob moves queue
-//! up for the next block. Gtk and Qt UIs would need suil's wrappers; those
-//! plug-ins keep the generic controls.
+//! up for the next block. Atom messages (`atom:eventTransfer`) travel in
+//! two preallocated byte rings, [`UiAtoms`] and [`DspAtoms`]: the editor's
+//! writes become events in the DSP's atom input on the next block, and the
+//! events the DSP writes to its atom outputs reach the editor at its next
+//! idle. Gtk and Qt UIs would need suil's wrappers; those plug-ins keep the
+//! generic controls.
 //!
 //! The host side of the LV2 UI ABI (`lv2/ui/ui.h`) is declared here; only
 //! the handful of structs a host fills in are needed.
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 const UI_PREFIX: &str = "http://lv2plug.in/ns/extensions/ui#";
@@ -25,6 +29,7 @@ const ATOM_FLOAT: &CStr = c"http://lv2plug.in/ns/ext/atom#Float";
 const PARAM_SAMPLE_RATE: &CStr = c"http://lv2plug.in/ns/ext/parameters#sampleRate";
 const UI_UPDATE_RATE: &CStr = c"http://lv2plug.in/ns/extensions/ui#updateRate";
 const UI_SCALE_FACTOR: &CStr = c"http://lv2plug.in/ns/extensions/ui#scaleFactor";
+pub(crate) const EVENT_TRANSFER: &CStr = c"http://lv2plug.in/ns/ext/atom#eventTransfer";
 
 /// Features an X11 UI may require that this host provides.
 pub(crate) fn supported_ui_feature(uri: &str) -> bool {
@@ -52,14 +57,20 @@ pub(crate) struct UiShared {
     pub(crate) is_control: Vec<bool>,
     /// Control values the editor wrote, for the next block.
     pub(crate) edits: Mutex<Vec<(u32, f32)>>,
+    /// Which ports are atom inputs the editor may send messages to.
+    pub(crate) is_atom_input: Vec<bool>,
+    /// An editor is open: the DSP forwards its atom output events.
+    pub(crate) open: AtomicBool,
 }
 
 impl UiShared {
-    pub(crate) fn new(is_control: Vec<bool>) -> Self {
+    pub(crate) fn new(is_control: Vec<bool>, is_atom_input: Vec<bool>) -> Self {
         Self {
             values: is_control.iter().map(|_| AtomicU32::new(0)).collect(),
             is_control,
             edits: Mutex::new(Vec::new()),
+            is_atom_input,
+            open: AtomicBool::new(false),
         }
     }
 
@@ -68,6 +79,92 @@ impl UiShared {
             slot.store(value.to_bits(), Ordering::Release);
         }
     }
+
+    fn is_atom_input(&self, port: u32) -> bool {
+        self.is_atom_input
+            .get(port as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+}
+
+/// Bytes before each message in an atom ring: port, atom type and body size.
+const FRAME_HEADER: usize = 12;
+
+/// Queues one atom message. Returns false, dropping it, when the ring has
+/// no room; it never blocks or allocates, so the audio thread may call it.
+pub(crate) fn push_atom(
+    ring: &mut rtrb::Producer<u8>,
+    port: u32,
+    atom_type: u32,
+    body: &[u8],
+) -> bool {
+    let Ok(size) = u32::try_from(body.len()) else {
+        return false;
+    };
+    let Ok(chunk) = ring.write_chunk_uninit(FRAME_HEADER + body.len()) else {
+        return false;
+    };
+    let mut header = [0_u8; FRAME_HEADER];
+    header[..4].copy_from_slice(&port.to_le_bytes());
+    header[4..8].copy_from_slice(&atom_type.to_le_bytes());
+    header[8..].copy_from_slice(&size.to_le_bytes());
+    chunk.fill_from_iter(header.into_iter().chain(body.iter().copied()));
+    true
+}
+
+/// Takes the next whole atom message off `ring`. `body` receives its bytes
+/// (`[first, second]` when they wrap around the ring's end); the closure
+/// gets the port, the atom type and the body.
+pub(crate) fn pop_atom<R>(
+    ring: &mut rtrb::Consumer<u8>,
+    body: impl FnOnce(u32, u32, [&[u8]; 2]) -> R,
+) -> Option<R> {
+    let mut header = [0_u8; FRAME_HEADER];
+    {
+        let chunk = ring.read_chunk(FRAME_HEADER).ok()?;
+        let (first, second) = chunk.as_slices();
+        header[..first.len()].copy_from_slice(first);
+        header[first.len()..].copy_from_slice(second);
+        chunk.commit_all();
+    }
+    let word = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().expect("4 bytes"));
+    let (port, atom_type, size) = (word(0), word(4), word(8) as usize);
+    // A producer commits a whole message at once, so its body is there.
+    let chunk = ring.read_chunk(size).ok()?;
+    let (first, second) = chunk.as_slices();
+    let result = body(port, atom_type, [first, second]);
+    chunk.commit_all();
+    Some(result)
+}
+
+/// The editor's ends of the atom rings.
+pub(crate) struct UiAtoms {
+    pub(crate) to_dsp: rtrb::Producer<u8>,
+    pub(crate) from_dsp: rtrb::Consumer<u8>,
+}
+
+/// The DSP's ends of the atom rings.
+pub(crate) struct DspAtoms {
+    pub(crate) from_ui: rtrb::Consumer<u8>,
+    pub(crate) to_ui: rtrb::Producer<u8>,
+}
+
+/// A pair of atom rings: `to_dsp` bytes from the editor, `to_ui` bytes from
+/// the DSP.
+pub(crate) fn atom_rings(to_dsp: usize, to_ui: usize) -> (UiAtoms, DspAtoms) {
+    let (ui_to_dsp, dsp_from_ui) = rtrb::RingBuffer::new(to_dsp);
+    let (dsp_to_ui, ui_from_dsp) = rtrb::RingBuffer::new(to_ui);
+    (
+        UiAtoms {
+            to_dsp: ui_to_dsp,
+            from_dsp: ui_from_dsp,
+        },
+        DspAtoms {
+            from_ui: dsp_from_ui,
+            to_ui: dsp_to_ui,
+        },
+    )
 }
 
 /// What the main thread needs to show an LV2 plug-in's editor.
@@ -82,6 +179,9 @@ pub(crate) struct Lv2UiSpec {
     /// The DSP's `LV2_Handle`, when the UI asks for instance access.
     pub(crate) instance_handle: Option<usize>,
     pub(crate) shared: Arc<UiShared>,
+    /// The editor's ends of the atom rings, when the plug-in has atom ports.
+    /// Only the main thread locks it.
+    pub(crate) atoms: Option<Arc<Mutex<UiAtoms>>>,
     /// `(symbol, index)` of every port, for `ui:portMap`.
     pub(crate) port_symbols: Vec<(CString, u32)>,
     pub(crate) sample_rate: f32,
@@ -167,7 +267,13 @@ struct HostContext {
     last: Vec<u32>,
     resize_request: Option<(u32, u32)>,
     port_symbols: Vec<(CString, u32)>,
+    atoms: Option<Arc<Mutex<UiAtoms>>>,
+    /// The URID of `atom:eventTransfer`.
+    event_transfer: u32,
 }
+
+/// An `LV2_Atom` header.
+const ATOM_HEADER: usize = 8;
 
 unsafe extern "C" fn write_port(
     controller: *mut c_void,
@@ -176,14 +282,23 @@ unsafe extern "C" fn write_port(
     protocol: u32,
     buffer: *const c_void,
 ) {
-    // Only plain float control writes (protocol 0). Atom transfers would
-    // need the DSP's atom ports; those editors still work for controls.
-    if controller.is_null() || buffer.is_null() || protocol != 0 || size != 4 {
+    if controller.is_null() || buffer.is_null() {
         return;
     }
     // SAFETY: `controller` is the HostContext this module passed at
     // instantiate; the UI calls back on the main thread that owns it.
     let context = unsafe { &mut *controller.cast::<HostContext>() };
+    if protocol != 0 {
+        if protocol == context.event_transfer {
+            // SAFETY: eventTransfer means `buffer` holds `size` bytes: an
+            // LV2_Atom header and its body.
+            unsafe { send_atom(context, port, size as usize, buffer.cast()) };
+        }
+        return;
+    }
+    if size != 4 {
+        return;
+    }
     if !context
         .shared
         .is_control
@@ -203,6 +318,29 @@ unsafe extern "C" fn write_port(
         // Keep only the newest value of a port the user is dragging.
         edits.retain(|&(known, _)| known != port);
         edits.push((port, value));
+    }
+}
+
+/// Queues an atom the editor wrote to an atom input port for the DSP.
+///
+/// # Safety
+/// `atom` must point to `size` readable bytes.
+unsafe fn send_atom(context: &HostContext, port: u32, size: usize, atom: *const u8) {
+    if size < ATOM_HEADER || !context.shared.is_atom_input(port) {
+        return;
+    }
+    let Some(atoms) = &context.atoms else {
+        return;
+    };
+    // SAFETY: the caller vouches for `size` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(atom, size) };
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+    let (body_size, atom_type) = (word(0) as usize, word(4));
+    let Some(body) = bytes.get(ATOM_HEADER..ATOM_HEADER + body_size) else {
+        return;
+    };
+    if let Ok(mut atoms) = atoms.lock() {
+        push_atom(&mut atoms.to_dsp, port, atom_type, body);
     }
 }
 
@@ -246,6 +384,8 @@ pub(crate) struct Lv2Ui {
     _options: Box<[OptionsOption]>,
     _option_values: Box<[f32; 3]>,
     _features_owner: Arc<livi::Features>,
+    /// Holds one atom (header and body) for `port_event`, 8-byte aligned.
+    atom_buffer: Vec<u64>,
 }
 
 impl Lv2Ui {
@@ -257,8 +397,21 @@ impl Lv2Ui {
             last: vec![f32::NAN.to_bits(); spec.shared.values.len()],
             resize_request: None,
             port_symbols: spec.port_symbols.clone(),
+            atoms: spec.atoms.clone(),
+            event_transfer: spec.features.urid(EVENT_TRANSFER),
         });
         let context_ptr: *mut HostContext = &mut *context;
+        // Drop what the DSP sent for an earlier editor, then start
+        // listening: an editor asks for what it needs once it is up.
+        if let Some(atoms) = &spec.atoms
+            && let Ok(mut atoms) = atoms.lock()
+        {
+            let stale = atoms.from_dsp.slots();
+            if let Ok(chunk) = atoms.from_dsp.read_chunk(stale) {
+                chunk.commit_all();
+            }
+        }
+        spec.shared.open.store(true, Ordering::Release);
 
         // The URID map and unmap features come first in livi's list.
         let dummy = lv2_raw::LV2Feature {
@@ -359,6 +512,7 @@ impl Lv2Ui {
             )
         };
         if handle.is_null() {
+            spec.shared.open.store(false, Ordering::Release);
             return Err("the LV2 editor failed to start".to_owned());
         }
         let extension = |uri: &CStr| -> *const c_void {
@@ -387,6 +541,7 @@ impl Lv2Ui {
             _options: options,
             _option_values: option_values,
             _features_owner: Arc::clone(&spec.features),
+            atom_buffer: Vec::new(),
         };
         ui.send_port_values();
         Ok(ui)
@@ -454,10 +609,53 @@ impl Lv2Ui {
         }
     }
 
+    /// Hands the editor the atom events the DSP sent since the last idle.
+    fn send_atoms(&mut self) {
+        // SAFETY: `descriptor` stays valid while the library is loaded.
+        let Some(port_event) = (unsafe { (*self.descriptor).port_event }) else {
+            return;
+        };
+        let Some(atoms) = self.context.atoms.clone() else {
+            return;
+        };
+        let Ok(mut atoms) = atoms.lock() else {
+            return;
+        };
+        let event_transfer = self.context.event_transfer;
+        let buffer = &mut self.atom_buffer;
+        while let Some((port, size)) = pop_atom(&mut atoms.from_dsp, |port, atom_type, body| {
+            let size = ATOM_HEADER + body[0].len() + body[1].len();
+            buffer.clear();
+            buffer.resize(size.div_ceil(8), 0);
+            // SAFETY: `buffer` holds at least `size` bytes.
+            let bytes =
+                unsafe { std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<u8>(), size) };
+            bytes[..4].copy_from_slice(&((size - ATOM_HEADER) as u32).to_le_bytes());
+            bytes[4..8].copy_from_slice(&atom_type.to_le_bytes());
+            let (first, second) = bytes[ATOM_HEADER..].split_at_mut(body[0].len());
+            first.copy_from_slice(body[0]);
+            second.copy_from_slice(body[1]);
+            (port, size)
+        }) {
+            // SAFETY: eventTransfer hands the editor one LV2_Atom of `size`
+            // bytes, which lives for the call.
+            unsafe {
+                port_event(
+                    self.handle,
+                    port,
+                    size as u32,
+                    event_transfer,
+                    buffer.as_ptr().cast(),
+                );
+            }
+        }
+    }
+
     /// Updates the editor and lets it run. Returns false once the editor
     /// says it closed.
     pub(crate) fn idle(&mut self) -> bool {
         self.send_port_values();
+        self.send_atoms();
         if self.idle.is_null() {
             return true;
         }
@@ -473,6 +671,7 @@ impl Lv2Ui {
 
 impl Drop for Lv2Ui {
     fn drop(&mut self) {
+        self.context.shared.open.store(false, Ordering::Release);
         // The library stays loaded: unloading UI toolkits that registered
         // atexit handlers or threads is a common crash.
         // SAFETY: `handle` came from this descriptor's instantiate.
@@ -551,12 +750,14 @@ mod tests {
 
     #[test]
     fn editor_writes_queue_the_newest_value_per_control_port() {
-        let shared = Arc::new(UiShared::new(vec![false, true]));
+        let shared = Arc::new(UiShared::new(vec![false, true], vec![true, false]));
         let mut context = HostContext {
             shared: Arc::clone(&shared),
             last: vec![0; 2],
             resize_request: None,
             port_symbols: vec![(c"gain".to_owned(), 1)],
+            atoms: None,
+            event_transfer: 99,
         };
         let controller = std::ptr::from_mut(&mut context).cast::<c_void>();
         for value in [0.25_f32, 0.5] {
