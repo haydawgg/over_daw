@@ -2942,3 +2942,87 @@ fn range_copy_keeps_the_gap_before_the_first_clip() {
     // Copying never changes the project.
     assert_eq!(project.track(t2).unwrap().clips[0].start_tick, beat * 3);
 }
+
+#[test]
+fn a_range_on_a_linked_take_covers_its_partner_and_cut_keeps_both() {
+    let ctx = egui::Context::default();
+    let mut view = TimelineView::default();
+    let mut project = crate::empty_project();
+    let t1 = project.tracks[0].id;
+    let t2 = project.add_track("Room").unwrap();
+    let t3 = project.add_track("Keys").unwrap();
+    let beat = u64::from(daw_core::PPQ);
+    for track in [t1, t2, t3] {
+        project.add_clip(track, "A", 0, beat * 8).unwrap();
+    }
+    for track in [t1, t2] {
+        project.track_mut(track).unwrap().edit_group = 1;
+    }
+    view.set_edit_mode(EditMode::Range);
+    let mut selected_track = Some(t2);
+    let mut selected_clip = None;
+    let mut focus = EditorFocus::Timeline;
+    let mut frame = |view: &mut TimelineView, project: &mut Project, events| {
+        run_timeline_frame(
+            &ctx,
+            view,
+            project,
+            &mut selected_track,
+            &mut selected_clip,
+            &mut focus,
+            events,
+        )
+        .0
+    };
+    frame(&mut view, &mut project, vec![]);
+    let lanes = view.last_lane_rects.clone();
+    let lane = lanes.iter().find(|l| l.0 == t2).unwrap().1;
+    let x = |tick: u64| lane.left() + tick as f32 * view.pixels_per_beat / beat as f32;
+    // Drag only over the lower microphone's lane.
+    let from = egui::pos2(x(beat * 2), lane.center().y + 8.0);
+    let to = egui::pos2(x(beat * 6), lane.center().y + 8.0);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for events in [
+        vec![egui::Event::PointerMoved(from)],
+        vec![button(from, true)],
+        vec![egui::Event::PointerMoved(from + egui::vec2(10.0, 0.0))],
+        vec![egui::Event::PointerMoved(to)],
+        vec![button(to, false)],
+    ] {
+        frame(&mut view, &mut project, events);
+    }
+    assert_eq!(
+        view.active_range().map(|r| r.tracks.clone()),
+        Some(vec![t1, t2]),
+        "the range shows the linked partner it will act on"
+    );
+
+    let out = frame(&mut view, &mut project, vec![egui::Event::Cut]);
+    assert!(out.discrete_edited, "{:?}", out.status);
+    let Some(ClipboardItem::Clips(clips)) = crate::clipboard::in_app(&ctx) else {
+        panic!("the cut reached the clipboard");
+    };
+    let mut rows: Vec<_> = clips
+        .iter()
+        .map(|c| (c.track_offset, c.start_offset))
+        .collect();
+    rows.sort_unstable();
+    assert_eq!(rows, vec![(0, 0), (1, 0)], "both linked pieces were copied");
+    for track in [t1, t2] {
+        let mut spans: Vec<_> = project
+            .track(track)
+            .unwrap()
+            .clips
+            .iter()
+            .map(|c| (c.start_tick, c.start_tick + c.length_ticks))
+            .collect();
+        spans.sort_unstable();
+        assert_eq!(spans, vec![(0, beat * 2), (beat * 6, beat * 8)]);
+    }
+    assert_eq!(project.track(t3).unwrap().clips[0].length_ticks, beat * 8);
+}
