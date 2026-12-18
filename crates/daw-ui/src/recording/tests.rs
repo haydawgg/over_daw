@@ -4098,7 +4098,9 @@ fn check_phrase_across_loop(held: bool) {
 
 #[test]
 fn launching_a_cue_preserves_the_last_phrase_until_a_new_one_is_played() {
-    let (mut app, _) = midi_test_app();
+    // No recording session: these are notes a player can rescue retrospectively.
+    let mut app = DawApp::new();
+    app.project.tracks[0].armed = true;
     app.project.transport.playing = true;
     app.project.transport.loop_region.enabled = false;
     let mut t = SharedTelemetry::new(48_000, 120., false).read_and_reset_peaks();
