@@ -403,7 +403,7 @@ impl DawApp {
     fn desk_edit_lock(&self) -> Option<&'static str> {
         if self.recording.timing_locked() {
             Some("Finish recording and let the take finalize first.")
-        } else if self.undo.gesture_in_progress {
+        } else if self.edits.dragging() {
             Some("Finish the current drag first.")
         } else {
             None

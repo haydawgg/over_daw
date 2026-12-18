@@ -291,7 +291,7 @@ impl DawApp {
         let Some(job) = self.audio_to_midi.clip_tracks.as_ref() else {
             return;
         };
-        if self.undo.gesture_in_progress {
+        if self.edits.dragging() {
             return;
         }
         let result = match job.result.try_recv() {
@@ -456,10 +456,10 @@ mod tests {
     fn rack_references_rendered_windows_and_undo_restores_original() {
         let (mut app, _dir, tid, cid) = fixture();
         let count = app.project.tracks.len();
-        let before = app.undo.history.undo_len();
+        let before = app.edits.undo_len();
         app.run_command(CommandId::SliceToDrumRack, &egui::Context::default(), 0.);
         finish(&mut app);
-        assert_eq!(app.undo.history.undo_len(), before + 1);
+        assert_eq!(app.edits.undo_len(), before + 1);
         assert!(app.project.audio_clip(tid, cid).unwrap().muted);
         let rack = app.project.tracks.last().unwrap();
         let cfg = rack.clap_instrument.as_ref().unwrap();
@@ -479,7 +479,7 @@ mod tests {
     fn cancelled_or_stale_rack_removes_staged_media() {
         for cancel in [true, false] {
             let (mut app, _dir, tid, cid) = fixture();
-            let before = app.undo.history.undo_len();
+            let before = app.edits.undo_len();
             app.run_command(CommandId::SliceToDrumRack, &egui::Context::default(), 0.);
             if cancel {
                 app.audio_to_midi.cancel();
@@ -487,7 +487,7 @@ mod tests {
                 app.project.audio_clip_mut(tid, cid).unwrap().gain = 0.25;
             }
             finish(&mut app);
-            assert_eq!(app.undo.history.undo_len(), before);
+            assert_eq!(app.edits.undo_len(), before);
             let dir = crate::recording::recordings_dir(app.doc.path.as_deref());
             assert!(!dir.exists() || dir.read_dir().unwrap().next().is_none());
         }
@@ -498,10 +498,10 @@ mod tests {
         let (mut app, _dir, tid, cid) = fixture();
         let dir = crate::recording::recordings_dir(app.doc.path.as_deref());
         std::fs::write(&dir, b"existing file").unwrap();
-        let before = app.undo.history.undo_len();
+        let before = app.edits.undo_len();
         app.run_command(CommandId::SliceToDrumRack, &egui::Context::default(), 0.);
         finish(&mut app);
-        assert_eq!(app.undo.history.undo_len(), before);
+        assert_eq!(app.edits.undo_len(), before);
         assert!(!app.project.audio_clip(tid, cid).unwrap().muted);
         assert_eq!(std::fs::read(&dir).unwrap(), b"existing file");
         assert!(
@@ -539,10 +539,10 @@ mod tests {
     fn split_adds_aligned_stems_as_one_edit() {
         let (mut app, _dir, tid, cid) = fixture();
         let count = app.project.tracks.len();
-        let before = app.undo.history.undo_len();
+        let before = app.edits.undo_len();
         app.run_command(CommandId::SplitIntoStems, &egui::Context::default(), 0.);
         finish(&mut app);
-        assert_eq!(app.undo.history.undo_len(), before + 1);
+        assert_eq!(app.edits.undo_len(), before + 1);
         assert_eq!(app.project.tracks.len(), count + 6);
         assert!(app.project.audio_clip(tid, cid).unwrap().muted);
         for track in app.project.tracks.iter().skip(count) {

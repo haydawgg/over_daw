@@ -70,7 +70,7 @@ fn release_regression_locate_shared_soundfont_relinks_once_and_reopens() {
     let pad = add_player(&mut app, "Pad", &missing, 20, 0);
     let lead_settings = daw_plugins::gm_state_params(blob(&app.project, lead));
     let pad_settings = daw_plugins::gm_state_params(blob(&app.project, pad));
-    let undo_len = app.undo.history.undo_len();
+    let undo_len = app.edits.undo_len();
 
     locate(&mut app, &missing, &replacement);
     for id in [lead, pad] {
@@ -88,7 +88,7 @@ fn release_regression_locate_shared_soundfont_relinks_once_and_reopens() {
         daw_plugins::gm_state_params(blob(&app.project, pad)),
         pad_settings
     );
-    assert_eq!(app.undo.history.undo_len(), undo_len + 1);
+    assert_eq!(app.edits.undo_len(), undo_len + 1);
     app.perform_undo(1.0);
     for id in [lead, pad] {
         assert_eq!(bank_path(&app.project, id), missing);
@@ -116,10 +116,10 @@ fn release_regression_locate_soundfont_rejects_wav_without_changing_patch() {
     let mut app = DawApp::new();
     let lead = add_player(&mut app, "Lead", &missing, 17, 1);
     let before = blob(&app.project, lead).to_vec();
-    let undo_len = app.undo.history.undo_len();
+    let undo_len = app.edits.undo_len();
     locate(&mut app, &missing, &wave);
     assert_eq!(blob(&app.project, lead), before);
-    assert_eq!(app.undo.history.undo_len(), undo_len);
+    assert_eq!(app.edits.undo_len(), undo_len);
     assert!(
         app.status_messages_for_test()
             .iter()
@@ -166,7 +166,7 @@ fn release_regression_locate_restored_soundfont_makes_the_mounted_player_audible
     player.load_state(&live).unwrap();
     player.mark_dirty();
     let settings = daw_plugins::gm_state_params(&live);
-    let before = app.undo.history.undo_len();
+    let before = app.edits.undo_len();
     std::fs::write(&source, BANK).unwrap();
     locate(&mut app, &source, &source);
     // Drive the same callback handoff and main-thread reactivation as a
@@ -197,11 +197,7 @@ fn release_regression_locate_restored_soundfont_makes_the_mounted_player_audible
         .save_state()
         .unwrap();
     assert_eq!(daw_plugins::gm_state_params(&active), settings);
-    assert_eq!(
-        app.undo.history.undo_len(),
-        before,
-        "same path is not an edit"
-    );
+    assert_eq!(app.edits.undo_len(), before, "same path is not an edit");
     assert!(
         app.audio_cache.get_cached(&source).is_none(),
         "SF2 is not PCM"

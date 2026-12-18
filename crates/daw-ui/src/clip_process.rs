@@ -364,7 +364,7 @@ impl DawApp {
         self.timeline.selection = vec![(track_id, SelectedClip::Audio(id))];
         if self.commit_edit(&before, crate::edit::Sync::AUDIO) {
             self.set_status("Consolidated audio", false, now);
-        } else if self.undo.last_edit_rejected {
+        } else if self.edits.last_edit_rejected() {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -459,9 +459,8 @@ impl DawApp {
             );
             return;
         }
-        if self.undo.gesture_in_progress {
-            self.undo.history.end_gesture(&self.project);
-            self.undo.gesture_in_progress = false;
+        if self.edits.dragging() {
+            self.edits.end_drag(&self.project);
         }
         let (process, outputs) = match outputs {
             ClipResult::Processed(process, outputs) => (process, outputs),
@@ -577,7 +576,7 @@ impl DawApp {
         }
         if applied > 0
             && !self.commit_edit(&before, crate::edit::Sync::AUDIO)
-            && self.undo.last_edit_rejected
+            && self.edits.last_edit_rejected()
         {
             // Rejected (too large to save): the processed files are orphans.
             for path in &kept {

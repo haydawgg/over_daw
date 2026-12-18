@@ -326,7 +326,7 @@ impl DawApp {
             if blob.as_slice() != cfg.state_blob.as_ref() {
                 // Capturing the live sound is part of the before image,
                 // not an additional edit in the frame transaction.
-                if let Some(frame) = self.undo.frame_before.as_mut()
+                if let Some(frame) = self.edits.frame_before_mut()
                     && let Some(old) = project_plugin_slot_mut(frame, track_id, role)
                     && old == cfg
                 {
@@ -355,8 +355,8 @@ impl DawApp {
         // Pause refresh mid-drag: a stale engine listing would snap the
         // dragged slider back to its pre-drag value.
         let stale = !self
-            .undo
-            .param_gesture_active(crate::edit::ParamGestureKey::DeviceChain)
+            .edits
+            .param_gesture_active(crate::edit::ParamGestureKey::DeviceChain.key())
             && self
                 .device_chain
                 .param_cache
@@ -429,7 +429,7 @@ impl DawApp {
                 // The lane switch mutated the project after the gesture's
                 // snapshot and rebased frame transaction; re-anchor it so
                 // frame end does not record a second undo step.
-                self.undo.rebase_frame(&self.project);
+                self.edits.rebase_frame(&self.project);
                 self.sync_sequence_to_engine();
             }
         }
@@ -699,7 +699,7 @@ impl DawApp {
                     });
                 }
             }
-            self.doc.dirty = true;
+            self.edits.mark_unsaved();
         }
         // Gesture finished: fold the final plug-in state into the project
         // WITHOUT a second undo step, so a later unrelated Undo cannot
@@ -742,7 +742,7 @@ impl DawApp {
                 });
             },
         );
-        if !self.undo.last_edit_rejected {
+        if !self.edits.last_edit_rejected() {
             self.set_status(format!("Added {} to Master", plugin.name), false, time);
         }
     }
@@ -840,7 +840,7 @@ impl DawApp {
                     });
                 }
             }
-            self.doc.dirty = true;
+            self.edits.mark_unsaved();
         }
         // After the SetParam sends, matching the track chain and the
         // floating editor window (see `draw_device_chain`).

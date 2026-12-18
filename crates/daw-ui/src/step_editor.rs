@@ -120,7 +120,7 @@ impl DawApp {
     }
 
     pub(super) fn can_add_pattern(&self) -> bool {
-        !self.undo.gesture_in_progress
+        !self.edits.dragging()
             && self.recording.session.is_none()
             && (self.drum_track().is_some() || self.project.tracks.len() < daw_core::MAX_TRACKS)
     }
@@ -372,7 +372,7 @@ impl DawApp {
         {
             view.verified = self.project.clip(tid, cid).cloned();
             edits.discrete = true;
-            self.undo.queue_sync(edit::Sync::SEQUENCE);
+            self.edits.queue_sync(edit::Sync::SEQUENCE);
         }
         if loop_clicked || follow_length {
             let end_tick =
@@ -1433,7 +1433,7 @@ mod tests {
         );
         let (tid, _) = app.pattern_target().expect("the new pattern is selected");
         assert_eq!(Some(tid), drums.last().map(|t| t.id));
-        assert!(app.undo.history.can_undo());
+        assert!(app.edits.can_undo());
     }
 
     #[test]
@@ -1527,14 +1527,14 @@ mod tests {
                 );
             }
         };
-        let history = app.undo.history.undo_len();
+        let history = app.edits.undo_len();
         click(&mut app, pos2(locate("2").x, locate("Kick").y));
         let edited = app.project.clip(track, clip).unwrap().clone();
         assert_eq!(edited.notes.len(), original.notes.len() + 1);
-        assert_eq!(app.undo.history.undo_len(), history + 1);
+        assert_eq!(app.edits.undo_len(), history + 1);
         click(&mut app, locate("To MIDI"));
         assert!(app.pattern_target().is_none());
-        assert_eq!(app.undo.history.undo_len(), history + 2);
+        assert_eq!(app.edits.undo_len(), history + 2);
         app.perform_undo(0.);
         assert_eq!(app.project.clip(track, clip).unwrap(), &edited);
         app.perform_undo(0.);
@@ -1593,12 +1593,12 @@ mod tests {
         draw(&mut app, vec![]);
         draw(&mut app, vec![]);
         let id = app.step_editor.grid_id().accesskit_id();
-        let history = app.undo.history.undo_len();
+        let history = app.edits.undo_len();
         assert_eq!(draw(&mut app, key(Key::F7, M::NONE)).focus, id);
         for _ in 0..4 {
             assert_eq!(draw(&mut app, key(Key::ArrowRight, M::SHIFT)).focus, id);
         }
-        assert_eq!(app.undo.history.undo_len(), history);
+        assert_eq!(app.edits.undo_len(), history);
         let tree = draw(&mut app, key(Key::Enter, M::SHIFT));
         let node = &tree.nodes.iter().find(|(node, _)| *node == id).unwrap().1;
         assert_eq!(node.toggled(), Some(accesskit::Toggled::True));
@@ -1617,7 +1617,7 @@ mod tests {
         assert_eq!(clip(&app).notes.len(), 4);
         assert!(clip(&app).pattern_in_sync());
         draw(&mut app, key(Key::Enter, M::SHIFT));
-        assert_eq!(app.undo.history.undo_len(), history + 1, "idempotent fill");
+        assert_eq!(app.edits.undo_len(), history + 1, "idempotent fill");
         assert_eq!(draw(&mut app, key(Key::Z, M::COMMAND)).focus, id);
         assert_eq!(clip(&app).pattern.as_deref(), Some(&p));
         let v = &app.step_editor;
@@ -1729,7 +1729,7 @@ mod tests {
         };
         draw(&mut app, vec![]);
         draw(&mut app, vec![]);
-        let history = app.undo.history.undo_len();
+        let history = app.edits.undo_len();
 
         // Accent Press: one stroke from quiet to loud across steps 1-8 of Kick.
         let plot = app.step_editor.lane_plot.expect("velocity lane drawn");
@@ -1745,7 +1745,7 @@ mod tests {
         draw(&mut app, pointer(at(0., 0.1), Some(true)));
         draw(&mut app, pointer(at(3., 0.5), None));
         draw(&mut app, pointer(at(7., 0.95), None));
-        assert!(app.undo.gesture_in_progress, "the stroke is one gesture");
+        assert!(app.edits.dragging(), "the stroke is one gesture");
         draw(&mut app, pointer(at(7., 0.95), Some(false)));
         draw(&mut app, vec![]);
         let pressed = clip(&app).pattern.unwrap();
@@ -1762,11 +1762,7 @@ mod tests {
             "{ramp:?}"
         );
         assert!(pressed.hit(0, 0, 8).is_none());
-        assert_eq!(
-            app.undo.history.undo_len(),
-            history + 1,
-            "one drag, one Undo"
-        );
+        assert_eq!(app.edits.undo_len(), history + 1, "one drag, one Undo");
         app.perform_undo(0.);
         assert_eq!(clip(&app).pattern.as_deref(), Some(&p));
 
@@ -1778,7 +1774,7 @@ mod tests {
             draw(&mut app, key(Key::ArrowRight, M::NONE));
         }
         assert_eq!(app.step_editor.step, 4);
-        let history = app.undo.history.undo_len();
+        let history = app.edits.undo_len();
         draw(&mut app, key(Key::ArrowRight, M::ALT));
         draw(&mut app, key(Key::ArrowRight, M::ALT | M::SHIFT));
         assert_eq!(kick_at(&app, 4), Some(11), "late by 10 + 1 ticks");
@@ -1795,7 +1791,7 @@ mod tests {
             "at most half a step"
         );
         assert_eq!(
-            app.undo.history.undo_len(),
+            app.edits.undo_len(),
             history + 1 + 1 + 3 + 11,
             "one Undo per press that moved it"
         );

@@ -295,7 +295,7 @@ impl DawApp {
             .host
             .as_ref()
             .map_or(48_000, |host| host.sample_rate);
-        if !self.undo.gesture_in_progress
+        if !self.edits.dragging()
             && (current != Some(&open.clip)
                 || self.project.tempo_map() != open.tempo
                 || rate != open.rate)

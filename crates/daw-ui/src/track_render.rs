@@ -204,9 +204,8 @@ impl DawApp {
                 return;
             }
         };
-        if self.undo.gesture_in_progress {
-            self.undo.history.end_gesture(&self.project);
-            self.undo.gesture_in_progress = false;
+        if self.edits.dragging() {
+            self.edits.end_drag(&self.project);
         }
         let before = self.project.clone();
         let duration = render.audio.duration_secs();
@@ -345,7 +344,8 @@ impl DawApp {
             }
         }
         self.audio_cache.insert(path.clone(), render.audio);
-        if !self.commit_edit(&before, crate::edit::Sync::TRACKS) && self.undo.last_edit_rejected {
+        if !self.commit_edit(&before, crate::edit::Sync::TRACKS) && self.edits.last_edit_rejected()
+        {
             // Rejected: nothing references the render; do not leave it behind.
             let _ = std::fs::remove_file(&path);
         }
@@ -465,7 +465,7 @@ mod tests {
                     .unwrap()
                     .contains("test.instrument")
             );
-            assert!(app.doc.dirty);
+            assert!(app.edits.is_dirty());
         }
     }
 

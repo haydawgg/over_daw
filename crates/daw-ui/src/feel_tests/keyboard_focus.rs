@@ -16,7 +16,7 @@ fn replacing_the_project_clears_controller_and_parameter_gestures() {
     assert!(!w.app.midi_learn.mode);
     assert!(w.app.midi_learn.target.is_none());
     assert!(w.app.midi_learn.high_ccs.is_empty());
-    assert!(!w.app.undo.history.can_undo());
+    assert!(!w.app.edits.can_undo());
     assert!(w.app.begin_param_gesture(ParamGestureKey::DeviceChain));
 }
 
@@ -192,7 +192,7 @@ fn inspector_commits_each_midi_routing_drag_just_once() {
             modifiers: Modifiers::NONE,
         };
         let before = w.app.project.clone();
-        let history = w.app.undo.history.undo_len();
+        let history = w.app.edits.undo_len();
         let mut engine = crate::edit::tests::attach_engine(&mut w.app);
         let queued = |w: &Window| w.app.audio.engine.as_ref().unwrap().cmd_tx.queue_stats().0;
         w.step(vec![]);
@@ -218,7 +218,7 @@ fn inspector_commits_each_midi_routing_drag_just_once() {
         // Only this track's changed output, or one MPE patch followed
         // by the engine slot's three routing settings.
         assert_eq!(queued(&w), if label == "Ch" { 1 } else { 4 });
-        assert_eq!(w.app.undo.history.undo_len(), history + 1);
+        assert_eq!(w.app.edits.undo_len(), history + 1);
         w.step(modified_key(Key::Z, Modifiers::COMMAND));
         assert!(w.app.project == before, "one undo did not restore {label}");
     }

@@ -30,15 +30,15 @@ fn recording_landing_is_independent_of_a_held_mixer_fader() {
     // Stop hands off the audio to the worker. The mixer stays editable.
     assert!(!app.finish_recording(0.0, true));
     assert!(app.recording.is_finalizing());
-    app.undo.frame_before = Some(app.project.clone());
+    app.edits.begin_frame(Some(app.project.clone()));
     app.project.track_mut(track).unwrap().volume = 0.31;
     app.commit_frame_edits(true, false);
     wait_for_recording(&mut app);
     let wav = PathBuf::from(&app.project.track(track).unwrap().audio_clips[0].file_path);
     // Moving an already-held fader normally doesn't capture a new frame
     // snapshot. A fresh gesture, on the other hand, does.
-    if !app.undo.gesture_in_progress {
-        app.undo.frame_before = Some(app.project.clone());
+    if !app.edits.dragging() {
+        app.edits.begin_frame(Some(app.project.clone()));
     }
     app.project.track_mut(track).unwrap().volume = 0.41;
     app.commit_frame_edits(true, false);
@@ -53,7 +53,7 @@ fn recording_landing_is_independent_of_a_held_mixer_fader() {
         app.perform_undo(0.5);
         assert_eq!(state(&app), expected);
     }
-    assert!(!app.undo.history.can_undo());
+    assert!(!app.edits.can_undo());
     for expected in [(0, 0.31), (1, 0.31), (1, 0.41)] {
         app.perform_redo(0.6);
         assert_eq!(state(&app), expected);
@@ -323,11 +323,11 @@ fn failed_take_is_parked_and_retry_commits_it() {
     // Point the project at a writable folder and retry: the same parked
     // samples land as a clip, with one undo step.
     app.doc.path = Some(dir.join("Song.overdaw.json"));
-    let undo_before = app.undo.history.undo_len();
+    let undo_before = app.edits.undo_len();
     assert!(app.retry_unsaved_take(0.0));
     assert!(app.recording.unsaved_takes.is_empty());
     assert_eq!(app.project.track(track_id).unwrap().audio_clips.len(), 1);
-    assert_eq!(app.undo.history.undo_len(), undo_before + 1);
+    assert_eq!(app.edits.undo_len(), undo_before + 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -566,15 +566,15 @@ fn secondary_take_is_an_edit_even_when_primary_cannot_land() {
     app.finish_recording_as_edit(0.0);
     // Simulate the primary destination disappearing before placement.
     assert!(app.project.delete_track(primary));
-    app.doc.saved = Some(app.project.clone());
-    app.doc.dirty = false;
-    let before = app.undo.history.undo_len();
+    app.edits.mark_saved(app.project.clone(), &app.project);
+    app.edits.mark_clean();
+    let before = app.edits.undo_len();
     wait_for_recording(&mut app);
     assert_eq!(app.recording.unsaved_takes.len(), 1);
     assert_eq!(app.recording.unsaved_takes[0].track_id, primary);
     assert_eq!(app.project.track(secondary).unwrap().audio_clips.len(), 1);
-    assert!(app.doc.dirty);
-    assert_eq!(app.undo.history.undo_len(), before + 1);
+    assert!(app.edits.is_dirty());
+    assert_eq!(app.edits.undo_len(), before + 1);
 }
 
 #[test]
@@ -1056,7 +1056,7 @@ fn punch_out_stop_lands_take_as_one_undoable_edit() {
     app.project.transport.bpm = 120.0;
     app.recording.offset_ms = 0.0;
     app.transport.playhead_tick = 979;
-    let undo_before = app.undo.history.undo_len();
+    let undo_before = app.edits.undo_len();
 
     let ctx = egui::Context::default();
     app.poll_recording(&ctx, 0.0);
@@ -1072,7 +1072,7 @@ fn punch_out_stop_lands_take_as_one_undoable_edit() {
         "take landed"
     );
     assert_eq!(
-        app.undo.history.undo_len(),
+        app.edits.undo_len(),
         undo_before + 1,
         "auto-stopped take is its own undo step"
     );
@@ -1130,15 +1130,11 @@ fn midi_overdub_merges_into_existing_clip_as_one_undo_step() {
     app.transport.playhead_tick = 4_800;
 
     let before = app.project.clone();
-    let undo_before = app.undo.history.undo_len();
+    let undo_before = app.edits.undo_len();
     assert!(app.finish_recording(0.0, true));
-    app.undo.history.record_snapshot(&before);
+    app.edits.record_pending_change(&before, None);
 
-    assert_eq!(
-        app.undo.history.undo_len(),
-        undo_before + 1,
-        "one undo step"
-    );
+    assert_eq!(app.edits.undo_len(), undo_before + 1, "one undo step");
     let clips = &app.project.track(track_id).unwrap().clips;
     assert_eq!(clips.len(), 1, "no duplicate overlapping clip");
     let clip = &clips[0];
@@ -1193,14 +1189,10 @@ fn loop_recording_captures_one_take_per_pass() {
     app.transport.playhead_tick = 960;
 
     let before = app.project.clone();
-    let undo_before = app.undo.history.undo_len();
+    let undo_before = app.edits.undo_len();
     assert!(app.finish_recording(0.0, true));
-    app.undo.history.record_snapshot(&before);
-    assert_eq!(
-        app.undo.history.undo_len(),
-        undo_before + 1,
-        "one undo step"
-    );
+    app.edits.record_pending_change(&before, None);
+    assert_eq!(app.edits.undo_len(), undo_before + 1, "one undo step");
 
     let recorded = app
         .project
@@ -1328,7 +1320,7 @@ fn clean_project_action_is_guarded_by_a_parked_take() {
     // (non-dirty) project, a parked take must route New/Close through
     // the pending-action guard instead of being silently discarded.
     let mut app = DawApp::new();
-    assert!(!app.doc.dirty);
+    assert!(!app.edits.is_dirty());
     app.project.name = "Keep Me".to_owned();
     let track_id = app.project.tracks[0].id;
     app.recording.unsaved_takes = vec![UnsavedTake {
@@ -1429,10 +1421,10 @@ fn learned_record_stop_commits_the_preceding_midi_and_guards_new() {
     app.arm_midi_learn(daw_core::MidiLearnTarget::TransportRecord, 0.0);
     assert!(app.handle_midi_learn(&stop, 0.0));
     app.midi_learn.mode = false;
-    app.undo.history.clear();
-    app.doc.saved = Some(app.project.clone());
+    app.edits.reset(&app.project, app.edits.is_dirty());
+    app.edits.mark_saved(app.project.clone(), &app.project);
     app.update_dirty_state();
-    assert!(!app.doc.dirty);
+    assert!(!app.edits.is_dirty());
     let note = tagged(
         0,
         0,
@@ -1443,8 +1435,8 @@ fn learned_record_stop_commits_the_preceding_midi_and_guards_new() {
     );
     app.process_recording_batch(&mut [(note, 100), (stop, 150)], 1.0);
     assert!(app.recording.session.is_none());
-    assert_eq!(app.undo.history.undo_len(), 1);
-    assert!(app.doc.dirty);
+    assert_eq!(app.edits.undo_len(), 1);
+    assert!(app.edits.is_dirty());
     assert_eq!(app.project.track(id).unwrap().clips[0].notes[0].pitch, 55);
     app.request_project_action(crate::project_files::ProjectAction::New, 2.0);
     assert!(matches!(
@@ -1452,9 +1444,8 @@ fn learned_record_stop_commits_the_preceding_midi_and_guards_new() {
         Some(crate::project_files::ProjectAction::New)
     ));
     assert!(
-        app.undo
-            .history
-            .undo(&app.project)
+        app.edits
+            .undo_project(&app.project)
             .unwrap()
             .track(id)
             .unwrap()
@@ -1497,7 +1488,7 @@ fn overdub_beyond_the_source_cycle_keeps_a_playable_linear_take() {
             assert_eq!(points.len(), 1);
             assert_eq!((points[0].1, points[0].0.value), (3_840, 500));
         }
-        let undone = app.undo.history.undo(&app.project).unwrap();
+        let undone = app.edits.undo_project(&app.project).unwrap();
         assert_eq!(undone.track(id).unwrap().clips, vec![old]);
     }
 }
@@ -1552,7 +1543,7 @@ fn mid_loop_recording_keeps_notes_and_controllers_on_their_playable_pass() {
         assert!(clip.takes[0].control_events.is_empty());
         assert_eq!(clip.control_events.len(), 1);
         assert_eq!(clip.control_events[0].tick, 0);
-        let undone = app.undo.history.undo(&app.project).unwrap();
+        let undone = app.edits.undo_project(&app.project).unwrap();
         assert!(undone.track(id).unwrap().clips.is_empty());
     }
 }
@@ -1673,7 +1664,7 @@ fn overdub_keeps_early_events_and_the_original_clip_through_reload() {
                 (600, MidiControlKind::PitchBend, -512)
             ]
         );
-        let undone = app.undo.history.undo(&app.project).unwrap();
+        let undone = app.edits.undo_project(&app.project).unwrap();
         assert_eq!(undone.track(id).unwrap().clips, vec![old]);
     }
 }
@@ -1882,7 +1873,7 @@ fn punch_out_keeps_only_events_before_the_boundary_including_a_wrap() {
             0.1,
         );
         assert!(app.recording.session.is_none());
-        assert_eq!(app.undo.history.undo_len(), 1);
+        assert_eq!(app.edits.undo_len(), 1);
         let clip = &app.project.track(id).unwrap().clips[0];
         assert_eq!(clip.notes.len(), 2);
         assert_eq!(clip.notes[0].duration_ticks, 96);
@@ -2020,7 +2011,7 @@ fn undo_redo_and_history_jump_are_guarded_during_recording() {
     let mut app = DawApp::new();
     let before = app.project.clone();
     app.project.name = "Edited".to_owned();
-    app.undo.history.record_snapshot(&before);
+    app.edits.record_pending_change(&before, None);
     let track_id = app.project.tracks[0].id;
     app.recording.session = Some(midi_recording_session(track_id));
 
@@ -2200,12 +2191,11 @@ fn guard_save_without_path_keeps_take_dirty_and_undoable() {
     app.apply_project_guard_choice("Save", 0.0);
 
     assert!(app.recording.session.is_none(), "session resolved");
-    assert!(app.doc.dirty, "committed take must mark the project dirty");
-    assert_eq!(
-        app.undo.history.undo_len(),
-        1,
-        "take commit is one undo step"
+    assert!(
+        app.edits.is_dirty(),
+        "committed take must mark the project dirty"
     );
+    assert_eq!(app.edits.undo_len(), 1, "take commit is one undo step");
     assert_eq!(app.project.name, name_before, "project not replaced yet");
     assert!(
         matches!(
@@ -2782,7 +2772,7 @@ fn section_edits_preserve_song_and_history_when_count_in_starts_mid_drag() {
     app.project.transport.loop_region.enabled = true;
     assert!(app.project.transport.loop_region.is_valid());
     let before = app.project.clone();
-    let history = app.undo.history.undo_len();
+    let history = app.edits.undo_len();
     draw(&mut app, vec![egui::Event::PointerMoved(start)]);
     draw(
         &mut app,
@@ -2803,7 +2793,7 @@ fn section_edits_preserve_song_and_history_when_count_in_starts_mid_drag() {
     );
     assert_eq!(app.project.markers, before.markers);
     assert_eq!(app.project.tracks, before.tracks);
-    assert_eq!(app.undo.history.undo_len(), history);
+    assert_eq!(app.edits.undo_len(), history);
 
     // Commands may have been queued before recording acquired the lock.
     for command in [
@@ -2822,7 +2812,7 @@ fn section_edits_preserve_song_and_history_when_count_in_starts_mid_drag() {
             app.project.transport.loop_region,
             before.transport.loop_region
         );
-        assert_eq!(app.undo.history.undo_len(), history);
+        assert_eq!(app.edits.undo_len(), history);
     }
 
     let pos = at("Verse");
@@ -2882,7 +2872,7 @@ fn section_edits_preserve_song_and_history_when_count_in_starts_mid_drag() {
         app.project.transport.loop_region,
         before.transport.loop_region
     );
-    assert_eq!(app.undo.history.undo_len(), history);
+    assert_eq!(app.edits.undo_len(), history);
 }
 
 #[test]
@@ -3149,8 +3139,8 @@ fn armed_midi_tracks_record_independent_ports_channels_and_controllers() {
         assert_eq!(clip.control_events.len(), usize::from(id == second));
     }
     assert!(project.track(idle).unwrap().clips.is_empty());
-    assert_eq!(app.undo.history.undo_len(), 1);
-    let before = app.undo.history.undo(&app.project).unwrap();
+    assert_eq!(app.edits.undo_len(), 1);
+    let before = app.edits.undo_project(&app.project).unwrap();
     assert!(before.tracks.iter().all(|t| t.clips.is_empty()));
 }
 
@@ -3400,7 +3390,7 @@ fn mixed_pass_uses_matching_routes_and_lands_together_at_punch_out() {
         0.2,
     );
     wait_for_recording(&mut app);
-    assert_eq!(app.undo.history.undo_len(), 1);
+    assert_eq!(app.edits.undo_len(), 1);
     app.project.save_to_file(&path).unwrap();
     let loaded = Project::load_from_file(&path).unwrap();
     let clip = &loaded.track(keys).unwrap().clips[0];
@@ -3421,7 +3411,7 @@ fn mixed_pass_uses_matching_routes_and_lands_together_at_punch_out() {
                 .all(|frame| *frame == expected)
         );
     }
-    let before = app.undo.history.undo(&app.project).unwrap();
+    let before = app.edits.undo_project(&app.project).unwrap();
     assert!(
         before
             .tracks
@@ -3744,7 +3734,7 @@ fn save_as_while_finalizing_waits_for_the_take() {
         "the saved file has the take"
     );
     assert_eq!(app.doc.path.as_deref(), Some(destination.as_path()));
-    assert!(!app.doc.dirty);
+    assert!(!app.edits.is_dirty());
 }
 
 #[test]
@@ -4459,7 +4449,7 @@ fn coproducer_transport_cannot_interrupt_a_take_or_bypass_read_only() {
             assert_eq!(app.recording.session.is_some(), recording);
             assert_eq!(app.metronome.enabled, click);
             assert_eq!(app.project, before);
-            assert_eq!(app.undo.history.undo_len(), 0);
+            assert_eq!(app.edits.undo_len(), 0);
         }
     }
 }

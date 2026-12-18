@@ -392,8 +392,8 @@ impl DawApp {
         });
         if mutates_project
             && !self
-                .undo
-                .param_gesture_active(crate::edit::ParamGestureKey::MidiLearn)
+                .edits
+                .param_gesture_active(crate::edit::ParamGestureKey::MidiLearn.key())
         {
             self.begin_param_gesture(crate::edit::ParamGestureKey::MidiLearn);
         }
@@ -416,8 +416,8 @@ impl DawApp {
     /// sweep in flight can never be recorded against the wrong project.
     pub(crate) fn flush_midi_learn_gesture(&mut self) {
         if self
-            .undo
-            .param_gesture_active(crate::edit::ParamGestureKey::MidiLearn)
+            .edits
+            .param_gesture_active(crate::edit::ParamGestureKey::MidiLearn.key())
         {
             self.end_param_gesture(crate::edit::ParamGestureKey::MidiLearn);
         }
@@ -730,10 +730,10 @@ mod tests {
         app.apply_midi_mappings(&event, 0.1);
         assert!((app.project.track(track).unwrap().volume - 1.5).abs() < 1e-4);
 
-        let undone = app.undo.history.undo(&app.project).unwrap();
+        let undone = app.edits.undo_project(&app.project).unwrap();
         assert_eq!(undone.midi_mappings.len(), 1, "volume edit undone first");
         assert!((undone.track(track).unwrap().volume - 0.8).abs() < 1e-4);
-        let undone = app.undo.history.undo(&undone).unwrap();
+        let undone = app.edits.undo_project(&undone).unwrap();
         assert!(undone.midi_mappings.is_empty(), "mapping removed too");
     }
 
@@ -859,7 +859,7 @@ mod tests {
             event: daw_core::LiveMidiEvent::ControlChange { cc: 7, value: 0 },
         };
         assert!(app.handle_midi_learn(&learn, 0.0));
-        let steps_after_learn = app.undo.history.undo_len();
+        let steps_after_learn = app.edits.undo_len();
         for (index, value) in [0_u8, 32, 64, 96, 127].into_iter().enumerate() {
             app.apply_midi_mappings(
                 &TaggedMidiEvent {
@@ -872,11 +872,11 @@ mod tests {
         }
         app.flush_midi_learn_gesture();
         assert_eq!(
-            app.undo.history.undo_len(),
+            app.edits.undo_len(),
             steps_after_learn + 1,
             "one sweep, one undo step"
         );
-        let undone = app.undo.history.undo(&app.project).unwrap();
+        let undone = app.edits.undo_project(&app.project).unwrap();
         assert!(
             (undone.track(track).unwrap().volume - original).abs() < 1e-4,
             "undo returns to the pre-sweep volume"
@@ -999,7 +999,7 @@ mod tests {
         cc(&mut app, 32, 0, 0.0);
         app.poll_midi_learn_gesture(1.0);
         app.poll_auto_write(1.0, false);
-        let steps = app.undo.history.undo_len();
+        let steps = app.edits.undo_len();
         {
             let lane = &mut app.project.track_mut(track).unwrap().param_automation[0].lane;
             lane.points.clear();
@@ -1017,6 +1017,6 @@ mod tests {
         app.poll_auto_write(3.0, false);
         let lane = &app.project.track(track).unwrap().param_automation[0].lane;
         assert_eq!(daw_core::automation_value(&lane.points, 30_000), Some(0.25));
-        assert!(app.undo.history.undo_len() > steps);
+        assert!(app.edits.undo_len() > steps);
     }
 }

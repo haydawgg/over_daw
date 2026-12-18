@@ -50,14 +50,14 @@ fn mixed_take_survives_deferred_save_collision_undo_save_and_redo() {
         "the deferred write was attempted and the collision was reported"
     );
     assert_eq!(app.doc.path.as_ref(), Some(&original));
-    assert!(app.doc.dirty);
-    assert_eq!(app.undo.history.undo_len(), 1);
+    assert!(app.edits.is_dirty());
+    assert_eq!(app.edits.undo_len(), 1);
     assert_eq!(app.recording.awaiting_save.len(), 1);
     let manifest = manifest_path_for(&app.recording.awaiting_save[0].1.path);
     assert!(manifest.is_file());
 
     app.perform_undo(0.3);
-    assert!(!app.doc.dirty);
+    assert!(!app.edits.is_dirty());
     app.save_project_as(copy.clone(), false, false, 0.4);
     assert_eq!(app.doc.path.as_ref(), Some(&copy));
     let without_take = Project::load_from_file(&copy).unwrap();
@@ -66,10 +66,10 @@ fn mixed_take_survives_deferred_save_collision_undo_save_and_redo() {
     assert!(manifest.is_file(), "this save did not include the take");
 
     app.perform_redo(0.5);
-    assert!(app.doc.dirty);
+    assert!(app.edits.is_dirty());
     assert!(manifest.is_file(), "redo alone is not a durable save");
     app.save_project_or_pick(false, 0.6);
-    assert!(!app.doc.dirty);
+    assert!(!app.edits.is_dirty());
     assert!(app.recording.awaiting_save.is_empty());
     assert!(!manifest.exists());
     drop(app);

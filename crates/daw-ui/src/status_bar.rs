@@ -191,7 +191,7 @@ impl DawApp {
                                 }
                                 if !is_error
                                     && self.status_bar.info_undoable
-                                    && self.undo.history.can_undo()
+                                    && self.edits.can_undo()
                                     && ui.add(theme::Button::new("Undo").small()).clicked()
                                 {
                                     self.clear_toast();
@@ -619,7 +619,7 @@ mod tests {
         let (message, allow_undo) = app.toast_state();
         assert_eq!(message.as_deref(), Some("Deleted clip"));
         assert!(allow_undo, "toast must allow Undo for an undoable edit");
-        assert!(app.undo.history.can_undo());
+        assert!(app.edits.can_undo());
 
         // The transport pill's click path: clear_toast + perform_undo.
         app.clear_toast();

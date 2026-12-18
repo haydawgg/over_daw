@@ -378,7 +378,7 @@ impl DawApp {
         if self.recording.timing_locked() {
             return Err("User is currently recording; retry after recording finishes".to_owned());
         }
-        if self.undo.gesture_in_progress || self.undo.param_gesture.is_some() {
+        if self.edits.dragging() || self.edits.param_gesture().is_some() {
             return Err("User is actively dragging a control; retry in a moment".to_owned());
         }
         if let Some(reason) = self.files.modal_reason() {
@@ -504,8 +504,8 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
             track_peaks,
             pending_plugin_probes,
             failed_plugins,
-            undo_depth: self.app.undo.history.undo_len(),
-            redo_depth: self.app.undo.history.redo_labels(&self.app.project).len(),
+            undo_depth: self.app.edits.undo_len(),
+            redo_depth: self.app.edits.redo_labels(&self.app.project).len(),
         }
     }
 
@@ -599,18 +599,17 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
             }
         }
 
-        let changed = self.app.commit_edit(&before, sync);
-        if self.app.undo.last_edit_rejected {
+        let msg = format!("Co-Producer: updated {} params", updates.len());
+        let changed = self.app.commit_labeled_edit(&before, sync, Some(&msg));
+        if self.app.edits.last_edit_rejected() {
             return Err("Edit cancelled: project would exceed playback/save budget".to_owned());
         }
         // Third-party mounted CLAP params are updated asynchronously via the audio ring buffer,
         // so `cfg.state_blob` matches `before`'s pre-edit snapshot until the next state snapshot;
-        // record the snapshot explicitly so Ctrl+Z still reverts the parameter edit.
+        // record that pending change so Ctrl+Z still reverts the parameter edit.
         if !changed && !is_builtin_updated && is_mounted && !updates.is_empty() {
-            self.app.undo.history.record_snapshot(&before);
-            self.app.doc.dirty = true;
+            self.app.edits.record_pending_change(&before, Some(&msg));
         }
-        let msg = format!("Co-Producer: updated {} params", updates.len());
         self.app.coproducer.record_activity(msg.clone());
         self.app.set_undoable_status(msg, self.ui_time);
         Ok(())
@@ -635,9 +634,10 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
             }
         };
 
-        let sync = to_ui_sync(sync_hints);
-        let changed = self.app.commit_edit(&before, sync);
-        if self.app.undo.last_edit_rejected {
+        let changed = self
+            .app
+            .commit_labeled_edit(&before, sync_hints, Some(label));
+        if self.app.edits.last_edit_rejected() {
             return Err("Edit cancelled: project would exceed playback/save budget".to_owned());
         }
         if self.app.coproducer.follow_ai
@@ -725,7 +725,7 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
 
     fn undo(&mut self) -> Result<Value, String> {
         self.app.coproducer_mutation_guard()?;
-        if !self.app.undo.history.can_undo() {
+        if !self.app.edits.can_undo() {
             return Err("nothing to undo".to_owned());
         }
         self.app.perform_undo(self.ui_time);
@@ -735,7 +735,7 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
 
     fn redo(&mut self) -> Result<Value, String> {
         self.app.coproducer_mutation_guard()?;
-        if !self.app.undo.history.can_redo() {
+        if !self.app.edits.can_redo() {
             return Err("nothing to redo".to_owned());
         }
         self.app.perform_redo(self.ui_time);
@@ -775,29 +775,6 @@ fn slot_label(role: ClapPluginRole) -> String {
         ClapPluginRole::Instrument => "instrument".to_owned(),
         ClapPluginRole::Effect(idx) => format!("effect:{idx}"),
     }
-}
-
-fn to_ui_sync(hints: EditSync) -> edit::Sync {
-    let mut out = edit::Sync::NONE;
-    if hints.contains(EditSync::SEQUENCE) {
-        out |= edit::Sync::SEQUENCE;
-    }
-    if hints.contains(EditSync::AUDIO) {
-        out |= edit::Sync::AUDIO;
-    }
-    if hints.contains(EditSync::TEMPO) {
-        out |= edit::Sync::TEMPO;
-    }
-    if hints.contains(EditSync::CLAP) {
-        out |= edit::Sync::CLAP;
-    }
-    if hints.contains(EditSync::TRACKS) {
-        out |= edit::Sync::TRACKS;
-    }
-    if hints.contains(EditSync::MODULATION) {
-        out |= edit::Sync::MODULATION;
-    }
-    out
 }
 
 fn slot_cfg(
@@ -888,7 +865,8 @@ mod tests {
         app.coproducer.read_only = false;
 
         // Blocked while user drags a slider.
-        app.undo.gesture_in_progress = true;
+        app.edits.begin_frame(Some(app.project.clone()));
+        app.commit_frame_edits(true, false);
         {
             let mut adapter = DawAppMcpAdapter {
                 app: &mut app,
@@ -896,7 +874,8 @@ mod tests {
             };
             assert!(call_tool_with_discovery(&mut adapter, "batch", &batch).is_err());
         }
-        app.undo.gesture_in_progress = false;
+        app.edits.begin_frame(Some(app.project.clone()));
+        app.commit_frame_edits(false, false);
 
         // Succeeds when unlocked, selects track/clip under follow_ai, and creates 1 undo step.
         app.coproducer.follow_ai = true;
@@ -909,7 +888,7 @@ mod tests {
             assert_eq!(res["count"], 2);
         }
         assert_eq!(app.project.tracks.len(), initial_tracks + 1);
-        assert_eq!(app.undo.history.undo_len(), 1);
+        assert_eq!(app.edits.undo_len(), 1);
         let drum_id = app
             .project
             .tracks
@@ -1124,7 +1103,7 @@ mod tests {
         let result = finish(&mut app, &ctx, client);
         assert_eq!(result["isError"], false, "{result}");
         assert!(app.audio_cache.get_cached(&snare).is_some());
-        assert_eq!(app.undo.history.undo_len(), 1);
+        assert_eq!(app.edits.undo_len(), 1);
         let client = submit(
             &app,
             "set_plugin_params",

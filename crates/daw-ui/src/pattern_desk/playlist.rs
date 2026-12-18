@@ -83,7 +83,7 @@ impl DawApp {
             app.desk_select(row, Some(c));
             Ok(())
         })?;
-        if self.undo.last_edit_rejected {
+        if self.edits.last_edit_rejected() {
             return Err("The project size limit prevented placement.");
         }
         Ok(())

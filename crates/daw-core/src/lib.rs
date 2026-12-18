@@ -33,8 +33,8 @@ pub use command::{
 /// The undo stack moved under [`edit`]; this path stays for existing users.
 pub use edit::history;
 pub use edit::{
-    CommitKind, CommitOutcome, EditLog, EditSync, GestureKey, UndoHistory, UndoStep,
-    describe_change, undoable_change, unsaved_change,
+    BatchEnd, CommitKind, CommitOutcome, EditLog, EditSync, FrameOutcome, GestureKey, UndoHistory,
+    UndoStep, describe_change, undoable_change, unsaved_change,
 };
 pub(crate) mod base64;
 

@@ -150,7 +150,7 @@ fn gutter_selects_only_this_pitch_in_this_clip_then_quantizes_offscreen_hits() {
     }
     assert_eq!(app.focus.editor, EditorFocus::PianoRoll);
     assert_eq!(app.piano_roll.selected_notes, [hit, late]);
-    assert_eq!(app.undo.history.undo_len(), 0);
+    assert_eq!(app.edits.undo_len(), 0);
 
     let out = drum_frame(
         &mut app,
@@ -172,7 +172,7 @@ fn gutter_selects_only_this_pitch_in_this_clip_then_quantizes_offscreen_hits() {
         .collect();
     assert_eq!(starts, [240, 250, 15_360]);
     assert_eq!(clip_notes(&app, track, other)[0].start_tick, 250);
-    assert_eq!(app.undo.history.undo_len(), 1);
+    assert_eq!(app.edits.undo_len(), 1);
 }
 
 #[test]
@@ -1529,7 +1529,7 @@ fn folded_views_keep_used_pitches_visible() {
 }
 
 /// DawApp-level frame runner mirroring main.rs: frame_before is cloned
-/// at frame start, view.ui runs, then commit_frame_undo applies the
+/// at frame start, view.ui runs, then the frame commit applies the
 /// frame's gesture/discrete signals (the real undo funnel path).
 fn drum_paint_app() -> (DawApp, egui::Context, u64, u64) {
     let mut app = DawApp::new();
@@ -1579,14 +1579,8 @@ fn drum_frame(
         },
     );
     frame.textures_delta.clear();
-    crate::commit_frame_undo(
-        &mut app.undo.history,
-        &mut app.undo.gesture_in_progress,
-        &app.project,
-        Some(&frame_before),
-        out.gesture_active,
-        out.discrete_edited,
-    );
+    app.edits.begin_frame(Some(frame_before));
+    app.commit_frame_edits(out.gesture_active, out.discrete_edited);
     out
 }
 
@@ -1692,7 +1686,7 @@ fn drum_paint_drag_is_one_undo_step_restoring_first_cell() {
     drum_frame(&mut app, &ctx, track, clip, vec![]);
     drum_frame(&mut app, &ctx, track, clip, vec![]);
     let original = clip_notes(&app, track, clip);
-    assert_eq!(app.undo.history.undo_len(), 0);
+    assert_eq!(app.edits.undo_len(), 0);
 
     paint_drag(&mut app, &ctx, track, clip, 480.0, 1_440.0);
     let painted: Vec<(u64, u8)> = clip_notes(&app, track, clip)
@@ -1705,7 +1699,7 @@ fn drum_paint_drag_is_one_undo_step_restoring_first_cell() {
         "painted cells along the kick row"
     );
     assert_eq!(
-        app.undo.history.undo_len(),
+        app.edits.undo_len(),
         1,
         "the whole paint drag is one undo step"
     );
@@ -1720,11 +1714,7 @@ fn drum_paint_drag_is_one_undo_step_restoring_first_cell() {
     // starts) is likewise one step.
     paint_drag(&mut app, &ctx, track, clip, 480.0, 481.0);
     assert_eq!(clip_notes(&app, track, clip).len(), 1);
-    assert_eq!(
-        app.undo.history.undo_len(),
-        1,
-        "single-cell paint: one step"
-    );
+    assert_eq!(app.edits.undo_len(), 1, "single-cell paint: one step");
     app.perform_undo(1.0);
     assert_eq!(
         clip_notes(&app, track, clip),
@@ -1741,18 +1731,14 @@ fn drum_paint_erase_drag_is_one_undo_step_restoring_first_erased_note() {
     drum_frame(&mut app, &ctx, track, clip, vec![]);
     drum_frame(&mut app, &ctx, track, clip, vec![]);
     let original = clip_notes(&app, track, clip);
-    assert_eq!(app.undo.history.undo_len(), 0);
+    assert_eq!(app.edits.undo_len(), 0);
 
     paint_drag(&mut app, &ctx, track, clip, 480.0, 960.0);
     assert!(
         clip_notes(&app, track, clip).is_empty(),
         "erase drag removes the seeded hit"
     );
-    assert_eq!(
-        app.undo.history.undo_len(),
-        1,
-        "erase drag is one undo step"
-    );
+    assert_eq!(app.edits.undo_len(), 1, "erase drag is one undo step");
     app.perform_undo(0.0);
     let restored = clip_notes(&app, track, clip);
     assert_eq!(restored, original, "Undo restores the erased hit exactly");
@@ -1888,7 +1874,7 @@ fn move_across_meter_and_resize_from_inside_handle_at_two_zooms() {
                     errors.push((tracks, zoom, snap, resized[0].duration_ticks));
                 }
                 assert_eq!(app.piano_roll.selected_notes, vec![id]);
-                assert_eq!(app.undo.history.undo_len(), 2);
+                assert_eq!(app.edits.undo_len(), 2);
                 app.perform_undo(0.0);
                 assert_eq!(clip_notes(&app, track, clip), moved);
                 app.perform_undo(0.0);

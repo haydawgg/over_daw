@@ -79,14 +79,14 @@ fn compare_captures_native_changes_before_switching_in_one_step() {
             initial_state: None,
         },
     );
-    app.undo.frame_before = Some(app.project.clone());
+    app.edits.begin_frame(Some(app.project.clone()));
     app.compare_device(track, role, CompareAction::Switch, 0.0);
     assert_eq!(
         &*app.project.device_comparisons[&(track, 80)].inactive,
         live
     );
-    assert_eq!(app.undo.history.undo_len(), 1);
-    let restored = app.undo.history.undo(&app.project).unwrap();
+    assert_eq!(app.edits.undo_len(), 1);
+    let restored = app.edits.undo_project(&app.project).unwrap();
     assert_eq!(&*restored.tracks[0].clap_effects[0].state_blob, live);
     assert!(restored.device_comparisons.is_empty());
 }
@@ -107,10 +107,7 @@ fn compare_swaps_live_edits_and_undo_restores_both_sides() {
         );
     };
     switch(&mut app);
-    assert!(!crate::projects_differ_ignoring_runtime(
-        &original,
-        &app.project
-    ));
+    assert!(!daw_core::unsaved_change(&original, &app.project));
     assert!(app.project.device_comparisons[&(track, 80)].active_b);
     app.project.tracks[0]
         .clap_instrument
@@ -119,13 +116,13 @@ fn compare_swaps_live_edits_and_undo_restores_both_sides() {
         .state_blob = vec![2].into();
     let edited_b = app.project.clone();
     switch(&mut app);
-    assert_eq!(app.undo.history.undo_len(), 2);
+    assert_eq!(app.edits.undo_len(), 2);
     assert_eq!(
         app.project.tracks[0].clap_instrument,
         original.tracks[0].clap_instrument
     );
-    assert_eq!(app.undo.history.undo(&app.project).unwrap(), edited_b);
-    app.project = app.undo.history.redo(&edited_b).unwrap();
+    assert_eq!(app.edits.undo_project(&app.project).unwrap(), edited_b);
+    app.project = app.edits.redo_project(&edited_b).unwrap();
     app.project.tracks[0]
         .clap_instrument
         .as_mut()
@@ -162,7 +159,7 @@ fn compare_copy_is_undoable_and_only_active_sound_serializes() {
     compare(&mut app, CompareAction::Copy);
     assert!(app.project.device_comparisons[&key].active_b);
     assert_eq!(&*app.project.device_comparisons[&key].inactive, &[1]);
-    assert_eq!(app.undo.history.undo(&app.project).unwrap(), before_copy);
+    assert_eq!(app.edits.undo_project(&app.project).unwrap(), before_copy);
     let loaded: daw_core::Project =
         serde_json::from_slice(&serde_json::to_vec(&before_copy).unwrap()).unwrap();
     assert!(loaded.device_comparisons.is_empty());
@@ -207,12 +204,12 @@ fn synth_preset_applies_in_exactly_one_undo_step() {
     app.project = daw_core::Project::demo_4bar();
     let track_id = app.project.tracks[0].id;
     let before_wave = app.project.track(track_id).unwrap().patch.waveform;
-    let before_len = app.undo.history.undo_len();
+    let before_len = app.edits.undo_len();
 
     app.apply_chain_request(track_id, ChainRequest::SynthPreset(1), 0.0);
 
     assert_eq!(
-        app.undo.history.undo_len(),
+        app.edits.undo_len(),
         before_len + 1,
         "one preset pill is exactly one undo step"
     );
@@ -221,7 +218,7 @@ fn synth_preset_applies_in_exactly_one_undo_step() {
     assert_eq!(track.patch.adsr.sustain_level, 0.35);
     assert!(track.filter.enabled);
     assert_eq!(track.filter.cutoff_hz, 900.0);
-    let restored = app.undo.history.undo(&app.project).unwrap();
+    let restored = app.edits.undo_project(&app.project).unwrap();
     assert_eq!(
         restored.track(track_id).unwrap().patch.waveform,
         before_wave,
@@ -246,7 +243,7 @@ fn builtin_clap_preset_applies_in_exactly_one_undo_step() {
     let presets = daw_plugins::host_api::builtin_presets_for(plugin_id);
     let preset = &presets[0];
     let expected_blob = daw_plugins::preset_state(plugin_id, preset.params).unwrap();
-    let before_len = app.undo.history.undo_len();
+    let before_len = app.edits.undo_len();
 
     app.apply_chain_request(
         track_id,
@@ -257,10 +254,10 @@ fn builtin_clap_preset_applies_in_exactly_one_undo_step() {
         0.0,
     );
 
-    assert_eq!(app.undo.history.undo_len(), before_len + 1);
+    assert_eq!(app.edits.undo_len(), before_len + 1);
     let cfg = &app.project.track(track_id).unwrap().clap_effects[0];
     assert_eq!(&cfg.state_blob[..], &expected_blob[..]);
-    let restored = app.undo.history.undo(&app.project).unwrap();
+    let restored = app.edits.undo_project(&app.project).unwrap();
     assert!(
         restored.track(track_id).unwrap().clap_effects[0]
             .state_blob
@@ -350,8 +347,8 @@ fn device_param_edit_switches_lane_off_and_snapshots_even_without_drag() {
         !track.param_automation[0].lane.enabled,
         "hand edit switches the lane Off"
     );
-    assert_eq!(app.undo.history.undo_len(), 1, "keyboard edit is undoable");
-    let restored = app.undo.history.undo(&app.project).unwrap();
+    assert_eq!(app.edits.undo_len(), 1, "keyboard edit is undoable");
+    let restored = app.edits.undo_project(&app.project).unwrap();
     assert!(
         restored.track(track_id).unwrap().param_automation[0]
             .lane
@@ -393,6 +390,7 @@ fn device_param_edit_keeps_lane_read_while_touch_writing() {
     // still count as writing (the lane must not switch Off under the
     // first drag).
     app.auto_write.discard();
+    app.edits.discard_batch();
     app.apply_device_param_edits(track_id, &[(ClapPluginRole::Effect(0), 5, 12.0)], true);
     assert!(
         app.project.track(track_id).unwrap().param_automation[0]

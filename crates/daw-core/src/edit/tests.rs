@@ -691,3 +691,66 @@ fn random_sequences_undo_and_redo_end_to_end() {
         );
     }
 }
+
+/// Guard: undo steps are recorded only through [`EditLog`]. A direct call
+/// on the history from any crate would bypass the dirty flag, the drag and
+/// batch ordering and the frame rebase again, which is how the same bugs
+/// kept coming back when each surface kept its own copy of the rules.
+#[test]
+fn undo_steps_are_only_recorded_through_the_funnel() {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates directory")
+        .to_path_buf();
+    let own = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/edit");
+    let mut dirs = vec![crates.clone()];
+    let mut offenders = Vec::new();
+    let mut scanned = 0;
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if path.starts_with(&own) || path.file_name().is_some_and(|n| n == "target") {
+                    continue;
+                }
+                dirs.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            scanned += 1;
+            // Match rustfmt line breaks as well as single-line calls.
+            let compact: String = text
+                .lines()
+                .map(|line| line.split("//").next().unwrap_or_default())
+                .flat_map(str::split_whitespace)
+                .collect();
+            for call in [
+                ".record_snapshot(",
+                ".record_labeled_snapshot(",
+                ".begin_gesture(",
+            ] {
+                if compact.contains(call) {
+                    let name = path.strip_prefix(&crates).unwrap_or(&path);
+                    offenders.push(format!("{}: {call}", name.display()));
+                }
+            }
+        }
+    }
+    assert!(scanned > 50, "the guard found the workspace sources");
+    assert!(
+        offenders.is_empty(),
+        "record undo through daw_core::EditLog instead:\n{}",
+        offenders.join("\n")
+    );
+}

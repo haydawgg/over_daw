@@ -22,10 +22,10 @@ fn edit_place_reopen_and_undo_touch_only_the_target() {
     assert!(a.desk_hit(t, c, hit(0, 1, false)));
     assert!(a.desk_hit(t, c, hit(0, 1, true)));
     let source = a.project.clip(t, c).unwrap().clone();
-    let count = a.undo.history.undo_labels(&a.project).len();
+    let count = a.edits.undo_labels(&a.project).len();
     assert!(a.desk_place(0).is_err(), "no stacking on the source");
     a.desk_place(2).unwrap();
-    assert_eq!(a.undo.history.undo_labels(&a.project).len(), count + 1);
+    assert_eq!(a.edits.undo_labels(&a.project).len(), count + 1);
     let (tid, copy) = a.pattern_target().unwrap();
     assert_eq!(tid, t);
     assert_ne!(copy, c);
@@ -110,8 +110,8 @@ fn navigation_changes_only_the_workspace_and_new_documents_reset_destination() {
     assert_eq!(a.selected_clip, Some(SelectedClip::Midi(c)));
     assert_eq!(a.selected_track_id, Some(t));
     a.set_desk_open(true);
-    a.doc.dirty = false;
-    a.doc.saved = Some(a.project.clone());
+    a.edits.mark_clean();
+    a.edits.mark_saved(a.project.clone(), &a.project);
     a.request_project_action(ProjectAction::Demo, 1.);
     assert!(a.desk.open);
     assert_eq!(a.desk.target_bar, None);
@@ -286,14 +286,14 @@ fn rack_velocity_lane_draws_a_contour_on_the_chosen_voice_in_one_undo() {
     assert!(label_of(&tree, "Kick step 5: on, velocity 96").is_some());
 
     // One stroke from quiet to loud across Kick steps 1-8.
-    let history = a.undo.history.undo_len();
+    let history = a.edits.undo_len();
     let at =
         |col: usize, level: f32| pos2(cols[col].center(), plot.bottom() - plot.height() * level);
     draw(&mut a, pointer(at(0, 0.1), None));
     draw(&mut a, pointer(at(0, 0.1), Some(true)));
     draw(&mut a, pointer(at(3, 0.5), None));
     draw(&mut a, pointer(at(7, 0.95), None));
-    assert!(a.undo.gesture_in_progress, "the stroke is one gesture");
+    assert!(a.edits.dragging(), "the stroke is one gesture");
     draw(&mut a, pointer(at(7, 0.95), Some(false)));
     draw(&mut a, vec![]);
     let clip = a.project.clip(t, c).unwrap();
@@ -317,7 +317,7 @@ fn rack_velocity_lane_draws_a_contour_on_the_chosen_voice_in_one_undo() {
         p.hit(0, 1, 4),
         "other voices untouched"
     );
-    assert_eq!(a.undo.history.undo_len(), history + 1, "one drag, one Undo");
+    assert_eq!(a.edits.undo_len(), history + 1, "one drag, one Undo");
     a.perform_undo(1.);
     assert_eq!(a.project.clip(t, c).unwrap().pattern.as_deref(), Some(&p));
 

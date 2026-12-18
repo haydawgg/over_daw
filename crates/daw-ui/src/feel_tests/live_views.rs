@@ -40,10 +40,7 @@ fn sound_field_sits_in_the_mixer_and_cue_desk_by_the_sections() {
         w.click_at(faders.center());
         w.settle();
         assert!(!w.app.mixer.field_mode);
-        assert!(!crate::projects_differ_ignoring_runtime(
-            &w.app.project,
-            &expected
-        ));
+        assert!(!daw_core::unsaved_change(&w.app.project, &expected));
 
         // Cue Desk: the Sections lane's Cue button docks it by the arrangement,
         // with no transport of its own.
@@ -69,10 +66,7 @@ fn sound_field_sits_in_the_mixer_and_cue_desk_by_the_sections() {
         w.click_at(close.center());
         w.settle();
         assert!(!w.app.timeline.cue_panel_open);
-        assert!(!crate::projects_differ_ignoring_runtime(
-            &w.app.project,
-            &expected
-        ));
+        assert!(!daw_core::unsaved_change(&w.app.project, &expected));
     }
 }
 
@@ -132,7 +126,7 @@ fn release_regression_cue_desk_command_reveals_the_dock() {
         );
         assert!(w.screen.contains(w.find("Close Cue Desk").center()));
         assert!(
-            !crate::projects_differ_ignoring_runtime(&w.app.project, &before),
+            !daw_core::unsaved_change(&w.app.project, &before),
             "showing the launcher must not edit the project"
         );
     }
@@ -277,7 +271,7 @@ fn field_two_axis_touch_drag_returns_pan_and_gain_to_the_audible_mix() {
         pressed,
         modifiers: egui::Modifiers::NONE,
     };
-    let undo_steps = w.app.undo.history.undo_len();
+    let undo_steps = w.app.edits.undo_len();
     w.step(vec![egui::Event::PointerMoved(from)]);
     w.step(vec![press(from, true)]);
     w.step(vec![egui::Event::PointerMoved(to)]);
@@ -311,7 +305,7 @@ fn field_two_axis_touch_drag_returns_pan_and_gain_to_the_audible_mix() {
             "original audible mix outside the gesture at {tick}"
         );
     }
-    assert_eq!(w.app.undo.history.undo_len(), undo_steps + 1);
+    assert_eq!(w.app.edits.undo_len(), undo_steps + 1);
     w.app.perform_undo(w.time);
     assert_eq!(w.app.project.track(id), Some(&before));
 }

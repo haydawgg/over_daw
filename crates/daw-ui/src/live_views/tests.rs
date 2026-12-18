@@ -10,13 +10,13 @@ fn native_field_makes_one_undoable_two_axis_edit_without_rerouting_or_arming() {
     let initial = app.project.clone();
     let selected = app.selected_track_id;
     app.open_live_view(View::Field);
-    app.undo.frame_before = Some(initial.clone());
+    app.edits.begin_frame(Some(initial.clone()));
     app.set_field_mix(id, Some(-0.5), Some(1.2), 1.);
     app.commit_frame_edits(true, false);
     app.set_field_mix(id, Some(0.7), Some(0.5), 1.1);
     app.commit_frame_edits(true, false);
     app.commit_frame_edits(false, false);
-    assert_eq!(app.undo.history.undo_len(), 1);
+    assert_eq!(app.edits.undo_len(), 1);
     assert_eq!(app.selected_track_id, selected);
     let mut expected = initial.clone();
     let t = expected.track_mut(id).unwrap();
@@ -40,7 +40,7 @@ fn native_field_protects_read_but_writes_touch_to_both_lanes() {
     assert_eq!(t.pan, pan);
     assert_eq!(t.volume, 0.4);
     app.project.track_mut(id).unwrap().automation_mode = Some(daw_core::AutomationMode::Touch);
-    app.undo.frame_before = Some(app.project.clone());
+    app.edits.begin_frame(Some(app.project.clone()));
     app.transport.playhead_tick = 240;
     app.set_field_mix(id, Some(0.7), Some(0.6), 1.);
     let t = app.project.track(id).unwrap();
@@ -103,10 +103,7 @@ fn native_desk_stopped_pick_seeks_without_playing_or_editing_project() {
         .read_and_reset_peaks();
     assert!(!t.playing);
     assert_eq!(t.playhead_tick, section.start_tick);
-    assert!(!crate::projects_differ_ignoring_runtime(
-        &before,
-        &app.project
-    ));
+    assert!(!daw_core::unsaved_change(&before, &app.project));
 }
 
 #[test]
@@ -134,7 +131,7 @@ fn field_moves_a_vca_as_a_level_only_handle_and_leaves_its_members() {
     app.project.track_mut(member).unwrap().vca = Some(vca);
     app.project.track_mut(member).unwrap().pan = -0.4;
     let member_before = app.project.track(member).unwrap().clone();
-    app.undo.frame_before = Some(app.project.clone());
+    app.edits.begin_frame(Some(app.project.clone()));
     // A drag that moves sideways as well: a VCA has no pan to change.
     app.set_field_mix(vca, Some(0.8), Some(0.5), 1.);
     app.commit_frame_edits(false, true);
@@ -169,8 +166,8 @@ fn field_trim_offsets_the_lane_like_the_fader_does() {
         }
         t.pan_automation.enabled = true;
     }
-    let undo_before = app.undo.history.undo_len();
-    app.undo.frame_before = Some(app.project.clone());
+    let undo_before = app.edits.undo_len();
+    app.edits.begin_frame(Some(app.project.clone()));
     // The dot moves 0.2 to the right and is held there.
     app.transport.playhead_tick = 480;
     app.set_field_mix(id, Some(0.2), None, 0.0);
@@ -186,7 +183,7 @@ fn field_trim_offsets_the_lane_like_the_fader_does() {
         "offset by the travel"
     );
     assert_eq!(pan.value_at(3840), Some(-0.5), "after the release");
-    assert_eq!(app.undo.history.undo_len(), undo_before + 1);
+    assert_eq!(app.edits.undo_len(), undo_before + 1);
 }
 
 #[test]
@@ -196,7 +193,7 @@ fn field_write_mode_records_level_like_the_fader() {
     let id = app.project.tracks[0].id;
     app.timeline.auto_write_mode = AutoWriteMode::Write;
     app.project.transport.playing = true;
-    app.undo.frame_before = Some(app.project.clone());
+    app.edits.begin_frame(Some(app.project.clone()));
     app.transport.playhead_tick = 480;
     app.set_field_mix(id, None, Some(0.3), 0.0);
     let t = app.project.track(id).unwrap();
@@ -243,12 +240,12 @@ fn field_two_axis_trim_matches_a_level_only_drag_even_if_pan_starts_earlier() {
         t.pan_automation.enabled = true;
         t.volume_automation.enabled = true;
         let before = t.clone();
-        app.undo.frame_before = Some(app.project.clone());
+        app.edits.begin_frame(Some(app.project.clone()));
         if pan_first {
             app.transport.playhead_tick = 240;
             app.set_field_mix(id, Some(0.2), None, 0.0);
             // A continued pointer move need not have its own frame snapshot.
-            app.undo.frame_before = None;
+            app.edits.begin_frame(None);
         }
         app.transport.playhead_tick = 480;
         app.set_field_mix(id, pan_together.then_some(0.2), Some(0.5), 0.1);
@@ -274,7 +271,7 @@ fn field_two_axis_trim_matches_a_level_only_drag_even_if_pan_starts_earlier() {
                 before.pan_automation.value_at(tick)
             );
         }
-        assert_eq!(app.undo.history.undo_len(), 1);
+        assert_eq!(app.edits.undo_len(), 1);
         app.perform_undo(0.4);
         assert_eq!(app.project.track(id), Some(&before));
         app.perform_redo(0.5);
@@ -289,7 +286,7 @@ fn field_two_axis_latch_stays_held_after_release_until_transport_stops() {
     app.timeline.auto_write_mode = crate::timeline::AutoWriteMode::Latch;
     app.project.transport.playing = true;
     let before = app.project.track(id).unwrap().clone();
-    app.undo.frame_before = Some(app.project.clone());
+    app.edits.begin_frame(Some(app.project.clone()));
     app.transport.playhead_tick = 480;
     app.set_field_mix(id, Some(0.4), Some(0.35), 0.0);
     app.transport.playhead_tick = 960;
@@ -301,7 +298,7 @@ fn field_two_axis_latch_stays_held_after_release_until_transport_stops() {
     assert_eq!(t.pan_automation.value_at(960), Some(0.4));
     assert_eq!(t.volume_automation.value_at(960), Some(0.35));
     assert!(!app.auto_write.writing());
-    assert_eq!(app.undo.history.undo_len(), 1);
+    assert_eq!(app.edits.undo_len(), 1);
     app.perform_undo(0.4);
     assert_eq!(app.project.track(id), Some(&before));
 }

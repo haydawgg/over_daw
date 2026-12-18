@@ -436,7 +436,7 @@ fn import_blocker(
 
 fn is_unmodified_starter_project(app: &DawApp) -> bool {
     app.doc.path.is_none()
-        && !app.doc.dirty
+        && !app.edits.is_dirty()
         && app.project.tracks.len() == 1
         && app.project.tracks[0].name == "Lead Synth"
 }
@@ -768,7 +768,7 @@ impl DawApp {
                 }
             }
         }
-        if self.audio_to_midi.job.is_none() || self.undo.gesture_in_progress {
+        if self.audio_to_midi.job.is_none() || self.edits.dragging() {
             return;
         }
         let (generation, cancel_requested) = {
@@ -1735,7 +1735,7 @@ mod tests {
             }
         }
         assert!(!staging.exists(), "scratch stems deleted after the import");
-        assert!(app.undo.history.can_undo(), "import is one undo step");
+        assert!(app.edits.can_undo(), "import is one undo step");
 
         // Undo removes the imported tracks again; redo restores them.
         app.perform_undo(0.2);
@@ -1778,7 +1778,7 @@ mod tests {
         app.sync_selection_bounds();
 
         assert!(
-            !crate::projects_differ_ignoring_runtime(&app.project, &before),
+            !daw_core::unsaved_change(&app.project, &before),
             "undo restores the exact pre-import project"
         );
         for id in &generated_ids {
@@ -1907,7 +1907,7 @@ mod tests {
         app.commit_reviewed_import(0.1);
         if replace {
             assert!(app.audio_to_midi.review.is_some(), "review kept for retry");
-            assert_eq!(app.undo.history.undo_len(), 0);
+            assert_eq!(app.edits.undo_len(), 0);
             assert_eq!(app.project.tracks.len(), 2);
         } else {
             assert!(app.audio_to_midi.review.is_none(), "append committed");
@@ -1926,10 +1926,7 @@ mod tests {
             assert!(app.audio_to_midi.review.is_none());
             assert_eq!(app.project.tracks.len(), 1);
             app.perform_undo(0.3);
-            assert!(!crate::projects_differ_ignoring_runtime(
-                &app.project,
-                &recorded
-            ));
+            assert!(!daw_core::unsaved_change(&app.project, &recorded));
         }
     }
 
@@ -2108,14 +2105,11 @@ mod tests {
             _staging: None,
         });
         app.commit_reviewed_import(0.0);
-        assert!(app.undo.last_edit_rejected);
-        assert!(!crate::projects_differ_ignoring_runtime(
-            &before,
-            &app.project
-        ));
+        assert!(app.edits.last_edit_rejected());
+        assert!(!daw_core::unsaved_change(&before, &app.project));
         assert_eq!(engine_ids(&mut engine), project_ids(&app));
         assert!(app.audio_to_midi.review.is_some(), "review kept to adjust");
-        assert_eq!(app.undo.history.undo_len(), 0);
+        assert_eq!(app.edits.undo_len(), 0);
     }
 
     #[test]

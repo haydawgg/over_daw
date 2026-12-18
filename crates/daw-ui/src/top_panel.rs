@@ -61,7 +61,7 @@ impl DawApp {
                             Some(RecentChoice::Open(path)) => {
                                 ui.close();
                                 self.request_project_action(ProjectAction::Open(path), ui_time);
-                                self.undo.rebase_frame(&self.project);
+                                self.edits.rebase_frame(&self.project);
                             }
                             Some(RecentChoice::Clear) => {
                                 ui.close();
@@ -106,7 +106,7 @@ impl DawApp {
                         if let Some(steps) = history_jump {
                             ui.close();
                             self.jump_history(steps, ui_time);
-                            self.undo.rebase_frame(&self.project);
+                            self.edits.rebase_frame(&self.project);
                         }
                         ui.separator();
                         // These act on whichever editor has focus, like their keys.
@@ -276,7 +276,7 @@ impl DawApp {
                     if !tiny {
                     // Quick undo/redo with live step names, matching the editor shortcuts.
                     let undo_tip = self
-                        .undo.history
+                        .edits
                         .undo_labels(&self.project)
                         .last()
                         .map(|label| Id::Undo.hint(&ctx,&format!("Undo: {label}")))
@@ -295,7 +295,7 @@ impl DawApp {
                         self.run_command(Id::Undo, &ctx, ui_time);
                     }
                     let redo_tip = self
-                        .undo.history
+                        .edits
                         .redo_labels(&self.project)
                         .first()
                         .map(|label| {
@@ -348,7 +348,7 @@ impl DawApp {
                         } else {
                             self.project.name.clone()
                         };
-                        let save_state = if self.doc.dirty {
+                        let save_state = if self.edits.is_dirty() {
                             "Unsaved changes"
                         } else if self.doc.path.is_some() {
                             "All changes saved"
@@ -370,7 +370,7 @@ impl DawApp {
                             self.doc.title_draft = Some(self.project.name.clone());
                         }
                     }
-                    if self.doc.dirty {
+                    if self.edits.is_dirty() {
                         let save_tip = Id::Save.hint(&ctx, "Unsaved changes — click to save");
                         let (dot_rect, dot) =
                             ui.allocate_exact_size(egui::vec2(10.0, 20.0), egui::Sense::click());
@@ -707,7 +707,7 @@ impl DawApp {
                 }
                 if previous_tempo.base_bpm() != self.project.transport.bpm {
                     self.project.retime_audio_for_tempo(&previous_tempo);
-                    self.undo.queue_sync(edit::Sync::TEMPO | edit::Sync::AUDIO);
+                    self.edits.queue_sync(edit::Sync::TEMPO | edit::Sync::AUDIO);
                 }
                 if transport_out.open_audio_settings {
                     self.layout.show_audio_settings = true;
@@ -974,7 +974,7 @@ mod tests {
     fn transport_fits_at_zoom_and_across_layout_breakpoints() {
         let mut header = Header::new(480.0);
         header.app.project.name = "W".repeat(60);
-        header.app.doc.dirty = true;
+        header.app.edits.mark_unsaved();
         header.app.project.tracks[0].armed = true;
         header.app.project.tracks[0].name = "Very long destination ".repeat(9);
         header.app.timeline.auto_write_mode = crate::timeline::AutoWriteMode::Touch;

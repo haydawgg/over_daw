@@ -539,7 +539,7 @@ impl DawApp {
             if new_pattern {
                 self.run_command(CommandId::NewPattern, ui.ctx(), ui_time);
             }
-            if new_drum_track && !self.undo.gesture_in_progress {
+            if new_drum_track && !self.edits.dragging() {
                 self.new_drum_track();
             }
             if let Some(action) = track_render_action {
@@ -677,10 +677,10 @@ impl DawApp {
                             audio_clips_dirty |= editor_out.audio_clips_dirty;
 
                             if timeline_dirty {
-                                self.undo.queue_sync(edit::Sync::SEQUENCE);
+                                self.edits.queue_sync(edit::Sync::SEQUENCE);
                             }
                             if audio_clips_dirty {
-                                self.undo.queue_sync(edit::Sync::AUDIO);
+                                self.edits.queue_sync(edit::Sync::AUDIO);
                             }
                         } else if self.selected_clip.is_none()
                             && let Some(track) = self.selected_track_id.and_then(|id| self.project.track(id))
@@ -690,10 +690,10 @@ impl DawApp {
                             // Cut/Delete can deselect the last audio clip and reveal
                             // this panel on the very frame the schedules changed.
                             if timeline_dirty {
-                                self.undo.queue_sync(edit::Sync::SEQUENCE);
+                                self.edits.queue_sync(edit::Sync::SEQUENCE);
                             }
                             if audio_clips_dirty {
-                                self.undo.queue_sync(edit::Sync::AUDIO);
+                                self.edits.queue_sync(edit::Sync::AUDIO);
                             }
                         } else if self.selected_clip.is_none() {
                             ui.vertical_centered(|ui| {
@@ -756,20 +756,20 @@ impl DawApp {
                                     }
                                     if !populated && ui.add(theme::Button::new("Open Demo Song").large()).clicked() {
                                         self.request_project_action(ProjectAction::Demo, ui_time);
-                                        self.undo.rebase_frame(&self.project);
+                                        self.edits.rebase_frame(&self.project);
                                     }
                                 });
                             });
                             if timeline_dirty {
-                                self.undo.queue_sync(edit::Sync::SEQUENCE);
+                                self.edits.queue_sync(edit::Sync::SEQUENCE);
                             }
                             if audio_clips_dirty {
-                                self.undo.queue_sync(edit::Sync::AUDIO);
+                                self.edits.queue_sync(edit::Sync::AUDIO);
                             }
                         } else if let Some((tid, cid)) = self.pattern_target() {
                             self.draw_steps(ui, tid, cid, edits);
-                            if timeline_dirty { self.undo.queue_sync(edit::Sync::SEQUENCE); }
-                            if audio_clips_dirty { self.undo.queue_sync(edit::Sync::AUDIO); }
+                            if timeline_dirty { self.edits.queue_sync(edit::Sync::SEQUENCE); }
+                            if audio_clips_dirty { self.edits.queue_sync(edit::Sync::AUDIO); }
                         } else {
                             self.piano_roll.pitch_flash = self.meters.pitch_flash;
                             let p_out = self.piano_roll.ui(
@@ -830,10 +830,10 @@ impl DawApp {
                             }
 
                             if timeline_dirty || p_out.sequence_dirty {
-                                self.undo.queue_sync(edit::Sync::SEQUENCE);
+                                self.edits.queue_sync(edit::Sync::SEQUENCE);
                             }
                             if audio_clips_dirty {
-                                self.undo.queue_sync(edit::Sync::AUDIO);
+                                self.edits.queue_sync(edit::Sync::AUDIO);
                             }
                         }
                     });
@@ -850,19 +850,19 @@ impl DawApp {
                     edits.gesture |= dc_gesture;
                     edits.discrete |= dc_discrete;
                     if timeline_dirty {
-                        self.undo.queue_sync(edit::Sync::SEQUENCE);
+                        self.edits.queue_sync(edit::Sync::SEQUENCE);
                     }
                     if audio_clips_dirty {
-                        self.undo.queue_sync(edit::Sync::AUDIO);
+                        self.edits.queue_sync(edit::Sync::AUDIO);
                     }
                 }
                 BottomTab::Mixer => {
                     self.device_chain.strip_rect = None;
                     if timeline_dirty {
-                        self.undo.queue_sync(edit::Sync::SEQUENCE);
+                        self.edits.queue_sync(edit::Sync::SEQUENCE);
                     }
                     if audio_clips_dirty {
-                        self.undo.queue_sync(edit::Sync::AUDIO);
+                        self.edits.queue_sync(edit::Sync::AUDIO);
                     }
                     // Built-in dynamics meters for the strips' GR bars.
                     let mut gr_levels: Vec<(u64, f32)> = Vec::new();
@@ -933,7 +933,7 @@ impl DawApp {
                                         auto_write::AutoLaneKind::Volume,
                                         *volume,
                                         ui_time,
-                                        self.undo.frame_before.clone(),
+                                        self.edits.frame_before().cloned(),
                                     );
                                 }
                                 Command::SetTrackPan { track_id, pan } => {
@@ -942,7 +942,7 @@ impl DawApp {
                                         auto_write::AutoLaneKind::Pan,
                                         *pan,
                                         ui_time,
-                                        self.undo.frame_before.clone(),
+                                        self.edits.frame_before().cloned(),
                                     );
                                 }
                                 Command::SetMasterVolume(volume) => {
@@ -951,7 +951,7 @@ impl DawApp {
                                         auto_write::AutoLaneKind::Volume,
                                         *volume,
                                         ui_time,
-                                        self.undo.frame_before.clone(),
+                                        self.edits.frame_before().cloned(),
                                     );
                                 }
                                 _ => {}
@@ -965,7 +965,7 @@ impl DawApp {
                             kind,
                             value,
                             ui_time,
-                            self.undo.frame_before.clone(),
+                            self.edits.frame_before().cloned(),
                         );
                     }
                     // Right-click Automate / MIDI Learn / Master devices
@@ -1050,10 +1050,10 @@ impl DawApp {
                         });
                     }
                     if m_out.master_effects_changed {
-                        self.undo.queue_sync(edit::Sync::PLUGINS);
+                        self.edits.queue_sync(edit::Sync::PLUGINS);
                     }
                     if m_out.effects_changed {
-                        self.undo.queue_sync(edit::Sync::PLUGINS);
+                        self.edits.queue_sync(edit::Sync::PLUGINS);
                     }
                     if let Some(track_id) = m_out.open_device_chain {
                         self.selected_track_id = Some(track_id);

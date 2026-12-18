@@ -512,7 +512,7 @@ fn clicking_use_setup_starts_an_empty_song_and_first_save_cannot_reuse_the_sourc
 
     let app = &mut window.app;
     assert!(!app.layout.show_start);
-    assert!(app.doc.path.is_none() && !app.doc.dirty);
+    assert!(app.doc.path.is_none() && !app.edits.is_dirty());
     assert_eq!(app.project.name, "Untitled");
     assert!(!app.midi_learn.mode && app.midi_learn.target.is_none());
     assert_eq!(app.project.transport.bpm, 92.);
@@ -523,7 +523,7 @@ fn clicking_use_setup_starts_an_empty_song_and_first_save_cannot_reuse_the_sourc
             .iter()
             .all(|t| t.clips.is_empty() && t.audio_clips.is_empty())
     );
-    assert!(app.selected_clip.is_none() && !app.undo.history.can_undo());
+    assert!(app.selected_clip.is_none() && !app.edits.can_undo());
 
     app.save_project_or_pick(false, 1.);
     assert!(matches!(
@@ -563,7 +563,7 @@ fn zoomed_start_keeps_open_and_recent_reachable_without_moving_targets() {
     for (w, h) in [(960., 540.), (768., 432.), (640., 360.), (480., 270.)] {
         let mut window = Window::new(w, h);
         window.app.layout.show_start = true;
-        window.app.doc.dirty = true;
+        window.app.edits.mark_unsaved();
         let path = std::path::PathBuf::from("Sessions/B/Lanterns.overdaw.json");
         window.app.doc.recent = vec![path.clone(), "Sessions/A/Lanterns.overdaw.json".into()];
         window.settle();
@@ -598,7 +598,7 @@ fn zoomed_start_keeps_open_and_recent_reachable_without_moving_targets() {
 fn recent_projects_can_be_opened_by_keyboard_at_high_zoom() {
     let mut window = Window::new(480.0, 270.0);
     window.app.layout.show_start = true;
-    window.app.doc.dirty = true;
+    window.app.edits.mark_unsaved();
     window.app.doc.recent = (1..=6)
         .map(|n| format!("Take{n}.overdaw.json").into())
         .collect();
@@ -664,7 +664,7 @@ fn master_palette_automation_targets_the_bus_and_undo_restores_it() {
     assert_eq!(window.app.project.tracks, original_tracks);
     window.app.perform_undo(window.time);
     assert!(!window.app.project.master_volume_automation.enabled);
-    assert!(!window.app.undo.history.can_undo());
+    assert!(!window.app.edits.can_undo());
 }
 
 #[test]
@@ -848,7 +848,7 @@ fn go_to_bar_seeks_offscreen_without_changing_the_edit_or_loop() {
     expected.transport.playhead_tick = tick;
     assert_eq!(w.app.project, expected);
     assert_eq!(selected, (w.app.selected_track_id, w.app.selected_clip));
-    assert!(!w.app.undo.history.can_undo());
+    assert!(!w.app.edits.can_undo());
     assert!(w.app.keys.qwerty_held.is_empty());
 }
 
@@ -919,11 +919,13 @@ fn template_insertion_is_one_undoable_unsaved_edit_from_either_view() {
         if from_library {
             w.app.samples.tab = crate::sample_browser::BrowserTab::Templates;
         }
-        w.app.doc.saved = Some(w.app.project.clone());
+        w.app
+            .edits
+            .mark_saved(w.app.project.clone(), &w.app.project);
         w.app.update_dirty_state();
         w.settle();
         let count = w.app.project.tracks.len();
-        let history = w.app.undo.history.undo_len();
+        let history = w.app.edits.undo_len();
 
         let click_template = |w: &mut Window, name: &str| {
             if !from_library {
@@ -963,16 +965,16 @@ fn template_insertion_is_one_undoable_unsaved_edit_from_either_view() {
 
         click_template(&mut w, "Bad Template");
         assert_eq!(w.app.project.tracks.len(), count);
-        assert!(!w.app.doc.dirty);
-        assert_eq!(w.app.undo.history.undo_len(), history);
+        assert!(!w.app.edits.is_dirty());
+        assert_eq!(w.app.edits.undo_len(), history);
 
         click_template(&mut w, "Regression Pad");
         assert_eq!(w.app.project.tracks.len(), count + 1);
         assert!(
-            w.app.doc.dirty,
+            w.app.edits.is_dirty(),
             "adding a template must trip the unsaved-changes guard"
         );
-        assert_eq!(w.app.undo.history.undo_len(), history + 1);
+        assert_eq!(w.app.edits.undo_len(), history + 1);
         w.step(modified_key(egui::Key::N, egui::Modifiers::COMMAND));
         w.settle();
         assert!(matches!(
@@ -983,12 +985,12 @@ fn template_insertion_is_one_undoable_unsaved_edit_from_either_view() {
         w.settle();
         w.step(modified_key(egui::Key::Z, egui::Modifiers::COMMAND));
         assert_eq!(w.app.project.tracks.len(), count);
-        assert!(!w.app.doc.dirty, "undo returns to the saved song");
+        assert!(!w.app.edits.is_dirty(), "undo returns to the saved song");
         w.step(modified_key(
             egui::Key::Z,
             egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
         ));
         assert_eq!(w.app.project.tracks.len(), count + 1);
-        assert!(w.app.doc.dirty);
+        assert!(w.app.edits.is_dirty());
     }
 }

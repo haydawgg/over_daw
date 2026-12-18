@@ -28,17 +28,13 @@ fn snapshots_store_recall_and_compare_from_the_mixer_header() {
     let mut w = Window::new(1600., 900.);
     w.view(true);
     let track = w.app.project.tracks[0].id;
-    let history = w.app.undo.history.undo_len();
+    let history = w.app.edits.undo_len();
     w.click_at(find_role(&w, "Store", Role::ComboBox).center());
     w.settle();
     w.click_at(w.find("Store Current Mix as A").center());
     w.settle();
     assert!(w.app.project.mixes[0].is_some());
-    assert_eq!(
-        w.app.undo.history.undo_len(),
-        history + 1,
-        "store is one step"
-    );
+    assert_eq!(w.app.edits.undo_len(), history + 1, "store is one step");
 
     let original = w.app.project.track(track).unwrap().volume;
     w.app.project.track_mut(track).unwrap().volume = 0.2;

@@ -64,7 +64,7 @@ fn an_effect_dropped_on_a_track_header_lands_on_that_track() {
         .filter(|t| t.id != target)
         .map(|t| t.clap_effects.len())
         .collect();
-    let history = w.app.undo.history.undo_len();
+    let history = w.app.edits.undo_len();
     let eq = node(&w, "OverDAW EQ", Role::Button);
     let to = header(&w, target).center();
     drag(&mut w, eq.center(), to);
@@ -82,7 +82,7 @@ fn an_effect_dropped_on_a_track_header_lands_on_that_track() {
         .collect();
     assert_eq!(after, others, "no other track changed");
     assert_eq!(w.app.selected_track_id, Some(target));
-    assert_eq!(w.app.undo.history.undo_len(), history + 1, "one undo step");
+    assert_eq!(w.app.edits.undo_len(), history + 1, "one undo step");
     assert!(egui::DragAndDrop::payload::<PluginDragPayload>(&w.ctx).is_none());
 }
 
@@ -184,7 +184,7 @@ fn a_template_dropped_on_a_header_adds_its_track_below_in_one_undo_step() {
     w.settle();
     let target = w.app.project.tracks[1].id;
     let count = w.app.project.tracks.len();
-    let history = w.app.undo.history.undo_len();
+    let history = w.app.edits.undo_len();
     let name = w.app.timeline.track_templates[0].name.clone();
     let button = node(&w, &name, Role::Button);
     let to = header(&w, target).center();
@@ -195,7 +195,7 @@ fn a_template_dropped_on_a_header_adds_its_track_below_in_one_undo_step() {
         w.app.project.tracks[2].name, "Dropped Pad",
         "right below the target"
     );
-    assert_eq!(w.app.undo.history.undo_len(), history + 1);
+    assert_eq!(w.app.edits.undo_len(), history + 1);
     w.step(vec![egui::Event::Key {
         key: egui::Key::Z,
         physical_key: None,

@@ -477,7 +477,7 @@ impl DawApp {
                 }
                 if ui
                     .add_enabled(
-                        self.undo.history.can_undo() && !self.recording.timing_locked(),
+                        self.edits.can_undo() && !self.recording.timing_locked(),
                         egui::Button::new("Undo"),
                     )
                     .clicked()
@@ -486,7 +486,7 @@ impl DawApp {
                 }
                 if ui
                     .add_enabled(
-                        self.undo.history.can_redo() && !self.recording.timing_locked(),
+                        self.edits.can_redo() && !self.recording.timing_locked(),
                         egui::Button::new("Redo"),
                     )
                     .clicked()

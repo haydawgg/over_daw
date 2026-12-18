@@ -81,7 +81,7 @@ impl DawApp {
         let changed = self.edit(edit::Sync::SEQUENCE, |app| {
             app.project.update_pattern(tid, cid, draft)
         });
-        changed && !self.undo.last_edit_rejected
+        changed && !self.edits.last_edit_rejected()
     }
 
     /// One frame of an Accent Press stroke. The frame edit system folds the
@@ -115,7 +115,7 @@ impl DawApp {
             return false;
         }
         edits.discrete = true;
-        self.undo.queue_sync(edit::Sync::SEQUENCE);
+        self.edits.queue_sync(edit::Sync::SEQUENCE);
         true
     }
 

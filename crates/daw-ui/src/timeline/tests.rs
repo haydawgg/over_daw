@@ -2257,7 +2257,7 @@ fn alt_drag_copies_a_song_section_in_one_undo_step() {
     let start = block("Intro");
     let target = block("Chorus");
     let before = app.project.clone();
-    let history = app.undo.history.undo_len();
+    let history = app.edits.undo_len();
     let press = |pos, pressed| egui::Event::PointerButton {
         pos,
         pressed,
@@ -2282,7 +2282,7 @@ fn alt_drag_copies_a_song_section_in_one_undo_step() {
         .map(|m| m.name.as_str())
         .collect();
     assert_eq!(names, ["Intro", "Verse", "Intro", "Chorus"]);
-    assert_eq!(app.undo.history.undo_len(), history + 1);
+    assert_eq!(app.edits.undo_len(), history + 1);
     app.perform_undo(0.);
     assert_eq!(app.project.markers, before.markers);
     assert_eq!(app.project.tracks, before.tracks);
@@ -2454,7 +2454,7 @@ fn drag_copy_makes_an_independent_clip_without_adding_a_previous_selection() {
     assert_eq!(app.selected_clip, Some(SelectedClip::Midi(copy.id)));
     assert_eq!(app.timeline.selection.len(), 1);
     let after = app.project.clone();
-    assert_eq!(app.undo.history.undo_len(), 1);
+    assert_eq!(app.edits.undo_len(), 1);
     app.perform_undo(0.);
     assert_eq!(app.project.tracks, before.tracks);
     app.perform_redo(0.);
@@ -2495,7 +2495,7 @@ fn drag_copy_places_a_mixed_group_relative_to_the_grabbed_clip() {
     assert_eq!(app.timeline.selection.len(), 2);
     assert_eq!(app.selected_track_id, Some(t3));
     assert_eq!(app.selected_clip, Some(SelectedClip::Audio(copy.id)));
-    assert_eq!(app.undo.history.undo_len(), 1);
+    assert_eq!(app.edits.undo_len(), 1);
     app.perform_undo(0.);
     assert_eq!(app.project.tracks, before.tracks);
 }
@@ -2517,7 +2517,7 @@ fn drag_copy_linked_takes_stay_together_and_rejected_drops_do_not_move() {
     for (to, cancel) in [((0, 0.85), false), ((0, 4.5), true), ((1, 4.5), false)] {
         drag_copy(&mut app, (0, 0.5), to, cancel);
         assert_eq!(app.project.tracks, before.tracks);
-        assert_eq!(app.undo.history.undo_len(), 0);
+        assert_eq!(app.edits.undo_len(), 0);
     }
     drag_copy(&mut app, (0, 0.5), (0, 4.5), false);
     for track in &app.project.tracks {
@@ -2529,7 +2529,7 @@ fn drag_copy_linked_takes_stay_together_and_rejected_drops_do_not_move() {
     // stacks and disable all future edits of the linked copies.
     drag_copy(&mut app, (0, 0.5), (0, 4.5), false);
     assert!(app.project.tracks.iter().all(|t| t.audio_clips.len() == 2));
-    assert_eq!(app.undo.history.undo_len(), 1);
+    assert_eq!(app.edits.undo_len(), 1);
 }
 
 #[test]
@@ -2545,7 +2545,7 @@ fn drag_copy_preserves_existing_automation_and_respects_follow_setting() {
     app.timeline.auto_follow = true;
     drag_copy(&mut app, (0, 0.5), (0, 4.5), false);
     assert_eq!(app.project.tracks, before.tracks);
-    assert_eq!(app.undo.history.undo_len(), 0);
+    assert_eq!(app.edits.undo_len(), 0);
     app.timeline.auto_follow = false;
     drag_copy(&mut app, (0, 0.5), (0, 4.5), false);
     assert_eq!(app.project.tracks[0].clips.len(), 2);
@@ -2591,7 +2591,7 @@ fn punch_ruler_preview_cancel_resize_and_undo_leave_loop_and_playhead_alone() {
     let range = app.project.transport.loop_region;
     let playhead = app.transport.playhead_tick;
     let project_before = app.project.transport.punch_region;
-    let history = app.undo.history.undo_len();
+    let history = app.edits.undo_len();
     let chord = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
     let press = |pos, pressed, modifiers| egui::Event::PointerButton {
         pos,
@@ -2635,7 +2635,7 @@ fn punch_ruler_preview_cancel_resize_and_undo_leave_loop_and_playhead_alone() {
         );
         if cancelled {
             assert_eq!(app.project.transport.punch_region, project_before);
-            assert_eq!(app.undo.history.undo_len(), history);
+            assert_eq!(app.edits.undo_len(), history);
         }
     }
     let ppq = u64::from(daw_core::PPQ);
@@ -2643,7 +2643,7 @@ fn punch_ruler_preview_cancel_resize_and_undo_leave_loop_and_playhead_alone() {
         app.project.transport.punch_region,
         crate::punch::both(ppq, 3 * ppq)
     );
-    assert_eq!(app.undo.history.undo_len(), history + 1);
+    assert_eq!(app.edits.undo_len(), history + 1);
     draw(&mut app, vec![egui::Event::PointerMoved(handle)]);
     draw(&mut app, vec![press(handle, true, egui::Modifiers::NONE)]);
     draw(&mut app, vec![egui::Event::PointerMoved(moved)]);
@@ -2652,7 +2652,7 @@ fn punch_ruler_preview_cancel_resize_and_undo_leave_loop_and_playhead_alone() {
         app.project.transport.punch_region,
         crate::punch::both(ppq, 5 * ppq)
     );
-    assert_eq!(app.undo.history.undo_len(), history + 2);
+    assert_eq!(app.edits.undo_len(), history + 2);
     app.perform_undo(0.);
     assert_eq!(
         app.project.transport.punch_region,

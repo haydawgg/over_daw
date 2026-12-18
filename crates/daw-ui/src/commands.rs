@@ -334,8 +334,8 @@ impl DawApp {
             }
             ToggleReference | ClearReference => self.reference_ready(),
             ClearSolo => self.project.tracks.iter().any(|t| t.solo && !t.is_return()),
-            Undo => self.undo.history.can_undo(),
-            Redo => self.undo.history.can_redo(),
+            Undo => self.edits.can_undo(),
+            Redo => self.edits.can_redo(),
             ClearRecent => !self.doc.recent.is_empty(),
             ActualSize => (ctx.zoom_factor() - 1.0).abs() > 0.001,
             SetTempo => !self.is_recording(),
@@ -349,19 +349,17 @@ impl DawApp {
             PunchSelection => {
                 !self.recording.timing_locked() && self.punch_selection_span().is_some()
             }
-            DrumTrack => !self.undo.gesture_in_progress && !self.is_recording() && room,
+            DrumTrack => !self.edits.dragging() && !self.is_recording() && room,
             ScanPlugins => self.clap.scan_rx.is_none(),
-            AddTrack => room && !self.undo.gesture_in_progress,
+            AddTrack => room && !self.edits.dragging(),
             GroupBus => {
-                room && !self.undo.gesture_in_progress
-                    && self.project.group_count() < daw_core::MAX_GROUPS
+                room && !self.edits.dragging() && self.project.group_count() < daw_core::MAX_GROUPS
             }
             AddVca => {
-                room && !self.undo.gesture_in_progress
-                    && self.project.vca_count() < daw_core::MAX_VCAS
+                room && !self.edits.dragging() && self.project.vca_count() < daw_core::MAX_VCAS
             }
             DuplicateTrack => {
-                room && !self.undo.gesture_in_progress
+                room && !self.edits.dragging()
                     && track().is_some_and(|t| {
                         (!t.is_return() || self.project.return_count() < daw_core::MAX_RETURNS)
                             && (!t.is_group() || self.project.group_count() < daw_core::MAX_GROUPS)
@@ -390,7 +388,7 @@ impl DawApp {
             NewPattern => self.can_add_pattern(),
             ConvertPattern => {
                 self.recording.session.is_none()
-                    && !self.undo.gesture_in_progress
+                    && !self.edits.dragging()
                     && self.pattern_target().is_some_and(|(tid, _)| {
                         self.project.track(tid).is_some_and(|t| t.accepts_clips())
                     })
@@ -418,7 +416,7 @@ impl DawApp {
                 (id != ExtractGuitar || cfg!(feature = "onnx"))
                     && !self.audio_to_midi.is_running()
                     && self.recording.session.is_none()
-                    && !self.undo.gesture_in_progress
+                    && !self.edits.dragging()
                     && !self.recording.is_finalizing()
                     && self.clip_process.is_none()
                     && matches!((self.selected_track_id, self.selected_clip),
@@ -441,7 +439,7 @@ impl DawApp {
             // arrangement) while the piano roll or step editor is focused.
             _ if is_track_command(id)
                 && self.bottom_tab != BottomTab::Mixer
-                && !self.undo.gesture_in_progress
+                && !self.edits.dragging()
                 && self.timeline_visible(crate::modal_focus::compact(ctx)) =>
             {
                 self.timeline.command_enabled(
@@ -457,7 +455,7 @@ impl DawApp {
             ToggleLoop => !self.is_recording(),
             _ => match id.spec().group {
                 Group::General | Group::Computer => true,
-                _ if self.bottom_tab == BottomTab::Mixer || self.undo.gesture_in_progress => false,
+                _ if self.bottom_tab == BottomTab::Mixer || self.edits.dragging() => false,
                 Group::Notes | Group::Editing
                     if self.focus.editor == EditorFocus::PianoRoll
                         && self.bottom_tab == BottomTab::PianoRoll =>
@@ -930,7 +928,7 @@ impl DawApp {
             }
         }
         if matches!(id, Undo | Redo | NewProject | OpenDemo) {
-            self.undo.rebase_frame(&self.project);
+            self.edits.rebase_frame(&self.project);
         }
     }
 }

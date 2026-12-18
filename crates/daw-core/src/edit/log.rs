@@ -346,6 +346,13 @@ impl EditLog {
         self.frame_before.as_ref()
     }
 
+    /// Mutable access to this frame's pre-edit snapshot, for folding state
+    /// that belongs to the before image (live plug-in sound captured just
+    /// before an edit) into it without recording a step.
+    pub fn frame_before_mut(&mut self) -> Option<&mut Project> {
+        self.frame_before.as_mut()
+    }
+
     /// Re-anchors this frame's snapshot at `project`, after an edit that is
     /// already recorded or a project replacement.
     pub fn rebase_frame(&mut self, project: &Project) {
@@ -759,13 +766,16 @@ impl EditLog {
         self.dirty = true;
     }
 
-    /// Starts a new document with `project`: clears the stack, the drag and
-    /// any plug-in gesture, and sets the saved baseline (`dirty`: whether
-    /// the project starts unsaved, e.g. a recovered session).
+    /// Starts a new document with `project`: clears the stack, the drag,
+    /// any plug-in gesture and the open batch, and sets the saved baseline
+    /// (`dirty`: whether the project starts unsaved, e.g. a recovered
+    /// session).
     pub fn reset(&mut self, project: &Project, dirty: bool) {
         self.history.clear();
         self.dragging = false;
         self.param_gesture = None;
+        self.batch = None;
+        self.last_edit_rejected = false;
         self.saved = (!dirty).then(|| project.clone());
         self.dirty = dirty;
     }

@@ -291,7 +291,7 @@ impl DawApp {
             self.clap.error = Some(message.clone());
             self.set_status(message, true, self.last_ui_time);
         }
-        self.doc.dirty = true;
+        self.edits.mark_unsaved();
         true
     }
 
@@ -1302,7 +1302,10 @@ mod tests {
             app.poll_snapshot_failed(&failures),
             "a failed poll snapshot must abort the dirty recompute"
         );
-        assert!(app.doc.dirty, "project stays dirty while a snapshot fails");
+        assert!(
+            app.edits.is_dirty(),
+            "project stays dirty while a snapshot fails"
+        );
         assert!(
             app.clap
                 .error
@@ -1314,7 +1317,7 @@ mod tests {
         // A clean snapshot pass does not abort and does not force dirty.
         let mut clean = DawApp::new();
         assert!(!clean.poll_snapshot_failed(&[]));
-        assert!(!clean.doc.dirty);
+        assert!(!clean.edits.is_dirty());
     }
 
     #[test]
@@ -1420,7 +1423,7 @@ mod tests {
         assert_eq!(app.clap.mounted[&slot].instance_id, original);
         assert!(app.clap.instances.contains_key(&original));
         assert!(!app.project.tracks[0].clap_effects[0].isolated);
-        assert!(!app.undo.history.can_undo());
+        assert!(!app.edits.can_undo());
         assert!(app.device_chain.pending_isolation.is_empty());
         assert!(!app.clap.failed_mounts.contains_key(&slot));
         assert!(
@@ -1436,7 +1439,7 @@ mod tests {
         pump_engine(&mut engine);
         app.drain_clap_garbage();
         assert!(app.project.tracks[0].clap_effects[0].isolated);
-        assert!(app.undo.history.can_undo());
+        assert!(app.edits.can_undo());
         assert!(engine.is_clap_node_isolated(slot.0, slot.1));
         assert!(!app.clap.instances.contains_key(&original));
     }

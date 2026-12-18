@@ -52,7 +52,7 @@ fn drum_pad_decode_respects_cached_choice_clear_and_other_pads() {
         .insert(b.clone(), daw_engine::decode_audio_file(&b).unwrap());
     app.load_drum_pad_sample(track, 0, b.clone(), 0.);
     app.apply_chain_request(track, ChainRequest::DrumPadClear(1), 0.);
-    let before_poll = app.undo.history.undo_len();
+    let before_poll = app.edits.undo_len();
     collect_pad_decodes(&mut app);
     assert!(
         !app.status_messages_for_test()
@@ -70,11 +70,7 @@ fn drum_pad_decode_respects_cached_choice_clear_and_other_pads() {
         c.to_str(),
         "independent pad"
     );
-    assert_eq!(
-        app.undo.history.undo_len(),
-        before_poll + 1,
-        "only pad 2 landed"
-    );
+    assert_eq!(app.edits.undo_len(), before_poll + 1, "only pad 2 landed");
 }
 
 #[test]
@@ -117,6 +113,6 @@ fn drum_pad_decode_is_not_applied_to_a_replacement_rack() {
         }
         collect_pad_decodes(&mut app);
         assert_eq!(pad_path(&app, track, 0), None, "reuse_uid={reuse_uid}");
-        assert_eq!(app.undo.history.undo_len(), 0);
+        assert_eq!(app.edits.undo_len(), 0);
     }
 }
