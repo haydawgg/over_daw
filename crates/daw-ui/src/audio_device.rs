@@ -145,6 +145,7 @@ impl DawApp {
             clap_garbage_rx,
             monitor_garbage_rx,
             delay_grow_rx,
+            midi_control_rx,
         } = ch;
 
         self.audio.selected_host_id = Some(host.host_id);
@@ -180,7 +181,8 @@ impl DawApp {
 
         armed_track_id.store(0, Ordering::Relaxed);
 
-        self.midi_learn.high_ccs.clear();
+        self.midi_learn.local.reset_switches();
+        self.midi_learn.armed_sent = None;
         self.midi.attach(midi_in_txs);
         // A prior output host belongs to the old engine queue; replace it.
         self.midi_out.host = Some(daw_engine::MidiOutputHost::new(midi_out_rx));
@@ -212,12 +214,13 @@ impl DawApp {
             clap_garbage_rx,
             monitor_garbage_rx,
             delay_grow_rx,
+            midi_control_rx,
         });
         self.sync_armed_track();
         self.sync_selected_track_telemetry();
-        // The fresh engine starts with a zeroed consumed-CC mask; resync so
-        // learned-CC suppression survives a device restart.
-        self.sync_consumed_midi_ccs();
+        // The fresh engine starts with no MIDI Learn table; send it so
+        // mapped controls keep working across a device restart.
+        self.sync_midi_mappings();
         self.sync_sequence_to_engine();
         self.sync_audio_clips_to_engine();
         self.sync_clap_plugins_to_engine(None);

@@ -1018,7 +1018,7 @@ impl DawApp {
                 std::cmp::Ordering::Less => Some(old),
                 std::cmp::Ordering::Greater => Some(old - 1),
             });
-        self.sync_consumed_midi_ccs();
+        self.sync_midi_mappings();
         true
     }
 

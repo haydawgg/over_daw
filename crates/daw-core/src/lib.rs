@@ -11,6 +11,7 @@ pub mod file_io;
 mod intervals;
 pub mod master_fx_migration;
 pub mod midi;
+pub mod midi_control;
 pub mod model;
 mod plugin_refs;
 mod shared;
@@ -44,6 +45,11 @@ pub use master_fx_migration::{
 pub use midi::{
     ImportedMidi, ImportedMidiTrack, MidiFileError, export_project_to_midi_bytes,
     export_project_to_midi_file, import_midi_bytes, import_midi_file,
+};
+pub use midi_control::{
+    MidiControlAction, MidiControlEntry, MidiControlFeedback, MidiControlInput, MidiControlMap,
+    MidiControlResult, MidiControlScope, MidiControlStep, MidiControlTable, MidiControlTarget,
+    ParamBounds,
 };
 pub use model::{
     AdsrParams, ArpMode, AudioClip, AudioTake, AutoLaneKey, AutomationLane, AutomationMode,

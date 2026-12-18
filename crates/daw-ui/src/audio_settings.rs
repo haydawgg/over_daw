@@ -516,7 +516,7 @@ impl DawApp {
             return Ok(());
         }
         self.panic_all_notes();
-        self.midi_learn.high_ccs.clear();
+        self.midi_learn.local.reset_switches();
         for port in self.midi.enabled_ports.clone() {
             if !inputs.contains(&port) {
                 self.midi.set_port_enabled(&port, false);
@@ -1286,7 +1286,7 @@ impl DawApp {
                     if index < self.project.midi_mappings.len() {
                         self.project.midi_mappings.remove(index);
                         self.commit_edit(&before, crate::edit::Sync::NONE);
-                        self.sync_consumed_midi_ccs();
+                        self.sync_midi_mappings();
                     }
                 }
             });

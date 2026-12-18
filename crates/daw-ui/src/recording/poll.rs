@@ -43,6 +43,7 @@ impl DawApp {
 
     pub(crate) fn poll_recording(&mut self, ctx: &egui::Context, ui_time: f64) {
         self.poll_midi_learn_gesture(ui_time);
+        self.sync_midi_control();
         self.update_live_input(ui_time);
         self.enforce_timing_lock(ui_time);
         if self.recording.live_input.is_some() {
@@ -149,6 +150,8 @@ impl DawApp {
         self.capture_audio_input();
         self.stop_if_pending_audio_exceeds(super::MAX_PENDING_TAKE_BYTES, ui_time);
         self.process_recording_batch(&mut hw_events, ui_time);
+        // After the batch: transport and learning saw these events first.
+        self.drain_midi_control_feedback(ui_time);
     }
 
     /// Stops the recording, keeping its takes, once the audio not yet on
@@ -177,7 +180,7 @@ impl DawApp {
 
     /// Each port drains into its own run. Process in time order, including
     /// any events just before a punch-out or a learned transport command.
-    pub(super) fn process_recording_batch(
+    pub(crate) fn process_recording_batch(
         &mut self,
         events: &mut [(TaggedMidiEvent, u64)],
         ui_time: f64,
@@ -188,11 +191,7 @@ impl DawApp {
             let connected = self.connected_midi_inputs();
             let tempo = self.project.tempo_map();
             for &(tagged, at_ns) in events.iter() {
-                let consumed = if self.handle_midi_learn(&tagged, ui_time) {
-                    matches!(tagged.event, LiveMidiEvent::ControlChange { .. })
-                } else {
-                    self.apply_midi_mappings(&tagged, ui_time)
-                };
+                let consumed = self.handle_hardware_midi_control(&tagged, ui_time);
                 // Match the engine's learned-CC suppression for normal and
                 // retrospective capture. Unmapped channels still reach takes.
                 if consumed {

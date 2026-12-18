@@ -200,7 +200,7 @@ impl DawApp {
         }
         if sync.contains(Sync::MODULATION) {
             self.sync_modulators_to_engine();
-            self.sync_consumed_midi_ccs();
+            self.sync_midi_mappings();
         }
     }
 
@@ -557,6 +557,17 @@ pub(crate) mod tests {
     /// Attaches a real (headless) engine to `app`, like `start_audio` does
     /// for a device. Commands are applied when the test renders a block.
     pub(crate) fn attach_engine(app: &mut DawApp) -> daw_engine::AudioEngine {
+        attach_engine_with_midi(app).0
+    }
+
+    /// [`attach_engine`], also returning the engine's hardware MIDI inputs
+    /// (what a connected controller feeds on the device's behalf).
+    pub(crate) fn attach_engine_with_midi(
+        app: &mut DawApp,
+    ) -> (
+        daw_engine::AudioEngine,
+        [rtrb::Producer<daw_core::TaggedMidiEvent>; daw_core::MAX_MIDI_IN_PORTS],
+    ) {
         let (engine, ch) = daw_engine::AudioEngine::from_project(48_000, &app.project);
         app.engine_track_ids = app.project.tracks.iter().map(|t| t.id).collect();
         app.audio.engine = Some(crate::ActiveEngine {
@@ -568,8 +579,9 @@ pub(crate) mod tests {
             clap_garbage_rx: ch.clap_garbage_rx,
             monitor_garbage_rx: ch.monitor_garbage_rx,
             delay_grow_rx: ch.delay_grow_rx,
+            midi_control_rx: ch.midi_control_rx,
         });
-        engine
+        (engine, ch.midi_in_txs)
     }
 
     pub(crate) fn engine_ids(engine: &mut daw_engine::AudioEngine) -> Vec<u64> {

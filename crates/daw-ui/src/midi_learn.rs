@@ -1,13 +1,40 @@
 //! MIDI Learn: bind hardware CCs/notes to mixer, transport, macro and CLAP
 //! parameters, then apply incoming values to the project and engine.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use daw_core::{
-    MAX_MIDI_MAPPINGS, MidiControlSource, MidiLearnSourceKind, MidiLearnTarget, MidiMapping,
-    TaggedMidiEvent,
+    MAX_MIDI_MAPPINGS, MidiControlAction, MidiControlEntry, MidiControlFeedback, MidiControlResult,
+    MidiControlScope, MidiControlSource, MidiControlStep, MidiControlTable, MidiControlTarget,
+    MidiLearnSourceKind, MidiLearnTarget, MidiMapping, ParamBounds, TaggedMidiEvent,
 };
+use daw_engine::clap_host::ClapPluginRole;
 use daw_engine::clap_host::ClapTrackCommand;
 
 use crate::DawApp;
+
+/// Tables are numbered across the whole run so a report from an old table
+/// is never mistaken for one from the current table, even after a project
+/// replacement resets the learn state.
+fn next_table_generation() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+const fn slot_role(slot: u8) -> ClapPluginRole {
+    if slot == 0 {
+        ClapPluginRole::Instrument
+    } else {
+        ClapPluginRole::Effect(slot - 1)
+    }
+}
+
+/// What a compiled mapping took from the project besides the mapping.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum TargetSignature {
+    Send(bool),
+    Param(Option<(u64, u64, bool)>, Option<u64>),
+}
 
 pub(crate) fn midi_target_label(target: &MidiLearnTarget) -> String {
     match target {
@@ -245,24 +272,197 @@ impl DawApp {
         ui.add_space(4.0);
     }
 
-    /// Sends the current learned-CC bitmap so instruments do not also react
-    /// to knobs that MIDI Learn owns.
-    pub(crate) fn sync_consumed_midi_ccs(&mut self) {
-        let mut mask_by_channel = [[0_u64; 2]; 16];
-        for mapping in &self.project.midi_mappings {
-            if let MidiLearnSourceKind::Cc(cc) = mapping.source.kind {
-                let channel = usize::from(mapping.source.channel.min(15));
-                mask_by_channel[channel][usize::from(cc) / 64] |= 1_u64 << (cc % 64);
+    /// Compiles the project's mappings into the table the audio engine
+    /// applies, and sends it. The engine then moves mixer and plug-in
+    /// controls on the next audio callback, whatever this thread is doing;
+    /// mapped CCs also stop reaching instruments.
+    pub(crate) fn sync_midi_mappings(&mut self) {
+        let generation = next_table_generation();
+        let mut table = MidiControlTable::new(generation);
+        self.midi_learn.param_names.clear();
+        for mapping in self.project.midi_mappings.clone() {
+            let target = self.compile_midi_target(&mapping.target);
+            table.push(MidiControlEntry {
+                source: mapping.source,
+                target,
+                min: mapping.min,
+                max: mapping.max,
+                invert: mapping.invert,
+                baseline: f32::NAN,
+            });
+        }
+        self.midi_learn.local.install(&table);
+        self.midi_learn.synced = Some(self.project.midi_mappings.clone());
+        self.midi_learn.synced_signature = self.midi_target_signature();
+        self.send_command(daw_core::Command::SetMidiControlTable(table));
+    }
+
+    /// What the engine needs to apply `target` on its own: whether a send
+    /// can be raised directly, and a plug-in parameter's range.
+    fn compile_midi_target(&mut self, target: &MidiLearnTarget) -> MidiControlTarget {
+        match *target {
+            MidiLearnTarget::TransportPlay => MidiControlTarget::TransportPlay,
+            MidiLearnTarget::TransportStop => MidiControlTarget::TransportStop,
+            MidiLearnTarget::TransportRecord => MidiControlTarget::TransportRecord,
+            MidiLearnTarget::MasterVolume => MidiControlTarget::MasterVolume,
+            MidiLearnTarget::TrackVolume { track_id } => {
+                MidiControlTarget::TrackVolume { track_id }
+            }
+            MidiLearnTarget::TrackPan { track_id } => MidiControlTarget::TrackPan { track_id },
+            MidiLearnTarget::TrackMute { track_id } => MidiControlTarget::TrackMute { track_id },
+            MidiLearnTarget::TrackSolo { track_id } => MidiControlTarget::TrackSolo { track_id },
+            MidiLearnTarget::TrackSend {
+                track_id,
+                return_id,
+            } => MidiControlTarget::TrackSend {
+                track_id,
+                return_id,
+                ready: self.send_ready(track_id, return_id),
+            },
+            MidiLearnTarget::TrackMacro {
+                track_id,
+                mod_index,
+            } => MidiControlTarget::TrackMacro {
+                track_id,
+                mod_index,
+            },
+            MidiLearnTarget::ClapParam {
+                track_id,
+                slot,
+                param_id,
+                ..
+            } => {
+                let info = self.clap_param_info(track_id, slot, param_id);
+                let bounds = info.map(|(min, max, stepped, name)| {
+                    self.midi_learn
+                        .param_names
+                        .insert((track_id, slot, param_id), name);
+                    ParamBounds { min, max, stepped }
+                });
+                MidiControlTarget::ClapParam {
+                    track_id,
+                    slot,
+                    param_id,
+                    bounds,
+                }
             }
         }
-        self.send_command(daw_core::Command::SetConsumedMidiCcs {
-            mask_by_channel: Box::new(mask_by_channel),
-        });
+    }
+
+    /// A send the engine may set directly: it exists, so raising it cannot
+    /// close a routing loop. Creating one goes through the project's checks.
+    fn send_ready(&self, track_id: u64, return_id: u64) -> bool {
+        self.project
+            .track(track_id)
+            .is_some_and(|track| track.sends.iter().any(|send| send.return_id == return_id))
+    }
+
+    /// Range and name of a plug-in parameter: from its automation lane when
+    /// one exists, otherwise straight off the mounted plug-in, so a learn
+    /// created from the editor window works before any lane is shown.
+    fn clap_param_info(
+        &mut self,
+        track_id: u64,
+        slot: u8,
+        param_id: u32,
+    ) -> Option<(f64, f64, bool, String)> {
+        let lane = if track_id == daw_core::MASTER_BUS_ID {
+            self.project
+                .master_param_automation
+                .iter()
+                .find(|lane| lane.slot == slot && lane.param_id == param_id)
+        } else {
+            self.project.track(track_id).and_then(|track| {
+                track
+                    .param_automation
+                    .iter()
+                    .find(|lane| lane.slot == slot && lane.param_id == param_id)
+            })
+        };
+        if let Some(lane) = lane {
+            return Some((lane.min, lane.max, lane.stepped, lane.name.clone()));
+        }
+        let rec = self.clap.mounted.get(&(track_id, slot_role(slot)))?;
+        let loaded = self.clap.instances.get_mut(&rec.instance_id)?;
+        loaded
+            .list_params()
+            .into_iter()
+            .find(|p| p.id == param_id)
+            .map(|p| (p.min_value, p.max_value, p.is_stepped, p.name))
+    }
+
+    /// The parts of the project a compiled table depends on besides the
+    /// mappings themselves. A change means the engine's copy is stale.
+    fn midi_target_signature(&self) -> Vec<TargetSignature> {
+        let mut signature = Vec::new();
+        if let Some(mappings) = &self.midi_learn.synced {
+            for mapping in mappings {
+                match mapping.target {
+                    MidiLearnTarget::TrackSend {
+                        track_id,
+                        return_id,
+                    } => {
+                        signature.push(TargetSignature::Send(self.send_ready(track_id, return_id)))
+                    }
+                    MidiLearnTarget::ClapParam {
+                        track_id,
+                        slot,
+                        param_id,
+                        ..
+                    } => {
+                        let lanes = if track_id == daw_core::MASTER_BUS_ID {
+                            Some(&self.project.master_param_automation)
+                        } else {
+                            self.project.track(track_id).map(|t| &t.param_automation)
+                        };
+                        let lane = lanes
+                            .and_then(|lanes| {
+                                lanes
+                                    .iter()
+                                    .find(|l| l.slot == slot && l.param_id == param_id)
+                            })
+                            .map(|l| (l.min.to_bits(), l.max.to_bits(), l.stepped));
+                        let instance = self
+                            .clap
+                            .mounted
+                            .get(&(track_id, slot_role(slot)))
+                            .map(|rec| rec.instance_id);
+                        signature.push(TargetSignature::Param(lane, instance));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        signature
+    }
+
+    /// Per frame: keeps the engine's learn state and mapping table current
+    /// with the project, whatever changed it (an edit, undo, a load, a
+    /// plug-in appearing).
+    pub(crate) fn sync_midi_control(&mut self) {
+        self.sync_midi_learn_armed();
+        let stale = self.midi_learn.synced.as_ref() != Some(&self.project.midi_mappings)
+            || self.midi_target_signature() != self.midi_learn.synced_signature;
+        if stale {
+            self.sync_midi_mappings();
+        }
+    }
+
+    /// Arms learning in the engine and the UI's copy together, so the event
+    /// that creates a mapping reaches neither instruments nor old mappings.
+    fn sync_midi_learn_armed(&mut self) {
+        let armed = self.midi_learn.mode && self.midi_learn.target.is_some();
+        if self.midi_learn.armed_sent != Some(armed) {
+            self.midi_learn.armed_sent = Some(armed);
+            self.midi_learn.local.set_learn_armed(armed);
+            self.send_command(daw_core::Command::SetMidiLearnArmed(armed));
+        }
     }
 
     /// Arms `target`; the next incoming CC or note creates a mapping.
     pub(crate) fn arm_midi_learn(&mut self, target: MidiLearnTarget, ui_time: f64) {
         self.midi_learn.target = Some(target);
+        self.sync_midi_learn_armed();
         self.set_status(
             "MIDI Learn: move a hardware knob or play a note",
             false,
@@ -270,25 +470,51 @@ impl DawApp {
         );
     }
 
-    /// Handles one incoming event while learning. Returns true when the
-    /// event created a mapping (and should not also drive a mapping).
-    pub(crate) fn handle_midi_learn(&mut self, event: &TaggedMidiEvent, ui_time: f64) -> bool {
-        if !self.midi_learn.mode {
-            return false;
-        }
-        let Some(target) = self.midi_learn.target.clone() else {
-            return false;
-        };
-        let kind = match event.event {
-            daw_core::LiveMidiEvent::ControlChange { cc, .. } => MidiLearnSourceKind::Cc(cc),
-            daw_core::LiveMidiEvent::NoteOn { pitch, velocity } if velocity > 0 => {
-                MidiLearnSourceKind::Note(pitch)
+    /// Handles one hardware event from the time-ordered input batch: learns
+    /// a mapping, or applies the mappings this thread owns. With an audio
+    /// engine running that is only transport (it must stay in order with
+    /// recorded notes); the engine applies the rest itself, and
+    /// [`Self::drain_midi_control_feedback`] catches the project up. Without
+    /// an engine every mapping is applied here. Returns true when a learned
+    /// controller owns the event instead of the musical input.
+    pub(crate) fn handle_hardware_midi_control(
+        &mut self,
+        event: &TaggedMidiEvent,
+        ui_time: f64,
+    ) -> bool {
+        self.poll_midi_learn_gesture(ui_time);
+        self.sync_midi_control();
+        let learning = self.midi_learn.local.learn_armed();
+        match self
+            .midi_learn
+            .local
+            .begin(event.port_index, event.channel, event.event, learning)
+        {
+            MidiControlStep::Ignored => false,
+            MidiControlStep::Held => true,
+            MidiControlStep::Learned(source) => {
+                self.learn_midi_mapping(source, ui_time);
+                matches!(source.kind, MidiLearnSourceKind::Cc(_))
             }
-            _ => return false,
-        };
-        let source = MidiControlSource {
-            channel: event.channel.min(15),
-            kind,
+            MidiControlStep::Input(input) => {
+                let scope = if self.audio.engine.is_some() {
+                    MidiControlScope::Transport
+                } else {
+                    MidiControlScope::All
+                };
+                let actions: Vec<MidiControlAction> = (0..self.midi_learn.local.len())
+                    .filter_map(|index| self.midi_learn.local.action(index, &input, scope))
+                    .collect();
+                self.apply_midi_actions(&actions, ui_time);
+                input.consumed
+            }
+        }
+    }
+
+    /// Creates the mapping for the target waiting in learn mode.
+    fn learn_midi_mapping(&mut self, source: MidiControlSource, ui_time: f64) {
+        let Some(target) = self.midi_learn.target.take() else {
+            return;
         };
         let before = self.project.clone();
         self.project
@@ -303,112 +529,245 @@ impl DawApp {
         });
         self.project.midi_mappings.truncate(MAX_MIDI_MAPPINGS);
         self.commit_edit(&before, crate::edit::Sync::NONE);
-        self.sync_consumed_midi_ccs();
-        // Learning is not a press. Rearm the new mapping independently
-        // of the previous owner's button state.
-        if let daw_core::LiveMidiEvent::ControlChange { cc, .. } = event.event {
-            self.midi_learn
-                .high_ccs
-                .retain(|&(_, channel, id)| (channel, id) != (event.channel, cc));
-        }
-        self.midi_learn.target = None;
+        self.sync_midi_mappings();
+        self.sync_midi_learn_armed();
         self.set_status("MIDI mapping learned", false, ui_time);
-        true
     }
 
-    /// Applies every matching mapping for one hardware event. Returns true
-    /// when a learned controller owns the CC instead of the musical input.
-    pub(crate) fn apply_midi_mappings(&mut self, event: &TaggedMidiEvent, ui_time: f64) -> bool {
-        self.poll_midi_learn_gesture(ui_time);
-        if self.project.midi_mappings.is_empty() {
-            return false;
-        }
-        let (value, rising) = match event.event {
-            daw_core::LiveMidiEvent::ControlChange { cc, value } => {
-                let key = (event.port_index, event.channel, cc);
-                let rising = if value >= 64 {
-                    self.midi_learn.high_ccs.insert(key)
-                } else {
-                    self.midi_learn.high_ccs.remove(&key);
-                    false
-                };
-                (f32::from(value) / 127.0, rising)
-            }
-            daw_core::LiveMidiEvent::NoteOn { velocity, .. } => {
-                (f32::from(velocity) / 127.0, velocity > 0)
-            }
-            _ => return false,
-        };
-        let mut mappings: Vec<MidiMapping> = self
-            .project
-            .midi_mappings
-            .iter()
-            .filter(|mapping| {
-                mapping.source.channel == event.channel.min(15)
-                    && match (mapping.source.kind, event.event) {
-                        (
-                            MidiLearnSourceKind::Cc(cc),
-                            daw_core::LiveMidiEvent::ControlChange { cc: event_cc, .. },
-                        ) => cc == event_cc,
-                        (
-                            MidiLearnSourceKind::Note(note),
-                            daw_core::LiveMidiEvent::NoteOn { pitch, .. },
-                        ) => note == pitch,
-                        _ => false,
-                    }
-            })
-            .cloned()
-            .collect();
-        if mappings.is_empty() {
-            return false;
-        }
-        let consumed = matches!(event.event, daw_core::LiveMidiEvent::ControlChange { .. });
-        // Do not open a project gesture for the release or repeat of a
-        // switch. Continuous mappings sharing this CC still get every value.
-        if !rising {
-            mappings.retain(|m| {
-                !matches!(
-                    m.target,
-                    MidiLearnTarget::TransportPlay
-                        | MidiLearnTarget::TransportStop
-                        | MidiLearnTarget::TransportRecord
-                        | MidiLearnTarget::TrackMute { .. }
-                        | MidiLearnTarget::TrackSolo { .. }
-                )
-            });
+    /// Applies controller actions on this thread, one undo step per sweep.
+    fn apply_midi_actions(&mut self, actions: &[MidiControlAction], ui_time: f64) {
+        if actions.is_empty() {
+            return;
         }
         // One undo step per knob sweep, not per CC message: opening the
         // param gesture records the pre-sweep snapshot through the edit
         // funnel; later CCs fold into it until flushed (idle timeout, or
         // explicitly before Undo/Redo/Save/Export/replace). Transport-only
         // mappings mutate no project state and open no gesture.
-        let mutates_project = mappings.iter().any(|mapping| {
-            !matches!(
-                mapping.target,
-                MidiLearnTarget::TransportPlay
-                    | MidiLearnTarget::TransportStop
-                    | MidiLearnTarget::TransportRecord
-            )
-        });
-        if mutates_project
-            && !self
-                .edits
-                .param_gesture_active(crate::edit::ParamGestureKey::MidiLearn.key())
-        {
-            self.begin_param_gesture(crate::edit::ParamGestureKey::MidiLearn);
+        let mutates_project = actions.iter().any(|action| !action.target.is_transport());
+        if mutates_project {
+            self.open_midi_learn_gesture();
         }
         let mut changed = false;
-        for mapping in mappings {
-            let mut norm = mapping.min + (mapping.max - mapping.min) * value;
-            if mapping.invert {
-                norm = mapping.min + mapping.max - norm;
-            }
-            changed |= self.apply_midi_target(&mapping.target, norm, rising, ui_time);
+        for action in actions {
+            changed |= self.apply_midi_target(&action.target, action.value, action.rising, ui_time);
         }
         if changed && mutates_project {
             self.midi_learn.gesture_last = Some(ui_time);
         }
-        consumed
+    }
+
+    fn open_midi_learn_gesture(&mut self) {
+        if !self
+            .edits
+            .param_gesture_active(crate::edit::ParamGestureKey::MidiLearn.key())
+        {
+            self.begin_param_gesture(crate::edit::ParamGestureKey::MidiLearn);
+        }
+    }
+
+    /// Catches the project up with what the engine already applied: values,
+    /// undo and automation recording. Controls the engine handed back (a
+    /// plug-in whose range was unknown, a send that does not exist yet) are
+    /// applied here instead, while the table that handed them back is current.
+    pub(crate) fn drain_midi_control_feedback(&mut self, ui_time: f64) {
+        let mut reports = Vec::new();
+        if let Some(engine) = &mut self.audio.engine {
+            while let Ok(report) = engine.midi_control_rx.pop() {
+                reports.push(report);
+            }
+        }
+        for report in reports {
+            // Learning happens in the UI's copy, from the same events.
+            let MidiControlFeedback::Applied {
+                generation,
+                target,
+                value,
+                rising,
+                result,
+            } = report
+            else {
+                continue;
+            };
+            match result {
+                Some(result) => self.mirror_midi_result(&target, value, result, ui_time),
+                None if generation == self.midi_learn.local.generation() => {
+                    self.apply_midi_actions(
+                        &[MidiControlAction {
+                            index: 0,
+                            target,
+                            value,
+                            rising,
+                        }],
+                        ui_time,
+                    );
+                }
+                // A newer table may route this control differently; the
+                // next value from the hardware lands correctly.
+                None => {}
+            }
+        }
+    }
+
+    /// Records a value the engine already set, without sending it back.
+    fn mirror_midi_result(
+        &mut self,
+        target: &MidiControlTarget,
+        value: f32,
+        result: MidiControlResult,
+        ui_time: f64,
+    ) {
+        self.open_midi_learn_gesture();
+        let changed = match (*target, result) {
+            (MidiControlTarget::MasterVolume, MidiControlResult::Value(volume)) => {
+                self.project.master_volume = volume;
+                self.note_auto_write_from_controller(
+                    daw_core::MASTER_BUS_ID,
+                    crate::auto_write::AutoLaneKind::Volume,
+                    volume,
+                    ui_time,
+                );
+                true
+            }
+            (MidiControlTarget::TrackVolume { track_id }, MidiControlResult::Value(volume)) => {
+                let Some(track) = self.project.track_mut(track_id) else {
+                    return;
+                };
+                track.volume = volume;
+                self.note_auto_write_from_controller(
+                    track_id,
+                    crate::auto_write::AutoLaneKind::Volume,
+                    volume,
+                    ui_time,
+                );
+                true
+            }
+            (MidiControlTarget::TrackPan { track_id }, MidiControlResult::Value(pan)) => {
+                let Some(track) = self.project.track_mut(track_id) else {
+                    return;
+                };
+                track.pan = pan;
+                self.note_auto_write_from_controller(
+                    track_id,
+                    crate::auto_write::AutoLaneKind::Pan,
+                    pan,
+                    ui_time,
+                );
+                true
+            }
+            (MidiControlTarget::TrackMute { track_id }, MidiControlResult::Switch(muted)) => self
+                .project
+                .track_mut(track_id)
+                .map(|track| track.muted = muted)
+                .is_some(),
+            (MidiControlTarget::TrackSolo { track_id }, MidiControlResult::Switch(solo)) => self
+                .project
+                .track_mut(track_id)
+                .map(|track| track.solo = solo)
+                .is_some(),
+            (
+                MidiControlTarget::TrackSend {
+                    track_id,
+                    return_id,
+                    ..
+                },
+                MidiControlResult::Value(level),
+            ) => {
+                if !self.project.set_send_level(track_id, return_id, level) {
+                    return;
+                }
+                self.note_auto_write_from_controller(
+                    track_id,
+                    crate::auto_write::AutoLaneKind::Send { return_id },
+                    level,
+                    ui_time,
+                );
+                true
+            }
+            (
+                MidiControlTarget::TrackMacro {
+                    track_id,
+                    mod_index,
+                },
+                MidiControlResult::Value(macro_value),
+            ) => self
+                .project
+                .track_mut(track_id)
+                .and_then(|track| track.modulators.get_mut(usize::from(mod_index)))
+                .map(|modulator| {
+                    if let daw_core::ModSource::Macro { value } = &mut modulator.source {
+                        *value = macro_value;
+                    }
+                })
+                .is_some(),
+            (
+                MidiControlTarget::ClapParam {
+                    track_id,
+                    slot,
+                    param_id,
+                    bounds: Some(bounds),
+                },
+                MidiControlResult::Param { previous },
+            ) => {
+                let name = self
+                    .midi_learn
+                    .param_names
+                    .get(&(track_id, slot, param_id))
+                    .cloned()
+                    .unwrap_or_default();
+                let kind = crate::auto_write::AutoLaneKind::Param {
+                    slot,
+                    param_id,
+                    min: bounds.min,
+                    max: bounds.max,
+                    stepped: bounds.stepped,
+                    name,
+                };
+                if self.controller_touch_starts(track_id, &kind) {
+                    // Where the parameter sat before this sweep, so Touch
+                    // returns there on release instead of latching.
+                    let origin = if previous.is_finite() {
+                        Some(previous)
+                    } else {
+                        self.clap_param_current(track_id, slot, param_id)
+                            .map(|current| bounds.normalize(current))
+                    };
+                    if let Some(origin) = origin {
+                        self.auto_write
+                            .pending_origins
+                            .push((track_id, kind.clone(), origin));
+                    }
+                }
+                self.note_auto_write_from_controller(track_id, kind, value, ui_time);
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.midi_learn.gesture_last = Some(ui_time);
+        }
+    }
+
+    /// Whether a controller value starts a Touch automation pass on `kind`.
+    fn controller_touch_starts(
+        &self,
+        track_id: u64,
+        kind: &crate::auto_write::AutoLaneKind,
+    ) -> bool {
+        self.effective_auto_mode(track_id) == crate::timeline::AutoWriteMode::Touch
+            && self.project.transport.playing
+            && !self.auto_write.writing_lane(track_id, kind)
+    }
+
+    /// The mounted plug-in's current plain value of `param_id`.
+    fn clap_param_current(&mut self, track_id: u64, slot: u8, param_id: u32) -> Option<f64> {
+        let rec = self.clap.mounted.get(&(track_id, slot_role(slot)))?;
+        let loaded = self.clap.instances.get_mut(&rec.instance_id)?;
+        loaded
+            .list_params()
+            .into_iter()
+            .find(|p| p.id == param_id)
+            .map(|p| p.value)
     }
 
     /// Closes an open MIDI Learn CC gesture, keeping its single undo step.
@@ -436,14 +795,14 @@ impl DawApp {
     #[allow(clippy::too_many_arguments)]
     fn apply_midi_target(
         &mut self,
-        target: &MidiLearnTarget,
+        target: &MidiControlTarget,
         value: f32,
         rising: bool,
         ui_time: f64,
     ) -> bool {
         let value = value.clamp(0.0, 1.0);
         match target {
-            MidiLearnTarget::TransportPlay => {
+            MidiControlTarget::TransportPlay => {
                 if rising {
                     // Same path as the transport Play button; transport
                     // state is runtime state, so no undo step is recorded.
@@ -457,7 +816,7 @@ impl DawApp {
                 }
                 false
             }
-            MidiLearnTarget::TransportStop => {
+            MidiControlTarget::TransportStop => {
                 if rising {
                     // Same path as the transport Stop button: finishing a
                     // recording first keeps the take instead of stranding
@@ -471,7 +830,7 @@ impl DawApp {
                 }
                 false
             }
-            MidiLearnTarget::TransportRecord => {
+            MidiControlTarget::TransportRecord => {
                 if rising {
                     if self.recording.session.is_some() {
                         self.finish_recording_as_edit(ui_time);
@@ -482,7 +841,7 @@ impl DawApp {
                 }
                 false
             }
-            MidiLearnTarget::MasterVolume => {
+            MidiControlTarget::MasterVolume => {
                 self.project.master_volume = value * 1.5;
                 self.send_command(daw_core::Command::SetMasterVolume(
                     self.project.master_volume,
@@ -495,7 +854,7 @@ impl DawApp {
                 );
                 true
             }
-            MidiLearnTarget::TrackVolume { track_id } => {
+            MidiControlTarget::TrackVolume { track_id } => {
                 let Some(track) = self.project.track_mut(*track_id) else {
                     return false;
                 };
@@ -513,7 +872,7 @@ impl DawApp {
                 );
                 true
             }
-            MidiLearnTarget::TrackPan { track_id } => {
+            MidiControlTarget::TrackPan { track_id } => {
                 let Some(track) = self.project.track_mut(*track_id) else {
                     return false;
                 };
@@ -531,7 +890,7 @@ impl DawApp {
                 );
                 true
             }
-            MidiLearnTarget::TrackMute { track_id } => {
+            MidiControlTarget::TrackMute { track_id } => {
                 if !rising {
                     return false;
                 }
@@ -546,7 +905,7 @@ impl DawApp {
                 });
                 true
             }
-            MidiLearnTarget::TrackSolo { track_id } => {
+            MidiControlTarget::TrackSolo { track_id } => {
                 if !rising {
                     return false;
                 }
@@ -561,9 +920,10 @@ impl DawApp {
                 });
                 true
             }
-            MidiLearnTarget::TrackSend {
+            MidiControlTarget::TrackSend {
                 track_id,
                 return_id,
+                ..
             } => {
                 if !self.project.set_send_level(*track_id, *return_id, value) {
                     return false;
@@ -588,7 +948,7 @@ impl DawApp {
                 );
                 true
             }
-            MidiLearnTarget::TrackMacro {
+            MidiControlTarget::TrackMacro {
                 track_id,
                 mod_index,
             } => {
@@ -609,54 +969,18 @@ impl DawApp {
                 }
                 false
             }
-            MidiLearnTarget::ClapParam {
+            MidiControlTarget::ClapParam {
                 track_id,
                 slot,
                 param_id,
                 ..
             } => {
-                let role = if *slot == 0 {
-                    daw_engine::clap_host::ClapPluginRole::Instrument
-                } else {
-                    daw_engine::clap_host::ClapPluginRole::Effect(slot - 1)
-                };
-                // Resolve bounds from the automation lane when one exists;
-                // otherwise read them (and the param name) straight off the
-                // mounted plug-in, so a learn created from the editor window
-                // works before any lane is shown. Covers the master bus too.
-                let info = if *track_id == daw_core::MASTER_BUS_ID {
-                    self.project
-                        .master_param_automation
-                        .iter()
-                        .find(|lane| lane.slot == *slot && lane.param_id == *param_id)
-                        .map(|lane| (lane.min, lane.max, lane.stepped, lane.name.clone()))
-                } else {
-                    self.project
-                        .track(*track_id)
-                        .and_then(|track| {
-                            track
-                                .param_automation
-                                .iter()
-                                .find(|lane| lane.slot == *slot && lane.param_id == *param_id)
-                        })
-                        .map(|lane| (lane.min, lane.max, lane.stepped, lane.name.clone()))
-                }
-                .or_else(|| {
-                    let rec = self.clap.mounted.get(&(*track_id, role))?;
-                    let loaded = self.clap.instances.get_mut(&rec.instance_id)?;
-                    loaded
-                        .list_params()
-                        .into_iter()
-                        .find(|p| p.id == *param_id)
-                        .map(|p| (p.min_value, p.max_value, p.is_stepped, p.name))
-                });
-                let Some((min, max, stepped, name)) = info else {
+                let Some((min, max, stepped, name)) =
+                    self.clap_param_info(*track_id, *slot, *param_id)
+                else {
                     return false;
                 };
-                let mut param_value = min + f64::from(value) * (max - min);
-                if stepped {
-                    param_value = param_value.round();
-                }
+                let bounds = ParamBounds { min, max, stepped };
                 let kind = crate::auto_write::AutoLaneKind::Param {
                     slot: *slot,
                     param_id: *param_id,
@@ -670,37 +994,21 @@ impl DawApp {
                 // returns there instead of holding the last value (Latch).
                 // Read once per gesture only (`list_params` crosses into the
                 // plug-in), never on later CCs of the same session.
-                let starting = self.effective_auto_mode(*track_id)
-                    == crate::timeline::AutoWriteMode::Touch
-                    && self.project.transport.playing
-                    && !self.auto_write.writing_lane(*track_id, &kind);
-                if starting {
-                    let current = self
-                        .clap
-                        .mounted
-                        .get(&(*track_id, role))
-                        .and_then(|rec| self.clap.instances.get_mut(&rec.instance_id))
-                        .and_then(|loaded| {
-                            loaded.list_params().into_iter().find(|p| p.id == *param_id)
-                        })
-                        .map(|p| p.value);
-                    if let Some(current) = current {
-                        let norm = if max > min {
-                            ((current - min) / (max - min)).clamp(0.0, 1.0) as f32
-                        } else {
-                            0.0
-                        };
-                        self.auto_write
-                            .pending_origins
-                            .push((*track_id, kind.clone(), norm));
-                    }
+                if self.controller_touch_starts(*track_id, &kind)
+                    && let Some(current) = self.clap_param_current(*track_id, *slot, *param_id)
+                {
+                    self.auto_write.pending_origins.push((
+                        *track_id,
+                        kind.clone(),
+                        bounds.normalize(current),
+                    ));
                 }
                 if let Some(channels) = &mut self.audio.engine {
                     channels.clap_cmd_tx.send(ClapTrackCommand::SetParam {
                         track_id: *track_id,
-                        role,
+                        role: slot_role(*slot),
                         param_id: *param_id,
-                        value: param_value,
+                        value: bounds.plain(value),
                     });
                 }
                 self.note_auto_write_from_controller(*track_id, kind, value, ui_time);
@@ -725,9 +1033,9 @@ mod tests {
             channel: 0,
             event: daw_core::LiveMidiEvent::ControlChange { cc: 7, value: 127 },
         };
-        assert!(app.handle_midi_learn(&event, 0.0));
+        assert!(app.handle_hardware_midi_control(&event, 0.0));
         assert_eq!(app.project.midi_mappings.len(), 1);
-        app.apply_midi_mappings(&event, 0.1);
+        app.handle_hardware_midi_control(&event, 0.1);
         assert!((app.project.track(track).unwrap().volume - 1.5).abs() < 1e-4);
 
         let undone = app.edits.undo_project(&app.project).unwrap();
@@ -792,9 +1100,9 @@ mod tests {
             channel: 0,
             event: daw_core::LiveMidiEvent::ControlChange { cc: 20, value },
         };
-        assert!(app.handle_midi_learn(&cc(127), 0.));
-        assert!(app.apply_midi_mappings(&cc(0), 0.1));
-        assert!(app.apply_midi_mappings(&cc(127), 0.2));
+        assert!(app.handle_hardware_midi_control(&cc(127), 0.));
+        assert!(app.handle_hardware_midi_control(&cc(0), 0.1));
+        assert!(app.handle_hardware_midi_control(&cc(127), 0.2));
         let (after_peak, after) = render(&app.project, "after.wav");
         assert_eq!(
             after_peak, before_peak,
@@ -837,12 +1145,12 @@ mod tests {
             (0, true),
             (64, false),
         ] {
-            assert!(app.apply_midi_mappings(&cc(0, value), 0.1));
+            assert!(app.handle_hardware_midi_control(&cc(0, value), 0.1));
             let track = app.project.track(id).unwrap();
             assert_eq!((track.muted, track.solo), (on, on));
             assert!((track.pan - (f32::from(value) / 127. * 2. - 1.)).abs() < 1e-5);
         }
-        assert!(app.apply_midi_mappings(&cc(1, 127), 0.1));
+        assert!(app.handle_hardware_midi_control(&cc(1, 127), 0.1));
         assert!(app.project.track(id).unwrap().muted);
     }
 
@@ -858,10 +1166,10 @@ mod tests {
             channel: 0,
             event: daw_core::LiveMidiEvent::ControlChange { cc: 7, value: 0 },
         };
-        assert!(app.handle_midi_learn(&learn, 0.0));
+        assert!(app.handle_hardware_midi_control(&learn, 0.0));
         let steps_after_learn = app.edits.undo_len();
         for (index, value) in [0_u8, 32, 64, 96, 127].into_iter().enumerate() {
-            app.apply_midi_mappings(
+            app.handle_hardware_midi_control(
                 &TaggedMidiEvent {
                     port_index: 0,
                     channel: 0,
@@ -947,7 +1255,7 @@ mod tests {
 
     fn cc(app: &mut DawApp, value: u8, tick: u64, time: f64) {
         app.transport.playhead_tick = tick;
-        app.apply_midi_mappings(
+        app.handle_hardware_midi_control(
             &TaggedMidiEvent {
                 port_index: 0,
                 channel: 0,
@@ -1018,5 +1326,201 @@ mod tests {
         let lane = &app.project.track(track).unwrap().param_automation[0].lane;
         assert_eq!(daw_core::automation_value(&lane.points, 30_000), Some(0.25));
         assert!(app.edits.undo_len() > steps);
+    }
+
+    /// A device feeding the engine and the recorder the same events.
+    struct Rig {
+        engine: daw_engine::AudioEngine,
+        midi_in: [rtrb::Producer<TaggedMidiEvent>; daw_core::MAX_MIDI_IN_PORTS],
+    }
+
+    impl Rig {
+        fn new(app: &mut DawApp) -> Self {
+            let (engine, midi_in) = crate::edit::tests::attach_engine_with_midi(app);
+            Self { engine, midi_in }
+        }
+
+        fn render(&mut self) {
+            let mut out = vec![0.0_f32; 256 * 2];
+            self.engine.render_interleaved_f32(&mut out, 2);
+        }
+
+        /// The audio thread gets the CCs and renders; the UI does nothing.
+        fn turn(&mut self, cc: u8, values: &[u8]) -> Vec<(TaggedMidiEvent, u64)> {
+            values
+                .iter()
+                .enumerate()
+                .map(|(index, &value)| {
+                    let event = TaggedMidiEvent {
+                        port_index: 0,
+                        channel: 0,
+                        event: daw_core::LiveMidiEvent::ControlChange { cc, value },
+                    };
+                    self.midi_in[0].push(event).unwrap();
+                    self.render();
+                    (event, index as u64 * 1_000_000)
+                })
+                .collect()
+        }
+    }
+
+    fn map_cc(app: &mut DawApp, cc: u8, target: MidiLearnTarget) {
+        app.project.midi_mappings.push(MidiMapping {
+            source: MidiControlSource {
+                channel: 0,
+                kind: MidiLearnSourceKind::Cc(cc),
+            },
+            target,
+            min: 0.0,
+            max: 1.0,
+            invert: false,
+        });
+    }
+
+    #[test]
+    fn the_engine_applies_a_sweep_and_the_busy_ui_catches_up_in_one_undo_step() {
+        let mut app = DawApp::new();
+        let track = app.project.tracks[0].id;
+        let original = app.project.track(track).unwrap().volume;
+        let mut rig = Rig::new(&mut app);
+        map_cc(
+            &mut app,
+            7,
+            MidiLearnTarget::TrackVolume { track_id: track },
+        );
+        app.sync_midi_control();
+        rig.render();
+        let steps = app.edits.undo_len();
+
+        // The whole sweep plays out on the audio thread first.
+        let mut batch = rig.turn(7, &[0, 32, 64, 127]);
+        // The UI frame finally runs. Its copy of the input leaves the fader
+        // alone; the engine already moved it.
+        app.process_recording_batch(&mut batch, 1.0);
+        assert!((app.project.track(track).unwrap().volume - original).abs() < 1e-6);
+        app.drain_midi_control_feedback(1.0);
+        assert!((app.project.track(track).unwrap().volume - 1.5).abs() < 1e-5);
+
+        app.flush_midi_learn_gesture();
+        assert_eq!(app.edits.undo_len(), steps + 1, "one sweep, one undo step");
+        let undone = app.edits.undo_project(&app.project).unwrap();
+        assert!((undone.track(track).unwrap().volume - original).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_send_that_does_not_exist_yet_goes_through_the_ui_then_the_engine() {
+        let mut app = DawApp::new();
+        let source = app.project.tracks[0].id;
+        let cue = app.project.add_return_track("Headphones").unwrap();
+        let mut rig = Rig::new(&mut app);
+        app.sync_project_to_engine(false, None);
+        map_cc(
+            &mut app,
+            20,
+            MidiLearnTarget::TrackSend {
+                track_id: source,
+                return_id: cue,
+            },
+        );
+        app.sync_midi_control();
+        rig.render();
+        let level = |app: &DawApp| {
+            app.project
+                .track(source)
+                .unwrap()
+                .sends
+                .iter()
+                .find(|send| send.return_id == cue)
+                .map(|send| send.level)
+        };
+        assert_eq!(level(&app), None);
+
+        // The engine hands the first value back: creating a send needs the
+        // project's routing checks.
+        let mut batch = rig.turn(20, &[127]);
+        app.process_recording_batch(&mut batch, 0.1);
+        app.drain_midi_control_feedback(0.1);
+        assert_eq!(level(&app), Some(1.0));
+
+        // The next frame sends a table where the send is ready, and the
+        // engine takes over.
+        app.sync_midi_control();
+        assert!(app.midi_learn.local.entries().iter().any(|entry| matches!(
+            entry.target,
+            MidiControlTarget::TrackSend { ready: true, .. }
+        )));
+        rig.render();
+        let mut batch = rig.turn(20, &[0]);
+        app.process_recording_batch(&mut batch, 0.2);
+        let mut reports = Vec::new();
+        while let Ok(report) = app.audio.engine.as_mut().unwrap().midi_control_rx.pop() {
+            reports.push(report);
+        }
+        assert!(matches!(
+            reports.as_slice(),
+            [MidiControlFeedback::Applied {
+                result: Some(MidiControlResult::Value(v)),
+                ..
+            }] if *v == 0.0
+        ));
+    }
+
+    #[test]
+    fn learning_with_an_engine_maps_the_knob_and_keeps_its_first_turn() {
+        let mut app = DawApp::new();
+        let track = app.project.tracks[0].id;
+        let mut rig = Rig::new(&mut app);
+        app.midi_learn.mode = true;
+        app.arm_midi_learn(MidiLearnTarget::TrackPan { track_id: track }, 0.0);
+        rig.render();
+        let pan = app.project.track(track).unwrap().pan;
+
+        let mut batch = rig.turn(21, &[100]);
+        app.process_recording_batch(&mut batch, 0.1);
+        app.drain_midi_control_feedback(0.1);
+        assert_eq!(app.project.midi_mappings.len(), 1);
+        assert!(app.midi_learn.target.is_none());
+        assert_eq!(
+            app.project.track(track).unwrap().pan,
+            pan,
+            "the learning turn moves nothing"
+        );
+
+        rig.render();
+        let mut batch = rig.turn(21, &[127]);
+        app.process_recording_batch(&mut batch, 0.2);
+        app.drain_midi_control_feedback(0.2);
+        assert!((app.project.track(track).unwrap().pan - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn engine_driven_plugin_sweep_writes_touch_and_returns_to_where_it_started() {
+        let param_id = 1;
+        let (mut app, track, _) = app_with_learned_eq_param(param_id);
+        app.sync_midi_control();
+        let target = app.midi_learn.local.entries()[0].target;
+        let MidiControlTarget::ClapParam {
+            bounds: Some(_), ..
+        } = target
+        else {
+            panic!("the table carries the parameter's range: {target:?}");
+        };
+        // What the engine reports: each value, and where the knob found
+        // the parameter (0.4 before the sweep).
+        let mut previous = 0.4;
+        for (step, value) in [0.5_f32, 0.8, 1.0].into_iter().enumerate() {
+            let time = 0.1 + step as f64 * 0.05;
+            app.transport.playhead_tick = 960 + step as u64 * 240;
+            app.mirror_midi_result(&target, value, MidiControlResult::Param { previous }, time);
+            app.poll_auto_write(time, false);
+            previous = value;
+        }
+        app.poll_midi_learn_gesture(1.0);
+        app.poll_auto_write(1.0, false);
+        let lane = &app.project.track(track).unwrap().param_automation[0].lane;
+        let after = daw_core::automation_value(&lane.points, 20_000).unwrap();
+        assert!((after - 0.4).abs() < 1e-3, "Touch returns to 0.4: {after}");
+        let during = daw_core::automation_value(&lane.points, 960 + 2 * 240).unwrap();
+        assert!((during - 1.0).abs() < 1e-3);
     }
 }

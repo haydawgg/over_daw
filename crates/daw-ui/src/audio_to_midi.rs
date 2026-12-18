@@ -693,7 +693,7 @@ impl DawApp {
         // not import) is deleted when `review` drops at the end.
         // The import may have pruned track-targeted MIDI mappings on
         // replace; release their CC ownership to match.
-        self.sync_consumed_midi_ccs();
+        self.sync_midi_mappings();
         self.audio_to_midi.open = false;
         self.audio_to_midi.error = None;
         self.audio_to_midi.replace_initialized = false;

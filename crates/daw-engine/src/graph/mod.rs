@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use daw_core::{
     AudioClipSchedule, Command, DecodedAudio, FilterParams, FixedTrackModulator, Garbage,
     LiveMidiEvent, LoopRegion, MAX_MIDI_IN_PORTS, MAX_MOD_TARGETS, MAX_MODULATORS,
-    MAX_OUTPUT_PAIRS, MAX_RETURNS, MAX_TRACKS, MidiOutPacket, ModSource, ModTarget, NoteFxConfig,
-    PreparedAudioClips, Project, SCOPE_SAMPLES, SequenceData, SharedTelemetry, SignatureMap,
-    SynthPatch, TaggedMidiEvent, TrackPeakSnapshot, monotonic_ns,
+    MAX_OUTPUT_PAIRS, MAX_RETURNS, MAX_TRACKS, MidiControlFeedback, MidiControlMap, MidiOutPacket,
+    ModSource, ModTarget, NoteFxConfig, PreparedAudioClips, Project, SCOPE_SAMPLES, SequenceData,
+    SharedTelemetry, SignatureMap, SynthPatch, TaggedMidiEvent, TrackPeakSnapshot, monotonic_ns,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -42,6 +42,8 @@ mod output_test;
 mod plan_cache;
 mod render;
 pub use clip_render::*;
+#[cfg(test)]
+mod midi_control_tests;
 #[cfg(test)]
 mod tests;
 
@@ -95,6 +97,9 @@ pub struct EngineChannels {
     /// Growable delay lines asking for more capacity (live engine only):
     /// answer each with [`Command::GrowDelayLine`] (see [`grow_delay_line`]).
     pub delay_grow_rx: Consumer<DelayGrowRequest>,
+    /// What MIDI Learn did on the audio thread: learned sources and mapped
+    /// controls the engine moved (or left to the UI). Drain it every frame.
+    pub midi_control_rx: Consumer<MidiControlFeedback>,
 }
 
 /// A growable compensation delay line of channel `slot` (`line` index into
@@ -626,7 +631,9 @@ pub struct AudioEngine {
     scratch_right: Vec<f32>,
     cmd_rx: Consumer<Command>,
     midi_in_rxs: [Consumer<TaggedMidiEvent>; MAX_MIDI_IN_PORTS],
-    consumed_midi_ccs: [[u64; 2]; 16],
+    /// MIDI Learn mappings, applied to hardware input on this thread.
+    midi_control: Box<MidiControlMap>,
+    midi_control_tx: Producer<MidiControlFeedback>,
     armed_track_id: Arc<AtomicU64>,
     /// Legacy single-track routing applies until the first per-track command.
     explicit_midi_arming: bool,
