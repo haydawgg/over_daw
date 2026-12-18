@@ -5,6 +5,10 @@ use crate::live_views::View;
 fn native_views_open_from_real_search_handle_keys_and_restore_the_editor() {
     for (width, height) in [(1280., 800.), (620., 520.)] {
         let mut w = Window::new(width, height);
+        // Deliberately off the fine controls' displayed increments. Opening the
+        // panel, refreshing idle frames or moving focus must not quantize the mix.
+        w.app.project.tracks[0].pan = -0.3471;
+        w.app.project.tracks[0].volume = 0.7312;
         let expected = w.app.project.clone();
         let selected = (
             w.app.selected_track_id,

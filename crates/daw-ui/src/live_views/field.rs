@@ -154,14 +154,14 @@ impl DawApp {
         let (outer, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), h), egui::Sense::click_and_drag());
         let painter = ui.painter_at(outer);
-        let bg = Color32::from_rgb(14, 31, 30);
+        let bg = theme::palette::FIELD_SURFACE;
         painter.rect_filled(outer, 8., bg);
         let plot = Rect::from_min_max(outer.min + vec2(41., 20.), outer.max - vec2(20., 23.));
         if !plot.is_positive() {
             return;
         }
         let center = plot.center();
-        let grid = Color32::from_rgb(47, 78, 67);
+        let grid = theme::palette::FIELD_GRID;
         for p in [-1., -0.5, 0., 0.5, 1.] {
             let x = point(plot, p, 1.).x;
             painter.line_segment(
@@ -373,7 +373,10 @@ impl DawApp {
             let r = ui
                 .add_enabled(
                     !s.fixed && !s.pan_read,
-                    egui::Slider::new(&mut pan, -100.0..=100.).step_by(1.),
+                    egui::Slider::new(&mut pan, -100.0..=100.)
+                        // Never quantize a saved/automated value merely by showing it.
+                        .clamping(egui::SliderClamping::Edits)
+                        .step_by(1.),
                 )
                 .labelled_by(pan_label.id);
             if r.changed() {
@@ -388,7 +391,9 @@ impl DawApp {
             let r = ui
                 .add_enabled(
                     !s.fixed && !s.level_read,
-                    egui::Slider::new(&mut db, -60.0..=3.5).step_by(0.1),
+                    egui::Slider::new(&mut db, -60.0..=3.5)
+                        .clamping(egui::SliderClamping::Edits)
+                        .step_by(0.1),
                 )
                 .labelled_by(level_label.id);
             if r.changed() {

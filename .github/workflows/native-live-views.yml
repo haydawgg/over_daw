@@ -5,6 +5,8 @@ on:
     paths:
       - 'crates/daw-ui/src/live_views/**'
       - 'crates/daw-engine/src/graph/cues.rs'
+      - 'crates/daw-ui/src/capture.rs'
+      - 'docs/live-views/glass-transit.overdaw.json'
       - 'scripts/capture-live-views.sh'
       - '.github/workflows/native-live-views.yml'
 permissions:
@@ -49,15 +51,18 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           mkdir -p "$RUNNER_TEMP/preview"
-          cp target/debug/daw-ui target/debug/overdaw-plugin-host "$RUNNER_TEMP/preview"
+          cp target/debug/daw-ui target/debug/overdaw-plugin-host docs/live-views/glass-transit.overdaw.json "$RUNNER_TEMP/preview"
           strip "$RUNNER_TEMP/preview/daw-ui" "$RUNNER_TEMP/preview/overdaw-plugin-host"
-          tar -C "$RUNNER_TEMP/preview" -czf "$RUNNER_TEMP/OverDAW-linux-x64.tar.gz" daw-ui overdaw-plugin-host
+          tar -C "$RUNNER_TEMP/preview" -czf "$RUNNER_TEMP/OverDAW-linux-x64.tar.gz" daw-ui overdaw-plugin-host glass-transit.overdaw.json
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Linux'
         with:
           name: OverDAW-Linux-x64
           path: ${{ runner.temp }}/OverDAW-linux-x64.tar.gz
           retention-days: 14
+      - name: Put the example project beside the Windows executables
+        if: runner.os == 'Windows'
+        run: Copy-Item docs/live-views/glass-transit.overdaw.json target/debug/
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'
         with:
@@ -65,4 +70,5 @@ jobs:
           path: |
             target/debug/daw-ui.exe
             target/debug/overdaw-plugin-host.exe
+            target/debug/glass-transit.overdaw.json
           retention-days: 14

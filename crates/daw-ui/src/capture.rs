@@ -27,6 +27,8 @@ pub(crate) enum Scenario {
     Demo,
     /// The song starter with named sections.
     Sections,
+    /// Same native project as Sound Field and Cue Desk, in normal Arrange.
+    LiveBaseline,
     SoundField,
     CueDesk,
     /// Four bars of the demo inside a sixteen-bar loop.
@@ -92,6 +94,7 @@ impl Capture {
             Ok("empty") => Scenario::Empty,
             Ok("start") => Scenario::Start,
             Ok("sections") => Scenario::Sections,
+            Ok("live-baseline") => Scenario::LiveBaseline,
             Ok("sound-field") => Scenario::SoundField,
             Ok("cue-desk") => Scenario::CueDesk,
             Ok("tracks") => Scenario::Tracks,
@@ -209,10 +212,29 @@ impl DawApp {
         }
         if matches!(
             scenario,
-            Scenario::Sections | Scenario::SoundField | Scenario::CueDesk
+            Scenario::Sections | Scenario::LiveBaseline | Scenario::SoundField | Scenario::CueDesk
         ) {
-            self.request_project_action(ProjectAction::Starter(crate::demo::Starter::Song), 0.0);
-            self.timeline.pixels_per_beat = 10.0;
+            let review_path = (scenario != Scenario::Sections)
+                .then(|| std::env::var_os("OVERDAW_CAPTURE_PROJECT"))
+                .flatten();
+            if let Some(path) = review_path {
+                // Use exactly the same loader as File → Open Project. The review
+                // project is optional, never substituted on an ordinary launch.
+                let path = PathBuf::from(path);
+                self.request_project_action(ProjectAction::Open(path.clone()), 0.0);
+                assert_eq!(
+                    self.doc.path.as_ref(),
+                    Some(&path),
+                    "review project must load"
+                );
+                self.timeline.pixels_per_beat = 29.0;
+            } else {
+                self.request_project_action(
+                    ProjectAction::Starter(crate::demo::Starter::Song),
+                    0.0,
+                );
+                self.timeline.pixels_per_beat = 10.0;
+            }
             match scenario {
                 Scenario::SoundField => self.open_live_view(crate::live_views::View::Field),
                 Scenario::CueDesk => self.open_live_view(crate::live_views::View::Desk),
@@ -222,7 +244,10 @@ impl DawApp {
         }
         self.request_project_action(ProjectAction::Demo, 0.0);
         match scenario {
-            Scenario::Sections | Scenario::SoundField | Scenario::CueDesk => unreachable!(),
+            Scenario::Sections
+            | Scenario::LiveBaseline
+            | Scenario::SoundField
+            | Scenario::CueDesk => unreachable!(),
             Scenario::Repeat => {
                 self.project.transport.loop_region.end_tick *= 4;
                 self.timeline.pixels_per_beat = 11.0;

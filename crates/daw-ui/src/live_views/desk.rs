@@ -117,7 +117,7 @@ impl DawApp {
         self.live_transport(ui, time);
         let wide = ui.available_width() >= 570.;
         let now = |ui: &mut egui::Ui| {
-            let fill = Color32::from_rgb(37, 29, 31);
+            let fill = theme::palette::CUE_SURFACE;
             egui::Frame::new()
                 .inner_margin(12)
                 .corner_radius(7.)
@@ -178,7 +178,7 @@ impl DawApp {
         });
         if sections.is_empty() {
             ui.label(
-                "Add named sections in Studio → Sections, or use File → Song Starter to try a set.",
+                "Add named sections in Studio → Sections, or use File → Start Screen → Sketch a song to try a set.",
             );
             return;
         }
@@ -337,7 +337,7 @@ fn bar_clock(
     let polar = |radius: f32, f: f32| -> Pos2 { c + Vec2::angled(TAU * f - FRAC_PI_2) * radius };
     for (i, (mask, color)) in rings.iter().enumerate() {
         let radius = 34. + i as f32 * 5.5;
-        p.circle_stroke(c, radius, (0.6, Color32::from_rgb(76, 62, 65)));
+        p.circle_stroke(c, radius, (0.6, theme::palette::CUE_RING));
         for j in 0..16 {
             if mask & (1 << j) != 0 {
                 p.line_segment(
@@ -350,7 +350,7 @@ fn bar_clock(
             }
         }
     }
-    p.circle_stroke(c, 28., (1., Color32::from_rgb(117, 85, 74)));
+    p.circle_stroke(c, 28., (1., theme::palette::CUE_HUB));
     let len = sig.ticks_per_beat();
     let beats = (end - start).div_ceil(len).clamp(1, 64);
     for i in 0..beats {
@@ -369,7 +369,7 @@ fn bar_clock(
         label,
         format!("BAR {:02}", bar + 1),
         FontId::monospace(17.),
-        Color32::WHITE,
+        theme::palette::TEXT_BRIGHT,
     );
     let beat = (tick.saturating_sub(start) / len) + 1;
     p.text(

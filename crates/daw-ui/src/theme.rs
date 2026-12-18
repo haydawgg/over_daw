@@ -58,6 +58,14 @@ pub mod palette {
     pub const TEXT: Color32 = Color32::from_rgb(228, 233, 241);
     /// Secondary text and labels (≥ 7:1 on BG1).
     pub const TEXT_MUTED: Color32 = Color32::from_rgb(166, 176, 194);
+    // Live performance views: a mint stereo field and an amber section deck.
+    pub const FIELD_ACCENT: Color32 = Color32::from_rgb(141, 236, 182);
+    pub const FIELD_SURFACE: Color32 = Color32::from_rgb(14, 31, 30);
+    pub const FIELD_GRID: Color32 = Color32::from_rgb(47, 78, 67);
+    pub const CUE_ACCENT: Color32 = Color32::from_rgb(255, 181, 127);
+    pub const CUE_SURFACE: Color32 = Color32::from_rgb(37, 29, 31);
+    pub const CUE_RING: Color32 = Color32::from_rgb(76, 62, 65);
+    pub const CUE_HUB: Color32 = Color32::from_rgb(117, 85, 74);
     /// Recessed display wells: device graphs, meter bodies, velocity lanes.
     pub const WELL: Color32 = Color32::from_rgb(18, 22, 28);
     /// Unlit meter columns and lane headers, one step above a well.

@@ -31,9 +31,7 @@ struct Cue {
     token: u64,
 }
 
-const FIELD: egui::Color32 = egui::Color32::from_rgb(141, 236, 182);
-const DESK: egui::Color32 = egui::Color32::from_rgb(255, 181, 127);
-const MUTED: egui::Color32 = egui::Color32::from_rgb(172, 182, 191);
+use theme::palette::{CUE_ACCENT as DESK, FIELD_ACCENT as FIELD, TEXT_MUTED as MUTED};
 
 fn eyebrow(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
     ui.label(egui::RichText::new(text).monospace().size(12.).color(color));
