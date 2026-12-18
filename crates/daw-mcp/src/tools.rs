@@ -355,6 +355,8 @@ fn handle_batch(
             )?;
             results.push(json!({ "tool": tool, "result": res }));
         }
+        // Match the edit log's commit gate without adding an undo step.
+        preview.edit_budget_error(host.project())?;
         return Ok(json!({
             "ok": true,
             "dry_run": true,
