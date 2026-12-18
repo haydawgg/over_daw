@@ -58,6 +58,8 @@ pub struct TrackAnalysisDto {
     pub name: String,
     pub muted: bool,
     pub has_content: bool,
+    /// An unmuted playback clip overlaps the musical range, excluding the tail.
+    pub has_content_in_range: bool,
     pub peak_dbfs: f32,
     pub rms_dbfs: f32,
     pub silent_warning: bool,
@@ -198,7 +200,8 @@ fn bounce_with_stem_renderer(
         .map(|v| v as f32)
         .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or(0.5)
-        .min(30.0);
+        // Match the offline exporter's effective tail limit.
+        .min(10.0);
     let analyze_tracks = args
         .get("analyze_tracks")
         .and_then(Value::as_bool)
@@ -283,6 +286,16 @@ fn bounce_with_stem_renderer(
     let mix = analyze_decoded_audio(&decoded, Some(summary.peak_amplitude));
     drop(decoded);
 
+    let (start_tick, end_tick) = range.bounds(project);
+    let tempo = project.tempo_map();
+    let overlaps = |start: u64, length: u64| {
+        length > 0 && start < end_tick && start.saturating_add(length) > start_tick
+    };
+    let eligible = project
+        .tracks
+        .iter()
+        .filter(|t| !t.is_group() && !t.is_return() && !t.is_vca());
+    let eligible_count = eligible.clone().count();
     let mut track_reports = Vec::new();
     let mut stem_failures = Vec::new();
     if analyze_tracks {
@@ -290,12 +303,7 @@ fn bounce_with_stem_renderer(
             format: WavFormat::Float32,
             ..config
         };
-        for track in project
-            .tracks
-            .iter()
-            .filter(|t| !t.is_group() && !t.is_return())
-            .take(MAX_STEM_ANALYSIS_TRACKS)
-        {
+        for track in eligible.take(MAX_STEM_ANALYSIS_TRACKS) {
             check_cancelled()?;
             let stem_path = scratch.join(format!("track-{}.wav", track.id));
             let failure = |stage: &str, error: String| {
@@ -325,6 +333,15 @@ fn bounce_with_stem_renderer(
                 }
             };
             let has_content = !track.clips.is_empty() || !track.playback_audio_clips().is_empty();
+            let has_content_in_range = (!track.is_frozen()
+                && track
+                    .clips
+                    .iter()
+                    .any(|clip| !clip.muted && overlaps(clip.start_tick, clip.length_ticks)))
+                || track
+                    .playback_audio_clips()
+                    .iter()
+                    .any(|clip| !clip.muted && overlaps(clip.start_tick, clip.length_ticks));
             let (peak_amp, rms_amp) = peak_and_rms(&stem_audio);
             let peak = stem_summary.peak_amplitude.max(peak_amp);
             track_reports.push(TrackAnalysisDto {
@@ -332,9 +349,12 @@ fn bounce_with_stem_renderer(
                 name: track.name.clone(),
                 muted: track.muted,
                 has_content,
+                has_content_in_range,
                 peak_dbfs: amp_to_db(peak),
                 rms_dbfs: amp_to_db(rms_amp),
-                silent_warning: !track.muted && has_content && peak < SILENCE_PEAK_THRESHOLD,
+                silent_warning: !track.muted
+                    && has_content_in_range
+                    && peak < SILENCE_PEAK_THRESHOLD,
             });
         }
     }
@@ -372,7 +392,26 @@ fn bounce_with_stem_renderer(
     Ok(json!({
         "wav_path": wav_path,
         "range": range.label(),
+        "render": {
+            "range": range.label(),
+            "start_tick": start_tick, "end_tick": end_tick,
+            "start_sample": tempo.tick_to_sample(start_tick, sample_rate),
+            "end_sample": tempo.tick_to_sample(end_tick, sample_rate),
+            "sample_rate": mix.sample_rate, "frames": mix.frames,
+            "format": match format {
+                WavFormat::Pcm16 => "pcm16",
+                WavFormat::Pcm24 => "pcm24",
+                WavFormat::Float32 => "float32",
+            },
+            "tail_secs": tail_secs, "auto_plugin_tail": config.auto_plugin_tail,
+        },
         "latency_capped": summary.latency_capped,
+        "stem_coverage": {
+            "enabled": analyze_tracks, "limit": MAX_STEM_ANALYSIS_TRACKS,
+            "eligible": eligible_count, "measured": track_reports.len(),
+            "failed": stem_failures.len(),
+            "skipped": eligible_count - track_reports.len() - stem_failures.len(),
+        },
         "mix": mix,
         "tracks": track_reports,
         "stem_failures": stem_failures,
@@ -670,6 +709,13 @@ mod tests {
         assert!(report["mix"]["peak_amplitude"].as_f64().unwrap() > 0.0);
         assert_eq!(report["tracks"].as_array().unwrap().len(), 1);
         assert_eq!(report["tracks"][0]["track_id"], measured_id);
+        assert_eq!(
+            report["stem_coverage"],
+            json!({
+                "enabled": true, "limit": 16, "eligible": 3,
+                "measured": 1, "failed": 2, "skipped": 0,
+            })
+        );
         let failures = report["stem_failures"].as_array().unwrap();
         assert_eq!(failures.len(), 2);
         for (failure, (id, stage)) in failures
@@ -688,6 +734,108 @@ mod tests {
                 .contains("rendered silent")
         );
         assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn render_metadata_resolves_defaults_and_distinguishes_equal_length_loops() {
+        let mut project = short_loop();
+        let dir = tempfile::tempdir().unwrap();
+        let render = |project: &Project, name: &str, mut args: Value| {
+            args["output_path"] = json!(dir.path().join(name));
+            let report =
+                bounce_and_analyze_project(project, None, args.as_object().unwrap()).unwrap();
+            report["render"].clone()
+        };
+        let defaults = render(&project, "defaults.wav", json!({"analyze_tracks": false}));
+        let explicit = render(
+            &project,
+            "explicit.wav",
+            json!({
+                "range": "loop", "format": "pcm24", "sample_rate": 48000,
+                "tail_secs": 0.5, "auto_plugin_tail": false,
+            }),
+        );
+        assert_eq!(defaults, explicit);
+        project.transport.loop_region.start_tick = 480;
+        project.transport.loop_region.end_tick = 960;
+        let shifted = render(&project, "shifted.wav", json!({"analyze_tracks": false}));
+        assert_eq!(shifted["frames"], defaults["frames"]);
+        assert_ne!(shifted["start_sample"], defaults["start_sample"]);
+        assert_ne!(shifted["end_tick"], defaults["end_tick"]);
+    }
+
+    #[test]
+    fn silence_requires_a_playback_clip_overlapping_the_half_open_loop() {
+        let mut project = short_loop();
+        project.transport.loop_region.start_tick = 240;
+        let outside = project.tracks[0].id;
+        project.tracks[0].clips.clear();
+        project.add_clip(outside, "Before", 0, 240).unwrap();
+        project
+            .add_audio_clip(outside, "After", "missing.wav", 480, 120)
+            .unwrap();
+        let crossing = project.add_track("Crossing").unwrap();
+        project
+            .add_audio_clip(crossing, "Crosses start", "missing.wav", 120, 121)
+            .unwrap();
+        let inside = project.add_track("Inside").unwrap();
+        project.add_clip(inside, "Inside", 300, 120).unwrap();
+        let muted = project.add_track("Muted clip").unwrap();
+        project.add_clip(muted, "Muted", 300, 120).unwrap();
+        project.track_mut(muted).unwrap().clips[0].muted = true;
+
+        let dir = tempfile::tempdir().unwrap();
+        let args = json!({"output_path": dir.path().join("mix.wav"), "tail_secs": 0.1});
+        let report = bounce_and_analyze_project(&project, None, args.as_object().unwrap()).unwrap();
+        assert_eq!(report["render"]["start_tick"], 240);
+        assert_eq!(report["render"]["end_tick"], 480);
+        assert_eq!(report["render"]["format"], "pcm24");
+        assert_eq!(report["render"]["frames"], report["mix"]["frames"]);
+        for (id, expected) in [
+            (outside, false),
+            (crossing, true),
+            (inside, true),
+            (muted, false),
+        ] {
+            let tr = report["tracks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["track_id"] == id)
+                .unwrap();
+            assert_eq!(tr["has_content"], true);
+            assert_eq!(tr["has_content_in_range"], expected, "{tr}");
+            assert_eq!(tr["silent_warning"], expected, "{tr}");
+        }
+    }
+
+    #[test]
+    fn stem_coverage_counts_only_sources_even_when_capped_or_disabled() {
+        let mut project = short_loop();
+        project.add_group_track("Group").unwrap();
+        project.add_return_track("Return").unwrap();
+        project.add_vca_track("VCA").unwrap();
+        for _ in 0..16 {
+            project.add_track("Source").unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for (enabled, measured, skipped) in [(true, 16, 1), (false, 0, 17)] {
+            let args = json!({
+                "output_path": dir.path().join(format!("{enabled}.wav")),
+                "analyze_tracks": enabled, "tail_secs": 0,
+            });
+            let report =
+                bounce_and_analyze_project(&project, None, args.as_object().unwrap()).unwrap();
+            assert_eq!(
+                report["stem_coverage"],
+                json!({
+                    "enabled": enabled, "limit": 16, "eligible": 17,
+                    "measured": measured, "failed": 0, "skipped": skipped,
+                })
+            );
+            assert_eq!(report["tracks"].as_array().unwrap().len(), measured);
+            assert_eq!(report["stem_failures"], json!([]));
+        }
     }
 
     #[test]
