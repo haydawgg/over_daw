@@ -514,6 +514,8 @@ fn third_party_clap_runs_isolated_by_default_on_linux() {
     assert!(!plugin(BUILTIN_BUNDLE_PATH).default_isolation());
 }
 
+// Editors open only where the helper has an X11 main loop.
+#[cfg(target_os = "linux")]
 #[test]
 fn lv2_editor_opens_in_the_child_and_its_knob_moves_reach_the_dsp() {
     let Some((_dir, bundle)) = lv2_fixture() else {
