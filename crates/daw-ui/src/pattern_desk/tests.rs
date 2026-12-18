@@ -130,16 +130,16 @@ fn play_from_clip_seeks_the_real_engine_and_yields_stereo_audio() {
     let mut engine = crate::edit::tests::attach_engine(&mut app);
     app.desk_listen(&egui::Context::default(), 0.);
     let mut peaks = [0.0_f32; 2];
-    for i in 0..20 {
+    for _ in 0..20 {
         let mut output = [0.; 512];
         engine.render_interleaved_f32(&mut output, 2);
         for s in output.chunks_exact(2) {
-            for channel in 0..2 {
-                assert!(s[channel].is_finite());
-                peaks[channel] = peaks[channel].max(s[channel].abs());
+            for (peak, sample) in peaks.iter_mut().zip(s) {
+                assert!(sample.is_finite());
+                *peak = peak.max(sample.abs());
             }
         }
-        app.drain_engine_queues(i as f64 * 0.005);
+        app.drain_engine_queues(256.0 / 48_000.0);
     }
     assert!(
         peaks.into_iter().all(|p| p > 0.001),

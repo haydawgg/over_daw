@@ -251,8 +251,16 @@ impl DawApp {
                     {
                         self.run_command(CommandId::SampleBrowser, ui.ctx(), self.last_ui_time);
                     }
-                    if bank_toggle && chip(ui,"Channels",self.desk.show_channels,"Show or hide the project channel and clip bank").clicked(){
-                        self.desk.show_channels=!self.desk.show_channels;
+                    if bank_toggle
+                        && chip(
+                            ui,
+                            "Channels",
+                            self.desk.show_channels,
+                            "Show or hide the project channel and clip bank",
+                        )
+                        .clicked()
+                    {
+                        self.desk.show_channels = !self.desk.show_channels;
                     }
                     if !bank_toggle && ui.available_width() > 185. {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

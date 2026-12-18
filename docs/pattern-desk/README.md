@@ -12,5 +12,5 @@ Use **Channels** on narrow windows to expand the project bank. A single source c
 
 ## Verification
 
-- `cargo test -p daw-ui pattern_desk` exercises edit→place→undo→reopen, stale note protection, time signatures and occupied spans, capture guards, the full native window at 1280 and 600 logical points, and keyboard navigation.
-- The PR's **Pattern Desk preview** workflow builds the native desktop and plug-in host and uploads matched Classic / Rack / Playlist frames, a compact high-DPI pair, a Mixer frame and a silent walkthrough of actual widget input. The PNGs and MP4 are review artifacts rather than production assets. No FL Studio artwork, fonts or resources are used.
+- `cargo test -p daw-ui pattern_desk` exercises edit→place→undo→reopen, stale note protection, time signatures and occupied spans, capture guards, the full native window at 1280 and 600 logical points, and keyboard navigation. A virtual engine test seeks to a real phrase and verifies finite non-silent samples on both stereo channels.
+- The PR's **Pattern Desk preview** workflow builds the native desktop and plug-in host and uploads matched Classic / Rack / Playlist frames, a compact high-DPI pair, a Mixer frame and a silent walkthrough of actual widget input. The gallery runs on software graphics and a clocked 48 kHz virtual JACK output, not a physical interface. The PNGs and MP4 are review artifacts rather than production assets. No FL Studio artwork, fonts or resources are used.
