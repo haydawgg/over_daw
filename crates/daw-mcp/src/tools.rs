@@ -87,6 +87,37 @@ impl SyncHints {
     }
 }
 
+/// Where the host's search for installed plug-ins stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginScanStatus {
+    /// Nothing has been scanned this session: only built-ins are known.
+    NotRun,
+    Running,
+    Done,
+}
+
+/// `list_plugins` returns at most this many entries unless asked for more.
+const DEFAULT_PLUGIN_PAGE: usize = 100;
+/// The most entries one `list_plugins` call returns.
+const MAX_PLUGIN_PAGE: usize = 500;
+/// `list_plugin_params` returns at most this many parameters unless asked:
+/// a synth like Surge XT has hundreds.
+const DEFAULT_PARAM_PAGE: usize = 100;
+const MAX_PARAM_PAGE: usize = 2000;
+
+/// `offset` and `limit` from a tool's arguments.
+fn page_args(args: &Map<String, Value>, default_limit: usize, max_limit: usize) -> (usize, usize) {
+    let read = |key: &str| {
+        args.get(key)
+            .and_then(Value::as_u64)
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+    };
+    (
+        read("offset").unwrap_or(0),
+        read("limit").unwrap_or(default_limit).clamp(1, max_limit),
+    )
+}
+
 /// Live transport & telemetry state exposed by the host (GUI or headless test harness).
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct HostRuntimeStatus {
@@ -141,6 +172,16 @@ pub type ProjectMutation<'a> =
 pub trait LiveHostBackend {
     fn project(&self) -> &Project;
     fn discovered_plugins(&self) -> &[DiscoveredClapPlugin];
+    /// Whether installed plug-ins have been scanned. Hosts that are handed
+    /// their plug-in list up front report `Done`.
+    fn plugin_scan_status(&self) -> PluginScanStatus {
+        PluginScanStatus::Done
+    }
+    /// Starts a background scan for installed plug-ins. Returns false when
+    /// the host cannot scan or one is already running.
+    fn start_plugin_scan(&mut self) -> bool {
+        false
+    }
     fn selection(&self) -> (Option<u64>, Option<u64>);
     fn runtime_status(&self) -> HostRuntimeStatus;
     fn list_slot_params(
@@ -724,7 +765,22 @@ fn get_clip_detail(project: &Project, args: &Map<String, Value>) -> Result<Value
     }))
 }
 
-fn list_plugins(host: &impl LiveHostBackend, args: &Map<String, Value>) -> Value {
+fn list_plugins(host: &mut impl LiveHostBackend, args: &Map<String, Value>) -> Value {
+    // An agent's first look at the catalog starts the scan a person would
+    // otherwise have to start from the UI; `rescan` repeats it.
+    let rescan = args.get("rescan").and_then(Value::as_bool).unwrap_or(false);
+    let mut status = host.plugin_scan_status();
+    if (rescan || status == PluginScanStatus::NotRun)
+        && status != PluginScanStatus::Running
+        && host.start_plugin_scan()
+    {
+        status = PluginScanStatus::Running;
+    }
+    let format_filter = args
+        .get("format")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    let (offset, limit) = page_args(args, DEFAULT_PLUGIN_PAGE, MAX_PLUGIN_PAGE);
     let kind_filter = args
         .get("kind")
         .and_then(Value::as_str)
@@ -752,6 +808,18 @@ fn list_plugins(host: &impl LiveHostBackend, args: &Map<String, Value>) -> Value
             }
             _ => true,
         })
+        .filter(|entry| match format_filter.as_deref() {
+            Some(format) if !format.is_empty() && format != "all" => {
+                entry.format.eq_ignore_ascii_case(format)
+            }
+            _ => true,
+        })
+        .collect();
+    let total = catalog.len();
+    let plugins: Vec<_> = catalog
+        .into_iter()
+        .skip(offset)
+        .take(limit)
         .map(|mut entry| {
             if !include_params {
                 entry.params.clear();
@@ -759,10 +827,27 @@ fn list_plugins(host: &impl LiveHostBackend, args: &Map<String, Value>) -> Value
             entry
         })
         .collect();
-    json!({
-        "count": catalog.len(),
-        "plugins": catalog,
-    })
+    let mut out = json!({
+        "count": total,
+        "offset": offset,
+        "returned": plugins.len(),
+        "plugins": plugins,
+        "scan": match status {
+            PluginScanStatus::NotRun => "not_run",
+            PluginScanStatus::Running => "running",
+            PluginScanStatus::Done => "done",
+        },
+    });
+    if offset + limit < total {
+        out["next_offset"] = json!(offset + limit);
+    }
+    if status != PluginScanStatus::Done {
+        out["note"] = json!(
+            "Installed plug-ins are still being scanned; only those found so far are listed. \
+             Call list_plugins again in a few seconds."
+        );
+    }
+    out
 }
 
 fn list_plugin_params(
@@ -770,12 +855,35 @@ fn list_plugin_params(
     args: &Map<String, Value>,
 ) -> Result<Value, String> {
     let (track_id, role) = resolve_target_slot(host.project(), args)?;
-    let params = host.list_slot_params(track_id, role)?;
-    Ok(json!({
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let (offset, limit) = page_args(args, DEFAULT_PARAM_PAGE, MAX_PARAM_PAGE);
+    let matching: Vec<ParamDto> = host
+        .list_slot_params(track_id, role)?
+        .into_iter()
+        .filter(|param| {
+            query
+                .as_deref()
+                .is_none_or(|q| param.name.to_ascii_lowercase().contains(q))
+        })
+        .collect();
+    let total = matching.len();
+    let params: Vec<ParamDto> = matching.into_iter().skip(offset).take(limit).collect();
+    let mut out = json!({
         "track_id": track_id,
         "role": role_label(role),
+        "count": total,
+        "offset": offset,
+        "returned": params.len(),
         "params": params,
-    }))
+    });
+    if offset + limit < total {
+        out["next_offset"] = json!(offset + limit);
+    }
+    Ok(out)
 }
 
 fn set_plugin_params(
@@ -792,20 +900,26 @@ fn set_plugin_params(
     let current_params = host.list_slot_params(track_id, role)?;
     let resolved = resolve_param_updates(&current_params, updates_obj)?;
     host.set_live_params(track_id, role, &resolved)?;
-    let mut after = host.list_slot_params(track_id, role)?;
-    for (target_id, target_val) in &resolved {
-        if let Some(dto) = after.iter_mut().find(|p| p.id == *target_id)
-            && (dto.value - *target_val).abs() > 1e-6
-        {
-            dto.value = *target_val;
-            dto.display = format!("{target_val:.4}");
-        }
-    }
+    // Only the parameters this call changed: echoing a whole synth's table
+    // back after every knob move would cost an agent hundreds of KiB.
+    let after = host.list_slot_params(track_id, role)?;
+    let params: Vec<ParamDto> = resolved
+        .iter()
+        .filter_map(|&(target_id, target_val)| {
+            let mut dto = after.iter().find(|p| p.id == target_id)?.clone();
+            if (dto.value - target_val).abs() > 1e-6 {
+                // The plug-in has not reported the new value back yet.
+                dto.value = target_val;
+                dto.display = format!("{target_val:.4}");
+            }
+            Some(dto)
+        })
+        .collect();
     Ok(json!({
         "track_id": track_id,
         "role": role_label(role),
         "updated": resolved.iter().map(|(id, val)| json!({ "id": id, "value": val })).collect::<Vec<_>>(),
-        "params": after,
+        "params": params,
     }))
 }
 
@@ -2820,6 +2934,8 @@ pub(crate) mod tests {
         pub metronome_enabled: bool,
         pub metronome_gain: f32,
         pub last_sync: SyncHints,
+        pub scan: PluginScanStatus,
+        pub scans_started: usize,
     }
 
     impl Default for TestHost {
@@ -2833,6 +2949,8 @@ pub(crate) mod tests {
                 metronome_enabled: false,
                 metronome_gain: 0.5,
                 last_sync: SyncHints::NONE,
+                scan: PluginScanStatus::Done,
+                scans_started: 0,
             }
         }
     }
@@ -2844,6 +2962,19 @@ pub(crate) mod tests {
 
         fn discovered_plugins(&self) -> &[DiscoveredClapPlugin] {
             &self.discovered
+        }
+
+        fn plugin_scan_status(&self) -> PluginScanStatus {
+            self.scan
+        }
+
+        fn start_plugin_scan(&mut self) -> bool {
+            if self.scan == PluginScanStatus::Running {
+                return false;
+            }
+            self.scan = PluginScanStatus::Running;
+            self.scans_started += 1;
+            true
         }
 
         fn selection(&self) -> (Option<u64>, Option<u64>) {
@@ -3582,5 +3713,127 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(report["mix"]["peak_amplitude"].as_f64().unwrap() > 0.1);
+    }
+
+    fn installed(count: usize) -> Vec<DiscoveredClapPlugin> {
+        (0..count)
+            .map(|i| {
+                let (id, path) = match i % 3 {
+                    0 => (format!("com.example.p{i}"), format!("/clap/p{i}.clap")),
+                    1 => (format!("vst3:{i:032X}"), format!("/vst3/P{i}.vst3")),
+                    _ => (format!("lv2:urn:example:p{i}"), format!("/lv2/p{i}.lv2")),
+                };
+                DiscoveredClapPlugin {
+                    path: PathBuf::from(path),
+                    id,
+                    name: format!("Plug {i}"),
+                    vendor: None,
+                    version: None,
+                    description: None,
+                    features: vec!["audio-effect".to_owned()],
+                    is_instrument: false,
+                    is_effect: true,
+                    has_sidechain: false,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn list_plugins_starts_one_scan_pages_and_filters_by_format() {
+        let mut host = TestHost {
+            discovered: installed(150),
+            scan: PluginScanStatus::NotRun,
+            ..TestHost::default()
+        };
+        let first = call_tool(&mut host, "list_plugins", &json!({})).unwrap();
+        assert_eq!(first["scan"], "running");
+        assert!(first["note"].is_string(), "{first}");
+        assert_eq!(host.scans_started, 1);
+        assert_eq!(first["count"], 162, "12 built-ins and 150 installed");
+        assert_eq!(first["returned"], 100);
+        assert_eq!(first["next_offset"], 100);
+        let entry = &first["plugins"][12];
+        assert_eq!(entry["format"], "CLAP", "{entry}");
+        assert!(entry.get("bundle_path").is_none() && entry.get("vendor").is_none());
+
+        // A running scan is not started again.
+        call_tool(&mut host, "list_plugins", &json!({})).unwrap();
+        assert_eq!(host.scans_started, 1);
+
+        host.scan = PluginScanStatus::Done;
+        let rest = call_tool(&mut host, "list_plugins", &json!({ "offset": 100 })).unwrap();
+        assert_eq!(rest["returned"], 62);
+        assert!(rest.get("next_offset").is_none() && rest.get("note").is_none());
+        assert_eq!(rest["scan"], "done");
+
+        let lv2 = call_tool(&mut host, "list_plugins", &json!({ "format": "lv2" })).unwrap();
+        assert_eq!(lv2["count"], 50);
+        assert!(
+            lv2["plugins"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|p| p["format"] == "LV2")
+        );
+
+        call_tool(&mut host, "list_plugins", &json!({ "rescan": true })).unwrap();
+        assert_eq!(host.scans_started, 2, "rescan starts a new scan");
+    }
+
+    #[test]
+    fn plugin_params_filter_and_page_and_set_echoes_only_what_changed() {
+        let mut host = TestHost::default();
+        call_tool(
+            &mut host,
+            "create_track",
+            &json!({ "name": "Keys", "plugin": "fm-keys" }),
+        )
+        .unwrap();
+        let all = call_tool(&mut host, "list_plugin_params", &json!({ "track": "Keys" })).unwrap();
+        let total = all["count"].as_u64().unwrap();
+        assert!(total > 3, "{all}");
+        let page = call_tool(
+            &mut host,
+            "list_plugin_params",
+            &json!({ "track": "Keys", "limit": 2, "offset": 1 }),
+        )
+        .unwrap();
+        assert_eq!(page["returned"], 2);
+        assert_eq!(page["next_offset"], 3);
+        assert_eq!(page["params"][0]["id"], all["params"][1]["id"]);
+
+        let name = all["params"][0]["name"].as_str().unwrap().to_owned();
+        let found = call_tool(
+            &mut host,
+            "list_plugin_params",
+            &json!({ "track": "Keys", "query": name.to_uppercase() }),
+        )
+        .unwrap();
+        assert!(found["params"].as_array().unwrap().iter().all(|p| {
+            p["name"]
+                .as_str()
+                .unwrap()
+                .to_lowercase()
+                .contains(&name.to_lowercase())
+        }));
+
+        let min = all["params"][0]["min"].as_f64().unwrap();
+        let max = all["params"][0]["max"].as_f64().unwrap();
+        let target = min + (max - min) * 0.5;
+        let set = call_tool(
+            &mut host,
+            "set_plugin_params",
+            &json!({ "track": "Keys", "params": { name.clone(): target } }),
+        )
+        .unwrap();
+        let echoed = set["params"].as_array().unwrap();
+        assert_eq!(echoed.len(), 1, "only the changed parameter: {set}");
+        assert_eq!(echoed[0]["name"], name.as_str());
+        let applied = set["updated"][0]["value"].as_f64().unwrap();
+        assert!(
+            (echoed[0]["value"].as_f64().unwrap() - applied).abs() < 1e-3,
+            "{set}"
+        );
     }
 }

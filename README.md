@@ -82,6 +82,11 @@ token private. The stdio bridge connects to the most recently published window
 on its first live request. Reconnect and inspect the project again after
 switching windows or opening another project.
 
+An agent's first `list_plugins` call scans the installed plug-ins (CLAP, VST3,
+LV2, AU) in the background, as the **Scan** button does; call it again once
+`scan` reads `done`. Large catalogs and parameter lists come back in pages:
+filter by name rather than paging through everything.
+
 Start with **Read-Only Lock** to inspect the arrangement and meters. OverDAW
 remembers the lock across restarts. Unlock to edit, control playback or bounce.
 A batch is one undo step. Updating a drum grid preserves manual MIDI by
