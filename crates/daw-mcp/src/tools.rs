@@ -53,6 +53,8 @@ pub enum PluginScanStatus {
 const DEFAULT_PLUGIN_PAGE: usize = 100;
 /// The most entries one `list_plugins` call returns.
 const MAX_PLUGIN_PAGE: usize = 500;
+/// Maximum actions processed or preloaded for a single Co-Producer batch.
+pub const MAX_BATCH_ACTIONS: usize = 128;
 /// `list_plugin_params` returns at most this many parameters unless asked:
 /// a synth like Surge XT has hundreds.
 const DEFAULT_PARAM_PAGE: usize = 100;
@@ -301,6 +303,15 @@ fn handle_batch(
     if actions.is_empty() {
         return Err("batch `actions` array must not be empty".to_owned());
     }
+    if actions.len() > MAX_BATCH_ACTIONS {
+        return Err(format!(
+            "batch `actions` exceeds the limit of {MAX_BATCH_ACTIONS} actions"
+        ));
+    }
+    let dry_run = match args.get("dry_run") {
+        None => false,
+        Some(value) => value.as_bool().ok_or("batch `dry_run` must be a boolean")?,
+    };
     let mut combined_sync = EditSync::NONE;
     let mut parsed_actions = Vec::with_capacity(actions.len());
     for (idx, item) in actions.iter().enumerate() {
@@ -328,6 +339,30 @@ fn handle_batch(
         if tool == "load_drum_rack_pad" {
             predecode_pad_sample(host, tool_args, &mut decoded_samples)?;
         }
+    }
+    if dry_run {
+        let mut preview = host.project().clone();
+        let mut focus = None;
+        let mut results = Vec::with_capacity(parsed_actions.len());
+        for (tool, tool_args) in &parsed_actions {
+            let res = apply_project_action(
+                &mut preview,
+                tool,
+                tool_args,
+                &discovered,
+                &decoded_samples,
+                &mut focus,
+            )?;
+            results.push(json!({ "tool": tool, "result": res }));
+        }
+        // Match the edit log's commit gate without adding an undo step.
+        preview.edit_budget_error(host.project())?;
+        return Ok(json!({
+            "ok": true,
+            "dry_run": true,
+            "count": results.len(),
+            "results": results,
+        }));
     }
     let label = args
         .get("label")
@@ -367,6 +402,9 @@ fn predecode_pad_sample(
     args: &Map<String, Value>,
     decoded: &mut HashMap<String, Arc<DecodedAudio>>,
 ) -> Result<(), String> {
+    if args.get("clear").and_then(Value::as_bool) == Some(true) {
+        return Ok(());
+    }
     if let Some(raw_path) = args
         .get("sample_path")
         .and_then(Value::as_str)
@@ -2587,10 +2625,16 @@ pub fn search_sample_library(
             if out.len() >= max {
                 break;
             }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
             let path = entry.path();
-            if path.is_dir() {
+            if file_type.is_dir() {
                 walk_dir(&path, depth + 1, max_depth, out, max);
-            } else if path.is_file() && is_audio_path(&path) {
+            } else if file_type.is_file() && is_audio_path(&path) {
                 out.push(path);
             }
         }

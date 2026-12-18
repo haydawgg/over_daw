@@ -928,3 +928,72 @@ fn tool_edits_carry_their_label_into_history() {
         vec!["Co-Producer: set_tempo_meter_loop".to_owned()]
     );
 }
+
+#[test]
+fn batch_preview_validates_dependent_actions_without_committing() {
+    let mut host = TestHost::default();
+    let initial_tracks = host.project.tracks.len();
+    let mut batch = json!({
+        "dry_run": true,
+        "actions": [
+            { "tool": "create_track", "args": { "name": "Preview Rack", "plugin": "drum-rack" } },
+            { "tool": "load_drum_rack_pad", "args": { "track": "Preview Rack", "pad": "kick", "clear": true } }
+        ]
+    });
+
+    let preview = call_tool_with_discovery(&mut host, "batch", &batch).unwrap();
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["count"], 2);
+    assert_eq!(preview["results"][1]["result"]["cleared"], true);
+
+    batch["actions"][1]["args"]["pad"] = json!(999);
+    assert!(call_tool_with_discovery(&mut host, "batch", &batch).is_err());
+
+    batch["dry_run"] = json!("false");
+    let error = call_tool_with_discovery(&mut host, "batch", &batch).unwrap_err();
+    assert!(error.contains("must be a boolean"));
+    assert_eq!(host.project.tracks.len(), initial_tracks);
+    assert_eq!(host.edits.undo_len(), 0);
+    assert_eq!(host.last_sync, EditSync::NONE);
+}
+
+#[test]
+fn batch_rejects_oversized_action_list_without_editing() {
+    let mut host = TestHost::default();
+    let bpm = host.project.transport.bpm;
+    let action = json!({ "tool": "set_tempo_meter_loop", "args": { "bpm": 90.0 } });
+    let batch = json!({ "actions": vec![action; MAX_BATCH_ACTIONS + 1] });
+    let error = call_tool_with_discovery(&mut host, "batch", &batch).unwrap_err();
+    assert!(error.contains("exceeds the limit"));
+    assert_eq!(host.project.transport.bpm, bpm);
+    assert_eq!(host.edits.undo_len(), 0);
+}
+
+#[test]
+fn preview_and_commit_reject_the_same_project_wide_note_budget() {
+    let mut host = TestHost::default();
+    let t = host.project.add_track("Repeating phrase").unwrap();
+    let c = host.project.add_clip(t, "Phrase", 0, 960).unwrap();
+    host.project.set_clip_looped(t, c, true);
+    let iterations = daw_core::MAX_LOOP_ITERATIONS_PER_CLIP;
+    host.project.resize_clip(t, c, 960 * iterations);
+    let remaining =
+        daw_core::MAX_COMPILED_NOTE_EVENTS as u128 - host.project.compiled_note_events();
+    let notes = remaining / (2 * u128::from(iterations));
+    for i in 0..notes {
+        host.project.add_note(t, c, 60, 96, i as u64, 1).unwrap();
+    }
+    assert!(host.project.validate_loop_budgets().is_ok());
+    let before = host.project.clone();
+    let mut batch = json!({"actions": [
+        {"tool":"write_midi_notes","args":{"track":t,"clip_id":c,"notes":[{"pitch":"D4"}]}}
+    ]});
+    let real_error = call_tool_with_discovery(&mut host, "batch", &batch).unwrap_err();
+    assert!(real_error.contains("compiled note events"), "{real_error}");
+    batch["dry_run"] = json!(true);
+    let preview_error = call_tool_with_discovery(&mut host, "batch", &batch).unwrap_err();
+    assert_eq!(real_error, preview_error);
+    assert_eq!(host.project, before);
+    assert_eq!(host.edits.undo_len(), 0);
+    assert_eq!(host.last_sync, EditSync::NONE);
+}

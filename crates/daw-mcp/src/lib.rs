@@ -65,20 +65,47 @@ pub fn generate_session_token() -> std::io::Result<String> {
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
-/// Publishes the live server's port and bearer token atomically.
+const MAX_DISCOVERY_BYTES: u64 = 64 * 1024;
+
+/// Publishes the live server's port and bearer token atomically with
+/// owner-only permissions on Unix.
 pub fn write_discovery_file(path: &Path, info: &DiscoveryInfo) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
     }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(parent)?;
     let json = serde_json::to_string_pretty(info)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    daw_core::file_io::write_atomically(path, json.as_bytes(), true)
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    temp.as_file_mut().write_all(json.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|err| err.error)?;
+    daw_core::file_io::sync_parent_dir(path);
+    Ok(())
 }
 
 /// Reads a published live server discovery file, if present and valid.
 pub fn read_discovery_file(path: &Path) -> std::io::Result<DiscoveryInfo> {
-    let text = std::fs::read_to_string(path)?;
-    serde_json::from_str(&text).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    let bytes = daw_core::file_io::read_limited(path, MAX_DISCOVERY_BYTES, "discovery")?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 /// Removes the discovery file only if it still belongs to `expected_pid` and `expected_token`.
@@ -98,5 +125,36 @@ pub fn remove_discovery_file_if_matches(
         }
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+
+    #[test]
+    fn discovery_replaces_token_and_restricts_unix_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("session");
+        let path = state.join("live.json");
+        let mut info = DiscoveryInfo {
+            pid: 1,
+            port: 9876,
+            token: "first-token".to_owned(),
+            started_epoch_secs: 123,
+        };
+        write_discovery_file(&path, &info).unwrap();
+        assert_eq!(read_discovery_file(&path).unwrap(), info);
+        info.token = "second-token".to_owned();
+        write_discovery_file(&path, &info).unwrap();
+        assert_eq!(read_discovery_file(&path).unwrap(), info);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode(&state) & 0o077, 0);
+            assert_eq!(mode(&path) & 0o777, 0o600);
+        }
     }
 }

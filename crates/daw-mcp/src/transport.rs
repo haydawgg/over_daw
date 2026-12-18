@@ -5,7 +5,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,8 +20,9 @@ use crate::{
 
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HTTP_WORKERS: usize = 16;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(10);
-const DISPATCH_TIMEOUT: Duration = Duration::from_secs(60);
+const DISPATCH_TIMEOUT: Duration = Duration::from_secs(75);
 
 /// Live MCP request forwarded from the HTTP worker to the UI main loop.
 pub struct LiveRpcEnvelope {
@@ -142,6 +143,30 @@ impl Drop for LiveHttpServer {
     }
 }
 
+struct WorkerGuard(Arc<AtomicUsize>);
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_worker(active: &Arc<AtomicUsize>) -> Option<WorkerGuard> {
+    let mut current = active.load(Ordering::Acquire);
+    while current < MAX_HTTP_WORKERS {
+        match active.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(WorkerGuard(Arc::clone(active))),
+            Err(observed) => current = observed,
+        }
+    }
+    None
+}
+
 fn accept_loop(
     listener: TcpListener,
     stop: Arc<AtomicBool>,
@@ -149,24 +174,39 @@ fn accept_loop(
     rpc_tx: mpsc::Sender<LiveRpcEnvelope>,
     wake_ui: Arc<dyn Fn() + Send + Sync>,
 ) {
+    let active_workers = Arc::new(AtomicUsize::new(0));
     while !stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok(_) if stop.load(Ordering::Acquire) => break,
-            Ok((stream, _peer)) => {
+            Ok((mut stream, _peer)) => {
+                let Some(guard) = try_acquire_worker(&active_workers) else {
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+                    let _ = write_http_response(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "application/json",
+                        br#"{"error":"too many concurrent MCP connections"}"#,
+                    );
+                    continue;
+                };
                 let token = token.clone();
                 let rpc_tx = rpc_tx.clone();
                 let wake_ui = Arc::clone(&wake_ui);
                 let stop = Arc::clone(&stop);
-                let _ = thread::spawn(move || {
-                    let _ = handle_http_connection(
-                        stream,
-                        &token,
-                        &rpc_tx,
-                        &*wake_ui,
-                        stop,
-                        DISPATCH_TIMEOUT,
-                    );
-                });
+                let _ = thread::Builder::new()
+                    .name("overdaw-mcp-http".into())
+                    .spawn(move || {
+                        let _guard = guard;
+                        let _ = handle_http_connection(
+                            stream,
+                            &token,
+                            &rpc_tx,
+                            &*wake_ui,
+                            stop,
+                            DISPATCH_TIMEOUT,
+                        );
+                    });
             }
             Err(_) => {
                 thread::sleep(Duration::from_millis(50));
@@ -197,8 +237,14 @@ fn handle_http_connection(
     stream.set_read_timeout(Some(HTTP_IO_TIMEOUT))?;
     stream.set_write_timeout(Some(HTTP_IO_TIMEOUT))?;
     let mut reader = BufReader::new(stream.try_clone()?);
-    let Some(req) = read_http_request(&mut reader)? else {
-        return Ok(());
+    let req = match read_http_request(&mut reader) {
+        Ok(Some(req)) => req,
+        Ok(None) => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+            let body = serde_json::to_vec(&json!({ "error": err.to_string() })).unwrap_or_default();
+            return write_http_response(&mut stream, 400, "Bad Request", "application/json", &body);
+        }
+        Err(err) => return Err(err),
     };
 
     if !is_loopback_host(req.host.as_deref()) {
@@ -219,7 +265,10 @@ fn handle_http_connection(
                 .or_else(|| h.strip_prefix("bearer "))
         })
         .map(str::trim);
-    if server_stopped.load(Ordering::Acquire) || provided_token != Some(expected_token) {
+    if server_stopped.load(Ordering::Acquire)
+        || !provided_token
+            .is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected_token.as_bytes()))
+    {
         return write_http_response(
             &mut stream,
             401,
@@ -360,6 +409,17 @@ fn handle_http_connection(
     }
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let ab = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(ab ^ bb);
+    }
+    diff == 0
+}
+
 fn is_loopback_host(host: Option<&str>) -> bool {
     let Some(host) = host.map(str::trim) else {
         return true;
@@ -383,7 +443,7 @@ fn read_http_request(reader: &mut BufReader<TcpStream>) -> io::Result<Option<Htt
     let path = parts.next().unwrap_or("/").to_owned();
 
     let mut header_bytes = request_line.len();
-    let mut content_length = 0_usize;
+    let mut content_length: Option<usize> = None;
     let mut chunked = false;
     let mut host = None;
     let mut auth = None;
@@ -404,7 +464,19 @@ fn read_http_request(reader: &mut BufReader<TcpStream>) -> io::Result<Option<Htt
             let name = name.trim();
             let val = val.trim();
             if name.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse().unwrap_or(0);
+                let parsed = val.parse::<usize>().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "malformed Content-Length header",
+                    )
+                })?;
+                if content_length.is_some_and(|prev| prev != parsed) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "conflicting Content-Length headers",
+                    ));
+                }
+                content_length = Some(parsed);
             } else if name.eq_ignore_ascii_case("transfer-encoding") {
                 chunked = val.to_ascii_lowercase().contains("chunked");
             } else if name.eq_ignore_ascii_case("host") {
@@ -414,17 +486,24 @@ fn read_http_request(reader: &mut BufReader<TcpStream>) -> io::Result<Option<Htt
             }
         }
     }
+    if chunked && content_length.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "conflicting Transfer-Encoding and Content-Length headers",
+        ));
+    }
     let body = if chunked {
         read_chunked_body(reader)?
     } else {
-        if content_length > MAX_HTTP_BODY_BYTES {
+        let len = content_length.unwrap_or(0);
+        if len > MAX_HTTP_BODY_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "HTTP body too large",
             ));
         }
-        let mut body = vec![0_u8; content_length];
-        if content_length > 0 {
+        let mut body = vec![0_u8; len];
+        if len > 0 {
             reader.read_exact(&mut body)?;
         }
         body
