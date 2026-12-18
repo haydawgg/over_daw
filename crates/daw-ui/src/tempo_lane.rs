@@ -22,6 +22,7 @@ struct TempoEdit {
 }
 
 pub(crate) struct LaneLayout {
+    pub locked: bool,
     pub origin_x: f32,
     pub px_per_tick: f32,
     pub end_tick: u64,
@@ -171,6 +172,12 @@ impl TempoLane {
         }
 
         let mut changed = false;
+        if layout.locked {
+            self.drag = None;
+            self.editor = None;
+            self.menu = None;
+            return false;
+        }
         if response.drag_stopped()
             && let Some(edit) = self.drag.take()
         {

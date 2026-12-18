@@ -372,6 +372,7 @@ impl TimelineView {
 
             if let Some((owner, clip)) = self.menu_clip
                 && owner == track_id
+                && project.tracks[track_idx].accepts_clips()
                 && !frozen
             {
                 let group = self.selection.clone();

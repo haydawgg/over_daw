@@ -80,6 +80,9 @@ impl TimelineView {
             ui.add_space(8.0);
 
             let can_add_track = project.tracks.len() < MAX_TRACKS;
+            let can_add_clip = selected_track_id
+                .and_then(|id| project.track(id))
+                .is_some_and(|track| track.accepts_clips() && !track.is_frozen());
             // Ctrl+T works from any pane; the piano keys ignore Ctrl chords.
             let add_track_shortcut = can_add_track
                 && crate::modal_focus::shortcuts_allowed(ui.ctx())
@@ -128,12 +131,12 @@ impl TimelineView {
                     });
                     ui.separator();
                     if ui
-                        .add_enabled(selected_track_id.is_some(), egui::Button::new("MIDI Clip"))
+                        .add_enabled(can_add_clip, egui::Button::new("MIDI Clip"))
                         .on_hover_text(
                             "Create a MIDI clip at the playhead (or double-click a lane). \
                              At the loop start it fills the loop.",
                         )
-                        .on_disabled_hover_text("Select a track first")
+                        .on_disabled_hover_text("Select an unfrozen instrument or audio track")
                         .clicked()
                     {
                         add_clip_clicked = true;
@@ -160,13 +163,13 @@ impl TimelineView {
                     }
                     if ui
                         .add_enabled(
-                            selected_track_id.is_some(),
+                            can_add_clip,
                             egui::Button::new("Audio File…"),
                         )
                         .on_hover_text(
                             "Import a WAV, FLAC, MP3, or OGG file onto the selected track",
                         )
-                        .on_disabled_hover_text("Select a track first")
+                        .on_disabled_hover_text("Select an unfrozen instrument or audio track")
                         .clicked()
                     {
                         *editor_focus = EditorFocus::Timeline;
@@ -916,6 +919,12 @@ Right-click: set a punch locator or add a marker",
         }
 
         self.take_pill_rects = std::mem::take(&mut self.take_pill_rects_next);
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.height_drag = None;
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.take_menu = None;
+        }
         self.show_take_menu(ui, project, &mut out);
         self.show_clip_rename(ui, project, rename_rect, &mut out);
         theme::pane_focus_frame(ui, pane_top, *editor_focus == EditorFocus::Timeline);

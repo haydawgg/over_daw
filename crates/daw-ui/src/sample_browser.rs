@@ -1060,6 +1060,11 @@ BrowserTab::Templates => {
                     && crate::modal_focus::shortcuts_allowed(ui.ctx())
                     && !theme::slider_has_focus(ui.ctx())
                 {
+                    if crate::key_pressed_once(ui,egui::Key::Enter)
+                        && let Some(path)=self.samples.selected.clone().filter(|p|files.contains(p))
+                    {
+                        self.insert_sample(path,ui_time);
+                    }
                     // Consume every arrow, including repeats and empty lists.
                     // Horizontal arrows must not nudge notes behind the browser.
                     let down = crate::key_pressed_once(ui, egui::Key::ArrowDown);
@@ -1134,7 +1139,7 @@ BrowserTab::Templates => {
                                     self.samples.toggle_favorite(&path);
                                 }
                                 ui.add(
-                                    egui::Button::new(label)
+                                    egui::Button::new(label).truncate()
                                         .selected(is_selected)
                                         .sense(egui::Sense::click_and_drag()),
                                 )

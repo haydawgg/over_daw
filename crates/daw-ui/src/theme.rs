@@ -1008,18 +1008,18 @@ impl Widget for Button {
             let hover = ctx.animate_bool_with_time_and_easing(
                 response.id.with("hover"),
                 response.hovered() && enabled,
-                0.09,
+                crate::motion::duration(ui.ctx(), 0.09),
                 emath_ease_out,
             );
             let press = ctx.animate_bool_with_time(
                 response.id.with("press"),
                 response.is_pointer_button_down_on() && enabled,
-                0.06,
+                crate::motion::duration(ui.ctx(), 0.06),
             );
             let focus = ctx.animate_bool_with_time(
                 response.id.with("focus"),
                 response.has_focus() && enabled,
-                0.10,
+                crate::motion::duration(ui.ctx(), 0.10),
             );
             let look = self.look(enabled, hover, press);
             let radius = self.corners.unwrap_or(CornerRadius::same(if self.pill {
@@ -1225,11 +1225,14 @@ pub fn search_trigger(ui: &mut Ui, placeholder: &str, shortcut: &str, width: f32
         let hover = ctx.animate_bool_with_time_and_easing(
             response.id.with("hover"),
             response.hovered(),
-            0.09,
+            crate::motion::duration(ui.ctx(), 0.09),
             emath_ease_out,
         );
-        let focus =
-            ctx.animate_bool_with_time(response.id.with("focus"), response.has_focus(), 0.10);
+        let focus = ctx.animate_bool_with_time(
+            response.id.with("focus"),
+            response.has_focus(),
+            crate::motion::duration(ui.ctx(), 0.10),
+        );
         let fill = if compact {
             mix(Color32::TRANSPARENT, palette::BG3, hover)
         } else {
@@ -1491,7 +1494,7 @@ pub fn segmented_with_tips<T: PartialEq + Copy>(
         let hover = ui.ctx().animate_bool_with_time(
             response.id.with("hover"),
             response.hovered() && !selected,
-            crate::motion::duration(ui.ctx(), 0.09),
+            crate::motion::duration(ui.ctx(), crate::motion::duration(ui.ctx(), 0.09)),
         );
         if !selected && hover > 0.0 {
             painter.rect_filled(
@@ -1503,7 +1506,7 @@ pub fn segmented_with_tips<T: PartialEq + Copy>(
         let focus = ui.ctx().animate_bool_with_time(
             response.id.with("focus"),
             response.has_focus(),
-            crate::motion::duration(ui.ctx(), 0.10),
+            crate::motion::duration(ui.ctx(), crate::motion::duration(ui.ctx(), 0.10)),
         );
         if focus > 0.0 {
             painter.rect_stroke(
@@ -1616,18 +1619,18 @@ impl Widget for Switch<'_> {
             let anim = ctx.animate_bool_with_time_and_easing(
                 response.id.with("switch"),
                 *self.on,
-                crate::motion::duration(ctx, 0.12),
+                crate::motion::duration(ctx, crate::motion::duration(ui.ctx(), 0.12)),
                 emath_ease_out,
             );
             let hover = ctx.animate_bool_with_time(
                 response.id.with("hover"),
                 enabled && response.hovered(),
-                0.09,
+                crate::motion::duration(ui.ctx(), 0.09),
             );
             let focus = ctx.animate_bool_with_time(
                 response.id.with("focus"),
                 enabled && response.has_focus(),
-                0.10,
+                crate::motion::duration(ui.ctx(), 0.10),
             );
             let track_rect =
                 Rect::from_min_size(pos2(rect.left(), rect.center().y - TRACK.y * 0.5), TRACK);
@@ -1786,18 +1789,18 @@ impl Dropdown {
             let hover = ctx.animate_bool_with_time_and_easing(
                 response.id.with("hover"),
                 response.hovered() && enabled,
-                0.09,
+                crate::motion::duration(ui.ctx(), 0.09),
                 emath_ease_out,
             );
             let press = ctx.animate_bool_with_time(
                 response.id.with("press"),
                 response.is_pointer_button_down_on() && enabled,
-                0.06,
+                crate::motion::duration(ui.ctx(), 0.06),
             );
             let focus = ctx.animate_bool_with_time(
                 response.id.with("focus"),
                 response.has_focus() && enabled,
-                0.10,
+                crate::motion::duration(ui.ctx(), 0.10),
             );
             let look = Button::new("")
                 .kind(Kind::Secondary)
@@ -2048,9 +2051,11 @@ pub fn param_with_reset(
 /// 6 px focus dot left of its title (its workspace well also gets a focus perimeter).
 pub fn editor_heading(ui: &mut Ui, text: &str, active: bool) -> Response {
     let (dot_rect, _) = ui.allocate_exact_size(vec2(6.0, 14.0), Sense::hover());
-    let dot =
-        ui.ctx()
-            .animate_bool_with_time(ui.scope_id().with(("pane_focus_dot", text)), active, 0.12);
+    let dot = ui.ctx().animate_bool_with_time(
+        ui.scope_id().with(("pane_focus_dot", text)),
+        active,
+        crate::motion::duration(ui.ctx(), 0.12),
+    );
     if dot > 0.0 {
         ui.painter()
             .circle_filled(dot_rect.center(), 3.0, role::FOCUS.gamma_multiply(dot));
@@ -2354,7 +2359,20 @@ impl Widget for Slider<'_> {
                 if let Some(reset) = self.reset {
                     *self.value = reset;
                 }
-            } else if (response.dragged() || response.is_pointer_button_down_on())
+            } else if response.is_pointer_button_down_on()
+                && ui.input(|i| i.pointer.primary_down() && i.modifiers.shift)
+            {
+                if response.dragged() {
+                    let delta = response.drag_delta();
+                    let movement = if self.vertical {
+                        -delta.y / travel_y.span().max(1.0)
+                    } else {
+                        delta.x / travel_x.span().max(1.0)
+                    };
+                    *self.value = self.denormalize(self.to_norm(*self.value) + movement / 6.0);
+                }
+            } else if response.is_pointer_button_down_on()
+                && ui.input(|i| i.pointer.primary_down())
                 && let Some(pos) = response.interact_pointer_pos()
             {
                 let t = if self.vertical {
@@ -2418,12 +2436,12 @@ impl Widget for Slider<'_> {
             let hover = ui.ctx().animate_bool_with_time(
                 response.id.with("hover"),
                 enabled && (response.hovered() || response.dragged()),
-                0.09,
+                crate::motion::duration(ui.ctx(), 0.09),
             );
             let focus = ui.ctx().animate_bool_with_time(
                 response.id.with("focus"),
                 enabled && response.has_focus(),
-                0.10,
+                crate::motion::duration(ui.ctx(), 0.10),
             );
             let painter = ui.painter();
             let center = rect.center();
@@ -2576,10 +2594,17 @@ impl Widget for Slider<'_> {
                 let color = self.tint.unwrap_or(self.fill);
                 let live_pos = point_of(live);
                 painter.line_segment(
-                    [
-                        pos2(live_pos.x, rect.top() + 1.0),
-                        pos2(live_pos.x, rect.bottom() - 1.0),
-                    ],
+                    if self.vertical {
+                        [
+                            pos2(rect.left() + 1., live_pos.y),
+                            pos2(rect.right() - 1., live_pos.y),
+                        ]
+                    } else {
+                        [
+                            pos2(live_pos.x, rect.top() + 1.0),
+                            pos2(live_pos.x, rect.bottom() - 1.0),
+                        ]
+                    },
                     Stroke::new(2.0, color),
                 );
                 painter.circle_filled(live_pos, 4.5, color.gamma_multiply(0.32));

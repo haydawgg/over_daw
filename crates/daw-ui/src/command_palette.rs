@@ -217,7 +217,6 @@ impl DawApp {
             ctx.memory_mut(|m| m.stop_text_input());
         }
         let Some(action) = chosen else { return };
-        let track = self.active_track_id();
         match action {
             PaletteAction::Command(id) => self.run_command(id, ctx, time),
             PaletteAction::Recent(path) => {
@@ -246,65 +245,14 @@ impl DawApp {
                 let Some(plugin) = self.clap.discovered.get(index).cloned() else {
                     return;
                 };
-                if self.master_selected() {
-                    if !instrument {
-                        self.insert_master_effect(plugin, time);
-                    }
-                    return;
-                }
-                let Some(track_id) = track else {
-                    self.set_status("Select a track first", true, time);
-                    return;
-                };
-                let config = daw_core::ClapPluginConfig {
-                    isolated: plugin.default_isolation(),
-                    bundle_path: plugin.path.to_string_lossy().into_owned(),
-                    plugin_id: plugin.id.clone(),
-                    plugin_name: plugin.name.clone(),
-                    ..daw_core::ClapPluginConfig::default()
-                };
-                let before = self.project.clone();
-                let mut mounted = false;
-                if let Some(track) = self.project.track_mut(track_id) {
-                    if instrument {
-                        // Instruments mount only on clip-accepting tracks;
-                        // mounting over an existing instrument replaces it
-                        // cleanly (its slot-0 automation lanes go with it).
-                        if track.accepts_clips() {
-                            // A new instance (uid 0): normalizing drops the
-                            // old instrument's lanes, targets and mappings.
-                            track.clap_instrument = Some(config);
-                            mounted = true;
-                        }
-                    } else if !track.is_frozen()
-                        && track.clap_effects.len() < daw_core::MAX_TRACK_EFFECTS
-                    {
-                        track.clap_effects.push(config);
-                        mounted = true;
-                    }
-                }
-                if mounted {
-                    self.project.normalize_plugin_refs();
-                    let track_label = self
-                        .project
-                        .track(track_id)
-                        .map_or_else(String::new, |track| track.name.clone());
-                    self.commit_edit(&before, crate::edit::Sync::PLUGINS);
-                    self.set_status(
-                        format!("Added {} to {track_label}", plugin.name),
-                        false,
-                        time,
-                    );
-                } else {
-                    self.set_status(
-                        format!(
-                            "No free {} slot on the selected track",
-                            if instrument { "instrument" } else { "effect" }
-                        ),
-                        true,
-                        time,
-                    );
-                }
+                self.load_browser_plugin(
+                    &crate::sample_browser::PluginDragPayload {
+                        plugin,
+                        instrument,
+                        preset: None,
+                    },
+                    time,
+                );
             }
         }
     }

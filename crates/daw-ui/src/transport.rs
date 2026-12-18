@@ -62,6 +62,9 @@ fn master_controls<R>(
                     out.gesture_active = true;
                     out.master_volume_written = Some(*master.volume);
                 } else if response.double_clicked() || response.changed() {
+                    if response.double_clicked() {
+                        out.master_volume_written = Some(*master.volume);
+                    }
                     out.discrete_edited = true;
                 }
                 theme::caption(ui, "Master");
@@ -315,6 +318,7 @@ pub enum TransportLearnTarget {
 /// Action and undo-tracking signals returned by [`TransportBar::ui`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TransportOutput {
+    pub play_toggled: bool,
     pub learn_transport: Option<TransportLearnTarget>,
     pub gesture_active: bool,
     pub discrete_edited: bool,
@@ -513,6 +517,7 @@ fn timing_fields(
                     .add_sized(
                         [38.0, 20.0],
                         egui::DragValue::new(start_beat)
+                            .update_while_editing(false)
                             .range(0..=max_beats - 1)
                             .speed(0.2)
                             .custom_formatter(|v, _| format_loop_start(v as u64, meter))
@@ -528,6 +533,7 @@ fn timing_fields(
                     .add_sized(
                         [38.0, 20.0],
                         egui::DragValue::new(end_beat)
+                            .update_while_editing(false)
                             .range(1..=max_beats)
                             .speed(0.2)
                             .custom_formatter(|v, _| format_loop_end(v as u64, meter))
@@ -945,7 +951,7 @@ impl TransportBar {
                 if record.midi_learn_mode {
                     out.learn_transport = Some(TransportLearnTarget::Play);
                 } else {
-                    self.toggle_play(transport, cmd_tx.as_deref_mut());
+                    out.play_toggled = true;
                 }
             }
 
@@ -1404,7 +1410,7 @@ impl TransportBar {
                                 let bpm_resp = ui
                                     .add_sized(
                                         [if short_readout { 54.0 } else { 64.0 }, 20.0],
-                                        egui::DragValue::new(&mut transport.bpm)
+                                        egui::DragValue::new(&mut transport.bpm).update_while_editing(false)
                                             .range(MIN_BPM..=MAX_BPM)
                                             .speed(0.2)
                                             .fixed_decimals(1)
@@ -1789,11 +1795,11 @@ impl TransportBar {
 
         // Playhead needle: only wrap when loop is enabled; clamp past end otherwise.
         let (needle_tick, past_end) = if transport.loop_region.enabled {
-            (self.playhead_tick.min(total_ticks), false)
+            (self.display_tick().min(total_ticks), false)
         } else {
             (
-                self.playhead_tick.min(total_ticks),
-                self.playhead_tick > total_ticks,
+                self.display_tick().min(total_ticks),
+                self.display_tick() > total_ticks,
             )
         };
         let playhead_x = rect.left() + rect.width() * ((needle_tick as f32) / total_f);
