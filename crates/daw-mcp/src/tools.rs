@@ -652,8 +652,37 @@ fn get_clip_detail(project: &Project, args: &Map<String, Value>) -> Result<Value
                 );
             }
         }
+        // Grids show where hits sit on the 16th grid; `timing` lists the
+        // hits the user or agent moved off it, in ticks (negative is early).
+        let mut timing = serde_json::Map::new();
+        for bank in 0..4_u8 {
+            let mut lanes = serde_json::Map::new();
+            for lane in 0..16_u8 {
+                let moved: serde_json::Map<String, Value> = (0..pat.length)
+                    .filter_map(|step| {
+                        let nudge = pat.hit(bank, lane, step)?.nudge;
+                        (nudge != 0).then(|| (step.to_string(), Value::from(nudge)))
+                    })
+                    .collect();
+                if !moved.is_empty() {
+                    lanes.insert(
+                        drum_lane_name(usize::from(lane)).to_owned(),
+                        Value::Object(moved),
+                    );
+                }
+            }
+            if !lanes.is_empty() {
+                timing.insert(
+                    ["A", "B", "C", "D"][usize::from(bank)].to_owned(),
+                    Value::Object(lanes),
+                );
+            }
+        }
         json!({
             "length": pat.length,
+            "ticks_per_step": daw_core::steps::TICKS,
+            "max_nudge_ticks": daw_core::steps::MAX_NUDGE,
+            "timing": timing,
             "solo_variation": pat.solo,
             "chain": pat.chain,
             "seed": pat.seed,
@@ -1460,6 +1489,10 @@ fn action_upsert_drum_pattern(
         .get("clear")
         .and_then(Value::as_bool)
         .unwrap_or(!existed);
+    let reset_timing = args
+        .get("reset_timing")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     if let Some(lanes_obj) = args.get("lanes").and_then(Value::as_object) {
         let bank = args
@@ -1467,7 +1500,14 @@ fn action_upsert_drum_pattern(
             .map(parse_variation_index)
             .transpose()?
             .unwrap_or(pattern.solo);
-        apply_lanes_to_variation(&mut pattern, bank, lanes_obj, default_vel, clear_existing)?;
+        apply_lanes_to_variation(
+            &mut pattern,
+            bank,
+            lanes_obj,
+            default_vel,
+            clear_existing,
+            reset_timing,
+        )?;
     }
     if let Some(vars_obj) = args.get("variations").and_then(Value::as_object) {
         for (var_key, lanes_val) in vars_obj {
@@ -1475,8 +1515,27 @@ fn action_upsert_drum_pattern(
             let lanes_obj = lanes_val.as_object().ok_or_else(|| {
                 format!("variation {var_key:?} must be an object mapping drum lane -> grid/hits")
             })?;
-            apply_lanes_to_variation(&mut pattern, bank, lanes_obj, default_vel, clear_existing)?;
+            apply_lanes_to_variation(
+                &mut pattern,
+                bank,
+                lanes_obj,
+                default_vel,
+                clear_existing,
+                reset_timing,
+            )?;
         }
+    }
+    if let Some(timing) = args.get("timing") {
+        let timing = timing.as_object().ok_or_else(|| {
+            "`timing` must map drum lane -> { step: ticks }, e.g. {\"snare\": {\"4\": 30}}"
+                .to_owned()
+        })?;
+        let bank = args
+            .get("variation")
+            .map(parse_variation_index)
+            .transpose()?
+            .unwrap_or(pattern.solo);
+        apply_timing_to_variation(&mut pattern, bank, timing)?;
     }
     if !pattern.valid() {
         return Err("constructed drum pattern violated pattern validation rules".to_owned());
@@ -1555,13 +1614,24 @@ fn parse_variation_index(val: &Value) -> Result<u8, String> {
     Err("variation must be 0..3 or \"A\"..\"D\"".to_owned())
 }
 
+/// Rewriting a lane keeps the timing the user gave each step that still has
+/// a hit, unless `reset_timing` is set or the step object names its own nudge.
 fn apply_lanes_to_variation(
     pattern: &mut Pattern,
     bank: u8,
     lanes_obj: &Map<String, Value>,
     default_vel: u8,
     clear_existing: bool,
+    reset_timing: bool,
 ) -> Result<(), String> {
+    let prior = pattern.clone();
+    let kept_nudge = |lane: u8, step: u8| {
+        if reset_timing {
+            0
+        } else {
+            prior.hit(bank, lane, step).map_or(0, |hit| hit.nudge)
+        }
+    };
     if clear_existing {
         for lane in 0..16_u8 {
             for step in 0..64_u8 {
@@ -1578,7 +1648,8 @@ fn apply_lanes_to_variation(
         }
         if let Some(grid) = val.as_str() {
             for (step, hit) in parse_step_grid(grid, pattern.length, default_vel)? {
-                pattern.set(bank, lane, step, Some(hit));
+                let nudge = kept_nudge(lane, step);
+                pattern.set(bank, lane, step, Some(Hit { nudge, ..hit }));
             }
         } else if let Some(steps) = val.as_array() {
             for item in steps {
@@ -1595,6 +1666,7 @@ fn apply_lanes_to_variation(
                         s,
                         Some(Hit {
                             velocity: default_vel,
+                            nudge: kept_nudge(lane, s),
                             ..Hit::default()
                         }),
                     );
@@ -1625,6 +1697,10 @@ fn apply_lanes_to_variation(
                         .unwrap_or(1)
                         .clamp(1, 4) as u8;
                     let accent = obj.get("accent").and_then(Value::as_bool).unwrap_or(false);
+                    let nudge = match obj.get("nudge") {
+                        Some(value) => parse_nudge(value, s)?,
+                        None => kept_nudge(lane, s),
+                    };
                     pattern.set(
                         bank,
                         lane,
@@ -1634,7 +1710,7 @@ fn apply_lanes_to_variation(
                             chance,
                             repeats,
                             accent,
-                            nudge: 0,
+                            nudge,
                         }),
                     );
                 } else {
@@ -1645,6 +1721,57 @@ fn apply_lanes_to_variation(
             return Err(format!(
                 "lane {lane_key:?} must be a step string (\"x...x...\") or array of steps"
             ));
+        }
+    }
+    Ok(())
+}
+
+/// Reads a per-hit timing offset in ticks and checks it against the step:
+/// half a step either way, and never before the pattern starts.
+fn parse_nudge(value: &Value, step: u8) -> Result<i16, String> {
+    let range = Pattern::nudge_range(step);
+    value
+        .as_i64()
+        .and_then(|ticks| i16::try_from(ticks).ok())
+        .filter(|ticks| range.contains(ticks))
+        .ok_or_else(|| {
+            format!(
+                "nudge for step {step} must be an integer from {} to {} ticks (negative plays early)",
+                range.start(),
+                range.end()
+            )
+        })
+}
+
+/// Moves existing hits off the grid without restating them: `timing` maps a
+/// lane to `{ "step": ticks }`. A step without a hit is an error.
+fn apply_timing_to_variation(
+    pattern: &mut Pattern,
+    bank: u8,
+    timing: &Map<String, Value>,
+) -> Result<(), String> {
+    for (lane_key, steps) in timing {
+        let lane = resolve_drum_lane(&Value::String(lane_key.clone()))?;
+        let steps = steps.as_object().ok_or_else(|| {
+            format!("timing for {lane_key:?} must map step numbers to ticks, e.g. {{\"4\": 30}}")
+        })?;
+        for (step_key, ticks) in steps {
+            let step = step_key
+                .trim()
+                .parse::<u8>()
+                .ok()
+                .filter(|&step| step < pattern.length)
+                .ok_or_else(|| {
+                    format!(
+                        "timing step {step_key:?} out of range 0..{}",
+                        pattern.length
+                    )
+                })?;
+            let nudge = parse_nudge(ticks, step)?;
+            let hit = pattern.hit(bank, lane, step).ok_or_else(|| {
+                format!("timing for {lane_key:?} step {step}: no hit on that step to move")
+            })?;
+            pattern.set(bank, lane, step, Some(Hit { nudge, ..hit }));
         }
     }
     Ok(())
@@ -2904,6 +3031,124 @@ pub(crate) mod tests {
             host.undo().unwrap();
             assert_eq!(host.project, before);
         }
+    }
+
+    #[test]
+    fn drum_timing_is_reported_edited_and_kept_when_lanes_are_rewritten() {
+        let mut host = TestHost::default();
+        let track = host.project.add_track("Kit").unwrap();
+        let made = call_tool(
+            &mut host,
+            "upsert_drum_pattern",
+            &json!({"track":track, "lanes":{"kick":"x...x...", "snare":"....x.......x..."}}),
+        )
+        .unwrap();
+        let clip = made["clip_id"].as_u64().unwrap();
+        let timing = |host: &mut TestHost| {
+            let detail = call_tool(host, "get_clip_detail", &json!({"track":track})).unwrap();
+            assert_eq!(detail["pattern"]["ticks_per_step"], 240);
+            assert_eq!(detail["pattern"]["max_nudge_ticks"], 120);
+            detail["pattern"]["timing"].clone()
+        };
+        assert_eq!(timing(&mut host), json!({}));
+
+        // Lay the backbeat back without restating the snare.
+        call_tool(
+            &mut host,
+            "upsert_drum_pattern",
+            &json!({"track":track, "timing":{"snare":{"4":20, "12":20}}}),
+        )
+        .unwrap();
+        assert_eq!(timing(&mut host), json!({"A":{"snare":{"4":20, "12":20}}}));
+        let starts = |host: &TestHost| {
+            let mut starts: Vec<u64> = host
+                .project
+                .clip(track, clip)
+                .unwrap()
+                .notes
+                .iter()
+                .map(|n| n.start_tick)
+                .collect();
+            starts.sort_unstable();
+            starts
+        };
+        assert_eq!(starts(&host), [0, 960, 980, 2900]);
+
+        // A hand-made push on the kick survives the agent rewriting that lane.
+        let mut pattern = host
+            .project
+            .clip(track, clip)
+            .unwrap()
+            .pattern
+            .as_deref()
+            .cloned()
+            .unwrap();
+        let hit = pattern.hit(0, 0, 4).unwrap();
+        pattern.set(0, 0, 4, Some(Hit { nudge: -30, ..hit }));
+        assert!(host.project.update_pattern(track, clip, pattern));
+        call_tool(
+            &mut host,
+            "upsert_drum_pattern",
+            &json!({"track":track, "lanes":{"kick":"x...x...x...x..."}}),
+        )
+        .unwrap();
+        assert_eq!(
+            timing(&mut host),
+            json!({"A":{"kick":{"4":-30}, "snare":{"4":20, "12":20}}})
+        );
+
+        // Step objects set or clear timing explicitly.
+        call_tool(
+            &mut host,
+            "upsert_drum_pattern",
+            &json!({"track":track, "lanes":{"kick":[
+                {"step":0, "nudge":15}, {"step":4, "nudge":0}, {"step":8}
+            ]}}),
+        )
+        .unwrap();
+        assert_eq!(
+            timing(&mut host),
+            json!({"A":{"kick":{"0":15}, "snare":{"4":20, "12":20}}})
+        );
+
+        // Out-of-range or misplaced timing changes nothing.
+        let before = host.project.clone();
+        let depth = host.history.undo_len();
+        for (args, expect) in [
+            (
+                json!({"lanes":{"kick":[{"step":0, "nudge":-1}]}}),
+                "from 0 to 120",
+            ),
+            (
+                json!({"lanes":{"kick":[{"step":4, "nudge":121}]}}),
+                "from -120 to 120",
+            ),
+            (
+                json!({"lanes":{"kick":[{"step":4, "nudge":2.5}]}}),
+                "integer",
+            ),
+            (json!({"timing":{"snare":{"5":10}}}), "no hit"),
+            (json!({"timing":{"snare":{"16":10}}}), "out of range"),
+            (json!({"timing":{"snare":10}}), "must map"),
+        ] {
+            let mut args = args;
+            args["track"] = json!(track);
+            let err = call_tool(&mut host, "upsert_drum_pattern", &args).unwrap_err();
+            assert!(err.contains(expect), "{err}");
+            assert_eq!(host.project, before);
+            assert_eq!(host.history.undo_len(), depth);
+        }
+
+        // reset_timing puts the rewritten lane back on the grid only.
+        call_tool(
+            &mut host,
+            "upsert_drum_pattern",
+            &json!({"track":track, "reset_timing":true, "lanes":{"kick":"x...x..."}}),
+        )
+        .unwrap();
+        assert_eq!(timing(&mut host), json!({"A":{"snare":{"4":20, "12":20}}}));
+        host.undo().unwrap();
+        assert_eq!(host.project, before);
     }
 
     #[test]
