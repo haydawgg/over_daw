@@ -92,13 +92,17 @@ impl TimelineView {
                 .iter()
                 .position(|l| pos.y < l.1.bottom())
                 .unwrap_or(lanes.len() - 1);
-            let tracks = match anchor {
+            let dragged: Vec<u64> = match anchor {
                 Some(anchor) => {
                     let (lo, hi) = (anchor.min(current), anchor.max(current));
                     lanes[lo..=hi].iter().map(|l| l.0).collect()
                 }
                 None => vec![drag.anchor_track],
             };
+            // Linked takes move together: the range covers every track in
+            // an Edit group it touches, so the overlay shows exactly what
+            // Delete, Cut and Copy will act on.
+            let tracks = with_edit_groups(project, &dragged);
             self.range = Some(TimeRange {
                 start: drag.anchor_tick.min(tick),
                 end: drag.anchor_tick.max(tick),
@@ -194,8 +198,7 @@ impl TimelineView {
             out.status = Some("Copied the range".to_owned());
             return Some(());
         }
-        let tracks = with_edit_groups(project, &range.tracks);
-        if project.clear_range(&tracks, range.start, range.end) {
+        if project.clear_range(&range.tracks, range.start, range.end) {
             out.sequence_dirty = true;
             out.audio_clips_dirty = true;
             out.discrete_edited = true;
@@ -217,8 +220,8 @@ impl TimelineView {
 }
 
 /// The range tracks plus every track that shares an Edit group with one of
-/// them, so linked takes stay aligned (as clip edits do).
-fn with_edit_groups(project: &Project, tracks: &[u64]) -> Vec<u64> {
+/// them, in arrangement order, so linked takes stay aligned (as clip edits do).
+pub(super) fn with_edit_groups(project: &Project, tracks: &[u64]) -> Vec<u64> {
     let groups: Vec<u8> = tracks
         .iter()
         .filter_map(|id| project.track(*id))
@@ -256,8 +259,8 @@ pub(super) fn range_clipboard(project: &Project, range: &TimeRange) -> Option<Cl
         .min()?;
     if let ClipboardItem::Clips(clips) = &mut item {
         for clip in clips {
-            clip.track_offset += top_piece - top_range;
-            clip.start_offset += first_piece - range.start;
+            clip.track_offset += top_piece.saturating_sub(top_range);
+            clip.start_offset += first_piece.saturating_sub(range.start);
         }
     }
     Some(item)
