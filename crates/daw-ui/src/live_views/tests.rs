@@ -82,7 +82,11 @@ fn native_field_changes_rendered_stereo_balance_and_gain() {
 #[test]
 fn native_desk_stopped_pick_seeks_without_playing_or_editing_project() {
     let mut app = DawApp::new();
-    app.project = crate::demo::Starter::Song.project();
+    app.project = daw_core::Project::from_json(include_str!(
+        "../../../../docs/live-views/glass-transit.overdaw.json"
+    ))
+    .expect("native review song");
+    assert_eq!(app.project.transport.bpm, 112.);
     app.project.transport.loop_region.enabled = false;
     let mut engine = attach_engine(&mut app);
     let section = app.project.sections()[1].clone();

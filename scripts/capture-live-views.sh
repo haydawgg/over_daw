@@ -12,6 +12,11 @@ pulseaudio --start --exit-idle-time=-1 --log-target=file:"$profile/pulse.log"
 pactl load-module module-null-sink sink_name=OverDAWPreview rate=48000 channels=2
 pactl set-default-sink OverDAWPreview
 printf 'pcm.!default { type pulse }\nctl.!default { type pulse }\n' > "$profile/alsa.conf"
+# Framebuffer readback contends for CPU on shared software runners. Give the
+# isolated review device headroom; never change a user's audio preferences.
+mkdir -p "$XDG_DATA_HOME/OverDAW"
+printf '{"output_sample_rate":48000,"output_buffer_size":4096}\n' > "$XDG_DATA_HOME/OverDAW/settings.json"
+export PULSE_LATENCY_MSEC=120
 export ALSA_CONFIG_PATH="$profile/alsa.conf" LIBGL_ALWAYS_SOFTWARE=1 WGPU_BACKEND=vulkan LP_NUM_THREADS=2
 export OVERDAW_CAPTURE_PROJECT="$(realpath docs/live-views/glass-transit.overdaw.json)"
 for spec in '01-arrangement live-baseline 1100x760 1' '02-sound-field sound-field 1100x760 1' '03-cue-desk cue-desk 1100x760 1' '04-compact-field sound-field 960x630 1.6' '05-compact-desk cue-desk 960x630 1.6'; do
