@@ -36,7 +36,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y libasound2-dev libudev-dev libxkbcommon-dev libxkbcommon-x11-dev libjack-jackd2-dev libpipewire-0.3-dev libspa-0.2-dev xvfb xauth imagemagick mesa-vulkan-drivers ffmpeg python3-pil pulseaudio pulseaudio-utils libasound2-plugins
+          sudo apt-get install -y libasound2-dev libudev-dev libxkbcommon-dev libxkbcommon-x11-dev libjack-jackd2-dev libpipewire-0.3-dev libspa-0.2-dev liblilv-dev xvfb xauth imagemagick mesa-vulkan-drivers ffmpeg python3-pil pulseaudio pulseaudio-utils libasound2-plugins
       - name: Build matching desktop and plug-in host
         run: cargo build --locked -p daw-ui --bin daw-ui -p daw-engine --bin overdaw-plugin-host
       - name: Capture working windows
