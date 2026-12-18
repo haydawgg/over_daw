@@ -85,21 +85,12 @@ impl LiveHostBackend for TestHost {
             .ok_or_else(|| "only built-ins inspectable in headless test host".to_owned())
     }
 
-    fn set_live_params(
-        &mut self,
-        track_id: u64,
-        role: ClapPluginRole,
-        updates: &[(u32, f64)],
-    ) -> Result<(), String> {
+    fn set_live_params(&mut self, edit: &PluginParamEdit) -> Result<(), String> {
         self.mutate_project(
-            EditSync::CLAP,
+            EditSync::PLUGINS,
             "Co-Producer: set_plugin_params",
             Box::new(move |project, _focus| {
-                let cfg = project_slot_mut(project, track_id, role)
-                    .ok_or_else(|| "no plug-in mounted in that slot".to_owned())?;
-                let blob = update_builtin_state_blob(&cfg.plugin_id, &cfg.state_blob, updates)
-                    .ok_or_else(|| "unsupported plug-in".to_owned())?;
-                cfg.state_blob = blob.into();
+                edit.apply_to_project(project)?;
                 Ok(Value::Null)
             }),
         )?;
@@ -996,4 +987,170 @@ fn preview_and_commit_reject_the_same_project_wide_note_budget() {
     assert_eq!(host.project, before);
     assert_eq!(host.edits.undo_len(), 0);
     assert_eq!(host.last_sync, EditSync::NONE);
+}
+
+fn automated_compressors() -> TestHost {
+    use daw_core::{AutomationLane, ParamLane};
+    let mut host = TestHost::default();
+    let cfg = resolve_plugin_config("compressor", &[], Some(false)).unwrap();
+    let params = inspect_builtin_params(&cfg.plugin_id, &cfg.state_blob).unwrap();
+    let lane = |slot, id| {
+        let spec = params.iter().find(|p| p.id == id).unwrap();
+        let mut lane = AutomationLane {
+            enabled: true,
+            ..Default::default()
+        };
+        lane.insert_point(0, 0.5);
+        lane.insert_point(480, 0.25);
+        ParamLane {
+            slot,
+            plugin_uid: 0,
+            param_id: id,
+            name: spec.name.clone(),
+            min: spec.min,
+            max: spec.max,
+            stepped: spec.stepped,
+            lane,
+        }
+    };
+    let lanes = vec![lane(1, 5), lane(2, 5), lane(2, 0), lane(2, 1)];
+    let track = &mut host.project.tracks[0];
+    track.clap_effects = vec![cfg.clone(), cfg.clone()];
+    track.param_automation = lanes.clone();
+    host.project.master_effects = vec![cfg.clone(), cfg];
+    host.project.master_param_automation = lanes;
+    host.project.normalize_derived_state();
+    host
+}
+
+#[test]
+fn active_automation_blocks_direct_batch_and_preview_without_partial_edits() {
+    let mut host = automated_compressors();
+    let before = host.project.clone();
+    for track in ["Lead Synth", "master"] {
+        let args = json!({"track":track, "slot":"effect:1", "params":{"Attack":3, "Makeup":8}});
+        let mut batch = json!({"actions":[
+            {"tool":"set_track_mix", "args":{"track":"Lead Synth", "volume":0.3}},
+            {"tool":"set_plugin_params", "args":args}
+        ]});
+        let error = call_tool(&mut host, "set_plugin_params", &args).unwrap_err();
+        for detail in [
+            "effect:1",
+            "Makeup",
+            "active automation",
+            "disable_automation",
+        ] {
+            assert!(error.contains(detail), "{error}");
+        }
+        for dry_run in [true, false] {
+            batch["dry_run"] = json!(dry_run);
+            let error = call_tool(&mut host, "batch", &batch).unwrap_err();
+            assert!(error.contains("active automation"), "{error}");
+        }
+        assert_eq!(host.project, before);
+        assert_eq!(host.edits.undo_len(), 0);
+    }
+}
+
+#[test]
+fn opt_in_is_slot_specific_reported_and_undoable_on_tracks_and_master() {
+    for track in ["Lead Synth", "master"] {
+        let mut host = automated_compressors();
+        let before = host.project.clone();
+        let args = json!({"track":track, "slot":"effect:1", "params":{"5":8, "Threshold":-23},
+            "disable_automation":true});
+        let direct = call_tool(&mut host, "set_plugin_params", &args).unwrap();
+        assert_eq!(direct["disabled_automation"], json!([5, 0]));
+        let edited = host.project.clone();
+        let mut expected = before.clone();
+        let (lanes, effects) = if track == "master" {
+            (
+                &mut expected.master_param_automation,
+                &mut expected.master_effects,
+            )
+        } else {
+            let track = expected.track_mut(before.tracks[0].id).unwrap();
+            (&mut track.param_automation, &mut track.clap_effects)
+        };
+        lanes[1].lane.enabled = false;
+        lanes[2].lane.enabled = false;
+        let cfg = &mut effects[1];
+        cfg.state_blob =
+            update_builtin_state_blob(&cfg.plugin_id, &cfg.state_blob, &[(5, 8.), (0, -23.)])
+                .unwrap()
+                .into();
+        assert_eq!(edited, expected);
+        assert_eq!(host.edits.undo_len(), 1);
+        call_tool(&mut host, "undo", &json!({})).unwrap();
+        assert_eq!(host.project, before);
+
+        let mut batch =
+            json!({"dry_run":true,"actions":[{"tool":"set_plugin_params","args":args}]});
+        let preview = call_tool(&mut host, "batch", &batch).unwrap();
+        assert_eq!(
+            preview["results"][0]["result"]["disabled_automation"],
+            direct["disabled_automation"]
+        );
+        assert_eq!(host.project, before);
+        assert_eq!(host.edits.undo_len(), 0);
+        assert_eq!(host.edits.redo_len(), 1);
+        batch["dry_run"] = json!(false);
+        if let Some(id) = preview.get("preview_id") {
+            batch["preview_id"] = id.clone();
+        }
+        let applied = call_tool(&mut host, "batch", &batch).unwrap();
+        assert_eq!(applied["results"], preview["results"]);
+        assert_eq!(host.project, edited);
+        assert_eq!(host.edits.undo_len(), 1);
+        call_tool(&mut host, "undo", &json!({})).unwrap();
+        assert_eq!(host.project, before);
+    }
+}
+
+#[test]
+fn inactive_or_empty_lanes_do_not_block_or_change_and_opt_in_must_be_boolean() {
+    let mut host = automated_compressors();
+    let lanes = &mut host.project.master_param_automation;
+    lanes[1].lane.enabled = false;
+    lanes[2].lane.points.clear();
+    let before = lanes.clone();
+    let mut args = json!({"track":"master","slot":"effect:1","params":{"Makeup":4,"Threshold":-16},
+        "disable_automation":"true"});
+    let err = call_tool(&mut host, "set_plugin_params", &args).unwrap_err();
+    assert!(err.contains("boolean"), "{err}");
+    assert_eq!(host.edits.undo_len(), 0);
+    args["disable_automation"] = json!(false);
+    let result = call_tool(&mut host, "set_plugin_params", &args).unwrap();
+    assert_eq!(result["disabled_automation"], json!([]));
+    assert_eq!(host.project.master_param_automation, before);
+}
+
+#[test]
+fn instrument_opt_in_leaves_same_param_id_on_inserts_active() {
+    let mut host = automated_compressors();
+    let track = &mut host.project.tracks[0];
+    track.clap_instrument = Some(resolve_plugin_config("drums", &[], Some(true)).unwrap());
+    let mut lane = track.param_automation[0].clone();
+    lane.slot = 0;
+    lane.plugin_uid = 0;
+    lane.name = "Tom Tune".into();
+    lane.min = 0.5;
+    lane.max = 2.;
+    track.param_automation.push(lane);
+    host.project.normalize_derived_state();
+    let before = host.project.clone();
+    let mut args = json!({"track":"Lead Synth","params":{"Tom Tune":1.2}});
+    let err = call_tool(&mut host, "set_plugin_params", &args).unwrap_err();
+    assert!(
+        err.contains("instrument") && err.contains("Tom Tune"),
+        "{err}"
+    );
+    args["disable_automation"] = json!(true);
+    let result = call_tool(&mut host, "set_plugin_params", &args).unwrap();
+    assert_eq!(result["disabled_automation"], json!([5]));
+    let lanes = &host.project.tracks[0].param_automation;
+    assert!(lanes[0].lane.is_active());
+    assert!(!lanes.last().unwrap().lane.enabled);
+    call_tool(&mut host, "undo", &json!({})).unwrap();
+    assert_eq!(host.project, before);
 }

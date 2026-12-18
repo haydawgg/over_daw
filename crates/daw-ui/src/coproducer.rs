@@ -14,13 +14,15 @@ use crate::plugin_worker::{self, McpBounce};
 use daw_core::{DecodedAudio, MASTER_BUS_ID, Project};
 use daw_engine::DiscoveredClapPlugin;
 use daw_engine::clap_host::{ClapPluginRole, ClapTrackCommand};
+#[cfg(test)]
+mod automation_tests;
 mod samples;
 use daw_mcp::default_discovery_path;
-use daw_mcp::plugins::{ParamDto, inspect_builtin_params, update_builtin_state_blob};
+use daw_mcp::plugins::{ParamDto, inspect_builtin_params};
 use daw_mcp::protocol::{handle_request, tool_call_response};
 use daw_mcp::tools::{
-    EditSync, HostRuntimeStatus, LiveHostBackend, PluginScanStatus, ProjectMutation, TrackPeakDto,
-    TransportCommand, search_sample_library,
+    EditSync, HostRuntimeStatus, LiveHostBackend, PluginParamEdit, PluginScanStatus,
+    ProjectMutation, TrackPeakDto, TransportCommand, search_sample_library,
 };
 use daw_mcp::transport::{LiveHttpServer, LiveRpcEnvelope};
 use eframe::egui;
@@ -544,44 +546,15 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
         })
     }
 
-    fn set_live_params(
-        &mut self,
-        track_id: u64,
-        role: ClapPluginRole,
-        updates: &[(u32, f64)],
-    ) -> Result<(), String> {
+    fn set_live_params(&mut self, edit: &PluginParamEdit) -> Result<(), String> {
+        let (track_id, role, updates) = (edit.track_id, edit.role, &edit.updates);
         self.app.coproducer_mutation_guard()?;
         self.app.snapshot_clap_states_into_project();
         let before = self.app.project.clone();
 
         let is_mounted = self.app.clap.mounted.contains_key(&(track_id, role));
-        let mut sync = edit::Sync::NONE;
-        let auto_slot = match role {
-            ClapPluginRole::Instrument => 0_u8,
-            ClapPluginRole::Effect(idx) => idx.saturating_add(1),
-        };
-        let mut switched_off = false;
-        for (param_id, _) in updates {
-            switched_off |=
-                switch_param_lane_off(&mut self.app.project, track_id, auto_slot, *param_id);
-        }
-        if switched_off {
-            sync |= edit::Sync::SEQUENCE;
-        }
-
-        let cfg = slot_cfg_mut(&mut self.app.project, track_id, role)
-            .ok_or_else(|| "no plug-in mounted in that slot".to_owned())?;
-        let is_builtin_updated = if let Some(new_blob) =
-            update_builtin_state_blob(&cfg.plugin_id, &cfg.state_blob, updates)
-        {
-            cfg.state_blob = new_blob.into();
-            // Trigger `sync_clap_plugins` so any mounted built-in loads `new_blob` in-place
-            // and updates `rec.config.state_blob` (keeping future state snapshots in sync).
-            sync |= edit::Sync::CLAP;
-            true
-        } else {
-            false
-        };
+        let mut sync = edit.apply_to_project(&mut self.app.project)?;
+        let is_builtin_updated = sync.contains(edit::Sync::CLAP);
         if !is_mounted {
             sync |= edit::Sync::CLAP;
         }
@@ -803,46 +776,6 @@ fn slot_cfg(
         ClapPluginRole::Instrument => track.clap_instrument.as_ref(),
         ClapPluginRole::Effect(idx) => track.clap_effects.get(usize::from(idx)),
     }
-}
-
-fn slot_cfg_mut(
-    project: &mut Project,
-    track_id: u64,
-    role: ClapPluginRole,
-) -> Option<&mut daw_core::ClapPluginConfig> {
-    if track_id == MASTER_BUS_ID {
-        return match role {
-            ClapPluginRole::Effect(idx) => project.master_effects.get_mut(usize::from(idx)),
-            ClapPluginRole::Instrument => None,
-        };
-    }
-    let track = project.track_mut(track_id)?;
-    match role {
-        ClapPluginRole::Instrument => track.clap_instrument.as_mut(),
-        ClapPluginRole::Effect(idx) => track.clap_effects.get_mut(usize::from(idx)),
-    }
-}
-
-fn switch_param_lane_off(project: &mut Project, track_id: u64, slot: u8, param_id: u32) -> bool {
-    let lane = if track_id == MASTER_BUS_ID {
-        project
-            .master_param_automation
-            .iter_mut()
-            .find(|l| l.slot == slot && l.param_id == param_id)
-    } else {
-        project.track_mut(track_id).and_then(|t| {
-            t.param_automation
-                .iter_mut()
-                .find(|l| l.slot == slot && l.param_id == param_id)
-        })
-    };
-    if let Some(lane) = lane
-        && lane.lane.is_active()
-    {
-        lane.lane.enabled = false;
-        return true;
-    }
-    false
 }
 
 #[cfg(test)]

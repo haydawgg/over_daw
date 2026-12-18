@@ -94,6 +94,15 @@ A batch is one undo step. Updating a drum grid preserves manual MIDI by
 default. Explicitly passing `replace_modified_midi: true` discards that clip's
 manual edits, controllers and takes.
 
+`set_plugin_params` rejects the whole edit if any target has an enabled
+automation lane with points. This applies to track and master plug-ins,
+including built-ins in a batch. To use manual values, pass
+`"disable_automation": true` in the action's arguments. Only the targeted
+active lanes switch off, and their points are kept. The result lists their
+parameter IDs in `disabled_automation` (empty when none change). Preview a
+batch with `"dry_run": true` to see this list in each action's `result`
+before applying it. Undo restores the values and lanes together.
+
 Bounces use a separate worker. Supply a new `.wav` path or keep the unique
 temporary file returned in `wav_path`. Existing files cannot be replaced.
 Check `stem_failures` for tracks that could not be measured. If a request
