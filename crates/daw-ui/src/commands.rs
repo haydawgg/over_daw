@@ -102,8 +102,8 @@ commands! {
     ChooseReference, General, "Choose Reference Audio…";
     ToggleReference, General, "Switch A/B Reference Monitoring";
     ClearReference, General, "Clear Reference Audio";
-    SoundField, General, "Sound Field";
-    CueDesk, General, "Cue Desk";
+    SoundField, General, "Mixer: Sound Field";
+    CueDesk, General, "Sections: Cue Desk";
     Reliability, General, "Session Reliability";
     InputSettings, General, "Audio Input Settings";
     SetTempo, General, "Set Tempo";

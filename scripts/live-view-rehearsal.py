@@ -36,10 +36,11 @@ frames += [frame(to)]*16
 save("sound-field", frames)
 
 desk = Image.open(gallery/"03-cue-desk.png").convert("RGB")
-l,t,_,_ = span(pixels(desk, (37,29,31)))
-play=(l+24,t-25)
-# Stage Climb, press the same native Play button a musician uses, then queue Rush.
-frames = [frame(play)]*10 + [frame(play,key="2")] + [frame(play)]*10
-frames += [frame(play,left=True)]*2 + [frame(play)]*8
-frames += [frame(play,key="4")] + [frame(play)]*80
+l,t,r,b = span(pixels(desk, (37,29,31)))
+# The pointer rests on the docked Cue Desk, where 1-9 pick sections. Stage
+# Climb, start the one main transport with Space, then queue Rush.
+over=((l+r)//2,(t+b)//2)
+frames = [frame(over)]*10 + [frame(over,key="2")] + [frame(over)]*10
+frames += [frame(over,key="Space")] + [frame(over)]*9
+frames += [frame(over,key="4")] + [frame(over)]*80
 save("cue-desk",frames)

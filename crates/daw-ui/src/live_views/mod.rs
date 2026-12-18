@@ -1,27 +1,35 @@
-//! Performance views on the open document. Only presentation, a selected source
-//! and transient cue IDs live here; the project owns the actual mix and score.
+//! Sound Field and Cue Desk, placed where people already work: Sound Field is
+//! the Mixer's "Field" mode beside the precise faders, and Cue Desk docks
+//! beside the arrangement's Sections lane. Both use the one transport and the
+//! one Undo history. Only presentation, a selected source and transient cue
+//! IDs live here; the project owns the actual mix and song form.
 mod desk;
 mod field;
 #[cfg(test)]
 mod tests;
-use crate::{Command, CommandId, DawApp, FrameEdits, modal_focus::Modal, theme};
+use crate::{BottomTab, Command, DawApp, EditorFocus, FrameEdits, theme};
 use eframe::egui;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum View {
+    /// The Mixer in Field mode.
     Field,
+    /// The Cue panel beside the arrangement.
     Desk,
 }
 
 #[derive(Default)]
 pub(super) struct LiveViews {
-    pub(super) view: Option<View>,
-    pub(super) source: Option<u64>,
     score: desk::ScoreDial,
     serial: u64,
     pending: Option<Cue>,
     holding: bool,
     notice: String,
+    /// Whether the Cue panel was open last frame, to clear cues on close.
+    cue_was_open: bool,
+    /// The pointer is over the Cue panel, so 1–9 pick sections there and
+    /// never reach the arrangement or the editors.
+    cue_keys: bool,
 }
 
 struct Cue {
@@ -34,23 +42,25 @@ struct Cue {
 use theme::palette::{CUE_ACCENT as DESK, FIELD_ACCENT as FIELD, TEXT_MUTED as MUTED};
 
 fn eyebrow(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
-    ui.label(egui::RichText::new(text).monospace().size(12.).color(color));
+    ui.label(egui::RichText::new(text).monospace().size(11.).color(color));
 }
 
 impl DawApp {
+    /// Shows Sound Field (the Mixer's Field mode) or the Cue panel.
     pub(super) fn open_live_view(&mut self, view: View) {
-        if self.live_views.view != Some(view) {
-            self.clear_live_cues();
-        }
-        self.live_views.view = Some(view);
-        if self
-            .live_views
-            .source
-            .is_none_or(|id| self.project.track(id).is_none())
-        {
-            self.live_views.source = self
-                .active_track_id()
-                .or_else(|| self.project.tracks.first().map(|t| t.id));
+        match view {
+            View::Field => {
+                self.bottom_tab = BottomTab::Mixer;
+                self.focus.editor = EditorFocus::Mixer;
+                self.mixer.field_mode = true;
+                if self
+                    .selected_track_id
+                    .is_none_or(|id| self.project.track(id).is_none())
+                {
+                    self.selected_track_id = self.project.tracks.first().map(|t| t.id);
+                }
+            }
+            View::Desk => self.timeline.cue_panel_open = true,
         }
     }
 
@@ -64,93 +74,46 @@ impl DawApp {
         self.live_views.notice.clear();
     }
 
-    pub(super) fn close_live_view(&mut self) {
+    /// A new or reopened project: no cue, hold or source carries over.
+    pub(super) fn reset_live_views(&mut self) {
         self.clear_live_cues();
-        self.live_views.view = None;
         self.live_views.score = Default::default();
     }
 
-    pub(super) fn draw_live_views(
+    /// Closing the Cue panel cancels its pending cue and hold, so nothing
+    /// launches from a panel that is no longer on screen.
+    pub(super) fn sync_cue_panel(&mut self) {
+        let open = self.timeline.cue_panel_open;
+        if self.live_views.cue_was_open && !open {
+            self.clear_live_cues();
+        }
+        self.live_views.cue_was_open = open;
+    }
+
+    /// The Cue Desk bar docked above the arrangement and its Sections lane.
+    pub(super) fn draw_cue_panel(&mut self, ui: &mut egui::Ui) {
+        self.live_views.cue_keys = ui.rect_contains_pointer(ui.max_rect());
+        egui::Frame::new()
+            .fill(theme::palette::BG1)
+            .stroke(egui::Stroke::new(1.0, theme::palette::STRIP_BORDER))
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                self.cue_desk(ui);
+            });
+    }
+
+    /// The Mixer's Field mode: the stereo field in place of the strips.
+    pub(super) fn draw_mixer_field(
         &mut self,
-        ctx: &egui::Context,
+        ui: &mut egui::Ui,
         time: f64,
         edits: &mut FrameEdits,
     ) {
-        let Some(view) = self.live_views.view else {
-            return;
-        };
-        let size = ctx.content_rect().size();
-        let width = (size.x - 44.).clamp(160., 890.);
-        let height = (size.y - 64.).clamp(110., 535.);
-        let response = egui::Modal::new(egui::Id::unique("overdaw_live_views"))
-            .frame(theme::dialog_frame())
-            .show(ctx, |ui| {
-                ui.set_width(width);
-                // A Modal's default area is only 400 points high. Give the scroll
-                // viewport the actual review surface; otherwise a large desktop still
-                // clips the level, Undo and Hold controls halfway through the panel.
-                ui.set_height(height);
-                ui.horizontal_wrapped(|ui| {
-                    for (target, label) in [
-                        (View::Field, "02  Sound Field"),
-                        (View::Desk, "03  Cue Desk"),
-                    ] {
-                        if ui.selectable_label(view == target, label).clicked() {
-                            self.open_live_view(target);
-                        }
-                    }
-                    if ui.button("Back to DAW").clicked() {
-                        ui.close();
-                    }
-                });
-                ui.separator();
-                ui.add_space(4.);
-                egui::ScrollArea::vertical()
-                    .id_salt(("live_surface", view == View::Field))
-                    .max_height(ui.available_height())
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| match self.live_views.view.unwrap_or(view) {
-                        View::Field => self.sound_field(ui, time, edits),
-                        View::Desk => self.cue_desk(ui, time),
-                    });
-            });
-        if self.focus.modal_should_close(&response, Modal::LiveViews)
-            || response.response.should_close()
-        {
-            self.close_live_view();
-        }
-    }
-
-    fn live_transport(&mut self, ui: &mut egui::Ui, time: f64) {
-        let playing = self.transport.playing_target(&self.project.transport);
-        let unlocked = !self.recording.timing_locked()
-            && self.audio.engine.is_some()
-            && self.playback_over_budget.is_none();
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    unlocked,
-                    egui::Button::new(if playing { "Pause" } else { "Play" }),
-                )
-                .clicked()
-            {
-                if playing {
-                    self.clear_live_cues();
-                }
-                self.run_command(CommandId::Play, ui.ctx(), time);
-            }
-            if ui
-                .add_enabled(unlocked, egui::Button::new("Stop & rewind"))
-                .clicked()
-            {
-                self.clear_live_cues();
-                self.run_command(CommandId::Stop, ui.ctx(), time);
-            }
-            if self.recording.timing_locked() {
-                ui.label("Transport locked for this take");
-            } else if self.audio.engine.is_none() {
-                ui.label("No audio output · set up a device to play");
-            }
-        });
+        egui::ScrollArea::vertical()
+            .id_salt("mixer_field_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.sound_field(ui, time, edits));
     }
 }

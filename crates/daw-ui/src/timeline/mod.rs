@@ -37,7 +37,7 @@ mod sections;
 pub(crate) use gutter::normalize_folder;
 #[cfg(test)]
 pub(crate) use sections::SECTIONS_HEIGHT;
-pub(crate) use sections::{section_color, sections_lane_height};
+pub(crate) use sections::{bar_span, section_color, sections_lane_height};
 #[cfg(test)]
 mod tests;
 mod view;
@@ -248,6 +248,9 @@ pub struct TimelineView {
     pub(crate) auto_follow: bool,
     /// Live automation writing mode for fader/pan/plug-in drags while playing.
     pub auto_write_mode: AutoWriteMode,
+    /// The Cue Desk docked beside the arrangement, opened from the
+    /// Sections lane header.
+    pub(crate) cue_panel_open: bool,
     /// Touch release: how long the value glides back to the lane's
     /// underlying (or the control's pre-gesture) value, in milliseconds.
     /// `0` jumps back immediately.
@@ -338,6 +341,7 @@ impl Default for TimelineView {
             follow_playhead: false,
             auto_follow: true,
             auto_write_mode: AutoWriteMode::Read,
+            cue_panel_open: false,
             touch_return_ms: 0.0,
             fit_starter: false,
             pending_scroll_tick: None,

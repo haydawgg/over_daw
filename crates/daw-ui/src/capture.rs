@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui;
 
-use crate::{BottomTab, DawApp, ProjectAction, SelectedClip, clip_process, timeline};
+use crate::{BottomTab, DawApp, EditorFocus, ProjectAction, SelectedClip, clip_process, timeline};
 
 /// Starting state for a capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,7 +238,10 @@ impl DawApp {
             }
             match scenario {
                 Scenario::SoundField => self.open_live_view(crate::live_views::View::Field),
-                Scenario::CueDesk => self.open_live_view(crate::live_views::View::Desk),
+                Scenario::CueDesk => {
+                    self.open_live_view(crate::live_views::View::Desk);
+                    self.focus.editor = EditorFocus::Timeline;
+                }
                 _ => {}
             }
             return;

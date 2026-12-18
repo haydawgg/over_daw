@@ -84,6 +84,20 @@ fn bar_count(meter: &daw_core::SignatureMap, section: &SongSection) -> String {
     }
 }
 
+/// The bars a section covers, as a cue sheet reads them: "9–16", or "9"
+/// for a section within one bar.
+pub(crate) fn bar_span(meter: &daw_core::SignatureMap, section: &SongSection) -> String {
+    let first = meter.position(section.start_tick).bar;
+    let last = meter
+        .position(section.end_tick.saturating_sub(1).max(section.start_tick))
+        .bar;
+    if last > first {
+        format!("{first}–{last}")
+    } else {
+        first.to_string()
+    }
+}
+
 /// Marks a whole-project time edit: every engine view of the song changes.
 fn time_edit_applied(out: &mut TimelineOutput, status: String) {
     out.sequence_dirty = true;
@@ -375,8 +389,9 @@ impl TimelineView {
                     true,
                     self.selected_section == Some(id),
                     format!(
-                        "{} · {} · {}",
+                        "{} · bars {} · {} · {}",
                         section.name,
+                        bar_span(&meter, section),
                         meter.position(section.start_tick),
                         bar_count(&meter, section)
                     ),
@@ -576,7 +591,7 @@ impl TimelineView {
                 theme::palette::TEXT_BRIGHT,
             );
             let bars = clipped.layout_no_wrap(
-                bar_count(&meter, section),
+                bar_span(&meter, section),
                 egui::FontId::proportional(11.),
                 theme::palette::TEXT,
             );

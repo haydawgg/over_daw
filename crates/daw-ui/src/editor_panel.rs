@@ -306,6 +306,16 @@ impl DawApp {
                     fit_h.min((avail_h * if self.devices_strip_visible() { 0.38 } else { 0.55 }).max(220.0))
                 })
                 .clamp(92.0, max_timeline_h);
+            // The docked Cue Desk adds its own height, taken from the editor
+            // below; the divider keeps sizing the arrangement itself.
+            let cue_bar_h = if !self.timeline.cue_panel_open {
+                0.0
+            } else if timeline_h >= 240.0 {
+                132.0
+            } else {
+                92.0
+            };
+            let timeline_h = (timeline_h + cue_bar_h).min(max_timeline_h.max(timeline_h));
 
             let mut new_pattern = false;
             let mut new_drum_track = false;
@@ -324,10 +334,35 @@ impl DawApp {
             let mut timeline_status = None;
 
             if self.timeline_visible(compact) {
-                let (arrange_rect, _) = ui.allocate_exact_size(
+                let (mut arrange_rect, _) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), timeline_h),
                     egui::Sense::hover(),
                 );
+                // The Cue Desk docks as a bar on top of the arrangement, just
+                // above the Sections lane that opens it.
+                if self.timeline.cue_panel_open {
+                    // Full height with the bar dial when there is room,
+                    // otherwise a slim bar of launch pads.
+                    let bar_h = cue_bar_h;
+                    if arrange_rect.height() - bar_h >= 96.0 {
+                        let bar = egui::Rect::from_min_size(
+                            arrange_rect.min,
+                            egui::vec2(arrange_rect.width(), bar_h),
+                        );
+                        arrange_rect.min.y = bar.bottom() + 4.0;
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(bar), |ui| {
+                            ui.set_clip_rect(bar.intersect(ui.clip_rect()));
+                            self.draw_cue_panel(ui);
+                        });
+                    } else {
+                        self.timeline.cue_panel_open = false;
+                        self.set_status(
+                            "Make the arrangement taller to dock the Cue Desk",
+                            false,
+                            ui_time,
+                        );
+                    }
+                }
                 ui.scope_builder(egui::UiBuilder::new().max_rect(arrange_rect), |ui| {
                     ui.set_clip_rect(arrange_rect.intersect(ui.clip_rect()));
                     self.timeline.track_levels = self
@@ -409,7 +444,7 @@ impl DawApp {
                     edits.discrete |= t_out.discrete_edited;
                 });
                 if let Some(height) = arrange_divider(ui, timeline_h, 92.0, max_timeline_h) {
-                    self.layout.arrange_height = height;
+                    self.layout.arrange_height = height.map(|h| (h - cue_bar_h).max(92.0));
                 }
             }
             else {
@@ -835,6 +870,9 @@ impl DawApp {
                         &gr_levels,
                         &master_windows,
                     );
+                    if self.mixer.field_mode {
+                        self.draw_mixer_field(ui, ui_time, edits);
+                    }
                     let mixer_gesture = m_out.gesture_active;
                     for cmd in m_out.commands {
                         if mixer_gesture {

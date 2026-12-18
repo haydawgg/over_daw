@@ -800,7 +800,7 @@ impl eframe::App for DawApp {
         self.sync_selection_bounds();
         edits.discrete |= self.accept_browser_drops(&ctx, ui_time);
 
-        self.draw_live_views(&ctx, ui_time, &mut edits);
+        self.sync_cue_panel();
         let frame_before = self.commit_frame_edits(edits.gesture, edits.discrete);
         self.flush_queued_sync();
         self.apply_mixer_requests(ui_time);

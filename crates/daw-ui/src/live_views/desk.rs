@@ -88,7 +88,9 @@ impl DawApp {
         }
     }
 
-    pub(super) fn cue_desk(&mut self, ui: &mut egui::Ui, time: f64) {
+    /// The cue bar: NOW and NEXT, the bar dial, then the sections as a row of
+    /// launch pads that reads like the Sections lane below it.
+    pub(super) fn cue_desk(&mut self, ui: &mut egui::Ui) {
         let sections = self.project.sections();
         self.update_cue_feedback(&sections);
         let tick = self.transport.playhead_tick;
@@ -110,52 +112,40 @@ impl DawApp {
             .pending
             .as_ref()
             .and_then(|q| sections.iter().find(|s| s.marker_id == q.marker));
-        eyebrow(ui, "PERFORMANCE    /    LIVE SECTION LAUNCHER", DESK);
-        ui.label(RichText::new("Cue Desk").size(32.).strong());
-        self.live_transport(ui, time);
-        let wide = ui.available_width() >= 570.;
-        let now = |ui: &mut egui::Ui| {
-            let fill = theme::palette::CUE_SURFACE;
+        let height = ui.available_height();
+        let column = egui::Layout::top_down(egui::Align::Min);
+        ui.horizontal_top(|ui| {
             egui::Frame::new()
-                .inner_margin(12)
+                .inner_margin(egui::Margin::symmetric(10, 8))
                 .corner_radius(7.)
-                .fill(fill)
+                .fill(theme::palette::CUE_SURFACE)
                 .show(ui, |ui| {
-                    ui.set_min_width((ui.available_width() - 2.).max(0.));
-                    eyebrow(ui, "ON STAGE    /    NOW", DESK);
-                    ui.label(
-                        RichText::new(current_name)
-                            .size(if wide { 27. } else { 21. })
-                            .strong(),
-                    );
-                    bar_clock(ui, &meter, tick, current, &rings);
-                    ui.small("Score rings · first four source tracks");
-                    if let Some(s) = queued {
-                        eyebrow(ui, "NEXT DOWNBEAT", DESK);
-                        ui.label(RichText::new(&s.name).strong());
-                    } else {
-                        ui.label(
-                            RichText::new("NEXT  /  No cue queued")
-                                .size(12.)
-                                .color(MUTED),
-                        );
-                    }
+                    ui.set_width(150.);
+                    ui.set_min_height(height - 16.);
+                    ui.vertical(|ui| self.now_and_next(ui, current_name, queued));
                 });
-        };
-        // Finish reading the pending cue before any button can replace it.
-        ui.add_space(5.);
-        if wide {
-            ui.columns(2, |cols| {
-                now(&mut cols[0]);
-                self.cue_list(&mut cols[1], &sections, current);
+            // The bar dial needs its full height and some width.
+            if height >= 104. && ui.available_width() > 600. {
+                ui.allocate_ui_with_layout(vec2(214., height), column, |ui| {
+                    bar_clock(ui, &meter, tick, current, &rings, height);
+                });
+            }
+            ui.add_space(4.);
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), height), column, |ui| {
+                self.cue_list(ui, &sections, current);
             });
+        });
+    }
+
+    fn now_and_next(&self, ui: &mut egui::Ui, current: &str, queued: Option<&SongSection>) {
+        eyebrow(ui, "NOW", DESK);
+        ui.add(egui::Label::new(RichText::new(current).size(18.).strong()).truncate());
+        ui.add_space(2.);
+        if let Some(s) = queued {
+            eyebrow(ui, "NEXT DOWNBEAT", DESK);
+            ui.add(egui::Label::new(RichText::new(&s.name).strong()).truncate());
         } else {
-            now(ui);
-            ui.add_space(5.);
-            self.cue_list(ui, &sections, current);
-        }
-        if !self.live_views.notice.is_empty() {
-            ui.label(RichText::new(&self.live_views.notice).color(DESK));
+            ui.label(RichText::new("NEXT  /  none queued").size(11.).color(MUTED));
         }
     }
 
@@ -168,103 +158,15 @@ impl DawApp {
         let locked = self.recording.timing_locked();
         let playing = self.transport.playing_target(&self.project.transport);
         let project_loop = self.project.transport.loop_region;
-        eyebrow(ui, "CUE STACK  /  PROJECT MARKERS", DESK);
-        ui.label(if playing {
-            "Choose a section for the next downbeat."
-        } else {
-            "Choose a starting section, then press Play."
-        });
-        if sections.is_empty() {
-            ui.label(
-                "Add named sections in Studio → Sections, or use File → Start Screen → Sketch a song to try a set.",
-            );
-            return;
-        }
-        let digit_keys = [
-            egui::Key::Num1,
-            egui::Key::Num2,
-            egui::Key::Num3,
-            egui::Key::Num4,
-            egui::Key::Num5,
-            egui::Key::Num6,
-            egui::Key::Num7,
-            egui::Key::Num8,
-            egui::Key::Num9,
-        ];
-        let key = ui.input(|i| {
-            i.events.iter().find_map(|e| {
-                if let egui::Event::Key {
-                    key,
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                    ..
-                } = e
-                    && modifiers.is_none()
-                {
-                    digit_keys.iter().position(|k| k == key)
-                } else {
-                    None
-                }
-            })
-        });
-        let meter = self.project.signature_map();
-        let mut pick = None;
-        egui::ScrollArea::vertical()
-            .id_salt("cue_stack")
-            .max_height(200.)
-            .show(ui, |ui| {
-                for (i, s) in sections.iter().enumerate() {
-                    let queued = self
-                        .live_views
-                        .pending
-                        .as_ref()
-                        .is_some_and(|q| q.marker == s.marker_id);
-                    let active = current.is_some_and(|c| c.marker_id == s.marker_id);
-                    let suffix = if queued {
-                        "  ·  NEXT"
-                    } else if active {
-                        "  ·  NOW"
-                    } else {
-                        ""
-                    };
-                    let in_loop = !project_loop.enabled
-                        || (project_loop.start_tick..project_loop.end_tick).contains(&s.start_tick);
-                    let name = format!(
-                        "{:02}   {}{}     {}",
-                        i + 1,
-                        s.name,
-                        suffix,
-                        meter.position(s.start_tick)
-                    );
-                    let pressed = ui
-                        .add_enabled(
-                            !locked && in_loop,
-                            egui::Button::selectable(queued, name)
-                                .min_size(vec2(ui.available_width(), 27.)),
-                        )
-                        .on_disabled_hover_text(if locked {
-                            "Finish recording first"
-                        } else {
-                            "Outside the active project loop"
-                        })
-                        .clicked();
-                    if !locked && in_loop && (pressed || key == Some(i)) {
-                        pick = Some(s);
-                    }
-                }
-            });
-        if let Some(s) = pick {
-            self.choose_cue(s);
-        }
-        ui.horizontal_wrapped(|ui| {
+        let holding = self
+            .latest_telemetry
+            .is_some_and(|t| t.held_section.is_some());
+        ui.horizontal(|ui| {
+            eyebrow(ui, "CUE DESK", DESK);
             let can_hold = current.is_some()
                 && self.audio.engine.is_some()
                 && !project_loop.enabled
                 && !locked;
-            let holding = self
-                .latest_telemetry
-                .is_some_and(|t| t.held_section.is_some());
             if ui
                 .add_enabled(
                     can_hold || holding,
@@ -277,6 +179,7 @@ impl DawApp {
                         },
                     ),
                 )
+                .on_hover_text("Repeat the current section until you release it or launch another")
                 .on_disabled_hover_text("Start inside a section with project Loop off")
                 .clicked()
             {
@@ -296,28 +199,156 @@ impl DawApp {
             {
                 self.cancel_live_launch("Cue cancelled");
             }
+            let (text, color) = if !self.live_views.notice.is_empty() {
+                (self.live_views.notice.clone(), DESK)
+            } else if project_loop.enabled {
+                (
+                    "Project Loop is on: only sections starting inside it can launch".into(),
+                    DESK,
+                )
+            } else if holding {
+                (
+                    "Hold repeats the section and follows its next launch".into(),
+                    DESK,
+                )
+            } else if playing {
+                (
+                    "Pick the next section: it starts on the downbeat · 1–9 with the pointer here"
+                        .into(),
+                    MUTED,
+                )
+            } else {
+                (
+                    "Pick a starting section, then press Play (Space) · 1–9 with the pointer here"
+                        .into(),
+                    MUTED,
+                )
+            };
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        theme::Button::icon(theme::Icon::Close)
+                            .small()
+                            .accessible_label("Close Cue Desk")
+                            .tooltip("Close the Cue Desk (cancels a queued cue)"),
+                    )
+                    .clicked()
+                {
+                    self.timeline.cue_panel_open = false;
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(text).size(11.).color(color)).truncate());
+                });
+            });
         });
-        ui.label(
-            RichText::new("1–9 select sections · latest cue wins · choose twice to cancel")
-                .size(11.)
-                .color(MUTED),
-        );
-        if project_loop.enabled {
+        if sections.is_empty() {
             ui.label(
-                RichText::new("Project Loop is on. Only sections starting inside it can launch.")
-                    .size(11.)
-                    .color(DESK),
+                "Add a section with + in the Sections lane, or use File → Start Screen → Sketch a song to try a set.",
             );
+            return;
         }
-        if self
-            .latest_telemetry
-            .is_some_and(|t| t.held_section.is_some())
-        {
-            ui.label(
-                RichText::new("Hold repeats the section and follows its next launch.")
-                    .size(11.)
-                    .color(DESK),
-            );
+        let digit_keys = [
+            egui::Key::Num1,
+            egui::Key::Num2,
+            egui::Key::Num3,
+            egui::Key::Num4,
+            egui::Key::Num5,
+            egui::Key::Num6,
+            egui::Key::Num7,
+            egui::Key::Num8,
+            egui::Key::Num9,
+        ];
+        // Only while the pointer is over the Cue Desk: elsewhere 1–3 pick the
+        // note editor's tools. A held key's repeats are swallowed too, but
+        // never re-pick: a second pick of the same section cancels its cue.
+        let key = self.live_views.cue_keys.then(|| {
+            ui.input_mut(|i| {
+                let first = i.events.iter().find_map(|e| match e {
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } if modifiers.is_none() => digit_keys.iter().position(|k| k == key),
+                    _ => None,
+                });
+                for k in digit_keys {
+                    i.consume_key(egui::Modifiers::NONE, k);
+                }
+                first
+            })
+        });
+        let key = key.flatten();
+        let meter = self.project.signature_map();
+        let mut pick = None;
+        let pads_h = ui.available_height().max(44.);
+        egui::ScrollArea::vertical()
+            .id_salt("cue_stack")
+            .max_height(pads_h)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (i, s) in sections.iter().enumerate() {
+                        let queued = self
+                            .live_views
+                            .pending
+                            .as_ref()
+                            .is_some_and(|q| q.marker == s.marker_id);
+                        let active = current.is_some_and(|c| c.marker_id == s.marker_id);
+                        let state = if queued {
+                            "  ·  NEXT"
+                        } else if active {
+                            "  ·  NOW"
+                        } else {
+                            ""
+                        };
+                        let in_loop = !project_loop.enabled
+                            || (project_loop.start_tick..project_loop.end_tick)
+                                .contains(&s.start_tick);
+                        let span = crate::timeline::bar_span(&meter, s);
+                        let label = format!(
+                            "{}  {}{}\n{} {span}",
+                            i + 1,
+                            s.name,
+                            state,
+                            if span.contains('–') { "bars" } else { "bar" },
+                        );
+                        let pad = ui
+                            .add_enabled(
+                                !locked && in_loop,
+                                egui::Button::selectable(queued, label).min_size(vec2(112., 40.)),
+                            )
+                            .on_disabled_hover_text(if locked {
+                                "Finish recording first"
+                            } else {
+                                "Outside the active project loop"
+                            });
+                        let color = crate::timeline::section_color(&s.name);
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_size(
+                                pad.rect.left_top() + vec2(3., 6.),
+                                vec2(3., pad.rect.height() - 12.),
+                            ),
+                            1.,
+                            color,
+                        );
+                        if active {
+                            ui.painter().rect_stroke(
+                                pad.rect,
+                                4.,
+                                (1.5, DESK),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        if !locked && in_loop && (pad.clicked() || key == Some(i)) {
+                            pick = Some(s);
+                        }
+                    }
+                });
+            });
+        if let Some(s) = pick {
+            self.choose_cue(s);
         }
     }
 }
@@ -328,8 +359,12 @@ fn bar_clock(
     tick: u64,
     current: Option<&SongSection>,
     rings: &[(u16, Color32); 4],
+    height: f32,
 ) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 130.), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), height.max(104.)),
+        egui::Sense::hover(),
+    );
     let p = ui.painter_at(rect);
     let c = pos2(rect.left() + 55., rect.center().y);
     let bar = meter.bar_index(tick);

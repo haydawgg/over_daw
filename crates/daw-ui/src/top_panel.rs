@@ -135,8 +135,6 @@ impl DawApp {
                         ui.separator();
                         let inspector_open = *self.inspector_open_mut(compact);
                         self.command_toggle(ui, Id::Inspector, inspector_open, ui_time);
-                        self.command_item(ui,Id::SoundField,ui_time);
-                        self.command_item(ui,Id::CueDesk,ui_time);
                         if ui.selectable_label(self.coproducer.panel_open, "Co-Producer MCP").clicked() {
                             self.coproducer.panel_open = !self.coproducer.panel_open;
                             ui.close();

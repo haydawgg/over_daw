@@ -1,59 +1,74 @@
 use super::*;
-use crate::live_views::View;
+
+fn transport_buttons(w: &Window) -> usize {
+    w.nodes
+        .iter()
+        .filter(|(label, role, _)| {
+            *role == Role::Button
+                && ["Play", "Pause", "Stop", "Stop & rewind", "Back to DAW"]
+                    .iter()
+                    .any(|t| label == t || label.starts_with(&format!("{t} ")))
+        })
+        .count()
+}
 
 #[test]
-fn native_views_open_from_real_search_handle_keys_and_restore_the_editor() {
-    for (width, height) in [(1280., 800.), (620., 520.)] {
+fn sound_field_sits_in_the_mixer_and_cue_desk_by_the_sections() {
+    for (width, height) in [(1280., 800.), (900., 600.)] {
         let mut w = Window::new(width, height);
-        // Deliberately off the fine controls' displayed increments. Opening the
-        // panel, refreshing idle frames or moving focus must not quantize the mix.
+        // Deliberately off the fine controls' displayed increments. Showing the
+        // field, refreshing idle frames or moving focus must not quantize the mix.
         w.app.project.tracks[0].pan = -0.3471;
         w.app.project.tracks[0].volume = 0.7312;
         let expected = w.app.project.clone();
-        let selected = (
-            w.app.selected_track_id,
-            w.app.selected_clip,
-            w.app.focus.editor,
-            w.app.bottom_tab,
+
+        // Sound Field: the Mixer header's Faders | Field toggle.
+        w.view(true);
+        w.settle();
+        let field = w.find("Field");
+        w.click_at(field.center());
+        w.settle();
+        assert!(w.app.mixer.field_mode);
+        assert_eq!(w.app.bottom_tab, BottomTab::Mixer);
+        assert!(
+            w.nodes
+                .iter()
+                .any(|(label, _, _)| label.starts_with("Stereo field")),
+            "the field replaces the strips"
         );
-        invoke_palette(&mut w, "Sound Field");
+        let faders = w.find("Faders");
+        w.click_at(faders.center());
         w.settle();
-        assert_eq!(w.app.live_views.view, Some(View::Field));
-        assert!(w.screen.contains_rect(w.find("Back to DAW")));
-        w.step(key_stroke(egui::Key::Delete));
+        assert!(!w.app.mixer.field_mode);
+        assert!(!crate::projects_differ_ignoring_runtime(
+            &w.app.project,
+            &expected
+        ));
+
+        // Cue Desk: the Sections lane's Cue button docks it by the arrangement,
+        // with no transport of its own.
+        w.view(false);
         w.settle();
-        assert_eq!(
-            w.app.project, expected,
-            "background editor must not receive Delete"
-        );
-        let toggle = w
-            .nodes
-            .iter()
-            .find(|(label, _, _)| label.contains("03  Cue Desk"))
-            .expect("in-app switch")
-            .2
-            .center();
-        w.click_at(toggle);
+        let transport = transport_buttons(&w);
+        let cue = w.find("Cue Desk");
+        w.click_at(cue.center());
         w.settle();
-        assert_eq!(w.app.live_views.view, Some(View::Desk));
+        assert!(w.app.timeline.cue_panel_open);
+        assert_eq!(transport_buttons(&w), transport, "one transport");
+        // 1–9 pick a section while the pointer is over the panel.
+        let close = w.find("Close Cue Desk");
+        w.step(vec![egui::Event::PointerMoved(
+            close.center() + egui::vec2(-24., 24.),
+        )]);
         w.step(key_stroke(egui::Key::Num2));
         w.settle();
         assert_eq!(
             w.app.transport.playhead_tick,
             expected.sections()[1].start_tick
         );
-        w.step(key_stroke(egui::Key::Escape));
+        w.click_at(close.center());
         w.settle();
-        assert_eq!(w.app.live_views.view, None);
-        assert_eq!(
-            (
-                w.app.selected_track_id,
-                w.app.selected_clip,
-                w.app.focus.editor,
-                w.app.bottom_tab
-            ),
-            selected
-        );
+        assert!(!w.app.timeline.cue_panel_open);
         assert!(!crate::projects_differ_ignoring_runtime(
             &w.app.project,
             &expected

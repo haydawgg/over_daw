@@ -2,21 +2,26 @@ use super::*;
 use crate::{auto_write::AutoLaneKind, mixer, track_colors::track_accent_color, track_slider_undo};
 use egui::{Align2, Color32, FontId, Key, Pos2, Rect, RichText, Stroke, pos2, vec2};
 
-struct Source {
-    id: u64,
-    name: String,
-    color: Color32,
-    pan: f32,
-    gain: f32,
-    fixed: bool,
-    pan_read: bool,
-    level_read: bool,
-    muted: bool,
-    peak: f32,
+pub(super) struct Source {
+    pub(super) id: u64,
+    pub(super) name: String,
+    pub(super) color: Color32,
+    pub(super) pan: f32,
+    pub(super) gain: f32,
+    pub(super) fixed: bool,
+    pub(super) pan_read: bool,
+    pub(super) level_read: bool,
+    pub(super) muted: bool,
+    pub(super) peak: f32,
+    /// A VCA: a level-only group handle. It has no pan, and moving it scales
+    /// its members, whose own dots keep their pre-VCA positions.
+    pub(super) vca: bool,
+    /// The VCA this track follows, by name.
+    pub(super) under_vca: Option<String>,
 }
 
 impl DawApp {
-    fn field_sources(&self) -> Vec<Source> {
+    pub(super) fn field_sources(&self) -> Vec<Source> {
         let tick = self.transport.playhead_tick;
         self.project
             .tracks
@@ -25,7 +30,8 @@ impl DawApp {
                 let pan_lane = t.pan_automation.is_active();
                 let level_lane = t.volume_automation.is_active();
                 let read = self.project.transport.playing && !self.auto_writes_track(t.id);
-                let pan_read = read && pan_lane;
+                let vca = t.is_vca();
+                let pan_read = read && pan_lane && !vca;
                 let level_read = read && level_lane;
                 let (l, r) = self
                     .latest_telemetry
@@ -37,7 +43,9 @@ impl DawApp {
                     color: track_accent_color(t),
                     muted: t.muted,
                     fixed: t.is_frozen(),
-                    pan: if pan_read {
+                    pan: if vca {
+                        0.
+                    } else if pan_read {
                         t.pan_automation.value_at(tick).unwrap_or(t.pan)
                     } else {
                         t.pan
@@ -50,13 +58,26 @@ impl DawApp {
                     pan_read,
                     level_read,
                     peak: l.max(r),
+                    vca,
+                    under_vca: t
+                        .vca
+                        .and_then(|id| self.project.track(id))
+                        .map(|v| v.name.clone()),
                 }
             })
             .collect()
     }
 
+    /// The source the field edits: the Mixer's selected track.
+    fn field_source(&self, sources: &[Source]) -> Option<u64> {
+        self.selected_track_id
+            .filter(|id| sources.iter().any(|s| s.id == *id))
+    }
+
     /// One two-axis gesture shares the main editor's frame transaction. Never
-    /// upsert/rebuild the track to move a dot: routing, sends and arming stay put.
+    /// upsert/rebuild the track to move a dot: routing, sends and arming stay
+    /// put. It takes the faders' path: the same commands, and the same live
+    /// automation write (Touch, Latch, Write or Trim) while playing.
     pub(super) fn set_field_mix(
         &mut self,
         id: u64,
@@ -73,7 +94,7 @@ impl DawApp {
             return;
         }
         let pan = pan
-            .filter(|v| v.is_finite() && !(read && t.pan_automation.is_active()))
+            .filter(|v| v.is_finite() && !t.is_vca() && !(read && t.pan_automation.is_active()))
             .map(|x| x.clamp(-1., 1.))
             .filter(|v| (*v - t.pan).abs() > 0.00001);
         let gain = gain
@@ -119,25 +140,28 @@ impl DawApp {
 
     pub(super) fn sound_field(&mut self, ui: &mut egui::Ui, time: f64, edits: &mut FrameEdits) {
         let sources = self.field_sources();
-        eyebrow(ui, "MIX ROOM    /    STEREO PLACEMENT", FIELD);
-        ui.label(RichText::new("Sound Field").size(32.).strong());
-        ui.label("Place a source by ear. Left and right set pan; height sets level.");
-        self.live_transport(ui, time);
-        ui.add_space(6.);
         if sources.is_empty() {
-            ui.label("Add a track in the arrangement to start mixing.");
+            ui.label("Add a track to place it in the stereo field.");
             return;
         }
-        if !sources.iter().any(|s| Some(s.id) == self.live_views.source) {
-            self.live_views.source = Some(sources[0].id);
-        }
+        let height = ui.available_height().clamp(170., 460.);
         if ui.available_width() >= 620. {
-            ui.columns(2, |col| {
-                self.field_plot(&mut col[0], &sources, time, edits);
-                self.field_controls(&mut col[1], &sources, time, edits);
+            let controls_w = 270.;
+            let column = egui::Layout::top_down(egui::Align::Min);
+            ui.horizontal_top(|ui| {
+                let plot_w = ui.available_width() - controls_w - 12.;
+                ui.allocate_ui_with_layout(vec2(plot_w, height), column, |ui| {
+                    ui.set_width(plot_w);
+                    self.field_plot(ui, &sources, height, time, edits);
+                });
+                ui.add_space(12.);
+                ui.allocate_ui_with_layout(vec2(controls_w, height), column, |ui| {
+                    ui.set_width(controls_w);
+                    self.field_controls(ui, &sources, time, edits);
+                });
             });
         } else {
-            self.field_plot(ui, &sources, time, edits);
+            self.field_plot(ui, &sources, height.min(240.), time, edits);
             ui.add_space(6.);
             self.field_controls(ui, &sources, time, edits);
         }
@@ -147,10 +171,12 @@ impl DawApp {
         &mut self,
         ui: &mut egui::Ui,
         sources: &[Source],
+        height: f32,
         time: f64,
         edits: &mut FrameEdits,
     ) {
-        let h = (ui.available_width() * 0.72).clamp(154., 290.);
+        let source = self.field_source(sources);
+        let h = (height - 18.).max(140.);
         let (outer, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), h), egui::Sense::click_and_drag());
         let painter = ui.painter_at(outer);
@@ -203,11 +229,32 @@ impl DawApp {
             for (n, s) in sources
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| (Some(s.id) == self.live_views.source) == selected)
+                .filter(|(_, s)| (Some(s.id) == source) == selected)
             {
                 let p = point(plot, s.pan, s.gain);
                 let c = if s.muted { MUTED } else { s.color };
                 let r = if selected { 11. } else { 8. };
+                if s.vca {
+                    // A group handle: a bar across the centre, level only.
+                    let handle = Rect::from_center_size(p, vec2(46., 12.));
+                    if selected {
+                        painter.rect_stroke(
+                            handle.expand(4.),
+                            6.,
+                            (1.5, FIELD),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
+                    painter.rect(
+                        handle,
+                        6.,
+                        bg,
+                        Stroke::new(if selected { 2. } else { 1. }, c),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.text(p, Align2::CENTER_CENTER, "VCA", FontId::monospace(8.), c);
+                    continue;
+                }
                 if selected {
                     painter.circle_stroke(p, r + 4., (1.5, FIELD));
                 }
@@ -236,18 +283,22 @@ impl DawApp {
                 // A roster-selected dot wins ties when sources have identical positions.
                 if let Some(s) = sources
                     .iter()
-                    .filter(|s| point(plot, s.pan, s.gain).distance(p) <= 18.)
+                    .filter(|s| {
+                        let at = point(plot, s.pan, s.gain);
+                        if s.vca {
+                            (at.x - p.x).abs() <= 27. && (at.y - p.y).abs() <= 12.
+                        } else {
+                            at.distance(p) <= 18.
+                        }
+                    })
                     .min_by(|a, b| {
                         point(plot, a.pan, a.gain)
                             .distance_sq(p)
                             .total_cmp(&point(plot, b.pan, b.gain).distance_sq(p))
-                            .then_with(|| {
-                                (Some(b.id) == self.live_views.source)
-                                    .cmp(&(Some(a.id) == self.live_views.source))
-                            })
+                            .then_with(|| (Some(b.id) == source).cmp(&(Some(a.id) == source)))
                     })
                 {
-                    self.live_views.source = Some(s.id);
+                    self.selected_track_id = Some(s.id);
                     ui.ctx().data_mut(|d| {
                         d.insert_temp(
                             response.id.with("drag"),
@@ -276,9 +327,7 @@ impl DawApp {
                 .data_mut(|d| d.remove::<(u64, egui::Vec2)>(response.id.with("drag")));
         }
         if response.has_focus()
-            && let Some(s) = sources
-                .iter()
-                .find(|s| Some(s.id) == self.live_views.source)
+            && let Some(s) = sources.iter().find(|s| Some(s.id) == source)
         {
             let (dx, dy, fine) = ui.input_mut(|i| {
                 let mods = i.modifiers;
@@ -291,6 +340,7 @@ impl DawApp {
                     - i32::from(i.consume_key(mods, Key::ArrowDown));
                 (dx, dy, mods.shift)
             });
+            let dx = if s.vca { 0 } else { dx };
             if dx != 0 || dy != 0 {
                 self.set_field_mix(
                     s.id,
@@ -313,9 +363,11 @@ impl DawApp {
             )
         });
         ui.label(
-            RichText::new("Drag a dot · arrows nudge · Shift for fine steps")
-                .size(11.)
-                .color(MUTED),
+            RichText::new(
+                "Left–right: pan · height: level · drag a dot, arrows nudge, Shift for fine steps",
+            )
+            .size(11.)
+            .color(MUTED),
         );
     }
 
@@ -326,31 +378,38 @@ impl DawApp {
         time: f64,
         edits: &mut FrameEdits,
     ) {
-        eyebrow(ui, "SOURCE ROSTER", FIELD);
+        let source = self.field_source(sources);
+        eyebrow(ui, "SOUND FIELD  /  TRACKS", FIELD);
         egui::ScrollArea::vertical()
             .id_salt("field_roster")
-            .max_height(112.)
+            .max_height(96.)
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for (i, s) in sources.iter().enumerate() {
                         if ui
                             .selectable_label(
-                                Some(s.id) == self.live_views.source,
+                                Some(s.id) == source,
                                 format!("{:02}  {}", i + 1, s.name),
                             )
                             .clicked()
                         {
-                            self.live_views.source = Some(s.id);
+                            self.selected_track_id = Some(s.id);
                         }
                     }
                 });
             });
-        if let Some(s) = sources
-            .iter()
-            .find(|s| Some(s.id) == self.live_views.source)
+        let Some(s) = sources.iter().find(|s| Some(s.id) == source) else {
+            ui.label("Select a track to place it.");
+            return;
+        };
         {
             ui.separator();
-            ui.label(RichText::new(&s.name).size(19.).strong());
+            ui.label(RichText::new(&s.name).size(16.).strong());
+            if s.vca {
+                ui.label("VCA · scales its tracks' level; they keep their own positions");
+            } else if let Some(vca) = &s.under_vca {
+                ui.label(format!("Follows VCA {vca}: shown before the VCA"));
+            }
             if s.fixed {
                 ui.label("Frozen track · unfreeze to move it");
             }
@@ -365,14 +424,16 @@ impl DawApp {
             }
             let mut pan = s.pan * 100.;
             let mut db = mixer::gain_to_db(s.gain);
-            let pan_label = ui.label(if s.pan_read {
+            let pan_label = ui.label(if s.vca {
+                "Pan · none on a VCA"
+            } else if s.pan_read {
                 "Pan · automated"
             } else {
                 "Stereo pan (%)"
             });
             let r = ui
                 .add_enabled(
-                    !s.fixed && !s.pan_read,
+                    !s.fixed && !s.pan_read && !s.vca,
                     egui::Slider::new(&mut pan, -100.0..=100.)
                         // Never quantize a saved/automated value merely by showing it.
                         .clamping(egui::SliderClamping::Edits)
