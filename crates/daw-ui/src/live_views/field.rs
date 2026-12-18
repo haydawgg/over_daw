@@ -294,7 +294,7 @@ impl DawApp {
             if dx != 0 || dy != 0 {
                 self.set_field_mix(
                     s.id,
-                    (dx != 0).then(|| s.pan + dx as f32 * if fine { 0.01 } else { 0.05 }),
+                    (dx != 0).then_some(s.pan + dx as f32 * if fine { 0.01 } else { 0.05 }),
                     (dy != 0).then(|| {
                         mixer::db_to_gain(
                             mixer::gain_to_db(s.gain) + dy as f32 * if fine { 0.1 } else { 1. },

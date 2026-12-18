@@ -64,7 +64,7 @@ fn native_field_changes_rendered_stereo_balance_and_gain() {
         for i in 0..35 {
             engine.render_interleaved_f32(&mut buf, 2);
             if i >= 25 {
-                for x in buf.chunks_exact(2) {
+                for x in buf.as_chunks::<2>().0 {
                     l += x[0] * x[0];
                     r += x[1] * x[1];
                 }
@@ -103,4 +103,21 @@ fn native_desk_stopped_pick_seeks_without_playing_or_editing_project() {
         &before,
         &app.project
     ));
+}
+
+#[test]
+fn native_cue_guards_count_in_and_does_not_move_an_active_take() {
+    let mut app = DawApp::new();
+    app.project = crate::demo::Starter::Song.project();
+    app.project.tracks[0].armed = true;
+    app.recording.count_in_bars = 1;
+    let _engine = attach_engine(&mut app);
+    let target = app.project.sections()[1].clone();
+    app.open_live_view(View::Desk);
+    app.start_recording(0.);
+    assert!(app.recording.timing_locked());
+    let start = app.transport.playhead_tick;
+    app.choose_cue(&target);
+    assert_eq!(app.transport.playhead_tick, start);
+    assert!(app.live_views.pending.is_none());
 }
