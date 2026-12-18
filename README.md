@@ -99,6 +99,7 @@ the unique temporary file returned in `wav_path`. Existing files cannot be
 replaced. If a request times out after starting, inspect the project before
 retrying.
 
+Expand **Latest bounce** in Co-Producer to see mix levels and track coverage.
 The desktop compares each successful bounce with the preceding successful
 bounce of the same open song. `comparison` is null on the first bounce or when
 `render` differs. This includes the range, tick and sample bounds, sample rate,

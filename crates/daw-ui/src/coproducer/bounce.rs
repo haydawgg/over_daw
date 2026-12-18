@@ -133,6 +133,72 @@ impl DawApp {
     }
 }
 
+/// Previous and latest refer to completed renders, never live meter values.
+pub(super) fn draw_report(ui: &mut egui::Ui, report: &Value) {
+    let range = report["range"].as_str().unwrap_or("Mix");
+    ui.collapsing(format!("Latest bounce · {range}"), |ui| {
+        let comparison = &report["comparison"];
+        let paired = comparison.is_object();
+        let measurement = |v: &Value| {
+            v.as_f64()
+                .map_or_else(|| "—".to_owned(), |n| format!("{n:.1}"))
+        };
+        egui::Grid::new("bounce-measurements")
+            .striped(true)
+            .show(ui, |ui| {
+                ui.strong("Mix");
+                if paired {
+                    ui.strong("Previous");
+                }
+                ui.strong("Latest");
+                if paired {
+                    ui.strong("Change");
+                }
+                ui.end_row();
+                for (label, key) in [
+                    ("Peak (dBFS)", "peak_dbfs"),
+                    ("RMS (dBFS)", "rms_dbfs"),
+                    ("Loudness (LUFS)", "integrated_lufs"),
+                    ("Crest (dB)", "crest_factor_db"),
+                ] {
+                    ui.label(label);
+                    if paired {
+                        ui.monospace(measurement(&comparison["before"][key]));
+                    }
+                    ui.monospace(measurement(&report["mix"][key]));
+                    if paired {
+                        ui.monospace(
+                            comparison["delta"][key]
+                                .as_f64()
+                                .map_or_else(|| "—".to_owned(), |n| format!("{n:+.1}")),
+                        );
+                    }
+                    ui.end_row();
+                }
+            });
+        if !paired {
+            ui.weak("Bounce again with the same range and settings to compare.");
+        }
+        let coverage = &report["stem_coverage"];
+        if coverage["enabled"] == true {
+            ui.small(format!(
+                "Tracks measured {} of {} · {} skipped · {} failed",
+                coverage["measured"], coverage["eligible"], coverage["skipped"], coverage["failed"]
+            ));
+        } else {
+            ui.small("Track analysis was off for this bounce.");
+        }
+        for message in report["diagnostics"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            ui.colored_label(crate::theme::role::SOLO, message);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

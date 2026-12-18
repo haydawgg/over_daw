@@ -246,6 +246,9 @@ impl DawApp {
                     });
                 });
 
+                if let Some(report) = self.latest_coproducer_bounce() {
+                    bounce::draw_report(ui, &report);
+                }
                 if let Some(err) = &self.coproducer.last_error {
                     ui.colored_label(theme::role::DANGER, err);
                 }
