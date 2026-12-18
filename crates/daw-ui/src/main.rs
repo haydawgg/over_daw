@@ -1,4 +1,8 @@
 //! OverDAW desktop entry point. All normal launches still go to the DAW.
+// Release builds are GUI apps on Windows: no console window opens beside
+// OverDAW. Debug builds keep the console for logs.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod groove_studies;
 
 fn main() -> eframe::Result {

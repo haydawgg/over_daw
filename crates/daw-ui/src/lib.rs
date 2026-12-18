@@ -160,6 +160,13 @@ struct ActiveEngine {
     delay_grow_rx: Consumer<daw_engine::DelayGrowRequest>,
 }
 
+/// Window class / Wayland app id. Packaging uses the same id for the
+/// desktop entry (`packaging/Packager.toml`).
+const APP_ID: &str = "overdaw";
+/// Window and taskbar icon. The installers use the same artwork from
+/// `assets/icon/` (see `packaging/`).
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon/overdaw-256.png");
+
 /// Runs OverDAW: the plug-in host or worker when launched as one,
 /// otherwise the desktop window. Returns when the window closes.
 pub fn run() -> eframe::Result {
@@ -186,7 +193,13 @@ pub fn run() -> eframe::Result {
     let capture = capture::Capture::from_env();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1340.0, 880.0])
-        .with_min_inner_size([960.0, 540.0]);
+        .with_min_inner_size([960.0, 540.0])
+        // Matches `StartupWMClass` in the Linux desktop entry, so docks group
+        // the window under the installed launcher.
+        .with_app_id(APP_ID);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(APP_ICON_PNG) {
+        viewport = viewport.with_icon(icon);
+    }
     if capture.is_some() {
         // Screenshot mode: fullscreen-sized (or `OVERDAW_CAPTURE_SIZE=WxH`), and never steal
         // focus from other windows.

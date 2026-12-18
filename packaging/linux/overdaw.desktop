@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name={{name}}
+GenericName=Digital Audio Workstation
+{{#if comment}}
+Comment={{comment}}
+{{/if}}
+Exec={{exec}}{{#if exec_arg}} {{exec_arg}}{{/if}}
+Icon={{icon}}
+Terminal=false
+Categories={{categories}}
+Keywords=audio;music;midi;recording;daw;mixer;
+StartupWMClass=overdaw
+{{#if mime_type}}
+MimeType={{mime_type}}
+{{/if}}

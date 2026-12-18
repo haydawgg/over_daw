@@ -23,6 +23,14 @@ For the optional native **Sound Field** stereo mixer and **Cue Desk** section la
 | `daw-ui` | The egui desktop application. |
 | `overdaw-clap` | Packages the built-in plug-ins as `OverDAW.clap` for other hosts. |
 
+## Installing
+
+Installers for Windows (setup `.exe`), macOS (`.dmg`) and Linux (`.deb`
+and AppImage) are built by the
+[Release installers](.github/workflows/release.yml) workflow. See
+[packaging/README.md](packaging/README.md) for what each one includes, how
+to build them locally, and first-launch warnings on unsigned builds.
+
 ## Building
 
 The repository pins its Rust version in `rust-toolchain.toml`, so `rustup`

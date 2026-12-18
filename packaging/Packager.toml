@@ -1,0 +1,80 @@
+# cargo-packager configuration for the OverDAW installers.
+#
+# Build with `python3 scripts/package.py` (see packaging/README.md); the
+# script builds the binaries, stages them under the names below, fills in
+# `version` from Cargo.toml and runs `cargo packager` with this file.
+# Paths here are relative to this directory.
+
+name = "overdaw"
+productName = "OverDAW"
+identifier = "org.overdaw.OverDAW"
+description = "A digital audio workstation for recording, editing and mixing audio and MIDI."
+homepage = "https://github.com/haydawgg/over_daw"
+authors = ["OverDAW contributors"]
+publisher = "OverDAW"
+copyright = "Copyright (c) OverDAW contributors. Licensed under MIT or Apache-2.0."
+category = "Music"
+icons = [
+    "../crates/daw-ui/assets/icon/overdaw-16.png",
+    "../crates/daw-ui/assets/icon/overdaw-32.png",
+    "../crates/daw-ui/assets/icon/overdaw-48.png",
+    "../crates/daw-ui/assets/icon/overdaw-64.png",
+    "../crates/daw-ui/assets/icon/overdaw-128.png",
+    "../crates/daw-ui/assets/icon/overdaw-256.png",
+    "../crates/daw-ui/assets/icon/overdaw-512.png",
+    "../crates/daw-ui/assets/icon/overdaw.icns",
+    "../crates/daw-ui/assets/icon/overdaw.ico",
+]
+resources = [
+    { src = "../LICENSE-MIT", target = "LICENSE-MIT" },
+    { src = "../LICENSE-APACHE", target = "LICENSE-APACHE" },
+]
+
+# The DAW and its out-of-process CLAP host. They must sit side by side:
+# daw-engine looks for `overdaw-plugin-host` next to the running executable.
+binaries = [
+    { path = "overdaw", main = true },
+    { path = "overdaw-plugin-host", main = false },
+]
+
+[deb]
+packageName = "overdaw"
+# Libraries the app links against, plus the windowing libraries winit and
+# glutin load at runtime. `t64` names cover Ubuntu 24.04 and Debian 13.
+depends = [
+    "libc6",
+    "libgcc-s1",
+    "libasound2t64 | libasound2",
+    # LV2 hosting in the plug-in host (lilv pulls in serd, sord and sratom).
+    "liblilv-0-0",
+    "libxkbcommon0",
+    "libxkbcommon-x11-0",
+    "libx11-6",
+    "libx11-xcb1",
+    "libxcursor1",
+    "libxrandr2",
+    "libxi6",
+    "libgl1",
+    "libegl1",
+    "libwayland-client0",
+    "libwayland-egl1",
+]
+section = "sound"
+desktopTemplate = "linux/overdaw.desktop"
+
+[appimage]
+# Window-system and GL libraries come from the host system (linuxdeploy's
+# exclude list); ALSA and the C++ runtime are bundled.
+
+[macos]
+minimumSystemVersion = "11.0"
+# Microphone permission text and other keys merged into Info.plist.
+infoPlistPath = "macos/Info.plist"
+# Used only when a Developer ID identity signs the app (hardened runtime):
+# audio input, and loading third-party CLAP plug-ins signed by other teams.
+entitlements = "macos/entitlements.plist"
+
+[nsis]
+# Per-user install under %LOCALAPPDATA%\Programs: no admin prompt.
+installMode = "currentUser"
+installerIcon = "../crates/daw-ui/assets/icon/overdaw.ico"
