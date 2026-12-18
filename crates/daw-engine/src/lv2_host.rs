@@ -5,7 +5,7 @@
 //! or hanging plug-in therefore takes down only its child process. See
 //! `docs/linux-plugins.md` for what phase 1 covers.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use livi::event::LV2AtomSequence;
@@ -147,6 +147,15 @@ pub(crate) struct Lv2Instance {
     latency: u32,
     bypassed: bool,
     failed: bool,
+    /// `lv2:<uri>` without the prefix, to look up the plug-in's editor.
+    uri: String,
+    sample_rate: u32,
+    /// Every control port, input or output, for the editor.
+    control_ports: Vec<(u32, bool)>,
+    /// Shared with the editor once it has been offered to the main thread.
+    ui: Option<Arc<crate::lv2_ui::UiShared>>,
+    /// The editor changed a control since the last block.
+    ui_edited: bool,
 }
 
 impl Lv2Instance {
@@ -252,7 +261,20 @@ impl Lv2Instance {
                 .collect()
         };
         let latency_port = plugin.raw().latency_port_index();
+        let control_ports = plugin
+            .ports()
+            .filter_map(|port| match port.port_type {
+                PortType::ControlInput => Some((port.index.0 as u32, true)),
+                PortType::ControlOutput => Some((port.index.0 as u32, false)),
+                _ => None,
+            })
+            .collect();
         let mut lv2 = Self {
+            uri: uri.to_owned(),
+            sample_rate,
+            control_ports,
+            ui: None,
+            ui_edited: false,
             audio_in: block(counts.audio_inputs),
             audio_out: block(counts.audio_outputs),
             atom_in: sequences(counts.atom_sequence_inputs),
@@ -292,6 +314,150 @@ impl Lv2Instance {
 
     pub(crate) fn latency(&self) -> u32 {
         self.latency
+    }
+
+    /// Hands the plug-in's editor, if it has one OverDAW can show, to the
+    /// main thread. Returns whether there is one.
+    pub(crate) fn attach_editor(&mut self, main: &crate::child_main::MainLink) -> bool {
+        if !crate::child_editor::x11_available() {
+            return false;
+        }
+        let Some(spec) = self.editor_spec() else {
+            return false;
+        };
+        self.ui = Some(Arc::clone(&spec.shared));
+        self.publish_controls();
+        main.send(crate::child_main::MainRequest::AttachLv2Ui(Box::new(spec)))
+    }
+
+    /// The plug-in's first X11 editor whose required features the host
+    /// provides.
+    fn editor_spec(&self) -> Option<crate::lv2_ui::Lv2UiSpec> {
+        use crate::lv2_ui::{Lv2UiSpec, UiShared, X11_UI, supported_ui_feature};
+        use std::ffi::CString;
+        let plugin = self.world.plugin_by_uri(&self.uri)?;
+        let raw_world = self.world.raw();
+        let x11 = raw_world.new_uri(X11_UI);
+        let required = raw_world.new_uri(&format!("{LV2_CORE}requiredFeature"));
+        let optional = raw_world.new_uri(&format!("{LV2_CORE}optionalFeature"));
+        let fixed = [
+            raw_world.new_uri("http://lv2plug.in/ns/extensions/ui#noUserResize"),
+            raw_world.new_uri("http://lv2plug.in/ns/extensions/ui#fixedSize"),
+        ];
+        let file_path = |node: Option<livi::lilv::node::Node>| -> Option<PathBuf> {
+            Some(PathBuf::from(node?.path()?.1))
+        };
+        let uis = plugin.raw().uis()?;
+        for ui in uis.iter() {
+            if !ui.is_a(&x11) {
+                continue;
+            }
+            let ui_node = ui.uri();
+            // A UI's own data may sit in a separate file (rdfs:seeAlso).
+            let _ = raw_world.load_resource(&ui_node);
+            let needs: Vec<String> = raw_world
+                .find_nodes(Some(&ui_node), &required, None)
+                .iter()
+                .filter_map(|node| node.as_uri().map(str::to_owned))
+                .collect();
+            if needs.iter().any(|uri| !supported_ui_feature(uri)) {
+                continue;
+            }
+            let instance_access = needs
+                .iter()
+                .any(|uri| uri == "http://lv2plug.in/ns/ext/instance-access");
+            let resizable = !fixed.iter().any(|flag| {
+                raw_world.ask(Some(&ui_node), Some(&required), Some(flag))
+                    || raw_world.ask(Some(&ui_node), Some(&optional), Some(flag))
+            });
+            let (Some(binary), Some(bundle), Some(ui_uri)) = (
+                file_path(ui.binary_uri()),
+                file_path(ui.bundle_uri()),
+                ui_node.as_uri().map(str::to_owned),
+            ) else {
+                continue;
+            };
+            let mut bundle_path = bundle.display().to_string();
+            if !bundle_path.ends_with('/') {
+                bundle_path.push('/');
+            }
+            let port_count = plugin.raw().ports_count();
+            let mut is_control = vec![false; port_count];
+            for &(index, _) in &self.control_ports {
+                if let Some(slot) = is_control.get_mut(index as usize) {
+                    *slot = true;
+                }
+            }
+            let port_symbols = (0..port_count)
+                .filter_map(|index| {
+                    let port = plugin.raw().port_by_index(index)?;
+                    let symbol = port.symbol()?.as_str()?.to_owned();
+                    Some((CString::new(symbol).ok()?, index as u32))
+                })
+                .collect();
+            let instance_handle =
+                instance_access.then(|| self.instance.raw().instance().handle() as usize);
+            return Some(Lv2UiSpec {
+                plugin_uri: CString::new(self.uri.clone()).ok()?,
+                ui_uri: CString::new(ui_uri).ok()?,
+                bundle_path: CString::new(bundle_path).ok()?,
+                binary,
+                features: Arc::clone(&self.features),
+                instance_handle,
+                shared: Arc::new(UiShared::new(is_control)),
+                port_symbols,
+                sample_rate: self.sample_rate as f32,
+                resizable,
+            });
+        }
+        None
+    }
+
+    /// Whether the editor changed a control since the last block.
+    pub(crate) fn take_ui_edits(&mut self) -> bool {
+        std::mem::take(&mut self.ui_edited)
+    }
+
+    /// Applies control values the editor wrote. They become base values,
+    /// like a move of the generic control.
+    fn apply_ui_edits(&mut self) {
+        let Some(ui) = &self.ui else {
+            return;
+        };
+        // Never wait on the editor thread here.
+        let edits = match ui.edits.try_lock() {
+            Ok(mut edits) if !edits.is_empty() => std::mem::take(&mut *edits),
+            _ => return,
+        };
+        for (port, value) in edits {
+            if self.controls.iter().any(|control| control.index == port) {
+                self.set_control(port, Some(f64::from(value)), None);
+            } else if self.control_ports.contains(&(port, true)) {
+                // An input the generic controls hide (notOnGUI).
+                self.instance
+                    .set_control_input(PortIndex(port as usize), value);
+            } else {
+                continue;
+            }
+            self.ui_edited = true;
+        }
+    }
+
+    /// Publishes every control port's value for the editor.
+    fn publish_controls(&self) {
+        let Some(ui) = &self.ui else {
+            return;
+        };
+        for &(index, input) in &self.control_ports {
+            let value = if input {
+                self.instance.control_input(PortIndex(index as usize))
+            } else {
+                self.instance.control_output(PortIndex(index as usize))
+            };
+            if let Some(value) = value.filter(|v| v.is_finite()) {
+                ui.publish(index, value);
+            }
+        }
     }
 
     pub(crate) fn descriptor(&self) -> ChildDescriptor {
@@ -453,7 +619,10 @@ impl Lv2Instance {
                 }
             }
         }
-        if self.run(frames).is_err() {
+        self.apply_ui_edits();
+        let ran = self.run(frames);
+        self.publish_controls();
+        if ran.is_err() {
             self.failed = true;
             passthrough(out_l, out_r, self.role);
             return false;

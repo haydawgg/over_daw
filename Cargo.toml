@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
@@ -54,3 +54,10 @@ opt-level = 3
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# plughost-formats 0.4.2 with OverDAW's Linux VST3 support (module loading, X11
+# editors, IRunLoop). Identical to upstream on Windows and macOS. See
+# vendor/plughost-formats/OVERDAW.md.
+[patch.crates-io]
+plughost-formats = { path = "vendor/plughost-formats" }
+plughost-core = { path = "vendor/plughost-core" }

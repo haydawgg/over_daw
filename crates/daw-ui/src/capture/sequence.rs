@@ -40,6 +40,12 @@ struct Frame {
     wait: bool,
 }
 
+/// Scripted frames run on their own clock, this far apart, not the wall
+/// clock. A slow or throttled window (an occluded one can take seconds per
+/// frame) must not turn a scripted click into a long press, nor two clicks
+/// into a double click.
+const FRAME_SECONDS: f64 = 1.0 / 20.0;
+
 pub(crate) struct Sequence {
     frames: Vec<Frame>,
     index: usize,
@@ -105,6 +111,8 @@ impl Sequence {
             ctx.enable_accesskit();
         }
         input.events.clear();
+        input.time = Some(self.index as f64 * FRAME_SECONDS);
+        input.predicted_dt = FRAME_SECONDS as f32;
         // Keep just one readback in flight. Native renderers can deliver
         // callbacks asynchronously; don't repeat clicks while waiting.
         self.active = self.index == self.completed.load(Ordering::Acquire);
@@ -257,6 +265,27 @@ mod tests {
             seq.completed.fetch_add(1, Ordering::Release);
         }
         raw.events
+    }
+
+    #[test]
+    fn frames_run_on_the_script_clock_so_a_slow_window_still_clicks() {
+        let mut seq =
+            Sequence::from_json(r#"[{"x":5,"y":5},{"x":5,"y":5,"left":true},{"x":5,"y":5}]"#);
+        let ctx = egui::Context::default();
+        let mut times = Vec::new();
+        for _ in 0..3 {
+            // However long the real frame took, the input clock advances
+            // by one script frame.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let mut raw = egui::RawInput::default();
+            seq.input(&ctx, &mut raw, false);
+            times.push(raw.time.expect("scripted time"));
+            seq.index += 1;
+            seq.completed.fetch_add(1, Ordering::Release);
+        }
+        assert_eq!(times, [0.0, FRAME_SECONDS, 2.0 * FRAME_SECONDS]);
+        let press = times[2] - times[1];
+        assert!(press < 0.8, "a scripted press stays a click ({press} s)");
     }
 
     #[test]

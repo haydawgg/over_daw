@@ -220,6 +220,7 @@ impl DawApp {
         if let Some(err) = restart_error {
             self.set_status(err, true, self.last_ui_time);
         }
+        self.reload_retimed_plugins();
         // Some native editors change parameters without mark_dirty. The
         // normal snapshot path skips children with unacknowledged edits.
         if self.last_ui_time - self.clap.last_editor_capture >= 5.0
@@ -234,6 +235,44 @@ impl DawApp {
                 self.update_dirty_state();
             }
         }
+    }
+
+    /// Out-of-process plug-ins can't be reactivated in place. When one
+    /// announces a new latency or asks for a restart, capture its state and
+    /// remount the slot, so delay compensation follows the plug-in.
+    fn reload_retimed_plugins(&mut self) {
+        let retimed: Vec<_> = self
+            .clap
+            .mounted
+            .iter()
+            .filter(|(_, rec)| {
+                self.clap
+                    .instances
+                    .get_mut(&rec.instance_id)
+                    .is_some_and(|loaded| loaded.take_reload_requested())
+            })
+            .map(|(&slot, _)| slot)
+            .collect();
+        if retimed.is_empty() {
+            return;
+        }
+        let tracks: Vec<u64> = retimed.iter().map(|&(track_id, _)| track_id).collect();
+        // A failed capture still reloads from the last captured state, the
+        // same as a crash reload: the old latency would misalign the mix.
+        let _ = self.capture_track_states(&tracks);
+        let Some(ch) = &mut self.audio.engine else {
+            return;
+        };
+        for (track_id, role) in retimed {
+            ch.clap_cmd_tx.send(ClapTrackCommand::SetNode {
+                track_id,
+                role,
+                node: None,
+            });
+            self.clap.mounted.remove(&(track_id, role));
+        }
+        self.clap.param_cache = None;
+        self.sync_clap_plugins_to_engine(Some(self.last_ui_time));
     }
 
     /// Handles failures from the background (poll-driven) CLAP snapshot.

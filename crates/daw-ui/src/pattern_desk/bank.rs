@@ -78,20 +78,25 @@ impl DawApp {
                     .max_height(250.)
                     .auto_shrink([false, true])
                     .show_rows(ui, 24., count, |ui, range| {
+                        let signatures = self.project.signature_map();
                         for i in range {
-                            let (clip, name, kind) = if i < nm {
+                            let (clip, name, kind, start) = if i < nm {
                                 let c = &track.clips[i];
                                 (
                                     SelectedClip::Midi(c.id),
                                     &c.name,
                                     if c.pattern.is_some() { "STEP" } else { "MIDI" },
+                                    c.start_tick,
                                 )
                             } else {
                                 let c = &track.audio_clips[i - nm];
-                                (SelectedClip::Audio(c.id), &c.name, "AUDIO")
+                                (SelectedClip::Audio(c.id), &c.name, "AUDIO", c.start_tick)
                             };
                             ui.push_id(("bank_clip", clip), |ui| {
-                                let label = format!("{kind}  /  {name}");
+                                // The bar tells a copy from its original:
+                                // both keep the same name.
+                                let bar = signatures.position(start).bar;
+                                let label = format!("{kind}  /  {name}  ·  bar {bar}");
                                 if ui
                                     .add(
                                         egui::Button::new(&label)

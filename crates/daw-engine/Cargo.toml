@@ -10,7 +10,7 @@ license.workspace = true
 # `overdaw-plugin-host` child; see docs/linux-plugins.md. The dependency is
 # Linux-only, so this feature does nothing on Windows and macOS.
 default = ["lv2"]
-lv2 = ["dep:livi", "dep:libc"]
+lv2 = ["dep:livi", "dep:lv2_raw"]
 asio = ["cpal/asio"]
 jack = ["cpal/jack"]
 pipewire = ["cpal/pipewire"]
@@ -37,6 +37,15 @@ clack-extensions.workspace = true
 assert_no_alloc.workspace = true
 clack-extensions = { workspace = true, features = ["clack-plugin"] }
 clack-plugin.workspace = true
+# For the VST3 test plug-in below.
+vst3 = "=0.3.0"
+
+# A minimal VST3 effect (the vst3 crate's gain example), built by `cargo
+# test` so the Linux VST3 tests have a real module to load.
+[[example]]
+name = "vst3_test_gain"
+crate-type = ["cdylib"]
+path = "tests/fixtures/vst3/gain.rs"
 
 [target.'cfg(any(all(target_os = "windows", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
 plughost = "=0.4.2"
@@ -44,7 +53,16 @@ plughost-helper = "=0.4.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 livi = { version = "0.9", optional = true }
-libc = { version = "0.2", optional = true }
+# The LV2Feature struct livi uses, for handing its URID map to editors.
+lv2_raw = { version = "0.3", optional = true }
+libc = "0.2"
+# Plug-in editor windows in overdaw-plugin-host (pure Rust X11 client).
+x11rb = "0.13"
+clack-extensions = { workspace = true, features = ["posix-fd"] }
+# VST3 hosting inside overdaw-plugin-host (vendored with Linux support; see
+# vendor/plughost-formats/OVERDAW.md). Only the child process loads it.
+plughost-formats = { version = "=0.4.2", default-features = false, features = ["vst3"] }
+plughost-core = "=0.4.2"
 
 [lints.clippy]
 unwrap_used = "warn"

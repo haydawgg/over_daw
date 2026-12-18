@@ -1182,7 +1182,7 @@ checksum = "0c87e182de0887fd5361989c677c4e8f5000cd9491d6d563161a8f3a5519fc7f"
 
 [[package]]
 name = "daw-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "midly",
  "same-file",
@@ -1193,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "daw-engine"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "assert_no_alloc",
  "audio-stretch",
@@ -1207,19 +1207,24 @@ dependencies = [
  "hound",
  "libc",
  "livi",
+ "lv2_raw",
  "memmap2",
  "midir",
  "plughost",
+ "plughost-core",
+ "plughost-formats",
  "plughost-helper",
  "rtrb",
  "serde",
  "symphonia",
  "tempfile",
+ "vst3",
+ "x11rb",
 ]
 
 [[package]]
 name = "daw-mcp"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "daw-core",
  "daw-engine",
@@ -1232,7 +1237,7 @@ dependencies = [
 
 [[package]]
 name = "daw-plugins"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "assert_no_alloc",
  "clack-extensions",
@@ -1243,7 +1248,7 @@ dependencies = [
 
 [[package]]
 name = "daw-transcribe"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "daw-core",
  "daw-engine",
@@ -1261,7 +1266,7 @@ dependencies = [
 
 [[package]]
 name = "daw-ui"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "daw-core",
  "daw-engine",
@@ -3780,7 +3785,7 @@ dependencies = [
 
 [[package]]
 name = "overdaw-clap"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "clack-plugin",
  "daw-plugins",
@@ -4031,8 +4036,6 @@ dependencies = [
 [[package]]
 name = "plughost-core"
 version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8158303de16d943ca9cfe5ac808ec66c61aca5636f33f25fc3c6ec2f861873bd"
 dependencies = [
  "bitflags 2.13.2",
  "postcard",
@@ -4045,8 +4048,6 @@ dependencies = [
 [[package]]
 name = "plughost-formats"
 version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57153269eb6448427890355cbf1ffa231004a7427a0daab2ff2733d12d28bf1e"
 dependencies = [
  "block2 0.6.2",
  "clack-extensions",

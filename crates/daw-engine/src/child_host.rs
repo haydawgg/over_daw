@@ -12,16 +12,20 @@
 //! Protocol (little-endian, length-prefixed strings/blobs):
 //! parent → child: `1` INIT, `6` BLOCK with sidechain, `7` BLOCK without,
 //! `3` SAVE_STATE, `4` LOAD_STATE,
-//! `5` SHUTDOWN. Child → parent: `101` INIT_OK, `102` BLOCK_OUT,
-//! `103` STATE (u32::MAX length = error), `255` ERROR.
+//! `5` SHUTDOWN, `8` EDITOR. Child → parent: `101` INIT_OK, `102` BLOCK_OUT,
+//! `103` STATE (u32::MAX length = error), `104` EDITOR_REPLY, `255` ERROR.
 //!
 //! INIT_OK carries the plug-in latency and tail, then a [`ChildDescriptor`]
 //! (audio port counts, MIDI input, parameter list). The DAW builds a
 //! child-only node from it for formats that must never load in process
 //! (LV2, see `docs/linux-plugins.md`).
 //!
-//! The portable CLAP helper uses generic controls. The native bridge
-//! uses its own shared-memory protocol and hosts the editor as well.
+//! The child runs two threads: the protocol thread reads requests and runs
+//! the audio, and the process's main thread owns everything the plug-in
+//! formats confine to a main thread (CLAP and VST3 instances, state, timers)
+//! and, on Linux, the plug-in's own editor in an X11 window
+//! (see `child_main.rs`). The native bridge (Windows, macOS) uses its own
+//! shared-memory protocol and hosts the editor as well.
 //!
 //! The same binary answers `overdaw-plugin-host --scan-lv2 <bundle>` with
 //! one record per LV2 plug-in in the bundle (see [`run_lv2_scan`]).
@@ -37,13 +41,14 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use crate::child_main::{LoadReport, MainLink, MainRequest};
 use crate::clap_host::{ClapAudioNode, ClapPluginRole, LoadedClapPlugin};
 use crate::plugin_isolation::{HostProcessor, IsolatedClient, IsolationEvent};
 
 /// Wire-format version exchanged in the INIT handshake. Bump it whenever
 /// the parent/child byte layout changes so a stale `overdaw-plugin-host`
 /// binary is rejected at startup instead of silently misparsing events.
-const CHILD_PROTOCOL_VERSION: u32 = 5;
+const CHILD_PROTOCOL_VERSION: u32 = 6;
 
 const MSG_INIT: u8 = 1;
 const MSG_BLOCK: u8 = 6; // Includes two sidechain planes, even for a silent key.
@@ -51,21 +56,29 @@ const MSG_BLOCK_NO_SIDECHAIN: u8 = 7;
 const MSG_SAVE_STATE: u8 = 3;
 const MSG_LOAD_STATE: u8 = 4;
 const MSG_SHUTDOWN: u8 = 5;
+/// Open (op 1, then a title) or close (op 0) the plug-in's own editor.
+/// The child answers at once and opens the window in the background.
+const MSG_EDITOR: u8 = 8;
 const MSG_INIT_OK: u8 = 101;
 const MSG_BLOCK_OUT: u8 = 102;
 const MSG_STATE: u8 = 103;
+const MSG_EDITOR_REPLY: u8 = 104;
 const MSG_ERROR: u8 = 255;
 const MAX_STRING_BYTES: usize = 1 << 20;
 const MAX_STATE_BYTES: usize = 1 << 26;
 const INIT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const BLOCK_FLAG_PARAM_OUTPUT: u8 = 0x01;
 const BLOCK_FLAG_PROCESS_FAILED: u8 = 0x02;
+/// The child's editor window is opening or open.
+const BLOCK_FLAG_EDITOR_OPEN: u8 = 0x04;
+/// INIT_OK capability bit: the child can show the plug-in's own editor.
+const INIT_FLAG_HAS_EDITOR: u8 = 0x01;
 /// Generous bounds for the INIT_OK descriptor (a malformed reply must not
 /// make the parent allocate without limit).
 const MAX_CHILD_PARAMS: usize = 1 << 14;
 const MAX_PARAM_LABELS: usize = 1 << 10;
-/// How long an LV2 bundle scan may take before the helper is killed.
-const LV2_SCAN_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a bundle scan may take before the helper is killed.
+const SCAN_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub(crate) fn write_u32(out: &mut impl Write, value: u32) -> std::io::Result<()> {
     out.write_all(&value.to_le_bytes())
@@ -396,6 +409,8 @@ fn role_from_u8(value: u8) -> Option<ClapPluginRole> {
 enum ControlRequest {
     SaveState(mpsc::Sender<Option<Vec<u8>>>),
     LoadState(Vec<u8>, mpsc::Sender<bool>),
+    /// `Some(title)` opens the editor, `None` closes it.
+    Editor(Option<String>, mpsc::Sender<bool>),
 }
 
 struct PendingSave {
@@ -418,9 +433,44 @@ pub(crate) struct ChildState {
     crashed: Arc<AtomicBool>,
     last_edit: Arc<AtomicU32>,
     applied_edit: Arc<AtomicU32>,
+    /// The child reported it can show the plug-in's own editor.
+    has_editor: bool,
+    /// Mirrors the child's editor window, from each BLOCK_OUT.
+    editor_open: Arc<AtomicBool>,
 }
 
 impl ChildState {
+    /// Whether the child can show the plug-in's own editor window.
+    pub(crate) fn has_editor(&self) -> bool {
+        self.has_editor && self.sync.is_none()
+    }
+
+    /// Whether the child's editor window is opening or open.
+    pub(crate) fn editor_open(&self) -> bool {
+        !self.crashed() && self.editor_open.load(Ordering::Acquire)
+    }
+
+    /// Asks the child to open (`Some(title)`) or close (`None`) the
+    /// plug-in's editor. The child answers before the window appears, so
+    /// this never holds up audio for long.
+    pub(crate) fn editor(&self, title: Option<&str>) -> Result<(), String> {
+        if !self.has_editor() {
+            return Err("this plug-in has no editor window".to_owned());
+        }
+        if self.crashed() {
+            return Err("the isolated plug-in stopped responding".to_owned());
+        }
+        let (tx, rx) = mpsc::channel();
+        if !self.request(ControlRequest::Editor(title.map(str::to_owned), tx)) {
+            return Err("the isolated plug-in stopped responding".to_owned());
+        }
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("the plug-in host could not open the editor".to_owned()),
+            Err(_) => Err("the plug-in host did not answer".to_owned()),
+        }
+    }
+
     /// Sends `request` to whoever owns the pipe: the ring transport's host
     /// thread, or (offline) this thread through the shared pipe.
     fn request(&self, request: ControlRequest) -> bool {
@@ -683,6 +733,7 @@ struct PipeHostProcessor<W: Write + Send + 'static, R: Read + Send + 'static> {
     crashed: Arc<AtomicBool>,
     process_failed: Arc<AtomicBool>,
     param_output: Arc<AtomicBool>,
+    editor_open: Arc<AtomicBool>,
 }
 
 impl<W: Write + Send + 'static, R: Read + Send + 'static> PipeHostProcessor<W, R> {
@@ -709,6 +760,36 @@ impl<W: Write + Send + 'static, R: Read + Send + 'static> PipeHostProcessor<W, R
                         .and_then(|()| self.writer.flush())
                         .is_ok()
                         && matches!(self.read_state_reply(), Ok(Some(_)));
+                    let _ = reply.send(ok);
+                }
+                ControlRequest::Editor(title, reply) => {
+                    let result = (|| -> std::io::Result<bool> {
+                        self.writer.write_all(&[MSG_EDITOR])?;
+                        match &title {
+                            Some(title) => {
+                                self.writer.write_all(&[1])?;
+                                write_str(&mut self.writer, title)?;
+                            }
+                            None => self.writer.write_all(&[0])?,
+                        }
+                        self.writer.flush()?;
+                        let mut reply = [0_u8; 2];
+                        self.reader.read_exact(&mut reply)?;
+                        if reply[0] != MSG_EDITOR_REPLY {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "unexpected child reply",
+                            ));
+                        }
+                        Ok(reply[1] != 0)
+                    })();
+                    let ok = result.unwrap_or_else(|_| {
+                        self.crashed.store(true, Ordering::Release);
+                        false
+                    });
+                    if ok {
+                        self.editor_open.store(title.is_some(), Ordering::Release);
+                    }
                     let _ = reply.send(ok);
                 }
             }
@@ -836,6 +917,8 @@ impl<W: Write + Send + 'static, R: Read + Send + 'static> HostProcessor
                 if flags & BLOCK_FLAG_PROCESS_FAILED != 0 {
                     self.process_failed.store(true, Ordering::Release);
                 }
+                self.editor_open
+                    .store(flags & BLOCK_FLAG_EDITOR_OPEN != 0, Ordering::Release);
             }
             Err(_) => {
                 self.crashed.store(true, Ordering::Release);
@@ -992,6 +1075,7 @@ struct InitReply {
     latency: u32,
     tail: u32,
     descriptor: ChildDescriptor,
+    flags: u8,
 }
 
 fn run_init_handshake<W, R>(
@@ -1030,6 +1114,11 @@ where
                     latency: read_u32(&mut reader).map_err(|e| e.to_string())?,
                     tail: read_u32(&mut reader).map_err(|e| e.to_string())?,
                     descriptor: read_descriptor(&mut reader).map_err(|e| e.to_string())?,
+                    flags: {
+                        let mut flags = [0_u8; 1];
+                        reader.read_exact(&mut flags).map_err(|e| e.to_string())?;
+                        flags[0]
+                    },
                 })
             })();
             let _ = tx.send(result.map(|values| (values, writer, reader)));
@@ -1147,7 +1236,9 @@ fn spawn_child_from(
     let process_failed = Arc::new(AtomicBool::new(false));
     let param_output = Arc::new(AtomicBool::new(false));
     let applied_edit = Arc::new(AtomicU32::new(0));
+    let editor_open = Arc::new(AtomicBool::new(false));
     let processor = PipeHostProcessor {
+        editor_open: Arc::clone(&editor_open),
         transport: None,
         applied_edit: Arc::clone(&applied_edit),
         writer,
@@ -1196,6 +1287,8 @@ fn spawn_child_from(
                 crashed: Arc::clone(&crashed),
                 last_edit: Arc::new(AtomicU32::new(0)),
                 applied_edit,
+                has_editor: reply.flags & INIT_FLAG_HAS_EDITOR != 0,
+                editor_open,
             },
             transport,
             child: child_slot,
@@ -1277,7 +1370,10 @@ fn apply_event(node: &mut ClapAudioNode, event: &IsolationEvent) {
 }
 
 /// The descriptor a CLAP child reports, from its loaded instance.
-fn clap_descriptor(loaded: &mut LoadedClapPlugin, node: &ClapAudioNode) -> ChildDescriptor {
+pub(crate) fn clap_descriptor(
+    loaded: &mut LoadedClapPlugin,
+    node: &ClapAudioNode,
+) -> ChildDescriptor {
     let (audio_inputs, audio_outputs, midi_input) = node.child_io();
     ChildDescriptor {
         audio_inputs,
@@ -1302,64 +1398,67 @@ fn clap_descriptor(loaded: &mut LoadedClapPlugin, node: &ClapAudioNode) -> Child
     }
 }
 
-/// The plug-in a child process hosts.
+/// What INIT asks the child to load.
+pub(crate) struct LoadSpec {
+    pub(crate) bundle: String,
+    pub(crate) plugin_id: String,
+    pub(crate) plugin_name: String,
+    pub(crate) role: ClapPluginRole,
+    pub(crate) sample_rate: u32,
+    pub(crate) max_frames: usize,
+    pub(crate) midi_channel: u8,
+    pub(crate) state: Option<Vec<u8>>,
+}
+
+/// The plug-in's audio half, owned by the protocol thread. A CLAP
+/// instance's main half lives on the main thread (`child_main.rs`); an LV2
+/// instance stays here whole, as lilv's world cannot change threads.
 enum Hosted {
-    Clap {
-        loaded: LoadedClapPlugin,
-        node: Box<ClapAudioNode>,
-    },
+    Clap(Box<ClapAudioNode>),
     #[cfg(lv2_host)]
     Lv2(Box<crate::lv2_host::Lv2Instance>),
+    /// The block processor; the instance is on the main thread.
+    #[cfg(target_os = "linux")]
+    Vst3(Box<crate::vst3_host::Vst3Audio>),
 }
 
 impl Hosted {
-    #[allow(clippy::too_many_arguments)]
-    fn load(
-        bundle: &str,
-        plugin_id: &str,
-        plugin_name: &str,
-        role: ClapPluginRole,
-        sample_rate: u32,
-        max_frames: usize,
-        midi_channel: u8,
-        state: Option<&[u8]>,
-    ) -> Result<(Self, u32, u32, ChildDescriptor), String> {
-        if crate::clap_host::is_lv2_plugin_id(plugin_id) {
+    fn load(main: &MainLink, spec: LoadSpec) -> Result<(Self, LoadReport), String> {
+        #[cfg(target_os = "linux")]
+        if crate::clap_host::is_vst3_plugin_id(&spec.plugin_id) {
+            let (audio, report) = main
+                .call(|reply| MainRequest::LoadVst3(Box::new(spec), reply))
+                .ok_or_else(|| "the plug-in host's main thread stopped".to_owned())??;
+            return Ok((Self::Vst3(audio), report));
+        }
+        if crate::clap_host::is_lv2_plugin_id(&spec.plugin_id) {
             #[cfg(lv2_host)]
             {
-                let instance = crate::lv2_host::Lv2Instance::load(
-                    Path::new(bundle),
-                    plugin_id,
-                    role,
-                    sample_rate,
-                    max_frames,
-                    midi_channel,
-                    state,
+                let mut instance = crate::lv2_host::Lv2Instance::load(
+                    Path::new(&spec.bundle),
+                    &spec.plugin_id,
+                    spec.role,
+                    spec.sample_rate,
+                    spec.max_frames,
+                    spec.midi_channel,
+                    spec.state.as_deref(),
                 )?;
-                let descriptor = instance.descriptor();
-                let latency = instance.latency();
-                return Ok((Self::Lv2(Box::new(instance)), latency, 0, descriptor));
+                let has_editor = instance.attach_editor(main);
+                let report = LoadReport {
+                    latency: instance.latency(),
+                    tail: 0,
+                    descriptor: instance.descriptor(),
+                    has_editor,
+                };
+                return Ok((Self::Lv2(Box::new(instance)), report));
             }
             #[cfg(not(lv2_host))]
             return Err("this overdaw-plugin-host was built without LV2 support".to_owned());
         }
-        let (mut loaded, mut node) = LoadedClapPlugin::load_from_path(
-            Path::new(bundle),
-            plugin_id,
-            plugin_name,
-            role,
-            sample_rate,
-            max_frames,
-            state,
-        )
-        .map_err(|err| err.to_string())?;
-        if midi_channel != 0 {
-            node.set_midi_channel(midi_channel);
-        }
-        let latency = node.latency() as u32;
-        let tail = node.tail_frames();
-        let descriptor = clap_descriptor(&mut loaded, &node);
-        Ok((Self::Clap { loaded, node }, latency, tail, descriptor))
+        let (node, report) = main
+            .call(|reply| MainRequest::LoadClap(Box::new(spec), reply))
+            .ok_or_else(|| "the plug-in host's main thread stopped".to_owned())??;
+        Ok((Self::Clap(node), report))
     }
 
     /// Runs one block. Returns the BLOCK_OUT status flags.
@@ -1376,7 +1475,7 @@ impl Hosted {
         events: &[IsolationEvent],
     ) -> u8 {
         match self {
-            Self::Clap { node, .. } => {
+            Self::Clap(node) => {
                 for event in events {
                     apply_event(node, event);
                 }
@@ -1389,24 +1488,39 @@ impl Hosted {
             Self::Lv2(instance) => {
                 let _ = (sidechain, transport);
                 let ok = instance.process(in_l, in_r, out_l, out_r, frames, events);
-                u8::from(!ok) * BLOCK_FLAG_PROCESS_FAILED
+                let param_output = instance.take_ui_edits();
+                u8::from(param_output) | (u8::from(!ok) * BLOCK_FLAG_PROCESS_FAILED)
+            }
+            #[cfg(target_os = "linux")]
+            Self::Vst3(audio) => {
+                let _ = sidechain;
+                let ok = audio.process(in_l, in_r, out_l, out_r, frames, transport, events);
+                u8::from(audio.take_edits()) | (u8::from(!ok) * BLOCK_FLAG_PROCESS_FAILED)
             }
         }
     }
 
-    fn save_state(&mut self) -> Option<Vec<u8>> {
+    fn save_state(&mut self, main: &MainLink) -> Option<Vec<u8>> {
         match self {
-            Self::Clap { loaded, .. } => loaded.save_state().ok(),
+            Self::Clap(_) => main.call(MainRequest::SaveState).flatten(),
+            #[cfg(target_os = "linux")]
+            Self::Vst3(_) => main.call(MainRequest::SaveState).flatten(),
             #[cfg(lv2_host)]
             Self::Lv2(instance) => instance.save_state(),
         }
     }
 
-    fn load_state(&mut self, blob: &[u8]) -> bool {
+    fn load_state(&mut self, main: &MainLink, blob: Vec<u8>) -> bool {
         match self {
-            Self::Clap { loaded, .. } => loaded.load_state(blob).is_ok(),
+            Self::Clap(_) => main
+                .call(|reply| MainRequest::LoadState(blob, reply))
+                .unwrap_or(false),
+            #[cfg(target_os = "linux")]
+            Self::Vst3(_) => main
+                .call(|reply| MainRequest::LoadState(blob, reply))
+                .unwrap_or(false),
             #[cfg(lv2_host)]
-            Self::Lv2(instance) => instance.load_state(blob).is_ok(),
+            Self::Lv2(instance) => instance.load_state(&blob).is_ok(),
         }
     }
 }
@@ -1434,9 +1548,15 @@ fn protocol_output() -> Box<dyn Write> {
     Box::new(std::io::stdout().lock())
 }
 
-/// Child-process main loop (the `overdaw-plugin-host` binary). Returns
+/// Child-process entry point (the `overdaw-plugin-host` binary). Returns
 /// the process exit code.
 pub fn run_child_host() -> i32 {
+    crate::child_main::run(run_protocol)
+}
+
+/// The protocol thread: reads requests from the parent and answers each in
+/// order. Returns the process exit code.
+fn run_protocol(main: MainLink) -> i32 {
     let stdin = std::io::stdin();
     let mut input = std::io::BufReader::new(stdin.lock());
     let mut output = std::io::BufWriter::new(protocol_output());
@@ -1479,11 +1599,6 @@ pub fn run_child_host() -> i32 {
                         }
                         None => return Err("plug-in host handshake truncated".to_owned()),
                     }
-                    let (bundle, plugin_id, plugin_name) = (
-                        bundle.map_err(|e| e.to_string())?,
-                        plugin_id.map_err(|e| e.to_string())?,
-                        plugin_name.map_err(|e| e.to_string())?,
-                    );
                     let role = role_raw
                         .and_then(role_from_u8)
                         .ok_or_else(|| "bad role byte".to_owned())?;
@@ -1496,23 +1611,31 @@ pub fn run_child_host() -> i32 {
                             read_exact_vec(&mut input, len as usize).map_err(|e| e.to_string())?,
                         ),
                     };
-                    let (new_hosted, latency, tail, descriptor) = Hosted::load(
-                        &bundle,
-                        &plugin_id,
-                        &plugin_name,
+                    let spec = LoadSpec {
+                        bundle: bundle.map_err(|e| e.to_string())?,
+                        plugin_id: plugin_id.map_err(|e| e.to_string())?,
+                        plugin_name: plugin_name.map_err(|e| e.to_string())?,
                         role,
-                        sample_rate.unwrap_or(48_000).max(8_000),
-                        (max_frames.unwrap_or(4096) as usize).clamp(1, crate::MAX_BLOCK_FRAMES),
-                        midi_channel.unwrap_or(0).min(15),
-                        state.as_deref(),
-                    )?;
+                        sample_rate: sample_rate.unwrap_or(48_000).max(8_000),
+                        max_frames: (max_frames.unwrap_or(4096) as usize)
+                            .clamp(1, crate::MAX_BLOCK_FRAMES),
+                        midi_channel: midi_channel.unwrap_or(0).min(15),
+                        state,
+                    };
+                    let (new_hosted, report) = Hosted::load(&main, spec)?;
                     hosted = Some(new_hosted);
                     output
                         .write_all(&[MSG_INIT_OK])
                         .map_err(|e| e.to_string())?;
-                    write_u32(&mut output, latency).map_err(|e| e.to_string())?;
-                    write_u32(&mut output, tail).map_err(|e| e.to_string())?;
-                    write_descriptor(&mut output, &descriptor).map_err(|e| e.to_string())?;
+                    write_u32(&mut output, report.latency).map_err(|e| e.to_string())?;
+                    write_u32(&mut output, report.tail).map_err(|e| e.to_string())?;
+                    write_descriptor(&mut output, &report.descriptor).map_err(|e| e.to_string())?;
+                    let flags = if report.has_editor {
+                        INIT_FLAG_HAS_EDITOR
+                    } else {
+                        0
+                    };
+                    output.write_all(&[flags]).map_err(|e| e.to_string())?;
                     output.flush().map_err(|e| e.to_string())
                 })();
                 if let Err(message) = parsed {
@@ -1564,7 +1687,7 @@ pub fn run_child_host() -> i32 {
                 }
                 let mut out_l = vec![0.0_f32; frames];
                 let mut out_r = vec![0.0_f32; frames];
-                let flags = hosted.process(
+                let mut flags = hosted.process(
                     &in_l,
                     &in_r,
                     sidechain
@@ -1576,6 +1699,9 @@ pub fn run_child_host() -> i32 {
                     transport.as_ref(),
                     &events,
                 );
+                if main.editor.load(Ordering::Acquire) {
+                    flags |= BLOCK_FLAG_EDITOR_OPEN;
+                }
                 let send = (|| -> std::io::Result<()> {
                     output.write_all(&[MSG_BLOCK_OUT])?;
                     write_u64(&mut output, seq)?;
@@ -1589,7 +1715,7 @@ pub fn run_child_host() -> i32 {
                 }
             }
             MSG_SAVE_STATE => {
-                let blob = hosted.as_mut().and_then(Hosted::save_state);
+                let blob = hosted.as_mut().and_then(|h| h.save_state(&main));
                 let failed = output.write_all(&[MSG_STATE]).is_err();
                 if failed {
                     return 0;
@@ -1611,7 +1737,7 @@ pub fn run_child_host() -> i32 {
                 };
                 let ok = hosted
                     .as_mut()
-                    .is_some_and(|hosted| hosted.load_state(&blob));
+                    .is_some_and(|hosted| hosted.load_state(&main, blob));
                 let _ = output.write_all(&[MSG_STATE]);
                 if ok {
                     let _ = write_u32(&mut output, 0);
@@ -1619,6 +1745,34 @@ pub fn run_child_host() -> i32 {
                     let _ = write_u32(&mut output, u32::MAX);
                 }
                 let _ = output.flush();
+            }
+            MSG_EDITOR => {
+                let mut op = [0_u8; 1];
+                if input.read_exact(&mut op).is_err() {
+                    return 0;
+                }
+                let title = if op[0] == 1 {
+                    match read_str(&mut input) {
+                        Ok(title) => Some(title),
+                        Err(_) => return 0,
+                    }
+                } else {
+                    None
+                };
+                // Answer at once; the main thread opens the window. The
+                // flag reads "open" from now on, so the parent's next
+                // block does not mistake a slow window for a closed one.
+                let accepted = hosted.is_some();
+                if accepted {
+                    main.editor.store(title.is_some(), Ordering::Release);
+                    main.send(MainRequest::Editor(title));
+                }
+                let send = output
+                    .write_all(&[MSG_EDITOR_REPLY, u8::from(accepted)])
+                    .and_then(|()| output.flush());
+                if send.is_err() {
+                    return 0;
+                }
             }
             MSG_SHUTDOWN => return 0,
             _ => return 1,
@@ -1654,16 +1808,91 @@ pub(crate) fn scan_lv2_bundle(
     let exe = resolve_host_executable().ok_or_else(|| {
         "overdaw-plugin-host is missing. Build or install it alongside the DAW".to_owned()
     })?;
-    scan_lv2_bundle_with(&exe, bundle, LV2_SCAN_TIMEOUT)
+    scan_bundle_with(&exe, Scan::Lv2, bundle, SCAN_TIMEOUT)
 }
 
-fn scan_lv2_bundle_with(
+/// `overdaw-plugin-host --scan-vst3 <bundle>`: writes one record per VST3
+/// class in `bundle` to stdout (see `clap_host::vst3`). Loads the module,
+/// whose code runs here, in the helper. Returns the process exit code.
+pub fn run_vst3_scan(bundle: &Path) -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut output = std::io::BufWriter::new(protocol_output());
+        match crate::vst3_host::scan_bundle(bundle) {
+            Ok(records) => {
+                let written = crate::clap_host::write_vst3_scan(&mut output, &records)
+                    .and_then(|()| output.flush());
+                i32::from(written.is_err())
+            }
+            Err(message) => {
+                eprintln!("overdaw-plugin-host: {}: {message}", bundle.display());
+                1
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = bundle;
+        eprintln!("overdaw-plugin-host hosts VST3 through the bridge on this system");
+        2
+    }
+}
+
+/// Describes the VST3 classes in `bundle` through `overdaw-plugin-host
+/// --scan-vst3`, killing the helper if it takes longer than the scan timeout.
+/// A module that crashes while loading takes only the helper down.
+pub(crate) fn scan_vst3_bundle(
+    bundle: &Path,
+) -> Result<Vec<crate::clap_host::DiscoveredClapPlugin>, String> {
+    let exe = resolve_host_executable().ok_or_else(|| {
+        "overdaw-plugin-host is missing. Build or install it alongside the DAW".to_owned()
+    })?;
+    scan_bundle_with(&exe, Scan::Vst3, bundle, SCAN_TIMEOUT)
+}
+
+#[derive(Clone, Copy)]
+enum Scan {
+    Lv2,
+    Vst3,
+}
+
+impl Scan {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Lv2 => "--scan-lv2",
+            Self::Vst3 => "--scan-vst3",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Lv2 => "LV2",
+            Self::Vst3 => "VST3",
+        }
+    }
+
+    fn parse(
+        self,
+        bundle: &Path,
+        bytes: Vec<u8>,
+    ) -> std::io::Result<Vec<crate::clap_host::DiscoveredClapPlugin>> {
+        let mut input = std::io::Cursor::new(bytes);
+        match self {
+            Self::Lv2 => crate::clap_host::parse_lv2_scan(bundle, &mut input),
+            Self::Vst3 => crate::clap_host::parse_vst3_scan(bundle, &mut input),
+        }
+    }
+}
+
+fn scan_bundle_with(
     exe: &Path,
+    scan: Scan,
     bundle: &Path,
     timeout: Duration,
 ) -> Result<Vec<crate::clap_host::DiscoveredClapPlugin>, String> {
+    let label = scan.label();
     let mut child = std::process::Command::new(exe)
-        .arg("--scan-lv2")
+        .arg(scan.flag())
         .arg(bundle)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -1675,35 +1904,42 @@ fn scan_lv2_bundle_with(
         .ok_or_else(|| "plug-in host stdout unavailable".to_owned())?;
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
-        .name("lv2-scan".to_owned())
+        .name("plugin-scan".to_owned())
         .spawn(move || {
             let mut bytes = Vec::new();
             let result = stdout.read_to_end(&mut bytes).map(|_| bytes);
             let _ = tx.send(result);
         })
-        .map_err(|err| format!("could not start the LV2 scan reader: {err}"))?;
+        .map_err(|err| format!("could not start the {label} scan reader: {err}"))?;
     let bytes = match rx.recv_timeout(timeout) {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(err)) => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!("LV2 scan of {} failed: {err}", bundle.display()));
+            return Err(format!(
+                "{label} scan of {} failed: {err}",
+                bundle.display()
+            ));
         }
         Err(_) => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!("LV2 scan of {} timed out", bundle.display()));
+            return Err(format!("{label} scan of {} timed out", bundle.display()));
         }
     };
     let status = child.wait().map_err(|err| err.to_string())?;
     if !status.success() {
         return Err(format!(
-            "LV2 scan of {} failed ({status})",
+            "{label} scan of {} failed ({status})",
             bundle.display()
         ));
     }
-    crate::clap_host::parse_lv2_scan(bundle, &mut std::io::Cursor::new(bytes))
-        .map_err(|err| format!("LV2 scan of {} returned bad data: {err}", bundle.display()))
+    scan.parse(bundle, bytes).map_err(|err| {
+        format!(
+            "{label} scan of {} returned bad data: {err}",
+            bundle.display()
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1979,6 +2215,7 @@ mod tests {
             crashed: Arc::clone(&crashed),
             process_failed: Arc::clone(&process_failed),
             param_output: Arc::clone(&param_output),
+            editor_open: Arc::new(AtomicBool::new(false)),
         };
         resp_w.write_all(&[MSG_BLOCK_OUT]).unwrap();
         write_u64(&mut resp_w, 0).unwrap();
@@ -2004,5 +2241,50 @@ mod tests {
         assert!(param_output.load(Ordering::Acquire));
         assert_eq!(out_l, [0.25; 4]);
         assert_eq!(out_r, [-0.25; 4]);
+    }
+
+    #[test]
+    fn editor_requests_round_trip_and_block_flags_track_the_window() {
+        let (req_r, req_w) = std::io::pipe().unwrap();
+        let (resp_r, mut resp_w) = std::io::pipe().unwrap();
+        let (control_tx, control_rx) = mpsc::channel();
+        let editor_open = Arc::new(AtomicBool::new(false));
+        let mut processor = PipeHostProcessor {
+            transport: None,
+            writer: std::io::BufWriter::new(req_w),
+            reader: std::io::BufReader::new(resp_r),
+            control_rx,
+            applied_edit: Arc::new(AtomicU32::new(0)),
+            crashed: Arc::new(AtomicBool::new(false)),
+            process_failed: Arc::new(AtomicBool::new(false)),
+            param_output: Arc::new(AtomicBool::new(false)),
+            editor_open: Arc::clone(&editor_open),
+        };
+        // The child accepts the open request.
+        resp_w.write_all(&[MSG_EDITOR_REPLY, 1]).unwrap();
+        resp_w.flush().unwrap();
+        let (tx, rx) = mpsc::channel();
+        control_tx
+            .send(ControlRequest::Editor(Some("Lead".to_owned()), tx))
+            .unwrap();
+        processor.idle();
+        assert!(rx.recv().unwrap());
+        assert!(editor_open.load(Ordering::Acquire));
+        let mut request = std::io::BufReader::new(req_r);
+        let mut tag = [0_u8; 2];
+        request.read_exact(&mut tag).unwrap();
+        assert_eq!(tag, [MSG_EDITOR, 1]);
+        assert_eq!(read_str(&mut request).unwrap(), "Lead");
+
+        // A block without the flag means the user closed the window.
+        resp_w.write_all(&[MSG_BLOCK_OUT]).unwrap();
+        write_u64(&mut resp_w, 0).unwrap();
+        resp_w.write_all(&f32s_to_bytes(&[0.0; 2])).unwrap();
+        resp_w.write_all(&f32s_to_bytes(&[0.0; 2])).unwrap();
+        resp_w.write_all(&[0]).unwrap();
+        resp_w.flush().unwrap();
+        let (mut out_l, mut out_r) = ([0.0_f32; 2], [0.0_f32; 2]);
+        processor.process(&[0.0; 2], &[0.0; 2], &mut out_l, &mut out_r, &[]);
+        assert!(!editor_open.load(Ordering::Acquire));
     }
 }

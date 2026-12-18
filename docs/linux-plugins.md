@@ -1,6 +1,9 @@
 # Third-party plug-ins on Linux
 
-Status: phase 1 (LV2) implemented. Phase 2 (VST3) not started.
+Status: phase 1 (LV2) and phase 2 (VST3) implemented, both with the
+plug-ins' own editors. Third-party CLAP plug-ins run isolated by default, with
+their editors. All three show their editors from `overdaw-plugin-host` (see
+"Editors" below).
 
 ## Where we are
 
@@ -105,8 +108,11 @@ Linux VST3 builds. A public release has to cover LV2 first, then VST3.
 
 ### Not in phase 1
 
-- Native editors (LV2 UI extension, X11/Gtk/Qt embedding). Generic controls
-  only. Later: host the UI in the child with `suil`, as a floating window.
+- Gtk and Qt LV2 editors. Only `ui:X11UI` editors open, which is what most
+  current LV2 plug-ins ship (x42, LSP, DPF-based plug-ins). Others keep the
+  generic controls.
+- Atom-protocol editor messages (`ui:portNotification` on atom ports,
+  `patch:Set`). Editors that need them to drive the plug-in do not work.
 - Time and transport (`time:Position` atoms) for tempo-synced plug-ins.
 - Sidechain inputs, multi-bus output, CV, MIDI output.
 - Presets (`pset:Preset`) in the browser. State save and restore works.
@@ -115,20 +121,85 @@ Linux VST3 builds. A public release has to cover LV2 first, then VST3.
 - Parameter output from plug-ins (`patch:Set` on atom outputs, control
   outputs other than latency).
 
-## Phase 2: VST3 on Linux (options)
+## Editors, in the child
 
-| Option | What it takes | For | Against |
-| --- | --- | --- | --- |
-| A. Linux backend in `plughost` upstream | X11/`XEmbed` editor hosting, `.so` loading, run loop (`IRunLoop`) | One VST3 code path on all OSes; shared-memory transport and editors come with it | Depends on upstream accepting and maintaining it; we pin `=0.4.2` |
-| B. Own VST3 host in the child (`vst3` bindings crate) | Module loading, `IComponent`/`IAudioProcessor`, `IEditController`, parameter sync, state (`IBStream`), bus arrangement | Full control; reuses the child protocol and generic controls from phase 1 | Most code; VST3's COM model and threading rules are easy to get wrong |
-| C. Wrap with an external bridge (`yabridge`-style) | Nothing native | Little work | Not shippable as our default; Windows plug-ins under Wine are a different product |
+`overdaw-plugin-host` runs two threads. The protocol thread reads the DAW's
+requests and runs the audio. The process's main thread (`child_main.rs`)
+owns everything a format confines to a main thread, plus the editor: a
+top-level X11 window (Xwayland on Wayland desktops), `child_editor.rs`. Its
+loop polls the X11 connection, a wake pipe from the protocol thread, and the
+descriptors and timers the plug-in registered. Opening or closing an editor
+never blocks a block. The child answers `EDITOR` at once and reports the
+window's state in each `BLOCK_OUT`. Wire version 5 → 6.
 
-Recommendation: start with **A**. Upstream has the abstractions, and macOS and
-Windows already prove our integration. If upstream does not want it within a
-release cycle, fall back to **B** in the child, reusing the child-only node,
-the descriptor handshake and the synchronous offline transport built here.
-Editors are the hard part on Linux in either case: VST3 Linux editors expect
-an X11 parent window and an `IRunLoop` from the host.
+- **CLAP:** embedded X11 editors (`set_parent`, resizing both ways),
+  falling back to the plug-in's own floating window. `posix-fd-support` is
+  offered only in the child, where the loop polls the descriptors. Since
+  isolation no longer costs the editor, third-party CLAP plug-ins now
+  default to isolated on Linux, as on Windows and macOS.
+- **LV2:** `ui:X11UI` editors load directly (no suil), `lv2_ui.rs`. The host
+  provides `ui:parent`, `ui:resize`, `ui:idleInterface`, `ui:portMap`,
+  `ui:noUserResize`/`fixedSize`, `options` (sample rate, update rate, scale
+  factor), `instance-access`, and `urid:map`/`unmap` shared with the DSP.
+  Control values flow both ways through shared state. Editor edits mark the
+  state dirty, so the DAW's controls follow at the next save.
+- **VST3:** `IPlugView` embedded in our window, with the host `IRunLoop` its
+  frame provides (see below).
+
+## Phase 2: VST3, in the child
+
+We took option A from the earlier plan, done locally. `plughost-formats`
+0.4.2 and `plughost-core` 0.4.2 are vendored under `vendor/` with a Linux
+backend and patched in with `[patch.crates-io]`. `vendor/*/OVERDAW.md` lists
+every change. The changes add:
+
+- Linux module loading (`ModuleEntry`/`ModuleExit`,
+  `Contents/<arch>-linux/*.so`).
+- X11 editors (`kPlatformTypeX11EmbedWindowID`).
+- A host `IRunLoop` on the editor frame.
+- An editor probe.
+- A controller-only value update.
+
+On Windows and macOS the vendored crates behave exactly as upstream, and the
+bridge keeps using them through `plughost`.
+
+- **Out of process, always**, like LV2. Even the scan runs in the helper:
+  `overdaw-plugin-host --scan-vst3 <bundle>` loads the module and lists its
+  effect and instrument classes, with a timeout. A module that crashes while
+  loading takes only the helper down.
+- **IDs and state match the bridge.** The ID is `vst3:<class id>`, and the
+  project stores `plughost_core::PluginState` bytes, so a VST3 plug-in's
+  settings move between Linux, Windows and macOS. The helper's save reply
+  wraps the state with the current control values (`ODVS3` + table), which
+  refresh the DAW's generic controls; the project keeps only the state.
+- **Threads:** the instance (controller, state, editor) lives on the child's
+  main thread (`vst3_host::Vst3Main`). Its `BlockProcessor` runs on the
+  protocol thread (`Vst3Audio`). Automation from the DAW goes to the
+  processor with the block, and to the controller (so its editor follows)
+  through a queue the main thread drains. The audio thread never waits on
+  that queue. Edits made in the editor reach the processor through plughost
+  and mark the state dirty.
+- **Audio:** stereo in and out (instruments: no input, or stereo when the
+  plug-in insists). MIDI as for LV2.
+- **Parameters:** visible, writable parameters become generic controls,
+  0..1 for continuous ones and whole steps (with the plug-in's choice names
+  up to 128 steps) for stepped ones. Bypass is the host's.
+- **Search paths:** `VST3_PATH`, then `~/.vst3`, `/usr/lib/vst3`,
+  `/usr/local/lib/vst3`.
+
+## Known gaps (all formats in the child)
+
+- Gestures made in a plug-in's own editor are not recorded as automation; the
+  edit itself is kept (it is in the plug-in's state).
+- Latency changes and restart requests after load are not reported to the DAW
+  for child-only plug-ins (LV2, Linux VST3). A VST3 restart is handled in the
+  child: processing holds, the main thread prepares it again, and audio
+  resumes.
+- Parameter text uses the generic display (numbers, or the step names), not
+  the plug-in's own formatting.
+- Sidechain inputs, multi-bus output and MIDI output.
+- An isolated CLAP plug-in still loads an inactive copy in the DAW process
+  for its parameter list (the "shadow" instance). LV2 and VST3 do not.
 
 ## Build dependencies
 
@@ -150,6 +221,9 @@ libclang is needed. To build without it: `--no-default-features` on
 | `lv2-sys` 2 | MIT OR Apache-2.0 | |
 | `lv2_raw` 0.3 | ISC OR MIT OR Apache-2.0 | |
 | `ringbuf` 0.5 | MIT OR Apache-2.0 | |
+| `plughost-formats` / `plughost-core` 0.4.2 (vendored, patched) | MIT OR Apache-2.0 | Changes listed in `vendor/*/OVERDAW.md` |
+| `vst3` 0.3 | MIT OR Apache-2.0 | Bindings; the test plug-in is its `gain` example |
+| `x11rb` 0.13 | MIT OR Apache-2.0 | Pure-Rust X11 client for editor windows |
 | `libc` 0.2 | MIT OR Apache-2.0 | |
 | lilv (C library) | ISC | Linked dynamically from the system |
 | serd, sord, sratom, zix (lilv's dependencies) | ISC | |
@@ -175,3 +249,11 @@ process. Their licenses (x42 and LSP are GPL) do not affect OverDAW's.
   when there is none.
 - The crash test kills the child mid-playback and checks that the node turns
   silent and reports a crash.
+- The LV2 fixture has an X11 editor (`overdaw_test_ui.c`). It draws nothing,
+  but it writes a control value back, so the test checks that an editor edit
+  reaches the DSP and the DAW's controls. It skips without a display.
+- The VST3 tests bundle the `vst3_test_gain` example
+  (`tests/fixtures/vst3/gain.rs`, built by `cargo test`). They cover the
+  scan, a broken module, offline and live audio, automation, state in the
+  bridge's format, and an editor view whose run-loop timer edits the gain.
+  They skip when the example was not built (for example `cargo test --lib`).

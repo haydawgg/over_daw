@@ -118,6 +118,13 @@ pub(super) struct Control {
     clap: bool,
     offline: bool,
     rescan: bool,
+    /// The helper reported a timing change (new latency, restart request)
+    /// that only a reload applies: the node's delay compensation is fixed.
+    reload: bool,
+    /// Latency the node was built with (plug-in plus realtime transport).
+    latency: u32,
+    /// Most recently reported native tail, in frames.
+    tail: u32,
     last_poll: Instant,
 }
 
@@ -314,6 +321,9 @@ pub(super) fn load(
         clap,
         offline: live_buffer.is_none(),
         rescan: false,
+        reload: false,
+        latency,
+        tail,
         last_poll: Instant::now(),
     };
     let mut node = Box::new(ClapAudioNode::new_processor(

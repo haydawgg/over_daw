@@ -5,7 +5,13 @@
 #   scripts/walk-beat-to-export.sh target/release/daw-ui /tmp/walk
 #
 # Needs a display (or run under xvfb-run). Uses a private profile, so your
-# settings and recent files are untouched. The output directory gets
+# settings and recent files are untouched. WALK_SIZE sets the logical window
+# size (default 1280x800; 1280x720 is the study's 1080p-at-150% condition).
+# WALK_TIMEOUT is the run's limit in seconds (default 180). A window the
+# compositor throttles (hidden, behind others, screen locked) can take seconds
+# per frame; scripted input keeps its own clock, so only the time grows. On a
+# Wayland session whose window is not on screen, run with WAYLAND_DISPLAY= to
+# go through Xwayland, or under xvfb-run. The output directory gets
 # walk.overdaw.json, walk.wav, walk.mp4 (if ffmpeg is installed) and frames.ppm.
 set -euo pipefail
 bin=$(realpath "$1"); out=$(realpath -m "$2")
@@ -37,6 +43,11 @@ key("ArrowRight", alt=True)
 click("Rack"); idle(6)
 click("Playlist"); idle(8)
 click("Place copy"); idle(10)                   # a second copy at the destination bar
+click("Rack"); idle(6)
+click("STEP  /  Step pattern  ·  bar 5"); idle(6)   # pick the copy by its bar
+click("Snare step 3: off"); idle(6)             # make the copy different
+key("Z", cmd=True)                             # Undo, then Redo, the change
+key("Z", cmd=True, shift=True)
 key("S", cmd=True, pick=f"{out}/walk.overdaw.json")  # first save opens the picker
 idle(6)
 key("K", cmd=True)
@@ -47,8 +58,8 @@ frames.append({"wait": True}); idle(8)
 open(script, "w").write(json.dumps(frames))
 PY
 
-OVERDAW_CAPTURE=- OVERDAW_CAPTURE_SCENARIO=steps OVERDAW_CAPTURE_SIZE=1280x800 \
-OVERDAW_CAPTURE_SCRIPT="$profile/walk.json" timeout 180 "$bin" --pattern-desk \
+OVERDAW_CAPTURE=- OVERDAW_CAPTURE_SCENARIO=steps OVERDAW_CAPTURE_SIZE="${WALK_SIZE:-1280x800}" \
+OVERDAW_CAPTURE_SCRIPT="$profile/walk.json" timeout "${WALK_TIMEOUT:-180}" "$bin" --pattern-desk \
     > "$out/frames.ppm" 2> "$out/stderr.txt" || { tail -20 "$out/stderr.txt"; exit 1; }
 if command -v ffmpeg >/dev/null; then
     ffmpeg -nostdin -y -hide_banner -loglevel error -f image2pipe -framerate 12 -vcodec ppm \
@@ -81,6 +92,8 @@ check(hit(first, 0, 2) is None, "kick step 3 was undone")
 hat = hit(first, 2, 6)
 check(hat is not None and hat.get("nudge") == 80, f"closed hat step 7 nudged 60 -> 80 (got {hat and hat.get('nudge')})")
 check(hit(copy, 0, 1) is not None, "the copy carries the new kick")
+check(hit(copy, 1, 2) is not None, "the copy's own snare (step 3) is back after Undo and Redo")
+check(hit(first, 1, 2) is None, "the original kept its snare row")
 
 data = open(f"{out}/walk.wav", "rb").read()
 check(data[:4] == b"RIFF" and data[8:12] == b"WAVE", "walk.wav is a RIFF/WAVE file")
