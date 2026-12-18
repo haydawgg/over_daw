@@ -471,7 +471,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "upsert_drum_pattern",
-            "description": "Create or update a native OverDAW 16th-note step-sequencer drum pattern with ASCII grids, per-lane swing, variations A-D, chains, probability, and hi-hat ratchets.",
+            "description": "Create or update a native OverDAW 16th-note step-sequencer drum pattern with ASCII grids, per-lane swing, per-hit timing (nudge), variations A-D, chains, probability, and hi-hat ratchets.",
             "inputSchema": {
                 "type": "object",
                 "required": ["track"],
@@ -490,11 +490,16 @@ pub fn tool_definitions() -> Vec<Value> {
                     "seed": { "type": "integer", "description": "Deterministic PRNG seed for hit `chance`." },
                     "default_velocity": { "type": "integer", "minimum": 1, "maximum": 127 },
                     "clear": { "type": "boolean", "description": "Clear target variation before writing lanes (defaults to true on a new clip, false when updating an existing pattern clip)." },
+                    "reset_timing": { "type": "boolean", "default": false, "description": "Put rewritten hits back on the grid. By default, rewriting a lane keeps each surviving hit's timing (nudge), including timing the user set by hand." },
+                    "timing": {
+                        "type": "object",
+                        "description": "Move existing hits in `variation` off the 16th grid without restating them: drum lane -> { step: ticks }, e.g. { \"snare\": { \"4\": 20, \"12\": 20 } } lays the backbeat back. One step is 240 ticks; nudge is -120..=120 (0..=120 on step 0), negative plays early, 0 puts the hit back on the grid. get_clip_detail reports current timing."
+                    },
                     "looped": { "type": "boolean" },
                     "clip_length": { "description": "Optional timeline clip length (e.g. \"4 bars\") when looped." },
                     "lanes": {
                         "type": "object",
-                        "description": "Map of drum lane (kick, snare, closed_hat, open_hat, clap, rim, tom_low, crash, ride, etc.) -> grid string ('.' rest, 'x' hit, 'X' accent, 'o' ghost, '2'-'4' ratchets, spaces/'|' ignored) or step array."
+                        "description": "Map of drum lane (kick, snare, closed_hat, open_hat, clap, rim, tom_low, crash, ride, etc.) -> grid string ('.' rest, 'x' hit, 'X' accent, 'o' ghost, '2'-'4' ratchets, spaces/'|' ignored) or step array. Step objects take step, velocity, chance, repeats, accent and nudge (ticks, -120..=120; 0..=120 on step 0)."
                     },
                     "variations": {
                         "type": "object",
