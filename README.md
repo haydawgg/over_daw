@@ -90,7 +90,14 @@ filter by name rather than paging through everything.
 
 Start with **Read-Only Lock** to inspect the arrangement and meters. OverDAW
 remembers the lock across restarts. Unlock to edit, control playback or bounce.
-A batch is one undo step. Updating a drum grid preserves manual MIDI by
+A batch is one undo step. To preview it, send `batch` with `dry_run: true`.
+Apply by repeating the exact `actions` with the returned `preview_id` and
+omitting `dry_run`. Only the latest successful preview is available. It
+can be used once. If the song changes, including undo or redo, preview
+again. Playback alone does not invalidate a preview. Direct batches still
+work when there is no pending preview.
+
+Updating a drum grid preserves manual MIDI by
 default. Explicitly passing `replace_modified_midi: true` discards that clip's
 manual edits, controllers and takes.
 

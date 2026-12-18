@@ -30,6 +30,7 @@ impl Entry {
 /// Coalesced Undo/Redo history stack storing normalized [`Project`] snapshots.
 #[derive(Debug, Clone)]
 pub struct UndoHistory {
+    revision: u64,
     capacity: usize,
     undo_stack: VecDeque<Entry>,
     redo_stack: Vec<Entry>,
@@ -47,6 +48,7 @@ impl UndoHistory {
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         Self {
+            revision: 0,
             capacity: capacity.max(1),
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
@@ -78,9 +80,17 @@ impl UndoHistory {
         self.redo_stack.len()
     }
 
+    /// Session-local change counter. Unlike stack depth, this changes even
+    /// at capacity and after undo followed by redo. Pair with a document ID.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// Clears all undo, redo, and active gesture snapshots.
     pub fn clear(&mut self) {
         self.undo_stack.clear();
+        self.revision = self.revision.wrapping_add(1);
         self.redo_stack.clear();
         self.gesture_start = None;
     }
@@ -168,6 +178,7 @@ impl UndoHistory {
         // With nothing to undo, a drag in progress stays open: dropping
         // its start here used to lose the drag's step.
         let prev = self.undo_stack.pop_back()?;
+        self.revision = self.revision.wrapping_add(1);
         self.gesture_start = None;
         let label = prev
             .label
@@ -239,6 +250,7 @@ impl UndoHistory {
             self.undo_stack.pop_front();
         }
         self.undo_stack.push_back(snapshot);
+        self.revision = self.revision.wrapping_add(1);
     }
 }
 
