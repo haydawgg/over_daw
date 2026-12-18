@@ -109,9 +109,11 @@ impl DawApp {
                 if ui
                     .add_enabled(
                         !locked && self.selected_clip.is_some(),
-                        egui::Button::new("Play from clip"),
+                        egui::Button::new("Play song from here"),
                     )
-                    .on_hover_text("Play the song from this clip; other channels stay audible")
+                    .on_hover_text(
+                        "Play the whole song from this clip's start; every channel stays audible",
+                    )
                     .clicked()
                 {
                     listen = true;

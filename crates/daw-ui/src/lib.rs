@@ -30,6 +30,7 @@ mod delay_capture;
 mod demo;
 mod device_chain;
 mod edit;
+mod edit_target;
 mod editor_panel;
 mod engine_commands;
 mod engine_sync;

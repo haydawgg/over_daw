@@ -251,6 +251,17 @@ impl DawApp {
                     {
                         self.run_command(CommandId::SampleBrowser, ui.ctx(), self.last_ui_time);
                     }
+                    if chip(
+                        ui,
+                        "● Record into timeline",
+                        false,
+                        "Switch to the classic timeline with the record track armed and selected",
+                    )
+                    .clicked()
+                    {
+                        self.record_into_timeline(self.last_ui_time);
+                    }
+                    self.draw_target_chips(ui);
                     if bank_toggle
                         && chip(
                             ui,
@@ -335,6 +346,45 @@ impl DawApp {
         self.desk.target_bar = None;
         self.desk.page = 0;
         self.desk.chain_slot = 0;
+    }
+    /// The recording-first path out of the desk: back to the classic
+    /// timeline with the record track armed and selected, ready for Record.
+    pub(crate) fn record_into_timeline(&mut self, time: f64) {
+        self.set_desk_open(false);
+        self.focus.editor = EditorFocus::Timeline;
+        let armed = self.project.tracks.iter().find(|t| t.armed).map(|t| t.id);
+        let target = armed.or_else(|| {
+            self.selected_track_id.filter(|&id| {
+                self.project
+                    .track(id)
+                    .is_some_and(|t| t.accepts_clips() && !t.is_frozen())
+            })
+        });
+        let Some(id) = target else {
+            self.set_status(
+                "Select a track, then arm it (●) to record into the timeline",
+                true,
+                time,
+            );
+            return;
+        };
+        if armed.is_none() {
+            crate::recording::set_track_armed(&mut self.project, id, true);
+            self.sync_armed_track();
+        }
+        self.selected_track_id = Some(id);
+        self.selected_clip = None;
+        self.timeline.selection.clear();
+        let name = self
+            .project
+            .track(id)
+            .map(|t| t.name.clone())
+            .unwrap_or_default();
+        self.set_status(
+            format!("Recording to {name}: press Record (R) to start"),
+            false,
+            time,
+        );
     }
     fn desk_edit_lock(&self) -> Option<&'static str> {
         if self.recording.timing_locked() {

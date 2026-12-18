@@ -418,6 +418,10 @@ impl DawApp {
         self.layout.show_start = false;
         match choice {
             Choice::Starter(starter) => {
+                if starter == Starter::Record {
+                    // Recording-first: straight to the classic timeline.
+                    self.set_desk_open(false);
+                }
                 self.request_project_action(ProjectAction::Starter(starter), ui_time)
             }
             Choice::Empty => self.request_project_action(ProjectAction::New, ui_time),

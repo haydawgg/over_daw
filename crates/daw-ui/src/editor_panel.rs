@@ -155,9 +155,17 @@ impl DawApp {
                 {
                     self.studio.show_takes();
                 }
-                if ui.small_button("Play from clip").clicked() {
+                if ui
+                    .small_button("Play song from here")
+                    .on_hover_text("Play the whole song from this clip's start")
+                    .clicked()
+                {
                     self.play_from_take(clip.start_tick, &ctx, ui_time);
                 }
+            }
+            if self.bottom_tab == BottomTab::PianoRoll {
+                ui.add_space(6.0);
+                self.draw_target_chips(ui);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let on = self.layout.devices_under;

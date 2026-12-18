@@ -153,3 +153,77 @@ fn play_from_clip_seeks_the_real_engine_and_yields_stereo_audio() {
     assert_eq!(app.project.transport.loop_region, original_loop);
     assert!(!app.project.track(t).unwrap().solo);
 }
+
+/// The 1.0 core flow: program a beat, place a copy at bar 5, edit the copy,
+/// undo that edit, then export the song and hear both phrases.
+#[test]
+fn beat_to_export_keeps_the_original_and_undo_restores_the_variation() {
+    use daw_engine::{ExportConfig, decode_audio_file, export_project_to_wav};
+    let (mut a, t, c) = seed();
+    for step in [0, 4, 8, 12] {
+        assert!(a.desk_hit(t, c, hit(0, step, false)), "kick on {step}");
+    }
+    let original = a.project.clip(t, c).unwrap().clone();
+    a.desk_place(4).unwrap();
+    let (_, copy) = a.pattern_target().unwrap();
+    assert_ne!(copy, c);
+    let meter = a.project.signature_map();
+    assert_eq!(
+        a.project.clip(t, copy).unwrap().start_tick,
+        meter.bar_tick(4)
+    );
+    let placed = a.project.clip(t, copy).unwrap().clone();
+
+    // Editing the variation leaves the original alone.
+    assert!(a.desk_hit(t, copy, hit(1, 2, false)));
+    assert_ne!(a.project.clip(t, copy), Some(&placed));
+    assert_eq!(a.project.clip(t, c), Some(&original));
+
+    // One Undo takes back just that edit.
+    a.perform_undo(1.);
+    assert_eq!(a.project.clip(t, copy), Some(&placed));
+    assert_eq!(a.project.clip(t, c), Some(&original));
+
+    // The exported song sounds in both the original and the copy.
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("beat.wav");
+    let config = ExportConfig {
+        dither: false,
+        ..Default::default()
+    };
+    let summary = export_project_to_wav(&a.project, &wav, config).unwrap();
+    assert!(summary.peak_amplitude > 0.01, "{summary:?}");
+    let mix = decode_audio_file(&wav).unwrap();
+    let tempo = a.project.tempo_map();
+    let frame = |tick| tempo.tick_to_sample(tick, mix.sample_rate) as usize;
+    for (label, bar) in [("original", 0), ("copy at bar 5", 4)] {
+        let from = frame(meter.bar_tick(bar));
+        let to = frame(meter.bar_tick(bar + 1)).min(mix.left_slice().len());
+        assert!(
+            mix.left_slice()[from..to].iter().any(|v| v.abs() > 0.01),
+            "{label} is audible"
+        );
+    }
+}
+
+#[test]
+fn record_into_timeline_leaves_the_desk_with_the_record_track_armed() {
+    let (mut a, t, _) = seed();
+    for track in &mut a.project.tracks {
+        track.armed = false;
+    }
+    let keys = a.project.add_track("Lead Synth 2").unwrap();
+    a.selected_track_id = Some(keys);
+    assert!(a.desk.open);
+    a.record_into_timeline(1.);
+    assert!(!a.desk.open, "back in the classic workspace");
+    assert!(a.project.track(keys).unwrap().armed);
+    assert!(!a.project.track(t).unwrap().armed);
+    assert_eq!(a.selected_track_id, Some(keys));
+    assert_eq!(a.recording_target().as_deref(), Some("Lead Synth 2"));
+
+    // Editing another track keeps both targets visible and distinct.
+    a.selected_track_id = Some(t);
+    let (editing, _) = a.editing_target().unwrap();
+    assert_ne!(Some(editing), a.recording_target());
+}
