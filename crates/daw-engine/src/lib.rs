@@ -37,6 +37,8 @@ pub mod sequencer;
 pub mod silence;
 pub mod synth;
 mod tempo_clip;
+#[cfg(target_os = "linux")]
+mod vst3_host;
 
 pub use audio_edit::{
     AudioEdit, AudioEditError, MAX_CLIP_FRAMES, detect_transients, process_audio_window,

@@ -6,6 +6,8 @@
 //! The window lives on the child's main thread, next to the plug-in's
 //! timers and descriptors, so a slow editor never delays audio.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -184,6 +186,7 @@ impl X11 {
     }
 
     /// The size of `window`, if it exists.
+    #[cfg(lv2_host)]
     fn geometry(&self, window: u32) -> Option<(u32, u32)> {
         if window == 0 {
             return None;
@@ -194,6 +197,7 @@ impl X11 {
     }
 
     /// Resizes an editor's own window inside ours.
+    #[cfg(lv2_host)]
     fn resize_child(&self, window: u32, (width, height): (u32, u32)) {
         if window == 0 {
             return;
@@ -268,13 +272,23 @@ enum Open {
         window: u32,
         ui: Box<crate::lv2_ui::Lv2Ui>,
     },
+    /// A VST3 view in our window. `size` is shared with the view's resize
+    /// callback, which resizes the window itself.
+    Vst3 {
+        window: u32,
+        size: Rc<Cell<(u32, u32)>>,
+        resizable: bool,
+    },
+    /// A VST3 view in a window of its own.
+    Vst3Floating,
 }
 
 /// The child's editor: at most one window, opened and closed on request.
 pub(crate) struct EditorHost {
     /// Shared with the protocol thread, which reports it in BLOCK_OUT.
     flag: Arc<AtomicBool>,
-    x11: Option<X11>,
+    /// Shared with a VST3 editor's resize callback.
+    x11: Option<Rc<X11>>,
     open: Option<Open>,
     #[cfg(lv2_host)]
     lv2: Option<crate::lv2_ui::Lv2UiSpec>,
@@ -298,9 +312,9 @@ impl EditorHost {
 
     fn x11(&mut self) -> Result<&X11, String> {
         if self.x11.is_none() {
-            self.x11 = Some(X11::connect()?);
+            self.x11 = Some(Rc::new(X11::connect()?));
         }
-        Ok(self.x11.as_ref().expect("connected above"))
+        Ok(self.x11.as_deref().expect("connected above"))
     }
 
     pub(crate) fn open(&mut self, plugin: Option<&mut LoadedClapPlugin>, title: &str) {
@@ -318,7 +332,13 @@ impl EditorHost {
                 }
                 Ok(())
             }
-            Some(Open::ClapFloating) => Ok(()),
+            Some(Open::Vst3 { window, .. }) => {
+                if let Some(x11) = &self.x11 {
+                    x11.raise(*window);
+                }
+                Ok(())
+            }
+            Some(Open::ClapFloating | Open::Vst3Floating) => Ok(()),
             None => self.open_new(plugin, title),
         };
         if let Err(message) = result {
@@ -430,7 +450,13 @@ impl EditorHost {
                     x11.destroy(window);
                 }
             }
-            None => {}
+            // `close_vst3` detaches the view first.
+            Some(Open::Vst3 { window, .. }) => {
+                if let Some(x11) = &self.x11 {
+                    x11.destroy(window);
+                }
+            }
+            Some(Open::Vst3Floating) | None => {}
         }
         self.flag.store(false, Ordering::Release);
     }
@@ -513,7 +539,7 @@ impl EditorHost {
                     x11.resize(*window, wanted, ui.resizable());
                 }
             }
-            None => {}
+            Some(Open::Vst3 { .. } | Open::Vst3Floating) | None => {}
         }
         if close {
             self.close(plugin);
@@ -527,6 +553,10 @@ impl EditorHost {
         let mut fds = Vec::new();
         if let Some(x11) = &self.x11 {
             fds.push((x11.fd(), libc::POLLIN));
+        }
+        // A VST3 editor's descriptors (`IRunLoop`); none for other formats.
+        for fd in plughost_formats::vst3::run_loop::watched_fds() {
+            fds.push((fd, libc::POLLIN));
         }
         if let Some(plugin) = plugin {
             for (fd, flags) in plugin.posix_fds() {
@@ -556,7 +586,7 @@ impl EditorHost {
         let Some(plugin) = plugin else {
             return;
         };
-        let x11_fd = self.x11.as_ref().map(X11::fd);
+        let x11_fd = self.x11.as_ref().map(|x11| x11.fd());
         for &(fd, revents) in fired {
             if Some(fd) == x11_fd {
                 continue;
@@ -572,6 +602,137 @@ impl EditorHost {
                 flags |= FdFlags::ERROR;
             }
             plugin.on_posix_fd(fd, flags);
+        }
+    }
+}
+
+/// When the next VST3 editor timer is due.
+pub(crate) fn vst3_next_timer() -> Option<std::time::Instant> {
+    plughost_formats::vst3::run_loop::next_timer()
+}
+
+impl EditorHost {
+    /// Opens the VST3 editor, or raises it when it is open.
+    pub(crate) fn open_vst3(&mut self, plugin: &mut crate::vst3_host::Vst3Main, title: &str) {
+        let result = match &self.open {
+            Some(Open::Vst3 { window, .. }) => {
+                if let Some(x11) = &self.x11 {
+                    x11.raise(*window);
+                }
+                Ok(())
+            }
+            Some(Open::Vst3Floating) => Ok(()),
+            _ => self.open_new_vst3(plugin, title),
+        };
+        if let Err(message) = result {
+            eprintln!("overdaw-plugin-host: {message}");
+            self.flag.store(false, Ordering::Release);
+        } else {
+            self.flag.store(true, Ordering::Release);
+        }
+    }
+
+    fn open_new_vst3(
+        &mut self,
+        plugin: &mut crate::vst3_host::Vst3Main,
+        title: &str,
+    ) -> Result<(), String> {
+        self.x11()?;
+        let x11 = Rc::clone(self.x11.as_ref().expect("connected above"));
+        let window = x11.create_window((640, 480), title, true)?;
+        let size = Rc::new(Cell::new((640, 480)));
+        let resizable = Rc::new(Cell::new(true));
+        let resize: plughost_formats::ResizeRequest = {
+            let (x11, size, resizable) = (Rc::clone(&x11), Rc::clone(&size), Rc::clone(&resizable));
+            Box::new(move |width, height| {
+                let wanted = clamp_size(width, height);
+                x11.resize(window, wanted, resizable.get());
+                size.set(wanted);
+                true
+            })
+        };
+        match plugin.open_editor(window, resize) {
+            Ok(plughost_formats::EditorView::Embedded { width, height }) => {
+                let can_resize = plugin.editor_can_resize();
+                resizable.set(can_resize);
+                let wanted = clamp_size(width, height);
+                x11.resize(window, wanted, can_resize);
+                size.set(wanted);
+                self.open = Some(Open::Vst3 {
+                    window,
+                    size,
+                    resizable: can_resize,
+                });
+                Ok(())
+            }
+            Ok(_) => {
+                x11.destroy(window);
+                self.open = Some(Open::Vst3Floating);
+                Ok(())
+            }
+            Err(message) => {
+                x11.destroy(window);
+                Err(message)
+            }
+        }
+    }
+
+    pub(crate) fn close_vst3(&mut self, plugin: &mut crate::vst3_host::Vst3Main) {
+        if matches!(self.open, Some(Open::Vst3 { .. } | Open::Vst3Floating)) {
+            plugin.close_editor();
+        }
+        self.close(None);
+    }
+
+    /// Timers, window events and resizes for an open VST3 editor.
+    pub(crate) fn poll_vst3(&mut self, plugin: &mut crate::vst3_host::Vst3Main) {
+        plughost_formats::vst3::run_loop::fire_due_timers();
+        let events = match (&self.open, &self.x11) {
+            (Some(Open::Vst3 { window, .. }), Some(x11)) => x11.events(*window),
+            (_, Some(x11)) => {
+                let _ = x11.events(0);
+                Vec::new()
+            }
+            _ => Vec::new(),
+        };
+        let mut close = plugin.editor_closed_itself();
+        if let Some(Open::Vst3 {
+            window,
+            size,
+            resizable,
+        }) = &self.open
+        {
+            let x11 = self.x11.as_ref().expect("a VST3 editor has a window");
+            for event in events {
+                match event {
+                    WindowEvent::Close => close = true,
+                    WindowEvent::Resized(width, height)
+                        if *resizable && (width, height) != size.get() =>
+                    {
+                        if let Some(taken) = plugin.resize_editor(width, height) {
+                            let taken = clamp_size(taken.0, taken.1);
+                            if taken != (width, height) {
+                                x11.resize(*window, taken, true);
+                            }
+                            size.set(taken);
+                        }
+                    }
+                    WindowEvent::Resized(..) => {}
+                }
+            }
+        }
+        if close && self.open.is_some() {
+            self.close_vst3(plugin);
+        }
+    }
+
+    /// Hands ready descriptors to the VST3 editor that registered them.
+    pub(crate) fn vst3_fds_ready(&mut self, fired: &[(i32, i16)]) {
+        let x11_fd = self.x11.as_ref().map(|x11| x11.fd());
+        for &(fd, _) in fired {
+            if Some(fd) != x11_fd {
+                plughost_formats::vst3::run_loop::dispatch_fd(fd);
+            }
         }
     }
 }

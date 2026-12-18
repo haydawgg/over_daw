@@ -77,8 +77,8 @@ const INIT_FLAG_HAS_EDITOR: u8 = 0x01;
 /// make the parent allocate without limit).
 const MAX_CHILD_PARAMS: usize = 1 << 14;
 const MAX_PARAM_LABELS: usize = 1 << 10;
-/// How long an LV2 bundle scan may take before the helper is killed.
-const LV2_SCAN_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a bundle scan may take before the helper is killed.
+const SCAN_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub(crate) fn write_u32(out: &mut impl Write, value: u32) -> std::io::Result<()> {
     out.write_all(&value.to_le_bytes())
@@ -1417,10 +1417,20 @@ enum Hosted {
     Clap(Box<ClapAudioNode>),
     #[cfg(lv2_host)]
     Lv2(Box<crate::lv2_host::Lv2Instance>),
+    /// The block processor; the instance is on the main thread.
+    #[cfg(target_os = "linux")]
+    Vst3(Box<crate::vst3_host::Vst3Audio>),
 }
 
 impl Hosted {
     fn load(main: &MainLink, spec: LoadSpec) -> Result<(Self, LoadReport), String> {
+        #[cfg(target_os = "linux")]
+        if crate::clap_host::is_vst3_plugin_id(&spec.plugin_id) {
+            let (audio, report) = main
+                .call(|reply| MainRequest::LoadVst3(Box::new(spec), reply))
+                .ok_or_else(|| "the plug-in host's main thread stopped".to_owned())??;
+            return Ok((Self::Vst3(audio), report));
+        }
         if crate::clap_host::is_lv2_plugin_id(&spec.plugin_id) {
             #[cfg(lv2_host)]
             {
@@ -1481,12 +1491,20 @@ impl Hosted {
                 let param_output = instance.take_ui_edits();
                 u8::from(param_output) | (u8::from(!ok) * BLOCK_FLAG_PROCESS_FAILED)
             }
+            #[cfg(target_os = "linux")]
+            Self::Vst3(audio) => {
+                let _ = sidechain;
+                let ok = audio.process(in_l, in_r, out_l, out_r, frames, transport, events);
+                u8::from(audio.take_edits()) | (u8::from(!ok) * BLOCK_FLAG_PROCESS_FAILED)
+            }
         }
     }
 
     fn save_state(&mut self, main: &MainLink) -> Option<Vec<u8>> {
         match self {
             Self::Clap(_) => main.call(MainRequest::SaveState).flatten(),
+            #[cfg(target_os = "linux")]
+            Self::Vst3(_) => main.call(MainRequest::SaveState).flatten(),
             #[cfg(lv2_host)]
             Self::Lv2(instance) => instance.save_state(),
         }
@@ -1495,6 +1513,10 @@ impl Hosted {
     fn load_state(&mut self, main: &MainLink, blob: Vec<u8>) -> bool {
         match self {
             Self::Clap(_) => main
+                .call(|reply| MainRequest::LoadState(blob, reply))
+                .unwrap_or(false),
+            #[cfg(target_os = "linux")]
+            Self::Vst3(_) => main
                 .call(|reply| MainRequest::LoadState(blob, reply))
                 .unwrap_or(false),
             #[cfg(lv2_host)]
@@ -1786,16 +1808,91 @@ pub(crate) fn scan_lv2_bundle(
     let exe = resolve_host_executable().ok_or_else(|| {
         "overdaw-plugin-host is missing. Build or install it alongside the DAW".to_owned()
     })?;
-    scan_lv2_bundle_with(&exe, bundle, LV2_SCAN_TIMEOUT)
+    scan_bundle_with(&exe, Scan::Lv2, bundle, SCAN_TIMEOUT)
 }
 
-fn scan_lv2_bundle_with(
+/// `overdaw-plugin-host --scan-vst3 <bundle>`: writes one record per VST3
+/// class in `bundle` to stdout (see `clap_host::vst3`). Loads the module,
+/// whose code runs here, in the helper. Returns the process exit code.
+pub fn run_vst3_scan(bundle: &Path) -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut output = std::io::BufWriter::new(protocol_output());
+        match crate::vst3_host::scan_bundle(bundle) {
+            Ok(records) => {
+                let written = crate::clap_host::write_vst3_scan(&mut output, &records)
+                    .and_then(|()| output.flush());
+                i32::from(written.is_err())
+            }
+            Err(message) => {
+                eprintln!("overdaw-plugin-host: {}: {message}", bundle.display());
+                1
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = bundle;
+        eprintln!("overdaw-plugin-host hosts VST3 through the bridge on this system");
+        2
+    }
+}
+
+/// Describes the VST3 classes in `bundle` through `overdaw-plugin-host
+/// --scan-vst3`, killing the helper if it takes longer than the scan timeout.
+/// A module that crashes while loading takes only the helper down.
+pub(crate) fn scan_vst3_bundle(
+    bundle: &Path,
+) -> Result<Vec<crate::clap_host::DiscoveredClapPlugin>, String> {
+    let exe = resolve_host_executable().ok_or_else(|| {
+        "overdaw-plugin-host is missing. Build or install it alongside the DAW".to_owned()
+    })?;
+    scan_bundle_with(&exe, Scan::Vst3, bundle, SCAN_TIMEOUT)
+}
+
+#[derive(Clone, Copy)]
+enum Scan {
+    Lv2,
+    Vst3,
+}
+
+impl Scan {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Lv2 => "--scan-lv2",
+            Self::Vst3 => "--scan-vst3",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Lv2 => "LV2",
+            Self::Vst3 => "VST3",
+        }
+    }
+
+    fn parse(
+        self,
+        bundle: &Path,
+        bytes: Vec<u8>,
+    ) -> std::io::Result<Vec<crate::clap_host::DiscoveredClapPlugin>> {
+        let mut input = std::io::Cursor::new(bytes);
+        match self {
+            Self::Lv2 => crate::clap_host::parse_lv2_scan(bundle, &mut input),
+            Self::Vst3 => crate::clap_host::parse_vst3_scan(bundle, &mut input),
+        }
+    }
+}
+
+fn scan_bundle_with(
     exe: &Path,
+    scan: Scan,
     bundle: &Path,
     timeout: Duration,
 ) -> Result<Vec<crate::clap_host::DiscoveredClapPlugin>, String> {
+    let label = scan.label();
     let mut child = std::process::Command::new(exe)
-        .arg("--scan-lv2")
+        .arg(scan.flag())
         .arg(bundle)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -1807,35 +1904,42 @@ fn scan_lv2_bundle_with(
         .ok_or_else(|| "plug-in host stdout unavailable".to_owned())?;
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
-        .name("lv2-scan".to_owned())
+        .name("plugin-scan".to_owned())
         .spawn(move || {
             let mut bytes = Vec::new();
             let result = stdout.read_to_end(&mut bytes).map(|_| bytes);
             let _ = tx.send(result);
         })
-        .map_err(|err| format!("could not start the LV2 scan reader: {err}"))?;
+        .map_err(|err| format!("could not start the {label} scan reader: {err}"))?;
     let bytes = match rx.recv_timeout(timeout) {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(err)) => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!("LV2 scan of {} failed: {err}", bundle.display()));
+            return Err(format!(
+                "{label} scan of {} failed: {err}",
+                bundle.display()
+            ));
         }
         Err(_) => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!("LV2 scan of {} timed out", bundle.display()));
+            return Err(format!("{label} scan of {} timed out", bundle.display()));
         }
     };
     let status = child.wait().map_err(|err| err.to_string())?;
     if !status.success() {
         return Err(format!(
-            "LV2 scan of {} failed ({status})",
+            "{label} scan of {} failed ({status})",
             bundle.display()
         ));
     }
-    crate::clap_host::parse_lv2_scan(bundle, &mut std::io::Cursor::new(bytes))
-        .map_err(|err| format!("LV2 scan of {} returned bad data: {err}", bundle.display()))
+    scan.parse(bundle, bytes).map_err(|err| {
+        format!(
+            "{label} scan of {} returned bad data: {err}",
+            bundle.display()
+        )
+    })
 }
 
 #[cfg(test)]

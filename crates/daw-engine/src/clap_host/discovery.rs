@@ -63,6 +63,11 @@ pub fn default_clap_search_paths() -> Vec<PathBuf> {
         push_unique(path);
     }
 
+    #[cfg(target_os = "linux")]
+    for path in default_vst3_search_paths() {
+        push_unique(path);
+    }
+
     #[cfg(plugin_bridge)]
     {
         if let Some(extra) = std::env::var_os("VST3_PATH") {
@@ -92,9 +97,11 @@ pub fn default_clap_search_paths() -> Vec<PathBuf> {
 }
 
 /// These formats always run in a helper process, even in imported projects:
-/// VST3 and AU through the bridge, LV2 through `overdaw-plugin-host`.
+/// VST3 and AU through the bridge, LV2 (and VST3 on Linux) through
+/// `overdaw-plugin-host`.
 pub fn requires_plugin_bridge(path: &Path) -> bool {
     is_lv2_bundle(path)
+        || is_linux_vst3_bundle(path)
         || cfg!(plugin_bridge)
             && path.extension().is_some_and(|ext| {
                 ext.eq_ignore_ascii_case("vst3")
@@ -396,6 +403,15 @@ fn scan_bundles_checked(
     for bundle_path in bundle_paths {
         if is_lv2_bundle(&bundle_path) {
             match crate::child_host::scan_lv2_bundle(&bundle_path) {
+                Ok(plugins) => discovered.extend(plugins),
+                Err(err) => {
+                    helper_error.get_or_insert(ClapHostError::EntryLoad(err));
+                }
+            }
+            continue;
+        }
+        if is_linux_vst3_bundle(&bundle_path) {
+            match crate::child_host::scan_vst3_bundle(&bundle_path) {
                 Ok(plugins) => discovered.extend(plugins),
                 Err(err) => {
                     helper_error.get_or_insert(ClapHostError::EntryLoad(err));

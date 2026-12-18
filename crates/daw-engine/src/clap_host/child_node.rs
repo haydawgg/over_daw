@@ -82,14 +82,25 @@ impl ChildControl {
                 "isolated state unavailable or pending. Retry after processing".to_owned()
             })
         })?;
-        // Refresh the generic controls from the authoritative child.
-        if let Some((values, _)) = decode_lv2_state(&blob) {
-            for (id, value) in values {
-                if let Some(param) = self.params.iter_mut().find(|p| p.id == id) {
-                    param.value = f64::from(value).clamp(param.min_value, param.max_value);
-                    param.display =
-                        format_value(self.labels.get(&id), param.is_stepped, param.value);
-                }
+        // Refresh the generic controls from the authoritative child. A
+        // VST3 reply wraps the project state with the values; the project
+        // keeps only the state, as the bridge saves it elsewhere.
+        let (values, blob): (Vec<(u32, f64)>, Vec<u8>) =
+            if let Some((values, state)) = decode_vst3_state(&blob) {
+                (values, state.to_vec())
+            } else if let Some((values, _)) = decode_lv2_state(&blob) {
+                let values = values
+                    .into_iter()
+                    .map(|(id, value)| (id, f64::from(value)))
+                    .collect();
+                (values, blob)
+            } else {
+                (Vec::new(), blob)
+            };
+        for (id, value) in values {
+            if let Some(param) = self.params.iter_mut().find(|p| p.id == id) {
+                param.value = value.clamp(param.min_value, param.max_value);
+                param.display = format_value(self.labels.get(&id), param.is_stepped, param.value);
             }
         }
         Ok(blob)
@@ -121,6 +132,43 @@ pub(super) fn load_lv2(
         .ok_or_else(|| {
             ClapHostError::InvalidInput(
                 "Install this plug-in in a configured LV2 folder (LV2_PATH, ~/.lv2 or /usr/lib/lv2)"
+                    .into(),
+            )
+        })?;
+    spawn_child_node(
+        &bundle.display().to_string(),
+        plugin_id,
+        plugin_name,
+        role,
+        sample_rate,
+        max_frames,
+        state,
+        live,
+    )
+}
+
+/// Loads a VST3 plug-in in its own `overdaw-plugin-host` (Linux; the
+/// bridge hosts VST3 on Windows and macOS).
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_vst3(
+    path: &Path,
+    plugin_id: &str,
+    plugin_name: &str,
+    role: ClapPluginRole,
+    sample_rate: u32,
+    max_frames: usize,
+    state: Option<&[u8]>,
+    live: bool,
+) -> Result<(LoadedClapPlugin, Box<ClapAudioNode>), ClapHostError> {
+    let bundle = lexically_normalized(path)
+        .filter(|bundle| {
+            is_linux_vst3_bundle(bundle)
+                && is_inside_search_paths(bundle, &default_clap_search_paths())
+        })
+        .ok_or_else(|| {
+            ClapHostError::InvalidInput(
+                "Install this plug-in in a configured VST3 folder (VST3_PATH, ~/.vst3 or /usr/lib/vst3)"
                     .into(),
             )
         })?;

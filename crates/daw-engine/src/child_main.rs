@@ -8,7 +8,9 @@
 //! in a top-level X11 window. A slow editor therefore never delays a block.
 //!
 //! LV2 instances stay on the protocol thread (lilv's world is not `Send`);
-//! only their editor lives here, see `lv2_ui.rs`.
+//! only their editor lives here, see `lv2_ui.rs`. A VST3 instance (Linux)
+//! lives here with its editor; its block processor is on the protocol
+//! thread, see `vst3_host.rs`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -26,10 +28,14 @@ pub(crate) struct LoadReport {
 }
 
 pub(crate) type ClapLoadResult = Result<(Box<ClapAudioNode>, LoadReport), String>;
+#[cfg(target_os = "linux")]
+pub(crate) type Vst3LoadResult = Result<(Box<crate::vst3_host::Vst3Audio>, LoadReport), String>;
 
 /// Work the protocol thread hands to the main thread.
 pub(crate) enum MainRequest {
     LoadClap(Box<LoadSpec>, mpsc::Sender<ClapLoadResult>),
+    #[cfg(target_os = "linux")]
+    LoadVst3(Box<LoadSpec>, mpsc::Sender<Vst3LoadResult>),
     SaveState(mpsc::Sender<Option<Vec<u8>>>),
     LoadState(Vec<u8>, mpsc::Sender<bool>),
     /// `Some(title)` opens the editor, `None` closes it. No reply: the
@@ -143,6 +149,7 @@ impl Waker {
 /// main loop polls the descriptors; the DAW's own loop does not.
 static CHILD_PROCESS: AtomicBool = AtomicBool::new(false);
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn in_child_process() -> bool {
     CHILD_PROCESS.load(Ordering::Acquire)
 }
@@ -202,6 +209,8 @@ struct MainSide {
     editor_flag: Arc<AtomicBool>,
     plugin: Option<LoadedClapPlugin>,
     #[cfg(target_os = "linux")]
+    vst3: Option<crate::vst3_host::Vst3Main>,
+    #[cfg(target_os = "linux")]
     editor: crate::child_editor::EditorHost,
 }
 
@@ -212,6 +221,8 @@ impl MainSide {
             editor: crate::child_editor::EditorHost::new(Arc::clone(&editor_flag)),
             editor_flag,
             plugin: None,
+            #[cfg(target_os = "linux")]
+            vst3: None,
         }
     }
 
@@ -220,11 +231,29 @@ impl MainSide {
             MainRequest::LoadClap(spec, reply) => {
                 let _ = reply.send(self.load_clap(&spec));
             }
+            #[cfg(target_os = "linux")]
+            MainRequest::LoadVst3(spec, reply) => {
+                let result = crate::vst3_host::load(&spec).map(|(main, audio, report)| {
+                    self.vst3 = Some(main);
+                    (audio, report)
+                });
+                let _ = reply.send(result);
+            }
             MainRequest::SaveState(reply) => {
+                #[cfg(target_os = "linux")]
+                if let Some(vst3) = &mut self.vst3 {
+                    let _ = reply.send(vst3.save_state());
+                    return;
+                }
                 let blob = self.plugin.as_mut().and_then(|p| p.save_state().ok());
                 let _ = reply.send(blob);
             }
             MainRequest::LoadState(blob, reply) => {
+                #[cfg(target_os = "linux")]
+                if let Some(vst3) = &mut self.vst3 {
+                    let _ = reply.send(vst3.load_state(&blob));
+                    return;
+                }
                 let ok = self
                     .plugin
                     .as_mut()
@@ -277,6 +306,13 @@ impl MainSide {
     fn editor(&mut self, title: Option<String>) {
         #[cfg(target_os = "linux")]
         {
+            if let Some(vst3) = &mut self.vst3 {
+                match title {
+                    Some(title) => self.editor.open_vst3(vst3, &title),
+                    None => self.editor.close_vst3(vst3),
+                }
+                return;
+            }
             match title {
                 Some(title) => self.editor.open(self.plugin.as_mut(), &title),
                 None => self.editor.close(self.plugin.as_mut()),
@@ -294,6 +330,12 @@ impl MainSide {
             plugin.poll_main_thread();
         }
         #[cfg(target_os = "linux")]
+        if let Some(vst3) = &mut self.vst3 {
+            vst3.poll();
+            self.editor.poll_vst3(vst3);
+            return;
+        }
+        #[cfg(target_os = "linux")]
         self.editor.poll(self.plugin.as_mut());
     }
 
@@ -302,7 +344,16 @@ impl MainSide {
         if self.editor_flag.load(Ordering::Acquire) {
             wait = EDITOR_WAIT;
         }
-        if let Some(due) = self.plugin.as_ref().and_then(LoadedClapPlugin::next_timer) {
+        let due = self.plugin.as_ref().and_then(LoadedClapPlugin::next_timer);
+        #[cfg(target_os = "linux")]
+        let due = if self.vst3.is_some() {
+            due.into_iter()
+                .chain(crate::child_editor::vst3_next_timer())
+                .min()
+        } else {
+            due
+        };
+        if let Some(due) = due {
             wait = wait.min(due.saturating_duration_since(Instant::now()));
         }
         wait
@@ -336,7 +387,11 @@ impl MainSide {
                     .filter(|pfd| pfd.revents != 0)
                     .map(|pfd| (pfd.fd, pfd.revents))
                     .collect();
-                self.editor.fds_ready(self.plugin.as_mut(), &fired);
+                if self.vst3.is_some() {
+                    self.editor.vst3_fds_ready(&fired);
+                } else {
+                    self.editor.fds_ready(self.plugin.as_mut(), &fired);
+                }
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -347,6 +402,10 @@ impl MainSide {
     }
 
     fn shutdown(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(vst3) = &mut self.vst3 {
+            self.editor.close_vst3(vst3);
+        }
         #[cfg(target_os = "linux")]
         self.editor.close(self.plugin.as_mut());
         self.editor_flag.store(false, Ordering::Release);

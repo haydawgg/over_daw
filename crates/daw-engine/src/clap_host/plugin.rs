@@ -14,7 +14,21 @@ impl LoadedClapPlugin {
         live_buffer: Option<usize>,
     ) -> Result<(Self, Box<ClapAudioNode>), ClapHostError> {
         let path = Path::new(&cfg.bundle_path);
-        // LV2 never loads in process, whatever the isolation setting.
+        // LV2, and VST3 on Linux, never load in process, whatever the
+        // isolation setting.
+        #[cfg(target_os = "linux")]
+        if is_vst3_plugin_id(&cfg.plugin_id) {
+            return child_node::load_vst3(
+                path,
+                &cfg.plugin_id,
+                &cfg.plugin_name,
+                role,
+                sample_rate,
+                max_frames,
+                state,
+                live_buffer.is_some(),
+            );
+        }
         if is_lv2_plugin_id(&cfg.plugin_id) {
             return child_node::load_lv2(
                 path,
@@ -64,6 +78,19 @@ impl LoadedClapPlugin {
         initial_state: Option<&[u8]>,
     ) -> Result<(Self, Box<ClapAudioNode>), ClapHostError> {
         // No live buffer here: offline transport (export, probes, tests).
+        #[cfg(target_os = "linux")]
+        if is_vst3_plugin_id(plugin_id) {
+            return child_node::load_vst3(
+                path,
+                plugin_id,
+                plugin_name,
+                role,
+                sample_rate,
+                max_frames,
+                initial_state,
+                false,
+            );
+        }
         if is_lv2_plugin_id(plugin_id) {
             return child_node::load_lv2(
                 path,

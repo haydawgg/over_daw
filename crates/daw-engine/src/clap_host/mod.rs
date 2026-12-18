@@ -58,19 +58,29 @@ mod rack;
 
 mod slot;
 mod state;
+mod vst3;
 #[cfg(target_os = "linux")]
 mod x11_editor;
 pub use discovery::*;
 pub use handlers::*;
+#[cfg(any(lv2_host, target_os = "linux"))]
+pub(crate) use lv2::lv2_midi_bytes;
 pub use lv2::{
     LV2_ID_PREFIX, Lv2ScanRecord, default_lv2_search_paths, is_lv2_bundle, is_lv2_plugin_id,
     lv2_manifest_declares_plugin,
 };
 pub(crate) use lv2::{decode_lv2_state, parse_lv2_scan};
 #[cfg(lv2_host)]
-pub(crate) use lv2::{encode_lv2_state, lv2_midi_bytes, write_lv2_scan};
+pub(crate) use lv2::{encode_lv2_state, write_lv2_scan};
 pub(crate) use ports::*;
 pub use state::*;
+pub use vst3::{
+    VST3_ID_PREFIX, Vst3ScanRecord, default_vst3_search_paths, is_linux_vst3_bundle,
+    is_vst3_plugin_id,
+};
+pub(crate) use vst3::{decode_vst3_state, parse_vst3_scan};
+#[cfg(target_os = "linux")]
+pub(crate) use vst3::{encode_vst3_state, write_vst3_scan};
 #[cfg(test)]
 mod child_node_tests;
 #[cfg(test)]

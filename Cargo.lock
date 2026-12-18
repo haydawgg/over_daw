@@ -1211,11 +1211,14 @@ dependencies = [
  "memmap2",
  "midir",
  "plughost",
+ "plughost-core",
+ "plughost-formats",
  "plughost-helper",
  "rtrb",
  "serde",
  "symphonia",
  "tempfile",
+ "vst3",
  "x11rb",
 ]
 
@@ -4033,8 +4036,6 @@ dependencies = [
 [[package]]
 name = "plughost-core"
 version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8158303de16d943ca9cfe5ac808ec66c61aca5636f33f25fc3c6ec2f861873bd"
 dependencies = [
  "bitflags 2.13.2",
  "postcard",
@@ -4047,8 +4048,6 @@ dependencies = [
 [[package]]
 name = "plughost-formats"
 version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57153269eb6448427890355cbf1ffa231004a7427a0daab2ff2733d12d28bf1e"
 dependencies = [
  "block2 0.6.2",
  "clack-extensions",

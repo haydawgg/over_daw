@@ -367,7 +367,7 @@ pub(crate) fn decode_lv2_state(blob: &[u8]) -> Option<(Vec<(u32, f32)>, &str)> {
 
 /// The MIDI bytes for one transported event (`len` of the 3 bytes used),
 /// on its own channel or `default_channel`. `None` for non-MIDI events.
-#[cfg_attr(not(lv2_host), allow(dead_code))]
+#[cfg_attr(not(any(lv2_host, target_os = "linux")), allow(dead_code))]
 pub(crate) fn lv2_midi_bytes(
     event: &crate::plugin_isolation::IsolationEvent,
     default_channel: u8,
