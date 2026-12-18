@@ -139,3 +139,91 @@ fn round2_overdub_leaves_a_step_pattern_playable_and_editable() {
     assert_eq!(saved.track(track).unwrap().clips.len(), 2);
     check_playable_recording(&saved, track, 120);
 }
+
+/// Clip 0..1920 with notes at 0 and 960, right-trimmed to 480.
+fn trimmed_verse(app: &mut DawApp) -> (u64, u64) {
+    let track = app.project.tracks[0].id;
+    let old = app
+        .project
+        .add_clip(track, "Trimmed verse", 0, 1920)
+        .unwrap();
+    app.project.add_note(track, old, 50, 80, 0, 120).unwrap();
+    app.project.add_note(track, old, 52, 80, 960, 120).unwrap();
+    assert!(app.project.resize_clip(track, old, 480));
+    (track, old)
+}
+
+/// One overdub note from `on` to `off`, then Stop at `stop` (all absolute ticks).
+fn overdub_note(app: &mut DawApp, start: u64, on: u64, off: u64, stop: u64) -> Project {
+    app.project.tracks[0].armed = true;
+    app.project.transport.loop_region.enabled = false;
+    app.recording.count_in_bars = 0;
+    app.recording.midi_overdub = true;
+    app.transport.playhead_tick = start;
+    app.project.transport.playhead_tick = start;
+    let _engine = crate::edit::tests::attach_engine(app);
+    app.start_recording(0.);
+    app.transport.playhead_tick = on;
+    app.record_note_on(72, 96, 0);
+    app.transport.playhead_tick = off;
+    app.record_note_off(72, 0);
+    app.transport.playhead_tick = stop;
+    assert!(app.finish_recording_as_edit(1.));
+    Project::from_json(&app.project.to_json_pretty().unwrap()).unwrap()
+}
+
+fn sounding(project: &Project, track: u64, pitch: u8) -> Vec<u64> {
+    project
+        .compile_sequence()
+        .events
+        .iter()
+        .filter(|e| {
+            e.track_id == track && e.pitch == pitch && e.kind == daw_core::NoteEventKind::NoteOn
+        })
+        .map(|e| e.tick)
+        .collect()
+}
+
+#[test]
+fn round3_stopping_after_a_trimmed_end_merges_without_reviving_the_tail() {
+    let mut app = DawApp::new();
+    let (track, old) = trimmed_verse(&mut app);
+    // The note ends inside the trimmed clip; Stop comes well after its end.
+    let saved = overdub_note(&mut app, 120, 180, 300, 1100);
+    assert_eq!(saved.track(track).unwrap().clips.len(), 1, "still one clip");
+    assert_eq!(saved.clip(track, old).unwrap().length_ticks, 480);
+    assert_eq!(sounding(&saved, track, 72), [180]);
+    assert!(
+        sounding(&saved, track, 52).is_empty(),
+        "the trimmed tail stays hidden"
+    );
+}
+
+#[test]
+fn round3_playing_past_a_trimmed_end_keeps_the_take_whole_in_a_new_clip() {
+    let mut app = DawApp::new();
+    let (track, old) = trimmed_verse(&mut app);
+    let before = app.project.clip(track, old).unwrap().clone();
+    // The overdub note itself runs past the trimmed end.
+    let saved = overdub_note(&mut app, 120, 400, 700, 800);
+    assert_eq!(
+        saved.clip(track, old),
+        Some(&before),
+        "the trimmed clip is untouched"
+    );
+    assert_eq!(saved.track(track).unwrap().clips.len(), 2);
+    assert_eq!(sounding(&saved, track, 72), [400]);
+    assert!(
+        sounding(&saved, track, 52).is_empty(),
+        "the trimmed tail stays hidden"
+    );
+    let note_end = saved
+        .compile_sequence()
+        .events
+        .iter()
+        .find(|e| {
+            e.track_id == track && e.pitch == 72 && e.kind == daw_core::NoteEventKind::NoteOff
+        })
+        .map(|e| e.tick);
+    assert_eq!(note_end, Some(700), "the whole note plays");
+}
