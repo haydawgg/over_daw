@@ -96,3 +96,26 @@ These tests run on every PR and cover the mechanics, not the human questions abo
 - `pattern_desk::tests::beat_to_export_keeps_the_original_and_undo_restores_the_variation`: places a copy at bar 5, edits it, undoes, exports, and checks that bars 1 and 5 are audible.
 - `pattern_desk::tests::record_into_timeline_leaves_the_desk_with_the_record_track_armed`.
 - `step_editor::tests::accent_press_and_timing_edit_the_real_pattern_one_undo_at_a_time` and `at_1080p_150_percent_the_velocity_lane_and_three_grid_rows_stay_in_view`.
+
+## Scripted walk in the real app
+
+`scripts/walk-beat-to-export.sh` drives a built desktop binary through the same task with real clicks and keys:
+
+1. Add a kick hit in the rack, add a stray one, and take it back with Ctrl+Z.
+2. Open the full step editor, focus the grid with F7, and nudge the closed hat twice with Alt+→.
+3. Place a copy from the playlist.
+4. Save with Ctrl+S.
+5. Export through the command palette.
+
+Capture frames answer the save and export file pickers (`"pick"`) and hold until the render ends (`"wait"`), so no native dialog opens. The script then checks:
+
+- The saved project: two pattern clips, with the copy on a bar line, the kick added, the stray hit undone, and the hat at 80 ticks late.
+- The exported WAV: a real WAV, long enough to cover the copy, and audible overall and under the copy.
+
+It needs a display, so it isn't in CI. Run it before a release:
+
+```bash
+cargo build --release -p daw-ui && scripts/walk-beat-to-export.sh target/release/daw-ui /tmp/overdaw-walk
+```
+
+On a headless machine, prefix the script with `xvfb-run -a`. The output folder also gets `walk.mp4` (when ffmpeg is installed) for a quick look at the run.
