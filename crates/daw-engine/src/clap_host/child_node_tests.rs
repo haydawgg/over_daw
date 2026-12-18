@@ -11,6 +11,20 @@ use crate::clap_host::tests::wait_for_iso_quanta;
 const HOST_REQUIRED: &str = "child-only nodes need the overdaw-plugin-host binary \
      (cargo build -p daw-engine --bin overdaw-plugin-host)";
 
+/// Waits until the parent's worker thread has noticed that the child died.
+/// The audio side can flag the node first (missed deadlines), so a slow
+/// machine may see `processing_failed` before `child_exited`.
+fn wait_for_child_exit(loaded: &LoadedClapPlugin) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !loaded.child_exited() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "child exit went undetected"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// Feeds `blocks` blocks of `input` through `node`; returns the left and
 /// right outputs. Live (ring) nodes are paced so the child keeps up.
 fn render(node: &mut ClapAudioNode, input: f32, blocks: usize) -> (Vec<f32>, Vec<f32>) {
@@ -85,7 +99,7 @@ fn child_only_instrument_goes_silent_and_reports_a_crash_when_its_child_dies() {
         "a crashed instrument is silent"
     );
     assert!(node.processing_failed(), "the node reports the crash");
-    assert!(loaded.child_exited());
+    wait_for_child_exit(&loaded);
     assert!(loaded.save_state().is_err(), "no state from a dead child");
     assert_eq!(node.latency(), 0, "a crashed node adds no latency");
 
@@ -400,7 +414,7 @@ fn lv2_instrument_crash_in_live_playback_is_silent_and_reported() {
     let (left, right) = render(&mut node, 0.0, 32);
     assert!(left[1024..].iter().chain(&right[1024..]).all(|s| *s == 0.0));
     assert!(node.processing_failed());
-    assert!(loaded.child_exited());
+    wait_for_child_exit(&loaded);
 }
 
 #[test]
