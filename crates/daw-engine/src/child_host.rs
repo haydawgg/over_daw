@@ -435,6 +435,8 @@ fn role_from_u8(value: u8) -> Option<ClapPluginRole> {
 }
 
 enum ControlRequest {
+    #[cfg(test)]
+    Fence(mpsc::SyncSender<()>),
     SaveState(mpsc::Sender<Option<Vec<u8>>>),
     LoadState(Vec<u8>, mpsc::Sender<bool>),
     /// `Some(title)` opens the editor, `None` closes it.
@@ -713,6 +715,16 @@ impl IsolatedBackend {
         }
     }
 
+    /// Hold the live worker at this point in its control queue until the
+    /// test receives the signal or drops the receiver (including on panic).
+    #[cfg(test)]
+    pub(crate) fn control_fence(&self) -> mpsc::Receiver<()> {
+        assert!(self.state.sync.is_none(), "requires a live worker");
+        let (tx, rx) = mpsc::sync_channel(0);
+        assert!(self.state.request(ControlRequest::Fence(tx)));
+        rx
+    }
+
     /// Asks the child for its current state blob (bounded wait).
     pub fn save_state(&self, timeout: Duration) -> Option<Vec<u8>> {
         self.state.save(timeout)
@@ -777,6 +789,10 @@ impl<W: Write + Send + 'static, R: Read + Send + 'static> PipeHostProcessor<W, R
     fn service_control(&mut self) {
         while let Ok(request) = self.control_rx.try_recv() {
             match request {
+                #[cfg(test)]
+                ControlRequest::Fence(signal) => {
+                    let _ = signal.send(());
+                }
                 ControlRequest::SaveState(reply) => {
                     let result = self
                         .writer

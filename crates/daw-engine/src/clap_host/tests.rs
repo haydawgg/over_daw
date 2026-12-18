@@ -2632,19 +2632,23 @@ fn isolated_state_deadline_allows_retry_and_never_returns_a_stale_edit() {
     .unwrap();
     node.isolate(path, 48_000, None).unwrap();
     let original = loaded.save_state().unwrap();
-    // Use the actual child with a short caller budget, not a mock slow plugin.
     let expire = |node: &ClapAudioNode| {
         let backend = node.isolated.as_ref().unwrap();
-        for _ in 0..16 {
-            if backend.save_state(Duration::ZERO).is_none() {
-                assert!(
-                    !backend.crashed(),
-                    "missing a state deadline is not a crash"
-                );
-                return;
-            }
-        }
-        panic!("expected a zero-budget save to miss a deadline");
+        // A zero-duration receive can succeed if the child has already
+        // replied. Hold the FIFO before SAVE until the caller times out.
+        let hold = backend.control_fence();
+        assert!(backend.save_state(Duration::ZERO).is_none());
+        assert!(
+            !backend.crashed(),
+            "missing a state deadline is not a crash"
+        );
+        drop(hold);
+        // The late reply must be queued before the next edit, otherwise
+        // the child could snapshot the new value and mask a stale read.
+        backend
+            .control_fence()
+            .recv_timeout(Duration::from_secs(3))
+            .expect("child did not finish the timed-out save");
     };
     let retry = |loaded: &mut LoadedClapPlugin| {
         let until = Instant::now() + Duration::from_secs(3);
