@@ -175,12 +175,17 @@ fn lv2_fixture() -> Option<(tempfile::TempDir, PathBuf)> {
         .ok()?;
     }
     let compiler = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
-    let built = std::process::Command::new(&compiler)
-        .args(["-shared", "-fPIC", "-O1", "-o"])
-        .arg(bundle.join("overdaw_test.so"))
-        .arg(fixtures.join("overdaw_test.c"))
-        .status();
-    if !built.is_ok_and(|status| status.success()) {
+    let build = |source: &str, library: &str| {
+        std::process::Command::new(&compiler)
+            .args(["-shared", "-fPIC", "-O1", "-o"])
+            .arg(bundle.join(library))
+            .arg(fixtures.join(source))
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    let built = build("overdaw_test.c", "overdaw_test.so")
+        && build("overdaw_test_ui.c", "overdaw_test_ui.so");
+    if !built {
         eprintln!("skipping: could not compile the LV2 test plug-in with {compiler:?}");
         return None;
     }
@@ -482,4 +487,81 @@ fn installed_lv2_effect_smoke_test() {
     loaded.deactivate_node(node);
     let (_reloaded, node) = load(Some(&state)).unwrap();
     assert!(!node.processing_failed());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn third_party_clap_runs_isolated_by_default_on_linux() {
+    let plugin = |path: &str| DiscoveredClapPlugin {
+        path: PathBuf::from(path),
+        id: "com.example.synth".to_owned(),
+        name: "Synth".to_owned(),
+        vendor: None,
+        version: None,
+        description: None,
+        features: Vec::new(),
+        is_instrument: true,
+        is_effect: false,
+        has_sidechain: false,
+    };
+    // The helper shows its editor, so nothing is lost by isolating it.
+    assert!(plugin("/usr/lib/clap/Synth.clap").default_isolation());
+    assert!(!plugin(BUILTIN_BUNDLE_PATH).default_isolation());
+}
+
+#[test]
+fn lv2_editor_opens_in_the_child_and_its_knob_moves_reach_the_dsp() {
+    let Some((_dir, bundle)) = lv2_fixture() else {
+        return;
+    };
+    let (mut loaded, mut node) = spawn_child_node(
+        &bundle.display().to_string(),
+        GAIN,
+        "Gain",
+        ClapPluginRole::Effect(0),
+        48_000,
+        256,
+        None,
+        true,
+    )
+    .expect(HOST_REQUIRED);
+    if !crate::child_editor::x11_available() {
+        assert!(!loaded.has_editor(), "no display, no editor");
+        return;
+    }
+    assert!(loaded.has_editor(), "the fixture declares an X11 UI");
+    if loaded.open_editor("OverDAW test — Gain").is_err() {
+        eprintln!("skipping: the X server refused the editor window");
+        return;
+    }
+    assert!(loaded.editor_open());
+    // The editor hears gain 1.0 and writes back 0.5, as a knob turn.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        render(&mut node, 0.25, 4);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        loaded.poll_editor();
+        if let Some(Ok(_)) = loaded.save_state_if_dirty()
+            && loaded.list_params()[0].value == 0.5
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the editor's edit never reached the DSP (editor open: {})",
+            loaded.editor_open()
+        );
+    }
+    let (left, _) = render(&mut node, 0.25, 8);
+    assert!(
+        left[left.len() - 64..]
+            .iter()
+            .all(|s| (s - 0.125).abs() < 1e-6),
+        "the DSP plays at the editor's gain"
+    );
+    assert!(loaded.editor_open(), "the window stays open");
+    loaded.close_editor();
+    render(&mut node, 0.25, 4);
+    assert!(!loaded.editor_open());
+    loaded.deactivate_node(node);
 }

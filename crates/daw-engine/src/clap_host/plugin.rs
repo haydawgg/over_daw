@@ -532,9 +532,22 @@ impl LoadedClapPlugin {
             .map(|configuration| (gui, configuration))
     }
 
+    /// The child process of an isolated plug-in, which shows its editor.
+    fn child_editor(&self) -> Option<crate::child_host::ChildState> {
+        match &self.instance {
+            MainInstance::Child(child) => Some(child.state().clone()),
+            MainInstance::Local(local) => local.access_shared_handler(|h| h.child_state()),
+            #[cfg(plugin_bridge)]
+            MainInstance::Remote(_) => None,
+        }
+    }
+
     /// Whether the plug-in can open its own floating editor window.
     #[must_use]
     pub fn has_editor(&mut self) -> bool {
+        if let Some(child) = self.child_editor() {
+            return child.has_editor();
+        }
         let local = match &mut self.instance {
             MainInstance::Local(local) => local,
             MainInstance::Child(_) => return false,
@@ -552,6 +565,17 @@ impl LoadedClapPlugin {
 
     /// Opens (or re-shows) the plug-in's own floating editor window titled `title`.
     pub fn open_editor(&mut self, title: &str) -> Result<(), ClapHostError> {
+        if let Some(child) = self.child_editor() {
+            if !child.has_editor() {
+                return Err(ClapHostError::Editor(
+                    "this plug-in has no editor window in OverDAW yet. Use the generic controls"
+                        .to_owned(),
+                ));
+            }
+            child.editor(Some(title)).map_err(ClapHostError::Editor)?;
+            self.gui_open = true;
+            return Ok(());
+        }
         let local = match &mut self.instance {
             MainInstance::Local(local) => local,
             MainInstance::Child(_) => {
@@ -590,6 +614,14 @@ impl LoadedClapPlugin {
 
     /// Hides and destroys the plug-in's editor window if it is open.
     pub fn close_editor(&mut self) {
+        if let Some(child) = self.child_editor() {
+            if self.gui_open {
+                let _ = child.editor(None);
+                self.gui_open = false;
+                self.dirty = true;
+            }
+            return;
+        }
         let local = match &mut self.instance {
             MainInstance::Local(local) => local,
             MainInstance::Child(_) => return,
@@ -622,6 +654,14 @@ impl LoadedClapPlugin {
 
     /// Handles show/hide/close requests from the plug-in's editor. Call on the main thread.
     pub fn poll_editor(&mut self) {
+        if let Some(child) = self.child_editor() {
+            // The user closed the child's window, or the child exited.
+            if self.gui_open && !child.editor_open() {
+                self.gui_open = false;
+                self.dirty = true;
+            }
+            return;
+        }
         let local = match &mut self.instance {
             MainInstance::Local(local) => local,
             MainInstance::Child(_) => return,

@@ -103,8 +103,14 @@ pub fn requires_plugin_bridge(path: &Path) -> bool {
 }
 
 impl DiscoveredClapPlugin {
+    /// Whether a new mount of this plug-in runs in a separate process.
+    /// Third-party plug-ins do wherever the helper can also show their own
+    /// editor: through the native bridge (Windows, macOS) or the X11 editor
+    /// host in `overdaw-plugin-host` (Linux). LV2 always does.
     pub fn default_isolation(&self) -> bool {
-        is_lv2_plugin_id(&self.id) || (cfg!(plugin_bridge) && !is_builtin_bundle(&self.path))
+        is_lv2_plugin_id(&self.id)
+            || ((cfg!(plugin_bridge) || cfg!(target_os = "linux"))
+                && !is_builtin_bundle(&self.path))
     }
 
     pub fn format_name(&self) -> &'static str {

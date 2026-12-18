@@ -11,7 +11,10 @@ pub mod audio_edit;
 pub mod audio_file;
 pub mod audio_input;
 pub mod calibration;
+#[cfg(target_os = "linux")]
+mod child_editor;
 pub mod child_host;
+mod child_main;
 pub mod clap_host;
 pub mod export;
 pub mod ext_tools;
@@ -22,6 +25,8 @@ pub mod host;
 pub mod loudness;
 #[cfg(lv2_host)]
 mod lv2_host;
+#[cfg(lv2_host)]
+mod lv2_ui;
 pub mod metronome;
 pub mod midi_in;
 pub mod midi_out;

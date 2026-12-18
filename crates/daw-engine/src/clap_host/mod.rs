@@ -58,6 +58,8 @@ mod rack;
 
 mod slot;
 mod state;
+#[cfg(target_os = "linux")]
+mod x11_editor;
 pub use discovery::*;
 pub use handlers::*;
 pub use lv2::{

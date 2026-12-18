@@ -10,7 +10,7 @@ license.workspace = true
 # `overdaw-plugin-host` child; see docs/linux-plugins.md. The dependency is
 # Linux-only, so this feature does nothing on Windows and macOS.
 default = ["lv2"]
-lv2 = ["dep:livi", "dep:libc"]
+lv2 = ["dep:livi", "dep:lv2_raw"]
 asio = ["cpal/asio"]
 jack = ["cpal/jack"]
 pipewire = ["cpal/pipewire"]
@@ -44,7 +44,12 @@ plughost-helper = "=0.4.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 livi = { version = "0.9", optional = true }
-libc = { version = "0.2", optional = true }
+# The LV2Feature struct livi uses, for handing its URID map to editors.
+lv2_raw = { version = "0.3", optional = true }
+libc = "0.2"
+# Plug-in editor windows in overdaw-plugin-host (pure Rust X11 client).
+x11rb = "0.13"
+clack-extensions = { workspace = true, features = ["posix-fd"] }
 
 [lints.clippy]
 unwrap_used = "warn"

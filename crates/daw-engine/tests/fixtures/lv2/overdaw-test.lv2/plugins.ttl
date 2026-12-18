@@ -95,3 +95,12 @@
         lv2:minimum 0.0 ;
         lv2:maximum 1.0
     ] .
+
+<urn:overdaw:test:gain>
+    <http://lv2plug.in/ns/extensions/ui#ui> <urn:overdaw:test:gain#ui> .
+
+<urn:overdaw:test:gain#ui>
+    a <http://lv2plug.in/ns/extensions/ui#X11UI> ;
+    <http://lv2plug.in/ns/extensions/ui#binary> <overdaw_test_ui.so> ;
+    lv2:requiredFeature <http://lv2plug.in/ns/extensions/ui#idleInterface> ;
+    lv2:extensionData <http://lv2plug.in/ns/extensions/ui#idleInterface> .

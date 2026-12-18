@@ -20,6 +20,10 @@ pub struct OverDawSharedHandler {
     pub(super) tail: OnceLock<Option<PluginTail>>,
     pub(super) gui: OnceLock<Option<PluginGui>>,
     pub(super) timer: OnceLock<Option<PluginTimer>>,
+    #[cfg(target_os = "linux")]
+    pub(super) posix_fd: OnceLock<Option<clack_extensions::posix_fd::PluginPosixFd>>,
+    /// An embedded editor asked for a new size (`width << 32 | height`, 0 = none).
+    pub(super) gui_resize_request: AtomicU64,
     /// The plug-in reported its floating editor window was closed (by the user or itself).
     pub(super) gui_closed: AtomicBool,
     pub(super) gui_show_requested: AtomicBool,
@@ -90,6 +94,8 @@ impl<'a> SharedHandler<'a> for OverDawSharedHandler {
         let _ = self.tail.set(instance.get_extension());
         let _ = self.gui.set(instance.get_extension());
         let _ = self.timer.set(instance.get_extension());
+        #[cfg(target_os = "linux")]
+        let _ = self.posix_fd.set(instance.get_extension());
     }
 
     fn request_restart(&self) {
@@ -118,8 +124,15 @@ impl HostLogImpl for OverDawSharedHandler {
 impl HostGuiImpl for OverDawSharedHandler {
     fn resize_hints_changed(&self) {}
 
-    fn request_resize(&self, _new_size: GuiSize) -> Result<(), HostError> {
-        // Floating editors own their window and resize it themselves.
+    fn request_resize(&self, new_size: GuiSize) -> Result<(), HostError> {
+        // Floating editors own their window and resize it themselves. An
+        // embedded one (plug-in host on Linux) waits for the host window.
+        if new_size.width > 0 && new_size.height > 0 {
+            self.gui_resize_request.store(
+                (u64::from(new_size.width) << 32) | u64::from(new_size.height),
+                Ordering::Release,
+            );
+        }
         Ok(())
     }
 
@@ -174,6 +187,9 @@ pub struct OverDawMainThreadHandler<'a> {
     pub(super) ports_rescan_requested: AtomicBool,
     pub(super) timers: std::cell::RefCell<Vec<(TimerId, std::time::Duration, std::time::Instant)>>,
     pub(super) next_timer: std::cell::Cell<u32>,
+    /// Descriptors the plug-in asked the host to watch (plug-in host only).
+    #[cfg(target_os = "linux")]
+    pub(super) fds: std::cell::RefCell<Vec<(i32, clack_extensions::posix_fd::FdFlags)>>,
 }
 
 impl<'a> OverDawMainThreadHandler<'a> {
@@ -186,6 +202,8 @@ impl<'a> OverDawMainThreadHandler<'a> {
             ports_rescan_requested: AtomicBool::new(false),
             timers: Default::default(),
             next_timer: Default::default(),
+            #[cfg(target_os = "linux")]
+            fds: Default::default(),
         }
     }
 
@@ -223,6 +241,46 @@ impl HostTimerImpl for OverDawMainThreadHandler<'_> {
             .position(|t| t.0 == id)
             .ok_or(TimerError::UnregisterError)?;
         timers.swap_remove(index);
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl clack_extensions::posix_fd::HostPosixFdImpl for OverDawMainThreadHandler<'_> {
+    fn register_fd(
+        &self,
+        fd: std::os::fd::RawFd,
+        flags: clack_extensions::posix_fd::FdFlags,
+    ) -> Result<(), HostError> {
+        let mut fds = self.fds.borrow_mut();
+        if fds.iter().any(|&(known, _)| known == fd) {
+            return Err(HostError::Message("descriptor already registered"));
+        }
+        fds.push((fd, flags));
+        Ok(())
+    }
+
+    fn modify_fd(
+        &self,
+        fd: std::os::fd::RawFd,
+        flags: clack_extensions::posix_fd::FdFlags,
+    ) -> Result<(), HostError> {
+        let mut fds = self.fds.borrow_mut();
+        let entry = fds
+            .iter_mut()
+            .find(|(known, _)| *known == fd)
+            .ok_or(HostError::Message("descriptor not registered"))?;
+        entry.1 = flags;
+        Ok(())
+    }
+
+    fn unregister_fd(&self, fd: std::os::fd::RawFd) -> Result<(), HostError> {
+        let mut fds = self.fds.borrow_mut();
+        let index = fds
+            .iter()
+            .position(|&(known, _)| known == fd)
+            .ok_or(HostError::Message("descriptor not registered"))?;
+        fds.swap_remove(index);
         Ok(())
     }
 }
@@ -314,5 +372,11 @@ impl HostHandlers for OverDawClapHost {
             .register::<HostTail>()
             .register::<HostTimer>()
             .register::<HostGui>();
+        // Only overdaw-plugin-host polls plug-in descriptors. The DAW's UI
+        // loop does not, so a plug-in there must fall back to its own thread.
+        #[cfg(target_os = "linux")]
+        if crate::child_main::in_child_process() {
+            builder.register::<clack_extensions::posix_fd::HostPosixFd>();
+        }
     }
 }

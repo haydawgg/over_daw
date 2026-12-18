@@ -40,6 +40,10 @@ fn format_value(labels: Option<&Vec<(f64, String)>>, stepped: bool, value: f64) 
 }
 
 impl ChildControl {
+    pub(super) fn state(&self) -> &ChildState {
+        &self.state
+    }
+
     pub(super) fn crashed(&self) -> bool {
         self.state.crashed()
     }
