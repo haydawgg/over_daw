@@ -1951,7 +1951,7 @@ fn action_transform_notes(
         "scale_time" => {
             let num = args.get("num").and_then(Value::as_u64).unwrap_or(1);
             let den = args.get("den").and_then(Value::as_u64).unwrap_or(2);
-            project.scale_notes_time(track_id, clip_id, &note_ids, num, den)
+            project.try_scale_notes_time(track_id, clip_id, &note_ids, num, den)?
         }
         "legato" => project.legato_notes(track_id, clip_id, &note_ids),
         "reverse" => project.reverse_notes(track_id, clip_id, &note_ids),
@@ -2978,6 +2978,33 @@ pub(crate) mod tests {
             assert_eq!(host.history.undo_len(), depth);
             assert_eq!(host.last_sync, SyncHints::NONE);
         }
+    }
+
+    #[test]
+    fn release_regression_loop_speed_refusal_rolls_back_coproducer_batch() {
+        let mut host = TestHost::default();
+        let t = host.project.add_track("Drums").unwrap();
+        let c = host.project.add_clip(t, "Pattern", 0, 3840).unwrap();
+        host.project.set_clip_looped(t, c, true);
+        host.project.resize_clip(t, c, 11_520);
+        let a = host.project.add_note(t, c, 36, 96, 0, 120).unwrap();
+        let b = host.project.add_note(t, c, 36, 96, 1_920, 120).unwrap();
+        host.project.add_note(t, c, 38, 96, 960, 120).unwrap();
+        let before = host.project.clone();
+        let depth = host.history.undo_len();
+        host.last_sync = SyncHints::NONE;
+        let err = call_tool(
+            &mut host,
+            "batch",
+            &json!({"actions":[
+                {"tool":"create_track", "args":{"name":"Extra"}},
+                {"tool":"transform_notes", "args":{"track":t,"clip_id":c,"note_ids":[a,b],"operation":"scale_time","num":2,"den":1}}
+            ]}),
+        ).unwrap_err();
+        assert!(err.contains("loop cycle"), "{err}");
+        assert_eq!(host.project, before);
+        assert_eq!(host.history.undo_len(), depth);
+        assert_eq!(host.last_sync, SyncHints::NONE);
     }
 
     #[test]

@@ -24,6 +24,9 @@ pub(crate) enum MediaUse {
     Relink {
         previous: PathBuf,
     },
+    RelinkSoundFont {
+        previous: PathBuf,
+    },
     Tempo(TempoClipRender),
     /// Audition decode for the sample browser preview path.
     Preview,
@@ -41,9 +44,17 @@ struct Request {
     usage: MediaUse,
 }
 
-struct Reply {
-    request: Request,
-    decoded: Result<Arc<DecodedAudio>, String>,
+enum Reply {
+    Audio {
+        request: Request,
+        decoded: Result<Arc<DecodedAudio>, String>,
+    },
+    SoundFont {
+        session: u64,
+        previous: PathBuf,
+        path: PathBuf,
+        validated: Result<(), &'static str>,
+    },
 }
 
 pub(crate) struct MediaLoader {
@@ -106,11 +117,27 @@ impl MediaLoader {
                 if request.session != active_session.load(Ordering::Relaxed) {
                     continue;
                 }
-                let decoded = match &request.usage {
-                    MediaUse::Tempo(render) => render.render().map_err(|err| err.to_string()),
-                    _ => decode_audio_file(&request.path).map_err(|err| err.to_string()),
+                let reply = match request.usage {
+                    MediaUse::RelinkSoundFont { previous } => {
+                        let validated = daw_plugins::gm_player::validate_soundfont(&request.path);
+                        Reply::SoundFont {
+                            session: request.session,
+                            previous,
+                            path: request.path,
+                            validated,
+                        }
+                    }
+                    _ => {
+                        let decoded = match &request.usage {
+                            MediaUse::Tempo(render) => {
+                                render.render().map_err(|err| err.to_string())
+                            }
+                            _ => decode_audio_file(&request.path).map_err(|err| err.to_string()),
+                        };
+                        Reply::Audio { request, decoded }
+                    }
                 };
-                if output.send(Reply { request, decoded }).is_err() {
+                if output.send(reply).is_err() {
                     break;
                 }
             }
@@ -285,14 +312,106 @@ impl DawApp {
             .request(path, MediaUse::ImportNewTrack { tick });
     }
 
+    pub(crate) fn is_soundfont_reference(&self, path: &Path) -> bool {
+        self.project
+            .tracks
+            .iter()
+            .flat_map(|track| track.clap_instrument.iter().chain(&track.clap_effects))
+            .chain(&self.project.master_effects)
+            .any(|cfg| uses_soundfont(cfg, path))
+    }
+
     pub(crate) fn relink_audio(&mut self, previous: PathBuf, path: PathBuf) {
-        self.media_loader
-            .request(path, MediaUse::Relink { previous });
+        let usage = if self.is_soundfont_reference(&previous) {
+            MediaUse::RelinkSoundFont { previous }
+        } else {
+            MediaUse::Relink { previous }
+        };
+        self.media_loader.request(path, usage);
+    }
+
+    fn finish_soundfont_relink(
+        &mut self,
+        previous: &Path,
+        path: &Path,
+        validated: Result<(), &'static str>,
+        ui_time: f64,
+    ) {
+        if !self.is_soundfont_reference(previous) {
+            // The slots using the missing bank may have changed while validation ran.
+            return;
+        }
+        if let Err(error) = validated {
+            self.set_status(format!("SoundFont not relinked: {error}"), true, ui_time);
+            return;
+        }
+        if previous == path {
+            // A restored-in-place bank has no project diff to trigger a CLAP reload.
+            self.snapshot_clap_states_into_project();
+            let mut failed = false;
+            for rec in self
+                .clap
+                .mounted
+                .values()
+                .filter(|rec| uses_soundfont(&rec.config, previous))
+            {
+                if !self
+                    .clap
+                    .instances
+                    .get_mut(&rec.instance_id)
+                    .is_some_and(|instance| instance.load_state(&rec.config.state_blob).is_ok())
+                {
+                    failed = true;
+                }
+            }
+            if failed {
+                self.set_status(
+                    "SoundFont found but a player could not reload it. Retry Locate File.",
+                    true,
+                    ui_time,
+                );
+                return;
+            }
+        } else {
+            // Do not merge the finished async repair into a fader gesture.
+            if self.undo.gesture_in_progress {
+                self.undo.history.end_gesture(&self.project);
+                self.undo.gesture_in_progress = false;
+            }
+            self.edit(crate::edit::Sync::CLAP, |app| {
+                daw_engine::sample_refs::relink_project_soundfont(&mut app.project, previous, path);
+            });
+            if self.undo.last_edit_rejected {
+                return;
+            }
+        }
+        self.files.media_scan = None;
+        self.clear_missing_export_error();
+        self.set_status(
+            format!("Relinked SoundFont: {}", path.display()),
+            false,
+            ui_time,
+        );
     }
 
     pub(crate) fn poll_media(&mut self, ui_time: f64) {
         let mut changed = false;
-        while let Ok(Reply { request, decoded }) = self.media_loader.replies.try_recv() {
+        while let Ok(reply) = self.media_loader.replies.try_recv() {
+            let (request, decoded) = match reply {
+                Reply::Audio { request, decoded } => (request, decoded),
+                Reply::SoundFont {
+                    session,
+                    previous,
+                    path,
+                    validated,
+                } => {
+                    if session == self.media_loader.session.load(Ordering::Relaxed) {
+                        self.media_loader.jobs -= 1;
+                        self.finish_soundfont_relink(&previous, &path, validated, ui_time);
+                    }
+                    continue;
+                }
+            };
             let Request {
                 session,
                 path,
@@ -369,7 +488,7 @@ impl DawApp {
             };
 
             match usage {
-                MediaUse::Reference(_) => unreachable!(),
+                MediaUse::Reference(_) | MediaUse::RelinkSoundFont { .. } => unreachable!(),
                 MediaUse::Session => {}
                 MediaUse::DeviceSample { target, .. } => {
                     self.audio_cache.insert(path.clone(), Arc::clone(&buffer));
@@ -540,14 +659,12 @@ impl DawApp {
                         let pad_frames =
                             u32::try_from(buffer.frame_count().min(daw_plugins::MAX_PAD_FRAMES))
                                 .unwrap_or(u32::MAX);
-                        let relinked_samples =
-                            daw_engine::sample_refs::remap_project_sample_paths_with_frames(
-                                &mut self.project,
-                                |reference| {
-                                    (Path::new(reference) == previous)
-                                        .then(|| (new_path.clone(), Some(pad_frames)))
-                                },
-                            );
+                        let relinked_samples = daw_engine::sample_refs::relink_project_pcm(
+                            &mut self.project,
+                            &previous,
+                            &path,
+                            pad_frames,
+                        );
                         // Cache the replacement before the CLAP resync so
                         // expansion reuses this decode instead of
                         // synchronously re-decoding the file on the UI
@@ -613,6 +730,13 @@ impl DawApp {
     }
 }
 
+fn uses_soundfont(cfg: &daw_core::ClapPluginConfig, path: &Path) -> bool {
+    cfg.plugin_id == daw_plugins::GM_PLAYER_ID
+        && daw_plugins::gm_soundfont_path(&cfg.state_blob)
+            .as_deref()
+            .is_some_and(|stored| Path::new(stored) == path)
+}
+
 fn references(project: &Project, path: &Path) -> bool {
     project
         .tracks
@@ -675,7 +799,7 @@ mod tests {
         let status = app.status_messages_for_test();
         for decoded in [Ok(sampler_audio()), Err("missing".into())] {
             replies
-                .send(Reply {
+                .send(Reply::Audio {
                     request: requests.try_recv().unwrap(),
                     decoded,
                 })
@@ -698,7 +822,7 @@ mod tests {
         }
         for request in requests.try_iter().collect::<Vec<_>>().into_iter().rev() {
             replies
-                .send(Reply {
+                .send(Reply::Audio {
                     request,
                     decoded: Ok(sampler_audio()),
                 })
@@ -720,7 +844,7 @@ mod tests {
         }
         for decoded in [Ok(sampler_audio()), Err("missing".into())] {
             replies
-                .send(Reply {
+                .send(Reply::Audio {
                     request: requests.try_recv().unwrap(),
                     decoded,
                 })
@@ -751,7 +875,7 @@ mod tests {
             .uid = 0;
         app.project.normalize_plugin_refs();
         replies
-            .send(Reply {
+            .send(Reply::Audio {
                 request: requests.try_recv().unwrap(),
                 decoded: Ok(sampler_audio()),
             })
@@ -789,7 +913,7 @@ mod tests {
         app.perform_undo(0.);
         assert_eq!(attach(&mut app), old_uid);
         replies
-            .send(Reply {
+            .send(Reply::Audio {
                 request: requests.try_recv().unwrap(),
                 decoded: Ok(sampler_audio()),
             })
@@ -797,6 +921,67 @@ mod tests {
         app.poll_media(0.);
         assert!(sample_path(&app, track).is_none());
         assert!(!app.media_loader.is_loading());
+    }
+
+    #[test]
+    fn release_regression_locate_queued_soundfont_never_changes_the_next_song() {
+        let dir = tempfile::tempdir().unwrap();
+        let previous = dir.path().join("shared missing.sf2");
+        let replacement = dir.path().join("old song.sf2");
+        let song = dir.path().join("other.overdaw.json");
+        std::fs::write(
+            &replacement,
+            include_bytes!("../../daw-engine/tests/fixtures/two-banks.sf2"),
+        )
+        .unwrap();
+        let mut app = DawApp::new();
+        let track = app.project.tracks[0].id;
+        app.project.track_mut(track).unwrap().clap_instrument = Some(daw_core::ClapPluginConfig {
+            plugin_id: daw_plugins::GM_PLAYER_ID.into(),
+            bundle_path: daw_core::BUILTIN_CLAP_BUNDLE.into(),
+            state_blob: daw_plugins::pack_gm_state(
+                &previous.to_string_lossy(),
+                0,
+                false,
+                1,
+                0.,
+                0.,
+                0.,
+            )
+            .into(),
+            ..Default::default()
+        });
+        app.project.normalize_plugin_refs();
+        // Both songs intentionally share the same track ID and missing path.
+        app.project.save_to_file(&song).unwrap();
+        app.relink_audio(previous.clone(), replacement.clone());
+        let ready = app
+            .media_loader
+            .replies
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        app.request_project_action(crate::project_files::ProjectAction::Open(song.clone()), 1.);
+        assert_eq!(app.doc.path.as_deref(), Some(song.as_path()));
+        let (tx, rx) = mpsc::channel();
+        tx.send(ready).ok().unwrap();
+        app.media_loader.replies = rx;
+        app.poll_media(2.);
+        let slot = app
+            .project
+            .track(track)
+            .unwrap()
+            .clap_instrument
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            daw_plugins::gm_soundfont_path(&slot.state_blob)
+                .map(PathBuf::from)
+                .as_deref(),
+            Some(previous.as_path())
+        );
+        assert_eq!(app.undo.history.undo_len(), 0);
+        assert!(!app.media_loader.is_loading());
+        assert!(app.audio_cache.get_cached(&replacement).is_none());
     }
 
     #[test]

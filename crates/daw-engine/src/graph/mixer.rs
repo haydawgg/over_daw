@@ -658,6 +658,7 @@ impl TrackMixer {
             slot.is_vca = false;
             slot.vca = 0;
             slot.vca_gain = 1.0;
+            slot.vca_muted = false;
             slot.block_peak_l = 0.0;
             slot.block_peak_r = 0.0;
         }

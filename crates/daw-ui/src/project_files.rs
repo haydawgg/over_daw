@@ -2343,6 +2343,12 @@ impl DawApp {
                     AUDIO_EXTENSIONS,
                     None,
                 ),
+                RelinkAudio(previous) if self.is_soundfont_reference(previous) => (
+                    "Locate SoundFont".to_owned(),
+                    "SoundFont2",
+                    &["sf2"][..],
+                    None,
+                ),
                 RelinkAudio(_) => (
                     "Locate Source Audio".to_owned(),
                     "Audio files",

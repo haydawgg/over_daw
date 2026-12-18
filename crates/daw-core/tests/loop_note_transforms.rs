@@ -97,6 +97,10 @@ fn release_regression_humanize_never_hides_a_late_hit_on_all_repeats() {
         assert_eq!((onsets[1] - onsets[0], onsets[2] - onsets[1]), (960, 960));
         let clip = p.clip(t, c).unwrap();
         let note = clip.notes.iter().find(|n| n.id == last).unwrap();
+        assert!(
+            note.end_tick() <= 960,
+            "a six-tick hit should not become a one-tick click"
+        );
         varied |= note.start_tick < 954;
         assert_eq!(
             clip.notes

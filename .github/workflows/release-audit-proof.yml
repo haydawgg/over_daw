@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 env:
-  PHASE: before
+  PHASE: after
   CARGO_TERM_COLOR: never
 jobs:
   regressions:
@@ -31,7 +31,7 @@ jobs:
           set +e
           cargo test --locked -p daw-core --test loop_note_transforms -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/core.log"
           a=${PIPESTATUS[0]}
-          cargo test --locked --no-fail-fast -p daw-ui -p daw-engine --lib -- release_regression_ --test-threads=1 2>&1 | tee "$RUNNER_TEMP/desktop.log"
+          cargo test --locked --no-fail-fast -p daw-mcp -p daw-ui -p daw-engine --lib -- release_regression_ --test-threads=1 2>&1 | tee "$RUNNER_TEMP/desktop.log"
           b=${PIPESTATUS[0]}
           set -e
           echo "core status: $a; desktop & engine status: $b"

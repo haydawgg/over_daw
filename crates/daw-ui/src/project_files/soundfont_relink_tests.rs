@@ -126,3 +126,73 @@ fn release_regression_locate_soundfont_rejects_wav_without_changing_patch() {
             .any(|m| m.contains("SoundFont"))
     );
 }
+
+#[test]
+fn release_regression_locate_restored_soundfont_makes_the_mounted_player_audible() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("returning bank.sf2");
+    let mut app = DawApp::new();
+    app.project.tracks.clear();
+    let track = add_player(&mut app, "Restored GM", &source, 0, 0);
+    let mut engine = crate::edit::tests::attach_engine(&mut app);
+    app.sync_clap_plugins_at_rate(48_000, None, false);
+    engine.render_interleaved_f32(&mut [0.; 512], 2);
+    let slot = (track, daw_engine::clap_host::ClapPluginRole::Instrument);
+    let id = app.clap.mounted[&slot].instance_id;
+    let play = |app: &mut DawApp, engine: &mut daw_engine::AudioEngine| {
+        app.send_command(daw_core::Command::NoteOn {
+            track_id: track,
+            pitch: 60,
+            velocity: 110,
+        });
+        let mut block = [0.0f32; 4096];
+        engine.render_interleaved_f32(&mut block, 2);
+        let peak = block.iter().fold(0.0f32, |p, v| p.max(v.abs()));
+        app.send_command(daw_core::Command::NoteOff {
+            track_id: track,
+            pitch: 60,
+        });
+        engine.render_interleaved_f32(&mut block, 2);
+        peak
+    };
+    assert!(
+        play(&mut app, &mut engine) < 1e-7,
+        "a missing explicit bank must be silent"
+    );
+    // Change live parameters without editing the cached project state first.
+    // Locate must preserve them, not reload the older project snapshot.
+    let live = daw_plugins::pack_gm_state(&source.to_string_lossy(), 0, false, 1, 0.375, 0.25, -6.);
+    let player = app.clap.instances.get_mut(&id).unwrap();
+    player.load_state(&live).unwrap();
+    player.mark_dirty();
+    let settings = daw_plugins::gm_state_params(&live);
+    let before = app.undo.history.undo_len();
+    std::fs::write(&source, BANK).unwrap();
+    locate(&mut app, &source, &source);
+    assert!(
+        play(&mut app, &mut engine) > 1e-5,
+        "the existing silent player must now sound"
+    );
+    assert_eq!(
+        daw_plugins::gm_state_params(blob(&app.project, track)),
+        settings
+    );
+    let active = app
+        .clap
+        .instances
+        .get_mut(&id)
+        .unwrap()
+        .save_state()
+        .unwrap();
+    assert_eq!(daw_plugins::gm_state_params(&active), settings);
+    assert_eq!(
+        app.undo.history.undo_len(),
+        before,
+        "same path is not an edit"
+    );
+    assert!(
+        app.audio_cache.get_cached(&source).is_none(),
+        "SF2 is not PCM"
+    );
+    assert!(app.audio_cache.cached_failure(&source).is_none());
+}

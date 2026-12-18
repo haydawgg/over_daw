@@ -18,17 +18,22 @@ impl TrackMixer {
         self.apply_vca_gains(lanes, &tick_delayed_by);
     }
 
-    /// Sets every member's `vca_gain` from its VCA: silence while the VCA is
-    /// muted, else its volume lane (read at the member's own fader time, so
-    /// it stays aligned behind plug-in latency) or its fader. Allocation-free.
+    /// Apply each VCA's mute at the member's mute gate and its level at the
+    /// member's fader. Only the former closes pre-fader headphone sends.
+    /// Read a VCA lane at each member's latency-aligned fader time.
     pub(super) fn apply_vca_gains(
         &mut self,
         lanes: &[daw_core::TrackAutomation],
         tick_delayed_by: &impl Fn(u64) -> u64,
     ) {
-        // (VCA id, static gain, volume lane)
-        let mut vcas: [(u64, f32, &[daw_core::AutomationPoint]); daw_core::MAX_VCAS] =
-            [(0, 1.0, &[]); daw_core::MAX_VCAS];
+        #[derive(Clone, Copy, Default)]
+        struct Vca<'a> {
+            id: u64,
+            muted: bool,
+            gain: f32,
+            lane: &'a [daw_core::AutomationPoint],
+        }
+        let mut vcas = [Vca::default(); daw_core::MAX_VCAS];
         let mut count = 0;
         let mut any_lane = false;
         for slot in &self.channels {
@@ -39,29 +44,35 @@ impl TrackMixer {
                 .iter()
                 .find(|lane| lane.track_id == slot.track_id)
                 .map_or(&[][..], |lane| lane.volume.as_slice());
-            let gain = if slot.muted { 0.0 } else { slot.volume };
-            any_lane |= !lane.is_empty() && !slot.muted;
-            vcas[count] = (slot.track_id, gain, if slot.muted { &[] } else { lane });
+            any_lane |= !lane.is_empty();
+            vcas[count] = Vca {
+                id: slot.track_id,
+                muted: slot.muted,
+                gain: slot.volume,
+                lane,
+            };
             count += 1;
         }
         let paths = any_lane.then(|| self.path_latencies());
         for (index, slot) in self.channels.iter_mut().enumerate() {
             slot.vca_gain = 1.0;
+            slot.vca_muted = false;
             if !slot.in_use || slot.vca == 0 {
                 continue;
             }
-            let Some(&(_, gain, lane)) = vcas[..count].iter().find(|v| v.0 == slot.vca) else {
+            let Some(vca) = vcas[..count].iter().find(|v| v.id == slot.vca) else {
                 continue;
             };
-            slot.vca_gain = if lane.is_empty() {
-                gain
+            slot.vca_muted = vca.muted;
+            slot.vca_gain = if vca.lane.is_empty() {
+                vca.gain
             } else {
                 let delay = paths
                     .as_ref()
                     .filter(|_| index < MAX_TRACKS)
                     .map_or(0, |paths| paths.out_time[index] as u64);
-                daw_core::automation_value(lane, tick_delayed_by(delay))
-                    .map_or(gain, sanitize_volume)
+                daw_core::automation_value(vca.lane, tick_delayed_by(delay))
+                    .map_or(vca.gain, sanitize_volume)
             };
         }
     }

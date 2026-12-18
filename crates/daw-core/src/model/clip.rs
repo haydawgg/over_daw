@@ -189,6 +189,17 @@ impl Clip {
             .max(1)
     }
 
+    /// Exclusive end of the editable MIDI source. Repeats share one source;
+    /// a short arrangement may expose only the beginning of that source.
+    #[must_use]
+    pub fn editable_midi_ticks(&self) -> u64 {
+        if self.looped {
+            self.loop_cycle_ticks().min(self.length_ticks.max(1))
+        } else {
+            self.length_ticks
+        }
+    }
+
     /// Note starts and persistable control events inside the first `cycle`
     /// ticks: what one loop repetition contributes to the compiled-event
     /// budgets (see [`Project::validate_loop_budgets`]).

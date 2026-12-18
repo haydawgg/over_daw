@@ -129,11 +129,7 @@ pub(super) fn chord_pitches(root_pitch_class: u8, kind: ChordKind) -> Vec<u8> {
 /// authored there would never sound (compilation expands only the first
 /// cycle). Unlooped clips edit across their full length.
 pub(super) fn editable_clip_ticks(clip: &daw_core::Clip) -> u64 {
-    if clip.looped {
-        clip.loop_cycle_ticks().min(clip.length_ticks.max(1))
-    } else {
-        clip.length_ticks
-    }
+    clip.editable_midi_ticks()
 }
 
 /// Inserts every tone of the chord at `start_tick` (clip-local), truncated

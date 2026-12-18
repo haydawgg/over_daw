@@ -351,7 +351,6 @@ impl DawApp {
     /// timeline with the record track armed and selected, ready for Record.
     pub(crate) fn record_into_timeline(&mut self, time: f64) {
         self.set_desk_open(false);
-        self.focus.editor = EditorFocus::Timeline;
         let armed = self.project.tracks.iter().find(|t| t.armed).map(|t| t.id);
         let target = armed.or_else(|| {
             self.selected_track_id.filter(|&id| {
@@ -361,6 +360,7 @@ impl DawApp {
             })
         });
         let Some(id) = target else {
+            self.reveal_timeline();
             self.set_status(
                 "Select a track, then arm it (●) to record into the timeline",
                 true,
@@ -375,6 +375,7 @@ impl DawApp {
         self.selected_track_id = Some(id);
         self.selected_clip = None;
         self.timeline.selection.clear();
+        self.reveal_timeline();
         let name = self
             .project
             .track(id)
