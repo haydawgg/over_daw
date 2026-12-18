@@ -3,7 +3,7 @@
 //!
 //! `daw-mcp` provides:
 //! - Musical coordinate, pitch, step-grid, and chord parsing (`music`)
-//! - Built-in & discovered CLAP/VST3/AU plug-in parameter/preset helpers (`plugins`)
+//! - Built-in & discovered CLAP/VST3/LV2/AU plug-in parameter/preset helpers (`plugins`)
 //! - A backend-agnostic DAW tool & resource engine (`tools`)
 //! - JSON-RPC 2.0 MCP schema and dispatch (`protocol`)
 //! - Loopback Streamable HTTP server + `--mcp-stdio` bridge (`transport`)

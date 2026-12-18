@@ -220,13 +220,24 @@ impl std::task::Wake for PickerWake {
 
 impl FileWorkflow {
     pub fn modal_open(&self) -> bool {
-        self.pending_action.is_some()
-            || self.picker.is_some()
-            || self.active_picker.is_some()
-            || self
-                .recovery
-                .as_ref()
-                .is_some_and(|recovery| recovery.previous.is_some())
+        self.modal_reason().is_some()
+    }
+
+    /// What the user is being asked, while a file prompt blocks edits.
+    pub fn modal_reason(&self) -> Option<&'static str> {
+        if self
+            .recovery
+            .as_ref()
+            .is_some_and(|recovery| recovery.previous.is_some())
+        {
+            Some("OverDAW is asking whether to recover the last session")
+        } else if self.pending_action.is_some() {
+            Some("OverDAW is asking about unsaved changes")
+        } else if self.picker.is_some() || self.active_picker.is_some() {
+            Some("A file dialog is open in OverDAW")
+        } else {
+            None
+        }
     }
 }
 

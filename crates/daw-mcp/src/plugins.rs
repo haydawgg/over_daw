@@ -1,4 +1,4 @@
-//! Built-in and discovered CLAP/VST3/AU plug-in resolution, preset loading,
+//! Built-in and discovered CLAP/VST3/LV2/AU plug-in resolution, preset loading,
 //! and parameter introspection/mutation helpers.
 
 use daw_core::ClapPluginConfig;
@@ -23,23 +23,35 @@ pub struct ParamDto {
     pub max: f64,
     pub default: f64,
     pub value: f64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stepped: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub readonly: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub unit: String,
     pub display: String,
 }
 
-/// Summary of one available plug-in (built-in or third-party).
+/// Summary of one available plug-in (built-in or third-party). Its JSON
+/// leaves out empty and false fields: a scanned machine can list hundreds.
 #[derive(Debug, Clone, Serialize)]
 pub struct PluginCatalogEntry {
     pub plugin_id: String,
     pub name: String,
+    /// `"builtin"`, `"CLAP"`, `"VST3"`, `"LV2"` or `"AU"`.
+    pub format: &'static str,
+    /// Where the plug-in was found; mounting goes by ID, so it is not sent.
+    #[serde(skip)]
     pub bundle_path: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub builtin: bool,
     pub is_instrument: bool,
     pub is_effect: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub has_sidechain: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub vendor: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub factory_presets: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub params: Vec<ParamDto>,
@@ -109,6 +121,7 @@ pub fn build_plugin_catalog(discovered: &[DiscoveredClapPlugin]) -> Vec<PluginCa
         entries.push(PluginCatalogEntry {
             plugin_id: info.id.to_owned(),
             name: info.name.to_owned(),
+            format: "builtin",
             bundle_path: BUILTIN_BUNDLE_PATH.to_owned(),
             builtin: true,
             is_instrument,
@@ -133,6 +146,7 @@ pub fn build_plugin_catalog(discovered: &[DiscoveredClapPlugin]) -> Vec<PluginCa
         entries.push(PluginCatalogEntry {
             plugin_id: d.id.clone(),
             name: d.name.clone(),
+            format: d.format_name(),
             bundle_path: d.path.display().to_string(),
             builtin: false,
             is_instrument: d.is_instrument,

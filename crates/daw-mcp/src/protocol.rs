@@ -276,12 +276,16 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "list_plugins",
-            "description": "List built-in OverDAW instruments/effects (with factory presets) and scanned third-party CLAP/VST3/AU plug-ins.",
+            "description": "List built-in OverDAW instruments/effects (with factory presets) and installed third-party CLAP, VST3, LV2 (Linux) and AU (macOS) plug-ins. The first call in a session starts a background scan of the plug-in folders: while `scan` is \"running\", call again in a few seconds. Results are paged (`count` is the total, `next_offset` the next page); filter with `query`, `kind` or `format` rather than paging through everything. Mount a plug-in by its `plugin_id`: the same name can exist in several formats.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "kind": { "type": "string", "enum": ["instrument", "effect", "all"] },
                     "query": { "type": "string", "description": "Optional substring filter on plug-in name or ID." },
+                    "format": { "type": "string", "enum": ["builtin", "CLAP", "VST3", "LV2", "AU", "all"], "description": "Optional plug-in format filter." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 },
+                    "offset": { "type": "integer", "minimum": 0, "default": 0 },
+                    "rescan": { "type": "boolean", "default": false, "description": "Scan the plug-in folders again, e.g. after installing plug-ins." },
                     "include_params": { "type": "boolean", "default": false, "description": "Include full built-in parameter metadata tables (defaults to false for compact responses)." }
                 }
             }
@@ -396,20 +400,23 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "list_plugin_params",
-            "description": "Inspect live parameters (ID, name, min, max, current value, display) for a mounted instrument or insert effect.",
+            "description": "Inspect live parameters (ID, name, min, max, current value, display) for a mounted instrument or insert effect. Large plug-ins have hundreds of parameters: filter by name with `query`, and page with `offset` (`count` is the total, `next_offset` the next page).",
             "inputSchema": {
                 "type": "object",
                 "required": ["track"],
                 "properties": {
                     "track": { "description": "Track ID, track name, or \"master\"." },
                     "slot": { "type": "string", "default": "instrument", "description": "\"instrument\" or \"effect\" (or \"effect:N\")." },
-                    "effect_index": { "type": "integer", "minimum": 0 }
+                    "effect_index": { "type": "integer", "minimum": 0 },
+                    "query": { "type": "string", "description": "Optional case-insensitive substring of the parameter name, e.g. \"cutoff\"." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 2000, "default": 100 },
+                    "offset": { "type": "integer", "minimum": 0, "default": 0 }
                 }
             }
         }),
         json!({
             "name": "set_plugin_params",
-            "description": "Set live parameters on a mounted built-in or third-party CLAP/VST3/AU plug-in by parameter name or numeric ID.",
+            "description": "Set live parameters on a mounted built-in or third-party CLAP, VST3, LV2 or AU plug-in by parameter name or numeric ID. Returns only the parameters it changed.",
             "inputSchema": {
                 "type": "object",
                 "required": ["track", "params"],

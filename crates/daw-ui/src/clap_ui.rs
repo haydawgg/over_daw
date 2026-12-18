@@ -30,6 +30,9 @@ pub(crate) struct ClapHosting {
     pub(crate) scan_rx: Option<mpsc::Receiver<Vec<DiscoveredClapPlugin>>>,
     /// A background scan already ran to relink foreign plug-in paths.
     pub(crate) auto_scanned: bool,
+    /// A scan of the plug-in folders finished this session. Until then
+    /// `discovered` holds only the built-ins.
+    pub(crate) scanned: bool,
     pub(crate) editor_slot: Option<(u64, ClapPluginRole)>,
     pub(crate) param_filter: String,
     /// `(instance_id, fetched_at, params)` for the open CLAP editor. Listing parameters
@@ -75,6 +78,7 @@ impl Default for ClapHosting {
             discovered: daw_engine::clap_host::builtin_clap_plugins(),
             scan_rx: None,
             auto_scanned: false,
+            scanned: false,
             focus_add_insert: None,
             last_editor_capture: 0.,
             editor_slot: None,
@@ -103,6 +107,21 @@ impl Default for ClapHosting {
 }
 
 impl DawApp {
+    /// Scans the plug-in folders in the background unless a scan is already
+    /// running; `poll_clap_scan` picks up the result. Returns whether it
+    /// started one.
+    pub(crate) fn start_plugin_scan(&mut self) -> bool {
+        if self.clap.scan_rx.is_some() {
+            return false;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.clap.scan_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(plugin_worker::scan());
+        });
+        true
+    }
+
     pub(super) fn poll_clap_scan(&mut self, ctx: &egui::Context, ui_time: f64) {
         let Some(rx) = &self.clap.scan_rx else {
             return;
@@ -112,6 +131,7 @@ impl DawApp {
                 let count = found.len();
                 self.clap.discovered = found;
                 self.clap.scan_rx = None;
+                self.clap.scanned = true;
                 self.set_status(format!("Found {count} plug-ins"), false, ui_time);
                 // Plug-ins that failed to load from a foreign path may now
                 // resolve by ID; remount them.

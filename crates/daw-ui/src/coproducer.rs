@@ -19,8 +19,8 @@ use daw_mcp::default_discovery_path;
 use daw_mcp::plugins::{ParamDto, inspect_builtin_params, update_builtin_state_blob};
 use daw_mcp::protocol::{handle_request, tool_call_response};
 use daw_mcp::tools::{
-    HostRuntimeStatus, LiveHostBackend, ProjectMutation, SyncHints, TrackPeakDto, TransportCommand,
-    search_sample_library,
+    HostRuntimeStatus, LiveHostBackend, PluginScanStatus, ProjectMutation, SyncHints, TrackPeakDto,
+    TransportCommand, search_sample_library,
 };
 use daw_mcp::transport::{LiveHttpServer, LiveRpcEnvelope};
 use eframe::egui;
@@ -381,8 +381,10 @@ impl DawApp {
         if self.undo.gesture_in_progress || self.undo.param_gesture.is_some() {
             return Err("User is actively dragging a control; retry in a moment".to_owned());
         }
-        if self.files.modal_open() {
-            return Err("A file dialog is currently open in OverDAW".to_owned());
+        if let Some(reason) = self.files.modal_reason() {
+            return Err(format!(
+                "{reason}; ask the user to answer it in the OverDAW window, then retry"
+            ));
         }
         Ok(())
     }
@@ -407,6 +409,25 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
 
     fn discovered_plugins(&self) -> &[DiscoveredClapPlugin] {
         &self.app.clap.discovered
+    }
+
+    fn plugin_scan_status(&self) -> PluginScanStatus {
+        if self.app.clap.scan_rx.is_some() {
+            PluginScanStatus::Running
+        } else if self.app.clap.scanned {
+            PluginScanStatus::Done
+        } else {
+            PluginScanStatus::NotRun
+        }
+    }
+
+    fn start_plugin_scan(&mut self) -> bool {
+        let started = self.app.start_plugin_scan();
+        if started {
+            self.app
+                .set_status("Co-Producer: scanning plug-ins…", false, self.ui_time);
+        }
+        started
     }
 
     fn selection(&self) -> (Option<u64>, Option<u64>) {

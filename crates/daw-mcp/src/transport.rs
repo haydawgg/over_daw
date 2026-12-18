@@ -69,8 +69,9 @@ impl LiveHttpServer {
         wake_ui: Arc<dyn Fn() + Send + Sync>,
     ) -> io::Result<Self> {
         let bind_addr = SocketAddr::from(([127, 0, 0, 1], requested_port.unwrap_or(0)));
+        // A blocking accept answers a request the moment it arrives; `Drop`
+        // wakes it to stop.
         let listener = TcpListener::bind(bind_addr)?;
-        listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
         let token = generate_session_token()?;
 
@@ -129,7 +130,13 @@ impl Drop for LiveHttpServer {
         if let Some(path) = &self.discovery_path {
             let _ = remove_discovery_file_if_matches(path, std::process::id(), &self.token);
         }
-        if let Some(join) = self.join.take() {
+        // Wake the blocked accept so the loop sees `stop`. If the wake-up
+        // cannot connect, leave the thread to exit at its next connection
+        // rather than hang the caller.
+        let woke = TcpStream::connect_timeout(&self.addr, Duration::from_secs(1)).is_ok();
+        if let Some(join) = self.join.take()
+            && woke
+        {
             let _ = join.join();
         }
     }
@@ -144,6 +151,7 @@ fn accept_loop(
 ) {
     while !stop.load(Ordering::Acquire) {
         match listener.accept() {
+            Ok(_) if stop.load(Ordering::Acquire) => break,
             Ok((stream, _peer)) => {
                 let token = token.clone();
                 let rpc_tx = rpc_tx.clone();
@@ -159,9 +167,6 @@ fn accept_loop(
                         DISPATCH_TIMEOUT,
                     );
                 });
-            }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(25));
             }
             Err(_) => {
                 thread::sleep(Duration::from_millis(50));
@@ -897,6 +902,24 @@ mod tests {
         drop(server);
         assert!(!disc.exists(), "discovery file is cleaned up on drop");
         let _ = ui_thread.join();
+    }
+
+    #[test]
+    fn dropping_the_server_wakes_its_blocked_accept() {
+        let (tx, _rx) = mpsc::channel::<LiveRpcEnvelope>();
+        let server = LiveHttpServer::start(None, None, tx, Arc::new(|| {})).unwrap();
+        let port = server.port();
+        let started = Instant::now();
+        drop(server);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stopping took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            TcpStream::connect(("127.0.0.1", port)).is_err(),
+            "the listener is closed"
+        );
     }
 
     #[test]
