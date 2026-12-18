@@ -229,3 +229,165 @@ fn master_volume_and_macros_follow_the_knob() {
         Some(ModSource::Macro { value }) if (value - 1.0).abs() < 1e-6
     ));
 }
+
+#[test]
+fn busy_ui_catches_up_to_the_final_surface_fader_without_another_touch() {
+    let mut project = Project::demo_4bar();
+    let tracks: Vec<_> = (0..8)
+        .map(|i| project.add_track(format!("Surface {i}")).unwrap())
+        .collect();
+    let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+    let mut table = MidiControlTable::new(3);
+    for (i, id) in tracks.iter().enumerate() {
+        assert!(table.push(cc_entry(
+            20 + i as u8,
+            MidiControlTarget::TrackVolume { track_id: *id }
+        )));
+    }
+    channels
+        .cmd_tx
+        .push(Command::SetMidiControlTable(table))
+        .unwrap();
+    render(&mut engine);
+    let rounds = 256;
+    // Eight independent faders update once per two 256-frame audio callbacks.
+    // No overspeed MIDI input: every message is individually accepted by the normal engine,
+    // and only the UI is occupied. Across four inputs this is 187.5 CCs/s per port
+    // for ~2.73 s. Even the separate 1,024-event-per-port recorder queue
+    // would have ample capacity for its 512 messages, plus the final change.
+    for round in 0..rounds {
+        for i in 0..tracks.len() {
+            let port = i % 4;
+            channels.midi_in_txs[port]
+                .push(TaggedMidiEvent {
+                    port_index: port as u8,
+                    channel: 0,
+                    event: LiveMidiEvent::ControlChange {
+                        cc: 20 + i as u8,
+                        value: 120 + ((round + i) % 8) as u8,
+                    },
+                })
+                .unwrap();
+        }
+        render(&mut engine);
+        render(&mut engine);
+    }
+    cc(&mut channels, 20, 0);
+    render(&mut engine);
+    let heard = engine.mixer.find_slot_mut(tracks[0]).unwrap().volume;
+    assert_eq!(heard, 0.0, "audio did consume final move");
+    let mut reports = feedback(&mut channels);
+    // Let the audio thread catch up after the UI has room; no more MIDI arrives.
+    for _ in 0..16 {
+        render(&mut engine);
+        reports.extend(feedback(&mut channels));
+    }
+    let reported = reports
+        .iter()
+        .rev()
+        .find_map(|r| match r {
+            MidiControlFeedback::Applied {
+                target: MidiControlTarget::TrackVolume { track_id },
+                result: Some(MidiControlResult::Value(v)),
+                ..
+            } if *track_id == tracks[0] => Some(*v),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        reported,
+        heard,
+        "{} reports for {} accepted fader movements; the ring drained, no hardware retrigger",
+        reports.len(),
+        rounds * tracks.len() + 1
+    );
+}
+
+#[test]
+fn completely_full_feedback_rejects_audio_edits_and_reports_once_after_resume() {
+    let track = first_track();
+    let (mut engine, mut channels, _) = engine_with(&[
+        cc_entry(7, MidiControlTarget::TrackVolume { track_id: track }),
+        cc_entry(8, MidiControlTarget::TrackMute { track_id: track }),
+    ]);
+    // Start with a real, held control: a skipped low must still release its edge.
+    cc(&mut channels, 8, 127);
+    render(&mut engine);
+    assert!(matches!(
+        feedback(&mut channels).as_slice(),
+        [MidiControlFeedback::Applied {
+            result: Some(MidiControlResult::Switch(true)),
+            ..
+        }]
+    ));
+    let capacity = engine.midi_control_tx.slots();
+    // Fill with real, accepted fader movement in batches below the input limit.
+    let mut n = 0;
+    while n < capacity {
+        let count = (capacity - n).min(48);
+        for _ in 0..count {
+            cc(&mut channels, 7, 127);
+        }
+        render(&mut engine);
+        n += count;
+    }
+    assert!(engine.midi_control_tx.is_full());
+    assert_eq!(engine.mixer.find_slot_mut(track).unwrap().volume, 1.5);
+    assert!(engine.mixer.find_slot_mut(track).unwrap().muted);
+    cc(&mut channels, 7, 0);
+    cc(&mut channels, 8, 0); // release of the successfully applied press
+    cc(&mut channels, 8, 127); // rejected press
+    cc(&mut channels, 8, 0); // physical release still clears the latch
+    render(&mut engine);
+    assert_eq!(engine.mixer.find_slot_mut(track).unwrap().volume, 1.5);
+    assert!(engine.mixer.find_slot_mut(track).unwrap().muted);
+    assert_eq!(feedback(&mut channels).len(), capacity);
+    render(&mut engine); // no MIDI is required for the delayed warning
+    assert!(matches!(
+        feedback(&mut channels).as_slice(),
+        [MidiControlFeedback::Rejected { count: 2, .. }]
+    ));
+    render(&mut engine);
+    assert!(feedback(&mut channels).is_empty());
+    cc(&mut channels, 8, 127);
+    cc(&mut channels, 8, 127);
+    render(&mut engine);
+    assert!(!engine.mixer.find_slot_mut(track).unwrap().muted);
+    assert!(matches!(
+        feedback(&mut channels).as_slice(),
+        [MidiControlFeedback::Applied {
+            result: Some(MidiControlResult::Switch(false)),
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn queued_busy_notice_does_not_belong_to_a_replacement_document() {
+    let (mut engine, mut channels, _) =
+        engine_with(&[cc_entry(7, MidiControlTarget::MasterVolume)]);
+    let filler = MidiControlFeedback::Learned {
+        source: MidiControlSource {
+            channel: 0,
+            kind: MidiLearnSourceKind::Cc(7),
+        },
+    };
+    while !engine.midi_control_tx.is_full() {
+        engine.midi_control_tx.push(filler).unwrap();
+    }
+    let event = LiveMidiEvent::ControlChange { cc: 7, value: 0 };
+    assert!(
+        engine.apply_midi_control(0, 0, event),
+        "a refused mapped CC still belongs to MIDI Learn, not an instrument"
+    );
+    assert_eq!(engine.midi_control_rejected, 1);
+    feedback(&mut channels);
+    let mut next = MidiControlTable::new(4);
+    next.document_generation = 123456;
+    channels
+        .cmd_tx
+        .push(Command::SetMidiControlTable(next))
+        .unwrap();
+    render(&mut engine);
+    assert!(feedback(&mut channels).is_empty());
+}

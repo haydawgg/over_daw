@@ -584,7 +584,18 @@ impl DawApp {
                 reports.push(report);
             }
         }
+        let mut rejected = 0_u64;
         for report in reports {
+            if let MidiControlFeedback::Rejected {
+                document_generation,
+                count,
+            } = report
+            {
+                if document_generation == self.doc.generation {
+                    rejected = rejected.saturating_add(count);
+                }
+                continue;
+            }
             // Learning happens in the UI's copy, from the same events.
             let MidiControlFeedback::Applied {
                 generation,
@@ -618,6 +629,13 @@ impl DawApp {
                 // next value from the hardware lands correctly.
                 None => {}
             }
+        }
+        if rejected != 0 {
+            let noun = if rejected == 1 { "change" } else { "changes" };
+            self.set_status(
+                format!("MIDI Learn skipped {rejected} control {noun} while the app was busy. Move the affected controls again."),
+                true, ui_time,
+            );
         }
     }
 
@@ -1437,6 +1455,61 @@ mod tests {
         app.drain_midi_control_feedback(0.1);
         assert_eq!(app.project.master_volume, new_master);
         assert!(app.midi_learn.gesture_last.is_none());
+    }
+
+    #[test]
+    fn hard_full_feedback_does_not_reapply_raw_ui_input_or_create_extra_undo() {
+        let mut app = DawApp::new();
+        let mut rig = Rig::new(&mut app);
+        let track = app.project.tracks[0].id;
+        map_cc(&mut app, 7, MidiLearnTarget::MasterVolume);
+        map_cc(&mut app, 8, MidiLearnTarget::TrackMute { track_id: track });
+        app.sync_midi_control();
+        rig.render();
+        let original = app.project.master_volume;
+        let undo = app.edits.undo_len();
+        let capacity = app
+            .audio
+            .engine
+            .as_ref()
+            .unwrap()
+            .midi_control_rx
+            .buffer()
+            .capacity();
+        let event = TaggedMidiEvent {
+            port_index: 0,
+            channel: 0,
+            event: daw_core::LiveMidiEvent::ControlChange { cc: 7, value: 127 },
+        };
+        let mut n = 0;
+        while n < capacity {
+            let count = (capacity - n).min(48);
+            for _ in 0..count {
+                rig.midi_in[0].push(event).unwrap();
+            }
+            rig.render();
+            n += count;
+        }
+        let mut raw = rig.turn(7, &[0]);
+        raw.extend(rig.turn(8, &[127, 0]));
+        app.process_recording_batch(&mut raw, 0.1);
+        // The UI has its own raw copy; an engine is running, so it does not
+        // replay refused mixer moves or create a new Undo entry for them.
+        assert_eq!(app.project.master_volume, original);
+        assert!(!app.project.track(track).unwrap().muted);
+        assert_eq!(app.edits.undo_len(), undo);
+        app.drain_midi_control_feedback(0.2);
+        assert_eq!(app.project.master_volume, 1.5);
+        rig.render();
+        app.drain_midi_control_feedback(0.3);
+        assert!(
+            app.status_messages_for_test()
+                .iter()
+                .any(|s| s.contains("skipped 2 control change"))
+        );
+        app.poll_midi_learn_gesture(1.5);
+        assert_eq!(app.edits.undo_len(), undo + 1);
+        assert!(!app.project.track(track).unwrap().muted);
     }
 
     #[test]

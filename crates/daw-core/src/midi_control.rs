@@ -242,6 +242,12 @@ pub enum MidiControlResult {
 /// Engine → UI report for one hardware control event.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MidiControlFeedback {
+    /// The audio thread refused these actions rather than applying changes the
+    /// UI could never mirror or save. Reported once the UI catches up.
+    Rejected {
+        document_generation: u64,
+        count: u64,
+    },
     /// Learn mode captured `source`; the UI creates the mapping.
     Learned { source: MidiControlSource },
     /// A mapping fired.

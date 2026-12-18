@@ -17,6 +17,7 @@ impl AudioEngine {
         self.flush_garbage_overflow();
         self.drain_commands();
         self.drain_clap_commands();
+        self.flush_midi_control_rejections();
         self.drain_midi_events();
         // Routing is settled for this callback: cache the plan until it ends.
         self.mixer.plan.begin();

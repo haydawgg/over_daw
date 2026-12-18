@@ -634,6 +634,8 @@ pub struct AudioEngine {
     /// MIDI Learn mappings, applied to hardware input on this thread.
     midi_control: Box<MidiControlMap>,
     midi_control_tx: Producer<MidiControlFeedback>,
+    /// Current-song actions refused because the UI could not receive their result.
+    midi_control_rejected: u64,
     armed_track_id: Arc<AtomicU64>,
     /// Legacy single-track routing applies until the first per-track command.
     explicit_midi_arming: bool,

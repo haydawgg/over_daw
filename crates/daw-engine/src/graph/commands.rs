@@ -265,6 +265,9 @@ impl AudioEngine {
                     }
                 }
                 Command::SetMidiControlTable(table) => {
+                    if table.document_generation != self.midi_control.document_generation() {
+                        self.midi_control_rejected = 0;
+                    }
                     self.midi_control.install(&table);
                     self.retire_garbage(Garbage::MidiControlTable(table));
                 }

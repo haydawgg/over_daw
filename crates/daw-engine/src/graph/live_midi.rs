@@ -244,7 +244,10 @@ impl AudioEngine {
             MidiControlStep::Ignored => false,
             MidiControlStep::Held => true,
             MidiControlStep::Learned(source) => {
-                self.push_midi_control(MidiControlFeedback::Learned { source });
+                // The UI learns from its own raw event even if no feedback slot is free.
+                let _ = self
+                    .midi_control_tx
+                    .push(MidiControlFeedback::Learned { source });
                 is_cc
             }
             MidiControlStep::Input(input) => {
@@ -256,6 +259,14 @@ impl AudioEngine {
                     else {
                         continue;
                     };
+                    // This thread is the sole producer; the UI can only free slots.
+                    // Reserve room for the result before changing any target, including
+                    // its toggle state or Touch baseline. Rejected actions still consume
+                    // a mapped CC, and begin() still saw its physical press/release.
+                    if self.midi_control_tx.is_full() {
+                        self.midi_control_rejected = self.midi_control_rejected.saturating_add(1);
+                        continue;
+                    }
                     let result = if self.midi_control.is_deferred(index) {
                         None
                     } else {
@@ -266,7 +277,7 @@ impl AudioEngine {
                         // so its values never arrive from both sides.
                         self.midi_control.defer(index);
                     }
-                    self.push_midi_control(MidiControlFeedback::Applied {
+                    let sent = self.midi_control_tx.push(MidiControlFeedback::Applied {
                         generation,
                         document_generation: self.midi_control.document_generation(),
                         target: action.target,
@@ -274,6 +285,7 @@ impl AudioEngine {
                         rising: action.rising,
                         result,
                     });
+                    debug_assert!(sent.is_ok(), "the feedback slot was reserved");
                 }
                 input.consumed
             }
@@ -365,9 +377,19 @@ impl AudioEngine {
         }
     }
 
-    fn push_midi_control(&mut self, feedback: MidiControlFeedback) {
-        // A full ring means the UI stopped draining. Dropping is safe: the
-        // engine already moved the control, and the next value resyncs the UI.
-        let _ = self.midi_control_tx.push(feedback);
+    /// Report pressure on the next callback with room, even if the performer
+    /// has stopped playing. Never wait or allocate in the audio callback.
+    pub(super) fn flush_midi_control_rejections(&mut self) {
+        if self.midi_control_rejected != 0
+            && self
+                .midi_control_tx
+                .push(MidiControlFeedback::Rejected {
+                    document_generation: self.midi_control.document_generation(),
+                    count: self.midi_control_rejected,
+                })
+                .is_ok()
+        {
+            self.midi_control_rejected = 0;
+        }
     }
 }
