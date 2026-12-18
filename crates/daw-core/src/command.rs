@@ -716,7 +716,8 @@ pub struct TelemetrySnapshot {
     pub cue_retired: u64,
     /// Last section request actually launched by the engine.
     pub cue_launched: u64,
-    pub cue_held: bool,
+    /// The temporary section loop actually being heard, never the saved DAW loop.
+    pub held_section: Option<crate::LoopRegion>,
     /// Monotonic count of audio sample frames rendered by the engine.
     pub sample_position: u64,
     /// Current song/loop cursor in sample frames.
@@ -845,7 +846,8 @@ impl Default for CallbackHistory {
 pub struct SharedTelemetry {
     cue_retired: AtomicU64,
     cue_launched: AtomicU64,
-    cue_held: AtomicBool,
+    held_start: AtomicU64,
+    held_end: AtomicU64,
     callbacks: CallbackHistory,
     monitor_peak: AtomicU32,
     /// Callback entry time of the most recent audition start.
@@ -922,7 +924,8 @@ impl SharedTelemetry {
         Self {
             cue_retired: AtomicU64::new(0),
             cue_launched: AtomicU64::new(0),
-            cue_held: AtomicBool::new(false),
+            held_start: AtomicU64::new(0),
+            held_end: AtomicU64::new(0),
             callbacks: CallbackHistory::default(),
             monitor_peak: AtomicU32::new(0),
             preview_started_ns: AtomicU64::new(0),
@@ -1050,7 +1053,14 @@ impl SharedTelemetry {
             .store(extras.cue_retired, Ordering::Relaxed);
         self.cue_launched
             .store(extras.cue_launched, Ordering::Relaxed);
-        self.cue_held.store(extras.cue_held, Ordering::Relaxed);
+        self.held_start.store(
+            extras.held_section.map_or(0, |r| r.start_tick),
+            Ordering::Relaxed,
+        );
+        self.held_end.store(
+            extras.held_section.map_or(0, |r| r.end_tick),
+            Ordering::Relaxed,
+        );
         self.loop_wraps.store(extras.loop_wraps, Ordering::Relaxed);
         self.output_latency_frames
             .store(extras.output_latency_frames, Ordering::Relaxed);
@@ -1293,10 +1303,16 @@ impl SharedTelemetry {
                 std::hint::spin_loop();
                 continue;
             }
+            let held_start = self.held_start.load(Ordering::Relaxed);
+            let held_end = self.held_end.load(Ordering::Relaxed);
             let snapshot = TelemetrySnapshot {
                 cue_retired: self.cue_retired.load(Ordering::Relaxed),
                 cue_launched: self.cue_launched.load(Ordering::Relaxed),
-                cue_held: self.cue_held.load(Ordering::Relaxed),
+                held_section: (held_end > held_start).then_some(crate::LoopRegion {
+                    enabled: true,
+                    start_tick: held_start,
+                    end_tick: held_end,
+                }),
                 sample_position: self.sample_position.load(Ordering::Relaxed),
                 playhead_sample: self.playhead_sample.load(Ordering::Relaxed),
                 playhead_tick: self.playhead_tick.load(Ordering::Relaxed),
@@ -1351,7 +1367,8 @@ pub struct TelemetryBlockExtras {
     pub cue_retired: u64,
     /// Last section request actually launched by the engine.
     pub cue_launched: u64,
-    pub cue_held: bool,
+    /// The temporary section loop actually being heard, never the saved DAW loop.
+    pub held_section: Option<crate::LoopRegion>,
     /// See [`TelemetrySnapshot::output_latency_frames`].
     pub output_latency_frames: u32,
     /// Cumulative completed playback loops on this engine, never inferred from cursor jumps.
@@ -1673,7 +1690,11 @@ mod tests {
             TelemetryBlockExtras {
                 cue_retired: 4,
                 cue_launched: 3,
-                cue_held: true,
+                held_section: Some(crate::LoopRegion {
+                    enabled: true,
+                    start_tick: 960,
+                    end_tick: 4800,
+                }),
                 loop_wraps: 17,
                 output_latency_frames: 64,
                 latency_capped: true,
@@ -1685,6 +1706,10 @@ mod tests {
 
         let snap = telemetry.read_and_reset_peaks();
         assert_eq!(snap.sample_position, 1024);
+        assert_eq!(
+            snap.held_section.map(|r| (r.start_tick, r.end_tick)),
+            Some((960, 4800))
+        );
         assert_eq!(snap.loop_wraps, 17);
         assert_eq!(
             (

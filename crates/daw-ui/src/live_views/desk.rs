@@ -80,8 +80,6 @@ impl DawApp {
             && t.cue_retired >= c.token
         {
             self.live_views.notice = if t.cue_launched == c.token {
-                // Played notes on opposite sides of this discontinuity are not a single take.
-                self.retro.clear();
                 format!("Launched {} on the downbeat.", s.name)
             } else {
                 "Cue cancelled: transport, meter, tempo or loop changed, or no downbeat was reachable.".into()
@@ -264,7 +262,9 @@ impl DawApp {
                 && self.audio.engine.is_some()
                 && !project_loop.enabled
                 && !locked;
-            let holding = self.live_views.holding;
+            let holding = self
+                .latest_telemetry
+                .is_some_and(|t| t.held_section.is_some());
             if ui
                 .add_enabled(
                     can_hold || holding,
@@ -309,7 +309,10 @@ impl DawApp {
                     .color(DESK),
             );
         }
-        if self.live_views.holding {
+        if self
+            .latest_telemetry
+            .is_some_and(|t| t.held_section.is_some())
+        {
             ui.label(
                 RichText::new("Hold repeats the section and follows its next launch.")
                     .size(11.)

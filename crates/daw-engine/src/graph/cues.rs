@@ -237,7 +237,7 @@ mod tests {
             p.tempo_map().tick_to_sample(3840, RATE) as usize + 8,
         );
         let t = ch.telemetry.read_and_reset_peaks();
-        assert!(t.cue_held);
+        assert!(t.held_section.is_some());
         assert_eq!(t.cue_launched, 1);
         assert_eq!(e.sequencer.render_context().loop_region.start_tick, 6000);
         ch.cmd_tx.push(q(2, 4000, 5000)).unwrap();
@@ -245,7 +245,7 @@ mod tests {
         samples(&mut e, 16);
         let t = ch.telemetry.read_and_reset_peaks();
         assert_eq!(t.cue_retired, 2);
-        assert!(t.cue_held);
+        assert!(t.held_section.is_some());
         ch.cmd_tx.push(q(3, 4500, 5000)).unwrap();
         ch.cmd_tx
             .push(Command::SeekTick {
@@ -262,6 +262,6 @@ mod tests {
         samples(&mut e, 32);
         let t = ch.telemetry.read_and_reset_peaks();
         assert_eq!((t.cue_retired, t.cue_launched), (4, 1));
-        assert!(!t.playing && !t.cue_held);
+        assert!(!t.playing && t.held_section.is_none());
     }
 }

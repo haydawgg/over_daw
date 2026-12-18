@@ -81,35 +81,37 @@ impl DawApp {
         };
         let size = ctx.content_rect().size();
         let width = (size.x - 44.).clamp(160., 890.);
-        let height = (size.y - 100.).clamp(100., 610.);
+        let height = (size.y - 64.).clamp(110., 535.);
         let response = egui::Modal::new(egui::Id::unique("overdaw_live_views"))
             .frame(theme::dialog_frame())
             .show(ctx, |ui| {
                 ui.set_width(width);
-                egui::ScrollArea::vertical()
-                    .id_salt("live_surface")
-                    .max_height(height)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            for (target, label) in [
-                                (View::Field, "02  Sound Field"),
-                                (View::Desk, "03  Cue Desk"),
-                            ] {
-                                if ui.selectable_label(view == target, label).clicked() {
-                                    self.open_live_view(target);
-                                }
-                            }
-                            if ui.button("Back to DAW").clicked() {
-                                ui.close();
-                            }
-                        });
-                        ui.separator();
-                        ui.add_space(4.);
-                        match self.live_views.view.unwrap_or(view) {
-                            View::Field => self.sound_field(ui, time, edits),
-                            View::Desk => self.cue_desk(ui, time),
+                // A Modal's default area is only 400 points high. Give the scroll
+                // viewport the actual review surface; otherwise a large desktop still
+                // clips the level, Undo and Hold controls halfway through the panel.
+                ui.set_height(height);
+                ui.horizontal_wrapped(|ui| {
+                    for (target, label) in [
+                        (View::Field, "02  Sound Field"),
+                        (View::Desk, "03  Cue Desk"),
+                    ] {
+                        if ui.selectable_label(view == target, label).clicked() {
+                            self.open_live_view(target);
                         }
+                    }
+                    if ui.button("Back to DAW").clicked() {
+                        ui.close();
+                    }
+                });
+                ui.separator();
+                ui.add_space(4.);
+                egui::ScrollArea::vertical()
+                    .id_salt(("live_surface", view == View::Field))
+                    .max_height(ui.available_height())
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.live_views.view.unwrap_or(view) {
+                        View::Field => self.sound_field(ui, time, edits),
+                        View::Desk => self.cue_desk(ui, time),
                     });
             });
         if self.focus.modal_should_close(&response, Modal::LiveViews)

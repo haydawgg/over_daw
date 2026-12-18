@@ -9,6 +9,7 @@ pub(super) enum Domain {
     Stopped,
     Playing {
         seek: u64,
+        cue: u64,
         cycle: Option<LoopRegion>,
     },
 }
@@ -118,6 +119,7 @@ impl RetrospectiveMidiBuffer {
         let domain = if song_tick.is_some() {
             Domain::Playing {
                 seek: 0,
+                cue: 0,
                 cycle: None,
             }
         } else {

@@ -20,6 +20,6 @@ With playback stopped, press **2** to stage Climb, then **Play**. While playing,
 
 ### Review evidence
 
-The **Native live views** check builds the actual desktop entry point (not a mock renderer). Its Linux gallery contains a baseline of the same project in Arrangement, both views and compact-width captures. Build artifacts include the DAW and its matching isolated plug-in host for testing on Linux and Windows; these are unsigned preview builds, not an installer or release.
+The **Native live views** check builds the actual desktop entry point (not a mock renderer). Its Linux gallery contains a baseline of the same project in Arrangement, both views and compact-width captures and a silent, scripted pointer/keyboard walkthrough recorded from that same binary. The preview uses a virtual audio output, not a physical interface. Build artifacts include the DAW and its matching isolated plug-in host for testing on Linux and Windows; these are unsigned preview builds, not an installer or release.
 
 The native tests cover window entry, input routing, compact layout, actual rendered stereo changes, preserving sends/arming and Undo, Read/Touch behavior, variable tempo and meter, loop-wrap boundaries, Hold and transport cancellation. Hardware audio latency, physical MIDI, and native screen-reader behavior need hands-on review.

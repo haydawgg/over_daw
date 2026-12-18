@@ -499,7 +499,10 @@ impl AudioEngine {
             daw_core::TelemetryBlockExtras {
                 cue_retired: self.cues.retired,
                 cue_launched: self.cues.launched,
-                cue_held: self.cues.original_loop.is_some(),
+                held_section: self
+                    .cues
+                    .original_loop
+                    .map(|_| self.sequencer.render_context().loop_region),
                 loop_wraps: self.sequencer.loop_wraps,
                 output_latency_frames: u32::try_from(self.output_latency_frames())
                     .unwrap_or(u32::MAX),
