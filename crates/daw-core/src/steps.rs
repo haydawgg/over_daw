@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 
 pub const TICKS: u64 = PPQ as u64 / 4;
 pub const MAX_CHAIN: usize = 16;
+/// A hit may sit up to half a step off the grid, early or late.
+pub const MAX_NUDGE: i16 = (TICKS / 2) as i16;
 pub const PITCHES: [u8; 16] = [
     36, 38, 42, 46, 39, 37, 45, 49, 51, 41, 43, 47, 48, 50, 40, 44,
 ];
@@ -16,6 +18,14 @@ pub struct Hit {
     pub chance: u8,
     pub repeats: u8,
     pub accent: bool,
+    /// Ticks off the grid: negative plays early, positive late (at most
+    /// [`MAX_NUDGE`]). A hit never moves before the pattern's start or past
+    /// its end. Older projects have none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub nudge: i16,
+}
+fn is_zero(v: &i16) -> bool {
+    *v == 0
 }
 impl Default for Hit {
     fn default() -> Self {
@@ -24,6 +34,7 @@ impl Default for Hit {
             chance: 100,
             repeats: 1,
             accent: false,
+            nudge: 0,
         }
     }
 }
@@ -66,6 +77,7 @@ impl Pattern {
                         && (1..=127).contains(&h.velocity)
                         && (1..=4).contains(&h.repeats)
                         && h.chance <= 100
+                        && h.nudge.abs() <= MAX_NUDGE
                 })
             })
     }
@@ -92,6 +104,44 @@ impl Pattern {
             bank.remove(&key);
         }
     }
+    /// Accent Press: a straight velocity contour on `lane` from one
+    /// `(step, velocity)` to another, both ends included. A step without a hit
+    /// gains one; an existing hit keeps everything but its velocity. Returns
+    /// the steps that gained a hit.
+    pub fn press_velocity(&mut self, v: u8, lane: u8, from: (u8, u8), to: (u8, u8)) -> Vec<u8> {
+        let last = self.length.saturating_sub(1);
+        let (a, b) = (from.0.min(last), to.0.min(last));
+        let span = i32::from(a.abs_diff(b));
+        let mut added = Vec::new();
+        for step in a.min(b)..=a.max(b) {
+            let along = if span == 0 {
+                1
+            } else {
+                i32::from(step.abs_diff(a))
+            };
+            let (va, vb) = (i32::from(from.1), i32::from(to.1));
+            let velocity = (va + (vb - va) * along / span.max(1)).clamp(1, 127) as u8;
+            let old = self.hit(v, lane, step);
+            if old.is_none() {
+                added.push(step);
+            }
+            self.set(
+                v,
+                lane,
+                step,
+                Some(Hit {
+                    velocity,
+                    ..old.unwrap_or_default()
+                }),
+            );
+        }
+        added
+    }
+    /// How far a hit on `step` may move: half a step either way, except that
+    /// the first step never plays before the pattern starts.
+    pub fn nudge_range(step: u8) -> std::ops::RangeInclusive<i16> {
+        (if step == 0 { 0 } else { -MAX_NUDGE })..=MAX_NUDGE
+    }
     pub fn copy_variation(&mut self, src: u8, dest: u8) {
         if src < 4 && dest < 4 {
             self.variations[dest as usize] = self.variations[src as usize].clone();
@@ -103,6 +153,7 @@ impl Pattern {
 
     fn render(&self) -> Vec<MidiNote> {
         let mut notes = Vec::new();
+        let total = self.duration();
         for slot in 0..self.chain.len().max(1) {
             let bank = self.chain.get(slot).copied().unwrap_or(self.solo);
             for (&key, hit) in &self.variations[bank as usize] {
@@ -123,6 +174,8 @@ impl Pattern {
                 let delay = (step % 2) * TICKS * self.swing[lane] as u64 / 100;
                 let start = (slot as u64 * self.length as u64 + step) * TICKS + delay;
                 let interval = (TICKS - delay) / hit.repeats as u64;
+                let duration = interval * 3 / 4;
+                let start = start.saturating_add_signed(i64::from(hit.nudge));
                 for repeat in 0..hit.repeats as u64 {
                     notes.push(MidiNote {
                         channel: None,
@@ -133,8 +186,9 @@ impl Pattern {
                         } else {
                             hit.velocity
                         },
-                        start_tick: start + repeat * interval,
-                        duration_ticks: interval * 3 / 4,
+                        // A late last hit still ends inside the pattern.
+                        start_tick: (start + repeat * interval).min(total - duration),
+                        duration_ticks: duration,
                     });
                 }
             }
@@ -352,5 +406,92 @@ mod tests {
         project.add_note(t, c, 49, 100, 0, 120).unwrap();
         assert!(!project.update_pattern(t, c, p));
         assert_eq!(project.clip(t, c).unwrap().notes[0].pitch, 49);
+    }
+
+    #[test]
+    fn nudged_hits_play_off_the_grid_but_inside_the_pattern() {
+        let mut p = Pattern::default();
+        let hit = |nudge| {
+            Some(Hit {
+                nudge,
+                ..Hit::default()
+            })
+        };
+        p.set(0, 0, 0, hit(-30));
+        p.set(0, 1, 4, hit(-20));
+        p.set(0, 2, 8, hit(MAX_NUDGE));
+        p.set(0, 3, 15, hit(MAX_NUDGE));
+        assert!(p.valid());
+        let at = |pitch| {
+            p.render()
+                .iter()
+                .find(|n| n.pitch == PITCHES[pitch])
+                .unwrap()
+                .start_tick
+        };
+        assert_eq!(at(0), 0, "never before the pattern starts");
+        assert_eq!(at(1), 4 * TICKS - 20, "early");
+        assert_eq!(at(2), 8 * TICKS + MAX_NUDGE as u64, "late by half a step");
+        let last = p
+            .render()
+            .into_iter()
+            .find(|n| n.pitch == PITCHES[3])
+            .unwrap();
+        assert!(
+            last.start_tick + last.duration_ticks <= p.duration(),
+            "ends inside"
+        );
+        p.set(0, 1, 4, hit(MAX_NUDGE + 1));
+        assert!(!p.valid(), "past half a step is not a valid pattern");
+    }
+
+    #[test]
+    fn older_projects_without_nudge_still_load_and_unnudged_hits_save_as_before() {
+        let old = r#"{"velocity":96,"chance":100,"repeats":1,"accent":false}"#;
+        let hit: Hit = serde_json::from_str(old).unwrap();
+        assert_eq!(hit, Hit::default());
+        assert_eq!(serde_json::to_string(&hit).unwrap(), old);
+        let late = Hit { nudge: 12, ..hit };
+        let json = serde_json::to_string(&late).unwrap();
+        assert!(json.contains(r#""nudge":12"#));
+        assert_eq!(serde_json::from_str::<Hit>(&json).unwrap(), late);
+    }
+
+    #[test]
+    fn accent_press_draws_a_contour_and_fills_empty_steps() {
+        let mut p = Pattern::default();
+        let kept = Hit {
+            chance: 50,
+            repeats: 2,
+            accent: true,
+            nudge: -10,
+            ..Hit::default()
+        };
+        p.set(0, 1, 6, Some(kept));
+        let added = p.press_velocity(0, 1, (4, 20), (8, 100));
+        assert_eq!(added, vec![4, 5, 7, 8], "empty steps it crosses gain hits");
+        let vel = |p: &Pattern, s| p.hit(0, 1, s).unwrap().velocity;
+        assert_eq!([4, 5, 6, 7, 8].map(|s| vel(&p, s)), [20, 40, 60, 80, 100]);
+        let six = p.hit(0, 1, 6).unwrap();
+        assert_eq!(
+            six,
+            Hit {
+                velocity: 60,
+                ..kept
+            },
+            "only velocity changes"
+        );
+        // Right to left, and a single step.
+        p.press_velocity(0, 1, (8, 127), (6, 1));
+        assert_eq!([6, 7, 8].map(|s| vel(&p, s)), [1, 64, 127]);
+        p.press_velocity(0, 2, (3, 77), (3, 77));
+        assert_eq!(p.hit(0, 2, 3).unwrap().velocity, 77);
+        // Past the pattern's end clamps to its last step.
+        p.press_velocity(0, 3, (15, 90), (40, 90));
+        assert_eq!(p.hit(0, 3, 15).unwrap().velocity, 90);
+        assert!(p.hit(0, 3, 16).is_none());
+        assert!(p.valid());
+        assert_eq!(Pattern::nudge_range(0), 0..=MAX_NUDGE);
+        assert_eq!(Pattern::nudge_range(1), -MAX_NUDGE..=MAX_NUDGE);
     }
 }

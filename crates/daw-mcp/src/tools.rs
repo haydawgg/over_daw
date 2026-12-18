@@ -1634,6 +1634,7 @@ fn apply_lanes_to_variation(
                             chance,
                             repeats,
                             accent,
+                            nudge: 0,
                         }),
                     );
                 } else {

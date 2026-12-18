@@ -233,6 +233,7 @@ pub fn run() -> eframe::Result {
             }
             let mut app = DawApp::desktop();
             if let Some(capture) = capture {
+                capture::Capture::apply_scale(&cc.egui_ctx);
                 app.coproducer.enabled = false;
                 app.apply_capture_scenario(capture.scenario);
                 app.capture = Some(capture);
