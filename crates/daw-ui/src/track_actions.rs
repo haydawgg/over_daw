@@ -150,14 +150,16 @@ pub(crate) fn click_mute(project: &mut Project, track_id: u64, alt: bool) -> Vec
 /// Solo button: toggles `track_id`; with Alt, solos only this track (or clears every
 /// solo when it already was the only one).
 pub(crate) fn click_solo(project: &mut Project, track_id: u64, alt: bool) -> Vec<Command> {
-    // Return tracks are never soloed (the engine ignores it there).
+    // Return tracks are never soloed (the engine ignores it there), and a
+    // VCA carries no audio to solo.
+    let soloable = |t: &daw_core::Track| !t.is_return() && !t.is_vca();
     let only_this = project
         .tracks
         .iter()
-        .filter(|t| !t.is_return())
+        .filter(|t| soloable(t))
         .all(|t| t.solo == (t.id == track_id));
     let mut cmds = Vec::new();
-    for t in project.tracks.iter_mut().filter(|t| !t.is_return()) {
+    for t in project.tracks.iter_mut().filter(|t| soloable(t)) {
         let solo = if alt {
             t.id == track_id && !only_this
         } else if t.id == track_id {

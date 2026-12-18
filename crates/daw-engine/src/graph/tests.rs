@@ -5516,6 +5516,77 @@ fn nested_group_buses_render_and_apply_each_stage_gain() {
 }
 
 #[test]
+fn vca_scales_its_members_by_fader_lane_and_mute() {
+    use daw_core::{AutomationLane, AutomationPoint};
+    let mut project = Project::demo_4bar();
+    let base = rms_range(&render_project_no_alloc(&project, 24_000), 6_000, 18_000);
+    assert!(base > 0.001, "the demo plays: {base}");
+    let vca = project.add_vca_track("VCA").unwrap();
+    // An empty VCA outputs nothing and changes nothing.
+    project.track_mut(vca).unwrap().volume = 0.5;
+    let alone = rms_range(&render_project_no_alloc(&project, 24_000), 6_000, 18_000);
+    assert!(
+        (alone / base - 1.0).abs() < 0.01,
+        "empty VCA: {}",
+        alone / base
+    );
+
+    let members: Vec<u64> = project
+        .tracks
+        .iter()
+        .filter(|t| !t.is_vca())
+        .map(|t| t.id)
+        .collect();
+    for &id in &members {
+        assert!(project.set_track_vca(id, Some(vca)));
+    }
+    let ratio = |project: &Project| {
+        rms_range(&render_project_no_alloc(project, 24_000), 6_000, 18_000) / base
+    };
+    // The VCA fader multiplies every member's gain.
+    let half = ratio(&project);
+    assert!((half - 0.5).abs() < 0.01, "VCA at 0.5: {half}");
+    // Its volume lane overrides its fader.
+    project.track_mut(vca).unwrap().volume_automation = AutomationLane {
+        enabled: true,
+        points: vec![AutomationPoint {
+            tick: 0,
+            value: 0.25,
+            curve: 0.0,
+        }],
+    };
+    let quarter = ratio(&project);
+    assert!((quarter - 0.25).abs() < 0.01, "VCA lane at 0.25: {quarter}");
+    // Muting the VCA silences its members.
+    project.track_mut(vca).unwrap().muted = true;
+    assert!(ratio(&project) < 1e-3);
+
+    // The live command links and unlinks a member.
+    project.track_mut(vca).unwrap().muted = false;
+    project.track_mut(vca).unwrap().volume_automation = AutomationLane::default();
+    for &id in &members {
+        project.set_track_vca(id, None);
+    }
+    let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+    for &id in &members {
+        channels
+            .cmd_tx
+            .push(Command::SetTrackVca {
+                track_id: id,
+                vca: Some(vca),
+            })
+            .unwrap();
+    }
+    channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+    let mut output = vec![0.0_f32; 24_000 * 2];
+    for block in output.chunks_mut(512) {
+        engine.render_interleaved_f32(block, 2);
+    }
+    let live = rms_range(&output, 6_000, 18_000) / base;
+    assert!((live - 0.5).abs() < 0.02, "live VCA link: {live}");
+}
+
+#[test]
 fn nested_returns_and_return_into_group_render() {
     let mut project = Project::demo_4bar();
     let track = project.tracks[0].id;

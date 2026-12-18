@@ -1,4 +1,4 @@
-// Exercise the actual editor entry point and Studio window with a headless
+// Exercise the actual editor entry point and Session Reliability's Takes page with a headless
 // audio engine. Each loop pass lives in the same WAV, as in a real recording.
 use super::*;
 use crate::SelectedClip;
@@ -151,11 +151,11 @@ fn keep_whole_take_is_atomic_across_linked_microphones() {
 }
 
 #[test]
-fn closing_studio_stops_its_own_audition_not_another_preview() {
+fn closing_the_takes_page_stops_its_own_audition_not_another_preview() {
     let (mut w, mut engine) = setup();
     click(&mut w, "Listen 1");
     assert!(sample(&mut engine) > 0.);
-    w.app.studio.open = false;
+    w.app.reliability.open = false;
     w.step(vec![]);
     assert_eq!(sample(&mut engine), 0.);
     w.app.studio.show_takes();
@@ -169,7 +169,7 @@ fn closing_studio_stops_its_own_audition_not_another_preview() {
     ));
     w.app.send_command(Command::PreviewAudio(Some(replacement)));
     w.app.samples.previewing = Some("sample.wav".into());
-    w.app.studio.open = false;
+    w.app.reliability.open = false;
     w.step(vec![]);
     assert!(sample(&mut engine) < 0.);
     w.app.drain_engine_queues(0.01);

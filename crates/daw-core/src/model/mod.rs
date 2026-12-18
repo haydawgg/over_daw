@@ -120,8 +120,11 @@ impl Default for TransportState {
 /// newer version are rejected so they cannot be silently downgraded.
 /// Format 4 added meter changes and editable step patterns; format 5 adds
 /// per-note/controller channels and pressure, MPE zones, mix snapshots,
-/// folders/edit groups and recording gap metadata.
-pub const CURRENT_FORMAT_VERSION: u32 = 5;
+/// folders/edit groups and recording gap metadata; format 6 adds VCA faders
+/// and the Write/Trim automation modes. A project that uses none of format
+/// 6's additions is still written as format 5 (see
+/// [`Project::required_format_version`]).
+pub const CURRENT_FORMAT_VERSION: u32 = 6;
 
 /// A device card operation on the active and inactive sounds.
 #[derive(Clone, Copy)]
@@ -506,6 +509,7 @@ impl Project {
             output_bus: None,
             hardware_output: None,
             automation_mode: None,
+            vca: None,
             edit_group: 0,
             folder: String::new(),
             lane_height: None,

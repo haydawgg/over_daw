@@ -24,6 +24,12 @@ pub enum AutomationMode {
     Touch,
     /// Write from the first move and hold the value until stop.
     Latch,
+    /// Overwrite fader and pan from play start until stop, touched or not;
+    /// touched controls hold their last value.
+    Write,
+    /// While a control is held, offset the lane's existing points by how
+    /// far the control moved from where the gesture started, then glide back.
+    Trim,
 }
 
 /// Breakpoint automation for one track parameter. While `enabled` (Read) and holding at

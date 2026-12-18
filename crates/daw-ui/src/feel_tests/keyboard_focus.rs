@@ -224,16 +224,8 @@ fn inspector_commits_each_midi_routing_drag_just_once() {
     }
 }
 
-fn open_studio(w: &mut Window, tab: &str) {
-    w.app.studio.open = true;
-    w.settle();
-    let at = w.nodes.iter().find(|n| n.0 == tab).unwrap().2.center();
-    w.click_at(at);
-    w.settle();
-}
-
 #[test]
-fn studio_gap_jump_from_mixer_hands_keys_back_to_the_arrangement() {
+fn takes_gap_jump_from_mixer_hands_keys_back_to_the_arrangement() {
     let mut w = Window::new(1280., 800.);
     let track = w.app.project.tracks[0].id;
     let clip = w
@@ -247,42 +239,54 @@ fn studio_gap_jump_from_mixer_hands_keys_back_to_the_arrangement() {
         .unwrap()
         .recording_gaps = vec![(0.25, 0.375)];
     w.view(true);
-    open_studio(&mut w, "Takes");
+    w.app.studio.show_takes();
+    w.settle();
+    assert!(w.app.reliability.open);
     assert_eq!(w.app.focus.editor, EditorFocus::Mixer);
     w.click_at(w.find("Jump to").center());
+    w.settle();
+    assert!(!w.app.reliability.open, "the jump shows the gap");
     assert_eq!(w.app.selected_clip, Some(crate::SelectedClip::Audio(clip)));
     assert_eq!(w.app.focus.editor, EditorFocus::Timeline);
     w.step(key_stroke(Key::ArrowDown));
     assert_ne!(w.app.selected_track_id, Some(track));
 }
 
+fn open_view_menu(w: &mut Window) {
+    w.click_at(w.find("View").center());
+    w.settle();
+}
+
 #[test]
-fn studio_layout_restore_selects_the_visible_editor() {
+fn saved_layout_restore_selects_the_visible_editor() {
     let mut w = Window::new(1280., 800.);
     w.view(true);
-    open_studio(&mut w, "Library");
-    let field = w
-        .nodes
-        .iter()
-        .find(|(_, role, rect)| *role == Role::TextInput && rect.left() > 710.)
-        .expect("preset name")
-        .2;
-    w.click_at(field.center());
-    w.step(vec![egui::Event::Text("Mix test".into())]);
-    w.click_at(w.find("Save layout").center());
+    w.app.studio.layout_name = "Mix test".into();
+    open_view_menu(&mut w);
+    w.click_at(w.find("Save").center());
     w.settle();
+    assert!(w.app.studio.library.layouts.contains_key("Mix test"));
+    w.step(key_stroke(Key::Escape));
     w.view(false);
     assert_eq!(w.app.focus.editor, EditorFocus::Timeline);
-    w.click_at(w.find("Layout · Mix test").center());
+    open_view_menu(&mut w);
+    w.click_at(w.find("Mix test").center());
     assert_eq!(w.app.bottom_tab, BottomTab::Mixer);
     assert_eq!(w.app.focus.editor, EditorFocus::Mixer);
 }
 
 #[test]
-fn studio_slider_arrows_do_not_navigate_the_arrangement_behind_it() {
+fn mixer_loudness_slider_arrows_do_not_navigate_the_mixer() {
     let mut w = Window::new(1280., 800.);
-    w.app.focus.editor = EditorFocus::Timeline;
-    open_studio(&mut w, "Snapshots");
+    w.view(true);
+    let loudness = w
+        .nodes
+        .iter()
+        .find(|(text, role, _)| text == "Loudness" && *role == Role::ComboBox)
+        .expect("Loudness menu")
+        .2;
+    w.click_at(loudness.center());
+    w.settle();
     let mut out = w.ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(w.screen),

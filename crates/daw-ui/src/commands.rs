@@ -72,6 +72,7 @@ commands! {
     ReverbReturn, General, "Add Reverb Return";
     DelayReturn, General, "Add Delay Return";
     GroupBus, General, "Add Group Bus";
+    AddVca, General, "Add VCA Fader";
     CreateSubmix, General, "Create Submix…";
     NewPattern, General, "New Step Pattern";
     ConvertPattern, General, "Convert Step Pattern to MIDI";
@@ -101,7 +102,6 @@ commands! {
     ChooseReference, General, "Choose Reference Audio…";
     ToggleReference, General, "Switch A/B Reference Monitoring";
     ClearReference, General, "Clear Reference Audio";
-    Studio, General, "Studio · Sections, Folders, Takes and Mix";
     Reliability, General, "Session Reliability";
     InputSettings, General, "Audio Input Settings";
     SetTempo, General, "Set Tempo";
@@ -238,6 +238,9 @@ impl CommandId {
             Self::DrumTrack => &["drums"],
             Self::OpenPiano => &["piano"],
             Self::ShowDevices => &["effects", "fx"],
+            Self::Reliability => &["takes", "gaps", "plug-in cpu", "dropouts"],
+            Self::AddVca => &["vca", "fader group", "dca"],
+            Self::Mixer => &["snapshot", "mix a/b"],
             Self::DevicesUnderEditor => &["device strip", "split devices", "instrument"],
             _ => &[],
         }
@@ -258,7 +261,6 @@ impl CommandId {
             ExportAudio => "Export Audio…",
             ExportStems => "Export Stems…",
             ReleaseNotes => "Release All Notes",
-            Studio => "Studio",
             Inspector => "Track Inspector",
             KeyboardPanel => "Keyboard Panel",
             Shortcuts => "Keyboard Shortcuts",
@@ -352,11 +354,16 @@ impl DawApp {
                 room && !self.undo.gesture_in_progress
                     && self.project.group_count() < daw_core::MAX_GROUPS
             }
+            AddVca => {
+                room && !self.undo.gesture_in_progress
+                    && self.project.vca_count() < daw_core::MAX_VCAS
+            }
             DuplicateTrack => {
                 room && !self.undo.gesture_in_progress
                     && track().is_some_and(|t| {
                         (!t.is_return() || self.project.return_count() < daw_core::MAX_RETURNS)
                             && (!t.is_group() || self.project.group_count() < daw_core::MAX_GROUPS)
+                            && (!t.is_vca() || self.project.vca_count() < daw_core::MAX_VCAS)
                     })
             }
             ReverbReturn | DelayReturn => {
@@ -674,6 +681,7 @@ impl DawApp {
                 app.project.add_marker(app.transport.playhead_tick);
             }),
             GroupBus => self.edit(edit::Sync::NONE, |app| app.add_group(time)),
+            AddVca => self.edit(edit::Sync::NONE, |app| app.add_vca(time)),
             CreateSubmix => self.open_submix(),
             NewPattern => self.new_pattern(),
             ConvertPattern => {
@@ -802,7 +810,6 @@ impl DawApp {
             ChooseReference => self.choose_reference(),
             ToggleReference => self.toggle_reference(),
             ClearReference => self.clear_reference(),
-            Studio => self.studio.open = !self.studio.open,
             Reliability => self.reliability.open = true,
             InputSettings => self.open_input_settings(),
             SetTempo => self.transport.focus_tempo = true,

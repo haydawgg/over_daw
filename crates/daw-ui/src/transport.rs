@@ -623,19 +623,8 @@ fn automation_settings(
     ui.set_min_width(260.0);
     ui.label(theme::heading("Automation"));
     ui.add_space(2.0);
-    for (value, name, detail) in [
-        (AutoWriteMode::Read, "Read", "Lanes play back as written"),
-        (
-            AutoWriteMode::Touch,
-            "Touch",
-            "Write while you hold a control, then glide back",
-        ),
-        (
-            AutoWriteMode::Latch,
-            "Latch",
-            "Write from the first move and hold the value until stop",
-        ),
-    ] {
+    for (value, detail) in crate::auto_write::AUTOMATION_MODES {
+        let name = crate::auto_write::automation_mode_label(value);
         let selected = *mode == value;
         let response = ui.add(
             egui::Button::selectable(selected, egui::RichText::new(name).strong())
@@ -650,7 +639,7 @@ fn automation_settings(
             *mode = value;
         }
     }
-    if *mode == AutoWriteMode::Touch {
+    if matches!(*mode, AutoWriteMode::Touch | AutoWriteMode::Trim) {
         ui.horizontal(|ui| {
             theme::caption(ui, "Return");
             ui.add(
@@ -1079,6 +1068,8 @@ impl TransportBar {
                     AutoWriteMode::Read => "Auto Read",
                     AutoWriteMode::Touch => "Auto Touch",
                     AutoWriteMode::Latch => "Auto Latch",
+                    AutoWriteMode::Write => "Auto Write",
+                    AutoWriteMode::Trim => "Auto Trim",
                 };
                 let resp = ui.add(
                     Button::new(label)
