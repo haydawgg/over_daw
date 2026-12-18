@@ -35,17 +35,19 @@ jobs:
         with:
           toolchain: "1.100"
           components: rustfmt, clippy
-      - name: Install Linux audio and windowing headers
+      # liblilv-dev: LV2 hosting (the default `lv2` feature of daw-engine).
+      # swh-lv2: real LV2 plug-ins for the installed-plug-in smoke test.
+      - name: Install Linux audio, windowing and LV2 headers
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libudev-dev libxkbcommon-dev libjack-jackd2-dev libpipewire-0.3-dev libspa-0.2-dev
+          sudo apt-get install -y libasound2-dev libudev-dev libxkbcommon-dev libjack-jackd2-dev libpipewire-0.3-dev libspa-0.2-dev liblilv-dev swh-lv2
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # The isolation e2e tests spawn this binary and fail (never skip)
       # when it is missing, so build it explicitly before the suite.
-      - name: Build the out-of-process CLAP host
+      - name: Build the out-of-process plug-in host (CLAP, LV2 on Linux)
         run: cargo build -p daw-engine --bin overdaw-plugin-host
       # Avoid competing with parallel renders during the two wall-clock checks.
       - name: Run workspace tests
@@ -69,6 +71,9 @@ jobs:
       - name: Check Linux JACK/PipeWire backends
         if: runner.os == 'Linux'
         run: cargo check -p daw-ui --features jack,pipewire
+      - name: Check the engine without LV2 support (Linux)
+        if: runner.os == 'Linux'
+        run: cargo clippy -p daw-engine --all-targets --no-default-features -- -D warnings
       - name: Release-build the CLAP bundle and verify its entry symbol (Linux)
         if: runner.os == 'Linux'
         run: |

@@ -1,8 +1,10 @@
-//! Finding, scanning and describing CLAP bundles, built-ins, relinking and state packing helpers.
+//! Finding, scanning and describing plug-in bundles (CLAP, plus VST3/AU through the bridge and
+//! LV2 through the child host), built-ins, relinking and state packing helpers.
 
 use super::*;
 
 /// Returns standard OS-specific plug-in search directories (plus `CLAP_PATH` overrides).
+/// With LV2 support this includes the LV2 directories (see [`default_lv2_search_paths`]).
 #[must_use]
 pub fn default_clap_search_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
@@ -56,6 +58,11 @@ pub fn default_clap_search_paths() -> Vec<PathBuf> {
         push_unique(PathBuf::from("/usr/local/lib/clap"));
     }
 
+    #[cfg(lv2_host)]
+    for path in default_lv2_search_paths() {
+        push_unique(path);
+    }
+
     #[cfg(plugin_bridge)]
     {
         if let Some(extra) = std::env::var_os("VST3_PATH") {
@@ -84,21 +91,26 @@ pub fn default_clap_search_paths() -> Vec<PathBuf> {
     paths
 }
 
-/// These formats always run in the helper, even in imported projects.
+/// These formats always run in a helper process, even in imported projects:
+/// VST3 and AU through the bridge, LV2 through `overdaw-plugin-host`.
 pub fn requires_plugin_bridge(path: &Path) -> bool {
-    cfg!(plugin_bridge)
-        && path.extension().is_some_and(|ext| {
-            ext.eq_ignore_ascii_case("vst3")
-                || (cfg!(target_os = "macos") && ext.eq_ignore_ascii_case("component"))
-        })
+    is_lv2_bundle(path)
+        || cfg!(plugin_bridge)
+            && path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("vst3")
+                    || (cfg!(target_os = "macos") && ext.eq_ignore_ascii_case("component"))
+            })
 }
 
 impl DiscoveredClapPlugin {
     pub fn default_isolation(&self) -> bool {
-        cfg!(plugin_bridge) && !is_builtin_bundle(&self.path)
+        is_lv2_plugin_id(&self.id) || (cfg!(plugin_bridge) && !is_builtin_bundle(&self.path))
     }
 
     pub fn format_name(&self) -> &'static str {
+        if is_lv2_plugin_id(&self.id) {
+            return "LV2";
+        }
         match self.path.extension().and_then(|e| e.to_str()) {
             Some(e) if e.eq_ignore_ascii_case("vst3") => "VST3",
             Some(e) if e.eq_ignore_ascii_case("component") => "AU",
@@ -141,6 +153,8 @@ pub fn clap_bundle_paths(search_paths: &[PathBuf]) -> Vec<PathBuf> {
         .into_iter()
         .filter_map(|p| lexically_normalized(&p))
         .filter(|p| is_inside_search_paths(p, search_paths))
+        // LV2 specification bundles share the plug-in folders.
+        .filter(|p| !is_lv2_bundle(p) || lv2::lv2_bundle_has_plugins(p))
         .collect();
     bundles.sort();
     // Two links to one bundle are one plug-in.
@@ -370,18 +384,25 @@ fn scan_bundles_checked(
 ) -> Result<Vec<DiscoveredClapPlugin>, ClapHostError> {
     let mut discovered = Vec::new();
     let mut seen_plugins = HashSet::new();
-    #[cfg(plugin_bridge)]
-    let mut bridge_error: Option<ClapHostError> = None;
+    // The first helper failure (missing, crashed or hung scanner).
+    let mut helper_error: Option<ClapHostError> = None;
 
     for bundle_path in bundle_paths {
+        if is_lv2_bundle(&bundle_path) {
+            match crate::child_host::scan_lv2_bundle(&bundle_path) {
+                Ok(plugins) => discovered.extend(plugins),
+                Err(err) => {
+                    helper_error.get_or_insert(ClapHostError::EntryLoad(err));
+                }
+            }
+            continue;
+        }
         #[cfg(plugin_bridge)]
         if requires_plugin_bridge(&bundle_path) {
             match bridge::scan(&bundle_path) {
                 Ok(plugins) => discovered.extend(plugins),
                 Err(err) => {
-                    if bridge_error.is_none() {
-                        bridge_error = Some(err);
-                    }
+                    helper_error.get_or_insert(err);
                 }
             }
             continue;
@@ -393,8 +414,7 @@ fn scan_bundles_checked(
         describe_entry(&entry, &bundle_path, &mut seen_plugins, &mut discovered);
     }
 
-    #[cfg(plugin_bridge)]
-    if let Some(err) = bridge_error {
+    if let Some(err) = helper_error {
         return Err(err);
     }
     discovered.sort_by(|a, b| {

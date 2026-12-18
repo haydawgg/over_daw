@@ -1138,7 +1138,7 @@ fn process_error_is_latched_as_processing_failed() {
 /// misses every playback deadline (all-silence), failing even a
 /// correct implementation — the in-process transport tests pace
 /// the same way (`wait_for_host` in `plugin_isolation`).
-fn wait_for_iso_quanta(iso: &ClapAudioNode, quanta: u64) {
+pub(crate) fn wait_for_iso_quanta(iso: &ClapAudioNode, quanta: u64) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let backend = iso.isolated.as_ref().expect("isolated backend");
     while backend.host_blocks() < quanta {
@@ -1681,7 +1681,6 @@ fn plugin_editor_window_opens_closes_and_is_destroyed_with_the_plugin() {
     // The user closes the floating window: the host destroys the editor.
     match &synth.instance {
         MainInstance::Local(instance) => instance.access_shared_handler(|h| h.closed(false)),
-        #[cfg(plugin_bridge)]
         _ => unreachable!(),
     }
     synth.poll_editor();

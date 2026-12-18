@@ -1,0 +1,471 @@
+//! Child-only nodes (no in-process instance) and LV2 hosting end to end.
+//!
+//! The LV2 tests compile `tests/fixtures/lv2/overdaw_test.c` with the
+//! system C compiler and skip when there is none. Like the other isolation
+//! tests they need the `overdaw-plugin-host` binary and fail without it.
+
+use super::*;
+use crate::clap_host::child_node::spawn_child_node;
+use crate::clap_host::tests::wait_for_iso_quanta;
+
+const HOST_REQUIRED: &str = "child-only nodes need the overdaw-plugin-host binary \
+     (cargo build -p daw-engine --bin overdaw-plugin-host)";
+
+/// Feeds `blocks` blocks of `input` through `node`; returns the left and
+/// right outputs. Live (ring) nodes are paced so the child keeps up.
+fn render(node: &mut ClapAudioNode, input: f32, blocks: usize) -> (Vec<f32>, Vec<f32>) {
+    const FRAMES: usize = 64;
+    let live = node
+        .isolated
+        .as_ref()
+        .is_some_and(|backend| backend.host_blocks() != u64::MAX);
+    let (mut left, mut right) = (Vec::new(), Vec::new());
+    for block in 0..blocks {
+        let (mut l, mut r) = ([0.0_f32; FRAMES], [0.0_f32; FRAMES]);
+        node.process_block(
+            &[input; FRAMES],
+            &[input; FRAMES],
+            &mut l,
+            &mut r,
+            FRAMES,
+            None,
+        );
+        left.extend_from_slice(&l);
+        right.extend_from_slice(&r);
+        // Four 64-frame blocks make one 256-frame quantum.
+        if live && block % 4 == 3 && !node.processing_failed() {
+            wait_for_iso_quanta(node, (block / 4 + 1) as u64);
+        }
+    }
+    (left, right)
+}
+
+#[test]
+fn child_only_instrument_goes_silent_and_reports_a_crash_when_its_child_dies() {
+    // The format-agnostic half of LV2 hosting, with a built-in instrument
+    // standing in so it runs on every machine.
+    let (mut loaded, mut node) = spawn_child_node(
+        BUILTIN_BUNDLE_PATH,
+        "org.overdaw.fm-keys",
+        "",
+        ClapPluginRole::Instrument,
+        48_000,
+        crate::MAX_BLOCK_FRAMES,
+        None,
+        true,
+    )
+    .expect(HOST_REQUIRED);
+    assert!(node.is_isolated());
+    assert!(!loaded.has_editor());
+    assert!(
+        loaded.param_count() > 0,
+        "the descriptor carries the parameters"
+    );
+    assert_eq!(
+        node.latency(),
+        512,
+        "live child-only latency is plug-in latency (0) plus two 256-frame quanta"
+    );
+
+    node.queue_note_on(0, 60, 110, None, Some(1));
+    let (left, right) = render(&mut node, 0.0, 64);
+    assert!(
+        left.iter().chain(&right).any(|s| s.abs() > 1e-3),
+        "the child-hosted instrument must sound before the crash"
+    );
+    assert!(!node.processing_failed());
+    assert!(loaded.save_state().is_ok());
+
+    node.isolated.as_ref().unwrap().simulate_exit();
+    // The ring may still hold up to two finished quanta. After them the
+    // node must be silent, not replay stale audio.
+    let (left, right) = render(&mut node, 0.0, 32);
+    assert!(
+        left[1024..].iter().chain(&right[1024..]).all(|s| *s == 0.0),
+        "a crashed instrument is silent"
+    );
+    assert!(node.processing_failed(), "the node reports the crash");
+    assert!(loaded.child_exited());
+    assert!(loaded.save_state().is_err(), "no state from a dead child");
+    assert_eq!(node.latency(), 0, "a crashed node adds no latency");
+
+    let mut rack = ClapPluginRack::new(256);
+    rack.swap_node(5, ClapPluginRole::Instrument, Some(node))
+        .unwrap();
+    assert_eq!(
+        rack.first_failed_plugin(),
+        Some((5, "org.overdaw.fm-keys".to_owned()))
+    );
+    let node = rack
+        .swap_node(5, ClapPluginRole::Instrument, None)
+        .unwrap()
+        .unwrap();
+    loaded.deactivate_node(node);
+}
+
+#[test]
+fn child_only_effect_reports_its_parameters_and_saves_offline() {
+    let id = "org.overdaw.compressor";
+    let (mut loaded, mut node) = spawn_child_node(
+        BUILTIN_BUNDLE_PATH,
+        id,
+        "",
+        ClapPluginRole::Effect(0),
+        48_000,
+        256,
+        None,
+        false,
+    )
+    .expect(HOST_REQUIRED);
+    assert_eq!(node.latency(), 0, "offline nodes add no transport latency");
+    let params = loaded.list_params();
+    let param = params
+        .first()
+        .expect("the compressor has parameters")
+        .clone();
+    let value = if param.value == param.min_value {
+        param.max_value
+    } else {
+        param.min_value
+    };
+    node.queue_param_value(param.id, value);
+    let (left, _) = render(&mut node, 0.25, 4);
+    assert!(left.iter().all(|s| s.is_finite()));
+    assert!(!node.processing_failed());
+    let saved = loaded
+        .save_state_if_dirty()
+        .expect("an edit that reached the child marks the state dirty")
+        .unwrap();
+    assert!(!saved.is_empty());
+    assert!(loaded.load_state(&saved).is_err(), "must remount");
+    assert!(loaded.reactivate(48_000, 256).is_err());
+    loaded.deactivate_node(node);
+}
+
+/// Compiles the LV2 test fixture into a temporary bundle. `None` (skip)
+/// when this build has no LV2 support or there is no C compiler.
+fn lv2_fixture() -> Option<(tempfile::TempDir, PathBuf)> {
+    if !cfg!(lv2_host) {
+        eprintln!("skipping: built without LV2 support");
+        return None;
+    }
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lv2");
+    let dir = tempfile::tempdir().ok()?;
+    let bundle = dir.path().join("lv2").join("overdaw-test.lv2");
+    fs::create_dir_all(&bundle).ok()?;
+    for file in ["manifest.ttl", "plugins.ttl"] {
+        fs::copy(
+            fixtures.join("overdaw-test.lv2").join(file),
+            bundle.join(file),
+        )
+        .ok()?;
+    }
+    let compiler = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+    let built = std::process::Command::new(&compiler)
+        .args(["-shared", "-fPIC", "-O1", "-o"])
+        .arg(bundle.join("overdaw_test.so"))
+        .arg(fixtures.join("overdaw_test.c"))
+        .status();
+    if !built.is_ok_and(|status| status.success()) {
+        eprintln!("skipping: could not compile the LV2 test plug-in with {compiler:?}");
+        return None;
+    }
+    Some((dir, bundle))
+}
+
+const GAIN: &str = "lv2:urn:overdaw:test:gain";
+const BEEP: &str = "lv2:urn:overdaw:test:beep";
+
+#[test]
+fn lv2_discovery_lists_the_fixture_as_an_instrument_and_an_effect() {
+    let Some((dir, bundle)) = lv2_fixture() else {
+        return;
+    };
+    // A specification bundle beside it must not reach the scanner.
+    let spec = dir.path().join("lv2").join("atom.lv2");
+    fs::create_dir(&spec).unwrap();
+    fs::write(
+        spec.join("manifest.ttl"),
+        "@prefix lv2: <http://lv2plug.in/ns/lv2core#> .\n<urn:spec> a lv2:Specification .",
+    )
+    .unwrap();
+    let root = dir.path().join("lv2");
+    let bundles = clap_bundle_paths(std::slice::from_ref(&root));
+    assert_eq!(bundles, [lexically_normalized(&bundle).unwrap()]);
+
+    let found = scan_clap_plugins_in_checked(&[root]).expect(HOST_REQUIRED);
+    let ids: Vec<_> = found.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, [BEEP, GAIN], "sorted by name");
+    let beep = &found[0];
+    assert!(beep.is_instrument && !beep.is_effect);
+    assert_eq!(beep.format_name(), "LV2");
+    assert!(beep.default_isolation(), "LV2 always runs in the child");
+    let gain = &found[1];
+    assert!(gain.is_effect && !gain.is_instrument);
+    assert_eq!(gain.vendor.as_deref(), Some("OverDAW tests"));
+    assert!(gain.features.iter().any(|f| f == "amplifier"));
+    assert!(
+        requires_plugin_bridge(&gain.path),
+        "the UI labels it always isolated"
+    );
+}
+
+#[test]
+fn lv2_effect_round_trips_audio_parameters_latency_and_state() {
+    let Some((_dir, bundle)) = lv2_fixture() else {
+        return;
+    };
+    let bundle = bundle.display().to_string();
+    let load = |state: Option<&[u8]>| {
+        spawn_child_node(
+            &bundle,
+            GAIN,
+            "",
+            ClapPluginRole::Effect(0),
+            48_000,
+            256,
+            state,
+            false,
+        )
+        .expect(HOST_REQUIRED)
+    };
+    let (mut loaded, mut node) = load(None);
+    assert_eq!(loaded.plugin_name, GAIN, "no name given: the ID stands in");
+    assert_eq!(node.latency(), 7, "the lv2:latency output is reported");
+    let params = loaded.list_params();
+    let ids: Vec<_> = params.iter().map(|p| p.id).collect();
+    assert_eq!(ids, [0, 6], "input control ports, by port index");
+    assert_eq!((params[0].name.as_str(), params[0].value), ("Gain", 1.0));
+    assert!(!params[0].is_stepped);
+    assert!(params[1].is_stepped, "enumerations are stepped");
+    assert_eq!(params[1].display, "Clean", "scale points label values");
+    assert_eq!(loaded.format_param_value(6, 1.0).as_deref(), Some("Invert"));
+    assert_eq!(loaded.format_param_value(0, 0.5).as_deref(), Some("0.500"));
+
+    let (left, right) = render(&mut node, 0.25, 2);
+    assert!(left.iter().chain(&right).all(|s| (s - 0.25).abs() < 1e-6));
+
+    node.queue_param_value(0, 0.5);
+    node.queue_param_value(6, 1.0);
+    let (left, _) = render(&mut node, 0.25, 2);
+    assert!(
+        left.iter().all(|s| (s + 0.125).abs() < 1e-6),
+        "{:?}",
+        &left[..4]
+    );
+    // Out-of-range values are clamped before they reach the plug-in.
+    node.queue_param_value(0, 9.0);
+    let (left, _) = render(&mut node, 0.25, 1);
+    assert!(left.iter().all(|s| (s + 0.5).abs() < 1e-6));
+    node.queue_param_value(0, 0.5);
+    render(&mut node, 0.25, 1);
+
+    let saved = loaded.save_state_if_dirty().unwrap().unwrap();
+    assert!(saved.starts_with(b"ODLV2"));
+    let params = loaded.list_params();
+    assert_eq!((params[0].value, params[1].value), (0.5, 1.0));
+    assert_eq!(
+        params[1].display, "Invert",
+        "the save refreshes the controls"
+    );
+    assert!(
+        loaded.load_state(&saved).is_err(),
+        "must remount both halves"
+    );
+    loaded.deactivate_node(node);
+
+    let (mut restored, mut node) = load(Some(&saved));
+    let (left, _) = render(&mut node, 0.25, 1);
+    assert!(
+        left.iter().all(|s| (s + 0.125).abs() < 1e-6),
+        "state restores gain and mode"
+    );
+    assert_eq!(restored.list_params()[0].value, 0.5);
+    drop(node);
+
+    // A bypassed child-only effect passes audio through untouched.
+    let (_loaded, mut node) = load(Some(&saved));
+    node.set_bypassed(true);
+    let (left, _) = render(&mut node, 0.25, 1);
+    assert!(left.iter().all(|s| *s == 0.25));
+}
+
+#[test]
+fn lv2_instrument_plays_midi_and_restores_the_state_extension() {
+    let Some((_dir, bundle)) = lv2_fixture() else {
+        return;
+    };
+    let bundle = bundle.display().to_string();
+    let load = |state: Option<&[u8]>| {
+        spawn_child_node(
+            &bundle,
+            BEEP,
+            "Beep",
+            ClapPluginRole::Instrument,
+            48_000,
+            256,
+            state,
+            false,
+        )
+        .expect(HOST_REQUIRED)
+    };
+    assert!(
+        matches!(
+            spawn_child_node(
+                &bundle,
+                BEEP,
+                "",
+                ClapPluginRole::Effect(0),
+                48_000,
+                256,
+                None,
+                false
+            ),
+            Err(ClapHostError::InvalidInput(_))
+        ),
+        "an instrument without audio inputs cannot be an insert effect"
+    );
+    let (mut loaded, mut node) = load(None);
+    assert_eq!(loaded.plugin_name, "Beep");
+
+    // A note at frame 10 of a 64-frame block, full velocity, level 0.5.
+    node.queue_note_on(10, 60, 127, None, Some(3));
+    let (left, right) = render(&mut node, 0.0, 1);
+    assert!(
+        left[..10].iter().all(|s| *s == 0.0),
+        "sample-accurate start"
+    );
+    assert!(
+        left[10..]
+            .iter()
+            .chain(&right[10..])
+            .all(|s| (s - 0.5).abs() < 1e-6)
+    );
+    node.queue_note_off(0, 60, None, Some(3));
+    let (left, _) = render(&mut node, 0.0, 1);
+    assert!(left.iter().all(|s| *s == 0.0));
+
+    // CC 70 flips a hidden "shape" that only the State extension saves.
+    node.queue_control_change(0, 70, 127, None);
+    node.queue_param_value(3, 1.0);
+    node.queue_note_on(0, 64, 127, None, Some(4));
+    let (left, _) = render(&mut node, 0.0, 1);
+    assert!(
+        left.iter().all(|s| (s + 1.0).abs() < 1e-6),
+        "{:?}",
+        &left[..4]
+    );
+    node.queue_note_off(0, 64, None, Some(4));
+    render(&mut node, 0.0, 1);
+    let saved = loaded.save_state_if_dirty().unwrap().unwrap();
+    loaded.deactivate_node(node);
+
+    let (_restored, mut node) = load(Some(&saved));
+    node.queue_note_on(0, 60, 127, None, Some(5));
+    let (left, _) = render(&mut node, 0.0, 1);
+    assert!(
+        left.iter().all(|s| (s + 1.0).abs() < 1e-6),
+        "level (a port) and shape (State extension) both restore"
+    );
+    // All notes off reaches the plug-in as CC 123.
+    node.queue_all_notes_off();
+    let (left, _) = render(&mut node, 0.0, 1);
+    assert!(left.iter().all(|s| *s == 0.0));
+}
+
+#[test]
+fn lv2_instrument_crash_in_live_playback_is_silent_and_reported() {
+    let Some((_dir, bundle)) = lv2_fixture() else {
+        return;
+    };
+    let (loaded, mut node) = spawn_child_node(
+        &bundle.display().to_string(),
+        BEEP,
+        "",
+        ClapPluginRole::Instrument,
+        48_000,
+        256,
+        None,
+        true,
+    )
+    .expect(HOST_REQUIRED);
+    assert_eq!(node.latency(), 512);
+    node.queue_note_on(0, 60, 127, None, Some(1));
+    let (left, _) = render(&mut node, 0.0, 24);
+    assert!(
+        left[1024..].iter().all(|s| (s - 0.5).abs() < 1e-6),
+        "after the two-quantum delay, the held note sounds"
+    );
+    node.isolated.as_ref().unwrap().simulate_exit();
+    let (left, right) = render(&mut node, 0.0, 32);
+    assert!(left[1024..].iter().chain(&right[1024..]).all(|s| *s == 0.0));
+    assert!(node.processing_failed());
+    assert!(loaded.child_exited());
+}
+
+#[test]
+fn lv2_ids_load_only_from_configured_folders() {
+    let Some((_dir, bundle)) = lv2_fixture() else {
+        return;
+    };
+    // The fixture sits in a temporary folder outside every LV2 path.
+    let cfg = daw_core::ClapPluginConfig {
+        plugin_id: GAIN.to_owned(),
+        bundle_path: bundle.display().to_string(),
+        ..Default::default()
+    };
+    let err =
+        LoadedClapPlugin::load_configured(&cfg, ClapPluginRole::Effect(0), 48_000, 256, None, None)
+            .unwrap_err();
+    assert!(matches!(err, ClapHostError::InvalidInput(_)), "{err}");
+    assert!(!bundle_path_loads_here(&cfg.bundle_path));
+}
+
+/// Loads the first stereo-capable LV2 effect installed on this machine
+/// through the public entry point. Skips when there is none.
+#[test]
+fn installed_lv2_effect_smoke_test() {
+    if !cfg!(lv2_host) {
+        return;
+    }
+    let roots: Vec<PathBuf> = default_lv2_search_paths()
+        .into_iter()
+        .filter(|path| path.is_dir())
+        .collect();
+    let mut chosen = None;
+    for bundle in clap_bundle_paths(&roots).into_iter().take(64) {
+        let Ok(plugins) = crate::child_host::scan_lv2_bundle(&bundle) else {
+            continue;
+        };
+        if let Some(plugin) = plugins.into_iter().find(|p| p.is_effect) {
+            chosen = Some(plugin);
+            break;
+        }
+    }
+    let Some(plugin) = chosen else {
+        eprintln!("skipping: no LV2 effect installed");
+        return;
+    };
+    eprintln!("smoke-testing {} ({})", plugin.name, plugin.id);
+    let cfg = daw_core::ClapPluginConfig {
+        plugin_id: plugin.id.clone(),
+        plugin_name: plugin.name.clone(),
+        bundle_path: plugin.path.display().to_string(),
+        isolated: plugin.default_isolation(),
+        ..Default::default()
+    };
+    let load = |state: Option<&[u8]>| {
+        LoadedClapPlugin::load_configured(&cfg, ClapPluginRole::Effect(0), 48_000, 256, state, None)
+    };
+    let (mut loaded, mut node) = match load(None) {
+        Ok(pair) => pair,
+        Err(err) => panic!("{} failed to load: {err}", plugin.id),
+    };
+    let (left, right) = render(&mut node, 0.1, 16);
+    assert!(left.iter().chain(&right).all(|s| s.is_finite()));
+    assert!(!node.processing_failed());
+    let state = loaded.save_state().unwrap();
+    loaded.deactivate_node(node);
+    let (_reloaded, node) = load(Some(&state)).unwrap();
+    assert!(!node.processing_failed());
+}
