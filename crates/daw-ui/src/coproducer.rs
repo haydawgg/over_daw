@@ -29,6 +29,8 @@ use serde_json::{Map, Value, json};
 
 use crate::{BottomTab, DawApp, SelectedClip, edit, theme};
 
+mod preview;
+
 const MAX_ACTIVITY_LOG: usize = 25;
 
 pub(crate) struct CoProducerState {
@@ -204,7 +206,18 @@ impl DawApp {
 
     fn execute_coproducer(&mut self, env: LiveRpcEnvelope, ui_time: f64) {
         let mut adapter = DawAppMcpAdapter { app: self, ui_time };
+        let reviewing = env.request.params["name"] == "batch"
+            && env.request.params["arguments"]["dry_run"] == true;
         let resp = handle_request(&mut adapter, env.request);
+        if reviewing
+            && resp
+                .as_ref()
+                .and_then(|r| r.result.as_ref())
+                .is_some_and(|v| v["isError"] == false)
+        {
+            self.coproducer.panel_open = true;
+            self.coproducer.record_activity("Batch preview ready");
+        }
         let _ = env.reply_tx.send(resp);
     }
 
@@ -274,7 +287,9 @@ impl DawApp {
         let mut open = true;
         egui::Window::new("Co-Producer MCP")
             .open(&mut open)
-            .default_width(430.0)
+            .default_width(484.0)
+            .default_height(620.0)
+            .vscroll(true)
             .resizable(true)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -308,56 +323,15 @@ impl DawApp {
                 }
 
                 ui.separator();
-                ui.checkbox(
-                    &mut self.coproducer.read_only,
-                    "Read-Only Lock (block AI edits while keeping meters/overview readable)",
-                );
-                ui.checkbox(
-                    &mut self.coproducer.follow_ai,
-                    "Follow AI (auto-select tracks & clips edited by the agent)",
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut self.coproducer.read_only, "Read-Only Lock")
+                        .on_hover_text("Block AI edits, transport and renders. Keep meters and overview readable.");
+                    ui.checkbox(&mut self.coproducer.follow_ai, "Follow AI")
+                        .on_hover_text("Select the tracks and clips edited by Co-Producer.");
+                });
 
-                if let (Some(url), Some(token)) = (
-                    self.coproducer.url(),
-                    self.coproducer.token().map(str::to_owned),
-                ) {
-                    ui.separator();
-                    ui.label(theme::micro_heading("MCP Client Connection"));
-                    let exe_path = std::env::current_exe()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|_| "daw-ui".to_owned());
-                    let stdio_snippet = serde_json::to_string_pretty(&json!({
-                        "mcpServers": {
-                            "overdaw": {
-                                "command": exe_path,
-                                "args": ["--mcp-stdio"]
-                            }
-                        }
-                    }))
-                    .unwrap_or_default();
-
-                    ui.horizontal(|ui| {
-                        if ui.button("Copy stdio MCP config").clicked() {
-                            ctx.copy_text(stdio_snippet.clone());
-                            self.set_status(
-                                "Copied stdio MCP config JSON",
-                                false,
-                                self.last_ui_time,
-                            );
-                        }
-                        if ui.button("Copy HTTP URL + token").clicked() {
-                            ctx.copy_text(format!("{url}\nAuthorization: Bearer {token}"));
-                            self.set_status(
-                                "Copied live HTTP URL & bearer token",
-                                false,
-                                self.last_ui_time,
-                            );
-                        }
-                    });
-                    ui.small(format!("Loopback URL: {url}"));
-                    ui.small("Stdio connects to the last enabled window. Reconnect after switching projects.");
-                }
-
+                self.draw_batch_preview(ui);
+                ui.collapsing("MCP client connection", |ui| self.draw_mcp_connection(ui, ctx));
                 ui.separator();
                 ui.label(theme::micro_heading("Recent Co-Producer Activity"));
                 if self.coproducer.activity_log.is_empty() {
@@ -373,6 +347,49 @@ impl DawApp {
                 }
             });
         self.coproducer.panel_open = open;
+    }
+
+    fn draw_mcp_connection(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if let (Some(url), Some(token)) = (
+            self.coproducer.url(),
+            self.coproducer.token().map(str::to_owned),
+        ) {
+            ui.separator();
+
+            let exe_path = std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "daw-ui".to_owned());
+            let stdio_snippet = serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "overdaw": {
+                        "command": exe_path,
+                        "args": ["--mcp-stdio"]
+                    }
+                }
+            }))
+            .unwrap_or_default();
+
+            ui.horizontal(|ui| {
+                if ui.button("Copy stdio MCP config").clicked() {
+                    ctx.copy_text(stdio_snippet.clone());
+                    self.set_status("Copied stdio MCP config JSON", false, self.last_ui_time);
+                }
+                if ui.button("Copy HTTP URL + token").clicked() {
+                    ctx.copy_text(format!("{url}\nAuthorization: Bearer {token}"));
+                    self.set_status(
+                        "Copied live HTTP URL & bearer token",
+                        false,
+                        self.last_ui_time,
+                    );
+                }
+            });
+            ui.small(format!("Loopback URL: {url}"));
+            ui.small(
+                "Stdio connects to the last enabled window. Reconnect after switching projects.",
+            );
+        } else {
+            ui.weak("Enable the server to connect a client.");
+        }
     }
 
     fn coproducer_mutation_guard(&self) -> Result<(), String> {
@@ -869,6 +886,45 @@ fn switch_param_lane_off(project: &mut Project, track_id: u64, slot: u8, param_i
 mod tests {
     use super::*;
     use daw_mcp::tools::call_tool_with_discovery;
+
+    #[test]
+    fn http_preview_opens_review_panel_and_desktop_accepts_the_shown_batch_once() {
+        let mut app = DawApp::new();
+        app.coproducer.enabled = true;
+        app.coproducer.read_only = false;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        app.ensure_coproducer_at(&ctx, || None);
+        let initial = app.project.clone();
+        let client = submit(
+            &app,
+            "batch",
+            json!({"dry_run":true,"actions":[
+                {"tool":"create_track","args":{"name":"Verse keys"}},
+                {"tool":"set_track_mix","args":{"track":"Verse keys","muted":false}}
+            ]}),
+        );
+        let response = finish(&mut app, &ctx, client);
+        assert_eq!(response["isError"], false);
+        assert!(app.coproducer.panel_open);
+        let preview = app.coproducer.preview.as_ref().unwrap();
+        assert_eq!(preview.skipped().len(), 1);
+        let id = preview.id().to_owned();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.draw_coproducer_window(ui.ctx())
+        });
+        output.textures_delta.clear();
+        assert_eq!(app.project, initial);
+        let mut adapter = DawAppMcpAdapter {
+            app: &mut app,
+            ui_time: 3.,
+        };
+        daw_mcp::tools::accept_preview(&mut adapter, &id).unwrap();
+        assert!(daw_mcp::tools::accept_preview(&mut adapter, &id).is_err());
+        assert_eq!(adapter.app.edits.undo_len(), 1);
+        adapter.undo().unwrap();
+        assert_eq!(app.project, initial);
+    }
 
     #[test]
     fn preview_rechecks_lock_and_document_even_with_matching_track_ids() {

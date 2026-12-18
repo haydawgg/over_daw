@@ -1,0 +1,370 @@
+//! Compare the resolved models once, after the whole batch. This includes
+//! implicit effects such as clips removed with a track and tempo retiming.
+use super::*;
+use daw_core::{AudioClip, Clip, ParamLane};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeKind {
+    Add,
+    Edit,
+    Remove,
+}
+
+#[derive(Serialize)]
+pub struct PreviewChange {
+    pub kind: ChangeKind,
+    pub track_id: Option<u64>,
+    pub clip_id: Option<u64>,
+    pub name: String,
+    pub details: Vec<String>,
+}
+
+fn differences<'a, T: PartialEq + 'a>(
+    old: impl Iterator<Item = &'a T>,
+    new: impl Iterator<Item = &'a T>,
+    key: impl Fn(&T) -> u64,
+) -> impl Iterator<Item = (u64, ChangeKind, Option<&'a T>, Option<&'a T>)> {
+    let mut pairs = BTreeMap::<_, (Option<&T>, Option<&T>)>::new();
+    for item in old {
+        pairs.entry(key(item)).or_default().0 = Some(item);
+    }
+    for item in new {
+        pairs.entry(key(item)).or_default().1 = Some(item);
+    }
+    pairs.into_iter().filter_map(|(id, (a, b))| {
+        let kind = match (a, b) {
+            (None, Some(_)) => ChangeKind::Add,
+            (Some(_), None) => ChangeKind::Remove,
+            (Some(x), Some(y)) if x != y => ChangeKind::Edit,
+            _ => return None,
+        };
+        Some((id, kind, a, b))
+    })
+}
+
+fn delta<T: PartialEq + std::fmt::Display>(out: &mut Vec<String>, label: &str, a: T, b: T) {
+    if a != b {
+        out.push(format!("{label} {a} → {b}"));
+    }
+}
+
+fn plugins(out: &mut Vec<String>, name: &str, a: &[ClapPluginConfig], b: &[ClapPluginConfig]) {
+    for i in 0..a.len().max(b.len()) {
+        let (old, new) = (a.get(i), b.get(i));
+        if old == new {
+            continue;
+        }
+        let slot = if name == "Instrument" {
+            name.into()
+        } else {
+            format!("{name} {}", i + 1)
+        };
+        let start = out.len();
+        delta(
+            out,
+            &slot,
+            old.map_or("Empty", |c| &c.plugin_name),
+            new.map_or("Empty", |c| &c.plugin_name),
+        );
+        if let (Some(x), Some(y)) = (old, new) {
+            delta(
+                out,
+                "Sidechain",
+                route(x.sidechain_track_id),
+                route(y.sidechain_track_id),
+            );
+            if x.plugin_id == y.plugin_id
+                && x.state_blob != y.state_blob
+                && let (Some(before), Some(after)) = (
+                    inspect_builtin_params(&x.plugin_id, &x.state_blob),
+                    inspect_builtin_params(&y.plugin_id, &y.state_blob),
+                )
+            {
+                for (l, r) in before.iter().zip(after) {
+                    if l.value != r.value {
+                        out.push(format!(
+                            "{} · {} {} → {}",
+                            y.plugin_name, r.name, l.display, r.display
+                        ));
+                    }
+                }
+            }
+        }
+        if out.len() == start {
+            out.push(format!("{slot} settings changed"));
+        }
+    }
+}
+
+fn route(id: Option<u64>) -> String {
+    id.map_or_else(|| "None".into(), |n| format!("track #{n}"))
+}
+
+fn automation(out: &mut Vec<String>, a: &[ParamLane], b: &[ParamLane]) {
+    for lane in a.iter().filter(|l| l.lane.is_active()) {
+        let matching = b
+            .iter()
+            .find(|l| l.plugin_uid == lane.plugin_uid && l.param_id == lane.param_id);
+        let change = match matching {
+            Some(l) if l.lane.is_active() => continue,
+            Some(_) => "disabled",
+            None => "removed",
+        };
+        out.push(format!(
+            "{} automation {change} (slot {})",
+            lane.name, lane.slot
+        ));
+    }
+}
+
+fn track_details(old: Option<&Track>, new: Option<&Track>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let (Some(a), Some(b)) = (old, new) {
+        delta(&mut out, "Name", &a.name, &b.name);
+        delta(&mut out, "Volume", a.volume, b.volume);
+        delta(&mut out, "Pan", a.pan, b.pan);
+        delta(&mut out, "Mute", a.muted, b.muted);
+        delta(&mut out, "Solo", a.solo, b.solo);
+        delta(&mut out, "Width", a.stereo_width, b.stereo_width);
+        delta(&mut out, "Trim (dB)", a.input_trim_db, b.input_trim_db);
+        delta(&mut out, "Output", route(a.output_bus), route(b.output_bus));
+        delta(&mut out, "Folder", &a.folder, &b.folder);
+        if a.sends != b.sends {
+            out.push("Send routing or levels changed".into());
+        }
+        if a.patch != b.patch || a.filter != b.filter {
+            out.push("Synth patch changed".into());
+        }
+        automation(&mut out, &a.param_automation, &b.param_automation);
+    }
+    plugins(
+        &mut out,
+        "Instrument",
+        old.map_or(&[], |t| t.clap_instrument.as_slice()),
+        new.map_or(&[], |t| t.clap_instrument.as_slice()),
+    );
+    plugins(
+        &mut out,
+        "Insert",
+        old.map_or(&[], |t| &t.clap_effects),
+        new.map_or(&[], |t| &t.clap_effects),
+    );
+    out
+}
+
+fn midi_details(a: Option<&Clip>, b: Option<&Clip>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let (Some(x), Some(y)) = (a, b) {
+        delta(&mut out, "Length (ticks)", x.length_ticks, y.length_ticks);
+        delta(&mut out, "Loop", x.looped, y.looped);
+        if x.notes != y.notes {
+            let mut counts = [0; 3];
+            for (_, kind, _, _) in differences(x.notes.iter(), y.notes.iter(), |n| n.id) {
+                counts[match kind {
+                    ChangeKind::Add => 0,
+                    ChangeKind::Edit => 1,
+                    ChangeKind::Remove => 2,
+                }] += 1;
+            }
+            out.push(format!(
+                "Notes {} → {} ({} added, {} edited, {} removed)",
+                x.notes.len(),
+                y.notes.len(),
+                counts[0],
+                counts[1],
+                counts[2]
+            ));
+        }
+        if x.pattern != y.pattern {
+            out.push("Step pattern changed".into());
+        }
+    } else if let Some(clip) = a.or(b) {
+        out.push(format!("{} notes", clip.notes.len()));
+    }
+    out
+}
+
+pub(super) fn changes(before: &Project, after: &Project) -> Vec<PreviewChange> {
+    let mut rows = Vec::new();
+    let mut details = Vec::new();
+    let (a, b) = (&before.transport, &after.transport);
+    delta(&mut details, "Tempo (BPM)", a.bpm, b.bpm);
+    let meter = |s: TimeSignature| format!("{}/{}", s.numerator, s.denominator);
+    delta(
+        &mut details,
+        "Meter",
+        meter(a.time_signature),
+        meter(b.time_signature),
+    );
+    let region = |r: daw_core::LoopRegion| {
+        format!(
+            "{} ({}–{} ticks)",
+            if r.enabled { "on" } else { "off" },
+            r.start_tick,
+            r.end_tick
+        )
+    };
+    delta(
+        &mut details,
+        "Loop",
+        region(a.loop_region),
+        region(b.loop_region),
+    );
+    delta(
+        &mut details,
+        "Master volume",
+        before.master_volume,
+        after.master_volume,
+    );
+    delta(
+        &mut details,
+        "Master mono",
+        before.master_mono,
+        after.master_mono,
+    );
+    plugins(
+        &mut details,
+        "Master insert",
+        &before.master_effects,
+        &after.master_effects,
+    );
+    automation(
+        &mut details,
+        &before.master_param_automation,
+        &after.master_param_automation,
+    );
+    if !details.is_empty() {
+        rows.push(PreviewChange {
+            kind: ChangeKind::Edit,
+            track_id: None,
+            clip_id: None,
+            name: "Song & master".into(),
+            details,
+        });
+    }
+    for (id, kind, old, new) in differences(before.tracks.iter(), after.tracks.iter(), |t| t.id) {
+        let (old, new) = (old.map(|t| &**t), new.map(|t| &**t));
+        let track = new.or(old).unwrap();
+        let track_id = Some(id);
+        rows.push(PreviewChange {
+            kind,
+            track_id,
+            clip_id: None,
+            name: track.name.clone(),
+            details: track_details(old, new),
+        });
+        for (cid, kind, x, y) in differences(
+            old.into_iter().flat_map(|t| &t.clips),
+            new.into_iter().flat_map(|t| &t.clips),
+            |c| c.id,
+        ) {
+            let clip = y.or(x).unwrap();
+            rows.push(PreviewChange {
+                kind,
+                track_id,
+                clip_id: Some(cid),
+                name: format!("MIDI · {}", clip.name),
+                details: midi_details(x, y),
+            });
+        }
+        for (cid, kind, x, y) in differences(
+            old.into_iter().flat_map(Track::media_clips),
+            new.into_iter().flat_map(Track::media_clips),
+            |c| c.id,
+        ) {
+            let clip: &AudioClip = y.or(x).unwrap();
+            let mut details = Vec::new();
+            if let (Some(l), Some(r)) = (x, y) {
+                delta(&mut details, "Start (ticks)", l.start_tick, r.start_tick);
+                delta(
+                    &mut details,
+                    "Length (ticks)",
+                    l.length_ticks,
+                    r.length_ticks,
+                );
+            }
+            rows.push(PreviewChange {
+                kind,
+                track_id,
+                clip_id: Some(cid),
+                name: format!("Audio · {}", clip.name),
+                details,
+            });
+        }
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::tests::TestHost;
+
+    #[test]
+    fn preview_shows_indirect_clip_deletions_and_unchanged_actions() {
+        let mut host = TestHost::default();
+        let tid = host.project.add_track("Unused").unwrap();
+        let cid = host.project.add_clip(tid, "Verse", 0, 960).unwrap();
+        let before = host.project.clone();
+        let response = call_tool(&mut host, "batch", &json!({"dry_run":true,"actions":[
+            {"tool":"edit_midi_notes","args":{"track":tid,"clip_id":cid,"all":true,"velocity":112}},
+            {"tool":"delete_track","args":{"track":tid}}
+        ]})).unwrap();
+        assert_eq!(
+            response["results"][0]["skipped"],
+            "No notes matched the selection"
+        );
+        assert_eq!(response["change_count"], 2);
+        assert_eq!(response["changes"][0]["track_id"], tid);
+        assert_eq!(response["changes"][1]["clip_id"], cid);
+        assert_eq!(response["changes"][1]["kind"], "remove");
+        assert_eq!(host.project, before);
+        assert_eq!(host.edits.undo_len(), 0);
+    }
+
+    #[test]
+    fn preview_summarizes_net_mix_and_note_changes_and_exposes_all_targets() {
+        let mut host = TestHost::default();
+        let t = &host.project.tracks[0];
+        let (id, cid, nid) = (t.id, t.clips[0].id, t.clips[0].notes[0].id);
+        let velocity = if t.clips[0].notes[0].velocity == 100 {
+            90
+        } else {
+            100
+        };
+        let r = call_tool(&mut host, "batch", &json!({"dry_run":true,"actions":[
+            {"tool":"set_track_mix","args":{"track":id,"volume":0.4}},
+            {"tool":"set_track_mix","args":{"track":id,"volume":0.3}},
+            {"tool":"edit_midi_notes","args":{"track":id,"clip_id":cid,"note_ids":[nid],"velocity":velocity}}
+        ]})).unwrap();
+        assert_eq!(r["change_count"], 2);
+        assert!(
+            r["changes"][0]["details"][0]
+                .as_str()
+                .unwrap()
+                .ends_with("→ 0.3")
+        );
+        assert!(
+            r["changes"][1]["details"][0]
+                .as_str()
+                .unwrap()
+                .contains("1 edited")
+        );
+        let big = host.project.add_track("Many clips").unwrap();
+        for i in 0..130 {
+            host.project.add_clip(big, "Beat", i * 960, 960).unwrap();
+        }
+        let r = call_tool(
+            &mut host,
+            "batch",
+            &json!({"dry_run":true,"actions":[
+                {"tool":"delete_track","args":{"track":big}}
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(r["change_count"], 131);
+        assert_eq!(r["changes"].as_array().unwrap().len(), 128);
+        assert_eq!(host.preview.as_ref().unwrap().changes().len(), 131);
+    }
+}

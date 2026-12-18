@@ -1,0 +1,112 @@
+//! The review panel and MCP share the same single-use staged edit.
+use super::*;
+use daw_mcp::tools::{ChangeKind, PreviewChange, accept_preview};
+
+impl DawApp {
+    pub(super) fn draw_batch_preview(&mut self, ui: &mut egui::Ui) {
+        let Some(preview) = &self.coproducer.preview else {
+            return;
+        };
+        let revision = (self.doc.generation, self.edits.history().revision());
+        let current = preview.is_current(revision, &self.project);
+        let blocked = if !current {
+            Some("The song changed. Ask for a fresh preview.".to_owned())
+        } else if preview.changes().is_empty() {
+            Some("No changes to apply.".to_owned())
+        } else {
+            self.coproducer_mutation_guard().err()
+        };
+        // A press on an earlier preview must never release on a new Apply.
+        let id = preview.id().to_owned();
+        let mut apply = false;
+        let mut discard = false;
+        ui.push_id(&id, |ui| {
+            ui.separator();
+            ui.label(theme::micro_heading("Pending edit"));
+            ui.label(theme::heading(
+                preview.label().trim_start_matches("Co-Producer: "),
+            ));
+            ui.add_space(3.0);
+            let height = (ui.ctx().content_rect().height() * 0.44).clamp(96., 380.);
+            egui::Frame::new()
+                .fill(theme::palette::WELL)
+                .corner_radius(8)
+                .inner_margin(10)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .max_height(height)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().interact_size.y = 18.;
+                            ui.spacing_mut().item_spacing.y = 3.;
+                            for (index, row) in preview.changes().iter().enumerate() {
+                                if index > 0 && row.clip_id.is_none() {
+                                    ui.separator();
+                                }
+                                change_row(ui, row);
+                            }
+                            if !preview.skipped().is_empty() {
+                                ui.add_space(5.);
+                                ui.colored_label(theme::role::SOLO, "Skipped");
+                                for reason in preview.skipped() {
+                                    ui.small(reason);
+                                }
+                            } else if preview.changes().is_empty() {
+                                ui.weak("The actions cancel each other out.");
+                            }
+                        });
+                });
+            if let Some(reason) = &blocked {
+                ui.colored_label(theme::role::SOLO, reason);
+            }
+            ui.horizontal_wrapped(|ui| {
+                apply = ui
+                    .add_enabled(blocked.is_none(), theme::Button::primary("Apply"))
+                    .clicked();
+                discard = ui.add(theme::Button::new("Discard")).clicked();
+                if blocked.is_none() {
+                    ui.weak("One undo step");
+                }
+            });
+        });
+        if discard {
+            self.coproducer.preview = None;
+            self.coproducer.record_activity("Preview discarded");
+        } else if apply {
+            let ui_time = self.last_ui_time;
+            let mut adapter = DawAppMcpAdapter { app: self, ui_time };
+            if let Err(error) = accept_preview(&mut adapter, &id) {
+                self.coproducer.record_activity(&error);
+                self.set_status(error, true, ui_time);
+            }
+        }
+    }
+}
+
+fn change_row(ui: &mut egui::Ui, row: &PreviewChange) {
+    let (action, color) = match row.kind {
+        ChangeKind::Add => ("Add", theme::role::ONLINE),
+        ChangeKind::Edit => ("Edit", theme::role::ACCENT),
+        ChangeKind::Remove => ("Remove", theme::role::DANGER),
+    };
+    let target = match (row.track_id, row.clip_id) {
+        (_, Some(id)) => format!("Clip #{id}"),
+        (Some(id), _) => format!("Track #{id}"),
+        _ => String::new(),
+    };
+    ui.horizontal_wrapped(|ui| {
+        if row.clip_id.is_some() {
+            ui.add_space(14.);
+        }
+        ui.colored_label(color, action);
+        ui.label(egui::RichText::new(&row.name).strong());
+        ui.weak(target);
+    });
+    for detail in &row.details {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(if row.clip_id.is_some() { 28. } else { 14. });
+            ui.label(egui::RichText::new(detail).color(theme::palette::TEXT_MUTED));
+        });
+    }
+}

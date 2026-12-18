@@ -37,7 +37,7 @@ use crate::plugins::{
 };
 
 mod preview;
-pub use preview::{BatchPreview, apply_batch_preview};
+pub use preview::{BatchPreview, ChangeKind, PreviewChange, accept_preview};
 
 /// Engine subsystems invalidated by a project mutation (the shared flags
 /// every edit host uses).
@@ -328,7 +328,7 @@ fn handle_batch(
             return Err("preview_id cannot be used with dry_run".into());
         }
         let id = id.as_str().ok_or("preview_id must be a string")?;
-        return apply_batch_preview(host, id, actions);
+        return preview::apply_batch_preview(host, id, actions);
     }
     if !dry_run && host.batch_preview().is_some() {
         return Err("A batch preview is pending. Supply its preview_id and original actions or request a fresh dry_run.".into());
@@ -375,6 +375,7 @@ fn handle_batch(
     let execute = move |project: &mut Project, focus: &mut Option<(u64, Option<u64>)>| {
         let mut results = Vec::with_capacity(parsed_actions.len());
         for (tool, tool_args) in &parsed_actions {
+            let before = dry_run.then(|| project.clone());
             let res = apply_project_action(
                 project,
                 tool,
@@ -383,7 +384,23 @@ fn handle_batch(
                 &decoded_samples,
                 focus,
             )?;
-            results.push(json!({ "tool": tool, "result": res }));
+            let mut row = json!({ "tool": tool, "result": res });
+            if let Some(before) = before
+                && !daw_core::edit::undoable_change(&before, project)
+            {
+                let detail = &row["result"];
+                row["skipped"] = json!(if detail["matched_count"] == 0
+                    || detail["considered"] == 0
+                    || detail["deleted_count"] == 0
+                {
+                    "No notes matched the selection"
+                } else if tool == "quantize_notes" {
+                    "No notes moved at this grid and strength"
+                } else {
+                    "No change to the current settings or content"
+                });
+            }
+            results.push(row);
         }
         Ok(json!({"ok": true, "count": results.len(), "results": results}))
     };
