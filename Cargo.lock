@@ -1216,6 +1216,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "daw-mcp"
+version = "0.1.0"
+dependencies = [
+ "daw-core",
+ "daw-engine",
+ "daw-plugins",
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "daw-plugins"
 version = "0.1.0"
 dependencies = [
@@ -1250,6 +1263,7 @@ version = "0.1.0"
 dependencies = [
  "daw-core",
  "daw-engine",
+ "daw-mcp",
  "daw-plugins",
  "daw-transcribe",
  "eframe",

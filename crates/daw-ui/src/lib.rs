@@ -24,6 +24,7 @@ mod clip_process;
 mod clipboard;
 mod command_palette;
 mod commands;
+mod coproducer;
 mod delay_capture;
 mod demo;
 mod device_chain;
@@ -174,6 +175,13 @@ pub fn run() -> eframe::Result {
         }
         return Ok(());
     }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--mcp-stdio")) {
+        if let Err(error) = daw_mcp::transport::run_stdio_bridge(None) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let capture = capture::Capture::from_env();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1340.0, 880.0])
@@ -210,6 +218,7 @@ pub fn run() -> eframe::Result {
             }
             let mut app = DawApp::desktop();
             if let Some(capture) = capture {
+                app.coproducer.enabled = false;
                 app.apply_capture_scenario(capture.scenario);
                 app.capture = Some(capture);
             } else {
@@ -285,6 +294,7 @@ struct DawApp {
     last_ui_time: f64,
     /// Developer screenshot mode (`OVERDAW_CAPTURE`).
     capture: Option<capture::Capture>,
+    coproducer: coproducer::CoProducerState,
 
     /// Undo history and the per-frame edit transaction.
     undo: app_state::UndoState,
@@ -449,6 +459,7 @@ impl DawApp {
             device_chain: device_chain::DeviceChainState::default(),
             last_ui_time: 0.0,
             capture: None,
+            coproducer: coproducer::CoProducerState::from_settings(&settings),
 
             undo: app_state::UndoState::default(),
             doc: app_state::Document {
@@ -619,6 +630,7 @@ impl eframe::App for DawApp {
         let ui_time = ctx.input(|i| i.time);
         self.last_ui_time = ui_time;
         self.drain_engine_queues(dt);
+        self.poll_coproducer(ctx, ui_time);
         self.poll_recording_finalization(ui_time);
         if self.recording.is_finalizing() {
             ctx.request_repaint_after(Duration::from_millis(33));
@@ -791,6 +803,7 @@ impl eframe::App for DawApp {
         self.draw_youtube_import(&ctx, ui_time);
         self.draw_reliability(&ctx);
         self.draw_studio(&ctx);
+        self.draw_coproducer_window(&ctx);
         self.draw_audio_settings(&ctx, ui_time);
         if !self.layout.show_audio_settings {
             // Every close path (window X, Escape, top-bar toggle) lands here;

@@ -1,0 +1,743 @@
+//! MCP JSON-RPC 2.0 protocol types, tool/resource schemas, and request dispatcher.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::tools::{LiveHostBackend, call_tool_with_discovery, read_resource};
+use crate::{SERVER_NAME, SERVER_VERSION, SUPPORTED_PROTOCOL_VERSIONS};
+
+/// Incoming JSON-RPC 2.0 request or notification.
+#[derive(Debug, Clone, Deserialize)]
+pub struct JsonRpcRequest {
+    pub jsonrpc: String,
+    #[serde(default)]
+    pub id: Option<Value>,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+/// Outgoing JSON-RPC 2.0 response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JsonRpcResponse {
+    pub jsonrpc: String,
+    pub id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<JsonRpcError>,
+}
+
+/// Standard JSON-RPC 2.0 error payload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JsonRpcError {
+    pub code: i64,
+    pub message: String,
+}
+
+impl JsonRpcResponse {
+    #[must_use]
+    pub fn ok(id: Value, result: Value) -> Self {
+        Self {
+            jsonrpc: "2.0".to_owned(),
+            id,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    #[must_use]
+    pub fn err(id: Value, code: i64, message: impl Into<String>) -> Self {
+        Self {
+            jsonrpc: "2.0".to_owned(),
+            id,
+            result: None,
+            error: Some(JsonRpcError {
+                code,
+                message: message.into(),
+            }),
+        }
+    }
+}
+
+/// Handles MCP lifecycle and discovery methods that do not require live project access.
+///
+/// Returns `Ok(None)` for notifications (`id == None` or `notifications/*`),
+/// `Ok(Some(response))` for handled requests, or `Err(req)` when the method
+/// requires a [`LiveHostBackend`] (`tools/call`, `resources/read`).
+pub fn handle_stateless(req: JsonRpcRequest) -> Result<Option<JsonRpcResponse>, JsonRpcRequest> {
+    if req.jsonrpc != "2.0" {
+        return Ok(req
+            .id
+            .map(|id| JsonRpcResponse::err(id, -32600, "jsonrpc must be \"2.0\"")));
+    }
+    if req.method.starts_with("notifications/") || req.id.is_none() {
+        return Ok(None);
+    }
+    let id = req.id.clone().unwrap_or(Value::Null);
+    match req.method.as_str() {
+        "initialize" => {
+            let requested = req
+                .params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(SUPPORTED_PROTOCOL_VERSIONS[0]);
+            let negotiated = if SUPPORTED_PROTOCOL_VERSIONS.contains(&requested) {
+                requested
+            } else {
+                SUPPORTED_PROTOCOL_VERSIONS[0]
+            };
+            Ok(Some(JsonRpcResponse::ok(
+                id,
+                json!({
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": { "listChanged": false },
+                        "resources": { "subscribe": false, "listChanged": false },
+                    },
+                    "serverInfo": {
+                        "name": SERVER_NAME,
+                        "version": SERVER_VERSION,
+                    },
+                    "instructions": server_instructions(),
+                }),
+            )))
+        }
+        "ping" => Ok(Some(JsonRpcResponse::ok(id, json!({})))),
+        "tools/list" => Ok(Some(JsonRpcResponse::ok(
+            id,
+            json!({ "tools": tool_definitions() }),
+        ))),
+        "resources/list" => Ok(Some(JsonRpcResponse::ok(
+            id,
+            json!({ "resources": resource_definitions() }),
+        ))),
+        "resources/templates/list" => Ok(Some(JsonRpcResponse::ok(
+            id,
+            json!({ "resourceTemplates": resource_templates() }),
+        ))),
+        _ => Err(req),
+    }
+}
+
+/// Formats a `tools/call` [`Result`] into a standard MCP JSON-RPC response envelope.
+#[must_use]
+pub fn tool_call_response(id: Value, result: Result<Value, String>) -> JsonRpcResponse {
+    let response = match result {
+        Ok(val) => {
+            let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+            json!({
+                "content": [{ "type": "text", "text": text }],
+                "isError": false,
+            })
+        }
+        Err(err) => json!({
+            "content": [{ "type": "text", "text": err }],
+            "isError": true,
+        }),
+    };
+    JsonRpcResponse::ok(id, response)
+}
+
+/// Dispatches any MCP JSON-RPC request against a live DAW backend.
+pub fn handle_request(
+    host: &mut impl LiveHostBackend,
+    req: JsonRpcRequest,
+) -> Option<JsonRpcResponse> {
+    let req = match handle_stateless(req) {
+        Ok(resp) => return resp,
+        Err(req) => req,
+    };
+    let id = req.id.clone().unwrap_or(Value::Null);
+    match req.method.as_str() {
+        "tools/call" => {
+            let Some(name) = req.params.get("name").and_then(Value::as_str) else {
+                return Some(JsonRpcResponse::err(
+                    id,
+                    -32602,
+                    "tools/call requires string `name`",
+                ));
+            };
+            let args = req
+                .params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            Some(tool_call_response(
+                id,
+                call_tool_with_discovery(host, name, &args),
+            ))
+        }
+        "resources/read" => {
+            let Some(uri) = req.params.get("uri").and_then(Value::as_str) else {
+                return Some(JsonRpcResponse::err(
+                    id,
+                    -32602,
+                    "resources/read requires string `uri`",
+                ));
+            };
+            match read_resource(host, uri) {
+                Ok(val) => {
+                    let text =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+                    Some(JsonRpcResponse::ok(
+                        id,
+                        json!({
+                            "contents": [{
+                                "uri": uri,
+                                "mimeType": "application/json",
+                                "text": text,
+                            }]
+                        }),
+                    ))
+                }
+                Err(err) => Some(JsonRpcResponse::err(id, -32602, err)),
+            }
+        }
+        other => Some(JsonRpcResponse::err(
+            id,
+            -32601,
+            format!("method not found: {other}"),
+        )),
+    }
+}
+
+fn server_instructions() -> &'static str {
+    "You are a live co-producer inside OverDAW. \
+     Start by calling get_session_overview and list_plugins to inspect existing tracks and instruments. \
+     Musical positions accept bar.beat.sixteenth strings like \"1.1.1\" (1-based), \"2 bars\", beat numbers, or {\"ticks\": N} (PPQ=960). \
+     For drums, prefer upsert_drum_pattern with ASCII grids ('.' rest, 'x' hit, 'X' accent, 'o' ghost, '2'-'4' ratchets) and per-lane swing, \
+     or search_samples + load_drum_rack_pad to build custom sample-based Drum Rack kits. \
+     Use edit_midi_notes and quantize_notes for surgical MIDI refinements, and bounce_and_analyze to verify loudness, headroom, spectral balance, and silent tracks. \
+     Prefer batch when creating a beat section or multi-track setup so the user gets one clean Ctrl+Z undo step."
+}
+
+/// Static MCP resource descriptors.
+#[must_use]
+pub fn resource_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "uri": "overdaw://project/overview",
+            "name": "Project Overview",
+            "description": "BPM, time signature, loop region, tracks, routing, plug-ins, and clip bounds.",
+            "mimeType": "application/json",
+        }),
+        json!({
+            "uri": "overdaw://catalog/plugins",
+            "name": "Plug-in Catalog",
+            "description": "Built-in OverDAW instruments/FX with presets/params plus scanned third-party plug-ins.",
+            "mimeType": "application/json",
+        }),
+    ]
+}
+
+/// Static MCP resource URI templates.
+#[must_use]
+pub fn resource_templates() -> Vec<Value> {
+    vec![
+        json!({
+            "uriTemplate": "overdaw://tracks/{track}",
+            "name": "Track Detail",
+            "description": "Routing, mix, plug-ins, and clip summaries for one track (ID or name).",
+            "mimeType": "application/json",
+        }),
+        json!({
+            "uriTemplate": "overdaw://tracks/{track}/clip/{clip}",
+            "name": "Clip Detail",
+            "description": "Full MIDI notes and step-sequencer pattern grids for one clip.",
+            "mimeType": "application/json",
+        }),
+    ]
+}
+
+/// JSON schemas for all OverDAW Live Co-Producer MCP tools.
+#[must_use]
+pub fn tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "get_session_overview",
+            "description": "Inspect the live OverDAW project: tempo, time signature, loop region, markers, tracks, routing, mounted plug-ins, clip spans, and current transport/meters.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+            }
+        }),
+        json!({
+            "name": "get_clip_detail",
+            "description": "Read all notes and any step-sequencer pattern grids inside a MIDI clip.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["track"],
+                "properties": {
+                    "track": { "description": "Track ID (number) or exact track name (string)." },
+                    "clip": { "description": "Optional MIDI clip ID or name; defaults to the first MIDI clip on the track." }
+                }
+            }
+        }),
+        json!({
+            "name": "list_plugins",
+            "description": "List built-in OverDAW instruments/effects (with factory presets) and scanned third-party CLAP/VST3/AU plug-ins.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["instrument", "effect", "all"] },
+                    "query": { "type": "string", "description": "Optional substring filter on plug-in name or ID." },
+                    "include_params": { "type": "boolean", "default": false, "description": "Include full built-in parameter metadata tables (defaults to false for compact responses)." }
+                }
+            }
+        }),
+        json!({
+            "name": "create_track",
+            "description": "Create a track (Instrument, Group bus, or Return send bus), optionally mounting a plug-in, preset, params, volume/pan, folder, or output bus.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["instrument", "group", "return"], "default": "instrument" },
+                    "plugin": { "type": "string", "description": "Plug-in ID, alias (drums, drum-rack, fm-keys, sampler, gm-player, eq, compressor, reverb, delay, chorus, limiter, saturator), or scanned name." },
+                    "preset": { "type": "string", "description": "Optional built-in factory preset name (e.g. \"Punchy 808\", \"Warm Tine\")." },
+                    "params": { "type": "object", "description": "Optional parameter overrides for built-in plug-ins." },
+                    "volume": { "type": "number", "minimum": 0.0, "maximum": 1.5 },
+                    "pan": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
+                    "folder": { "type": "string" },
+                    "output_bus": { "description": "Optional Group track ID or name." },
+                    "synth_patch": { "type": "object", "description": "Optional built-in fallback synth settings (waveform, adsr, filter_cutoff_hz, etc.)." }
+                }
+            }
+        }),
+        json!({
+            "name": "set_track_mix",
+            "description": "Update track (or \"master\") mix parameters: volume, pan, muted, solo, stereo_width, input_trim_db, name, folder, output_bus, and sends.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["track"],
+                "properties": {
+                    "track": { "description": "Track ID, track name, or \"master\"." },
+                    "name": { "type": "string" },
+                    "volume": { "type": "number", "minimum": 0.0, "maximum": 1.5 },
+                    "pan": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
+                    "muted": { "type": "boolean" },
+                    "solo": { "type": "boolean" },
+                    "mono": { "type": "boolean", "description": "Master bus only." },
+                    "stereo_width": { "type": "number", "minimum": 0.0, "maximum": 2.0 },
+                    "input_trim_db": { "type": "number", "minimum": -24.0, "maximum": 24.0 },
+                    "folder": { "type": "string" },
+                    "output_bus": { "description": "Group/Return track ID/name, or null for Master." },
+                    "clear_sends": { "type": "boolean", "default": false, "description": "Remove existing sends before applying `sends`." },
+                    "sends": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["return", "level"],
+                            "properties": {
+                                "return": { "description": "Return track ID or name." },
+                                "level": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                                "pre_fader": { "type": "boolean" }
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "delete_track",
+            "description": "Delete a track by ID or name (refuses if it is the last instrument track).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["track"],
+                "properties": {
+                    "track": { "description": "Track ID or name." }
+                }
+            }
+        }),
+        json!({
+            "name": "mount_plugin",
+            "description": "Mount or replace an instrument or insert effect on a track (or \"master\" bus effects).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["track", "plugin"],
+                "properties": {
+                    "track": { "description": "Track ID, track name, or \"master\"." },
+                    "slot": { "type": "string", "enum": ["instrument", "effect"], "default": "instrument" },
+                    "effect_index": { "type": "integer", "minimum": 0, "description": "For slot=\"effect\": replace index, or omit to append." },
+                    "plugin": { "type": "string", "description": "Plug-in ID, alias, or scanned name." },
+                    "preset": { "type": "string", "description": "Optional built-in factory preset name." },
+                    "params": { "type": "object", "description": "Optional built-in parameter overrides." },
+                    "bypassed": { "type": "boolean" },
+                    "sidechain_source": { "description": "Optional source track ID or name for sidechain-capable effects." }
+                }
+            }
+        }),
+        json!({
+            "name": "load_drum_rack_pad",
+            "description": "Load a decoded audio sample onto a Drum Rack pad (by pad 0..15, MIDI note 36..51, or drum alias like \"kick\"/\"snare\"), tweak pad gain/pan/pitch/decay/choke, or clear a pad.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["track", "pad"],
+                "properties": {
+                    "track": { "description": "Track ID or name (must have Drum Rack mounted)." },
+                    "pad": { "description": "Pad index 0..15, MIDI note 36..51, or drum lane alias (\"kick\", \"snare\", \"closed_hat\", etc.)." },
+                    "sample_path": { "type": "string", "description": "Path to a wav/flac/mp3/ogg one-shot sample." },
+                    "name": { "type": "string" },
+                    "gain_db": { "type": "number", "minimum": -60.0, "maximum": 24.0 },
+                    "pan": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
+                    "pitch_semitones": { "type": "number", "minimum": -24.0, "maximum": 24.0 },
+                    "start_frac": { "type": "number", "minimum": 0.0, "maximum": 0.99 },
+                    "end_frac": { "type": "number", "minimum": 0.01, "maximum": 1.0 },
+                    "decay_secs": { "type": "number", "minimum": 0.01, "maximum": 30.0 },
+                    "one_shot": { "type": "boolean" },
+                    "reverse": { "type": "boolean" },
+                    "muted": { "type": "boolean" },
+                    "solo": { "type": "boolean" },
+                    "choke_group": { "type": "integer", "minimum": 0, "maximum": 16 },
+                    "clear": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "list_plugin_params",
+            "description": "Inspect live parameters (ID, name, min, max, current value, display) for a mounted instrument or insert effect.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["track"],
+                "properties": {
+                    "track": { "description": "Track ID, track name, or \"master\"." },
+                    "slot": { "type": "string", "default": "instrument", "description": "\"instrument\" or \"effect\" (or \"effect:N\")." },
+                    "effect_index": { "type": "integer", "minimum": 0 }
+                }
+            }
+        }),
+        json!({
+            "name": "set_plugin_params",
+            "description": "Set live parameters on a mounted built-in or third-party CLAP/VST3/AU plug-in by parameter name or numeric ID.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["track", "params"],
+                "properties": {
+                    "track": { "description": "Track ID, track name, or \"master\"." },
+                    "slot": { "type": "string", "default": "instrument", "description": "\"instrument\" or \"effect\" (or \"effect:N\")." },
+                    "effect_index": { "type": "integer", "minimum": 0 },
+                    "params": { "type": "object", "description": "Map of parameter name (or numeric ID string) -> target number." }
+                }
+            }
+        }),
+        json!({
+            "name": "set_sidechain",
+            "description": "Route another track's post-fader output as sidechain input to an insert effect (e.g. kick ducking bass via Compressor).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["track"],
+                "properties": {
+                    "track": { "description": "Target track ID or name hosting the effect." },
+                    "effect_index": { "type": "integer", "minimum": 0, "default": 0 },
+                    "source_track": { "description": "Sidechain source track ID/name, or null to disconnect." }
+                }
+            }
+        }),
+        json!({
+            "name": "set_synth_patch",
+            "description": "Configure a track's built-in fallback synth (waveform, ADSR, gain) and 12dB low-pass filter.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["track"],
+                "properties": {
+                    "track": { "description": "Track ID or name." },
+                    "waveform": { "type": "string", "enum": ["sine", "saw", "square"] },
+                    "gain": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "attack_secs": { "type": "number" },
+                    "decay_secs": { "type": "number" },
+                    "sustain_level": { "type": "number" },
+                    "release_secs": { "type": "number" },
+                    "filter_enabled": { "type": "boolean" },
+                    "filter_cutoff_hz": { "type": "number", "minimum": 20.0, "maximum": 20000.0 },
+                    "filter_resonance": { "type": "number", "minimum": 0.0, "maximum": 0.95 }
+                }
+            }
+        }),
+        json!({
+            "name": "set_tempo_meter_loop",
+            "description": "Set project BPM (20..300), time signature (e.g. \"4/4\"), and loop region.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bpm": { "type": "number", "minimum": 20.0, "maximum": 300.0 },
+                    "time_signature": { "type": "string", "description": "e.g. \"4/4\", \"3/4\", \"6/8\"." },
+                    "loop_enabled": { "type": "boolean" },
+                    "loop_bars": { "type": "integer", "minimum": 1, "description": "Shorthand to set loop from bar 1 for N bars." },
+                    "loop_start": { "description": "Musical position like \"1.1.1\"." },
+                    "loop_end": { "description": "Musical position like \"5.1.1\" or \"4 bars\"." }
+                }
+            }
+        }),
+        json!({
+            "name": "upsert_drum_pattern",
+            "description": "Create or update a native OverDAW 16th-note step-sequencer drum pattern with ASCII grids, per-lane swing, variations A-D, chains, probability, and hi-hat ratchets.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["track"],
+                "properties": {
+                    "track": { "description": "Track ID or name (best with OverDAW Drums or Drum Rack)." },
+                    "clip_id": { "type": "integer", "description": "Optional existing MIDI clip ID." },
+                    "replace_modified_midi": { "type": "boolean", "default": false, "description": "Set true to discard manual MIDI edits or convert a plain MIDI clip to a drum pattern. Replaces notes, trimmed content, controller events and takes." },
+                    "clip_name": { "type": "string" },
+                    "start": { "description": "Timeline start position (default \"1.1.1\")." },
+                    "length": { "type": "integer", "enum": [16, 32, 64], "description": "Steps per variation." },
+                    "bars": { "type": "integer", "enum": [1, 2, 4], "description": "Shorthand for length 16/32/64." },
+                    "variation": { "description": "Target variation (\"A\"..\"D\" or 0..3) when passing `lanes`." },
+                    "solo_variation": { "type": "integer", "minimum": 0, "maximum": 3 },
+                    "chain": { "type": "array", "description": "Sequence of up to 16 variations, e.g. [\"A\", \"A\", \"A\", \"B\"]." },
+                    "swing": { "description": "Global swing 0..75 or object { \"closed_hat\": 30 }." },
+                    "seed": { "type": "integer", "description": "Deterministic PRNG seed for hit `chance`." },
+                    "default_velocity": { "type": "integer", "minimum": 1, "maximum": 127 },
+                    "clear": { "type": "boolean", "description": "Clear target variation before writing lanes (defaults to true on a new clip, false when updating an existing pattern clip)." },
+                    "looped": { "type": "boolean" },
+                    "clip_length": { "description": "Optional timeline clip length (e.g. \"4 bars\") when looped." },
+                    "lanes": {
+                        "type": "object",
+                        "description": "Map of drum lane (kick, snare, closed_hat, open_hat, clap, rim, tom_low, crash, ride, etc.) -> grid string ('.' rest, 'x' hit, 'X' accent, 'o' ghost, '2'-'4' ratchets, spaces/'|' ignored) or step array."
+                    },
+                    "variations": {
+                        "type": "object",
+                        "description": "Map of variation (\"A\"..\"D\") -> lanes object for multi-bar fills."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "write_midi_notes",
+            "description": "Create or edit a MIDI clip with chords, basslines, or melodies using musical positions and note names.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["track"],
+                "properties": {
+                    "track": { "description": "Track ID or name." },
+                    "clip_id": { "type": "integer" },
+                    "clip_name": { "type": "string" },
+                    "clip_start": { "description": "Timeline start for a new clip (default \"1.1.1\")." },
+                    "clip_length": { "description": "Clip length (default \"4 bars\")." },
+                    "looped": { "type": "boolean" },
+                    "mode": { "type": "string", "enum": ["append", "replace", "clear"], "default": "append" },
+                    "auto_extend": { "type": "boolean", "default": true },
+                    "notes": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["start"],
+                            "properties": {
+                                "pitch": { "description": "MIDI 0..127 or note name like \"C4\", \"F#2\"." },
+                                "pitches": { "type": "array", "description": "Chord pitches sharing start/duration/velocity." },
+                                "start": { "description": "Clip-local position (\"1.1.1\", \"1.1.2+7t\", or beats)." },
+                                "duration": { "description": "Fixed note value (\"1/4\", \"1/8\", \"1/16\", \"1/8t\") or beats in the meter at note start (default \"1/8\")." },
+                                "velocity": { "type": "integer", "minimum": 1, "maximum": 127, "default": 96 }
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "transform_notes",
+            "description": "Apply a musical MIDI transform to a clip (humanize, chop, strum, transpose, scale_time, legato, reverse, invert).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["track", "operation"],
+                "properties": {
+                    "track": { "description": "Track ID or name." },
+                    "clip": { "description": "Optional clip ID or name." },
+                    "operation": { "type": "string", "enum": ["humanize", "chop", "strum", "transpose", "scale_time", "legato", "reverse", "invert"] },
+                    "note_ids": { "type": "array", "items": { "type": "integer" } },
+                    "timing_ticks": { "type": "integer", "description": "For humanize (default 16)." },
+                    "velocity_range": { "type": "integer", "description": "For humanize (default 10)." },
+                    "seed": { "type": "integer", "description": "For humanize." },
+                    "step": { "description": "For chop (e.g. \"1/16\", \"1/32\")." },
+                    "spread_ticks": { "type": "integer", "description": "For strum (positive=up, negative=down)." },
+                    "semitones": { "type": "integer", "description": "For transpose." },
+                    "num": { "type": "integer", "description": "For scale_time numerator." },
+                    "den": { "type": "integer", "description": "For scale_time denominator." }
+                }
+            }
+        }),
+        json!({
+            "name": "edit_midi_notes",
+            "description": "Surgically update or delete specific MIDI notes in a clip by IDs, time range, or pitch filter.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["track"],
+                "properties": {
+                    "track": { "description": "Track ID or name." },
+                    "clip": { "description": "Optional clip ID or name." },
+                    "note_ids": { "type": "array", "items": { "type": "integer" } },
+                    "pitch_filter": { "description": "Only match notes with this pitch (e.g. \"E4\" or 64)." },
+                    "start_from": { "description": "Match notes starting at or after this clip-local position." },
+                    "start_to": { "description": "Match notes starting before this clip-local position (exact match if equal to start_from)." },
+                    "all": { "type": "boolean", "default": false, "description": "Required when intentionally targeting all notes without filters." },
+                    "delete": { "type": "boolean", "default": false },
+                    "pitch": { "description": "New pitch (MIDI 0..127 or note name)." },
+                    "velocity": { "type": "integer", "minimum": 1, "maximum": 127 },
+                    "start": { "description": "New clip-local start position." },
+                    "start_delta_ticks": { "type": "integer", "description": "Signed PPQ tick offset applied to start." },
+                    "duration": { "description": "New note duration (e.g. \"1/16\", \"1/4\", or beats)." }
+                }
+            }
+        }),
+        json!({
+            "name": "quantize_notes",
+            "description": "Snap MIDI notes in a clip to a rhythmic grid with configurable strength and swing.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["track"],
+                "properties": {
+                    "track": { "description": "Track ID or name." },
+                    "clip": { "description": "Optional clip ID or name." },
+                    "grid": { "type": "string", "enum": ["bar", "beat", "1/1", "1/4", "1/8", "1/8t", "1/16", "1/16t", "1/32"], "default": "1/16", "description": "Bar and beat follow the meter. Fractions are fixed note values." },
+                    "strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 1.0 },
+                    "swing": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0 },
+                    "note_ids": { "type": "array", "items": { "type": "integer" } }
+                }
+            }
+        }),
+        json!({
+            "name": "search_samples",
+            "description": "Search OverDAW's configured sample library folders (or an explicit folder) for audio one-shots and loops (wav/flac/mp3/ogg).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Space-separated keywords matched against file names and folders (e.g. \"808 kick\")." },
+                    "folder": { "type": "string", "description": "Optional directory path to scan." },
+                    "favorites_only": { "type": "boolean", "default": false },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 40 }
+                }
+            }
+        }),
+        json!({
+            "name": "bounce_and_analyze",
+            "description": "Render the live project offline to a new WAV file (requires write access) and measure peak dBFS, RMS, crest factor, clipping, ITU-R BS.1770-4 LUFS, 6-band spectral balance, and per-track silence/headroom diagnostics.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "range": { "type": "string", "enum": ["loop", "song"], "default": "loop" },
+                    "tail_secs": { "type": "number", "minimum": 0.0, "maximum": 30.0, "default": 0.5 },
+                    "output_path": { "type": "string", "description": "Optional new .wav file. Existing files cannot be replaced. Defaults to a unique file in the system temp directory." },
+                    "analyze_tracks": { "type": "boolean", "default": true, "description": "Also inspect per-track stems for silent or muted-by-mistake tracks." }
+                }
+            }
+        }),
+        json!({
+            "name": "transport",
+            "description": "Control live OverDAW playback: play, stop, pause, toggle, seek, loop toggle, or metronome.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["play", "stop", "pause", "toggle", "seek"] },
+                    "position": { "description": "Seek position (e.g. \"1.1.1\" or \"3 bars\")." },
+                    "loop_enabled": { "type": "boolean" },
+                    "metronome_enabled": { "type": "boolean" },
+                    "metronome_gain": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+                }
+            }
+        }),
+        json!({
+            "name": "get_live_meters",
+            "description": "Read live audio telemetry: playhead, active voices, master peak L/R, momentary/short-term/integrated LUFS, per-track peaks, and DSP load.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "undo",
+            "description": "Undo the most recent project edit in OverDAW.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "redo",
+            "description": "Redo the most recently undone edit in OverDAW.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "batch",
+            "description": "Execute multiple project-editing tools atomically inside ONE Ctrl+Z undo step.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["actions"],
+                "properties": {
+                    "label": { "type": "string", "description": "Short undo/status label for this musical action." },
+                    "actions": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["tool"],
+                            "properties": {
+                                "tool": { "type": "string" },
+                                "args": { "type": "object" }
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::tests::TestHost;
+
+    #[test]
+    fn mcp_lifecycle_and_tool_call_round_trip() {
+        let mut host = TestHost::default();
+        let init = handle_request(
+            &mut host,
+            JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(1)),
+                method: "initialize".into(),
+                params: json!({ "protocolVersion": "2025-03-26" }),
+            },
+        )
+        .unwrap();
+        assert_eq!(init.result.unwrap()["protocolVersion"], "2025-03-26");
+
+        let tools = handle_request(
+            &mut host,
+            JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(2)),
+                method: "tools/list".into(),
+                params: json!({}),
+            },
+        )
+        .unwrap();
+        let tool_list = &tools.result.unwrap()["tools"];
+        let arr = tool_list.as_array().unwrap();
+        assert!(!arr.is_empty());
+        for required in [
+            "load_drum_rack_pad",
+            "edit_midi_notes",
+            "quantize_notes",
+            "search_samples",
+            "bounce_and_analyze",
+        ] {
+            assert!(
+                arr.iter().any(|t| t["name"] == required),
+                "missing schema for {required}"
+            );
+        }
+
+        let call = handle_request(
+            &mut host,
+            JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(3)),
+                method: "tools/call".into(),
+                params: json!({
+                    "name": "get_session_overview",
+                    "arguments": {}
+                }),
+            },
+        )
+        .unwrap();
+        assert_eq!(call.result.unwrap()["isError"], false);
+    }
+}

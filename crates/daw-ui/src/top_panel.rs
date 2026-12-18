@@ -138,6 +138,10 @@ impl DawApp {
                         self.command_item(ui,Id::Studio,ui_time);
                         self.command_item(ui,Id::SoundField,ui_time);
                         self.command_item(ui,Id::CueDesk,ui_time);
+                        if ui.selectable_label(self.coproducer.panel_open, "Co-Producer MCP").clicked() {
+                            self.coproducer.panel_open = !self.coproducer.panel_open;
+                            ui.close();
+                        }
                         self.command_toggle(ui, Id::Overview, self.transport.show_overview, ui_time);
                         self.command_toggle(ui, Id::ClockTime, self.transport.show_clock, ui_time);
                         self.command_toggle(ui, Id::SampleBrowser, self.samples.open, ui_time);
@@ -389,16 +393,21 @@ impl DawApp {
                     // follow the window only, so the view switch never shifts when the
                     // project name changes length.
                     let quick_export = width >= 620.0;
+                    let quick_ai = width >= 1080.0;
+                    let full_ai = width >= 1760.0;
                     let actions_w = if !quick_learn { 116. } else if !quick_export { 182. } else if narrow { 255. } else { 300. };
                     // The sample browser is the main way to bring sounds in, so it
                     // carries a word, not just an icon, whenever the row has room.
                     let label_browser = row.width() >= 1400.0;
+                    let actions_w = actions_w + if full_ai { 120. } else if quick_ai { 54. } else { 0. };
                     let icons_w = match (show_panel_icons, label_browser) {
                         (false, _) => 0.,
                         (true, false) => 116.,
                         (true, true) => 176.,
                     };
-                    let search_w = if row.width() >= 1400.0 {
+                    // Expand search only when both sides still leave the view switch centered.
+                    let search_room = (row.width() - view_w) * 0.5 - actions_w - icons_w - 24.;
+                    let search_w = if search_room >= 220.0 {
                         220.0
                     } else if row.width() >= 1120.0 {
                         24.0
@@ -466,6 +475,26 @@ impl DawApp {
                             .clicked()
                         {
                             self.run_command(Id::MidiLearn, &ctx, ui_time);
+                        }
+                        if quick_ai && ui
+                            .add(
+                                Button::new(if full_ai { "Co-Producer" } else { "AI" })
+                                    .pill()
+                                    .leading_dot(if !self.coproducer.enabled {
+                                        theme::palette::TEXT_FAINT
+                                    } else if self.coproducer.read_only {
+                                        role::SOLO
+                                    } else if self.coproducer.is_running() {
+                                        role::ONLINE
+                                    } else {
+                                        role::DANGER
+                                    })
+                                    .toggled(self.coproducer.panel_open, role::ACCENT, OnStyle::Tint)
+                                    .tooltip("Live Co-Producer MCP server settings, stdio bridge config, and activity"),
+                            )
+                            .clicked()
+                        {
+                            self.coproducer.panel_open = !self.coproducer.panel_open;
                         }
                         if quick_export && ui
                             .add(
@@ -838,7 +867,7 @@ mod tests {
 
     #[test]
     fn header_has_one_centered_view_switcher_that_never_overlaps() {
-        for width in [1280.0, 1340.0, 1600.0, 1920.0] {
+        for width in [1104.0, 1280.0, 1340.0, 1424.0, 1600.0, 1784.0, 1920.0] {
             let header = Header::new(width);
             let mut views: Vec<_> = header
                 .nodes
@@ -869,6 +898,20 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn coproducer_is_reachable_in_the_view_menu_and_toolbar() {
+        let mut compact = Header::new(960.);
+        compact.click("View");
+        compact.click("Co-Producer MCP");
+        assert!(compact.app.coproducer.panel_open);
+        for (width, label) in [(1280., "AI"), (1920., "Co-Producer")] {
+            let mut header = Header::new(width);
+            header.click(label);
+            assert!(header.app.coproducer.panel_open);
+            assert!(!header.app.coproducer.enabled);
         }
     }
 

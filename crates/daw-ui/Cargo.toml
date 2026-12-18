@@ -10,6 +10,7 @@ sha2.workspace = true
 hound.workspace = true
 daw-core.workspace = true
 daw-engine.workspace = true
+daw-mcp.workspace = true
 daw-plugins.workspace = true
 daw-transcribe.workspace = true
 eframe.workspace = true
