@@ -85,9 +85,30 @@ If Pattern Desk fails any item, file each finding as an issue, fix, and rerun th
 
 ## Data sheet
 
-| ID | Group | Display | Order | Keyboard only | First sound (Classic / Desk) | Assists | Wrong-track edits | Undo OK | Export OK | Confidence (C / D) | Notes |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| P01 | | | | | | | | | | | |
+Record each participant in [`beat-to-export-study-sheet.csv`](beat-to-export-study-sheet.csv), one row each:
+- **Times:** seconds.
+- **Yes/no columns:** `yes` or `no`.
+- **`group`:** `new` or `experienced`.
+- **`display`:** `1600x900` or `1080p150`.
+- **`order`:** `CD` (Classic first) or `DC`.
+- **Unknowns:** leave a cell blank until you know its value.
+
+`scripts/beat-study.py` reads the session files and the sheet.
+
+- **After each session:** check the saved project and exported WAV:
+
+  ```bash
+  scripts/beat-study.py check P01-desk.overdaw.json P01-desk.wav
+  ```
+
+  It finds the beat at bar 1 and the copy at bar 5. It checks that the copy was changed, and that the WAV is longer than 5 bars, isn't silent, and plays bar 5. It prints how many notes bar 1 plays, so you can compare it with the step-2 beat in the recording.
+- **Any time:** score the sheet against the decision rule:
+
+  ```bash
+  scripts/beat-study.py tally docs/qa/beat-to-export-study-sheet.csv
+  ```
+
+  Each rule reads PASS, FAIL or INCOMPLETE. A rule already lost on a partial sheet reads FAIL straight away, for example a second wrong-track edit. The exit code is 0 for a pass, 1 for a fail and 2 while the sheet is incomplete.
 
 ## Automated coverage today
 
