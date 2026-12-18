@@ -222,7 +222,8 @@ bridge keeps using them through `plughost`.
 - Gestures made in a plug-in's own editor are not recorded as automation; the
   edit itself is kept (it is in the plug-in's state).
 - Multi-bus output and MIDI output.
-- A latency change during an offline export stops the export with a latency
+- A change to the total latency of the longest signal path during an offline
+  export stops the export with a latency
   error, as for CLAP, rather than rendering misaligned audio.
 - An isolated CLAP plug-in still loads an inactive copy in the DAW process
   for its parameter list (the "shadow" instance). LV2 and VST3 do not.

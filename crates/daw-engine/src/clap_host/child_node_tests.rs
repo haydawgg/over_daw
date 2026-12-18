@@ -882,6 +882,95 @@ fn vst3_effect_round_trips_audio_parameters_and_state() {
     }
 }
 
+/// A genuine VST3 I/O restart that removes its aux bus must not leave this
+/// effect in permanent dry passthrough or send four channels to a stereo processor.
+#[cfg(target_os = "linux")]
+#[test]
+fn vst3_io_restart_without_its_aux_keeps_processing_the_main_input() {
+    let Some((_dir, bundle)) = vst3_fixture() else {
+        return;
+    };
+    let (mut loaded, mut node) = spawn_child_node(
+        &bundle.display().to_string(),
+        VST3_GAIN,
+        "Gain",
+        ClapPluginRole::Effect(0),
+        48_000,
+        256,
+        None,
+        true,
+    )
+    .expect(HOST_REQUIRED);
+    let blocks = 8 + node.latency().div_ceil(64);
+    let (left, _) = render_sc(&mut node, 0.25, Some((0.5, 0.5)), blocks);
+    assert!(
+        (left.last().unwrap() - 0.75).abs() < 1e-6,
+        "aux heard before restart"
+    );
+    node.queue_param_value(0, 0.375); // the fixture removes its aux bus
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    loop {
+        let (left, right) = render_sc(&mut node, 0.25, Some((0.5, 0.5)), 4);
+        assert!(
+            !node.processing_failed(),
+            "resized layout must reach the audio thread"
+        );
+        if [left.last(), right.last()]
+            .into_iter()
+            .all(|sample| sample.is_some_and(|s| (s - 0.09375).abs() < 1e-6))
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected processed main-only audio after restart, heard {:?}",
+            left.last()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    loaded.deactivate_node(node);
+}
+
+/// A plug-in does not have to combine kLatencyChanged with kIoChanged.
+#[cfg(target_os = "linux")]
+#[test]
+fn vst3_latency_only_restart_reaches_the_live_node() {
+    let Some((_dir, bundle)) = vst3_fixture() else {
+        return;
+    };
+    let (mut loaded, mut node) = spawn_child_node(
+        &bundle.display().to_string(),
+        VST3_GAIN,
+        "Gain",
+        ClapPluginRole::Effect(0),
+        48_000,
+        256,
+        None,
+        true,
+    )
+    .expect(HOST_REQUIRED);
+    let baseline = node.latency();
+    node.queue_param_value(0, 0.625); // fixture now reports 64 more frames
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while node.latency() != baseline + 64 {
+        render(&mut node, 0.25, 4);
+        assert!(!node.processing_failed());
+        assert!(
+            std::time::Instant::now() < deadline,
+            "latency remained {}",
+            node.latency()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let blocks = 8 + node.latency().div_ceil(64);
+    let (left, _) = render_sc(&mut node, 0.25, Some((0.5, 0.5)), blocks);
+    assert!(
+        (left.last().unwrap() - 0.65625).abs() < 1e-6,
+        "the working aux bus survives a latency-only restart"
+    );
+    loaded.deactivate_node(node);
+}
+
 /// A mono-only VST3 (most of LSP's "Mono" plug-ins) gets mono buses: it
 /// hears the average of both sides, and both sides play its output.
 #[cfg(target_os = "linux")]

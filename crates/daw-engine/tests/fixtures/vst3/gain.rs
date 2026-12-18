@@ -62,6 +62,11 @@ unsafe fn len_wstring(string: *const TChar) -> usize {
 const PLUGIN_NAME: &'static str = "Gain (vst3-rs example plugin)";
 const MONO_NAME: &'static str = "Gain Mono (vst3-rs example plugin)";
 
+// Each fixture runs alone in its own helper. These two test presets exercise
+// genuine VST3 restartComponent notifications from its controller.
+static AUX_REMOVED: AtomicBool = AtomicBool::new(false);
+static EXTRA_LATENCY: AtomicBool = AtomicBool::new(false);
+
 struct GainProcessor {
     gain: AtomicU64,
     /// 2, or 1 for the mono class: a plug-in that refuses stereo buses.
@@ -119,7 +124,13 @@ impl IComponentTrait for GainProcessor {
     unsafe fn getBusCount(&self, mediaType: MediaType, dir: BusDirection) -> i32 {
         match mediaType as BusDirections {
             MediaTypes_::kAudio => match dir as BusDirections {
-                BusDirections_::kInput => 2,
+                BusDirections_::kInput => {
+                    if AUX_REMOVED.load(Ordering::Acquire) {
+                        1
+                    } else {
+                        2
+                    }
+                }
                 BusDirections_::kOutput => 1,
                 _ => 0,
             },
@@ -196,11 +207,21 @@ impl IComponentTrait for GainProcessor {
 
     unsafe fn activateBus(
         &self,
-        _media_type: MediaType,
-        _dir: BusDirection,
-        _index: i32,
-        _state: TBool,
+        media_type: MediaType,
+        dir: BusDirection,
+        index: i32,
+        state: TBool,
     ) -> tresult {
+        // The latency preset needs its aux input. A restart should not
+        // force main-only mode on a plug-in still offering a working key.
+        if EXTRA_LATENCY.load(Ordering::Acquire)
+            && media_type == MediaTypes_::kAudio as MediaType
+            && dir == BusDirections_::kInput as BusDirection
+            && index == 1
+            && state == 0
+        {
+            return kResultFalse;
+        }
         kResultOk
     }
 
@@ -300,7 +321,11 @@ impl IAudioProcessorTrait for GainProcessor {
     }
 
     unsafe fn getLatencySamples(&self) -> u32 {
-        0
+        if EXTRA_LATENCY.load(Ordering::Acquire) {
+            64
+        } else {
+            0
+        }
     }
 
     unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
@@ -544,6 +569,14 @@ impl IEditControllerTrait for GainController {
         match id {
             0 => {
                 self.gain.set(value);
+                if let Some(handler) = self.handler.borrow().as_ref() {
+                    if value == 0.375 && !AUX_REMOVED.swap(true, Ordering::AcqRel) {
+                        handler.restartComponent(RestartFlags_::kIoChanged);
+                    }
+                    if value == 0.625 && !EXTRA_LATENCY.swap(true, Ordering::AcqRel) {
+                        handler.restartComponent(RestartFlags_::kLatencyChanged);
+                    }
+                }
                 kResultOk
             }
             _ => kInvalidArgument,

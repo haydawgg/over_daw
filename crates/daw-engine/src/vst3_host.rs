@@ -112,9 +112,9 @@ pub(crate) struct Vst3Main {
     plugin: plughost_formats::vst3::Plugin,
     shown: Shown,
     config: ProcessConfig,
-    /// With a sidechain, every bus it was prepared with: a restart prepares
-    /// the same buses again.
-    sidechain_config: Option<AudioConfig>,
+    /// Only negotiate a new sidechain when the DAW was offered one at load.
+    try_sidechain: bool,
+    sidechain_layout: Arc<AtomicU32>,
     scales: Vec<(u32, ParamScale)>,
     /// Each control's unit label (`ParameterInfo::units`), when it has one.
     units: HashMap<u32, String>,
@@ -136,7 +136,7 @@ pub(crate) struct Vst3Audio {
     /// Prepared output channels: 1 (copied to both sides) or 2.
     out_channels: usize,
     /// The auxiliary input bus fed by the sidechain, when one is prepared.
-    sidechain: Option<SidechainBus>,
+    sidechain_layout: Arc<AtomicU32>,
     /// The averaged input for a mono plug-in; never grows.
     mono_in: Vec<f32>,
     /// The averaged sidechain for a mono auxiliary bus; never grows.
@@ -168,6 +168,21 @@ struct SidechainBus {
     first: bool,
 }
 
+impl SidechainBus {
+    // Both threads must see width and order from the same completed preparation.
+    // Zero is main-only; only the two supported widths and native order are encoded.
+    fn encode(bus: Option<Self>) -> u32 {
+        bus.map_or(0, |bus| (bus.channels as u32) | (u32::from(bus.first) << 2))
+    }
+
+    fn decode(layout: u32) -> Option<Self> {
+        (layout != 0).then_some(Self {
+            channels: (layout & 3) as usize,
+            first: layout & 4 != 0,
+        })
+    }
+}
+
 /// Prepares an effect again with its first auxiliary input bus active
 /// beside the main buses of `config`, as its sidechain, the way the
 /// Windows/macOS bridge does. `Ok(None)` leaves it prepared with `config`
@@ -176,9 +191,20 @@ struct SidechainBus {
 fn prepare_sidechain(
     hosted: &mut dyn HostedPlugin,
     config: &ProcessConfig,
-) -> Result<Option<(AudioConfig, SidechainBus)>, String> {
+    main_prepared: bool,
+) -> Result<Option<SidechainBus>, String> {
+    let prepare_main = |hosted: &mut dyn HostedPlugin| {
+        hosted
+            .prepare(config)
+            .map(|()| None)
+            .map_err(|err| format!("the plug-in refused its audio layout: {err}"))
+    };
     let Some(found) = sidechain_config(hosted, config) else {
-        return Ok(None);
+        return if main_prepared {
+            Ok(None)
+        } else {
+            prepare_main(hosted)
+        };
     };
     let (audio, bus, main_id, aux_id, side) = found;
     let refused = match hosted.prepare_audio(&audio) {
@@ -193,17 +219,14 @@ fn prepare_sidechain(
                 })
             };
             if kept(main_id, config.input) && kept(aux_id, side) {
-                return Ok(Some((audio, bus)));
+                return Ok(Some(bus));
             }
             "it changed the buses".to_owned()
         }
         Err(err) => err.to_string(),
     };
     eprintln!("overdaw-plugin-host: VST3 sidechain bus not used: {refused}");
-    hosted
-        .prepare(config)
-        .map(|()| None)
-        .map_err(|err| format!("the plug-in refused its audio layout: {err}"))
+    prepare_main(hosted)
 }
 
 /// The buses [`prepare_sidechain`] asks for, with the sidechain bus, the
@@ -332,7 +355,7 @@ pub(crate) fn load(spec: &LoadSpec) -> Result<(Vst3Main, Box<Vst3Audio>, LoadRep
     let sidechain = if instrument {
         None
     } else {
-        prepare_sidechain(hosted, &config)?
+        prepare_sidechain(hosted, &config, true)?
     };
     // Restore only once the plug-in knows its sample rate and block size, as
     // the Windows/macOS bridge does: LSP's VST3s crash (SIGFPE, SIGSEGV)
@@ -349,7 +372,7 @@ pub(crate) fn load(spec: &LoadSpec) -> Result<(Vst3Main, Box<Vst3Audio>, LoadRep
         audio_inputs: if config.input == Layout::None { 0 } else { 2 },
         audio_outputs: 2,
         midi_input: true,
-        sidechain_inputs: sidechain.as_ref().map_or(0, |(_, bus)| bus.channels as u8),
+        sidechain_inputs: sidechain.map_or(0, |bus| bus.channels as u8),
         params: Vec::new(),
     };
     let mut scales = Vec::new();
@@ -420,6 +443,7 @@ pub(crate) fn load(spec: &LoadSpec) -> Result<(Vst3Main, Box<Vst3Audio>, LoadRep
     let edited = Arc::new(AtomicBool::new(false));
     let restart = Arc::new(AtomicBool::new(false));
     let latency_now = Arc::new(AtomicU32::new(latency));
+    let sidechain_layout = Arc::new(AtomicU32::new(SidechainBus::encode(sidechain)));
     let shown: Shown = Arc::new(Mutex::new(Vec::with_capacity(scales.len().min(4096))));
     let params = descriptor
         .params
@@ -432,7 +456,7 @@ pub(crate) fn load(spec: &LoadSpec) -> Result<(Vst3Main, Box<Vst3Audio>, LoadRep
         role: spec.role,
         in_channels: config.input.channels(),
         out_channels: config.output.channels(),
-        sidechain: sidechain.as_ref().map(|&(_, bus)| bus),
+        sidechain_layout: Arc::clone(&sidechain_layout),
         mono_in: vec![0.0; crate::MAX_BLOCK_FRAMES],
         mono_side: vec![0.0; crate::MAX_BLOCK_FRAMES],
         silence: vec![0.0; crate::MAX_BLOCK_FRAMES],
@@ -453,7 +477,8 @@ pub(crate) fn load(spec: &LoadSpec) -> Result<(Vst3Main, Box<Vst3Audio>, LoadRep
         plugin,
         shown,
         config,
-        sidechain_config: sidechain.map(|(audio, _)| audio),
+        try_sidechain: sidechain.is_some(),
+        sidechain_layout,
         scales,
         units,
         edited,
@@ -523,12 +548,21 @@ impl Vst3Main {
             self.edited.store(true, Ordering::Release);
         }
         if self.restart.load(Ordering::Acquire) {
-            let prepared = match &self.sidechain_config {
-                Some(audio) => HostedPlugin::prepare_audio(&mut self.plugin, audio).map(drop),
-                None => HostedPlugin::prepare(&mut self.plugin, &self.config),
+            let prepared = if self.try_sidechain {
+                // While active, the vendor adapter returns cached bus geometry.
+                // Stop it first, then try the freshly reported aux layout. A
+                // still-valid sidechain must not require a main-only activation.
+                self.plugin.unprepare();
+                prepare_sidechain(&mut self.plugin, &self.config, false)
+            } else {
+                HostedPlugin::prepare(&mut self.plugin, &self.config)
+                    .map(|()| None)
+                    .map_err(|err| err.to_string())
             };
             match prepared {
-                Ok(()) => {
+                Ok(sidechain) => {
+                    self.sidechain_layout
+                        .store(SidechainBus::encode(sidechain), Ordering::Release);
                     // A restart is how VST3 applies a new latency: publish
                     // it before processing resumes.
                     if let Ok(timing) = HostedPlugin::timing(&self.plugin) {
@@ -538,7 +572,7 @@ impl Vst3Main {
                 }
                 Err(err) => {
                     eprintln!("overdaw-plugin-host: VST3 restart failed: {err}");
-                    // Stay held: the block stays silent rather than crash.
+                    // Stay held: effects pass dry audio, instruments remain silent.
                 }
             }
         }
@@ -679,9 +713,18 @@ impl Vst3Audio {
             passthrough(out_l, out_r);
             return !self.failed;
         }
-        if self.restart.load(Ordering::Acquire) || self.processor.restart_required() {
-            // The main thread prepares it again; until then, stay out of
-            // its way.
+        if self.restart.load(Ordering::Acquire) {
+            passthrough(out_l, out_r);
+            return true;
+        }
+        // kLatencyChanged does not imply kIoChanged. Both need reactivation
+        // before the plug-in's new latency is authoritative. timing() reads
+        // cached flags under the same engine lock as restart_required().
+        if self
+            .processor
+            .timing()
+            .is_ok_and(|timing| timing.restart_required || timing.latency_changed)
+        {
             self.restart.store(true, Ordering::Release);
             passthrough(out_l, out_r);
             return true;
@@ -703,7 +746,8 @@ impl Vst3Audio {
         let (side_l, side_r) = sidechain
             .filter(|(l, r)| l.len() >= frames && r.len() >= frames)
             .unwrap_or((&self.silence, &self.silence));
-        if self.sidechain.is_some_and(|bus| bus.channels == 1) {
+        let bus_layout = SidechainBus::decode(self.sidechain_layout.load(Ordering::Acquire));
+        if bus_layout.is_some_and(|bus| bus.channels == 1) {
             for ((mono, l), r) in self.mono_side[..frames]
                 .iter_mut()
                 .zip(&side_l[..frames])
@@ -717,15 +761,15 @@ impl Vst3Audio {
             1 => [&self.mono_in[..frames], &[]],
             _ => [&in_l[..frames], &in_r[..frames]],
         };
-        let side: [&[f32]; 2] = match self.sidechain {
+        let side: [&[f32]; 2] = match bus_layout {
             None => [&[], &[]],
             Some(bus) if bus.channels == 1 => [&self.mono_side[..frames], &[]],
             Some(_) => [&side_l[..frames], &side_r[..frames]],
         };
         let main = &main[..self.in_channels.min(2)];
-        let side = &side[..self.sidechain.map_or(0, |bus| bus.channels.min(2))];
+        let side = &side[..bus_layout.map_or(0, |bus| bus.channels.min(2))];
         // Native bus order; a fixed array keeps the block free of allocation.
-        let (first, second) = if self.sidechain.is_some_and(|bus| bus.first) {
+        let (first, second) = if bus_layout.is_some_and(|bus| bus.first) {
             (side, main)
         } else {
             (main, side)
