@@ -64,6 +64,13 @@ impl Default for Pattern {
     }
 }
 
+#[derive(Clone, Copy)]
+enum EndClamp {
+    WholeRoll,
+    // Before the fix, trailing repetitions were each pinned to the same tick.
+    LegacyNotes,
+}
+
 impl Pattern {
     pub fn valid(&self) -> bool {
         matches!(self.length, 16 | 32 | 64)
@@ -152,6 +159,10 @@ impl Pattern {
     }
 
     fn render(&self) -> Vec<MidiNote> {
+        self.render_with_end_clamp(EndClamp::WholeRoll)
+    }
+
+    fn render_with_end_clamp(&self, end_clamp: EndClamp) -> Vec<MidiNote> {
         let mut notes = Vec::new();
         let total = self.duration();
         for slot in 0..self.chain.len().max(1) {
@@ -175,8 +186,16 @@ impl Pattern {
                 let start = (slot as u64 * self.length as u64 + step) * TICKS + delay;
                 let interval = (TICKS - delay) / hit.repeats as u64;
                 let duration = interval * 3 / 4;
+                let repeats = u64::from(hit.repeats);
                 let start = start.saturating_add_signed(i64::from(hit.nudge));
-                for repeat in 0..hit.repeats as u64 {
+                // Nudge the whole roll together. When a late roll cannot fit,
+                // back it up just enough to leave its spacing and gates intact.
+                let span = match end_clamp {
+                    EndClamp::WholeRoll => (repeats - 1) * interval + duration,
+                    EndClamp::LegacyNotes => duration,
+                };
+                let start = start.min(total - span);
+                for repeat in 0..repeats {
                     notes.push(MidiNote {
                         channel: None,
                         id: 0,
@@ -186,7 +205,7 @@ impl Pattern {
                         } else {
                             hit.velocity
                         },
-                        // A late last hit still ends inside the pattern.
+                        // The per-note cap matters only for the legacy rendering.
                         start_tick: (start + repeat * interval).min(total - duration),
                         duration_ticks: duration,
                     });
@@ -219,12 +238,24 @@ impl Clip {
         {
             return false;
         }
-        let rendered = p.render();
-        rendered.len() == self.notes.len()
-            && rendered
-                .iter()
-                .zip(&self.notes)
-                .all(|(a, b)| *a == MidiNote { id: 0, ..*b })
+        let matches_take = |rendered: &[MidiNote]| {
+            rendered.len() == self.notes.len()
+                && rendered
+                    .iter()
+                    .zip(&self.notes)
+                    .all(|(a, b)| *a == MidiNote { id: 0, ..*b })
+        };
+        if matches_take(&p.render()) {
+            return true;
+        }
+        // Old saves store both pattern and MIDI. Leave their playback untouched
+        // on load; only an explicit pattern edit regenerates the take. Accept
+        // the old rendering only on an exact match, never a hand-edited take.
+        let last_bank = p.chain.last().copied().unwrap_or(p.solo);
+        (0..16).any(|lane| {
+            p.hit(last_bank, lane, p.length - 1)
+                .is_some_and(|hit| hit.repeats > 1 && hit.nudge > 0)
+        }) && matches_take(&p.render_with_end_clamp(EndClamp::LegacyNotes))
     }
 }
 

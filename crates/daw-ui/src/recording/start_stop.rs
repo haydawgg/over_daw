@@ -563,7 +563,9 @@ impl DawApp {
         // Overdub: merge into the existing clip overlapping the take window
         // (committed at take end) instead of creating an overlapping duplicate.
         if overdub {
-            let take_end = clip_start.saturating_add(clip_len);
+            // A new clip is padded to bars for arrangement. That padding isn't
+            // recorded time and must not select or untrim a neighboring clip.
+            let take_end = start_tick.saturating_add(rel_end.max(captured_end));
             // The take window may overlap a clip that starts after
             // some of the performance. Keep the whole take in a new clip
             // when merging would lose a leading note or controller.
@@ -580,9 +582,14 @@ impl DawApp {
                     .clips
                     .iter()
                     .filter(|clip| {
-                        clip.start_tick <= first_tick
+                        // A muted guide must stay silent. A Steps clip owns
+                        // its generated notes; appending raw notes would make
+                        // its editable pattern disagree with playback.
+                        !clip.muted
+                            && clip.pattern.is_none()
+                            && clip.start_tick <= first_tick
                             && clip.start_tick < take_end
-                            && clip.start_tick.saturating_add(clip.length_ticks) > clip_start
+                            && clip.start_tick.saturating_add(clip.length_ticks) > start_tick
                             // Later repetitions are playback copies. Keep the
                             // whole take linear rather than hiding notes or
                             // controllers beyond the editable source cycle.
@@ -622,13 +629,13 @@ impl DawApp {
                         point.channel,
                     );
                 }
-                let needed_end = existing_end.max(take_end);
-                if needed_end > existing_end {
-                    let _ = self.project.resize_clip(
-                        track_id,
-                        existing_id,
-                        needed_end - existing_start,
-                    );
+                if take_end > existing_end {
+                    // Keep the usual bar-aligned extension only when the
+                    // recorded pass genuinely outlasts the existing clip.
+                    let new_end = clip_start.saturating_add(clip_len);
+                    let _ =
+                        self.project
+                            .resize_clip(track_id, existing_id, new_end - existing_start);
                 }
                 if let Some(clip) = self.project.clip_mut(track_id, existing_id) {
                     clip.notes.sort_by_key(|n| (n.start_tick, n.pitch));

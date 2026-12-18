@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 env:
-  PHASE: before
+  PHASE: after
   CARGO_TERM_COLOR: never
 jobs:
   regressions:

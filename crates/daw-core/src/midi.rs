@@ -417,12 +417,8 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
     }));
     events.sort_by_key(|event| event.0);
     for (tick, event) in events {
-        let delta = tick.saturating_sub(last_tick);
-        if delta > u64::from(u28::max_value().as_int()) {
-            return Err(MidiFileError::DeltaTooLarge(delta));
-        }
         conductor_track.push(TrackEvent {
-            delta: u28::new(delta as u32),
+            delta: smf_delta(tick.saturating_sub(last_tick))?,
             kind: TrackEventKind::Meta(event),
         });
         last_tick = tick;
@@ -460,10 +456,12 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
         // bend before the note it shapes), then NoteOff, then NoteOn.
         let mut events: Vec<(u64, u8, ExportEvent)> = Vec::new();
 
+        let mut track_end_tick = 0_u64;
         for clip in &track.clips {
             if clip.length_ticks == 0 || clip.muted {
                 continue;
             }
+            track_end_tick = track_end_tick.max(clip.start_tick.saturating_add(clip.length_ticks));
             for (point, local) in clip.effective_control_occurrences() {
                 if point.kind.is_persistable() {
                     events.push((
@@ -513,10 +511,7 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
 
         let mut prev_tick = 0_u64;
         for (tick, _order, event) in events {
-            let delta_ticks = tick.saturating_sub(prev_tick);
-            if delta_ticks > u64::from(u28::max_value().as_int()) {
-                return Err(MidiFileError::DeltaTooLarge(delta_ticks));
-            }
+            let delta = smf_delta(tick.saturating_sub(prev_tick))?;
             prev_tick = tick;
             let (channel, message) = match event {
                 ExportEvent::NoteOn {
@@ -591,13 +586,14 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
                 ),
             };
             midi_track.push(TrackEvent {
-                delta: u28::new(delta_ticks as u32),
+                delta,
                 kind: TrackEventKind::Midi { channel, message },
             });
         }
 
+        // The final rest is part of the arrangement, even if no event sounds there.
         midi_track.push(TrackEvent {
-            delta: u28::new(0),
+            delta: smf_delta(track_end_tick.saturating_sub(prev_tick))?,
             kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
         });
 
@@ -614,6 +610,13 @@ pub fn export_project_to_midi_file(project: &Project, path: &Path) -> Result<(),
     let bytes = export_project_to_midi_bytes(project)?;
     crate::file_io::write_atomically(path, &bytes, true)?;
     Ok(())
+}
+
+fn smf_delta(ticks: u64) -> Result<u28, MidiFileError> {
+    if ticks > u64::from(u28::max_value().as_int()) {
+        return Err(MidiFileError::DeltaTooLarge(ticks));
+    }
+    Ok(u28::new(ticks as u32))
 }
 
 fn rescale_tick(src_tick: u64, src_ppq: u64) -> u64 {

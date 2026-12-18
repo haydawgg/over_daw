@@ -104,11 +104,17 @@ impl DawApp {
         if pan.is_none() && gain.is_none() {
             return;
         }
-        let before = if live_write {
-            self.undo.frame_before.clone()
-        } else {
-            None
-        };
+        if live_write {
+            // Open both lanes before moving either control. A later axis can
+            // join an existing gesture without a frame snapshot; Touch needs
+            // its original return level and Trim needs its original offset.
+            if let Some(p) = pan {
+                self.note_auto_write(id, AutoLaneKind::Pan, p, time);
+            }
+            if let Some(v) = gain {
+                self.note_auto_write(id, AutoLaneKind::Volume, v, time);
+            }
+        }
         let Some(t) = self.project.track_mut(id) else {
             return;
         };
@@ -123,18 +129,12 @@ impl DawApp {
                 track_id: id,
                 pan: p,
             });
-            if live_write {
-                self.note_auto_write_with_snapshot(id, AutoLaneKind::Pan, p, time, before.clone());
-            }
         }
         if let Some(v) = gain {
             self.send_command(Command::SetTrackVolume {
                 track_id: id,
                 volume: v,
             });
-            if live_write {
-                self.note_auto_write_with_snapshot(id, AutoLaneKind::Volume, v, time, before);
-            }
         }
     }
 
