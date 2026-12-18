@@ -89,6 +89,15 @@ LV2, AU) in the background, as the **Scan** button does; call it again once
 `scan` reads `done`. Large catalogs and parameter lists come back in pages:
 filter by name rather than paging through everything.
 
+`set_plugin_params` rejects the whole edit if any target has an enabled
+automation lane with points. This applies to track and master plug-ins,
+including built-ins in a batch. To use manual values, pass
+`"disable_automation": true` in the action's arguments. Only the targeted
+active lanes switch off, and their points are kept. The result lists their
+parameter IDs in `disabled_automation` (empty when none change). Preview a
+batch with `"dry_run": true` to see this list in each action's `result`
+before applying it. Undo restores the values and lanes together.
+
 Start with **Read-Only Lock** to inspect the arrangement and meters. OverDAW
 remembers the lock across restarts. Unlock to edit, control playback or bounce.
 A batch is one undo step. To preview it, send `batch` with `dry_run: true`.

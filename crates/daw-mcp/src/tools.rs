@@ -32,8 +32,9 @@ use crate::music::{
     parse_position, parse_step_grid, resolve_drum_lane, resolve_drum_rack_pad,
 };
 use crate::plugins::{
-    ParamDto, apply_builtin_preset, build_plugin_catalog, inspect_builtin_params,
-    resolve_param_updates, resolve_plugin_config, update_builtin_state_blob,
+    ParamDto, apply_builtin_preset, build_plugin_catalog, find_builtin_info,
+    inspect_builtin_params, resolve_param_updates, resolve_plugin_config,
+    update_builtin_state_blob,
 };
 
 mod preview;
@@ -155,12 +156,8 @@ pub trait LiveHostBackend {
         track_id: u64,
         role: ClapPluginRole,
     ) -> Result<Vec<ParamDto>, String>;
-    fn set_live_params(
-        &mut self,
-        track_id: u64,
-        role: ClapPluginRole,
-        updates: &[(u32, f64)],
-    ) -> Result<(), String>;
+    /// Apply the resolved values and lane changes in one undoable edit.
+    fn set_live_params(&mut self, edit: &PluginParamEdit) -> Result<(), String>;
     fn mutate_project(
         &mut self,
         sync: EditSync,
@@ -877,24 +874,134 @@ fn list_plugin_params(
     Ok(out)
 }
 
+/// A validated parameter change shared by live edits and batch previews/commits.
+pub struct PluginParamEdit {
+    pub track_id: u64,
+    pub role: ClapPluginRole,
+    pub updates: Vec<(u32, f64)>,
+    disabled_automation: Vec<u32>,
+}
+
+impl PluginParamEdit {
+    fn resolve(
+        project: &Project,
+        track_id: u64,
+        role: ClapPluginRole,
+        current: &[ParamDto],
+        args: &Map<String, Value>,
+    ) -> Result<Self, String> {
+        let params = args
+            .get("params")
+            .and_then(Value::as_object)
+            .ok_or("set_plugin_params requires a `params` object mapping name or ID -> number")?;
+        let disable = match args.get("disable_automation") {
+            None => false,
+            Some(value) => value
+                .as_bool()
+                .ok_or("`disable_automation` must be a boolean")?,
+        };
+        let updates = resolve_param_updates(current, params)?;
+        let lanes = if track_id == MASTER_BUS_ID {
+            &project.master_param_automation
+        } else {
+            &project
+                .track(track_id)
+                .ok_or("track not found")?
+                .param_automation
+        };
+        let slot = automation_slot(role);
+        let mut disabled_automation = Vec::new();
+        for lane in lanes {
+            if lane.slot == slot
+                && lane.lane.is_active()
+                && updates.iter().any(|&(id, _)| id == lane.param_id)
+            {
+                if !disable {
+                    let target = if track_id == MASTER_BUS_ID {
+                        "master".into()
+                    } else {
+                        format!("track {track_id}")
+                    };
+                    return Err(format!(
+                        "{target} {} parameter {:?} (ID {}) has active automation that overrides manual values. Set `disable_automation` to true to disable the targeted lanes and keep their points.",
+                        role_label(role),
+                        lane.name,
+                        lane.param_id
+                    ));
+                }
+                disabled_automation.push(lane.param_id);
+            }
+        }
+        Ok(Self {
+            track_id,
+            role,
+            updates,
+            disabled_automation,
+        })
+    }
+
+    /// Write built-in state and switch off the disclosed lanes in the same edit.
+    /// Third-party values are dispatched by the live host after commit.
+    pub fn apply_to_project(&self, project: &mut Project) -> Result<EditSync, String> {
+        let cfg = project_slot_mut(project, self.track_id, self.role)
+            .ok_or("no plug-in mounted in that slot")?;
+        let mut sync = EditSync::NONE;
+        if find_builtin_info(&cfg.plugin_id).is_some() {
+            let blob = update_builtin_state_blob(&cfg.plugin_id, &cfg.state_blob, &self.updates)
+                .ok_or("failed to encode built-in plug-in parameters")?;
+            cfg.state_blob = blob.into();
+            sync |= EditSync::CLAP;
+        }
+        if !self.disabled_automation.is_empty() {
+            let lanes = if self.track_id == MASTER_BUS_ID {
+                &mut project.master_param_automation
+            } else {
+                &mut project
+                    .track_mut(self.track_id)
+                    .ok_or("track not found")?
+                    .param_automation
+            };
+            let slot = automation_slot(self.role);
+            for lane in lanes {
+                if lane.slot == slot && self.disabled_automation.contains(&lane.param_id) {
+                    lane.lane.enabled = false;
+                }
+            }
+            sync |= EditSync::SEQUENCE;
+        }
+        Ok(sync)
+    }
+
+    fn report(&self) -> Value {
+        json!({
+            "track_id": self.track_id,
+            "role": role_label(self.role),
+            "updated": self.updates.iter().map(|(id, val)| json!({ "id": id, "value": val })).collect::<Vec<_>>(),
+            "disabled_automation": self.disabled_automation,
+        })
+    }
+}
+
+fn automation_slot(role: ClapPluginRole) -> u8 {
+    match role {
+        ClapPluginRole::Instrument => 0,
+        ClapPluginRole::Effect(idx) => idx.saturating_add(1),
+    }
+}
+
 fn set_plugin_params(
     host: &mut impl LiveHostBackend,
     args: &Map<String, Value>,
 ) -> Result<Value, String> {
     let (track_id, role) = resolve_target_slot(host.project(), args)?;
-    let updates_obj = args
-        .get("params")
-        .and_then(Value::as_object)
-        .ok_or_else(|| {
-            "set_plugin_params requires a `params` object mapping name or ID -> number".to_owned()
-        })?;
-    let current_params = host.list_slot_params(track_id, role)?;
-    let resolved = resolve_param_updates(&current_params, updates_obj)?;
-    host.set_live_params(track_id, role, &resolved)?;
+    let current = host.list_slot_params(track_id, role)?;
+    let edit = PluginParamEdit::resolve(host.project(), track_id, role, &current, args)?;
+    host.set_live_params(&edit)?;
     // Only the parameters this call changed: echoing a whole synth's table
     // back after every knob move would cost an agent hundreds of KiB.
     let after = host.list_slot_params(track_id, role)?;
-    let params: Vec<ParamDto> = resolved
+    let params: Vec<ParamDto> = edit
+        .updates
         .iter()
         .filter_map(|&(target_id, target_val)| {
             let mut dto = after.iter().find(|p| p.id == target_id)?.clone();
@@ -906,12 +1013,9 @@ fn set_plugin_params(
             Some(dto)
         })
         .collect();
-    Ok(json!({
-        "track_id": track_id,
-        "role": role_label(role),
-        "updated": resolved.iter().map(|(id, val)| json!({ "id": id, "value": val })).collect::<Vec<_>>(),
-        "params": params,
-    }))
+    let mut report = edit.report();
+    report["params"] = json!(params);
+    Ok(report)
 }
 
 fn handle_transport(
@@ -1282,23 +1386,13 @@ fn action_set_plugin_params_in_project(
     args: &Map<String, Value>,
 ) -> Result<Value, String> {
     let (track_id, role) = resolve_target_slot(project, args)?;
-    let updates_obj = args
-        .get("params")
-        .and_then(Value::as_object)
-        .ok_or_else(|| "set_plugin_params requires `params`".to_owned())?;
     let cfg = project_slot_mut(project, track_id, role)
         .ok_or_else(|| "no plug-in mounted in that slot".to_owned())?;
     let current = inspect_builtin_params(&cfg.plugin_id, &cfg.state_blob)
         .ok_or_else(|| "batch parameter edits currently only support built-in plug-ins; call set_plugin_params directly for third-party plug-ins".to_owned())?;
-    let resolved = resolve_param_updates(&current, updates_obj)?;
-    let new_blob = update_builtin_state_blob(&cfg.plugin_id, &cfg.state_blob, &resolved)
-        .ok_or_else(|| "failed to encode built-in plug-in parameters".to_owned())?;
-    cfg.state_blob = new_blob.into();
-    Ok(json!({
-        "track_id": track_id,
-        "role": role_label(role),
-        "updated": resolved.iter().map(|(id, val)| json!({ "id": id, "value": val })).collect::<Vec<_>>(),
-    }))
+    let edit = PluginParamEdit::resolve(project, track_id, role, &current, args)?;
+    edit.apply_to_project(project)?;
+    Ok(edit.report())
 }
 
 fn action_set_sidechain(project: &mut Project, args: &Map<String, Value>) -> Result<Value, String> {

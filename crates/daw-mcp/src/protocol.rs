@@ -416,7 +416,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "set_plugin_params",
-            "description": "Set live parameters on a mounted built-in or third-party CLAP, VST3, LV2 or AU plug-in by parameter name or numeric ID. Returns only the parameters it changed.",
+            "description": "Set live parameters on a mounted built-in or third-party CLAP, VST3, LV2 or AU plug-in by parameter name or numeric ID. Active automation blocks the entire edit by default. Returns updated values and disabled_automation (parameter IDs), including in batch previews for built-ins.",
             "inputSchema": {
                 "type": "object",
                 "required": ["track", "params"],
@@ -424,7 +424,8 @@ pub fn tool_definitions() -> Vec<Value> {
                     "track": { "description": "Track ID, track name, or \"master\"." },
                     "slot": { "type": "string", "default": "instrument", "description": "\"instrument\" or \"effect\" (or \"effect:N\")." },
                     "effect_index": { "type": "integer", "minimum": 0 },
-                    "params": { "type": "object", "description": "Map of parameter name (or numeric ID string) -> target number." }
+                    "params": { "type": "object", "description": "Map of parameter name (or numeric ID string) -> target number." },
+                    "disable_automation": { "type": "boolean", "default": false, "description": "Disable active automation only for the targeted parameters, retaining all lane points." }
                 }
             }
         }),
