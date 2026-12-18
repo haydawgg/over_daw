@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::{DawApp, empty_project, first_selected_clip};
 
 mod mix_version;
+#[cfg(test)]
+mod soundfont_relink_tests;
 
 const AUDIO_EXTENSIONS: &[&str] = &["wav", "flac", "mp3", "ogg"];
 
