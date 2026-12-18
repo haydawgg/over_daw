@@ -329,6 +329,72 @@ impl Project {
         Some(ids)
     }
 
+    /// Keeps only the `keep` tick ranges of an audio clip and drops the rest,
+    /// as Strip Silence does. Each range becomes its own piece (looped clips
+    /// keep their repetitions, takes and warp pins ride along). The clip's
+    /// own fade-in stays on a piece that still starts at the clip start and
+    /// its fade-out on one that still ends at the clip end; new edges rely
+    /// on the engine's de-click ramp. The first piece keeps the clip ID.
+    ///
+    /// Returns the piece IDs in order, or `None` (project unchanged) when the
+    /// track is frozen, the clip is missing, or the ranges are empty,
+    /// unsorted, overlapping or outside the clip.
+    pub fn keep_audio_ranges(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        keep: &[std::ops::Range<u64>],
+    ) -> Option<Vec<u64>> {
+        let tempo = self.tempo_map();
+        let clip = self.audio_clip(track_id, clip_id)?.clone();
+        if self.track(track_id)?.is_frozen() || keep.is_empty() {
+            return None;
+        }
+        let (start, end) = (clip.start_tick, clip.end_tick());
+        let mut previous_end = start;
+        for range in keep {
+            if range.start >= range.end || range.start < previous_end || range.end > end {
+                return None;
+            }
+            previous_end = range.end;
+        }
+        let mut next_id = self.next_id.max(1);
+        let mut allocate = || {
+            let id = next_id;
+            next_id = next_id.saturating_add(1);
+            id
+        };
+        let mut pieces = Vec::new();
+        for (index, range) in keep.iter().enumerate() {
+            let first_id = if index == 0 { clip.id } else { allocate() };
+            let mut slice = Self::audio_slice_pieces(
+                &mut allocate,
+                &clip,
+                range.start,
+                range.end,
+                &tempo,
+                first_id,
+            );
+            if range.start > start
+                && let Some(first) = slice.first_mut()
+            {
+                first.fade_in_ticks = 0;
+            }
+            if range.end < end
+                && let Some(last) = slice.last_mut()
+            {
+                last.fade_out_ticks = 0;
+            }
+            pieces.append(&mut slice);
+        }
+        let ids: Vec<u64> = pieces.iter().map(|piece| piece.id).collect();
+        let track = self.track_mut(track_id)?;
+        let pos = track.audio_clips.iter().position(|c| c.id == clip_id)?;
+        track.audio_clips.splice(pos..pos + 1, pieces);
+        self.next_id = next_id;
+        Some(ids)
+    }
+
     /// Left-trims (or extends) an audio clip so it starts at `next_start`.
     ///
     /// Looped clips trimmed inward are replaced by slice pieces
@@ -482,5 +548,197 @@ impl Project {
             target.source_window_secs = Some(duration);
         }
         Some(clip_id)
+    }
+}
+
+#[cfg(test)]
+mod keep_ranges_tests {
+    use super::*;
+
+    fn take() -> (Project, u64, u64) {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip = project
+            .add_audio_clip(track, "Vocal", "vocal.wav", 960, 4 * 3_840)
+            .unwrap();
+        let audio = project.audio_clip_mut(track, clip).unwrap();
+        audio.fade_in_ticks = 120;
+        audio.fade_out_ticks = 240;
+        audio.offset_secs = 0.25;
+        (project, track, clip)
+    }
+
+    #[test]
+    fn keeps_each_range_at_its_source_position() {
+        let (mut project, track, clip) = take();
+        let tempo = project.tempo_map();
+        let original = project.audio_clip(track, clip).unwrap().clone();
+        let keep = [960..2_000, 4_000..6_400, 9_000..16_320];
+        let ids = project.keep_audio_ranges(track, clip, &keep).unwrap();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(ids[0], clip, "the first piece keeps the clip ID");
+        let pieces: Vec<_> = ids
+            .iter()
+            .map(|&id| project.audio_clip(track, id).unwrap().clone())
+            .collect();
+        for (piece, range) in pieces.iter().zip(&keep) {
+            assert_eq!(
+                (piece.start_tick, piece.end_tick()),
+                (range.start, range.end)
+            );
+            let expected = original.source_secs_at_tick(range.start, &tempo);
+            assert!((piece.offset_secs - expected).abs() < 1e-12);
+        }
+        // Outer fades stay where the clip's edges still are; new edges get none.
+        assert_eq!(
+            (pieces[0].fade_in_ticks, pieces[0].fade_out_ticks),
+            (120, 0)
+        );
+        assert_eq!((pieces[1].fade_in_ticks, pieces[1].fade_out_ticks), (0, 0));
+        assert_eq!(
+            (pieces[2].fade_in_ticks, pieces[2].fade_out_ticks),
+            (0, 240)
+        );
+        assert_eq!(project.tracks[0].audio_clips.len(), 3);
+        assert!(project.next_id > *ids.iter().max().unwrap());
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)] // one kept range is the case under test
+    fn refuses_bad_ranges_without_changing_anything() {
+        let (mut project, track, clip) = take();
+        let before = project.clone();
+        for keep in [
+            vec![],
+            vec![900..2_000],
+            vec![2_000..2_000],
+            vec![3_000..4_000, 3_500..5_000],
+            vec![5_000..6_000, 2_000..3_000],
+            vec![15_000..16_321],
+        ] {
+            assert!(
+                project.keep_audio_ranges(track, clip, &keep).is_none(),
+                "{keep:?}"
+            );
+            assert_eq!(project, before);
+        }
+        let frozen = project.audio_clip(track, clip).cloned();
+        project.track_mut(track).unwrap().frozen = frozen;
+        assert!(
+            project
+                .keep_audio_ranges(track, clip, &[960..2_000])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn looped_clips_keep_their_repetitions() {
+        let (mut project, track, clip) = take();
+        let audio = project.audio_clip_mut(track, clip).unwrap();
+        audio.looped = true;
+        audio.loop_length_ticks = Some(3_840);
+        let ids = project
+            .keep_audio_ranges(track, clip, &[960..2_000, 4_800..16_320])
+            .unwrap();
+        let tail: Vec<_> = ids[1..]
+            .iter()
+            .map(|&id| project.audio_clip(track, id).unwrap())
+            .collect();
+        // The second range starts on a cycle boundary and stays looped.
+        assert!(
+            tail.iter()
+                .any(|piece| piece.looped && piece.start_tick == 4_800)
+        );
+    }
+}
+
+/// A clip that lies wholly inside a range after [`Project::split_range`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangePiece {
+    Midi { track_id: u64, clip_id: u64 },
+    Audio { track_id: u64, clip_id: u64 },
+}
+
+impl Project {
+    /// Cuts every clip on `track_ids` that crosses `start` or `end`, then
+    /// returns the clips lying wholly inside `start..end`. Frozen and unknown
+    /// tracks are skipped. Returns nothing (and changes nothing) for an
+    /// empty range.
+    pub fn split_range(&mut self, track_ids: &[u64], start: u64, end: u64) -> Vec<RangePiece> {
+        let mut pieces = Vec::new();
+        if start >= end {
+            return pieces;
+        }
+        for &track_id in track_ids {
+            if self.track(track_id).is_none_or(Track::is_frozen) {
+                continue;
+            }
+            for cut in [start, end] {
+                // A split replaces the clip list, so find crossings again
+                // after each one (looped audio can split into several pieces).
+                while let Some(id) = self.track(track_id).and_then(|t| {
+                    t.clips
+                        .iter()
+                        .find(|c| c.start_tick < cut && cut < c.start_tick + c.length_ticks)
+                        .map(|c| c.id)
+                }) {
+                    if self.split_midi_clip(track_id, id, cut).is_none() {
+                        break;
+                    }
+                }
+                while let Some(id) = self.track(track_id).and_then(|t| {
+                    t.audio_clips
+                        .iter()
+                        .find(|c| c.start_tick < cut && cut < c.end_tick())
+                        .map(|c| c.id)
+                }) {
+                    if self.split_audio_clip(track_id, id, cut).is_none() {
+                        break;
+                    }
+                }
+            }
+            let Some(track) = self.track(track_id) else {
+                continue;
+            };
+            pieces.extend(
+                track
+                    .clips
+                    .iter()
+                    .filter(|c| c.start_tick >= start && c.start_tick + c.length_ticks <= end)
+                    .map(|c| RangePiece::Midi {
+                        track_id,
+                        clip_id: c.id,
+                    }),
+            );
+            pieces.extend(
+                track
+                    .audio_clips
+                    .iter()
+                    .filter(|c| c.start_tick >= start && c.end_tick() <= end)
+                    .map(|c| RangePiece::Audio {
+                        track_id,
+                        clip_id: c.id,
+                    }),
+            );
+        }
+        pieces
+    }
+
+    /// Removes everything on `track_ids` between `start` and `end`, cutting
+    /// clips that cross the edges so the music outside the range stays put.
+    /// Automation and other tracks are untouched. Returns whether anything
+    /// was removed.
+    pub fn clear_range(&mut self, track_ids: &[u64], start: u64, end: u64) -> bool {
+        let pieces = self.split_range(track_ids, start, end);
+        let mut removed = false;
+        for piece in pieces {
+            removed |= match piece {
+                RangePiece::Midi { track_id, clip_id } => self.delete_clip(track_id, clip_id),
+                RangePiece::Audio { track_id, clip_id } => {
+                    self.delete_audio_clip(track_id, clip_id)
+                }
+            };
+        }
+        removed
     }
 }

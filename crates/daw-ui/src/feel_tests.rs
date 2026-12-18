@@ -2,10 +2,13 @@
 //! the same control, and switching views never moves the transport or slides the
 //! console sideways.
 
+mod browser_drop;
+mod devices_under;
 mod keyboard_focus;
 mod section_move;
 mod submix;
 mod take_compare;
+mod vca_mixer;
 
 use eframe::egui;
 use egui::accesskit::Role;

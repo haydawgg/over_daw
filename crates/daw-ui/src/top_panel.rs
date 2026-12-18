@@ -76,7 +76,16 @@ impl DawApp {
                             self.command_item(ui, id, ui_time);
                         }
                         ui.separator();
-                        for id in [Id::ImportMidi, Id::ImportAudio, Id::ImportYouTube, Id::AudioToMidi, Id::ExportMidi, Id::ExportAudio, Id::ExportStems] {
+                        for id in [
+                            Id::ImportMidi,
+                            Id::ImportAudio,
+                            #[cfg(feature = "youtube")]
+                            Id::ImportYouTube,
+                            Id::AudioToMidi,
+                            Id::ExportMidi,
+                            Id::ExportAudio,
+                            Id::ExportStems,
+                        ] {
                             self.command_item(ui, id, ui_time);
                         }
                         ui.separator();
@@ -126,17 +135,26 @@ impl DawApp {
                         ui.separator();
                         let inspector_open = *self.inspector_open_mut(compact);
                         self.command_toggle(ui, Id::Inspector, inspector_open, ui_time);
-                        self.command_item(ui,Id::Studio,ui_time);
+                        if ui.selectable_label(self.coproducer.panel_open, "Co-Producer MCP").clicked() {
+                            self.coproducer.panel_open = !self.coproducer.panel_open;
+                            ui.close();
+                        }
                         self.command_toggle(ui, Id::Overview, self.transport.show_overview, ui_time);
+                        self.command_toggle(ui, Id::ClockTime, self.transport.show_clock, ui_time);
                         self.command_toggle(ui, Id::SampleBrowser, self.samples.open, ui_time);
                         self.command_toggle(ui, Id::KeyboardPanel, self.layout.show_keyboard_panel, ui_time);
+                        self.command_toggle(ui, Id::DevicesUnderEditor, self.layout.devices_under, ui_time);
                         self.command_toggle(ui, Id::Tips, !self.layout.tips_dismissed, ui_time);
                         self.command_toggle(ui, Id::ReduceMotion, self.layout.reduce_motion, ui_time);
+                        ui.separator();
+                        self.folders_menu(ui);
                         ui.separator();
                         ui.label(theme::micro_heading("Layouts"));
                         for id in [Id::WorkspaceArrange, Id::WorkspaceEdit, Id::WorkspaceMix, Id::WorkspaceFocus] {
                             self.command_item(ui, id, ui_time);
                         }
+                        ui.label(theme::micro_heading("Saved layouts"));
+                        self.saved_layouts_menu(ui);
                     });
                     ui.menu_button("Track", |ui| {
                         ui.set_min_width(220.0);
@@ -148,7 +166,7 @@ impl DawApp {
                             self.command_item(ui, id, ui_time);
                         }
                         ui.separator();
-                        for id in [Id::ReverbReturn, Id::DelayReturn, Id::GroupBus] {
+                        for id in [Id::ReverbReturn, Id::DelayReturn, Id::GroupBus, Id::AddVca] {
                             self.command_item(ui, id, ui_time);
                         }
                         ui.separator();
@@ -166,7 +184,12 @@ impl DawApp {
                             self.command_item(ui, id, ui_time);
                         }
                         ui.separator();
-                        for id in [Id::ReverseAudio, Id::NormalizeAudio, Id::ConsolidateClip] {
+                        for id in [
+                            Id::ReverseAudio,
+                            Id::NormalizeAudio,
+                            Id::StripSilence,
+                            Id::ConsolidateClip,
+                        ] {
                             self.command_item(ui, id, ui_time);
                         }
                         ui.separator();
@@ -214,6 +237,7 @@ impl DawApp {
                     });
                     ui.menu_button("Help", |ui| {
                         ui.set_min_width(220.0);
+                        self.command_item(ui, Id::Guide, ui_time);
                         self.command_item(ui, Id::FindCommand, ui_time);
                         self.command_item(ui, Id::Shortcuts, ui_time);
                         self.command_item(ui, Id::Reliability, ui_time);
@@ -370,9 +394,21 @@ impl DawApp {
                     // follow the window only, so the view switch never shifts when the
                     // project name changes length.
                     let quick_export = width >= 620.0;
+                    let quick_ai = width >= 1080.0;
+                    let full_ai = width >= 1760.0;
                     let actions_w = if !quick_learn { 116. } else if !quick_export { 182. } else if narrow { 255. } else { 300. };
-                    let icons_w = if show_panel_icons { 116. } else { 0. };
-                    let search_w = if row.width() >= 1400.0 {
+                    // The sample browser is the main way to bring sounds in, so it
+                    // carries a word, not just an icon, whenever the row has room.
+                    let label_browser = row.width() >= 1400.0;
+                    let actions_w = actions_w + if full_ai { 120. } else if quick_ai { 54. } else { 0. };
+                    let icons_w = match (show_panel_icons, label_browser) {
+                        (false, _) => 0.,
+                        (true, false) => 116.,
+                        (true, true) => 176.,
+                    };
+                    // Expand search only when both sides still leave the view switch centered.
+                    let search_room = (row.width() - view_w) * 0.5 - actions_w - icons_w - 24.;
+                    let search_w = if search_room >= 220.0 {
                         220.0
                     } else if row.width() >= 1120.0 {
                         24.0
@@ -441,6 +477,26 @@ impl DawApp {
                         {
                             self.run_command(Id::MidiLearn, &ctx, ui_time);
                         }
+                        if quick_ai && ui
+                            .add(
+                                Button::new(if full_ai { "Co-Producer" } else { "AI" })
+                                    .pill()
+                                    .leading_dot(if !self.coproducer.enabled {
+                                        theme::palette::TEXT_FAINT
+                                    } else if self.coproducer.read_only {
+                                        role::SOLO
+                                    } else if self.coproducer.is_running() {
+                                        role::ONLINE
+                                    } else {
+                                        role::DANGER
+                                    })
+                                    .toggled(self.coproducer.panel_open, role::ACCENT, OnStyle::Tint)
+                                    .tooltip("Live Co-Producer MCP server settings, stdio bridge config, and activity"),
+                            )
+                            .clicked()
+                        {
+                            self.coproducer.panel_open = !self.coproducer.panel_open;
+                        }
                         if quick_export && ui
                             .add(
                                 Button::new("Export")
@@ -470,7 +526,11 @@ impl DawApp {
                             }
                             if ui
                                 .add(
-                                    Button::icon(Icon::Music)
+                                    if label_browser {
+                                        Button::new("Browser").with_icon(Icon::Music)
+                                    } else {
+                                        Button::icon(Icon::Music)
+                                    }
                                         .kind(Kind::Ghost)
                                         .toggled(self.samples.open, role::ACCENT, OnStyle::Tint)
                                         .accessible_label("Sample Browser")
@@ -519,19 +579,6 @@ impl DawApp {
                 let pre_roll_before = self.recording.pre_roll_bars;
                 let punch_locked = self.recording.timing_locked();
                 let count_in_flash = self.count_in_flash(ui_time);
-                let (toast_message, toast_allow_undo) = self.toast_state();
-                let toast_idle_context = {
-                    let selected_name = self
-                        .selected_track_id
-                        .and_then(|tid| self.project.track(tid))
-                        .map(|track| track.name.clone());
-                    match selected_name {
-                        Some(name) => {
-                            format!("{name} · {} tracks", self.project.tracks.len())
-                        }
-                        None => format!("{} tracks", self.project.tracks.len()),
-                    }
-                };
                 let active_track = self.active_track_id();
                 let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
                 // The song overview never renders in the Mixer view.
@@ -624,12 +671,6 @@ impl DawApp {
                         clipped: &mut self.meters.master_clipped,
                         loudness_short_term: self.mixer.loudness_short_term(),
                         loudness_integrated: self.mixer.loudness_integrated(),
-                    },
-                    transport::TransportToastUi {
-                        message: toast_message,
-                        idle_context: toast_idle_context,
-                        allow_undo: toast_allow_undo,
-                        can_undo: self.undo.history.can_undo(),
                     },
                     cmd_tx,
                 );
@@ -827,7 +868,7 @@ mod tests {
 
     #[test]
     fn header_has_one_centered_view_switcher_that_never_overlaps() {
-        for width in [1280.0, 1340.0, 1600.0, 1920.0] {
+        for width in [1104.0, 1280.0, 1340.0, 1424.0, 1600.0, 1784.0, 1920.0] {
             let header = Header::new(width);
             let mut views: Vec<_> = header
                 .nodes
@@ -858,6 +899,20 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn coproducer_is_reachable_in_the_view_menu_and_toolbar() {
+        let mut compact = Header::new(960.);
+        compact.click("View");
+        compact.click("Co-Producer MCP");
+        assert!(compact.app.coproducer.panel_open);
+        for (width, label) in [(1280., "AI"), (1920., "Co-Producer")] {
+            let mut header = Header::new(width);
+            header.click(label);
+            assert!(header.app.coproducer.panel_open);
+            assert!(!header.app.coproducer.enabled);
         }
     }
 

@@ -49,7 +49,7 @@ impl TimelineView {
                     && !daw_core::Track::solo_audible(&project.tracks[track_idx], &project.tracks));
 
             let (lane_rect, lane_resp) = ui.allocate_exact_size(
-                egui::vec2(canvas_width, lane_height),
+                egui::vec2(canvas_width, self.track_height(&project.tracks[track_idx])),
                 egui::Sense::click_and_drag(),
             );
             let lane_label = format!("{} lane", project.tracks[track_idx].name);
@@ -123,6 +123,24 @@ impl TimelineView {
                 *selected_clip = Some(pill_clip);
                 self.selection = vec![(pill_track, pill_clip)];
                 self.take_menu = Some((pill_track, pill_clip));
+            } else if self.edit_mode == EditMode::Range
+                && lane_resp.drag_started()
+                && let Some(pos) = ui
+                    .input(|i| i.pointer.press_origin())
+                    .or_else(|| lane_resp.interact_pointer_pos())
+            {
+                // Range tool: any drag on a lane selects time, over clips too.
+                *editor_focus = EditorFocus::Timeline;
+                ui.ctx().memory_mut(|m| m.stop_text_input());
+                *selected_track_id = Some(track_id);
+                *selected_clip = None;
+                let tick = meter.snap(pointer_tick(pos, lane_rect, px_per_tick), self.snap);
+                self.begin_range(track_id, tick);
+            } else if self.edit_mode == EditMode::Range && lane_resp.clicked() {
+                // A click drops the range and selects the track.
+                *editor_focus = EditorFocus::Timeline;
+                *selected_track_id = Some(track_id);
+                self.clear_range_selection();
             } else if lane_resp.drag_started()
                 && let Some(pos) = ui
                     .input(|i| i.pointer.press_origin())
@@ -292,7 +310,20 @@ impl TimelineView {
                 let hit =
                     find_any_clip_hit(&project.tracks[track_idx], lane_rect, px_per_tick, pos)
                         .map(|(hit, _, _)| (track_id, hit));
+                // Alt-click splits the clip under the mouse at the snapped
+                // position (Alt-drag stays slip, Alt+arrows stay nudge).
+                let split_at = ui
+                    .input(|i| i.modifiers.alt && !i.modifiers.command && !i.modifiers.shift)
+                    .then(|| meter.snap(pointer_tick(pos, lane_rect, px_per_tick), self.snap));
                 match hit {
+                    Some(entry) if split_at.is_some() => {
+                        self.selection = vec![entry];
+                        *selected_track_id = Some(track_id);
+                        *selected_clip = Some(entry.1);
+                        if let Some(tick) = split_at {
+                            actions.push(ClipAction::SplitAt(tick));
+                        }
+                    }
                     Some(entry) if additive => {
                         if let Some(index) = self.selection.iter().position(|e| *e == entry) {
                             self.selection.remove(index);
@@ -778,6 +809,20 @@ impl TimelineView {
                         );
                     }
                 }
+                if let Some(preview) = self
+                    .strip_preview
+                    .as_ref()
+                    .filter(|p| p.track_id == track_id && p.clip_id == ac.id)
+                {
+                    paint_strip_preview(
+                        &lp,
+                        cr,
+                        header_h,
+                        lane_rect,
+                        px_per_tick,
+                        &preview.removed,
+                    );
+                }
                 if ac.looped {
                     paint_loop_dividers(&lp, cr, ac.length_ticks, ac.loop_cycle_ticks());
                 }
@@ -1173,6 +1218,8 @@ impl TimelineView {
         }
 
         self.handle_lane_drag(ui, frame, grid, tempo, audio_cache, &lane_rects);
+        self.update_range_drag(ui, frame.project, &lane_rects, px_per_tick, frame.out);
+        self.paint_range(ui, &lane_rects, px_per_tick);
         let project = &*frame.project;
         // Loop boundaries across all lanes: dashed amber edges only. The
         // ruler carries the filled band; a wash over the lanes tinted every
@@ -1216,6 +1263,36 @@ impl TimelineView {
                     ],
                     egui::Stroke::new(1.8, theme::role::PLAYHEAD_LINE),
                 );
+            }
+        }
+    }
+}
+
+/// Shades the stretches Strip Silence would remove and marks where each
+/// kept part begins and ends, so the edit reads before it is applied.
+fn paint_strip_preview(
+    lp: &egui::Painter,
+    cr: egui::Rect,
+    header_h: f32,
+    lane_rect: egui::Rect,
+    px_per_tick: f32,
+    removed: &[std::ops::Range<u64>],
+) {
+    // Leave the clip's name strip readable.
+    let body = egui::Rect::from_x_y_ranges(cr.x_range(), (cr.top() + header_h)..=cr.bottom());
+    let edge = egui::Stroke::new(1.5, theme::role::ACCENT);
+    for range in removed {
+        let left = lane_rect.left() + range.start as f32 * px_per_tick;
+        let right = lane_rect.left() + range.end as f32 * px_per_tick;
+        let gap = egui::Rect::from_x_y_ranges(left..=right.max(left + 1.0), body.y_range())
+            .intersect(body);
+        if !gap.is_positive() {
+            continue;
+        }
+        lp.rect_filled(gap, 0.0, theme::alpha(theme::palette::SHADOW, 190));
+        for x in [left, right] {
+            if x > cr.left() + 0.5 && x < cr.right() - 0.5 {
+                lp.vline(x, body.y_range(), edge);
             }
         }
     }

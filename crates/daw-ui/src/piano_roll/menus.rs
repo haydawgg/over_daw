@@ -282,6 +282,7 @@ impl PianoRollView {
             ui.add(egui::Slider::new(&mut self.groove_strength, 0.0..=1.0).text("Groove"))
                 .on_hover_text("Overrides swing for 1/16 quantization when above zero");
         }
+        self.saved_grooves_menu(ui, out);
         // Swing amount for Quantize on straight 1/8 and 1/16 grids.
         if !self.swing.is_finite() {
             self.swing = 0.0;
@@ -393,5 +394,75 @@ impl PianoRollView {
                 ui.close();
             }
         }
+    }
+}
+
+impl PianoRollView {
+    /// A fresh editor with the grooves saved on this computer.
+    pub(crate) fn with_saved_grooves(
+        saved_grooves: std::collections::BTreeMap<String, Vec<i64>>,
+    ) -> Self {
+        Self {
+            saved_grooves,
+            ..Self::default()
+        }
+    }
+
+    /// Save the captured groove under a name, or load a saved one, in any
+    /// project on this computer.
+    fn saved_grooves_menu(&mut self, ui: &mut egui::Ui, out: &mut PianoRollOutput) {
+        let name = self.groove_name.trim().to_owned();
+        let can_save = !self.groove.is_empty();
+        if !can_save && self.saved_grooves.is_empty() {
+            return;
+        }
+        ui.menu_button("Saved grooves", |ui| {
+            ui.set_min_width(220.0);
+            ui.add_enabled_ui(can_save, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.groove_name)
+                            .char_limit(48)
+                            .desired_width(130.0)
+                            .hint_text("Groove name"),
+                    );
+                    if ui
+                        .add_enabled(!name.is_empty(), egui::Button::new("Save"))
+                        .on_hover_text("Keep this groove on this computer for any project")
+                        .clicked()
+                    {
+                        self.saved_grooves.insert(name.clone(), self.groove.clone());
+                        self.groove_name.clear();
+                        out.status = Some(format!("Saved groove “{name}”"));
+                    }
+                });
+            })
+            .response
+            .on_disabled_hover_text("Capture a groove first");
+            let mut load = None;
+            let mut remove = None;
+            for key in self.saved_grooves.keys() {
+                ui.horizontal(|ui| {
+                    if ui.button(key).on_hover_text("Use this groove").clicked() {
+                        load = Some(key.clone());
+                    }
+                    if ui.small_button("Remove").clicked() {
+                        remove = Some(key.clone());
+                    }
+                });
+            }
+            if let Some(key) = remove {
+                self.saved_grooves.remove(&key);
+            }
+            if let Some(groove) = load.and_then(|key| self.saved_grooves.get(&key).cloned()) {
+                self.groove = groove
+                    .into_iter()
+                    .take(256)
+                    .map(|v| v.clamp(-120, 120))
+                    .collect();
+                self.groove_strength = 1.;
+                ui.close();
+            }
+        });
     }
 }

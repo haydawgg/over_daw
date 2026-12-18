@@ -434,8 +434,8 @@ impl PaletteEntry {
             NextMarker => "No later marker",
             PreviousMarker => "No earlier marker",
             ExtractGuitar if !cfg!(feature = "onnx") => "Requires an ONNX build",
-            SplitIntoStems | ExtractGuitar | SliceToDrumRack | ConsolidateClip | TranscribeClip
-            | TranscribeDrums | SliceSampler => {
+            SplitIntoStems | ExtractGuitar | SliceToDrumRack | ConsolidateClip | StripSilence
+            | TranscribeClip | TranscribeDrums | SliceSampler => {
                 if app.is_recording() || app.recording.is_finalizing() {
                     "Finish recording first"
                 } else if app.audio_to_midi.is_running() || app.clip_process.is_some() {
@@ -453,7 +453,7 @@ impl PaletteEntry {
             }
             DrumTrack | NewPattern | ConvertPattern if app.is_recording() => "Stop recording first",
             _ if app.undo.gesture_in_progress => "Finish the current edit",
-            DrumTrack | AddTrack | NewPattern | GroupBus => "Track limit reached",
+            DrumTrack | AddTrack | NewPattern | GroupBus | AddVca => "Track limit reached",
             ConvertPattern => "Select a step pattern",
             DuplicateTrack => "Check track limits",
             CreateClip | VolumeAutomation => "Select an unfrozen track",

@@ -1876,6 +1876,7 @@ fn clip_tracks_context_menu_targets_right_clicked_audio() {
         Id::TranscribeClip,
         Id::TranscribeDrums,
         Id::SliceToDrumRack,
+        Id::StripSilence,
         Id::ConsolidateClip,
     ] {
         assert!(
@@ -2664,4 +2665,280 @@ fn punch_ruler_preview_cancel_resize_and_undo_leave_loop_and_playhead_alone() {
         app.project.transport.punch_region,
         crate::punch::both(ppq, 5 * ppq)
     );
+}
+
+#[test]
+fn alt_click_splits_the_clip_at_the_mouse() {
+    let ctx = egui::Context::default();
+    let mut view = TimelineView::default();
+    let mut project = crate::empty_project();
+    let t1 = project.tracks[0].id;
+    let clip = project.add_clip(t1, "A", 0, 1_920).unwrap();
+    let mut selected_track = Some(t1);
+    let mut selected_clip = None;
+    let mut focus = EditorFocus::Timeline;
+    let mut frame = |view: &mut TimelineView, project: &mut Project, events| {
+        run_timeline_frame(
+            &ctx,
+            view,
+            project,
+            &mut selected_track,
+            &mut selected_clip,
+            &mut focus,
+            events,
+        )
+        .0
+    };
+    frame(&mut view, &mut project, vec![]);
+    let lane = view.last_lane_rects[0].1;
+    // Halfway through the two-beat clip, below its name strip.
+    let at = egui::pos2(
+        lane.left() + 960.0 * view.pixels_per_beat / f32::from(daw_core::PPQ as u16),
+        lane.center().y + 8.0,
+    );
+    let button = |pressed| egui::Event::PointerButton {
+        pos: at,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::ALT,
+    };
+    frame(&mut view, &mut project, vec![egui::Event::PointerMoved(at)]);
+    let out = frame(
+        &mut view,
+        &mut project,
+        vec![
+            egui::Event::ModifiersChanged(egui::Modifiers::ALT),
+            button(true),
+            button(false),
+        ],
+    );
+    let mut spans: Vec<_> = project.tracks[0]
+        .clips
+        .iter()
+        .map(|c| (c.start_tick, c.length_ticks))
+        .collect();
+    spans.sort_unstable();
+    assert_eq!(spans, vec![(0, 960), (960, 960)], "{:?}", out.status);
+    assert!(out.discrete_edited || out.sequence_dirty);
+    assert!(
+        project.clip(t1, clip).is_some(),
+        "the left piece keeps its id"
+    );
+}
+
+#[test]
+fn dragging_a_header_edge_resizes_only_that_track_and_lanes_follow() {
+    let ctx = egui::Context::default();
+    let mut view = TimelineView::default();
+    let mut project = crate::empty_project();
+    let t1 = project.tracks[0].id;
+    let t2 = project.add_track("Bass").unwrap();
+    let mut selected_track = Some(t1);
+    let mut selected_clip = None;
+    let mut focus = EditorFocus::Timeline;
+    let mut frame = |view: &mut TimelineView, project: &mut Project, events| {
+        run_timeline_frame(
+            &ctx,
+            view,
+            project,
+            &mut selected_track,
+            &mut selected_clip,
+            &mut focus,
+            events,
+        )
+        .0
+    };
+    frame(&mut view, &mut project, vec![]);
+    let default_h = view.row_height();
+    let header = view.last_track_header_rects[0].1;
+    let edge = egui::pos2(header.center().x, header.bottom() - 2.0);
+    let below = edge + egui::vec2(0.0, 30.0);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(
+        &mut view,
+        &mut project,
+        vec![egui::Event::PointerMoved(edge)],
+    );
+    frame(&mut view, &mut project, vec![button(edge, true)]);
+    frame(
+        &mut view,
+        &mut project,
+        vec![egui::Event::PointerMoved(edge + egui::vec2(0.0, 12.0))],
+    );
+    let out = frame(
+        &mut view,
+        &mut project,
+        vec![egui::Event::PointerMoved(below)],
+    );
+    assert!(out.gesture_active, "a resize in progress is one gesture");
+    let out = frame(&mut view, &mut project, vec![button(below, false)]);
+    assert!(out.discrete_edited, "release commits one undo step");
+    assert_eq!(
+        project.track(t1).unwrap().lane_height,
+        Some(default_h + 30.0)
+    );
+    assert_eq!(project.track(t2).unwrap().lane_height, None);
+
+    frame(&mut view, &mut project, vec![]);
+    for ((header_track, header), (lane_track, lane)) in view
+        .last_track_header_rects
+        .iter()
+        .zip(&view.last_lane_rects)
+    {
+        assert_eq!(header_track, lane_track);
+        assert!((header.top() - lane.top()).abs() < 0.5);
+        assert!((header.height() - lane.height()).abs() < 0.5);
+    }
+    assert!((view.last_lane_rects[0].1.height() - (default_h + 30.0)).abs() < 0.5);
+
+    // Double-clicking the edge returns the track to the default size.
+    let header = view.last_track_header_rects[0].1;
+    let edge = egui::pos2(header.center().x, header.bottom() - 2.0);
+    frame(
+        &mut view,
+        &mut project,
+        vec![egui::Event::PointerMoved(edge)],
+    );
+    frame(
+        &mut view,
+        &mut project,
+        vec![button(edge, true), button(edge, false)],
+    );
+    let out = frame(
+        &mut view,
+        &mut project,
+        vec![button(edge, true), button(edge, false)],
+    );
+    assert!(out.discrete_edited);
+    assert_eq!(project.track(t1).unwrap().lane_height, None);
+}
+
+#[test]
+fn range_tool_clears_a_span_across_two_tracks_in_one_edit() {
+    let ctx = egui::Context::default();
+    let mut view = TimelineView::default();
+    let mut project = crate::empty_project();
+    let t1 = project.tracks[0].id;
+    let t2 = project.add_track("Bass").unwrap();
+    let t3 = project.add_track("Keys").unwrap();
+    let beat = u64::from(daw_core::PPQ);
+    for track in [t1, t2, t3] {
+        project.add_clip(track, "A", 0, beat * 8).unwrap();
+    }
+    view.set_edit_mode(EditMode::Range);
+    let mut selected_track = Some(t1);
+    let mut selected_clip = None;
+    let mut focus = EditorFocus::Timeline;
+    let mut frame = |view: &mut TimelineView, project: &mut Project, events| {
+        run_timeline_frame(
+            &ctx,
+            view,
+            project,
+            &mut selected_track,
+            &mut selected_clip,
+            &mut focus,
+            events,
+        )
+        .0
+    };
+    frame(&mut view, &mut project, vec![]);
+    let lanes = view.last_lane_rects.clone();
+    let x = |tick: u64| lanes[0].1.left() + tick as f32 * view.pixels_per_beat / beat as f32;
+    let from = egui::pos2(x(beat * 2), lanes[0].1.center().y + 8.0);
+    let to = egui::pos2(x(beat * 6), lanes[1].1.center().y + 8.0);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for events in [
+        vec![egui::Event::PointerMoved(from)],
+        vec![button(from, true)],
+        vec![egui::Event::PointerMoved(from + egui::vec2(10.0, 0.0))],
+        vec![egui::Event::PointerMoved(to)],
+        vec![button(to, false)],
+    ] {
+        frame(&mut view, &mut project, events);
+    }
+    assert_eq!(
+        view.active_range(),
+        Some(&TimeRange {
+            start: beat * 2,
+            end: beat * 6,
+            tracks: vec![t1, t2],
+        }),
+        "the drag spans the two lanes it crossed, snapped to beats"
+    );
+    // Dragging over clips selected time, not clips: nothing moved.
+    assert_eq!(project.track(t1).unwrap().clips[0].start_tick, 0);
+
+    let out = frame(
+        &mut view,
+        &mut project,
+        vec![egui::Event::Key {
+            key: egui::Key::Delete,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(
+        out.discrete_edited && out.sequence_dirty,
+        "{:?}",
+        out.status
+    );
+    let spans = |project: &Project, track| {
+        let mut spans: Vec<_> = project
+            .track(track)
+            .unwrap()
+            .clips
+            .iter()
+            .map(|c| (c.start_tick, c.start_tick + c.length_ticks))
+            .collect();
+        spans.sort_unstable();
+        spans
+    };
+    for track in [t1, t2] {
+        assert_eq!(
+            spans(&project, track),
+            vec![(0, beat * 2), (beat * 6, beat * 8)]
+        );
+    }
+    assert_eq!(
+        spans(&project, t3),
+        vec![(0, beat * 8)],
+        "tracks outside the range stay"
+    );
+}
+
+#[test]
+fn range_copy_keeps_the_gap_before_the_first_clip() {
+    let mut project = crate::empty_project();
+    let t1 = project.tracks[0].id;
+    let t2 = project.add_track("Bass").unwrap();
+    let beat = u64::from(daw_core::PPQ);
+    project.add_clip(t2, "B", beat * 3, beat * 2).unwrap();
+    let range = TimeRange {
+        start: beat * 2,
+        end: beat * 6,
+        tracks: vec![t1, t2],
+    };
+    let Some(ClipboardItem::Clips(clips)) = range::range_clipboard(&project, &range) else {
+        panic!("the range holds a clip");
+    };
+    assert_eq!(clips.len(), 1);
+    assert_eq!(
+        clips[0].track_offset, 1,
+        "offset from the range's top track"
+    );
+    assert_eq!(clips[0].start_offset, beat, "offset from the range start");
+    // Copying never changes the project.
+    assert_eq!(project.track(t2).unwrap().clips[0].start_tick, beat * 3);
 }

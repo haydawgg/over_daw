@@ -569,6 +569,12 @@ pub enum Command {
         /// Boxed send table; retired through [`Garbage::Sends`].
         sends: Box<TrackSendTable>,
     },
+    /// Assigns a track to a VCA fader (`None` = no VCA). The engine
+    /// multiplies the track's fader gain by the VCA's gain.
+    SetTrackVca {
+        track_id: u64,
+        vca: Option<u64>,
+    },
     /// Remove a track DSP channel strip from the engine mixer.
     RemoveTrack {
         track_id: u64,

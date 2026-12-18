@@ -56,6 +56,19 @@ pub(crate) struct DeviceChainState {
     gr_history: HashMap<u64, std::collections::VecDeque<f32>>,
     /// Last GR sample time (UI seconds) per instance, throttling to ~30 Hz.
     gr_last_sample: HashMap<u64, f64>,
+    /// Where the Devices strip under the clip editor drew last frame
+    /// (`None` while it is hidden).
+    pub(crate) strip_rect: Option<egui::Rect>,
+    /// Shift+Tab moved the keyboard to the strip: focus its heading next
+    /// frame so Tab continues into the device cards.
+    pub(crate) strip_focus_request: bool,
+    /// Shift+Tab moved the keyboard back to the clip editor. egui still
+    /// applies its own Tab traversal at the end of that frame, so the strip
+    /// drops whatever widget it focused on the next frame.
+    pub(crate) strip_clear_focus: bool,
+    /// The egui widget focus seen last frame, so the strip only reacts when
+    /// Tab moves focus between the clip editor and the device cards.
+    pub(crate) strip_last_focused: Option<egui::Id>,
 }
 
 /// `(blob identity, blob_len, peaks)`. Identity is the `Arc` allocation
@@ -425,7 +438,17 @@ impl DawApp {
     /// Returns `(gesture_active, discrete_edited)` for the frame undo
     /// framework, like the other editors: slider drags report gesture
     /// (one undo step on release), clicks/toggles report discrete.
+    /// The selected track's device chain (in the Devices tab or the strip
+    /// under the clip editor). Plug-ins dragged from the browser drop onto
+    /// the whole chain. Returns `(gesture, discrete)` for the frame's undo.
     pub(super) fn draw_device_chain(&mut self, ui: &mut egui::Ui, ui_time: f64) -> (bool, bool) {
+        let zone = ui.available_rect_before_wrap();
+        let edits = self.draw_device_chain_cards(ui, ui_time);
+        self.accept_plugin_drop(ui, zone, ui_time);
+        edits
+    }
+
+    fn draw_device_chain_cards(&mut self, ui: &mut egui::Ui, ui_time: f64) -> (bool, bool) {
         // UX 3.4: the master bus viewed as a device chain (reached from the
         // mixer master's "Open Master in Device Chain" menu item). The
         // generic device_card faces already work on MASTER_BUS_ID.

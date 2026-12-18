@@ -14,6 +14,10 @@ impl Project {
         let Some(source) = self.track(track_id) else {
             return false;
         };
+        // A VCA carries no audio, so it has no output to route.
+        if source.is_vca() {
+            return false;
+        }
         if let Some(target_id) = group_id {
             let Some(target) = self.track(target_id) else {
                 return false;
@@ -51,7 +55,7 @@ impl Project {
         if pair.is_some_and(|pair| usize::from(pair) >= MAX_OUTPUT_PAIRS) {
             return false;
         }
-        let Some(track) = self.track_mut(track_id) else {
+        let Some(track) = self.track_mut(track_id).filter(|t| !t.is_vca()) else {
             return false;
         };
         // `None` explicitly returns the track to Master, so a previous bus
@@ -68,7 +72,7 @@ impl Project {
     /// cycle: groups for instruments, groups and returns for buses.
     #[must_use]
     pub fn output_bus_targets(&self, track_id: u64) -> Vec<u64> {
-        let Some(source) = self.track(track_id) else {
+        let Some(source) = self.track(track_id).filter(|t| !t.is_vca()) else {
             return Vec::new();
         };
         self.tracks
@@ -110,7 +114,7 @@ impl Project {
                     }
                 }
                 // Automated sends may have no static entry (the fader sits
-                // at zero, which removes `TrackSend`).
+                // at zero on a post-fader send).
                 for lane in &track.send_automation {
                     if lane.lane.enabled
                         && !track
@@ -139,6 +143,9 @@ impl Project {
     /// Return ids `track_id` may send to without closing a routing cycle.
     #[must_use]
     pub fn send_targets(&self, track_id: u64) -> Vec<u64> {
+        if self.track(track_id).is_some_and(Track::is_vca) {
+            return Vec::new();
+        }
         self.tracks
             .iter()
             .filter(|target| target.is_return() && target.id != track_id)
@@ -154,39 +161,45 @@ impl Project {
         };
         let Some(send) = track
             .sends
-            .iter_mut()
+            .iter()
             .find(|send| send.return_id == return_id)
+            .copied()
         else {
             return false;
         };
         if send.pre_fader == pre_fader {
             return false;
         }
-        send.pre_fader = pre_fader;
+        track.set_send_with_tap(TrackSend { pre_fader, ..send });
         true
     }
 
-    /// Sets `track_id`'s send to `return_id` (removing it at 0). `false` if either id is
-    /// invalid, the target is not a return track, or the send would close a
-    /// routing cycle (`Return -> Group -> Return`).
+    /// Adjusts a send's level without changing its tap. Rejects unknown or
+    /// incompatible tracks and audible routes that would close a cycle.
     pub fn set_send_level(&mut self, track_id: u64, return_id: u64, level: f32) -> bool {
-        if track_id == return_id || !self.track(return_id).is_some_and(Track::is_return) {
-            return false;
-        }
-        let level = if level.is_finite() {
-            level.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        // A zero level removes the send and carries no signal, so it may
-        // always be applied (even while unwinding an existing cycle).
-        if level > 0.0 && self.routing_reaches(return_id, track_id) {
-            return false;
-        }
-        let Some(track) = self.track_mut(track_id).filter(|t| !t.is_return()) else {
+        let Some(track) = self.checked_send_track(track_id, return_id, level) else {
             return false;
         };
         track.set_send(return_id, level);
         true
+    }
+
+    /// Level changes and snapshot recall must respect the same bus graph.
+    pub(super) fn checked_send_track(
+        &mut self,
+        track_id: u64,
+        return_id: u64,
+        level: f32,
+    ) -> Option<&mut Track> {
+        if track_id == return_id || !self.track(return_id).is_some_and(Track::is_return) {
+            return None;
+        }
+        // The setter maps non-finite levels to silence. A zero fallback
+        // adds no audible edge; any active lane already supplies its own.
+        if level.is_finite() && level > 0.0 && self.routing_reaches(return_id, track_id) {
+            return None;
+        }
+        self.track_mut(track_id)
+            .filter(|track| !track.is_return() && !track.is_vca())
     }
 }

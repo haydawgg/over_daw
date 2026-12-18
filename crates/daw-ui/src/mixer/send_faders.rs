@@ -311,29 +311,7 @@ impl MixerView {
 }
 
 fn apply_send(track: &mut Track, send: TrackSend, out: &mut MixerOutput) {
-    // Ordinary post-fader sends disappear at zero. A zero Pre send is an
-    // intentional, serializable tap choice: prepare a headphone mix before
-    // bringing it up, and don't flip it back to Post when crossing silence.
-    if send.pre_fader {
-        if let Some(existing) = track
-            .sends
-            .iter_mut()
-            .find(|s| s.return_id == send.return_id)
-        {
-            *existing = send;
-        } else if track.sends.len() < daw_core::MAX_RETURNS {
-            track.sends.push(send);
-        }
-    } else {
-        track.set_send(send.return_id, send.level);
-        if let Some(existing) = track
-            .sends
-            .iter_mut()
-            .find(|s| s.return_id == send.return_id)
-        {
-            existing.pre_fader = false;
-        }
-    }
+    track.set_send_with_tap(send);
     let (kind, output_bus, hardware_output, sends) = track.routing();
     out.commands.push(Command::SetTrackRouting {
         track_id: track.id,
@@ -466,6 +444,9 @@ mod tests {
         assert!(!panel.labels.iter().any(|(s, _)| s == "Sends on Faders"));
         let a = panel.project.add_return_track("Cue").unwrap();
         let b = panel.project.add_return_track("Cue").unwrap();
+        // New tracks are numbered, but a rename can still repeat a name;
+        // the picker must tell them apart by position.
+        panel.project.track_mut(b).unwrap().name = "Cue".to_owned();
         let before = panel.project.clone();
         for (label, id) in [("1 · Cue", a), ("2 · Cue", b)] {
             panel.click("Sends on Faders");

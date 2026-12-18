@@ -20,14 +20,16 @@ pub mod fx;
 pub mod graph;
 pub mod host;
 pub mod loudness;
+#[cfg(lv2_host)]
+mod lv2_host;
 pub mod metronome;
 pub mod midi_in;
 pub mod midi_out;
 pub mod note_fx;
 pub mod plugin_isolation;
-pub mod routing_plan;
 pub mod sample_refs;
 pub mod sequencer;
+pub mod silence;
 pub mod synth;
 mod tempo_clip;
 
@@ -65,5 +67,6 @@ pub use midi_in::{
 };
 pub use midi_out::{MidiOutputError, MidiOutputHost, list_midi_output_ports};
 pub use sequencer::{AudioRenderContext, NoteSink, Sequencer};
+pub use silence::{SilenceMap, SilenceSettings};
 pub use synth::{MAX_VOICES, NoteSource, Synth};
 pub use tempo_clip::{TempoClipRender, direct_rate as tempo_clip_direct_rate};

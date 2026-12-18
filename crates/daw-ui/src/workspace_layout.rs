@@ -101,7 +101,7 @@ impl DawApp {
 impl DawApp {
     pub(crate) fn current_settings(&self) -> app_settings::AppSettings {
         app_settings::AppSettings {
-            studio: self.studio.library.clone(),
+            studio: self.saved_library(),
             shortcuts: self.shortcuts.preferences.clone(),
             metronome_enabled: self.metronome.enabled,
             metronome_gain: self.metronome.gain,
@@ -130,7 +130,14 @@ impl DawApp {
             sample_folders: self.samples.folders.clone(),
             sample_browser_open: self.samples.open,
             favorite_samples: self.samples.favorites.clone(),
+            coproducer_enabled: self.coproducer.enabled,
+            coproducer_follow_ai: self.coproducer.follow_ai,
+            coproducer_read_only: self.coproducer.read_only,
             reduce_motion: self.layout.reduce_motion,
+            devices_under_editor: self.layout.devices_under,
+            devices_under_height: self.layout.devices_under_height,
+            favorite_plugins: self.samples.favorite_plugins.clone(),
+            recent_plugins: self.samples.recent_plugins.clone(),
             show_start_screen: self.layout.start_at_launch,
         }
     }

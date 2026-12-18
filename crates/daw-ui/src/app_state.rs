@@ -174,6 +174,8 @@ pub(crate) struct Layout {
     pub(crate) window_title: String,
     /// Keyboard Shortcuts window (F1).
     pub(crate) show_shortcuts: bool,
+    /// Help ▸ Quick Guide window.
+    pub(crate) show_guide: bool,
     pub(crate) show_audio_settings: bool,
     pub(crate) show_synth_panel: bool,
     /// Inspector in the Mixer view, kept apart so the strips get the width by
@@ -187,6 +189,11 @@ pub(crate) struct Layout {
     pub(crate) show_start: bool,
     /// Open the start screen at launch (persisted in app settings).
     pub(crate) start_at_launch: bool,
+    /// The selected track's devices show as a strip under the clip editor
+    /// (View > Devices Under Clip Editor, persisted in app settings).
+    pub(crate) devices_under: bool,
+    /// Height of that strip in points (persisted in app settings).
+    pub(crate) devices_under_height: f32,
 }
 
 /// Transport meter and keyboard-flash state decayed each frame.

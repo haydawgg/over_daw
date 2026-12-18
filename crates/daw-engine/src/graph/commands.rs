@@ -160,6 +160,9 @@ impl AudioEngine {
                         .set_routing(track_id, kind, output_bus, hardware_output, *sends);
                     self.retire_garbage(Garbage::Sends(sends));
                 }
+                Command::SetTrackVca { track_id, vca } => {
+                    self.mixer.set_vca(track_id, vca);
+                }
                 Command::RemoveTrack { track_id } => {
                     if let Some(slot_idx) = self
                         .mixer

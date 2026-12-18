@@ -62,6 +62,8 @@ ai-studio/
 /CODEX_REVIEW.md
 /audit/
 /.opencode/
+# Per-PR screenshots, recordings and audio belong on the PR itself.
+/docs/ux-prs/
 
 # --- Local tool state ---
 .claude/settings.local.json

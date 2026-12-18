@@ -41,7 +41,8 @@ Intel version on an Apple Silicon Mac.
 
 - **Linux:** ALSA and JACK. JACK is loaded at runtime, so the app still
   starts where JACK is not installed. PipeWire works through its ALSA and
-  JACK layers.
+  JACK layers. LV2 plug-ins are hosted through lilv: the `.deb` depends on
+  `liblilv-0-0` and the AppImage bundles it. Building needs `liblilv-dev`.
 - **macOS:** Core Audio.
 - **Windows:** WASAPI. ASIO is not included: the ASIO SDK comes under
   Steinberg's own license (proprietary or GPLv3), which needs a decision

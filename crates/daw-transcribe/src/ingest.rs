@@ -12,7 +12,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::worker::MAX_PIPELINE_DURATION_SECS;
 use super::{AudioBuffer, AudioToMidiError, Result, check_cancelled, msg};
@@ -139,6 +139,7 @@ fn probe_youtube_duration(yt_dlp: &Path, url: &str, cancel: &AtomicBool) -> Resu
         "--print",
         "%(duration)s",
     ])
+    .arg("--")
     .arg(url);
     Ok(
         run_probe(&mut cmd, cancel, PROBE_TIMEOUT)?
@@ -173,8 +174,7 @@ pub(crate) fn run_probe(
     let started = std::time::Instant::now();
     loop {
         if check_cancelled(cancel).is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_import_child(&mut child);
             return Err(AudioToMidiError::Cancelled);
         }
         match child.try_wait() {
@@ -189,14 +189,12 @@ pub(crate) fn run_probe(
                 return Ok(Some(text));
             }
             Ok(None) if started.elapsed() >= timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop_import_child(&mut child);
                 return Ok(None);
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(25)),
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop_import_child(&mut child);
                 return Ok(None);
             }
         }
@@ -330,7 +328,69 @@ fn configure_child(cmd: &mut Command) {
         // CREATE_NO_WINDOW: yt-dlp/ffmpeg must never flash a console over the DAW.
         cmd.creation_flags(0x0800_0000);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let _ = cmd;
+}
+
+fn stop_import_child(child: &mut Child) {
+    // yt-dlp can have its own ffmpeg child writing in the job's temp dir.
+    // Terminate that child too before the caller drops the temp directory.
+    #[cfg(unix)]
+    {
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let mut tree = Command::new("taskkill");
+        configure_child(&mut tree);
+        let _ = tree
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+const IMPORT_IDLE_LIMIT: Duration = Duration::from_secs(5 * 60);
+
+/// Count media output in the private per-job directory, including partial
+/// downloads and the extracted audio. Log lines and network retries are not
+/// evidence of forward progress. No maximum total runtime for a healthy job.
+fn media_bytes(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_none_or(|ext| ext != "log"))
+        .filter_map(|entry| entry.metadata().ok().filter(|m| m.is_file()))
+        .fold(0, |n, meta| n.saturating_add(meta.len()))
+}
+
+struct ImportWatchdog {
+    last: Instant,
+    bytes: u64,
+}
+
+impl ImportWatchdog {
+    fn stalled(&mut self, now: Instant, bytes: u64, limit: Duration) -> bool {
+        // A postprocessor can remove its input when switching formats;
+        // allow a new output to start smaller than the last stage.
+        if bytes != self.bytes {
+            self.bytes = bytes;
+            self.last = now;
+        }
+        now.saturating_duration_since(self.last) >= limit
+    }
 }
 
 /// Runs `cmd`, polling so cooperative cancellation can kill it. Standard
@@ -343,6 +403,33 @@ pub(crate) fn run_checked(
     stderr_path: &Path,
     cancel: &AtomicBool,
 ) -> Result<()> {
+    run_checked_with_idle(
+        cmd,
+        tool,
+        install_hint,
+        stderr_path,
+        cancel,
+        IMPORT_IDLE_LIMIT,
+    )
+}
+
+fn run_checked_with_idle(
+    cmd: &mut Command,
+    tool: &str,
+    install_hint: &str,
+    stderr_path: &Path,
+    cancel: &AtomicBool,
+    idle_limit: Duration,
+) -> Result<()> {
+    let work = stderr_path
+        .parent()
+        .ok_or_else(|| msg("missing import work folder"))?;
+    let started = Instant::now();
+    let mut watch = ImportWatchdog {
+        last: started,
+        bytes: media_bytes(work),
+    };
+    let mut last_poll = started;
     let stderr_file = std::fs::File::create(stderr_path)?;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -357,11 +444,13 @@ pub(crate) fn run_checked(
     })?;
     loop {
         check_cancelled(cancel).map_err(|_| {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_import_child(&mut child);
             AudioToMidiError::Cancelled
         })?;
-        match child.try_wait()? {
+        match child
+            .try_wait()
+            .inspect_err(|_| stop_import_child(&mut child))?
+        {
             Some(status) => {
                 if status.success() {
                     // Reap cancelled-after-success races: success still wins
@@ -378,7 +467,20 @@ pub(crate) fn run_checked(
                     }
                 )));
             }
-            None => std::thread::sleep(Duration::from_millis(50)),
+            None => {
+                let now = Instant::now();
+                if now.duration_since(last_poll) >= Duration::from_secs(1).min(idle_limit) {
+                    last_poll = now;
+                    if watch.stalled(now, media_bytes(work), idle_limit) {
+                        stop_import_child(&mut child);
+                        return Err(msg(format!(
+                            "{tool} stopped making progress for {} seconds; the import was stopped. Check the connection or try a local audio file.",
+                            idle_limit.as_secs()
+                        )));
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
     }
 }
@@ -509,6 +611,7 @@ pub fn download_youtube(
         "-o",
     ])
     .arg(&template)
+    .arg("--")
     .arg(url);
     run_checked(
         &mut cmd,
@@ -1170,6 +1273,50 @@ mod tests {
             cmd.arg("20");
             cmd
         }
+    }
+
+    #[test]
+    fn media_watch_ignores_log_chatter_and_allows_long_active_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("source.opus.part");
+        let log = dir.path().join("yt-dlp.log");
+        let start = Instant::now();
+        let limit = Duration::from_secs(300);
+        let mut watch = ImportWatchdog {
+            last: start,
+            bytes: 0,
+        };
+        for n in 1..=4 {
+            std::fs::write(&media, vec![1; n as usize]).unwrap();
+            assert!(!watch.stalled(
+                start + Duration::from_secs(n * 200),
+                media_bytes(dir.path()),
+                limit
+            ));
+        }
+        std::fs::write(&log, b"still retrying").unwrap();
+        assert!(watch.stalled(
+            start + Duration::from_secs(1100),
+            media_bytes(dir.path()),
+            limit
+        ));
+    }
+
+    #[test]
+    fn stalled_import_child_returns_an_actionable_error_without_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Instant::now();
+        let err = run_checked_with_idle(
+            &mut long_running(),
+            "test encoder",
+            "",
+            &dir.path().join("ffmpeg.log"),
+            &AtomicBool::new(false),
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("stopped making progress"), "{err}");
+        assert!(now.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

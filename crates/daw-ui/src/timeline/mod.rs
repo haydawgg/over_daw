@@ -29,10 +29,15 @@ mod menus;
 mod navigation;
 mod paint;
 mod punch;
+mod range;
+pub(crate) use range::{EditMode, TimeRange};
 mod repeat;
 mod ruler;
 mod sections;
-pub(crate) use sections::{SECTIONS_HEIGHT, section_color};
+pub(crate) use gutter::normalize_folder;
+#[cfg(test)]
+pub(crate) use sections::SECTIONS_HEIGHT;
+pub(crate) use sections::{section_color, sections_lane_height};
 #[cfg(test)]
 mod tests;
 mod view;
@@ -214,6 +219,14 @@ pub struct TimelineView {
     row_height_index: usize,
     /// Track whose header is being dragged to a new position.
     track_drag: Option<u64>,
+    /// Clips (drag clips, marquee) or Range (select a span of time).
+    pub(crate) edit_mode: EditMode,
+    /// The Range tool's selection.
+    pub(crate) range: Option<TimeRange>,
+    range_drag: Option<range::RangeDrag>,
+    /// Track whose bottom edge is being dragged to resize its row:
+    /// `(track id, row height when the drag began)`.
+    height_drag: Option<(u64, f32)>,
     /// Inline marker rename: `(marker_id, draft, focus already requested)`.
     marker_renaming: Option<(u64, String, bool)>,
     // All three refer to the marker that starts the section.
@@ -248,6 +261,8 @@ pub struct TimelineView {
     follow_scroll: Option<(f64, f64, f64)>,
     /// Ctrl+wheel zoom easing toward its target, keeping one tick under the mouse.
     zoom_glide: Option<ZoomGlide>,
+    /// Gaps that Strip Silence would remove, shaded over their clip.
+    pub(crate) strip_preview: Option<StripPreview>,
     /// First track header's rect from the last frame (test positioning).
     #[cfg(test)]
     pub(crate) last_track_header_rect: Option<egui::Rect>,
@@ -257,11 +272,26 @@ pub struct TimelineView {
     /// Per-track lane rects from the last frame (test positioning).
     #[cfg(test)]
     pub(crate) last_lane_rects: Vec<(u64, egui::Rect)>,
+    /// Visible track headers drawn this frame: drop targets for browser
+    /// plug-ins and templates. The app clears these each frame.
+    pub(crate) header_drop_rects: Vec<(u64, egui::Rect)>,
+    /// The "+ Add Track" row: instruments and templates dropped here make a new track.
+    pub(crate) add_track_drop_rect: Option<egui::Rect>,
+}
+
+/// The arrangement preview of a pending Strip Silence edit.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct StripPreview {
+    pub(crate) track_id: u64,
+    pub(crate) clip_id: u64,
+    /// Song-tick ranges that would be removed.
+    pub(crate) removed: Vec<std::ops::Range<u64>>,
 }
 
 impl Default for TimelineView {
     fn default() -> Self {
         Self {
+            strip_preview: None,
             can_add_pattern: true,
             pixels_per_beat: 48.0,
             snap: GridDivision::Beat,
@@ -292,6 +322,10 @@ impl Default for TimelineView {
             track_templates: Vec::new(),
             row_height_index: 1,
             track_drag: None,
+            height_drag: None,
+            edit_mode: EditMode::Clips,
+            range: None,
+            range_drag: None,
             marker_renaming: None,
             selected_section: None,
             section_drag: None,
@@ -316,6 +350,8 @@ impl Default for TimelineView {
             last_track_header_rects: Vec::new(),
             #[cfg(test)]
             last_lane_rects: Vec::new(),
+            header_drop_rects: Vec::new(),
+            add_track_drop_rect: None,
         }
     }
 }
@@ -397,12 +433,20 @@ impl TimelineView {
         self.section_drag = None;
         self.section_menu = None;
         self.track_drag = None;
+        self.height_drag = None;
+        self.range = None;
+        self.range_drag = None;
         self.tempo_lane = TempoLane::default();
     }
 
-    /// Height of one track row (lane and header).
+    /// Default height of a track row (lane and header): View zoom's row size.
     pub(crate) fn row_height(&self) -> f32 {
         ROW_HEIGHTS[self.row_height_index]
+    }
+
+    /// Height of `track`'s row: its own size if resized, else the default.
+    pub(crate) fn track_height(&self, track: &daw_core::Track) -> f32 {
+        track.lane_height.unwrap_or_else(|| self.row_height())
     }
 }
 

@@ -235,6 +235,10 @@ pub struct PianoRollView {
     /// Signed sixteenth offsets, repeated each bar across clips.
     pub(crate) groove: Vec<i64>,
     pub(crate) groove_strength: f32,
+    /// Grooves saved on this computer, by name (persisted in app settings).
+    pub(crate) saved_grooves: std::collections::BTreeMap<String, Vec<i64>>,
+    /// Name typed for the next saved groove.
+    groove_name: String,
     pub pixels_per_beat: f32,
     pub row_height: f32,
     last_duration_ticks: u64,
@@ -293,6 +297,8 @@ impl Default for PianoRollView {
             swing: 0.0,
             groove: vec![],
             groove_strength: 0.,
+            saved_grooves: std::collections::BTreeMap::new(),
+            groove_name: String::new(),
             pixels_per_beat: 88.0,
             row_height: 15.0,
             last_duration_ticks: 240,

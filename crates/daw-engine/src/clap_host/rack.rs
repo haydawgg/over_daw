@@ -56,12 +56,8 @@ impl ClapPluginRack {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn track_latencies(&self, track_id: u64) -> (usize, usize) {
-        self.track_latencies_hinted(track_id, usize::MAX)
-    }
-
-    /// [`Self::track_latencies`], trying slot `hint` first (see [`Self::resolve_slot`]).
+    /// `(instrument, effect chain)` latency of `track_id`'s slot, trying slot `hint` first
+    /// (see [`Self::resolve_slot`]).
     pub(crate) fn track_latencies_hinted(&self, track_id: u64, hint: usize) -> (usize, usize) {
         self.resolve_slot(track_id, hint)
             .map(|slot| self.slot_at(slot))

@@ -45,6 +45,8 @@ depends = [
     "libc6",
     "libgcc-s1",
     "libasound2t64 | libasound2",
+    # LV2 hosting in the plug-in host (lilv pulls in serd, sord and sratom).
+    "liblilv-0-0",
     "libxkbcommon0",
     "libxkbcommon-x11-0",
     "libx11-6",

@@ -10,6 +10,7 @@ sha2.workspace = true
 hound.workspace = true
 daw-core.workspace = true
 daw-engine.workspace = true
+daw-mcp.workspace = true
 daw-plugins.workspace = true
 daw-transcribe.workspace = true
 eframe.workspace = true
@@ -24,6 +25,10 @@ serde_json.workspace = true
 # Audio backends, forwarded to daw-engine (e.g. `cargo run -p daw-ui --features jack`).
 [features]
 default = []
+# Download audio from YouTube and other yt-dlp sites (File > Import YouTube
+# Audio, and a URL field in Import Audio to MIDI). Off by default: it needs
+# yt-dlp and ffmpeg, and downloading may break the site's terms of service.
+youtube = []
 # Audio-to-MIDI ML backends: ONNX Runtime inference (HTDemucs + Basic Pitch)
 # instead of the built-in DSP fallbacks. `cuda` adds the CUDA EP first.
 onnx = ["daw-transcribe/onnx"]

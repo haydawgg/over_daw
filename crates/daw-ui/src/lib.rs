@@ -14,6 +14,7 @@ mod audio_settings;
 mod audio_to_midi;
 mod auto_write;
 mod ballistics;
+mod browser_drop;
 mod capture;
 mod chord_detect;
 mod clap_matcher;
@@ -24,6 +25,7 @@ mod clip_process;
 mod clipboard;
 mod command_palette;
 mod commands;
+mod coproducer;
 mod delay_capture;
 mod demo;
 mod device_chain;
@@ -34,6 +36,7 @@ mod engine_sync;
 #[cfg(test)]
 mod feel_tests;
 mod go_to_bar;
+mod guide;
 mod history;
 mod keyboard_input;
 mod media;
@@ -59,6 +62,7 @@ mod spectrum;
 mod start_screen;
 mod status_bar;
 mod step_editor;
+mod strip_silence;
 mod studio;
 mod submix;
 mod tempo_lane;
@@ -73,6 +77,7 @@ mod track_templates;
 mod transport;
 mod tuner;
 mod workspace_layout;
+#[cfg(feature = "youtube")]
 mod youtube_import;
 
 use std::path::PathBuf;
@@ -177,6 +182,13 @@ pub fn run() -> eframe::Result {
         }
         return Ok(());
     }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--mcp-stdio")) {
+        if let Err(error) = daw_mcp::transport::run_stdio_bridge(None) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let capture = capture::Capture::from_env();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1340.0, 880.0])
@@ -219,6 +231,7 @@ pub fn run() -> eframe::Result {
             }
             let mut app = DawApp::desktop();
             if let Some(capture) = capture {
+                app.coproducer.enabled = false;
                 app.apply_capture_scenario(capture.scenario);
                 app.capture = Some(capture);
             } else {
@@ -274,7 +287,9 @@ struct DawApp {
     samples: sample_browser::SampleBrowser,
     track_render: Option<track_render::TrackRenderJob>,
     clip_process: Option<clip_process::ClipProcessJob>,
+    strip_silence: Option<strip_silence::StripSilence>,
     audio_to_midi: audio_to_midi::AudioToMidiPanel,
+    #[cfg(feature = "youtube")]
     youtube_import: youtube_import::YouTubeImport,
 
     latest_telemetry: Option<TelemetrySnapshot>,
@@ -291,6 +306,7 @@ struct DawApp {
     last_ui_time: f64,
     /// Developer screenshot mode (`OVERDAW_CAPTURE`).
     capture: Option<capture::Capture>,
+    coproducer: coproducer::CoProducerState,
 
     /// Undo history and the per-frame edit transaction.
     undo: app_state::UndoState,
@@ -319,6 +335,7 @@ impl Drop for DawApp {
         // Stop the import worker (and any yt-dlp/ffmpeg child) before the
         // process exits; its temp dir is cleaned by the worker's own guards.
         self.audio_to_midi.abandon();
+        #[cfg(feature = "youtube")]
         self.youtube_import.abandon();
         self.retire_all_clap_nodes(CLAP_TEARDOWN_TIMEOUT);
         self.audio.host = None;
@@ -327,6 +344,29 @@ impl Drop for DawApp {
         self.audio.engine = None;
         self.clap.mounted.clear();
         self.clap.instances.clear();
+    }
+}
+
+// Builds without the `youtube` feature have no YouTube download dialog.
+#[cfg(feature = "youtube")]
+impl DawApp {
+    fn youtube_import_open(&self) -> bool {
+        self.youtube_import.open
+    }
+
+    fn youtube_import_running(&self) -> bool {
+        self.youtube_import.is_running()
+    }
+}
+
+#[cfg(not(feature = "youtube"))]
+impl DawApp {
+    fn youtube_import_open(&self) -> bool {
+        false
+    }
+
+    fn youtube_import_running(&self) -> bool {
+        false
     }
 }
 
@@ -402,7 +442,7 @@ impl DawApp {
             transport: TransportBar::default(),
             timeline: TimelineView::default(),
             tuner: tuner::Tuner::default(),
-            piano_roll: PianoRollView::default(),
+            piano_roll: PianoRollView::with_saved_grooves(settings.studio.grooves.clone()),
             audio_editor: audio_clip_editor::AudioClipEditor::default(),
             mixer: MixerView::default(),
             files: FileWorkflow::new(),
@@ -411,10 +451,16 @@ impl DawApp {
                 settings.sample_folders.clone(),
                 settings.sample_browser_open,
                 settings.favorite_samples.clone(),
+            )
+            .with_plugin_lists(
+                settings.favorite_plugins.clone(),
+                settings.recent_plugins.clone(),
             ),
             track_render: None,
             clip_process: None,
+            strip_silence: None,
             audio_to_midi: audio_to_midi::AudioToMidiPanel::default(),
+            #[cfg(feature = "youtube")]
             youtube_import: youtube_import::YouTubeImport::default(),
             latest_telemetry: None,
             retired_garbage_count: 0,
@@ -424,6 +470,7 @@ impl DawApp {
             device_chain: device_chain::DeviceChainState::default(),
             last_ui_time: 0.0,
             capture: None,
+            coproducer: coproducer::CoProducerState::from_settings(&settings),
 
             undo: app_state::UndoState::default(),
             doc: app_state::Document {
@@ -444,6 +491,7 @@ impl DawApp {
                 tip_index: 0,
                 window_title: "OverDAW — Untitled".to_owned(),
                 show_shortcuts: false,
+                show_guide: false,
                 show_audio_settings: false,
                 show_synth_panel: true,
                 show_mixer_inspector: false,
@@ -452,6 +500,8 @@ impl DawApp {
                 inspector_tab: Default::default(),
                 show_start: false,
                 start_at_launch: settings.show_start_screen,
+                devices_under: settings.devices_under_editor,
+                devices_under_height: settings.devices_under_height,
                 persisted_settings: settings.clone(),
             },
             audio: app_state::AudioDevice::from_settings(&settings),
@@ -591,6 +641,7 @@ impl eframe::App for DawApp {
         let ui_time = ctx.input(|i| i.time);
         self.last_ui_time = ui_time;
         self.drain_engine_queues(dt);
+        self.poll_coproducer(ctx, ui_time);
         self.poll_recording_finalization(ui_time);
         if self.recording.is_finalizing() {
             ctx.request_repaint_after(Duration::from_millis(33));
@@ -609,12 +660,15 @@ impl eframe::App for DawApp {
         self.poll_media(ui_time);
         self.poll_track_render(ui_time);
         self.poll_clip_process(ui_time);
+        self.update_strip_silence();
         self.poll_audio_to_midi(ui_time);
+        #[cfg(feature = "youtube")]
         self.poll_youtube_import(ui_time);
         if self.track_render.is_some()
             || self.clip_process.is_some()
+            || self.strip_silence_measuring()
             || self.audio_to_midi.is_running()
-            || self.youtube_import.is_running()
+            || self.youtube_import_running()
             || self.audio_to_midi.sf_download_active()
         {
             // Worker threads don't wake the UI, so check back for their results.
@@ -741,6 +795,10 @@ impl eframe::App for DawApp {
         edits.discrete |= self.draw_sample_browser(ui, ui_time);
 
         self.draw_keyboard_panel(ui, compact);
+        // Drop targets are rebuilt by whichever views draw this frame.
+        self.timeline.header_drop_rects.clear();
+        self.timeline.add_track_drop_rect = None;
+        self.mixer.strip_drop_rects.clear();
         self.draw_editor_panel(
             ui,
             ui_time,
@@ -750,14 +808,17 @@ impl eframe::App for DawApp {
             &mut edits,
         );
         self.sync_selection_bounds();
+        edits.discrete |= self.accept_browser_drops(&ctx, ui_time);
 
         let frame_before = self.commit_frame_edits(edits.gesture, edits.discrete);
         self.flush_queued_sync();
+        self.apply_mixer_requests(ui_time);
 
         self.draw_audio_to_midi_panel(&ctx, ui_time);
+        #[cfg(feature = "youtube")]
         self.draw_youtube_import(&ctx, ui_time);
         self.draw_reliability(&ctx);
-        self.draw_studio(&ctx);
+        self.draw_coproducer_window(&ctx);
         self.draw_audio_settings(&ctx, ui_time);
         if !self.layout.show_audio_settings {
             // Every close path (window X, Escape, top-bar toggle) lands here;
@@ -770,6 +831,7 @@ impl eframe::App for DawApp {
         // drain again so Touch/Latch writes from its sliders land same-frame.
         self.drain_auto_write_requests(ui_time, frame_before.as_ref());
         self.draw_shortcuts_window(&ctx);
+        self.draw_guide_window(&ctx, ui_time);
         if self
             .capture
             .as_ref()

@@ -5516,6 +5516,77 @@ fn nested_group_buses_render_and_apply_each_stage_gain() {
 }
 
 #[test]
+fn vca_scales_its_members_by_fader_lane_and_mute() {
+    use daw_core::{AutomationLane, AutomationPoint};
+    let mut project = Project::demo_4bar();
+    let base = rms_range(&render_project_no_alloc(&project, 24_000), 6_000, 18_000);
+    assert!(base > 0.001, "the demo plays: {base}");
+    let vca = project.add_vca_track("VCA").unwrap();
+    // An empty VCA outputs nothing and changes nothing.
+    project.track_mut(vca).unwrap().volume = 0.5;
+    let alone = rms_range(&render_project_no_alloc(&project, 24_000), 6_000, 18_000);
+    assert!(
+        (alone / base - 1.0).abs() < 0.01,
+        "empty VCA: {}",
+        alone / base
+    );
+
+    let members: Vec<u64> = project
+        .tracks
+        .iter()
+        .filter(|t| !t.is_vca())
+        .map(|t| t.id)
+        .collect();
+    for &id in &members {
+        assert!(project.set_track_vca(id, Some(vca)));
+    }
+    let ratio = |project: &Project| {
+        rms_range(&render_project_no_alloc(project, 24_000), 6_000, 18_000) / base
+    };
+    // The VCA fader multiplies every member's gain.
+    let half = ratio(&project);
+    assert!((half - 0.5).abs() < 0.01, "VCA at 0.5: {half}");
+    // Its volume lane overrides its fader.
+    project.track_mut(vca).unwrap().volume_automation = AutomationLane {
+        enabled: true,
+        points: vec![AutomationPoint {
+            tick: 0,
+            value: 0.25,
+            curve: 0.0,
+        }],
+    };
+    let quarter = ratio(&project);
+    assert!((quarter - 0.25).abs() < 0.01, "VCA lane at 0.25: {quarter}");
+    // Muting the VCA silences its members.
+    project.track_mut(vca).unwrap().muted = true;
+    assert!(ratio(&project) < 1e-3);
+
+    // The live command links and unlinks a member.
+    project.track_mut(vca).unwrap().muted = false;
+    project.track_mut(vca).unwrap().volume_automation = AutomationLane::default();
+    for &id in &members {
+        project.set_track_vca(id, None);
+    }
+    let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+    for &id in &members {
+        channels
+            .cmd_tx
+            .push(Command::SetTrackVca {
+                track_id: id,
+                vca: Some(vca),
+            })
+            .unwrap();
+    }
+    channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+    let mut output = vec![0.0_f32; 24_000 * 2];
+    for block in output.chunks_mut(512) {
+        engine.render_interleaved_f32(block, 2);
+    }
+    let live = rms_range(&output, 6_000, 18_000) / base;
+    assert!((live - 0.5).abs() < 0.02, "live VCA link: {live}");
+}
+
+#[test]
 fn nested_returns_and_return_into_group_render() {
     let mut project = Project::demo_4bar();
     let track = project.tracks[0].id;
@@ -5890,11 +5961,12 @@ fn pdc_live_engine_matches_offline_rendering() {
     assert_eq!(live, offline);
 }
 
-/// The live path model and the off-thread `routing_plan` compiler are
-/// independent implementations of the same latency maths: they must
-/// agree on every node's output time and on the master arrival.
+/// Every node's output time follows the longest latent path into it. With
+/// a 37-frame plug-in on Nested, Inner and Return: Nested leaves at 37,
+/// Inner waits for it and adds its own (74), Return waits for Nested's
+/// send (37) and adds its own (74), and Outer and the master line up at 74.
 #[test]
-fn live_path_latencies_match_the_routing_plan_compiler() {
+fn live_path_latencies_follow_the_longest_latent_path() {
     use crate::clap_host::LoadedClapPlugin;
     let (mut project, dry) = unity_project();
     let nested = project.add_track("Nested").unwrap();
@@ -5934,40 +6006,19 @@ fn live_path_latencies_match_the_routing_plan_compiler() {
     let mut buf = vec![0.0; 256];
     engine.render_interleaved_f32(&mut buf, 2);
     let paths = engine.mixer.path_latencies();
-    let slots: Vec<(u64, u16)> = engine
-        .mixer
-        .channels
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.in_use)
-        .map(|(idx, c)| (c.track_id, idx as u16))
-        .collect();
-    let latencies: Vec<(u64, u32)> = project
-        .tracks
-        .iter()
-        .map(|t| {
-            let (instrument, effects) = engine.mixer.clap_rack.track_latencies(t.id);
-            let own = if t.is_group() || t.is_return() {
-                effects
-            } else {
-                instrument + effects
-            };
-            (t.id, own as u32)
-        })
-        .collect();
-    let plan = crate::routing_plan::compile_routing_plan(
-        &crate::routing_plan::routing_inputs_from_project(&project, &slots, &latencies),
-    );
-    assert_eq!(plan.master_arrival_frames, paths.master);
-    assert_eq!(paths.master, 74);
-    for step in plan.steps.iter() {
-        let idx = usize::from(step.track_slot);
-        assert_eq!(
-            step.out_latency_frames, paths.out_time[idx],
-            "out time of track {}",
-            step.track_id
-        );
+    let out_time = |track: u64| {
+        let slot = engine
+            .mixer
+            .channels
+            .iter()
+            .position(|c| c.in_use && c.track_id == track)
+            .unwrap();
+        paths.out_time[slot]
+    };
+    for (track, expected) in [(dry, 0), (nested, 37), (inner, 74), (ret, 74), (outer, 74)] {
+        assert_eq!(out_time(track), expected, "out time of track {track}");
     }
+    assert_eq!(paths.master, 74);
     drop(engine);
     drop(loaded);
 }

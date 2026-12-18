@@ -14,6 +14,63 @@ impl TrackMixer {
         lanes: &[daw_core::TrackAutomation],
         tick_delayed_by: impl Fn(u64) -> u64,
     ) {
+        self.apply_track_automation(lanes, &tick_delayed_by);
+        self.apply_vca_gains(lanes, &tick_delayed_by);
+    }
+
+    /// Sets every member's `vca_gain` from its VCA: silence while the VCA is
+    /// muted, else its volume lane (read at the member's own fader time, so
+    /// it stays aligned behind plug-in latency) or its fader. Allocation-free.
+    pub(super) fn apply_vca_gains(
+        &mut self,
+        lanes: &[daw_core::TrackAutomation],
+        tick_delayed_by: &impl Fn(u64) -> u64,
+    ) {
+        // (VCA id, static gain, volume lane)
+        let mut vcas: [(u64, f32, &[daw_core::AutomationPoint]); daw_core::MAX_VCAS] =
+            [(0, 1.0, &[]); daw_core::MAX_VCAS];
+        let mut count = 0;
+        let mut any_lane = false;
+        for slot in &self.channels {
+            if !slot.in_use || !slot.is_vca || count == vcas.len() {
+                continue;
+            }
+            let lane = lanes
+                .iter()
+                .find(|lane| lane.track_id == slot.track_id)
+                .map_or(&[][..], |lane| lane.volume.as_slice());
+            let gain = if slot.muted { 0.0 } else { slot.volume };
+            any_lane |= !lane.is_empty() && !slot.muted;
+            vcas[count] = (slot.track_id, gain, if slot.muted { &[] } else { lane });
+            count += 1;
+        }
+        let paths = any_lane.then(|| self.path_latencies());
+        for (index, slot) in self.channels.iter_mut().enumerate() {
+            slot.vca_gain = 1.0;
+            if !slot.in_use || slot.vca == 0 {
+                continue;
+            }
+            let Some(&(_, gain, lane)) = vcas[..count].iter().find(|v| v.0 == slot.vca) else {
+                continue;
+            };
+            slot.vca_gain = if lane.is_empty() {
+                gain
+            } else {
+                let delay = paths
+                    .as_ref()
+                    .filter(|_| index < MAX_TRACKS)
+                    .map_or(0, |paths| paths.out_time[index] as u64);
+                daw_core::automation_value(lane, tick_delayed_by(delay))
+                    .map_or(gain, sanitize_volume)
+            };
+        }
+    }
+
+    fn apply_track_automation(
+        &mut self,
+        lanes: &[daw_core::TrackAutomation],
+        tick_delayed_by: &impl Fn(u64) -> u64,
+    ) {
         for slot in &mut self.channels {
             slot.auto_volume = None;
             slot.auto_pan = None;

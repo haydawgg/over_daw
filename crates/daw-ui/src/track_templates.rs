@@ -254,7 +254,8 @@ mod app_tests {
             app.project.tracks[1].id, added,
             "placed below the selection"
         );
-        assert_eq!(app.project.track(added).unwrap().name, "Pad");
+        // Numbered so it doesn't repeat the source track's name.
+        assert_eq!(app.project.track(added).unwrap().name, "Pad 2");
         assert!(app.project.track(added).unwrap().clips.is_empty());
 
         let bad = dir.path().join(format!("Bad{TEMPLATE_SUFFIX}"));

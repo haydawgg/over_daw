@@ -98,6 +98,7 @@ impl DawApp {
 
     /// Status-pill state: `(message, allow_undo)`. Errors win over info
     /// and never offer Undo.
+    #[cfg(test)]
     pub(super) fn toast_state(&self) -> (Option<String>, bool) {
         if let Some(error) = self.status_bar.errors.last() {
             return (Some(error.clone()), false);
@@ -396,6 +397,7 @@ impl DawApp {
         let notes = match self.focus.editor {
             EditorFocus::PianoRoll => self.piano_roll.selection_summary(&self.project),
             EditorFocus::Mixer => return None,
+            EditorFocus::Devices => None,
             EditorFocus::Timeline => None,
         };
         notes.or_else(|| {

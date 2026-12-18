@@ -159,6 +159,28 @@ impl DawApp {
                     self.play_from_take(clip.start_tick, &ctx, ui_time);
                 }
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let on = self.layout.devices_under;
+                if ui
+                    .add(
+                        theme::Button::new("Devices below")
+                            .small()
+                            .kind(theme::Kind::Ghost)
+                            .toggled(on, theme::role::ACCENT, theme::OnStyle::Tint)
+                            .tooltip(CommandId::DevicesUnderEditor.hint(
+                                &ctx,
+                                if on {
+                                    "Hide the devices under the clip editor"
+                                } else {
+                                    "Show the selected track's devices under the clip editor"
+                                },
+                            )),
+                    )
+                    .clicked()
+                {
+                    self.run_command(CommandId::DevicesUnderEditor, &ctx, ui_time);
+                }
+            });
             if self.bottom_tab == BottomTab::Devices {
                 let name = if self.selected_track_id == Some(daw_core::MASTER_BUS_ID) {
                     Some("Master".to_owned())
@@ -233,7 +255,13 @@ impl DawApp {
             // dragged the divider; double-clicking the divider returns to fit-to-tracks.
             let rows = self.project.tracks.len().clamp(1, 8) as f32;
             // Keep room for a usable clip editor (about a dozen piano-roll rows).
-            let min_editor = if compact { 136.0 } else { 280.0 };
+            let min_editor = if compact { 136.0 } else { 280.0 }
+                // The Devices strip under the editor needs its own minimum.
+                + if self.devices_strip_visible() {
+                    crate::app_settings::DEVICES_UNDER_MIN_HEIGHT + DEVICES_DIVIDER_HEIGHT
+                } else {
+                    0.0
+                };
             let max_timeline_h = (avail_h - min_editor).max(92.0);
             let sublane_h: f32 = self
                 .project
@@ -256,7 +284,14 @@ impl DawApp {
             } else {
                 0.0
             };
-            let fit_h = 112.0 + crate::timeline::SECTIONS_HEIGHT + rows * self.timeline.row_height() + sublane_h + master_sublane_h
+            let rows_h: f32 = self
+                .project
+                .tracks
+                .iter()
+                .take(rows as usize)
+                .map(|track| self.timeline.track_height(track))
+                .sum();
+            let fit_h = 112.0 + crate::timeline::sections_lane_height(&self.project) + rows_h + sublane_h + master_sublane_h
                 + if self.timeline.tempo_lane.visible { tempo_lane::HEIGHT } else { 0.0 }
                 + if self.project.tempo_points.is_empty() { 0.0 } else { 12.0 };
             let timeline_h = self
@@ -266,7 +301,9 @@ impl DawApp {
                 .unwrap_or(if compact {
                     fit_h.min(180.0)
                 } else {
-                    fit_h.min((avail_h * 0.55).max(220.0))
+                    // The Devices strip shares the pane below, so the
+                    // arrangement starts smaller to leave the editor rows.
+                    fit_h.min((avail_h * if self.devices_strip_visible() { 0.38 } else { 0.55 }).max(220.0))
                 })
                 .clamp(92.0, max_timeline_h);
 
@@ -492,218 +529,238 @@ impl DawApp {
 
             match self.bottom_tab {
                 BottomTab::PianoRoll => {
-                    let midi_clip_id = match self.selected_clip {
-                        Some(SelectedClip::Midi(cid)) => Some(cid),
-                        Some(SelectedClip::Audio(_)) | None => None,
-                    };
-
-                    if (midi_clip_id.is_none() || self.pattern_target().is_some()) && let Some((track_id, pitch)) = self.piano_roll.close_clip() {
-                        self.send_command(Command::NoteOff { track_id, pitch });
+                    // With the Devices strip on, the clip editor gets the top
+                    // of the pane, then the divider, then the strip.
+                    let strip = self.devices_strip_rects(ui.available_rect_before_wrap());
+                    if strip.is_none() {
+                        self.leave_devices_focus();
                     }
-                    if let (Some(tid), Some(SelectedClip::Audio(ac_id))) =
-                        (self.selected_track_id, self.selected_clip)
-                    {
-                        let editor_out = self.audio_editor.ui(
-                            ui,
-                            &mut self.project,
-                            tid,
-                            ac_id,
-                            &self.audio_cache,
-                            self.transport.display_tick(),
-                        );
-                        if let Some(id) = editor_out.transcribe {
-                            self.run_command(id, ui.ctx(), ui_time);
+                    let editor_rect = strip.map_or_else(|| ui.available_rect_before_wrap(), |s| s.0);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(editor_rect), |ui| {
+                        if strip.is_some() {
+                            ui.set_clip_rect(editor_rect.intersect(ui.clip_rect()));
                         }
-                        if editor_out.slice_to_sampler {
-                            self.slice_clip_to_sampler(tid, ac_id, ui_time);
+                        let midi_clip_id = match self.selected_clip {
+                            Some(SelectedClip::Midi(cid)) => Some(cid),
+                            Some(SelectedClip::Audio(_)) | None => None,
+                        };
+
+                        if (midi_clip_id.is_none() || self.pattern_target().is_some()) && let Some((track_id, pitch)) = self.piano_roll.close_clip() {
+                            self.send_command(Command::NoteOff { track_id, pitch });
                         }
-                        if editor_out.delete_clip && self.project.delete_audio_clip(tid, ac_id) {
-                            self.selected_clip = first_selected_clip(&self.project, Some(tid));
-                            audio_clips_dirty = true;
-                            edits.discrete = true;
-                        }
-                        if let Some(path) = editor_out.relink_path {
-                            self.files.picker = Some(FilePicker::RelinkAudio(path));
-                        }
-                        if let Some(path) = editor_out.retry_path {
-                            self.relink_audio(path.clone(), path);
-                        }
-                        if let Some(process) = editor_out.clip_process {
-                            self.request_clip_process(process, &[(tid, ac_id)], ui_time);
-                        }
-                        if let Some(tick) = editor_out.seek_tick
-                            && self.recording.session.is_none()
+                        if let (Some(tid), Some(SelectedClip::Audio(ac_id))) =
+                            (self.selected_track_id, self.selected_clip)
                         {
-                            let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
-                            self.transport
-                                .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
-                        }
-                        edits.gesture |= editor_out.gesture_active;
-                        edits.discrete |= editor_out.discrete_edited;
-                        audio_clips_dirty |= editor_out.audio_clips_dirty;
-
-                        if timeline_dirty {
-                            self.undo.queue_sync(edit::Sync::SEQUENCE);
-                        }
-                        if audio_clips_dirty {
-                            self.undo.queue_sync(edit::Sync::AUDIO);
-                        }
-                    } else if self.selected_clip.is_none()
-                        && let Some(track) = self.selected_track_id.and_then(|id| self.project.track(id))
-                        && let Some(map) = crate::recording::audio_map(track.input_source)
-                    {
-                        self.draw_record_panel(ui, track.id, map, ui_time);
-                        // Cut/Delete can deselect the last audio clip and reveal
-                        // this panel on the very frame the schedules changed.
-                        if timeline_dirty {
-                            self.undo.queue_sync(edit::Sync::SEQUENCE);
-                        }
-                        if audio_clips_dirty {
-                            self.undo.queue_sync(edit::Sync::AUDIO);
-                        }
-                    } else if self.selected_clip.is_none() {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(12.0);
-                            let populated = self.project.tracks.iter().any(|track| {
-                                !track.clips.is_empty() || !track.audio_clips.is_empty()
-                            });
-                            let can_create = self
-                                .selected_track_id
-                                .and_then(|id| self.project.track(id))
-                                .is_some_and(|track| track.accepts_clips());
-                            let (heading, hint) = if populated && !can_create {
-                                ("Select a clip", "Pick a clip above to edit it, or select an instrument or audio track to add one.")
-                            } else if populated {
-                                ("Select a clip", "Pick a clip above to edit it, or add one to the selected track.")
-                            } else {
-                                ("Start arranging", "Create a clip, import audio or MIDI, or open the starter demo.")
-                            };
-                            ui.label(theme::heading(heading).size(20.0));
-                            ui.add_space(2.0);
-                            ui.label(
-                                egui::RichText::new(hint)
-                                    .color(theme::palette::TEXT_MUTED),
+                            self.draw_strip_silence(ui, ui_time);
+                            let editor_out = self.audio_editor.ui(
+                                ui,
+                                &mut self.project,
+                                tid,
+                                ac_id,
+                                &self.audio_cache,
+                                self.transport.display_tick(),
                             );
-                            ui.add_space(12.0);
-                            ui.horizontal(|ui| {
-                                let width = if populated { 300.0 } else { 440.0 };
-                                ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
-                                if ui
-                                    .add_enabled(
-                                        can_create,
-                                        theme::Button::primary("Create MIDI Clip").with_icon(theme::Icon::Plus).large(),
-                                    )
-                                    .on_disabled_hover_text(
-                                        "Select an instrument or audio track first (return, group and frozen tracks can't hold clips)",
-                                    )
-                                    .clicked()
-                                    && let Some(track) = self.selected_track_id
-                                {
-                                    let meter = self.project.signature_map();
-                                    let start = meter.floor(self.transport.playhead_tick, self.timeline.snap);
-                                    self.selected_clip = self
-                                        .project
-                                        .add_clip(
-                                            track,
-                                            "MIDI Clip",
-                                            start,
-                                            self.project.new_clip_length(
-                                                start,
-                                                meter.shift_bars(start, 2).saturating_sub(start),
-                                            ),
-                                        )
-                                        .map(SelectedClip::Midi);
-                                    self.focus.editor = EditorFocus::PianoRoll;
-                                    timeline_dirty = true;
-                                    edits.discrete = true;
-                                }
-                                if ui.add(theme::Button::new("Import Audio or MIDI").large()).clicked() {
-                                    self.files.picker = Some(FilePicker::ImportMedia);
-                                }
-                                if !populated && ui.add(theme::Button::new("Open Demo Song").large()).clicked() {
-                                    self.request_project_action(ProjectAction::Demo, ui_time);
-                                    self.undo.rebase_frame(&self.project);
-                                }
-                            });
-                        });
-                        if timeline_dirty {
-                            self.undo.queue_sync(edit::Sync::SEQUENCE);
-                        }
-                        if audio_clips_dirty {
-                            self.undo.queue_sync(edit::Sync::AUDIO);
-                        }
-                    } else if let Some((tid, cid)) = self.pattern_target() {
-                        self.draw_steps(ui, tid, cid, edits);
-                        if timeline_dirty { self.undo.queue_sync(edit::Sync::SEQUENCE); }
-                        if audio_clips_dirty { self.undo.queue_sync(edit::Sync::AUDIO); }
-                    } else {
-                        self.piano_roll.pitch_flash = self.meters.pitch_flash;
-                        let p_out = self.piano_roll.ui(
-                            ui,
-                            &mut self.project,
-                            self.selected_track_id,
-                            midi_clip_id,
-                            &mut self.focus.editor,
-                            self.transport.display_tick(),
-                            command_for(EditorFocus::PianoRoll),
-                        );
+                            if let Some(id) = editor_out.transcribe {
+                                self.run_command(id, ui.ctx(), ui_time);
+                            }
+                            if editor_out.slice_to_sampler {
+                                self.slice_clip_to_sampler(tid, ac_id, ui_time);
+                            }
+                            if editor_out.delete_clip && self.project.delete_audio_clip(tid, ac_id) {
+                                self.selected_clip = first_selected_clip(&self.project, Some(tid));
+                                audio_clips_dirty = true;
+                                edits.discrete = true;
+                            }
+                            if let Some(path) = editor_out.relink_path {
+                                self.files.picker = Some(FilePicker::RelinkAudio(path));
+                            }
+                            if let Some(path) = editor_out.retry_path {
+                                self.relink_audio(path.clone(), path);
+                            }
+                            if let Some(process) = editor_out.clip_process {
+                                self.request_clip_process(process, &[(tid, ac_id)], ui_time);
+                            }
+                            if let Some(tick) = editor_out.seek_tick
+                                && self.recording.session.is_none()
+                            {
+                                let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
+                                self.transport
+                                    .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
+                            }
+                            edits.gesture |= editor_out.gesture_active;
+                            edits.discrete |= editor_out.discrete_edited;
+                            audio_clips_dirty |= editor_out.audio_clips_dirty;
 
-                        if let Some(hint) = self.piano_roll.hover_hint {
-                            self.status_bar.hover_hint = Some(hint);
-                        }
-                        if let Some((track_id, clip_id)) = p_out.switch_clip {
-                            self.selected_track_id = Some(track_id);
-                            self.selected_clip = Some(SelectedClip::Midi(clip_id));
-                            self.bottom_tab = BottomTab::PianoRoll;
-                        }
-                        for (track_id, is_on, pitch, vel) in p_out.audition_events {
-                            if is_on {
-                                self.send_command(Command::NoteOn {
-                                    track_id,
-                                    pitch,
-                                    velocity: vel,
+                            if timeline_dirty {
+                                self.undo.queue_sync(edit::Sync::SEQUENCE);
+                            }
+                            if audio_clips_dirty {
+                                self.undo.queue_sync(edit::Sync::AUDIO);
+                            }
+                        } else if self.selected_clip.is_none()
+                            && let Some(track) = self.selected_track_id.and_then(|id| self.project.track(id))
+                            && let Some(map) = crate::recording::audio_map(track.input_source)
+                        {
+                            self.draw_record_panel(ui, track.id, map, ui_time);
+                            // Cut/Delete can deselect the last audio clip and reveal
+                            // this panel on the very frame the schedules changed.
+                            if timeline_dirty {
+                                self.undo.queue_sync(edit::Sync::SEQUENCE);
+                            }
+                            if audio_clips_dirty {
+                                self.undo.queue_sync(edit::Sync::AUDIO);
+                            }
+                        } else if self.selected_clip.is_none() {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(12.0);
+                                let populated = self.project.tracks.iter().any(|track| {
+                                    !track.clips.is_empty() || !track.audio_clips.is_empty()
                                 });
-                            } else {
-                                self.send_command(Command::NoteOff { track_id, pitch });
-                            }
-                        }
-
-                        edits.gesture |= p_out.gesture_active;
-                        edits.discrete |= p_out.discrete_edited;
-                        if let Some(message) = p_out.status {
-                            if message.starts_with("Cleared ") || message.starts_with("Deleted ") {
-                                self.set_undoable_status(message, ui_time);
-                            } else {
-                                self.set_status(message, false, ui_time);
-                            }
-                        }
-                        if p_out.open_shortcuts {
-                            self.layout.show_shortcuts = true;
-                        }
-                        if let Some(tick) = p_out.seek_tick.filter(|_| self.recording.session.is_none()) {
-                            let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
-                            self.transport
-                                .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
-                        }
-                        if p_out.loop_changed {
-                            self.send_command(Command::SetLoopEnabled(
-                                self.project.transport.loop_region.enabled,
-                            ));
-                            self.send_command(Command::SetLoopRange {
-                                start_tick: self.project.transport.loop_region.start_tick,
-                                end_tick: self.project.transport.loop_region.end_tick,
+                                let can_create = self
+                                    .selected_track_id
+                                    .and_then(|id| self.project.track(id))
+                                    .is_some_and(|track| track.accepts_clips());
+                                let (heading, hint) = if populated && !can_create {
+                                    ("Select a clip", "Pick a clip above to edit it, or select an instrument or audio track to add one.")
+                                } else if populated {
+                                    ("Select a clip", "Pick a clip above to edit it, or add one to the selected track.")
+                                } else {
+                                    ("Start arranging", "Create a clip, import audio or MIDI, or open the starter demo.")
+                                };
+                                ui.label(theme::heading(heading).size(20.0));
+                                ui.add_space(2.0);
+                                ui.label(
+                                    egui::RichText::new(hint)
+                                        .color(theme::palette::TEXT_MUTED),
+                                );
+                                ui.add_space(12.0);
+                                ui.horizontal(|ui| {
+                                    let width = if populated { 300.0 } else { 440.0 };
+                                    ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
+                                    if ui
+                                        .add_enabled(
+                                            can_create,
+                                            theme::Button::primary("Create MIDI Clip").with_icon(theme::Icon::Plus).large(),
+                                        )
+                                        .on_disabled_hover_text(
+                                            "Select an instrument or audio track first (return, group and frozen tracks can't hold clips)",
+                                        )
+                                        .clicked()
+                                        && let Some(track) = self.selected_track_id
+                                    {
+                                        let meter = self.project.signature_map();
+                                        let start = meter.floor(self.transport.playhead_tick, self.timeline.snap);
+                                        self.selected_clip = self
+                                            .project
+                                            .add_clip(
+                                                track,
+                                                "MIDI Clip",
+                                                start,
+                                                self.project.new_clip_length(
+                                                    start,
+                                                    meter.shift_bars(start, 2).saturating_sub(start),
+                                                ),
+                                            )
+                                            .map(SelectedClip::Midi);
+                                        self.focus.editor = EditorFocus::PianoRoll;
+                                        timeline_dirty = true;
+                                        edits.discrete = true;
+                                    }
+                                    if ui.add(theme::Button::new("Import Audio or MIDI").large()).clicked() {
+                                        self.files.picker = Some(FilePicker::ImportMedia);
+                                    }
+                                    if !populated && ui.add(theme::Button::new("Open Demo Song").large()).clicked() {
+                                        self.request_project_action(ProjectAction::Demo, ui_time);
+                                        self.undo.rebase_frame(&self.project);
+                                    }
+                                });
                             });
-                        }
+                            if timeline_dirty {
+                                self.undo.queue_sync(edit::Sync::SEQUENCE);
+                            }
+                            if audio_clips_dirty {
+                                self.undo.queue_sync(edit::Sync::AUDIO);
+                            }
+                        } else if let Some((tid, cid)) = self.pattern_target() {
+                            self.draw_steps(ui, tid, cid, edits);
+                            if timeline_dirty { self.undo.queue_sync(edit::Sync::SEQUENCE); }
+                            if audio_clips_dirty { self.undo.queue_sync(edit::Sync::AUDIO); }
+                        } else {
+                            self.piano_roll.pitch_flash = self.meters.pitch_flash;
+                            let p_out = self.piano_roll.ui(
+                                ui,
+                                &mut self.project,
+                                self.selected_track_id,
+                                midi_clip_id,
+                                &mut self.focus.editor,
+                                self.transport.display_tick(),
+                                command_for(EditorFocus::PianoRoll),
+                            );
 
-                        if timeline_dirty || p_out.sequence_dirty {
-                            self.undo.queue_sync(edit::Sync::SEQUENCE);
+                            if let Some(hint) = self.piano_roll.hover_hint {
+                                self.status_bar.hover_hint = Some(hint);
+                            }
+                            if let Some((track_id, clip_id)) = p_out.switch_clip {
+                                self.selected_track_id = Some(track_id);
+                                self.selected_clip = Some(SelectedClip::Midi(clip_id));
+                                self.bottom_tab = BottomTab::PianoRoll;
+                            }
+                            for (track_id, is_on, pitch, vel) in p_out.audition_events {
+                                if is_on {
+                                    self.send_command(Command::NoteOn {
+                                        track_id,
+                                        pitch,
+                                        velocity: vel,
+                                    });
+                                } else {
+                                    self.send_command(Command::NoteOff { track_id, pitch });
+                                }
+                            }
+
+                            edits.gesture |= p_out.gesture_active;
+                            edits.discrete |= p_out.discrete_edited;
+                            if let Some(message) = p_out.status {
+                                if message.starts_with("Cleared ") || message.starts_with("Deleted ") {
+                                    self.set_undoable_status(message, ui_time);
+                                } else {
+                                    self.set_status(message, false, ui_time);
+                                }
+                            }
+                            if p_out.open_shortcuts {
+                                self.layout.show_shortcuts = true;
+                            }
+                            if let Some(tick) = p_out.seek_tick.filter(|_| self.recording.session.is_none()) {
+                                let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
+                                self.transport
+                                    .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
+                            }
+                            if p_out.loop_changed {
+                                self.send_command(Command::SetLoopEnabled(
+                                    self.project.transport.loop_region.enabled,
+                                ));
+                                self.send_command(Command::SetLoopRange {
+                                    start_tick: self.project.transport.loop_region.start_tick,
+                                    end_tick: self.project.transport.loop_region.end_tick,
+                                });
+                            }
+
+                            if timeline_dirty || p_out.sequence_dirty {
+                                self.undo.queue_sync(edit::Sync::SEQUENCE);
+                            }
+                            if audio_clips_dirty {
+                                self.undo.queue_sync(edit::Sync::AUDIO);
+                            }
                         }
-                        if audio_clips_dirty {
-                            self.undo.queue_sync(edit::Sync::AUDIO);
+                    });
+                    match strip {
+                        Some((editor_rect, divider, strip_rect)) => {
+                            self.draw_devices_strip(ui, editor_rect, divider, strip_rect, ui_time, edits);
                         }
+                        None => self.device_chain.strip_rect = None,
                     }
                 }
                 BottomTab::Devices => {
+                    self.device_chain.strip_rect = None;
                     let (dc_gesture, dc_discrete) = self.draw_device_chain(ui, ui_time);
                     edits.gesture |= dc_gesture;
                     edits.discrete |= dc_discrete;
@@ -715,6 +772,7 @@ impl DawApp {
                     }
                 }
                 BottomTab::Mixer => {
+                    self.device_chain.strip_rect = None;
                     if timeline_dirty {
                         self.undo.queue_sync(edit::Sync::SEQUENCE);
                     }
@@ -929,5 +987,256 @@ impl DawApp {
                 }
             }
         });
+    }
+}
+
+/// Height of the draggable bar between the clip editor and the Devices strip.
+const DEVICES_DIVIDER_HEIGHT: f32 = 9.0;
+/// Clip-editor height kept above the Devices strip before the strip shrinks.
+const MIN_CLIP_EDITOR_ABOVE_DEVICES: f32 = 170.0;
+
+impl DawApp {
+    /// The Devices strip shows under the clip editor (View > Devices Under
+    /// Clip Editor, on the Clip tab, with a track or Master to show).
+    pub(crate) fn devices_strip_visible(&self) -> bool {
+        self.layout.devices_under
+            && self.bottom_tab == BottomTab::PianoRoll
+            && (self.active_track_id().is_some() || self.master_selected())
+    }
+
+    /// Splits the clip pane into `(editor, divider, strip)`, or `None` when
+    /// the strip is hidden. The strip keeps its saved height while the editor
+    /// keeps a usable minimum; a short pane splits evenly.
+    fn devices_strip_rects(
+        &self,
+        pane: egui::Rect,
+    ) -> Option<(egui::Rect, egui::Rect, egui::Rect)> {
+        use crate::app_settings::{DEVICES_UNDER_MAX_HEIGHT, DEVICES_UNDER_MIN_HEIGHT};
+        if !self.devices_strip_visible() {
+            return None;
+        }
+        let room = (pane.height() - DEVICES_DIVIDER_HEIGHT).max(0.0);
+        let strip_h = if room >= MIN_CLIP_EDITOR_ABOVE_DEVICES + DEVICES_UNDER_MIN_HEIGHT {
+            self.layout.devices_under_height.clamp(
+                DEVICES_UNDER_MIN_HEIGHT,
+                (room - MIN_CLIP_EDITOR_ABOVE_DEVICES).min(DEVICES_UNDER_MAX_HEIGHT),
+            )
+        } else {
+            (room * 0.5).floor()
+        };
+        let divider_top = pane.bottom() - strip_h - DEVICES_DIVIDER_HEIGHT;
+        let editor = egui::Rect::from_min_max(pane.min, egui::pos2(pane.right(), divider_top));
+        let divider = egui::Rect::from_min_size(
+            egui::pos2(pane.left(), divider_top),
+            egui::vec2(pane.width(), DEVICES_DIVIDER_HEIGHT),
+        );
+        let strip = egui::Rect::from_min_max(egui::pos2(pane.left(), divider.bottom()), pane.max);
+        Some((editor, divider, strip))
+    }
+
+    /// View > Devices Under Clip Editor. Turning it on from the Devices tab
+    /// returns to the clip editor so both show.
+    pub(crate) fn set_devices_under(&mut self, on: bool) {
+        self.layout.devices_under = on;
+        if on && self.bottom_tab == BottomTab::Devices {
+            self.bottom_tab = BottomTab::PianoRoll;
+        }
+        if !on {
+            self.leave_devices_focus();
+        }
+    }
+
+    /// Shows the selected track's devices: in the strip when the clip editor
+    /// is in use (the inspector's "Show in Devices"), otherwise in the
+    /// Devices tab.
+    pub(crate) fn show_selected_track_devices(&mut self) {
+        if self.bottom_tab == BottomTab::PianoRoll
+            && (self.selected_clip.is_some() || self.layout.devices_under)
+        {
+            self.set_devices_under(true);
+        } else {
+            self.bottom_tab = BottomTab::Devices;
+        }
+    }
+
+    /// After loading a plug-in: keep the strip if it already shows the
+    /// devices, otherwise switch to the Devices tab.
+    pub(crate) fn reveal_devices(&mut self) {
+        if !self.devices_strip_visible() {
+            self.bottom_tab = BottomTab::Devices;
+        }
+    }
+
+    /// The strip went away: hand the keys back to an editor that is shown.
+    fn leave_devices_focus(&mut self) {
+        if self.focus.editor == EditorFocus::Devices {
+            self.focus.editor = if self.selected_clip.is_some() {
+                EditorFocus::PianoRoll
+            } else {
+                EditorFocus::Timeline
+            };
+        }
+    }
+
+    /// Shift+Tab with the strip showing moves the keyboard between the clip
+    /// editor and the device cards. Returns `false` when the strip is hidden,
+    /// so the shortcut swaps the pane's tabs as before.
+    pub(crate) fn toggle_devices_strip_focus(&mut self, ctx: &egui::Context) -> bool {
+        if !self.devices_strip_visible() {
+            return false;
+        }
+        if self.focus.editor == EditorFocus::Devices {
+            self.focus.editor = EditorFocus::PianoRoll;
+            self.device_chain.strip_focus_request = false;
+            self.device_chain.strip_clear_focus = true;
+            ctx.memory_mut(|m| m.stop_text_input());
+        } else {
+            self.focus.editor = EditorFocus::Devices;
+            self.device_chain.strip_focus_request = true;
+        }
+        true
+    }
+
+    /// The divider and the selected track's device chain under the clip
+    /// editor. Edits merge into the frame's undo flags like the editor's.
+    fn draw_devices_strip(
+        &mut self,
+        ui: &mut egui::Ui,
+        editor_rect: egui::Rect,
+        divider: egui::Rect,
+        strip_rect: egui::Rect,
+        ui_time: f64,
+        edits: &mut FrameEdits,
+    ) {
+        use crate::app_settings::{
+            DEVICES_UNDER_DEFAULT_HEIGHT, DEVICES_UNDER_MAX_HEIGHT, DEVICES_UNDER_MIN_HEIGHT,
+        };
+        let response = ui
+            .interact(
+                divider,
+                ui.scope_id().with("devices_under_divider"),
+                egui::Sense::click_and_drag(),
+            )
+            .on_hover_text("Drag to resize the Devices strip · double-click to reset");
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Splitter, true, "Resize Devices strip")
+        });
+        let active = response.hovered() || response.dragged();
+        if active {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        }
+        let color = if active {
+            theme::role::ACCENT
+        } else {
+            theme::palette::BORDER
+        };
+        ui.painter().hline(
+            divider.x_range(),
+            divider.center().y,
+            egui::Stroke::new(if active { 2.0 } else { 1.0 }, color),
+        );
+        ui.painter().rect_filled(
+            egui::Rect::from_center_size(divider.center(), egui::vec2(28.0, 3.0)),
+            1.5,
+            if active {
+                theme::role::ACCENT
+            } else {
+                theme::palette::BORDER_STRONG
+            },
+        );
+        if response.double_clicked() {
+            self.layout.devices_under_height = DEVICES_UNDER_DEFAULT_HEIGHT;
+        } else if response.dragged() {
+            // Dragging down grows the editor and shrinks the strip.
+            let max = (strip_rect.height() + editor_rect.height() - MIN_CLIP_EDITOR_ABOVE_DEVICES)
+                .clamp(DEVICES_UNDER_MIN_HEIGHT, DEVICES_UNDER_MAX_HEIGHT);
+            self.layout.devices_under_height = (strip_rect.height() - response.drag_delta().y)
+                .clamp(DEVICES_UNDER_MIN_HEIGHT, max);
+        }
+
+        let focused = self.focus.editor == EditorFocus::Devices;
+        let mut hide = false;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(strip_rect), |ui| {
+            ui.set_clip_rect(strip_rect.intersect(ui.clip_rect()));
+            ui.horizontal(|ui| {
+                let name = if self.master_selected() {
+                    "Master".to_owned()
+                } else {
+                    self.active_track_id()
+                        .and_then(|id| self.project.track(id))
+                        .map_or_else(String::new, |t| t.name.clone())
+                };
+                let heading = theme::editor_heading(ui, &format!("Devices · {name}"), focused);
+                if heading.clicked() {
+                    self.focus.editor = EditorFocus::Devices;
+                }
+                if std::mem::take(&mut self.device_chain.strip_focus_request) {
+                    // Tab continues from here into the device cards.
+                    heading.request_focus();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    hide = ui
+                        .add(
+                            theme::Button::icon(theme::Icon::Close)
+                                .small()
+                                .kind(theme::Kind::Ghost)
+                                .tooltip(
+                                    "Hide the Devices strip (View ▸ Devices Under Clip Editor)",
+                                ),
+                        )
+                        .clicked();
+                    ui.label(
+                        egui::RichText::new(CommandId::ToggleDevices.hint(ui.ctx(), "Switch keys"))
+                            .small()
+                            .color(theme::palette::TEXT_FAINT),
+                    );
+                });
+            });
+            let (gesture, discrete) = self.draw_device_chain(ui, ui_time);
+            edits.gesture |= gesture;
+            edits.discrete |= discrete;
+        });
+        self.device_chain.strip_rect = Some(strip_rect);
+        if hide {
+            self.set_devices_under(false);
+            return;
+        }
+
+        // A press in the strip gives it the keys; a press in the clip editor
+        // takes them back (the piano roll also claims them itself).
+        if let Some(origin) = ui.input(|i| {
+            i.pointer
+                .any_pressed()
+                .then(|| i.pointer.press_origin())
+                .flatten()
+        }) {
+            if strip_rect.contains(origin) {
+                self.focus.editor = EditorFocus::Devices;
+            } else if editor_rect.contains(origin) && self.focus.editor == EditorFocus::Devices {
+                self.focus.editor = EditorFocus::PianoRoll;
+            }
+        }
+        if std::mem::take(&mut self.device_chain.strip_clear_focus) {
+            ui.ctx().memory_mut(|m| m.stop_text_input());
+            self.device_chain.strip_last_focused = None;
+            return;
+        }
+        // Tab traversal: follow egui's widget focus across the two panes.
+        let widget = ui.ctx().memory(|m| m.focused());
+        if widget != self.device_chain.strip_last_focused {
+            self.device_chain.strip_last_focused = widget;
+            if let Some(rect) = widget
+                .and_then(|id| ui.ctx().read_response(id))
+                .map(|r| r.rect)
+            {
+                if strip_rect.contains(rect.center()) {
+                    self.focus.editor = EditorFocus::Devices;
+                } else if editor_rect.contains(rect.center())
+                    && self.focus.editor == EditorFocus::Devices
+                {
+                    self.focus.editor = EditorFocus::PianoRoll;
+                }
+            }
+        }
     }
 }

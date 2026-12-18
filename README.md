@@ -13,6 +13,7 @@ into MIDI.
 | `daw-engine` | The real-time audio graph, sequencer, synth, effects, audio file decoding, export, MIDI input and output, audio devices, and CLAP hosting. |
 | `daw-plugins` | The built-in instruments and effects, listed in [plugins/README.md](plugins/README.md). |
 | `daw-transcribe` | Audio to MIDI: stem separation, transcription and import. See [AUDIO_TO_MIDI.md](AUDIO_TO_MIDI.md). |
+| `daw-mcp` | Live Co-Producer tools, musical notation, offline analysis and the local MCP bridge. |
 | `daw-ui` | The egui desktop application. |
 | `overdaw-clap` | Packages the built-in plug-ins as `OverDAW.clap` for other hosts. |
 
@@ -29,11 +30,16 @@ to build them locally, and first-launch warnings on unsigned builds.
 The repository pins its Rust version in `rust-toolchain.toml`, so `rustup`
 installs the right toolchain on the first build.
 
-On Linux, install the audio and windowing headers first:
+On Linux, install the audio and windowing headers, and lilv for LV2
+plug-ins, first:
 
 ```sh
-sudo apt-get install libasound2-dev libudev-dev libxkbcommon-dev
+sudo apt-get install libasound2-dev libudev-dev libxkbcommon-dev liblilv-dev
 ```
+
+On Fedora the lilv package is `lilv-devel`; on Arch it is `lilv`. To build
+without LV2 support (and without lilv), pass `--no-default-features` to
+`daw-engine`.
 
 Build the isolated CLAP host and run the app:
 
@@ -43,7 +49,9 @@ cargo run --release -p daw-ui
 ```
 
 On Linux, keep `overdaw-plugin-host` beside `daw-ui` when installing the
-release binaries. The debug helper built for tests is not used by a release
+release binaries. LV2 plug-ins (from `LV2_PATH`, `~/.lv2`, `/usr/lib/lv2`
+and `/usr/local/lib/lv2`) always run inside it, so they also need the
+helper. See [docs/linux-plugins.md](docs/linux-plugins.md). The debug helper built for tests is not used by a release
 build. Projects with isolated plug-ins need the helper to play them; OverDAW
 will not silently switch those plug-ins to in-process playback.
 
@@ -52,6 +60,28 @@ Optional features, passed to `daw-ui`:
 - `jack`, `pipewire`, `asio`: extra audio backends.
 - `onnx`: neural stem separation and transcription through ONNX Runtime.
   `cuda`, `directml`, `coreml`, `rocm` and `migraphx` add GPU providers.
+- `youtube`: import audio from a YouTube or other video URL through `yt-dlp`
+  and `ffmpeg`. Off by default; check the site's terms before downloading.
+
+## Live Co-Producer
+
+Open **View → Co-Producer MCP** and choose **Enable Server**. The server
+starts disabled on a fresh install. Use **Copy stdio MCP config** to connect
+a local MCP client, or copy the loopback HTTP URL and bearer token. Keep the
+token private. The stdio bridge connects to the most recently published window
+on its first live request. Reconnect and inspect the project again after
+switching windows or opening another project.
+
+Start with **Read-Only Lock** to inspect the arrangement and meters. OverDAW
+remembers the lock across restarts. Unlock to edit, control playback or bounce.
+A batch is one undo step. Updating a drum grid preserves manual MIDI by
+default. Explicitly passing `replace_modified_midi: true` discards that clip's
+manual edits, controllers and takes.
+
+Bounces use a separate worker. Supply a new `.wav` path or keep the unique
+temporary file returned in `wav_path`. Existing files cannot be replaced.
+Check `stem_failures` for tracks that could not be measured. If a request
+times out after starting, inspect the project before retrying.
 
 ## Start a new song from an existing setup
 
@@ -175,7 +205,8 @@ cargo test --workspace
 ```
 
 The plug-in isolation tests need the `overdaw-plugin-host` binary, so build it
-before running the tests.
+before running the tests. The LV2 tests compile a small test plug-in with the
+system C compiler (`cc`, or `$CC`) and skip when there is none.
 
 ## License
 

@@ -508,7 +508,12 @@ impl DawApp {
             match &panel.file_path {
                 Some(path) => AudioSource::File(path.clone()),
                 None => {
-                    self.set_status("Choose an audio file or paste a YouTube URL", true, ui_time);
+                    let hint = if cfg!(feature = "youtube") {
+                        "Choose an audio file or paste a YouTube URL"
+                    } else {
+                        "Choose an audio file"
+                    };
+                    self.set_status(hint, true, ui_time);
                     return;
                 }
             }
@@ -1019,8 +1024,10 @@ impl DawApp {
             ui.label(
                 crate::theme::heading(if reviewing {
                     "Review & Choose Instruments"
-                } else {
+                } else if cfg!(feature = "youtube") {
                     "Import Audio / YouTube to MIDI"
+                } else {
+                    "Import Audio to MIDI"
                 })
                 .size(16.0),
             );
@@ -1426,6 +1433,7 @@ impl DawApp {
                 .show(ui, |ui| {
                     ui.set_width(516.0);
                     ui.add_enabled_ui(!running, |ui| {
+                        #[cfg(feature = "youtube")]
                         ui.horizontal(|ui| {
                             ui.label("YouTube URL");
                             ui.add(
@@ -2027,6 +2035,7 @@ mod tests {
         assert!(error.contains("Not enough track slots"), "{error}");
     }
 
+    #[cfg(feature = "youtube")]
     #[test]
     fn invalid_youtube_url_fails_fast_and_deterministically() {
         let mut app = DawApp::new();
@@ -2038,6 +2047,7 @@ mod tests {
         assert!(error.contains("not a URL"), "{error}");
     }
 
+    #[cfg(feature = "youtube")]
     #[test]
     fn youtube_without_yt_dlp_surfaces_an_actionable_error() {
         if daw_transcribe::ingest::find_executable("yt-dlp").is_some() {

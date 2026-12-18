@@ -9,9 +9,6 @@
 //! - Each on-state color has exactly one meaning (see [`role`]).
 //! - Heights come from [`Size`] (20 / 24 / 32 pt); radii from [`radius`] (4 / 8 / 12 / 16 pt).
 
-// The full kit is ported ahead of the surfaces that use it; later passes adopt the rest.
-#![allow(dead_code)]
-
 use std::sync::Arc;
 
 use eframe::egui::{
@@ -41,8 +38,6 @@ pub mod palette {
     pub const CANVAS: Color32 = Color32::from_rgb(13, 16, 23);
     /// Alternate bar shading on the canvas (zebra bars).
     pub const CANVAS_ALT: Color32 = Color32::from_rgb(17, 21, 30);
-    /// Pinned ruler strips above editing canvases.
-    pub const RULER: Color32 = Color32::from_rgb(20, 24, 33);
     /// Primary panels (`surface`).
     pub const BG1: Color32 = Color32::from_rgb(20, 24, 33);
     /// Tonal cards sitting on `BG1` (`surface_container`).
@@ -55,8 +50,6 @@ pub mod palette {
     pub const BG4: Color32 = Color32::from_rgb(51, 61, 79);
     /// Subtle structural hairline between sections (`outline_variant`, ~7% white).
     pub const DIVIDER: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18);
-    /// Subtle hairline for tonal outlines (~7% white).
-    pub const CARD_BORDER: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18);
     /// Control borders and text inputs (`outline`, ~16% white).
     pub const BORDER: Color32 = Color32::from_rgba_premultiplied(41, 41, 41, 41);
     /// Borders on hover / emphasis (~28% white).
@@ -79,8 +72,6 @@ pub mod palette {
     pub const TEXT_BRIGHT: Color32 = Color32::from_rgb(224, 232, 242);
     /// Placeholder text inside editors ("Audio unavailable").
     pub const TEXT_DIM: Color32 = Color32::from_rgb(155, 168, 185);
-    /// Text on a marker's flag.
-    pub const TEXT_ON_MARKER: Color32 = Color32::from_rgb(28, 22, 20);
     /// Pure white for selected handles, text on colored clips and light tints.
     /// Use [`super::alpha`] for the translucent hairlines and glints.
     pub const HIGHLIGHT: Color32 = Color32::WHITE;
@@ -351,11 +342,6 @@ pub(crate) fn medium() -> FontFamily {
 pub mod typography {
     use super::*;
 
-    /// 15 pt JetBrains Mono tabular readout (Position, BPM, Meter, Loop bounds).
-    pub fn readout() -> FontId {
-        FontId::new(15.0, FontFamily::Monospace)
-    }
-
     /// 15 pt Inter SemiBold (Window titles, empty-state heading, Inspector track title).
     pub fn title() -> FontId {
         FontId::new(15.0, semibold())
@@ -615,8 +601,6 @@ pub enum Icon {
     ChevronDown,
     Close,
     Fit,
-    #[allow(dead_code)] // Part of the icon set; kept available for help affordances.
-    Help,
     Window,
     Alert,
     /// Speaker: input monitoring.
@@ -627,10 +611,7 @@ pub enum Icon {
     Search,
     Undo,
     Redo,
-    #[allow(dead_code)] // Part of the icon set; not drawn anywhere yet.
-    Check,
     Music,
-    #[allow(dead_code)] // Part of the icon set; kept available for audio input headers.
     Mic,
     /// Vertical 3-dot overflow menu (`⋮`).
     MoreVert,
@@ -765,12 +746,6 @@ impl Button {
 
     pub fn accessible_label(mut self, text: impl Into<String>) -> Self {
         self.accessible_label = Some(text.into());
-        self
-    }
-
-    /// Overrides the corner radii (joined split buttons square their inner edges).
-    pub fn corners(mut self, corners: CornerRadius) -> Self {
-        self.corners = Some(corners);
         self
     }
 
@@ -1580,18 +1555,8 @@ impl<'a> Switch<'a> {
         self
     }
 
-    pub fn color(mut self, color: Color32) -> Self {
-        self.color = color;
-        self
-    }
-
     pub fn tooltip(mut self, text: impl Into<String>) -> Self {
         self.tooltip = Some(text.into());
-        self
-    }
-
-    pub fn accessible_label(mut self, text: impl Into<String>) -> Self {
-        self.accessible_label = Some(text.into());
         self
     }
 }
@@ -1759,18 +1724,11 @@ impl Dropdown {
         self
     }
 
-    #[allow(dead_code)]
-    pub fn min_width(mut self, min_width: f32) -> Self {
-        self.min_width = min_width;
-        self
-    }
-
     pub fn tooltip(mut self, text: impl Into<String>) -> Self {
         self.tooltip = Some(text.into());
         self
     }
 
-    #[allow(dead_code)]
     pub fn accessible_label(mut self, text: impl Into<String>) -> Self {
         self.accessible_label = Some(text.into());
         self
@@ -1891,45 +1849,6 @@ pub fn dialog_frame() -> egui::Frame {
         .corner_radius(CornerRadius::same(radius::LG))
         .shadow(SHADOW_ELEVATED)
         .inner_margin(Margin::same(16))
-}
-
-/// Borderless Material 3 dialog header bar: 15 pt title on left, optional badge, Ghost Close on right.
-/// Returns `true` when closed via the Close button.
-pub fn dialog_header(
-    ui: &mut Ui,
-    title: &str,
-    status_badge: Option<(&str, Color32)>,
-    open: &mut bool,
-) -> bool {
-    let mut closed = false;
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(title)
-                .family(semibold())
-                .size(15.0)
-                .color(palette::TEXT),
-        );
-        if let Some((text, color)) = status_badge {
-            ui.add_space(4.0);
-            badge(ui, text, color);
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .add(
-                    Button::icon(Icon::Close)
-                        .kind(Kind::Ghost)
-                        .tooltip("Close (Esc)")
-                        .accessible_label(format!("Close {title}")),
-                )
-                .clicked()
-            {
-                *open = false;
-                closed = true;
-            }
-        });
-    });
-    ui.add_space(8.0);
-    closed
 }
 
 /// Determinate Material 3 linear progress bar (`4 px` rounded track, animated primary fill).
@@ -2103,28 +2022,6 @@ pub fn param_with_reset(
     .inner
 }
 
-/// A captioned parameter row without an explicit reset point.
-pub fn param(
-    ui: &mut Ui,
-    label: &str,
-    value: &mut f32,
-    range: std::ops::RangeInclusive<f32>,
-    unit: Unit,
-    logarithmic: bool,
-) -> Response {
-    param_with_reset(ui, label, value, range, unit, logarithmic, None)
-}
-
-/// One caption plus an arbitrary widget on the same row.
-pub fn labeled(ui: &mut Ui, text: &str, add: impl FnOnce(&mut Ui) -> Response) -> Response {
-    ui.horizontal(|ui| {
-        caption_fixed(ui, text);
-        ui.spacing_mut().slider_width = (ui.available_width() - 62.0).max(48.0);
-        add(ui)
-    })
-    .inner
-}
-
 /// Pane title for the editor that owns note or clip shortcuts. The focused pane gets a single
 /// 6 px focus dot left of its title (its workspace well also gets a focus perimeter).
 pub fn editor_heading(ui: &mut Ui, text: &str, active: bool) -> Response {
@@ -2200,23 +2097,6 @@ pub fn dashed_button(ui: &mut Ui, text: &str) -> Response {
     let galley = painter.layout_no_wrap(format!("+  {text}"), typography::label_regular(), ink);
     painter.galley(rect.center() - galley.size() / 2.0, galley, ink);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// Rounded workspace well behind an editor pane (arrangement, editors, mixer).
-pub fn workspace_well(painter: &egui::Painter, rect: Rect, fill: Color32) {
-    painter.rect_filled(rect, CornerRadius::same(radius::SM), fill);
-}
-
-/// Focus perimeter drawn over a workspace well whose editor owns the keyboard.
-pub fn workspace_focus(painter: &egui::Painter, rect: Rect, active: bool) {
-    if active {
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(radius::SM),
-            Stroke::new(1.0, role::FOCUS.gamma_multiply(0.45)),
-            StrokeKind::Inside,
-        );
-    }
 }
 
 /// Section heading in semibold (15 pt Title).
@@ -2833,15 +2713,6 @@ pub fn paint_icon(painter: &egui::Painter, icon: Icon, center: Pos2, size: f32, 
                 painter.line_segment([corner, corner - vec2(0.0, 0.3 * sy) * size], thin);
             }
         }
-        Icon::Help => {
-            painter.text(
-                center,
-                egui::Align2::CENTER_CENTER,
-                "?",
-                FontId::new(size * 1.15, semibold()),
-                color,
-            );
-        }
         Icon::Window => {
             let r = Rect::from_center_size(center, vec2(size * 0.95, size * 0.8));
             painter.rect_stroke(r, 1.5, thin, StrokeKind::Inside);
@@ -2915,12 +2786,6 @@ pub fn paint_icon(painter: &egui::Painter, icon: Icon, center: Pos2, size: f32, 
                     p(-0.36 * dir, -0.18),
                     p(-0.12 * dir, 0.02),
                 ],
-                thin,
-            ));
-        }
-        Icon::Check => {
-            painter.add(egui::Shape::line(
-                vec![p(-0.38, 0.02), p(-0.10, 0.30), p(0.42, -0.28)],
                 thin,
             ));
         }

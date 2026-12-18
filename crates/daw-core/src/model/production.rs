@@ -85,8 +85,8 @@ impl Project {
         // normal routing checks after removing all recalled sends.
         for s in snapshot.strips.iter().take(MAX_TRACKS) {
             for send in s.sends.iter().take(MAX_RETURNS) {
-                if self.set_send_level(s.id, send.return_id, send.level) {
-                    self.set_send_pre_fader(s.id, send.return_id, send.pre_fader);
+                if let Some(track) = self.checked_send_track(s.id, send.return_id, send.level) {
+                    track.set_send_with_tap(*send);
                 }
             }
         }
@@ -291,6 +291,51 @@ mod tests {
         assert_eq!(p.track(track).unwrap().pan, -0.3);
         assert_eq!(p.track(track).unwrap().send_level(bus), 0.);
     }
+    #[test]
+    fn cue_send_recall_keeps_a_zero_pre_tap_but_not_a_deleted_return() {
+        let mut p = Project::default();
+        let src = p.tracks[0].id;
+        let cue = p.add_return_track("Headphones").unwrap();
+        // A zero Pre send is a deliberate state supported by Sends on Faders.
+        p.track_mut(src).unwrap().sends.push(TrackSend {
+            return_id: cue,
+            level: 0.0,
+            pre_fader: true,
+        });
+        let mut lane = AutomationLane {
+            enabled: true,
+            ..Default::default()
+        };
+        lane.insert_point(0, 0.7);
+        p.track_mut(src).unwrap().send_automation.push(SendLane {
+            return_id: cue,
+            lane,
+        });
+        let expected = p.track(src).unwrap().routing();
+        p.capture_mix(0);
+        let json = p.to_json_pretty().unwrap();
+        let mut p = Project::from_json(&json).unwrap();
+        p.track_mut(src).unwrap().sends.clear();
+        p.recall_mix(0);
+        assert_eq!(p.track(src).unwrap().routing(), expected);
+        assert!(p.set_send_pre_fader(src, cue, false));
+        assert!(
+            p.track(src).unwrap().sends.is_empty(),
+            "a silent Post tap needs no static entry"
+        );
+        assert!(
+            p.track(src)
+                .unwrap()
+                .routing()
+                .3
+                .contains(&(cue, 0.0, false)),
+            "send automation still has a route"
+        );
+        assert!(p.delete_track(cue));
+        p.recall_mix(0);
+        assert!(p.track(src).unwrap().sends.is_empty());
+    }
+
     #[test]
     fn dropout_positions_follow_loop_repetitions_and_take_offsets() {
         let mut p = Project::demo_4bar();

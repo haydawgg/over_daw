@@ -10,6 +10,10 @@ pub(crate) enum EditorFocus {
     Mixer,
     #[default]
     PianoRoll,
+    /// The Devices strip under the clip editor: neither editor owns the
+    /// editing keys, so Delete or arrows on a device card never edit the
+    /// clip or the arrangement behind it.
+    Devices,
 }
 
 impl EditorFocus {
@@ -85,11 +89,11 @@ pub(crate) enum Escape {
 pub(crate) enum Window {
     Inspector,
     Tempo,
-    Studio,
     Reliability,
     Settings,
     Plugin,
     Shortcuts,
+    Guide,
     Export,
     MissingMedia,
 }
@@ -99,11 +103,11 @@ impl Window {
         match self {
             Self::Inspector => egui::Id::unique("Track Inspector"),
             Self::Tempo => egui::Id::unique("arrangement_tempo_change"),
-            Self::Studio => egui::Id::unique("Studio"),
             Self::Reliability => egui::Id::unique("Session reliability"),
             Self::Settings => egui::Id::unique("Audio & MIDI Settings"),
             Self::Plugin => egui::Id::NULL.with("clap_plugin_editor_window"),
             Self::Shortcuts => egui::Id::unique("Keyboard Shortcuts"),
+            Self::Guide => egui::Id::unique("Quick Guide"),
             Self::Export => egui::Id::unique("Export Audio"),
             Self::MissingMedia => egui::Id::unique("Missing Media"),
         }
@@ -136,7 +140,7 @@ impl ModalStack {
                 Some(Modal::Files)
             } else if app.audio_to_midi.open {
                 Some(Modal::AudioImport)
-            } else if app.youtube_import.open {
+            } else if app.youtube_import_open() {
                 Some(Modal::YouTubeImport)
             } else if app.palette.is_open() {
                 Some(Modal::Palette)
@@ -161,10 +165,10 @@ impl ModalStack {
                     app.bottom_tab != crate::BottomTab::Mixer && app.timeline.tempo_lane.editing(),
                 ),
                 (Window::Reliability, app.reliability.open),
-                (Window::Studio, app.studio.open),
                 (Window::Settings, app.layout.show_audio_settings),
                 (Window::Plugin, app.clap.editor_slot.is_some()),
                 (Window::Shortcuts, app.layout.show_shortcuts),
+                (Window::Guide, app.layout.show_guide),
                 (Window::Export, app.files.export.open),
                 (Window::MissingMedia, app.files.show_missing_media),
             ],
@@ -178,9 +182,7 @@ impl ModalStack {
                 .iter()
                 // The inspector is a modeless panel at every zoom. Keep
                 // it in the stack for Escape, not as a transport lock.
-                .any(|&(w, open)| {
-                    open && !matches!(w, Window::Plugin | Window::Studio | Window::Inspector)
-                })
+                .any(|&(w, open)| open && !matches!(w, Window::Plugin | Window::Inspector))
     }
 
     fn top_window(&self, ctx: &Context) -> Option<Window> {
@@ -326,16 +328,17 @@ impl DawApp {
             return None;
         }
         match pass.window {
-            Some(Window::Studio) => self.studio.open = false,
             Some(Window::Reliability) => self.reliability.open = false,
             Some(Window::Settings) => self.layout.show_audio_settings = false,
             Some(Window::Shortcuts) => self.layout.show_shortcuts = false,
+            Some(Window::Guide) => self.layout.show_guide = false,
             Some(Window::Tempo) => self.timeline.tempo_lane.cancel_editor(),
             Some(Window::Plugin) => self.clap.editor_slot = None,
             Some(Window::Inspector) => self.layout.show_compact_inspector = false,
             // These windows have explicit close controls only.
             Some(Window::Export | Window::MissingMedia) => return None,
             None if self.timeline.cancel_punch_drag() => {}
+            None if self.timeline.clear_range_selection() => {}
             None if self.midi_learn.mode => return Some(Escape::ExitLearn),
             None if self.recording.session.is_some() => return Some(Escape::CancelRecording),
             None => return Some(Escape::ReleaseNotes),

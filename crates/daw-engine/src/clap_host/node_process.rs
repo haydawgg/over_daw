@@ -108,6 +108,11 @@ impl ClapAudioNode {
             AudioInstance::Local(p) => p,
             #[cfg(plugin_bridge)]
             AudioInstance::Remote(_) => return,
+            AudioInstance::Child(_) => {
+                self.acknowledge_params();
+                self.input_events.clear();
+                return;
+            }
         };
         let requested = processor.access_shared_handler(OverDawSharedHandler::take_flush_requested);
         if let Some(params) = self.params
@@ -134,6 +139,7 @@ impl ClapAudioNode {
             AudioInstance::Local(p) => p.reset(),
             #[cfg(plugin_bridge)]
             AudioInstance::Remote(remote) => remote.reset(),
+            AudioInstance::Child(_) => {}
         }
         // Same lifecycle sync as bypass toggling: pending mirrored events
         // belong to the pre-reset world, and the child must reset too or
@@ -359,6 +365,8 @@ impl ClapAudioNode {
                     AudioInstance::Local(p) => p,
                     #[cfg(plugin_bridge)]
                     AudioInstance::Remote(_) => unreachable!(),
+                    // Child-only nodes always have an isolated backend.
+                    AudioInstance::Child(_) => unreachable!(),
                 };
                 match processor.ensure_processing_started() {
                     Ok(processor) => started = Some(processor),
@@ -444,6 +452,7 @@ impl ClapAudioNode {
             }
             #[cfg(plugin_bridge)]
             AudioInstance::Remote(_) => (),
+            AudioInstance::Child(_) => (),
         }
     }
 
@@ -459,6 +468,7 @@ impl ClapAudioNode {
             AudioInstance::Local(PluginAudioProcessor::Stopped(stopped)) => Some(stopped),
             #[cfg(plugin_bridge)]
             AudioInstance::Remote(_) => None,
+            AudioInstance::Child(_) => None,
         }
     }
 }

@@ -30,16 +30,16 @@ pub(crate) struct CommandSpec {
 
 // Generate both the ordered catalog and an exhaustive lookup from one declaration.
 macro_rules! commands {
-    ($($id:ident, $group:ident, $label:literal $(, $key:expr)*;)+) => {
+    ($($(#[$meta:meta])* $id:ident, $group:ident, $label:literal $(, $key:expr)*;)+) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-        pub(crate) enum CommandId { $($id,)+ }
+        pub(crate) enum CommandId { $($(#[$meta])* $id,)+ }
 
         impl CommandId {
-            pub const ALL: &'static [Self] = &[$(Self::$id,)+];
-            pub fn code(self) -> &'static str { match self { $(Self::$id => stringify!($id),)+ } }
+            pub const ALL: &'static [Self] = &[$($(#[$meta])* Self::$id,)+];
+            pub fn code(self) -> &'static str { match self { $($(#[$meta])* Self::$id => stringify!($id),)+ } }
             pub fn spec(self) -> CommandSpec {
                 match self {
-                    $(Self::$id => { const KEYS: &[Shortcut] = &[$($key,)*]; CommandSpec { label: $label, group: Group::$group, keys: KEYS } },)+
+                    $($(#[$meta])* Self::$id => { const KEYS: &[Shortcut] = &[$($key,)*]; CommandSpec { label: $label, group: Group::$group, keys: KEYS } },)+
                 }
             }
         }
@@ -72,6 +72,7 @@ commands! {
     ReverbReturn, General, "Add Reverb Return";
     DelayReturn, General, "Add Delay Return";
     GroupBus, General, "Add Group Bus";
+    AddVca, General, "Add VCA Fader";
     CreateSubmix, General, "Create Submix…";
     NewPattern, General, "New Step Pattern";
     ConvertPattern, General, "Convert Step Pattern to MIDI";
@@ -88,6 +89,7 @@ commands! {
     OpenDemo, General, "Open Demo";
     StartScreen, General, "Start Screen…";
     ImportAudio, General, "Import Audio";
+    #[cfg(feature = "youtube")]
     ImportYouTube, General, "Import YouTube Audio as MP3";
     ImportMidi, General, "Import MIDI";
     ExportAudio, General, "Export Audio";
@@ -100,7 +102,6 @@ commands! {
     ChooseReference, General, "Choose Reference Audio…";
     ToggleReference, General, "Switch A/B Reference Monitoring";
     ClearReference, General, "Clear Reference Audio";
-    Studio, General, "Studio · Sections, Folders, Takes and Mix";
     Reliability, General, "Session Reliability";
     InputSettings, General, "Audio Input Settings";
     SetTempo, General, "Set Tempo";
@@ -110,13 +111,18 @@ commands! {
     DrumTrack, General, "Add Drum Track";
     AudioSettings, General, "Audio Settings";
     Shortcuts, General, "Keyboard Shortcuts", plain(Key::F1);
+    Guide, General, "Quick Guide";
     SampleBrowser, General, "Toggle Sample Browser";
     CollectMedia, General, "Collect All Media…";
+    #[cfg(feature = "youtube")]
     AudioToMidi, General, "Import Audio / YouTube to MIDI…";
+    #[cfg(not(feature = "youtube"))]
+    AudioToMidi, General, "Import Audio to MIDI…";
     Freeze, General, "Freeze / Unfreeze Track";
     Bounce, General, "Bounce Track to Audio on New Track";
     BounceInPlace, General, "Bounce Track in Place";
     ToggleDevices, General, "Switch Clip Editor / Devices", Shortcut::new(Modifiers::SHIFT, Key::Tab);
+    DevicesUnderEditor, General, "Devices Under Clip Editor";
     Inspector, General, "Toggle Track Inspector";
     TempoLane, General, "Toggle Tempo Lane";
     Tuner, General, "Toggle Chromatic Tuner";
@@ -126,6 +132,7 @@ commands! {
     ExtractGuitar, General, "Extract Guitar (noncommercial)";
     SliceToDrumRack, General, "Slice to Drum Rack";
     ConsolidateClip, General, "Consolidate";
+    StripSilence, General, "Strip Silence…";
     TranscribeClip, General, "Transcribe Clip to MIDI";
     TranscribeDrums, General, "Transcribe Clip as Drums";
     SliceSampler, General, "Slice Audio Clip to Sampler";
@@ -144,6 +151,7 @@ commands! {
     ZoomOut, General, "Zoom Out", zoom::ZOOM_OUT;
     ActualSize, General, "Actual Size", zoom::ZOOM_RESET;
     Overview, General, "Song Overview";
+    ClockTime, General, "Show Time as Minutes:Seconds";
     Tips, General, "Tips Strip";
     ReduceMotion, General, "Reduce Motion";
     Rename, Arrangement, "Rename Clip or Track", plain(Key::F2);
@@ -230,6 +238,10 @@ impl CommandId {
             Self::DrumTrack => &["drums"],
             Self::OpenPiano => &["piano"],
             Self::ShowDevices => &["effects", "fx"],
+            Self::Reliability => &["takes", "gaps", "plug-in cpu", "dropouts"],
+            Self::AddVca => &["vca", "fader group", "dca"],
+            Self::Mixer => &["snapshot", "mix a/b"],
+            Self::DevicesUnderEditor => &["device strip", "split devices", "instrument"],
             _ => &[],
         }
     }
@@ -242,13 +254,13 @@ impl CommandId {
             CollectMedia => "Collect All Media & Save…",
             ImportMidi => "Import MIDI…",
             ImportAudio => "Import Audio…",
+            #[cfg(feature = "youtube")]
             ImportYouTube => "Import YouTube Audio…",
             AudioSettings => "Audio & MIDI Settings…",
             ExportMidi => "Export MIDI…",
             ExportAudio => "Export Audio…",
             ExportStems => "Export Stems…",
             ReleaseNotes => "Release All Notes",
-            Studio => "Studio",
             Inspector => "Track Inspector",
             KeyboardPanel => "Keyboard Panel",
             Shortcuts => "Keyboard Shortcuts",
@@ -342,11 +354,16 @@ impl DawApp {
                 room && !self.undo.gesture_in_progress
                     && self.project.group_count() < daw_core::MAX_GROUPS
             }
+            AddVca => {
+                room && !self.undo.gesture_in_progress
+                    && self.project.vca_count() < daw_core::MAX_VCAS
+            }
             DuplicateTrack => {
                 room && !self.undo.gesture_in_progress
                     && track().is_some_and(|t| {
                         (!t.is_return() || self.project.return_count() < daw_core::MAX_RETURNS)
                             && (!t.is_group() || self.project.group_count() < daw_core::MAX_GROUPS)
+                            && (!t.is_vca() || self.project.vca_count() < daw_core::MAX_VCAS)
                     })
             }
             ReverbReturn | DelayReturn => {
@@ -394,8 +411,8 @@ impl DawApp {
                         (id != Bounce || room) && (!t.clips.is_empty() || !t.audio_clips.is_empty())
                     }
             }),
-            SplitIntoStems | ExtractGuitar | SliceToDrumRack | ConsolidateClip | TranscribeClip
-            | TranscribeDrums => {
+            SplitIntoStems | ExtractGuitar | SliceToDrumRack | ConsolidateClip | StripSilence
+            | TranscribeClip | TranscribeDrums => {
                 (id != ExtractGuitar || cfg!(feature = "onnx"))
                     && !self.audio_to_midi.is_running()
                     && self.recording.session.is_none()
@@ -495,6 +512,7 @@ impl DawApp {
             }
             MissingMedia => self.files.show_missing_media = true,
             Overview => self.transport.show_overview = !self.transport.show_overview,
+            ClockTime => self.transport.show_clock = !self.transport.show_clock,
             Tips => {
                 self.layout.tips_dismissed = !self.layout.tips_dismissed;
                 self.save_settings();
@@ -663,6 +681,7 @@ impl DawApp {
                 app.project.add_marker(app.transport.playhead_tick);
             }),
             GroupBus => self.edit(edit::Sync::NONE, |app| app.add_group(time)),
+            AddVca => self.edit(edit::Sync::NONE, |app| app.add_vca(time)),
             CreateSubmix => self.open_submix(),
             NewPattern => self.new_pattern(),
             ConvertPattern => {
@@ -743,6 +762,7 @@ impl DawApp {
             OpenDemo => self.request_project_action(ProjectAction::Demo, time),
             StartScreen => self.layout.show_start = true,
             ImportAudio => self.files.picker = Some(FilePicker::ImportAudio),
+            #[cfg(feature = "youtube")]
             ImportYouTube => self.youtube_import.show(),
             ImportMidi => self.files.picker = Some(FilePicker::ImportMidi),
             ExportMidi => self.files.picker = Some(FilePicker::ExportMidi),
@@ -790,7 +810,6 @@ impl DawApp {
             ChooseReference => self.choose_reference(),
             ToggleReference => self.toggle_reference(),
             ClearReference => self.clear_reference(),
-            Studio => self.studio.open = !self.studio.open,
             Reliability => self.reliability.open = true,
             InputSettings => self.open_input_settings(),
             SetTempo => self.transport.focus_tempo = true,
@@ -808,6 +827,7 @@ impl DawApp {
             }
             AudioSettings => self.layout.show_audio_settings = true,
             Shortcuts => self.layout.show_shortcuts = !self.layout.show_shortcuts,
+            Guide => self.layout.show_guide = !self.layout.show_guide,
             SampleBrowser => {
                 let open = !self.samples.open;
                 self.set_sample_browser_open(open);
@@ -836,11 +856,16 @@ impl DawApp {
                 }
             }
             ToggleDevices => {
-                self.bottom_tab = match self.bottom_tab {
-                    BottomTab::Devices => BottomTab::PianoRoll,
-                    _ => BottomTab::Devices,
-                };
+                // With Devices under the clip editor, Shift+Tab moves the
+                // keyboard between the two instead of swapping the pane.
+                if !self.toggle_devices_strip_focus(ctx) {
+                    self.bottom_tab = match self.bottom_tab {
+                        BottomTab::Devices => BottomTab::PianoRoll,
+                        _ => BottomTab::Devices,
+                    };
+                }
             }
+            DevicesUnderEditor => self.set_devices_under(!self.layout.devices_under),
             Inspector => {
                 let panel = self.inspector_open_mut(modal_focus::compact(ctx));
                 *panel = !*panel;
@@ -875,6 +900,7 @@ impl DawApp {
             }
             SplitIntoStems | ExtractGuitar | SliceToDrumRack => self.start_clip_tracks(id, time),
             ConsolidateClip => self.consolidate_clip(time),
+            StripSilence => self.open_strip_silence(time),
             TranscribeClip | TranscribeDrums => {
                 use daw_transcribe::StemKind;
                 self.transcribe_clip(
