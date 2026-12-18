@@ -44,7 +44,12 @@ save_as() {
   echo 'No MIDI written by the native app' >&2; cat "$out/native.log"; return 1
 }
 
+sleep 1
 snap dial; key 2; snap press; key 3; snap bench
+# Capture the normal editor separately, with no experimental flag.
+OVERDAW_CAPTURE="$sandbox/original.ppm" OVERDAW_CAPTURE_SCENARIO=steps OVERDAW_CAPTURE_SIZE=1060x790 OVERDAW_CAPTURE_SCALE=1 timeout 75 "$bin" >"$out/original.log" 2>&1
+convert "$sandbox/original.ppm" "$out/original.png"
+xdotool windowfocus --sync "$win"
 # The original sounds and the selected seventh hi-hat survive view switches.
 save_as base
 key 2; key d; key 3; key a; save_as edited
@@ -57,7 +62,4 @@ key 1; snap compact
 xdotool mousemove --window "$win" 200 290 click --repeat 12 5
 sleep .4; snap compact-actions
 kill "$app"; wait "$app" || :; app=""
-# Compare against the unmodified Steps view, through normal no-flag routing.
-OVERDAW_CAPTURE="$sandbox/original.ppm" OVERDAW_CAPTURE_SCENARIO=steps OVERDAW_CAPTURE_SIZE=1060x790 OVERDAW_CAPTURE_SCALE=1 timeout 75 "$bin" >"$out/original.log" 2>&1
-convert "$sandbox/original.ppm" "$out/original.png"
 sha256sum "$out"/*.mid

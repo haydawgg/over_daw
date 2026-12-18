@@ -554,4 +554,83 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn pointer_patterns_paint_as_one_undo_and_timing_drag_stays_on_the_grabbed_cell() {
+        let mut lab = Lab::default();
+        let ctx = egui::Context::default();
+        let mut time = 0.;
+        let mut frame = |lab: &mut Lab, events| {
+            time += 1. / 60.;
+            let mut f = Rect::NOTHING;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 500.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let r = Rect::from_min_size(
+                        ui.next_widget_position(),
+                        vec2(ui.available_width(), 292.),
+                    );
+                    f = Rect::from_min_max(r.min + vec2(5., 26.), r.max - vec2(5., 4.));
+                    lab.figure(ui, &lab.view.palette());
+                },
+            );
+            output.textures_delta.clear();
+            f
+        };
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let moved = egui::Event::PointerMoved;
+        let f = frame(&mut lab, vec![]);
+        let (center, r, _) = position(f);
+        let p = radial(center, ring(r, 0), 1);
+        frame(&mut lab, vec![moved(p)]);
+        frame(&mut lab, vec![click(p, true)]);
+        frame(&mut lab, vec![click(p, false)]);
+        assert!(lab.groove.0[0][1].on);
+        assert_eq!((lab.voice, lab.step), (0, 1));
+
+        lab.mode(View::Press);
+        frame(&mut lab, vec![]);
+        let original = lab.groove;
+        let plot = press_rect(f);
+        let start = pos2(
+            plot.left() + plot.width() * 1.5 / 16.,
+            plot.bottom() - plot.height() * 0.25,
+        );
+        let end = pos2(
+            plot.left() + plot.width() * 3.5 / 16.,
+            plot.bottom() - plot.height() * 0.8,
+        );
+        frame(&mut lab, vec![moved(start)]);
+        frame(&mut lab, vec![click(start, true)]);
+        frame(&mut lab, vec![moved(end)]);
+        frame(&mut lab, vec![click(end, false)]);
+        let row = &lab.groove.0[0];
+        assert!(row[1].on && row[2].on && row[3].on);
+        assert!(row[1].velocity < row[2].velocity && row[2].velocity < row[3].velocity);
+        lab.undo();
+        assert_eq!(lab.groove, original);
+
+        lab.mode(View::Bench);
+        frame(&mut lab, vec![]);
+        let start = pocket_cell(f, 1).center();
+        let end = pocket_cell(f, 0).center();
+        frame(&mut lab, vec![moved(start)]);
+        frame(&mut lab, vec![click(start, true)]);
+        frame(&mut lab, vec![moved(end)]);
+        frame(&mut lab, vec![click(end, false)]);
+        assert_eq!((lab.step, lab.groove.0[0][1].offset), (1, -SHIFT));
+        assert_eq!(lab.groove.0[0][0], original.0[0][0]);
+        lab.undo();
+        assert_eq!(lab.groove, original);
+    }
 }
