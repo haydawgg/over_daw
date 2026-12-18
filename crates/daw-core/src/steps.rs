@@ -64,6 +64,13 @@ impl Default for Pattern {
     }
 }
 
+#[derive(Clone, Copy)]
+enum EndClamp {
+    WholeRoll,
+    // Before the fix, trailing repetitions were each pinned to the same tick.
+    LegacyNotes,
+}
+
 impl Pattern {
     pub fn valid(&self) -> bool {
         matches!(self.length, 16 | 32 | 64)
@@ -152,6 +159,10 @@ impl Pattern {
     }
 
     fn render(&self) -> Vec<MidiNote> {
+        self.render_with_end_clamp(EndClamp::WholeRoll)
+    }
+
+    fn render_with_end_clamp(&self, end_clamp: EndClamp) -> Vec<MidiNote> {
         let mut notes = Vec::new();
         let total = self.duration();
         for slot in 0..self.chain.len().max(1) {
@@ -175,8 +186,16 @@ impl Pattern {
                 let start = (slot as u64 * self.length as u64 + step) * TICKS + delay;
                 let interval = (TICKS - delay) / hit.repeats as u64;
                 let duration = interval * 3 / 4;
+                let repeats = u64::from(hit.repeats);
                 let start = start.saturating_add_signed(i64::from(hit.nudge));
-                for repeat in 0..hit.repeats as u64 {
+                // Nudge the whole roll together. When a late roll cannot fit,
+                // back it up just enough to leave its spacing and gates intact.
+                let span = match end_clamp {
+                    EndClamp::WholeRoll => (repeats - 1) * interval + duration,
+                    EndClamp::LegacyNotes => duration,
+                };
+                let start = start.min(total - span);
+                for repeat in 0..repeats {
                     notes.push(MidiNote {
                         channel: None,
                         id: 0,
@@ -186,7 +205,7 @@ impl Pattern {
                         } else {
                             hit.velocity
                         },
-                        // A late last hit still ends inside the pattern.
+                        // The per-note cap matters only for the legacy rendering.
                         start_tick: (start + repeat * interval).min(total - duration),
                         duration_ticks: duration,
                     });
@@ -219,12 +238,24 @@ impl Clip {
         {
             return false;
         }
-        let rendered = p.render();
-        rendered.len() == self.notes.len()
-            && rendered
-                .iter()
-                .zip(&self.notes)
-                .all(|(a, b)| *a == MidiNote { id: 0, ..*b })
+        let matches_take = |rendered: &[MidiNote]| {
+            rendered.len() == self.notes.len()
+                && rendered
+                    .iter()
+                    .zip(&self.notes)
+                    .all(|(a, b)| *a == MidiNote { id: 0, ..*b })
+        };
+        if matches_take(&p.render()) {
+            return true;
+        }
+        // Old saves store both pattern and MIDI. Leave their playback untouched
+        // on load; only an explicit pattern edit regenerates the take. Accept
+        // the old rendering only on an exact match, never a hand-edited take.
+        let last_bank = p.chain.last().copied().unwrap_or(p.solo);
+        (0..16).any(|lane| {
+            p.hit(last_bank, lane, p.length - 1)
+                .is_some_and(|hit| hit.repeats > 1 && hit.nudge > 0)
+        }) && matches_take(&p.render_with_end_clamp(EndClamp::LegacyNotes))
     }
 }
 
@@ -443,6 +474,97 @@ mod tests {
         );
         p.set(0, 1, 4, hit(MAX_NUDGE + 1));
         assert!(!p.valid(), "past half a step is not a valid pattern");
+    }
+
+    fn late_hat_roll() -> (Project, u64, u64, Pattern) {
+        let mut project = Project::default();
+        let track = project.add_track("End roll").unwrap();
+        let clip = project.add_pattern(track, 0).unwrap();
+        let mut pattern = Pattern::default();
+        pattern.swing[2] = 75;
+        pattern.set(
+            0,
+            2,
+            15,
+            Some(Hit {
+                repeats: 4,
+                nudge: MAX_NUDGE,
+                ..Hit::default()
+            }),
+        );
+        assert!(project.update_pattern(track, clip, pattern.clone()));
+        (project, track, clip, pattern)
+    }
+
+    #[test]
+    fn round2_late_ratchet_survives_both_pattern_playback_and_midi_export() {
+        let (mut project, track, clip, pattern) = late_hat_roll();
+        assert!(project.set_clip_looped(track, clip, true));
+        assert!(project.resize_clip(track, clip, 2 * pattern.duration()));
+        // A four-hit hat roll on the last swung step, repeated for two bars.
+        // Delay as far as possible without stacking notes or spilling over the downbeat.
+        let starts = [3784, 3799, 3814, 3829, 7624, 7639, 7654, 7669];
+        let seq = project.compile_sequence();
+        let compiled: Vec<_> = seq
+            .events
+            .iter()
+            .filter(|e| {
+                e.track_id == track
+                    && e.pitch == PITCHES[2]
+                    && e.kind == crate::NoteEventKind::NoteOn
+            })
+            .map(|e| e.tick)
+            .collect();
+        assert_eq!(
+            compiled, starts,
+            "every ratchet must produce its own attack"
+        );
+        let file = crate::export_project_to_midi_bytes(&project).unwrap();
+        let midi = crate::import_midi_bytes(&file).unwrap();
+        let track = midi.tracks.iter().find(|t| t.name == "End roll").unwrap();
+        let exported: Vec<_> = track.notes.iter().map(|n| n.start_tick).collect();
+        assert_eq!(exported, starts, "the exported beat must match playback");
+        assert!(track.notes.iter().all(|n| n.duration_ticks == 11));
+    }
+
+    #[test]
+    fn round2_reopening_an_old_end_roll_preserves_the_take_and_detects_manual_edits() {
+        let (mut project, track, clip, mut pattern) = late_hat_roll();
+        // 1.0 individually clamped each of these four notes to cycle_end - 11.
+        let notes = &mut project.clip_mut(track, clip).unwrap().notes;
+        assert_eq!(notes.len(), 4);
+        for n in &mut *notes {
+            n.start_tick = 3829;
+        }
+        let old_take = notes.clone();
+        let mut reopened = Project::from_json(&project.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(
+            reopened.clip(track, clip).unwrap().notes,
+            old_take,
+            "loading must not silently retime previously saved MIDI"
+        );
+        assert!(
+            reopened.clip(track, clip).unwrap().pattern_in_sync(),
+            "a previous-version take that matches exactly remains editable"
+        );
+
+        pattern.set(0, 0, 0, Some(Hit::default()));
+        let mut manual = reopened.clone();
+        manual.clip_mut(track, clip).unwrap().notes[0].velocity = 17;
+        let manual_before = manual.clone();
+        assert!(!manual.update_pattern(track, clip, pattern.clone()));
+        assert_eq!(manual, manual_before, "manual MIDI is never regenerated");
+
+        assert!(reopened.update_pattern(track, clip, pattern));
+        let edited = reopened.clip(track, clip).unwrap();
+        assert!(edited.pattern_in_sync());
+        let hats: Vec<_> = edited
+            .notes
+            .iter()
+            .filter(|n| n.pitch == PITCHES[2])
+            .map(|n| n.start_tick)
+            .collect();
+        assert_eq!(hats, [3784, 3799, 3814, 3829]);
     }
 
     #[test]

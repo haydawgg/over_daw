@@ -233,3 +233,85 @@ fn release_regression_cue_desk_can_dock_over_a_compact_drum_editor() {
     assert!(!w.app.timeline_visible(true), "explicit Expand still works");
     assert_eq!(w.app.pattern_target(), Some(target));
 }
+
+#[test]
+fn field_two_axis_touch_drag_returns_pan_and_gain_to_the_audible_mix() {
+    let mut w = Window::new(1280., 800.);
+    w.view(true);
+    w.settle();
+    w.click_at(w.find("Field").center());
+    w.settle();
+    let id = w.app.project.tracks[0].id;
+    w.app.selected_track_id = Some(id);
+    let t = w.app.project.track_mut(id).unwrap();
+    t.pan = -0.62;
+    t.volume = 0.9;
+    t.pan_automation = Default::default();
+    t.volume_automation = Default::default();
+    t.automation_mode = Some(daw_core::AutomationMode::Touch);
+    let before = t.clone();
+    w.app.project.transport.playing = true;
+    w.app.timeline.touch_return_ms = 0.;
+    w.app.transport.playhead_tick = 480;
+    w.step(vec![]);
+
+    let outer = w
+        .nodes
+        .iter()
+        .find(|(label, _, _)| label.starts_with("Stereo field"))
+        .unwrap()
+        .2;
+    // Locate the painted dot inside the widget's labelled plotting area.
+    let plot = egui::Rect::from_min_max(
+        outer.min + egui::vec2(41., 20.),
+        outer.max - egui::vec2(20., 23.),
+    );
+    let from = egui::pos2(
+        plot.left() + plot.width() * (1. + before.pan) * 0.5,
+        plot.bottom() - plot.height() * crate::mixer::gain_to_fader(before.volume),
+    );
+    let to = from + egui::vec2(plot.width() * 0.16, plot.height() * 0.22);
+    let press = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let undo_steps = w.app.undo.history.undo_len();
+    w.step(vec![egui::Event::PointerMoved(from)]);
+    w.step(vec![press(from, true)]);
+    w.step(vec![egui::Event::PointerMoved(to)]);
+    let t = w.app.project.track(id).unwrap();
+    assert!(
+        t.pan > before.pan + 0.15 && t.volume < before.volume * 0.8,
+        "the real pointer drag must move both axes"
+    );
+    let moved = (t.pan, t.volume);
+    // Window::step dispatches the UI. Supply the transport heartbeats that
+    // eframe normally dispatches in App::logic before the release frame.
+    w.app.transport.playhead_tick = 960;
+    w.app.poll_auto_write(w.time, true);
+    w.app.poll_auto_write(w.time + 1. / 60., false);
+    w.step(vec![press(to, false)]);
+    let t = w.app.project.track(id).unwrap();
+    assert_eq!(
+        (
+            t.pan_automation.value_at(960),
+            t.volume_automation.value_at(960)
+        ),
+        (Some(moved.0), Some(moved.1))
+    );
+    for tick in [479, 961] {
+        assert_eq!(
+            (
+                t.pan_automation.value_at(tick),
+                t.volume_automation.value_at(tick)
+            ),
+            (Some(before.pan), Some(before.volume)),
+            "original audible mix outside the gesture at {tick}"
+        );
+    }
+    assert_eq!(w.app.undo.history.undo_len(), undo_steps + 1);
+    w.app.perform_undo(w.time);
+    assert_eq!(w.app.project.track(id), Some(&before));
+}

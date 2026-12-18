@@ -174,11 +174,9 @@ impl DawApp {
             && self.effective_auto_mode(track_id) != crate::timeline::AutoWriteMode::Read
     }
 
-    /// Records one live automation point at the playhead (called from slider
-    /// drags while playing in Touch/Latch mode). Rewrites the segment since
-    /// the last write, enables the lane, and pushes updated sequence data
-    /// throttled to ~20 Hz.
-    #[cfg(test)]
+    /// Records one live automation point before its control's static value
+    /// is changed. A new lane reads its own pre-gesture value directly from
+    /// the project; only the first lane snapshots the batch for Undo.
     pub(crate) fn note_auto_write(
         &mut self,
         track_id: u64,

@@ -563,7 +563,9 @@ impl DawApp {
         // Overdub: merge into the existing clip overlapping the take window
         // (committed at take end) instead of creating an overlapping duplicate.
         if overdub {
-            let take_end = clip_start.saturating_add(clip_len);
+            // A new clip is padded to bars for arrangement. That padding isn't
+            // recorded time and must not select or untrim a neighboring clip.
+            let take_end = start_tick.saturating_add(rel_end.max(captured_end));
             // The take window may overlap a clip that starts after
             // some of the performance. Keep the whole take in a new clip
             // when merging would lose a leading note or controller.
@@ -575,14 +577,34 @@ impl DawApp {
                 .unwrap_or(0);
             let first_tick = clip_start.saturating_add(first_event);
             let event_end_tick = clip_start.saturating_add(event_end);
+            // A right trim only shortens the clip; the notes past its end stay
+            // in the source. Growing such a clip would make them audible again.
+            let hides_tail = |clip: &daw_core::Clip| {
+                !clip.looped
+                    && (clip.notes.iter().any(|n| n.end_tick() > clip.length_ticks)
+                        || clip
+                            .control_events
+                            .iter()
+                            .any(|p| p.tick >= clip.length_ticks))
+            };
             let existing = self.project.track(track_id).and_then(|track| {
                 track
                     .clips
                     .iter()
                     .filter(|clip| {
-                        clip.start_tick <= first_tick
+                        // A muted guide must stay silent. A Steps clip owns
+                        // its generated notes; appending raw notes would make
+                        // its editable pattern disagree with playback.
+                        !clip.muted
+                            && clip.pattern.is_none()
+                            && clip.start_tick <= first_tick
                             && clip.start_tick < take_end
-                            && clip.start_tick.saturating_add(clip.length_ticks) > clip_start
+                            && clip.start_tick.saturating_add(clip.length_ticks) > start_tick
+                            // Played past a trimmed end: keep the take whole in
+                            // a new clip rather than reveal the hidden tail.
+                            && (!hides_tail(clip)
+                                || event_end_tick
+                                    <= clip.start_tick.saturating_add(clip.length_ticks))
                             // Later repetitions are playback copies. Keep the
                             // whole take linear rather than hiding notes or
                             // controllers beyond the editable source cycle.
@@ -596,10 +618,11 @@ impl DawApp {
                             clip.id,
                             clip.start_tick,
                             clip.start_tick.saturating_add(clip.length_ticks),
+                            hides_tail(clip),
                         )
                     })
             });
-            if let Some((existing_id, existing_start, existing_end)) = existing {
+            if let Some((existing_id, existing_start, existing_end, hidden_tail)) = existing {
                 let local = |tick: u64| clip_start.saturating_add(tick) - existing_start;
                 for note in &notes {
                     self.project.add_note_with_channel(
@@ -622,13 +645,14 @@ impl DawApp {
                         point.channel,
                     );
                 }
-                let needed_end = existing_end.max(take_end);
-                if needed_end > existing_end {
-                    let _ = self.project.resize_clip(
-                        track_id,
-                        existing_id,
-                        needed_end - existing_start,
-                    );
+                if take_end > existing_end && !hidden_tail {
+                    // Keep the usual bar-aligned extension only when the
+                    // recorded pass genuinely outlasts the existing clip.
+                    // A trimmed clip keeps its length: its take ends inside.
+                    let new_end = clip_start.saturating_add(clip_len);
+                    let _ =
+                        self.project
+                            .resize_clip(track_id, existing_id, new_end - existing_start);
                 }
                 if let Some(clip) = self.project.clip_mut(track_id, existing_id) {
                     clip.notes.sort_by_key(|n| (n.start_tick, n.pitch));
