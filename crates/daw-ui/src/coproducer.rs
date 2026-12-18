@@ -10,11 +10,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc;
 
-use crate::plugin_worker::{self, McpBounce};
+mod bounce;
+mod samples;
+
+use bounce::PendingBounce;
 use daw_core::{DecodedAudio, MASTER_BUS_ID, Project};
 use daw_engine::DiscoveredClapPlugin;
 use daw_engine::clap_host::{ClapPluginRole, ClapTrackCommand};
-mod samples;
 use daw_mcp::default_discovery_path;
 use daw_mcp::plugins::{ParamDto, inspect_builtin_params, update_builtin_state_blob};
 use daw_mcp::protocol::{handle_request, tool_call_response};
@@ -44,7 +46,8 @@ pub(crate) struct CoProducerState {
     server: Option<LiveHttpServer>,
     generation: u64,
     samples: Option<PendingSamples>,
-    bounce: Option<(std::time::Instant, std::thread::JoinHandle<()>)>,
+    bounce: Option<PendingBounce>,
+    latest_bounce: Option<(u64, Arc<Value>)>,
     rpc_rx: Option<mpsc::Receiver<LiveRpcEnvelope>>,
 }
 
@@ -62,6 +65,7 @@ impl CoProducerState {
             generation: 0,
             samples: None,
             bounce: None,
+            latest_bounce: None,
             rpc_rx: None,
         }
     }
@@ -134,6 +138,7 @@ impl DawApp {
     }
 
     pub(crate) fn poll_coproducer(&mut self, ctx: &egui::Context, ui_time: f64) {
+        self.poll_coproducer_bounce();
         self.ensure_coproducer_server(ctx);
         if !self.coproducer.is_running() {
             return;
@@ -198,7 +203,7 @@ impl DawApp {
             return;
         }
         if tool == Some("bounce_and_analyze") {
-            self.spawn_coproducer_bounce(ctx, env);
+            self.spawn_coproducer_bounce(ctx, env, crate::plugin_worker::mcp_bounce);
         } else {
             self.execute_coproducer(env, ui_time);
         }
@@ -219,65 +224,6 @@ impl DawApp {
             self.coproducer.record_activity("Batch preview ready");
         }
         let _ = env.reply_tx.send(resp);
-    }
-
-    fn spawn_coproducer_bounce(&mut self, ctx: &egui::Context, env: LiveRpcEnvelope) {
-        if let Err(err) = self.coproducer_mutation_guard() {
-            return reject(env, err);
-        }
-        if let Some((started_at, job)) = self.coproducer.bounce.as_ref()
-            && !job.is_finished()
-        {
-            let elapsed = started_at.elapsed().as_secs();
-            return reject(
-                env,
-                format!("A Co-Producer bounce is already running ({elapsed}s elapsed)"),
-            );
-        }
-        let id = env.request.id.clone().unwrap_or(Value::Null);
-        let args_obj: Map<String, Value> = match env.request.params.get("arguments") {
-            None | Some(Value::Null) => Map::new(),
-            Some(Value::Object(map)) => map.clone(),
-            Some(_) => {
-                let _ = env.reply_tx.send(Some(tool_call_response(
-                    id,
-                    Err("tool arguments must be a JSON object".to_owned()),
-                )));
-                return;
-            }
-        };
-
-        let failures = self.snapshot_all_clap_states_into_project();
-        if let Some(err) = crate::clap_sync::snapshot_abort_message(&failures) {
-            return reject(env, err);
-        }
-        let job = McpBounce {
-            project: self.project.clone(),
-            origin: self.doc.path.clone(),
-            args: args_obj,
-        };
-        self.coproducer
-            .record_activity("Co-Producer: bounce_and_analyze");
-        let wake_ctx = ctx.clone();
-        let err_reply_tx = env.reply_tx.clone();
-        let reply_tx = env.reply_tx;
-        let err_id = id.clone();
-
-        match std::thread::Builder::new()
-            .name("overdaw-mcp-bounce".into())
-            .spawn(move || {
-                let result = plugin_worker::mcp_bounce(job);
-                let _ = reply_tx.send(Some(tool_call_response(id, result)));
-                wake_ctx.request_repaint();
-            }) {
-            Ok(handle) => self.coproducer.bounce = Some((std::time::Instant::now(), handle)),
-            Err(err) => {
-                let _ = err_reply_tx.send(Some(tool_call_response(
-                    err_id,
-                    Err(format!("failed to start offline bounce thread: {err}")),
-                )));
-            }
-        }
     }
 
     pub(crate) fn draw_coproducer_window(&mut self, ctx: &egui::Context) {
@@ -318,6 +264,9 @@ impl DawApp {
                     });
                 });
 
+                if let Some(report) = self.latest_coproducer_bounce() {
+                    bounce::draw_report(ui, &report);
+                }
                 if let Some(err) = &self.coproducer.last_error {
                     ui.colored_label(theme::role::DANGER, err);
                 }
@@ -1109,7 +1058,11 @@ mod tests {
         std::fs::write(path, bytes).unwrap();
     }
 
-    fn submit(app: &DawApp, tool: &str, args: Value) -> std::thread::JoinHandle<(u16, Vec<u8>)> {
+    pub(super) fn submit(
+        app: &DawApp,
+        tool: &str,
+        args: Value,
+    ) -> std::thread::JoinHandle<(u16, Vec<u8>)> {
         let server = app.coproducer.server.as_ref().unwrap();
         let port = server.port();
         let token = server.token().to_owned();
@@ -1129,7 +1082,7 @@ mod tests {
         }
     }
 
-    fn finish(
+    pub(super) fn finish(
         app: &mut DawApp,
         ctx: &egui::Context,
         client: std::thread::JoinHandle<(u16, Vec<u8>)>,

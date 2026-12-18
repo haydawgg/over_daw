@@ -623,14 +623,17 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "bounce_and_analyze",
-            "description": "Render the live project offline to a new WAV file (requires write access) and measure peak dBFS, RMS, crest factor, clipping, ITU-R BS.1770-4 LUFS, 6-band spectral balance, and per-track silence/headroom diagnostics.",
+            "description": "Render the live project offline to a new WAV file (requires write access) and measure peak dBFS, RMS, crest factor, clipping, ITU-R BS.1770-4 LUFS, 6-band spectral balance, and per-track silence/headroom diagnostics. Returns stem_coverage and, in the desktop, a comparison with the preceding successful bounce of this song when render settings and bounds match.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "range": { "type": "string", "enum": ["loop", "song"], "default": "loop" },
-                    "tail_secs": { "type": "number", "minimum": 0.0, "maximum": 30.0, "default": 0.5 },
+                    "range": { "type": "string", "enum": ["loop", "song"], "description": "Defaults to the enabled loop if valid, otherwise the full song." },
+                    "sample_rate": { "type": "integer", "enum": daw_engine::STANDARD_SAMPLE_RATES, "default": 48000 },
+                    "format": { "type": "string", "enum": ["float32", "pcm24", "pcm16"], "description": "Defaults to pcm24 with output_path and float32 otherwise." },
+                    "auto_plugin_tail": { "type": "boolean", "default": false },
+                    "tail_secs": { "type": "number", "minimum": 0.0, "maximum": 30.0, "default": 0.5, "description": "The renderer caps the configured tail at 10 seconds." },
                     "output_path": { "type": "string", "description": "Optional new .wav file. Existing files cannot be replaced. Defaults to a unique file in the system temp directory." },
-                    "analyze_tracks": { "type": "boolean", "default": true, "description": "Also inspect per-track stems for silent or muted-by-mistake tracks." }
+                    "analyze_tracks": { "type": "boolean", "default": true, "description": "Inspect up to 16 source tracks for silence and headroom." }
                 }
             }
         }),

@@ -110,10 +110,29 @@ Updating a drum grid preserves manual MIDI by
 default. Explicitly passing `replace_modified_midi: true` discards that clip's
 manual edits, controllers and takes.
 
-Bounces use a separate worker. Supply a new `.wav` path or keep the unique
-temporary file returned in `wav_path`. Existing files cannot be replaced.
-Check `stem_failures` for tracks that could not be measured. If a request
-times out after starting, inspect the project before retrying.
+`bounce_and_analyze` uses a separate worker. Supply a new `.wav` path or keep
+the unique temporary file returned in `wav_path`. Existing files cannot be
+replaced. If a request times out after starting, inspect the project before
+retrying.
+
+Expand **Latest bounce** in Co-Producer to see mix levels and track coverage.
+The desktop compares each successful bounce with the preceding successful
+bounce of the same open song. `comparison` is null on the first bounce or when
+`render` differs. This includes the range, tick and sample bounds, sample rate,
+WAV format, tail settings and actual frame count. Use the same format for both
+renders. Temporary WAVs default to float32 and custom paths default to pcm24.
+`comparison.before` and `comparison.after` contain the mix measurements.
+`comparison.delta` gives after minus before for peak, RMS, crest factor and
+integrated loudness. Missing loudness stays null. Opening another song resets
+the comparison even if a previous render finishes later.
+
+`stem_coverage` counts eligible source tracks, measured tracks, failed attempts
+and skipped tracks. The worker attempts the first 16 sources in project order.
+Groups, returns and VCA faders are excluded. With `analyze_tracks` disabled,
+all eligible tracks count as skipped. Only measured stems appear in `tracks`.
+Check `stem_failures` for render or decode errors. A track silence warning
+requires an unmuted track with an unmuted playback clip overlapping the
+rendered region, excluding the tail.
 
 ## Start a new song from an existing setup
 
