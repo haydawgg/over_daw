@@ -28,6 +28,16 @@ fn wait_for_child_exit(loaded: &LoadedClapPlugin) {
 /// Feeds `blocks` blocks of `input` through `node`; returns the left and
 /// right outputs. Live (ring) nodes are paced so the child keeps up.
 fn render(node: &mut ClapAudioNode, input: f32, blocks: usize) -> (Vec<f32>, Vec<f32>) {
+    render_sc(node, input, None, blocks)
+}
+
+/// Like [`render`], with a routed sidechain of constant `(left, right)`.
+fn render_sc(
+    node: &mut ClapAudioNode,
+    input: f32,
+    sidechain: Option<(f32, f32)>,
+    blocks: usize,
+) -> (Vec<f32>, Vec<f32>) {
     const FRAMES: usize = 64;
     let live = node
         .isolated
@@ -41,9 +51,11 @@ fn render(node: &mut ClapAudioNode, input: f32, blocks: usize) -> (Vec<f32>, Vec
     let (mut left, mut right) = (Vec::new(), Vec::new());
     for block in 0..blocks {
         let (mut l, mut r) = ([0.0_f32; FRAMES], [0.0_f32; FRAMES]);
-        node.process_block(
+        let side = sidechain.map(|(sl, sr)| ([sl; FRAMES], [sr; FRAMES]));
+        node.process_block_sc(
             &[input; FRAMES],
             &[input; FRAMES],
+            side.as_ref().map(|(sl, sr)| (sl.as_slice(), sr.as_slice())),
             &mut l,
             &mut r,
             FRAMES,
@@ -265,7 +277,8 @@ fn lv2_effect_round_trips_audio_parameters_latency_and_state() {
     assert!(params[1].is_stepped, "enumerations are stepped");
     assert_eq!(params[1].display, "Clean", "scale points label values");
     assert_eq!(loaded.format_param_value(6, 1.0).as_deref(), Some("Invert"));
-    assert_eq!(loaded.format_param_value(0, 0.5).as_deref(), Some("0.500"));
+    assert_eq!(params[0].display, "1.00 x", "the port's own unit");
+    assert_eq!(loaded.format_param_value(0, 0.5).as_deref(), Some("0.50 x"));
 
     let (left, right) = render(&mut node, 0.25, 2);
     assert!(left.iter().chain(&right).all(|s| (s - 0.25).abs() < 1e-6));
@@ -285,6 +298,14 @@ fn lv2_effect_round_trips_audio_parameters_latency_and_state() {
     node.queue_param_value(0, 0.5);
     render(&mut node, 0.25, 1);
 
+    // "Hot" mode reports 64 samples: the new latency applies without a reload.
+    node.queue_param_value(6, 2.0);
+    render(&mut node, 0.25, 1);
+    assert_eq!(node.latency(), 64, "a latency change applies at once");
+    node.queue_param_value(6, 1.0);
+    render(&mut node, 0.25, 1);
+    assert_eq!(node.latency(), 7);
+
     let saved = loaded.save_state_if_dirty().unwrap().unwrap();
     assert!(saved.starts_with(b"ODLV2"));
     let params = loaded.list_params();
@@ -293,6 +314,7 @@ fn lv2_effect_round_trips_audio_parameters_latency_and_state() {
         params[1].display, "Invert",
         "the save refreshes the controls"
     );
+    assert_eq!(params[0].display, "0.50 x");
     assert!(
         loaded.load_state(&saved).is_err(),
         "must remount both halves"
@@ -306,6 +328,23 @@ fn lv2_effect_round_trips_audio_parameters_latency_and_state() {
         "state restores gain and mode"
     );
     assert_eq!(restored.list_params()[0].value, 0.5);
+    drop(node);
+
+    // The isSideChain port is a sidechain, not a third main input: a
+    // routed key reaches it (mono, so L and R averaged), an unrouted one is
+    // silence.
+    let (sidechained, mut node) = load(Some(&saved));
+    assert!(sidechained.has_sidechain() && node.has_sidechain());
+    let (left, right) = render_sc(&mut node, 0.25, Some((0.5, 0.1)), 2);
+    assert!(
+        left.iter()
+            .chain(&right)
+            .all(|s| (s - (-0.125 + 0.3)).abs() < 1e-6),
+        "{:?}",
+        &left[..4]
+    );
+    let (left, _) = render(&mut node, 0.25, 1);
+    assert!(left.iter().all(|s| (s + 0.125).abs() < 1e-6));
     drop(node);
 
     // A bypassed child-only effect passes audio through untouched.
@@ -352,6 +391,11 @@ fn lv2_instrument_plays_midi_and_restores_the_state_extension() {
     );
     let (mut loaded, mut node) = load(None);
     assert_eq!(loaded.plugin_name, "Beep");
+    assert_eq!(
+        loaded.list_params()[0].display,
+        "* 0.5",
+        "a unit the LV2 units extension defines"
+    );
 
     // A note at frame 10 of a 64-frame block, full velocity, level 0.5.
     node.queue_note_on(10, 60, 127, None, Some(3));
@@ -426,6 +470,46 @@ fn lv2_instrument_crash_in_live_playback_is_silent_and_reported() {
     assert!(left[1024..].iter().chain(&right[1024..]).all(|s| *s == 0.0));
     assert!(node.processing_failed());
     wait_for_child_exit(&loaded);
+}
+
+#[test]
+fn lv2_latency_change_in_live_playback_reaches_delay_compensation() {
+    let Some((_dir, bundle)) = lv2_fixture() else {
+        return;
+    };
+    let (_loaded, mut node) = spawn_child_node(
+        &bundle.display().to_string(),
+        GAIN,
+        "",
+        ClapPluginRole::Effect(0),
+        48_000,
+        256,
+        None,
+        true,
+    )
+    .expect(HOST_REQUIRED);
+    assert_eq!(node.latency(), 7 + 512, "plug-in latency plus two quanta");
+    node.queue_param_value(6, 2.0);
+    // The change comes back with the child's next blocks; allow a few quanta.
+    for _ in 0..40 {
+        render(&mut node, 0.25, 4);
+        if node.latency() != 7 + 512 {
+            break;
+        }
+    }
+    assert_eq!(node.latency(), 64 + 512, "no reload is needed");
+
+    // Live playback carries the sidechain to the child too.
+    let (left, right) = render_sc(&mut node, 0.25, Some((0.5, 0.5)), 24);
+    let tail = left.len() - 256;
+    assert!(
+        left[tail..]
+            .iter()
+            .chain(&right[tail..])
+            .all(|s| (s - 0.75).abs() < 1e-6),
+        "{:?}",
+        &left[tail..tail + 4]
+    );
 }
 
 #[test]
@@ -722,6 +806,10 @@ fn vst3_effect_round_trips_audio_parameters_and_state() {
         assert_eq!((params[0].id, params[0].value), (0, 1.0));
         assert_eq!((params[0].min_value, params[0].max_value), (0.0, 1.0));
         assert_eq!(
+            params[0].display, "0.0 dB",
+            "the plug-in's own text, with its unit"
+        );
+        assert_eq!(
             loaded.has_editor(),
             live && crate::child_editor::x11_available(),
             "the fixture's X11 view, offered when it can be shown"
@@ -748,16 +836,31 @@ fn vst3_effect_round_trips_audio_parameters_and_state() {
         );
         assert!(!node.processing_failed());
 
+        // The auxiliary input bus is the sidechain: a routed key is added
+        // to the output side by side, an unrouted one is silence.
+        assert!(loaded.has_sidechain() && node.has_sidechain());
+        let (left, right) = render_sc(&mut node, 0.25, Some((0.5, 0.1)), blocks);
+        assert!(
+            tail(&left).iter().all(|s| (s - 0.625).abs() < 1e-6)
+                && tail(&right).iter().all(|s| (s - 0.225).abs() < 1e-6),
+            "the sidechain reaches the aux bus (live={live}): {:?} {:?}",
+            tail(&left)[..2].to_vec(),
+            tail(&right)[..2].to_vec()
+        );
+        let (left, _) = render(&mut node, 0.25, blocks);
+        assert!(tail(&left).iter().all(|s| (s - 0.125).abs() < 1e-6));
+
         let saved = loaded.save_state_if_dirty().unwrap().unwrap();
         assert!(
             plughost_core::PluginState::from_bytes(&saved).is_ok(),
             "the project keeps the bridge's state format"
         );
+        let params = loaded.list_params();
         assert_eq!(
-            loaded.list_params()[0].value,
-            0.5,
+            params[0].value, 0.5,
             "the save refreshes the controls from the controller"
         );
+        assert_eq!(params[0].display, "-6.0 dB", "and their text");
         // A later change reaches the controller too.
         node.queue_param_value(0, 0.25);
         render(&mut node, 0.25, blocks);
@@ -777,6 +880,95 @@ fn vst3_effect_round_trips_audio_parameters_and_state() {
         assert!(left.iter().all(|s| s.is_finite()));
         assert!(!node.processing_failed());
     }
+}
+
+/// A genuine VST3 I/O restart that removes its aux bus must not leave this
+/// effect in permanent dry passthrough or send four channels to a stereo processor.
+#[cfg(target_os = "linux")]
+#[test]
+fn vst3_io_restart_without_its_aux_keeps_processing_the_main_input() {
+    let Some((_dir, bundle)) = vst3_fixture() else {
+        return;
+    };
+    let (mut loaded, mut node) = spawn_child_node(
+        &bundle.display().to_string(),
+        VST3_GAIN,
+        "Gain",
+        ClapPluginRole::Effect(0),
+        48_000,
+        256,
+        None,
+        true,
+    )
+    .expect(HOST_REQUIRED);
+    let blocks = 8 + node.latency().div_ceil(64);
+    let (left, _) = render_sc(&mut node, 0.25, Some((0.5, 0.5)), blocks);
+    assert!(
+        (left.last().unwrap() - 0.75).abs() < 1e-6,
+        "aux heard before restart"
+    );
+    node.queue_param_value(0, 0.375); // the fixture removes its aux bus
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    loop {
+        let (left, right) = render_sc(&mut node, 0.25, Some((0.5, 0.5)), 4);
+        assert!(
+            !node.processing_failed(),
+            "resized layout must reach the audio thread"
+        );
+        if [left.last(), right.last()]
+            .into_iter()
+            .all(|sample| sample.is_some_and(|s| (s - 0.09375).abs() < 1e-6))
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected processed main-only audio after restart, heard {:?}",
+            left.last()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    loaded.deactivate_node(node);
+}
+
+/// A plug-in does not have to combine kLatencyChanged with kIoChanged.
+#[cfg(target_os = "linux")]
+#[test]
+fn vst3_latency_only_restart_reaches_the_live_node() {
+    let Some((_dir, bundle)) = vst3_fixture() else {
+        return;
+    };
+    let (mut loaded, mut node) = spawn_child_node(
+        &bundle.display().to_string(),
+        VST3_GAIN,
+        "Gain",
+        ClapPluginRole::Effect(0),
+        48_000,
+        256,
+        None,
+        true,
+    )
+    .expect(HOST_REQUIRED);
+    let baseline = node.latency();
+    node.queue_param_value(0, 0.625); // fixture now reports 64 more frames
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while node.latency() != baseline + 64 {
+        render(&mut node, 0.25, 4);
+        assert!(!node.processing_failed());
+        assert!(
+            std::time::Instant::now() < deadline,
+            "latency remained {}",
+            node.latency()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let blocks = 8 + node.latency().div_ceil(64);
+    let (left, _) = render_sc(&mut node, 0.25, Some((0.5, 0.5)), blocks);
+    assert!(
+        (left.last().unwrap() - 0.65625).abs() < 1e-6,
+        "the working aux bus survives a latency-only restart"
+    );
+    loaded.deactivate_node(node);
 }
 
 /// A mono-only VST3 (most of LSP's "Mono" plug-ins) gets mono buses: it
@@ -813,6 +1005,17 @@ fn vst3_mono_effect_runs_on_mono_buses_and_restores() {
             .chain(&right[last..])
             .all(|s| (s - 0.125).abs() < 1e-6),
         "the gain reaches both sides"
+    );
+    // A mono aux bus hears the sidechain's two sides averaged.
+    assert!(node.has_sidechain());
+    let (left, right) = render_sc(&mut node, 0.25, Some((0.5, 0.1)), 4);
+    assert!(
+        left[last..]
+            .iter()
+            .chain(&right[last..])
+            .all(|s| (s - 0.425).abs() < 1e-6),
+        "{:?}",
+        &left[last..last + 2]
     );
     // The controller hears the change from the host's main thread; each
     // save refreshes the controls from it.

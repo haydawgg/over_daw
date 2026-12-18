@@ -19,8 +19,9 @@ const MAX_SCAN_RECORDS: usize = 1 << 12;
 const MAX_SCAN_CATEGORIES: usize = 32;
 
 /// The helper's save reply: magic, a value table for the DAW's generic
-/// controls, then the project state. The DAW keeps only the state.
-const STATE_MAGIC: &[u8; 5] = b"ODVS3";
+/// controls (ID, value, the plug-in's text), then the project state. The
+/// DAW keeps only the state.
+const STATE_MAGIC: &[u8; 5] = b"ODVS4";
 const MAX_STATE_VALUES: usize = 1 << 16;
 
 /// Whether `plugin_id` names a VST3 plug-in.
@@ -171,24 +172,28 @@ pub(crate) fn parse_vst3_scan(
         .collect())
 }
 
-/// Wraps the project `state` with the controls' current values for the
-/// DAW's generic controls.
+/// Wraps the project `state` with the controls' current values, and the
+/// plug-in's own text for each, for the DAW's generic controls.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn encode_vst3_state(values: &[(u32, f64)], state: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_vst3_state(values: &[(u32, f64, String)], state: &[u8]) -> Vec<u8> {
     let values = &values[..values.len().min(MAX_STATE_VALUES)];
-    let mut blob = Vec::with_capacity(9 + values.len() * 12 + state.len());
+    let mut blob = Vec::with_capacity(9 + values.len() * 20 + state.len());
     blob.extend_from_slice(STATE_MAGIC);
     blob.extend_from_slice(&(values.len() as u32).to_le_bytes());
-    for (id, value) in values {
+    for (id, value, text) in values {
+        let text = crate::child_host::clip_text(text).as_bytes();
         blob.extend_from_slice(&id.to_le_bytes());
         blob.extend_from_slice(&value.to_le_bytes());
+        blob.push(text.len() as u8);
+        blob.extend_from_slice(text);
     }
     blob.extend_from_slice(state);
     blob
 }
 
-/// Control values by parameter ID, and the project state they came with.
-pub(crate) type ValuesAndState<'a> = (Vec<(u32, f64)>, &'a [u8]);
+/// Control values and their text by parameter ID, and the project state
+/// they came with.
+pub(crate) type ValuesAndState<'a> = (Vec<(u32, f64, String)>, &'a [u8]);
 
 /// Splits a helper save reply into control values and the project state.
 pub(crate) fn decode_vst3_state(blob: &[u8]) -> Option<ValuesAndState<'_>> {
@@ -198,12 +203,18 @@ pub(crate) fn decode_vst3_state(blob: &[u8]) -> Option<ValuesAndState<'_>> {
     if count > MAX_STATE_VALUES {
         return None;
     }
-    let mut values = Vec::with_capacity(count);
+    let mut values = Vec::with_capacity(count.min(rest.len() / 13));
     for _ in 0..count {
         let (id, after) = rest.split_first_chunk::<4>()?;
         let (value, after) = after.split_first_chunk::<8>()?;
-        values.push((u32::from_le_bytes(*id), f64::from_le_bytes(*value)));
-        rest = after;
+        let (&len, after) = after.split_first()?;
+        let text = after.get(..usize::from(len))?;
+        values.push((
+            u32::from_le_bytes(*id),
+            f64::from_le_bytes(*value),
+            String::from_utf8_lossy(text).into_owned(),
+        ));
+        rest = &after[usize::from(len)..];
     }
     Some((values, rest))
 }
@@ -271,11 +282,22 @@ mod tests {
 
     #[test]
     fn state_wrapper_round_trips_and_rejects_other_blobs() {
-        let blob = encode_vst3_state(&[(3, 0.25), (9, 4.0)], b"state");
+        let long = "é".repeat(100);
+        let blob = encode_vst3_state(
+            &[
+                (3, 0.25, "-6.0 dB".to_owned()),
+                (9, 4.0, String::new()),
+                (11, 0.5, long),
+            ],
+            b"state",
+        );
         let (values, state) = decode_vst3_state(&blob).unwrap();
-        assert_eq!(values, [(3, 0.25), (9, 4.0)]);
+        assert_eq!(values[0], (3, 0.25, "-6.0 dB".to_owned()));
+        assert_eq!(values[1], (9, 4.0, String::new()));
+        assert_eq!(values[2].2, "é".repeat(32), "cut on a character boundary");
         assert_eq!(state, b"state");
         assert!(decode_vst3_state(b"state").is_none());
         assert!(decode_vst3_state(&blob[..12]).is_none(), "truncated table");
+        assert!(decode_vst3_state(&blob[..25]).is_none(), "truncated text");
     }
 }

@@ -171,6 +171,11 @@ impl ClapAudioNode {
     /// whose `start_processing` failed pass audio through undelayed, so
     /// they report none — otherwise every other track would keep being
     /// delayed for a plug-in that no longer processes.
+    /// The plug-in's own latency from its activation, whatever its state.
+    pub(crate) fn plugin_latency(&self) -> u32 {
+        self.latency_samples as u32
+    }
+
     pub(crate) fn latency(&self) -> usize {
         if self.bypassed || self.start_failed {
             0

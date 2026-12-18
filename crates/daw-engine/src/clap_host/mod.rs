@@ -52,6 +52,7 @@ mod lv2;
 mod node;
 mod node_events;
 mod node_process;
+mod param_text;
 mod plugin;
 mod ports;
 mod rack;
@@ -72,6 +73,8 @@ pub use lv2::{
 pub(crate) use lv2::{decode_lv2_state, parse_lv2_scan};
 #[cfg(lv2_host)]
 pub(crate) use lv2::{encode_lv2_state, write_lv2_scan};
+#[cfg(lv2_host)]
+pub(crate) use param_text::{LV2_UNITS, lv2_predefined_unit, template_from_symbol};
 pub(crate) use ports::*;
 pub use state::*;
 pub use vst3::{

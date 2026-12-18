@@ -13,8 +13,8 @@ use livi::{PortConnections, PortIndex, PortType};
 
 use crate::child_host::{ChildDescriptor, ChildParam};
 use crate::clap_host::{
-    ClapPluginRole, LV2_ID_PREFIX, Lv2ScanRecord, decode_lv2_state, encode_lv2_state,
-    lv2_midi_bytes,
+    ClapPluginRole, LV2_ID_PREFIX, LV2_UNITS, Lv2ScanRecord, decode_lv2_state, encode_lv2_state,
+    lv2_midi_bytes, lv2_predefined_unit, template_from_symbol,
 };
 use crate::plugin_isolation::{
     EVENT_BYPASS, EVENT_CHOKE, EVENT_PARAM, EVENT_PARAM_MOD, EVENT_RESET, IsolationEvent,
@@ -153,6 +153,29 @@ pub(crate) fn scan_bundle(bundle: &Path) -> Vec<Lv2ScanRecord> {
         .collect()
 }
 
+/// The render template of `port`'s `units:unit`: a unit the units
+/// extension defines, or the plug-in's own with its `units:render` or
+/// `units:symbol`. Empty when the port names no unit.
+fn unit_template(world: &livi::lilv::World, port: &livi::lilv::port::Port) -> String {
+    let unit_predicate = world.new_uri(&format!("{LV2_UNITS}unit"));
+    let Some(unit) = port.get(&unit_predicate) else {
+        return String::new();
+    };
+    if let Some(template) = unit.as_uri().and_then(lv2_predefined_unit) {
+        return template.to_owned();
+    }
+    let text = |name: &str| {
+        let predicate = world.new_uri(&format!("{LV2_UNITS}{name}"));
+        world
+            .get(Some(&unit), Some(&predicate), None)
+            .and_then(|node| node.as_str().map(str::to_owned))
+            .filter(|text| !text.trim().is_empty())
+    };
+    text("render")
+        .or_else(|| text("symbol").map(|symbol| template_from_symbol(&symbol)))
+        .unwrap_or_default()
+}
+
 /// One input control port, exposed as a generic parameter (ID = port index).
 struct Control {
     index: u32,
@@ -165,6 +188,8 @@ struct Control {
     name: String,
     default: f64,
     labels: Vec<(f64, String)>,
+    /// `units:render` template, or empty.
+    unit: String,
 }
 
 impl Control {
@@ -182,6 +207,10 @@ pub(crate) struct Lv2Instance {
     role: ClapPluginRole,
     midi_channel: u8,
     audio_in: Vec<Vec<f32>>,
+    /// Indices into `audio_in`: the main inputs, then the `lv2:isSideChain`
+    /// inputs that the DAW's sidechain feeds.
+    main_in: Vec<usize>,
+    side_in: Vec<usize>,
     audio_out: Vec<Vec<f32>>,
     atom_in: Vec<LV2AtomSequence>,
     atom_out: Vec<LV2AtomSequence>,
@@ -196,6 +225,8 @@ pub(crate) struct Lv2Instance {
     cv_in: Vec<Vec<f32>>,
     cv_out: Vec<Vec<f32>>,
     controls: Vec<Control>,
+    /// The `lv2:latency` output port, read after every run.
+    latency_port: Option<usize>,
     latency: u32,
     bypassed: bool,
     failed: bool,
@@ -208,6 +239,39 @@ pub(crate) struct Lv2Instance {
     ui: Option<Arc<crate::lv2_ui::UiShared>>,
     /// The editor changed a control since the last block.
     ui_edited: bool,
+}
+
+/// Writes a stereo source into the audio input buffers at `ports`: a lone
+/// mono port hears both sides, a third port and beyond hear silence, and no
+/// source means silence everywhere.
+fn feed_inputs(
+    buffers: &mut [Vec<f32>],
+    ports: &[usize],
+    source: Option<(&[f32], &[f32])>,
+    frames: usize,
+) {
+    let Some((left, right)) = source else {
+        for &port in ports {
+            buffers[port][..frames].fill(0.0);
+        }
+        return;
+    };
+    match ports {
+        [] => {}
+        &[mono] => {
+            let buffer = &mut buffers[mono][..frames];
+            for ((out, l), r) in buffer.iter_mut().zip(left).zip(right) {
+                *out = 0.5 * (l + r);
+            }
+        }
+        &[l, r, ref rest @ ..] => {
+            buffers[l][..frames].copy_from_slice(&left[..frames]);
+            buffers[r][..frames].copy_from_slice(&right[..frames]);
+            for &extra in rest {
+                buffers[extra][..frames].fill(0.0);
+            }
+        }
+    }
 }
 
 impl Lv2Instance {
@@ -298,10 +362,20 @@ impl Lv2Instance {
                 name: port.name.clone(),
                 default,
                 labels,
+                unit: unit_template(raw_world, &raw),
             });
         }
 
         let counts = instance.port_counts();
+        let is_side_chain = property(LV2_CORE, "isSideChain");
+        let (mut main_in, mut side_in) = (Vec::new(), Vec::new());
+        for (buffer, port) in plugin.ports_with_type(PortType::AudioInput).enumerate() {
+            let side = plugin
+                .raw()
+                .port_by_index(port.index.0)
+                .is_some_and(|raw| raw.has_property(&is_side_chain));
+            if side { &mut side_in } else { &mut main_in }.push(buffer);
+        }
         let midi_port = plugin
             .ports_with_type(PortType::AtomSequenceInput)
             .position(|port| takes_midi(&plugin, &port, &midi));
@@ -351,6 +425,8 @@ impl Lv2Instance {
             ui: None,
             ui_edited: false,
             audio_in: block(counts.audio_inputs),
+            main_in,
+            side_in,
             audio_out: block(counts.audio_outputs),
             atom_in: sequences(&atom_in_ports),
             atom_out: sequences(&atom_out_ports),
@@ -367,6 +443,7 @@ impl Lv2Instance {
             midi_port,
             midi_urid,
             controls,
+            latency_port,
             latency: 0,
             bypassed: false,
             failed: false,
@@ -375,19 +452,27 @@ impl Lv2Instance {
             lv2.load_state(blob)?;
         }
         lv2.apply_controls();
-        if let Some(port) = latency_port {
+        if latency_port.is_some() {
             // The latency output is valid only after a run (as in jalv).
             let frames = max_frames.min(256);
             lv2.run(frames)
                 .map_err(|err| format!("{uri} failed to run: {err}"))?;
-            let latency = lv2.instance.control_output(PortIndex(port)).unwrap_or(0.0);
-            lv2.latency = if latency.is_finite() {
-                latency.max(0.0).round() as u32
-            } else {
-                0
-            };
+            lv2.read_latency();
         }
         Ok(lv2)
+    }
+
+    /// Reads the latency the plug-in reports on its `lv2:latency` port.
+    fn read_latency(&mut self) {
+        let Some(port) = self.latency_port else {
+            return;
+        };
+        let latency = self.instance.control_output(PortIndex(port)).unwrap_or(0.0);
+        self.latency = if latency.is_finite() {
+            latency.max(0.0).round().min(u32::MAX as f32) as u32
+        } else {
+            0
+        };
     }
 
     pub(crate) fn latency(&self) -> u32 {
@@ -629,9 +714,10 @@ impl Lv2Instance {
 
     pub(crate) fn descriptor(&self) -> ChildDescriptor {
         ChildDescriptor {
-            audio_inputs: self.audio_in.len().min(2) as u8,
+            audio_inputs: self.main_in.len().min(2) as u8,
             audio_outputs: self.audio_out.len().min(2) as u8,
             midi_input: self.midi_port.is_some(),
+            sidechain_inputs: self.side_in.len().min(2) as u8,
             params: self
                 .controls
                 .iter()
@@ -645,6 +731,8 @@ impl Lv2Instance {
                     value: control.base,
                     stepped: control.stepped,
                     labels: control.labels.clone(),
+                    unit: control.unit.clone(),
+                    text: String::new(),
                 })
                 .collect(),
         }
@@ -712,10 +800,12 @@ impl Lv2Instance {
 
     /// Applies `events` and runs one block. Returns false when the plug-in
     /// could not run (the output is then silence or dry input).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn process(
         &mut self,
         in_l: &[f32],
         in_r: &[f32],
+        sidechain: Option<(&[f32], &[f32])>,
         out_l: &mut [f32],
         out_r: &mut [f32],
         frames: usize,
@@ -775,23 +865,21 @@ impl Lv2Instance {
             passthrough(out_l, out_r, self.role);
             return !self.failed;
         }
-        match self.audio_in.as_mut_slice() {
-            [] => {}
-            [mono] => {
-                for ((out, l), r) in mono[..frames].iter_mut().zip(in_l).zip(in_r) {
-                    *out = 0.5 * (l + r);
-                }
-            }
-            [left, right, rest @ ..] => {
-                left[..frames].copy_from_slice(&in_l[..frames]);
-                right[..frames].copy_from_slice(&in_r[..frames]);
-                for extra in rest {
-                    extra[..frames].fill(0.0);
-                }
-            }
-        }
+        feed_inputs(
+            &mut self.audio_in,
+            &self.main_in,
+            Some((in_l, in_r)),
+            frames,
+        );
+        // An unrouted sidechain is silence, never the last routed block.
+        let sidechain = sidechain.filter(|(l, r)| l.len() >= frames && r.len() >= frames);
+        feed_inputs(&mut self.audio_in, &self.side_in, sidechain, frames);
         self.apply_ui_edits();
         let ran = self.run(frames);
+        if ran.is_ok() {
+            // A plug-in may change its latency as its controls change.
+            self.read_latency();
+        }
         self.publish_controls();
         if ran.is_err() {
             self.failed = true;
@@ -956,7 +1044,7 @@ mod tests {
         let mut peak = 0.0_f32;
         for block in 0..40 {
             let events = if block == 0 { &notes[..] } else { &[] };
-            assert!(lv2.process(&silence, &silence, &mut l, &mut r, 512, events));
+            assert!(lv2.process(&silence, &silence, None, &mut l, &mut r, 512, events));
             peak = l.iter().chain(&r).fold(peak, |peak, s| peak.max(s.abs()));
         }
         let offs: Vec<IsolationEvent> = notes
@@ -968,7 +1056,7 @@ mod tests {
             .collect();
         for block in 0..40 {
             let events = if block == 0 { &offs[..] } else { &[] };
-            lv2.process(&silence, &silence, &mut l, &mut r, 512, events);
+            lv2.process(&silence, &silence, None, &mut l, &mut r, 512, events);
         }
         peak
     }

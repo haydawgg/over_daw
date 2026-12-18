@@ -16,9 +16,11 @@
 //! `103` STATE (u32::MAX length = error), `104` EDITOR_REPLY, `255` ERROR.
 //!
 //! INIT_OK carries the plug-in latency and tail, then a [`ChildDescriptor`]
-//! (audio port counts, MIDI input, parameter list). The DAW builds a
-//! child-only node from it for formats that must never load in process
-//! (LV2, see `docs/linux-plugins.md`).
+//! (audio port counts, sidechain, MIDI input, parameter list with units).
+//! The DAW builds a child-only node from it for formats that must never
+//! load in process (LV2, VST3 on Linux, see `docs/linux-plugins.md`).
+//! Each BLOCK_OUT ends with status flags and the plug-in's latency now, so
+//! delay compensation follows a plug-in that changes its latency.
 //!
 //! The child runs two threads: the protocol thread reads requests and runs
 //! the audio, and the process's main thread owns everything the plug-in
@@ -48,7 +50,7 @@ use crate::plugin_isolation::{HostProcessor, IsolatedClient, IsolationEvent};
 /// Wire-format version exchanged in the INIT handshake. Bump it whenever
 /// the parent/child byte layout changes so a stale `overdaw-plugin-host`
 /// binary is rejected at startup instead of silently misparsing events.
-const CHILD_PROTOCOL_VERSION: u32 = 6;
+const CHILD_PROTOCOL_VERSION: u32 = 7;
 
 const MSG_INIT: u8 = 1;
 const MSG_BLOCK: u8 = 6; // Includes two sidechain planes, even for a silent key.
@@ -77,6 +79,8 @@ const INIT_FLAG_HAS_EDITOR: u8 = 0x01;
 /// make the parent allocate without limit).
 const MAX_CHILD_PARAMS: usize = 1 << 14;
 const MAX_PARAM_LABELS: usize = 1 << 10;
+/// The longest unit template or value text kept, in bytes.
+pub(crate) const MAX_PARAM_TEXT: usize = 64;
 /// How long a bundle scan may take before the helper is killed.
 const SCAN_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -269,6 +273,15 @@ pub(crate) fn write_str(out: &mut impl Write, text: &str) -> std::io::Result<()>
     write_len_prefixed(out, text.as_bytes())
 }
 
+/// `text` cut to [`MAX_PARAM_TEXT`] bytes on a character boundary.
+pub(crate) fn clip_text(text: &str) -> &str {
+    let mut end = text.len().min(MAX_PARAM_TEXT);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 pub(crate) fn read_str(input: &mut impl Read) -> std::io::Result<String> {
     read_len_prefixed(input, MAX_STRING_BYTES).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
@@ -297,6 +310,11 @@ pub struct ChildParam {
     pub stepped: bool,
     /// Named values (LV2 scale points), shown instead of the number.
     pub labels: Vec<(f64, String)>,
+    /// How to show a value in its unit, printf style as LV2 writes it
+    /// (`"%f dB"`), or empty for a bare number.
+    pub unit: String,
+    /// The plug-in's own text for `value` (VST3), or empty.
+    pub text: String,
 }
 
 /// What the parent needs to drive a plug-in it never loads itself.
@@ -305,6 +323,8 @@ pub struct ChildDescriptor {
     pub audio_inputs: u8,
     pub audio_outputs: u8,
     pub midi_input: bool,
+    /// Channels of the plug-in's sidechain input (0 for none, else 1 or 2).
+    pub sidechain_inputs: u8,
     pub params: Vec<ChildParam>,
 }
 
@@ -316,6 +336,7 @@ pub(crate) fn write_descriptor(
         descriptor.audio_inputs,
         descriptor.audio_outputs,
         u8::from(descriptor.midi_input),
+        descriptor.sidechain_inputs,
     ])?;
     let params = &descriptor.params[..descriptor.params.len().min(MAX_CHILD_PARAMS)];
     write_u32(out, params.len() as u32)?;
@@ -333,12 +354,14 @@ pub(crate) fn write_descriptor(
             write_u64(out, value.to_bits())?;
             write_str(out, label)?;
         }
+        write_str(out, clip_text(&param.unit))?;
+        write_str(out, clip_text(&param.text))?;
     }
     Ok(())
 }
 
 pub(crate) fn read_descriptor(input: &mut impl Read) -> std::io::Result<ChildDescriptor> {
-    let mut io = [0_u8; 3];
+    let mut io = [0_u8; 4];
     input.read_exact(&mut io)?;
     let count = read_bounded_count(input, MAX_CHILD_PARAMS)?;
     let mut params = Vec::with_capacity(count);
@@ -358,6 +381,8 @@ pub(crate) fn read_descriptor(input: &mut impl Read) -> std::io::Result<ChildDes
             let value = f64::from_bits(read_u64(input)?);
             labels.push((value, read_str(input)?));
         }
+        let unit = read_str(input)?;
+        let text = read_str(input)?;
         let [min, max, default, value] = values;
         params.push(ChildParam {
             id,
@@ -369,12 +394,15 @@ pub(crate) fn read_descriptor(input: &mut impl Read) -> std::io::Result<ChildDes
             value,
             stepped: stepped[0] != 0,
             labels,
+            unit,
+            text,
         });
     }
     Ok(ChildDescriptor {
         audio_inputs: io[0],
         audio_outputs: io[1],
         midi_input: io[2] != 0,
+        sidechain_inputs: io[3].min(2),
         params,
     })
 }
@@ -572,7 +600,8 @@ pub struct IsolatedBackend {
     process_failed: Arc<AtomicBool>,
     param_output: Arc<AtomicBool>,
     ring_latency: u32,
-    total_latency: u32,
+    /// The plug-in's own latency, as the child reports it with each block.
+    plugin_latency: Arc<AtomicU32>,
 }
 
 impl IsolatedBackend {
@@ -598,10 +627,17 @@ impl IsolatedBackend {
         next
     }
 
-    /// Total PDC latency: plug-in latency plus two transport quanta.
+    /// Total PDC latency: plug-in latency plus two transport quanta. The
+    /// plug-in's part follows what the child reports with each block, so a
+    /// latency change reaches delay compensation at the next callback.
+    /// Real-time safe: one atomic load.
     #[must_use]
     pub fn total_latency(&self) -> u32 {
-        self.total_latency
+        let plugin = self
+            .plugin_latency
+            .load(Ordering::Acquire)
+            .min(crate::clap_host::MAX_PLUGIN_LATENCY as u32);
+        plugin.saturating_add(self.ring_latency)
     }
 
     /// Latency added by the in-process ring transport alone (two quanta).
@@ -734,6 +770,7 @@ struct PipeHostProcessor<W: Write + Send + 'static, R: Read + Send + 'static> {
     process_failed: Arc<AtomicBool>,
     param_output: Arc<AtomicBool>,
     editor_open: Arc<AtomicBool>,
+    plugin_latency: Arc<AtomicU32>,
 }
 
 impl<W: Write + Send + 'static, R: Read + Send + 'static> PipeHostProcessor<W, R> {
@@ -884,8 +921,9 @@ impl<W: Write + Send + 'static, R: Read + Send + 'static> HostProcessor
             self.crashed.store(true, Ordering::Release);
             return;
         }
-        // Read BLOCK_OUT: tag, seq, out_l, out_r, status flag byte.
-        let read_back = (|| -> std::io::Result<(Vec<f32>, Vec<f32>, u8)> {
+        // Read BLOCK_OUT: tag, seq, out_l, out_r, status flag byte, then
+        // the plug-in's latency.
+        let read_back = (|| -> std::io::Result<(Vec<f32>, Vec<f32>, u8, u32)> {
             let mut tag = [0_u8; 1];
             self.reader.read_exact(&mut tag)?;
             if tag[0] != MSG_BLOCK_OUT {
@@ -900,10 +938,12 @@ impl<W: Write + Send + 'static, R: Read + Send + 'static> HostProcessor
             let out_r = bytes_to_f32s(&read_exact_vec(&mut self.reader, bytes)?);
             let mut flag = [0_u8; 1];
             self.reader.read_exact(&mut flag)?;
-            Ok((out_l, out_r, flag[0]))
+            let latency = read_u32(&mut self.reader)?;
+            Ok((out_l, out_r, flag[0], latency))
         })();
         match read_back {
-            Ok((child_l, child_r, flags)) => {
+            Ok((child_l, child_r, flags, latency)) => {
+                self.plugin_latency.store(latency, Ordering::Release);
                 if let Some(edit) = events.iter().rev().find(|event| {
                     event.kind == crate::plugin_isolation::EVENT_PARAM && event.b != 0
                 }) {
@@ -1237,8 +1277,10 @@ fn spawn_child_from(
     let param_output = Arc::new(AtomicBool::new(false));
     let applied_edit = Arc::new(AtomicU32::new(0));
     let editor_open = Arc::new(AtomicBool::new(false));
+    let plugin_latency = Arc::new(AtomicU32::new(reply.latency));
     let processor = PipeHostProcessor {
         editor_open: Arc::clone(&editor_open),
+        plugin_latency: Arc::clone(&plugin_latency),
         transport: None,
         applied_edit: Arc::clone(&applied_edit),
         writer,
@@ -1275,8 +1317,6 @@ fn spawn_child_from(
             )
         }
     };
-    let plugin_latency = reply.latency;
-    let total_latency = plugin_latency.saturating_add(ring_latency);
     Ok(SpawnedChild {
         backend: IsolatedBackend {
             state: ChildState {
@@ -1295,9 +1335,9 @@ fn spawn_child_from(
             process_failed,
             param_output,
             ring_latency,
-            total_latency,
+            plugin_latency,
         },
-        plugin_latency,
+        plugin_latency: reply.latency,
         tail: reply.tail,
         descriptor: reply.descriptor,
     })
@@ -1379,6 +1419,8 @@ pub(crate) fn clap_descriptor(
         audio_inputs,
         audio_outputs,
         midi_input,
+        // A CLAP child's parent keeps its own instance and ports.
+        sidechain_inputs: 0,
         params: loaded
             .list_params()
             .into_iter()
@@ -1393,6 +1435,8 @@ pub(crate) fn clap_descriptor(
                 value: param.value,
                 stepped: param.is_stepped,
                 labels: Vec::new(),
+                unit: String::new(),
+                text: param.display,
             })
             .collect(),
     }
@@ -1486,17 +1530,31 @@ impl Hosted {
             }
             #[cfg(lv2_host)]
             Self::Lv2(instance) => {
-                let _ = (sidechain, transport);
-                let ok = instance.process(in_l, in_r, out_l, out_r, frames, events);
+                let _ = transport;
+                let ok = instance.process(in_l, in_r, sidechain, out_l, out_r, frames, events);
                 let param_output = instance.take_ui_edits();
                 u8::from(param_output) | (u8::from(!ok) * BLOCK_FLAG_PROCESS_FAILED)
             }
             #[cfg(target_os = "linux")]
             Self::Vst3(audio) => {
-                let _ = sidechain;
-                let ok = audio.process(in_l, in_r, out_l, out_r, frames, transport, events);
+                let ok = audio.process(
+                    in_l, in_r, sidechain, out_l, out_r, frames, transport, events,
+                );
                 u8::from(audio.take_edits()) | (u8::from(!ok) * BLOCK_FLAG_PROCESS_FAILED)
             }
+        }
+    }
+
+    /// The plug-in's latency now: CLAP's from its activation (a change
+    /// restarts it), LV2's latency port after the last run, VST3's after
+    /// its last restart.
+    fn latency(&self) -> u32 {
+        match self {
+            Self::Clap(node) => node.plugin_latency(),
+            #[cfg(lv2_host)]
+            Self::Lv2(instance) => instance.latency(),
+            #[cfg(target_os = "linux")]
+            Self::Vst3(audio) => audio.latency(),
         }
     }
 
@@ -1702,12 +1760,14 @@ fn run_protocol(main: MainLink) -> i32 {
                 if main.editor.load(Ordering::Acquire) {
                     flags |= BLOCK_FLAG_EDITOR_OPEN;
                 }
+                let latency = hosted.latency();
                 let send = (|| -> std::io::Result<()> {
                     output.write_all(&[MSG_BLOCK_OUT])?;
                     write_u64(&mut output, seq)?;
                     output.write_all(&f32s_to_bytes(&out_l))?;
                     output.write_all(&f32s_to_bytes(&out_r))?;
                     output.write_all(&[flags])?;
+                    write_u32(&mut output, latency)?;
                     output.flush()
                 })();
                 if send.is_err() {
@@ -2199,13 +2259,72 @@ mod tests {
     }
 
     #[test]
-    fn block_out_flags_propagate_process_failure_and_param_output() {
+    fn descriptor_round_trips_units_texts_and_the_sidechain() {
+        let descriptor = ChildDescriptor {
+            audio_inputs: 2,
+            audio_outputs: 2,
+            midi_input: true,
+            sidechain_inputs: 1,
+            params: vec![ChildParam {
+                id: 7,
+                name: "Cutoff".to_owned(),
+                module: String::new(),
+                min: 20.0,
+                max: 20_000.0,
+                default: 1_000.0,
+                value: 440.0,
+                stepped: false,
+                labels: vec![(20.0, "Low".to_owned())],
+                unit: "%f Hz".to_owned(),
+                text: "x".repeat(200),
+            }],
+        };
+        let mut bytes = Vec::new();
+        write_descriptor(&mut bytes, &descriptor).unwrap();
+        let read = read_descriptor(&mut bytes.as_slice()).unwrap();
+        assert_eq!(read.sidechain_inputs, 1);
+        assert_eq!(read.params[0].unit, "%f Hz");
+        assert_eq!(
+            read.params[0].text.len(),
+            MAX_PARAM_TEXT,
+            "long text is cut"
+        );
+        assert_eq!(
+            ChildDescriptor {
+                params: vec![ChildParam {
+                    text: String::new(),
+                    ..read.params[0].clone()
+                }],
+                ..read
+            },
+            ChildDescriptor {
+                params: vec![ChildParam {
+                    text: String::new(),
+                    ..descriptor.params[0].clone()
+                }],
+                ..descriptor
+            }
+        );
+        // A helper claiming more than stereo sidechain is held to two.
+        let mut wide = bytes.clone();
+        wide[3] = 9;
+        assert_eq!(
+            read_descriptor(&mut wide.as_slice())
+                .unwrap()
+                .sidechain_inputs,
+            2
+        );
+    }
+
+    #[test]
+    fn block_out_flags_propagate_process_failure_param_output_and_latency() {
         let (_req_r, req_w) = std::io::pipe().unwrap();
         let (resp_r, mut resp_w) = std::io::pipe().unwrap();
         let (_control_tx, control_rx) = mpsc::channel();
         let crashed = Arc::new(AtomicBool::new(false));
         let process_failed = Arc::new(AtomicBool::new(false));
         let param_output = Arc::new(AtomicBool::new(false));
+        let plugin_latency = Arc::new(AtomicU32::new(7));
         let mut processor = PipeHostProcessor {
             transport: None,
             writer: std::io::BufWriter::new(req_w),
@@ -2216,6 +2335,7 @@ mod tests {
             process_failed: Arc::clone(&process_failed),
             param_output: Arc::clone(&param_output),
             editor_open: Arc::new(AtomicBool::new(false)),
+            plugin_latency: Arc::clone(&plugin_latency),
         };
         resp_w.write_all(&[MSG_BLOCK_OUT]).unwrap();
         write_u64(&mut resp_w, 0).unwrap();
@@ -2224,6 +2344,7 @@ mod tests {
         resp_w
             .write_all(&[BLOCK_FLAG_PARAM_OUTPUT | BLOCK_FLAG_PROCESS_FAILED])
             .unwrap();
+        write_u32(&mut resp_w, 96).unwrap();
         resp_w.flush().unwrap();
 
         let (mut out_l, mut out_r) = ([0.0_f32; 4], [0.0_f32; 4]);
@@ -2239,6 +2360,11 @@ mod tests {
         assert!(!crashed.load(Ordering::Acquire));
         assert!(process_failed.load(Ordering::Acquire));
         assert!(param_output.load(Ordering::Acquire));
+        assert_eq!(
+            plugin_latency.load(Ordering::Acquire),
+            96,
+            "a new plug-in latency arrives with the block"
+        );
         assert_eq!(out_l, [0.25; 4]);
         assert_eq!(out_r, [-0.25; 4]);
     }
@@ -2259,6 +2385,7 @@ mod tests {
             process_failed: Arc::new(AtomicBool::new(false)),
             param_output: Arc::new(AtomicBool::new(false)),
             editor_open: Arc::clone(&editor_open),
+            plugin_latency: Arc::new(AtomicU32::new(0)),
         };
         // The child accepts the open request.
         resp_w.write_all(&[MSG_EDITOR_REPLY, 1]).unwrap();
@@ -2282,6 +2409,7 @@ mod tests {
         resp_w.write_all(&f32s_to_bytes(&[0.0; 2])).unwrap();
         resp_w.write_all(&f32s_to_bytes(&[0.0; 2])).unwrap();
         resp_w.write_all(&[0]).unwrap();
+        write_u32(&mut resp_w, 0).unwrap();
         resp_w.flush().unwrap();
         let (mut out_l, mut out_r) = ([0.0_f32; 2], [0.0_f32; 2]);
         processor.process(&[0.0; 2], &[0.0; 2], &mut out_l, &mut out_r, &[]);

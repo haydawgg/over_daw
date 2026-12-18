@@ -2,7 +2,9 @@
 // (https://github.com/coupler-rs/vst3-rs, MIT OR Apache-2.0), with this
 // header, the lint allowance below, edition-2024 `unsafe(no_mangle)`, and an
 // OverDAW addition: on Linux the controller keeps its component handler and
-// offers a test editor view (`mod view` at the end). Built by `cargo test` as
+// offers a test editor view (`mod view` at the end), the gain shows in
+// decibels, and an auxiliary input bus ("Sidechain", off by default, as wide
+// as the main bus) is added to the output. Built by `cargo test` as
 // the `vst3_test_gain` example; the Linux VST3 tests bundle it as a .vst3 and
 // load it in overdaw-plugin-host.
 #![allow(unsafe_op_in_unsafe_fn, clippy::all, clippy::unwrap_used)]
@@ -59,6 +61,11 @@ unsafe fn len_wstring(string: *const TChar) -> usize {
 
 const PLUGIN_NAME: &'static str = "Gain (vst3-rs example plugin)";
 const MONO_NAME: &'static str = "Gain Mono (vst3-rs example plugin)";
+
+// Each fixture runs alone in its own helper. These two test presets exercise
+// genuine VST3 restartComponent notifications from its controller.
+static AUX_REMOVED: AtomicBool = AtomicBool::new(false);
+static EXTRA_LATENCY: AtomicBool = AtomicBool::new(false);
 
 struct GainProcessor {
     gain: AtomicU64,
@@ -117,7 +124,13 @@ impl IComponentTrait for GainProcessor {
     unsafe fn getBusCount(&self, mediaType: MediaType, dir: BusDirection) -> i32 {
         match mediaType as BusDirections {
             MediaTypes_::kAudio => match dir as BusDirections {
-                BusDirections_::kInput => 1,
+                BusDirections_::kInput => {
+                    if AUX_REMOVED.load(Ordering::Acquire) {
+                        1
+                    } else {
+                        2
+                    }
+                }
                 BusDirections_::kOutput => 1,
                 _ => 0,
             },
@@ -145,6 +158,18 @@ impl IComponentTrait for GainProcessor {
                         copy_wstring("Input", &mut bus.name);
                         bus.busType = BusTypes_::kMain as BusType;
                         bus.flags = BusInfo_::BusFlags_::kDefaultActive as u32;
+
+                        kResultOk
+                    }
+                    1 => {
+                        let bus = &mut *bus;
+
+                        bus.mediaType = MediaTypes_::kAudio as MediaType;
+                        bus.direction = BusDirections_::kInput as BusDirection;
+                        bus.channelCount = self.channels;
+                        copy_wstring("Sidechain", &mut bus.name);
+                        bus.busType = BusTypes_::kAux as BusType;
+                        bus.flags = 0;
 
                         kResultOk
                     }
@@ -182,11 +207,21 @@ impl IComponentTrait for GainProcessor {
 
     unsafe fn activateBus(
         &self,
-        _media_type: MediaType,
-        _dir: BusDirection,
-        _index: i32,
-        _state: TBool,
+        media_type: MediaType,
+        dir: BusDirection,
+        index: i32,
+        state: TBool,
     ) -> tresult {
+        // The latency preset needs its aux input. A restart should not
+        // force main-only mode on a plug-in still offering a working key.
+        if EXTRA_LATENCY.load(Ordering::Acquire)
+            && media_type == MediaTypes_::kAudio as MediaType
+            && dir == BusDirections_::kInput as BusDirection
+            && index == 1
+            && state == 0
+        {
+            return kResultFalse;
+        }
         kResultOk
     }
 
@@ -238,11 +273,12 @@ impl IAudioProcessorTrait for GainProcessor {
         outputs: *mut SpeakerArrangement,
         num_outs: i32,
     ) -> tresult {
-        if num_ins != 1 || num_outs != 1 {
+        if !(1..=2).contains(&num_ins) || num_outs != 1 {
             return kResultFalse;
         }
 
-        if *inputs != self.arrangement() || *outputs != self.arrangement() {
+        let inputs = slice::from_raw_parts(inputs, num_ins as usize);
+        if inputs.iter().any(|&arr| arr != self.arrangement()) || *outputs != self.arrangement() {
             return kResultFalse;
         }
 
@@ -257,7 +293,7 @@ impl IAudioProcessorTrait for GainProcessor {
     ) -> tresult {
         match dir as BusDirections {
             BusDirections_::kInput => {
-                if index == 0 {
+                if index == 0 || index == 1 {
                     *arr = self.arrangement();
                     kResultOk
                 } else {
@@ -285,7 +321,11 @@ impl IAudioProcessorTrait for GainProcessor {
     }
 
     unsafe fn getLatencySamples(&self) -> u32 {
-        0
+        if EXTRA_LATENCY.load(Ordering::Acquire) {
+            64
+        } else {
+            0
+        }
     }
 
     unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
@@ -333,7 +373,7 @@ impl IAudioProcessorTrait for GainProcessor {
 
         let num_samples = process_data.numSamples as usize;
 
-        if process_data.numInputs != 1 || process_data.numOutputs != 1 {
+        if !(1..=2).contains(&process_data.numInputs) || process_data.numOutputs != 1 {
             return kResultOk;
         }
 
@@ -356,11 +396,18 @@ impl IAudioProcessorTrait for GainProcessor {
             output_buses[0].numChannels as usize,
         );
 
-        for (&input, &output) in input_channels.iter().zip(output_channels) {
+        // The sidechain, when the host activated it at full width.
+        let side_channels = input_buses
+            .get(1)
+            .filter(|bus| bus.numChannels == channels)
+            .map(|bus| slice::from_raw_parts(bus.__field0.channelBuffers32, channels as usize));
+
+        for (index, (&input, &output)) in input_channels.iter().zip(output_channels).enumerate() {
             let input = slice::from_raw_parts(input, num_samples);
             let output = slice::from_raw_parts_mut(output, num_samples);
+            let side = side_channels.map(|side| slice::from_raw_parts(side[index], num_samples));
             for i in 0..num_samples {
-                output[i] = gain * input[i];
+                output[i] = gain * input[i] + side.map_or(0.0, |side| side[i]);
             }
         }
 
@@ -439,7 +486,7 @@ impl IEditControllerTrait for GainController {
                 info.id = 0;
                 copy_wstring("Gain", &mut info.title);
                 copy_wstring("Gain", &mut info.shortTitle);
-                copy_wstring("", &mut info.units);
+                copy_wstring("dB", &mut info.units);
                 info.stepCount = 0;
                 info.defaultNormalizedValue = 1.0;
                 info.unitId = 0;
@@ -460,8 +507,13 @@ impl IEditControllerTrait for GainController {
         let slice = unsafe { &mut *string };
 
         match id {
+            // OverDAW: the gain in decibels, as real plug-ins show it.
             0 => {
-                let display = value_normalized.to_string();
+                let display = if value_normalized > 0.0 {
+                    format!("{:.1}", 20.0 * value_normalized.log10())
+                } else {
+                    "-inf".to_owned()
+                };
                 copy_wstring(&display, slice);
                 kResultOk
             }
@@ -481,8 +533,8 @@ impl IEditControllerTrait for GainController {
                 if let Ok(string) =
                     String::from_utf16(slice::from_raw_parts(string as *const u16, len))
                 {
-                    if let Ok(value) = f64::from_str(&string) {
-                        *value_normalized = value;
+                    if let Ok(db) = f64::from_str(&string) {
+                        *value_normalized = 10f64.powf(db / 20.0).clamp(0.0, 1.0);
                         return kResultOk;
                     }
                 }
@@ -517,6 +569,14 @@ impl IEditControllerTrait for GainController {
         match id {
             0 => {
                 self.gain.set(value);
+                if let Some(handler) = self.handler.borrow().as_ref() {
+                    if value == 0.375 && !AUX_REMOVED.swap(true, Ordering::AcqRel) {
+                        handler.restartComponent(RestartFlags_::kIoChanged);
+                    }
+                    if value == 0.625 && !EXTRA_LATENCY.swap(true, Ordering::AcqRel) {
+                        handler.restartComponent(RestartFlags_::kLatencyChanged);
+                    }
+                }
                 kResultOk
             }
             _ => kInvalidArgument,
