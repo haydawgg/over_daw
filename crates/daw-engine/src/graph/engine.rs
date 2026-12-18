@@ -104,6 +104,7 @@ impl AudioEngine {
             engine
                 .mixer
                 .set_routing(track.id, kind, output_bus, hardware_output, sends);
+            engine.mixer.set_vca(track.id, track.vca);
             engine.mixer.set_utility(
                 track.id,
                 track.input_trim_db,

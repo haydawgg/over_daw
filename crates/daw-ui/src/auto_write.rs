@@ -1,6 +1,9 @@
-//! Live automation writing (Touch / Latch): while the transport plays,
-//! dragging a volume/pan/plug-in parameter slider writes breakpoints into
-//! the matching lane at the playhead instead of only moving the control.
+//! Live automation writing (Touch / Latch / Write / Trim): while the
+//! transport plays, dragging a volume/pan/plug-in parameter slider writes
+//! breakpoints into the matching lane at the playhead instead of only
+//! moving the control. Write also records every untouched fader and pan
+//! from play start, and Trim offsets the existing points instead of
+//! replacing them.
 
 use daw_core::{AutomationLane, ParamLane, Project};
 
@@ -31,8 +34,34 @@ pub(crate) const fn automation_mode_label(mode: crate::timeline::AutoWriteMode) 
         AutoWriteMode::Read => "Read",
         AutoWriteMode::Touch => "Touch",
         AutoWriteMode::Latch => "Latch",
+        AutoWriteMode::Write => "Write",
+        AutoWriteMode::Trim => "Trim",
     }
 }
+
+/// Every write mode with its menu description, in menu order.
+pub(crate) const AUTOMATION_MODES: [(crate::timeline::AutoWriteMode, &str); 5] = {
+    use crate::timeline::AutoWriteMode;
+    [
+        (AutoWriteMode::Read, "Lanes play back as written"),
+        (
+            AutoWriteMode::Touch,
+            "Write while you hold a control, then glide back",
+        ),
+        (
+            AutoWriteMode::Latch,
+            "Write from the first move and hold the value until stop",
+        ),
+        (
+            AutoWriteMode::Write,
+            "Overwrite fader and pan from play to stop",
+        ),
+        (
+            AutoWriteMode::Trim,
+            "Shift existing points while you hold a control",
+        ),
+    ]
+};
 
 /// Per-track (or master) write-mode picker: "Global" follows the toolbar
 /// mode, or the track overrides it. Returns whether the choice changed.
@@ -42,7 +71,6 @@ pub(crate) fn automation_mode_picker(
     mode: &mut Option<crate::timeline::AutoWriteMode>,
     global: crate::timeline::AutoWriteMode,
 ) -> bool {
-    use crate::timeline::AutoWriteMode;
     let selected = match *mode {
         None => format!("Global ({})", automation_mode_label(global)),
         Some(mode) => automation_mode_label(mode).to_owned(),
@@ -52,12 +80,11 @@ pub(crate) fn automation_mode_picker(
         .selected_text(selected)
         .width(120.0)
         .show_ui(ui, |ui| {
-            for (value, label) in [
-                (None, format!("Global ({})", automation_mode_label(global))),
-                (Some(AutoWriteMode::Read), "Read".to_owned()),
-                (Some(AutoWriteMode::Touch), "Touch".to_owned()),
-                (Some(AutoWriteMode::Latch), "Latch".to_owned()),
-            ] {
+            let global_label = format!("Global ({})", automation_mode_label(global));
+            let modes = AUTOMATION_MODES
+                .iter()
+                .map(|&(mode, _)| (Some(mode), automation_mode_label(mode)));
+            for (value, label) in std::iter::once((None, global_label.as_str())).chain(modes) {
                 if ui.selectable_label(*mode == value, label).clicked() && *mode != value {
                     *mode = value;
                     changed = true;
@@ -67,7 +94,8 @@ pub(crate) fn automation_mode_picker(
         .response
         .on_hover_text(
             "Live automation write mode for this track. Global follows the toolbar \
-             mode; Read never writes, Touch writes while held, Latch holds until stop.",
+             mode; Read never writes, Touch writes while held, Latch holds until stop, \
+             Write records fader and pan from play to stop, Trim offsets existing points.",
         );
     changed
 }
@@ -101,6 +129,9 @@ pub(crate) struct AutoWriteSession {
     /// caller knows it (plug-in parameters have no project field to read
     /// it back from). Touch returns here when no lane existed.
     pub(crate) origin: Option<f32>,
+    /// Trim: the control's value when the gesture started. Points move by
+    /// the control's distance from here.
+    pub(crate) trim_from: f32,
 }
 
 /// How long a hardware controller counts as "still touching" its control
@@ -137,7 +168,7 @@ impl DawApp {
     }
 
     /// Whether moving one of `track_id`'s controls right now writes
-    /// automation (playing, and its effective mode is Touch or Latch).
+    /// automation (playing, and its effective mode is not Read).
     pub(crate) fn auto_writes_track(&self, track_id: u64) -> bool {
         self.project.transport.playing
             && self.effective_auto_mode(track_id) != crate::timeline::AutoWriteMode::Read
@@ -219,6 +250,15 @@ impl DawApp {
         if mode == AutoWriteMode::Read {
             return;
         }
+        // Trim moves existing points: with nothing playing on the lane the
+        // control just changes its own value, like Read.
+        if mode == AutoWriteMode::Trim
+            && existing.is_none()
+            && !Self::auto_lane_ref(&self.project, track_id, &kind)
+                .is_some_and(AutomationLane::is_active)
+        {
+            return;
+        }
         let tick = self.transport.playhead_tick;
         let restart = existing.is_none();
         let index = if let Some(index) = existing {
@@ -259,6 +299,7 @@ impl DawApp {
                 last_call: ui_time,
                 last_input: ui_time,
                 controller,
+                trim_from: before_static.or(origin).unwrap_or(value),
                 before_lane,
                 before_static,
                 origin,
@@ -316,7 +357,25 @@ impl DawApp {
             }
             lane.enabled = true;
             lane.points.retain(|p| p.tick <= from || p.tick > to);
-            lane.insert_point(tick, value);
+            let session = &self.auto_write.sessions[index];
+            if session.mode == AutoWriteMode::Trim {
+                // Rebuild the span from the lane as it was before the
+                // gesture, every point moved by the same offset.
+                let before = session
+                    .before_lane
+                    .as_ref()
+                    .map_or(&[][..], |lane| lane.points.as_slice());
+                let trim = |base: f32| trim_value(&kind, base, session.trim_from, value);
+                for point in before.iter().filter(|p| p.tick > from && p.tick <= to) {
+                    let at = lane.insert_point(point.tick, trim(point.value));
+                    lane.points[at].curve = point.curve;
+                }
+                if let Some(base) = daw_core::automation_value(before, tick) {
+                    lane.insert_point(tick, trim(base));
+                }
+            } else {
+                lane.insert_point(tick, value);
+            }
         }
         let session = &mut self.auto_write.sessions[index];
         session.last_write_tick = tick;
@@ -359,6 +418,7 @@ impl DawApp {
     pub(crate) fn poll_auto_write(&mut self, ui_time: f64, pointer_down: bool) {
         use crate::timeline::AutoWriteMode;
 
+        self.arm_write_pass(ui_time);
         if self.auto_write.sessions.is_empty() {
             return;
         }
@@ -377,7 +437,8 @@ impl DawApp {
                 self.finish_auto_write_session(index, false);
                 continue;
             }
-            let touch = mode == AutoWriteMode::Touch;
+            // Trim follows Touch timing: it offsets only while held.
+            let touch = matches!(mode, AutoWriteMode::Touch | AutoWriteMode::Trim);
             let held = session.held(pointer_down, ui_time);
             let due = ui_time - session.last_call >= 0.05;
             let at_playhead = self.transport.playhead_tick == session.last_write_tick;
@@ -395,6 +456,41 @@ impl DawApp {
                 self.note_auto_write_inner(track_id, kind, value, ui_time, None, controller, false);
             }
             index += 1;
+        }
+    }
+
+    /// Write mode records every fader and pan (and the master fader) from
+    /// play start until stop, whether or not it is touched: each one not
+    /// already writing starts a held session at the playhead with the
+    /// control's current value, which a later move then replaces. The pass
+    /// joins the current batch, so it undoes as one step like Latch.
+    fn arm_write_pass(&mut self, ui_time: f64) {
+        use crate::timeline::AutoWriteMode;
+
+        if !self.project.transport.playing {
+            return;
+        }
+        let mut arms = Vec::new();
+        if self.effective_auto_mode(daw_core::MASTER_BUS_ID) == AutoWriteMode::Write {
+            arms.push((
+                daw_core::MASTER_BUS_ID,
+                AutoLaneKind::Volume,
+                self.project.master_volume,
+            ));
+        }
+        for track in &self.project.tracks {
+            if track.is_frozen() || self.effective_auto_mode(track.id) != AutoWriteMode::Write {
+                continue;
+            }
+            arms.push((track.id, AutoLaneKind::Volume, track.volume));
+            if !track.is_vca() {
+                arms.push((track.id, AutoLaneKind::Pan, track.pan));
+            }
+        }
+        for (track_id, kind, value) in arms {
+            if !self.auto_write.writing_lane(track_id, &kind) {
+                self.note_auto_write_inner(track_id, kind, value, ui_time, None, false, false);
+            }
         }
     }
 
@@ -676,6 +772,21 @@ impl DawApp {
                 });
                 Some(&mut track.param_automation.last_mut().unwrap().lane)
             }
+        }
+    }
+}
+
+/// Trim: `base` moved by the control's travel from `from` to `to`. Volume
+/// scales by the same gain ratio (a level change in dB), when it started
+/// above silence; other lanes shift by the same amount. Clamped to the
+/// lane's range.
+fn trim_value(kind: &AutoLaneKind, base: f32, from: f32, to: f32) -> f32 {
+    match kind {
+        AutoLaneKind::Volume if from > 1e-4 => (base * (to / from)).clamp(0.0, 1.5),
+        AutoLaneKind::Volume => (base + to - from).clamp(0.0, 1.5),
+        AutoLaneKind::Pan => (base + to - from).clamp(-1.0, 1.0),
+        AutoLaneKind::Send { .. } | AutoLaneKind::Param { .. } => {
+            (base + to - from).clamp(0.0, 1.0)
         }
     }
 }
@@ -1482,5 +1593,159 @@ mod tests {
         assert!(pan_ticks(&app, track).is_empty(), "and was undone");
         app.perform_redo(1.1);
         assert_eq!(pan_ticks(&app, track), written, "redo brings it back");
+    }
+
+    fn lane(points: &[(u64, f32)]) -> daw_core::AutomationLane {
+        daw_core::AutomationLane {
+            enabled: true,
+            points: points
+                .iter()
+                .map(|&(tick, value)| daw_core::AutomationPoint {
+                    tick,
+                    value,
+                    curve: 0.0,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn write_replaces_untouched_lanes_from_play_start_until_stop() {
+        let (mut app, track) = playing_app(AutoWriteMode::Write);
+        {
+            let t = app.project.track_mut(track).unwrap();
+            t.volume = 0.5;
+            t.pan = 0.25;
+            t.volume_automation = lane(&[(0, 0.2), (960, 0.9), (1920, 0.2), (2880, 0.7)]);
+        }
+        let undo_before = app.undo.history.undo_len();
+        for (i, tick) in [480, 960, 1440, 1920].into_iter().enumerate() {
+            app.transport.playhead_tick = tick;
+            app.poll_auto_write(i as f64 * 0.1, false);
+        }
+        assert!(app.auto_write.writing(), "Write holds until stop");
+        app.project.transport.playing = false;
+        app.poll_auto_write(1.0, false);
+        assert!(!app.auto_write.writing());
+        let t = app.project.track(track).unwrap();
+        let volume = &t.volume_automation;
+        // Before play start the lane is untouched.
+        assert_eq!(volume.value_at(0), Some(0.2));
+        assert!((volume.value_at(479).unwrap() - (0.2 + 0.7 * 479. / 960.)).abs() < 1e-4);
+        // From play start to stop the fader's value replaces the old points.
+        for tick in [480, 960, 1440, 1920] {
+            assert_eq!(volume.value_at(tick), Some(0.5), "volume at {tick}");
+        }
+        assert!(
+            volume
+                .points
+                .iter()
+                .all(|p| p.tick < 480 || p.tick > 1920 || p.value == 0.5)
+        );
+        // Later points stay.
+        assert_eq!(volume.value_at(2880), Some(0.7));
+        // The untouched pan control was written too.
+        assert!(t.pan_automation.is_active());
+        assert_eq!(t.pan_automation.value_at(1440), Some(0.25));
+        assert_eq!(
+            app.undo.history.undo_len(),
+            undo_before + 1,
+            "the pass undoes as one step"
+        );
+        app.perform_undo(2.0);
+        let t = app.project.track(track).unwrap();
+        assert_eq!(t.volume_automation.value_at(960), Some(0.9));
+        assert!(!t.pan_automation.is_active());
+    }
+
+    #[test]
+    fn write_holds_a_touched_control_after_release() {
+        let (mut app, track) = playing_app(AutoWriteMode::Write);
+        app.project.track_mut(track).unwrap().volume = 0.5;
+        app.transport.playhead_tick = 0;
+        app.poll_auto_write(0.0, false);
+        app.transport.playhead_tick = 480;
+        app.project.track_mut(track).unwrap().volume = 0.9;
+        app.note_auto_write(track, AutoLaneKind::Volume, 0.9, 0.05);
+        // Released: Write keeps writing the last value, unlike Touch.
+        for (i, tick) in [960, 1440].into_iter().enumerate() {
+            app.transport.playhead_tick = tick;
+            app.poll_auto_write(0.2 + i as f64 * 0.1, false);
+        }
+        app.project.transport.playing = false;
+        app.poll_auto_write(1.0, false);
+        let volume = &app.project.track(track).unwrap().volume_automation;
+        assert_eq!(volume.value_at(0), Some(0.5));
+        assert_eq!(volume.value_at(480), Some(0.9));
+        assert_eq!(volume.value_at(1440), Some(0.9));
+    }
+
+    #[test]
+    fn write_leaves_tracks_with_their_own_mode_alone() {
+        let (mut app, track) = playing_app(AutoWriteMode::Write);
+        app.project.track_mut(track).unwrap().automation_mode = Some(AutoWriteMode::Read);
+        app.transport.playhead_tick = 0;
+        app.poll_auto_write(0.0, false);
+        assert!(!app.auto_write.writing_lane(track, &AutoLaneKind::Volume));
+        assert!(
+            app.auto_write
+                .writing_lane(daw_core::MASTER_BUS_ID, &AutoLaneKind::Volume),
+            "the master fader follows the global Write mode"
+        );
+    }
+
+    #[test]
+    fn trim_offsets_existing_points_by_the_controls_travel() {
+        let (mut app, track) = playing_app(AutoWriteMode::Trim);
+        app.timeline.touch_return_ms = 0.0;
+        app.project.track_mut(track).unwrap().pan = 0.0;
+        app.project.track_mut(track).unwrap().pan_automation =
+            lane(&[(0, -0.5), (960, 0.5), (1920, -0.5), (3840, -0.5)]);
+        let before = app.project.clone();
+        let undo_before = app.undo.history.undo_len();
+        // The pan knob moves from 0.0 to 0.2 and is held there.
+        app.project.track_mut(track).unwrap().pan = 0.2;
+        app.transport.playhead_tick = 480;
+        app.note_auto_write_with_snapshot(track, AutoLaneKind::Pan, 0.2, 0.0, Some(before));
+        for (i, tick) in [960, 1440].into_iter().enumerate() {
+            app.transport.playhead_tick = tick;
+            app.poll_auto_write(0.1 + i as f64 * 0.1, true);
+        }
+        // Released: the offset glides back to the lane underneath.
+        app.poll_auto_write(0.5, false);
+        assert!(!app.auto_write.writing());
+        let pan = &app.project.track(track).unwrap().pan_automation;
+        assert_eq!(pan.value_at(0), Some(-0.5), "before the gesture");
+        assert!((pan.value_at(480).unwrap() - 0.2).abs() < 1e-4);
+        assert!((pan.value_at(960).unwrap() - 0.7).abs() < 1e-4);
+        assert!((pan.value_at(1440).unwrap() - 0.2).abs() < 1e-4);
+        assert_eq!(pan.value_at(1920), Some(-0.5), "after the release");
+        assert_eq!(pan.value_at(3840), Some(-0.5));
+        assert_eq!(app.undo.history.undo_len(), undo_before + 1);
+    }
+
+    #[test]
+    fn trim_without_automation_leaves_the_lane_empty() {
+        let (mut app, track) = playing_app(AutoWriteMode::Trim);
+        app.transport.playhead_tick = 480;
+        app.note_auto_write(track, AutoLaneKind::Volume, 0.3, 0.0);
+        assert!(!app.auto_write.writing());
+        assert!(
+            app.project
+                .track(track)
+                .unwrap()
+                .volume_automation
+                .points
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn trim_scales_volume_by_the_fader_gain_ratio() {
+        // Raising the fader 6 dB doubles every point's gain.
+        assert!((trim_value(&AutoLaneKind::Volume, 0.4, 0.5, 1.0) - 0.8).abs() < 1e-6);
+        assert_eq!(trim_value(&AutoLaneKind::Volume, 1.2, 0.5, 1.0), 1.5);
+        assert_eq!(trim_value(&AutoLaneKind::Volume, 0.1, 0.0, 0.2), 0.3);
+        assert_eq!(trim_value(&AutoLaneKind::Pan, 0.9, 0.0, 0.5), 1.0);
     }
 }

@@ -52,7 +52,8 @@ pub(crate) enum Scenario {
     Reference,
     Setup,
     Reliability,
-    Studio,
+    /// The Mixer with a VCA scaling two tracks and mix snapshot A stored.
+    Vca,
     /// The demo with the keyboard, Export WAV, and Audio & MIDI panels open.
     Panels,
     /// An audio take recording from the default input (needs an input device).
@@ -102,7 +103,7 @@ impl Capture {
             Ok("palette") => Scenario::Palette,
             Ok("reference") => Scenario::Reference,
             Ok("setup") => Scenario::Setup,
-            Ok("studio") => Scenario::Studio,
+            Ok("vca") => Scenario::Vca,
             Ok("reliability") => Scenario::Reliability,
             Ok("correction") => Scenario::Correction,
             Ok("steps") => Scenario::Steps,
@@ -274,14 +275,27 @@ impl DawApp {
                 self.audio.setup_complete = false;
                 self.layout.show_audio_settings = true;
             }
-            Scenario::Studio => {
-                self.studio.open = true;
-                self.project.tracks[0].folder = "Keys/Lead".into();
-                self.project.tracks[0].patch.mpe.members = 15;
-                for (tick, name) in [(0, "Intro"), (3840, "Verse"), (11520, "Chorus")] {
-                    let id = self.project.add_marker(tick);
-                    self.project.rename_marker(id, name);
+            Scenario::Vca => {
+                self.bottom_tab = BottomTab::Mixer;
+                let members: Vec<u64> = self
+                    .project
+                    .tracks
+                    .iter()
+                    .filter(|t| t.accepts_clips())
+                    .take(2)
+                    .map(|t| t.id)
+                    .collect();
+                if let Some(vca) = self.project.add_vca_track("Band VCA") {
+                    for &id in &members {
+                        self.project.set_track_vca(id, Some(vca));
+                    }
+                    if let Some(track) = self.project.track_mut(vca) {
+                        track.volume = crate::mixer::db_to_gain(-6.0);
+                    }
+                    self.project.capture_mix(0);
+                    self.selected_track_id = Some(vca);
                 }
+                self.sync_project_to_engine(false, None);
             }
             Scenario::Reliability => self.reliability.open = true,
             Scenario::Correction => self.capture_correction(),

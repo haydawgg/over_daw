@@ -2,9 +2,9 @@
 //! The preview voice reads a window of the original decoded recording. The
 //! project changes only when the user explicitly keeps a take or a bar.
 
-use super::*;
-use crate::{theme::palette, timeline};
+use crate::{DawApp, SelectedClip, edit::Sync, theme::palette, timeline};
 use daw_core::{AudioClip, Command, DecodedAudio, MappedChannels, TempoMap};
+use eframe::egui;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -94,14 +94,14 @@ impl DawApp {
         }
     }
 
-    pub(super) fn check_take_preview(&mut self) {
+    pub(crate) fn check_take_preview(&mut self) {
         let Some(p) = &self.studio.take_preview else {
             return;
         };
         if self.audio.preview_voice.strong_count() == 0 {
             self.studio.take_preview = None;
-        } else if !self.studio.open
-            || self.studio.tab != 1
+        } else if !self.reliability.open
+            || self.reliability.page != super::Page::Takes
             || self.project.transport.playing
             || self.recording.session.is_some()
             || self.recording.is_finalizing()

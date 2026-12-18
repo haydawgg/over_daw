@@ -47,7 +47,7 @@ pub use model::{
     MAX_COMPILED_NOTE_EVENTS, MAX_GROUPS, MAX_LANE_HEIGHT, MAX_LOOP_ITERATIONS_PER_CLIP,
     MAX_MIDI_IN_PORTS, MAX_MIDI_MAPPINGS, MAX_MIDI_OUT_PORTS, MAX_MOD_TARGETS, MAX_MODULATORS,
     MAX_NOTE_FX, MAX_OUTPUT_CHANNELS, MAX_OUTPUT_PAIRS, MAX_PARAM_LANES, MAX_RETURNS,
-    MAX_SCHEDULED_AUDIO_CLIPS, MAX_TRACK_EFFECTS, MAX_TRACKS, MIN_LANE_HEIGHT, Marker,
+    MAX_SCHEDULED_AUDIO_CLIPS, MAX_TRACK_EFFECTS, MAX_TRACKS, MAX_VCAS, MIN_LANE_HEIGHT, Marker,
     MasterDelayParams, MasterReverbParams, MidiControlKind, MidiControlPoint, MidiControlSource,
     MidiLearnSourceKind, MidiLearnTarget, MidiMapping, MidiNote, MidiTake, ModSource, ModTarget,
     NoteFxConfig, ParamLane, Project, RangePiece, SendLane, SongSection, StretchMode, SubmixError,

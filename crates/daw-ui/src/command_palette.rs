@@ -453,7 +453,7 @@ impl PaletteEntry {
             }
             DrumTrack | NewPattern | ConvertPattern if app.is_recording() => "Stop recording first",
             _ if app.undo.gesture_in_progress => "Finish the current edit",
-            DrumTrack | AddTrack | NewPattern | GroupBus => "Track limit reached",
+            DrumTrack | AddTrack | NewPattern | GroupBus | AddVca => "Track limit reached",
             ConvertPattern => "Select a step pattern",
             DuplicateTrack => "Check track limits",
             CreateClip | VolumeAutomation => "Select an unfrozen track",

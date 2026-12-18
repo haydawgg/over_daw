@@ -14,6 +14,7 @@ mod audio_settings;
 mod audio_to_midi;
 mod auto_write;
 mod ballistics;
+mod browser_drop;
 mod capture;
 mod chord_detect;
 mod clap_matcher;
@@ -431,7 +432,7 @@ impl DawApp {
             transport: TransportBar::default(),
             timeline: TimelineView::default(),
             tuner: tuner::Tuner::default(),
-            piano_roll: PianoRollView::default(),
+            piano_roll: PianoRollView::with_saved_grooves(settings.studio.grooves.clone()),
             audio_editor: audio_clip_editor::AudioClipEditor::default(),
             mixer: MixerView::default(),
             files: FileWorkflow::new(),
@@ -784,6 +785,10 @@ impl eframe::App for DawApp {
         edits.discrete |= self.draw_sample_browser(ui, ui_time);
 
         self.draw_keyboard_panel(ui, compact);
+        // Drop targets are rebuilt by whichever views draw this frame.
+        self.timeline.header_drop_rects.clear();
+        self.timeline.add_track_drop_rect = None;
+        self.mixer.strip_drop_rects.clear();
         self.draw_editor_panel(
             ui,
             ui_time,
@@ -793,16 +798,17 @@ impl eframe::App for DawApp {
             &mut edits,
         );
         self.sync_selection_bounds();
+        edits.discrete |= self.accept_browser_drops(&ctx, ui_time);
 
         self.draw_live_views(&ctx, ui_time, &mut edits);
         let frame_before = self.commit_frame_edits(edits.gesture, edits.discrete);
         self.flush_queued_sync();
+        self.apply_mixer_requests(ui_time);
 
         self.draw_audio_to_midi_panel(&ctx, ui_time);
         #[cfg(feature = "youtube")]
         self.draw_youtube_import(&ctx, ui_time);
         self.draw_reliability(&ctx);
-        self.draw_studio(&ctx);
         self.draw_coproducer_window(&ctx);
         self.draw_audio_settings(&ctx, ui_time);
         if !self.layout.show_audio_settings {

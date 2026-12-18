@@ -268,6 +268,12 @@ struct TrackChannel {
     note_fx: TrackNoteFxChain,
     /// Automation overrides for `volume` / `pan` (set per render chunk).
     auto_volume: Option<f32>,
+    /// This slot is a VCA fader: it outputs no audio.
+    is_vca: bool,
+    /// The VCA scaling this slot (`0` = none).
+    vca: u64,
+    /// The VCA's gain this control block (`1.0` without a VCA).
+    vca_gain: f32,
     auto_pan: Option<f32>,
     /// Send-level automation overrides, indexed like `sends`.
     auto_sends: [Option<f32>; MAX_RETURNS],

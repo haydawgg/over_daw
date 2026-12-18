@@ -1366,8 +1366,9 @@ impl DawApp {
                             }
                             if let Some(send) = track
                                 .sends
-                                .iter_mut()
+                                .iter()
                                 .find(|s| s.return_id == *return_id)
+                                .copied()
                             {
                                 let pre = send.pre_fader;
                                 if ui
@@ -1385,7 +1386,7 @@ impl DawApp {
                                     )
                                     .clicked()
                                 {
-                                    send.pre_fader = !pre;
+                                    track.set_send_with_tap(daw_core::TrackSend { pre_fader: !pre, ..send });
                                     routing_changed = true;
                                     synth_discrete = true;
                                 }

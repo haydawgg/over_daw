@@ -531,6 +531,18 @@ pub fn audible_dependency_ids(project: &Project, taps: &[u64]) -> Vec<u64> {
             if audible.contains(&track.id) {
                 continue;
             }
+            // A VCA scales its audible members even while muted (a muted
+            // VCA silences them), so it always joins the render.
+            if track.is_vca()
+                && project
+                    .tracks
+                    .iter()
+                    .any(|member| member.vca == Some(track.id) && audible.contains(&member.id))
+            {
+                audible.push(track.id);
+                grew = true;
+                continue;
+            }
             if track.muted && !taps.contains(&track.id) {
                 continue;
             }

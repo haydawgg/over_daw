@@ -5,6 +5,10 @@ edits audio and MIDI, hosts CLAP plug-ins (optionally in a separate process),
 ships its own instruments and effects, and can turn recorded or imported audio
 into MIDI.
 
+For an interactive comparison of three experimental interfaces, try the
+[Form studies design lab](experiments/form-studies/README.md). The lab is separate
+from the desktop application.
+
 For the optional native **Sound Field** stereo mixer and **Cue Desk** section launcher, see the [hands-on preview guide](docs/live-views/README.md).
 
 ## Workspace
@@ -24,11 +28,16 @@ For the optional native **Sound Field** stereo mixer and **Cue Desk** section la
 The repository pins its Rust version in `rust-toolchain.toml`, so `rustup`
 installs the right toolchain on the first build.
 
-On Linux, install the audio and windowing headers first:
+On Linux, install the audio and windowing headers, and lilv for LV2
+plug-ins, first:
 
 ```sh
-sudo apt-get install libasound2-dev libudev-dev libxkbcommon-dev
+sudo apt-get install libasound2-dev libudev-dev libxkbcommon-dev liblilv-dev
 ```
+
+On Fedora the lilv package is `lilv-devel`; on Arch it is `lilv`. To build
+without LV2 support (and without lilv), pass `--no-default-features` to
+`daw-engine`.
 
 Build the isolated CLAP host and run the app:
 
@@ -38,7 +47,9 @@ cargo run --release -p daw-ui
 ```
 
 On Linux, keep `overdaw-plugin-host` beside `daw-ui` when installing the
-release binaries. The debug helper built for tests is not used by a release
+release binaries. LV2 plug-ins (from `LV2_PATH`, `~/.lv2`, `/usr/lib/lv2`
+and `/usr/local/lib/lv2`) always run inside it, so they also need the
+helper. See [docs/linux-plugins.md](docs/linux-plugins.md). The debug helper built for tests is not used by a release
 build. Projects with isolated plug-ins need the helper to play them; OverDAW
 will not silently switch those plug-ins to in-process playback.
 
@@ -192,7 +203,8 @@ cargo test --workspace
 ```
 
 The plug-in isolation tests need the `overdaw-plugin-host` binary, so build it
-before running the tests.
+before running the tests. The LV2 tests compile a small test plug-in with the
+system C compiler (`cc`, or `$CC`) and skip when there is none.
 
 ## License
 

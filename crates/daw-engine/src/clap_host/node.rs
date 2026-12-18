@@ -211,6 +211,8 @@ impl ClapAudioNode {
             AudioInstance::Local(p) => p,
             #[cfg(plugin_bridge)]
             AudioInstance::Remote(_) => return Ok(()),
+            // Already in its child since load.
+            AudioInstance::Child(_) => return Ok(()),
         };
         if self.isolated.is_some() {
             return Ok(());
@@ -242,6 +244,21 @@ impl ClapAudioNode {
             );
         }
         Ok(())
+    }
+
+    /// `(audio input channels, audio output channels, takes notes)` as the
+    /// child host reports them in its INIT descriptor.
+    pub(crate) fn child_io(&self) -> (u8, u8, bool) {
+        let channels = |map: PortMap, bufs: &[Vec<Vec<f32>>]| match map.main {
+            None => 0,
+            Some(_) if map.right.is_some() => 2,
+            Some(main) => bufs[main].len().min(2) as u8,
+        };
+        (
+            channels(self.in_map, &self.in_bufs),
+            channels(self.out_map, &self.out_bufs),
+            self.supports_clap_notes || self.supports_midi_notes,
+        )
     }
 
     /// Reads (and clears) the plug-in-emitted-parameter-output flag.

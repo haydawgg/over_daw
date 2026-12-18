@@ -487,7 +487,7 @@ impl DawApp {
                         .min_size(egui::vec2((ui.available_width() - 8.0).max(80.0), 22.0)),
                     )
                     .on_hover_text(plugin.description.as_deref().unwrap_or(
-                        "Click to insert on the selected channel, or drag onto Devices",
+                        "Click to insert on the selected channel, or drag onto a track or Devices",
                     ));
                 if resp.clicked() {
                     action = Some(PluginRowAction::Load(payload.clone()));
@@ -521,7 +521,7 @@ impl DawApp {
                         .truncate()
                         .sense(egui::Sense::click_and_drag()),
                 )
-                .on_hover_text("Drag onto Devices to load it on the selected track");
+                .on_hover_text("Drag onto a track, a mixer strip, + Add Track or Devices");
             if title.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
             }
@@ -1030,12 +1030,20 @@ BrowserTab::Templates => {
                 return;
             }
             for entry in &entries {
-                if ui
-                    .add(egui::Button::new(&entry.name).min_size(egui::vec2(ui.available_width(), 22.0)))
-                    .clicked()
-                {
+                let resp = ui
+                    .add(
+                        egui::Button::new(&entry.name)
+                            .sense(egui::Sense::click_and_drag())
+                            .min_size(egui::vec2(ui.available_width(), 22.0)),
+                    )
+                    .on_hover_text("Click to add below the selected track, or drag onto a track or + Add Track");
+                if resp.clicked() {
                     load_path = Some(entry.path.clone());
                 }
+                resp.dnd_set_drag_payload(crate::browser_drop::TemplateDragPayload {
+                    name: entry.name.clone(),
+                    path: entry.path.clone(),
+                });
             }
         });
     if let Some(path) = load_path {
@@ -1158,6 +1166,7 @@ BrowserTab::Templates => {
             self.set_sample_browser_open(false);
         }
         self.draw_plugin_drag_preview(ui.ctx());
+        self.draw_template_drag_preview(ui.ctx());
         // The timeline (drawn later this frame) highlights its drop lane
         // while a browser drag is in flight.
         self.timeline.browser_file_dragging = self.samples.dragging;

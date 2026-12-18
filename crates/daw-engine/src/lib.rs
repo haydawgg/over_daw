@@ -20,6 +20,8 @@ pub mod fx;
 pub mod graph;
 pub mod host;
 pub mod loudness;
+#[cfg(lv2_host)]
+mod lv2_host;
 pub mod metronome;
 pub mod midi_in;
 pub mod midi_out;

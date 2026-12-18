@@ -45,8 +45,10 @@ use crate::sequencer::AudioRenderContext;
 
 #[cfg(plugin_bridge)]
 mod bridge;
+mod child_node;
 mod discovery;
 mod handlers;
+mod lv2;
 mod node;
 mod node_events;
 mod node_process;
@@ -58,8 +60,17 @@ mod slot;
 mod state;
 pub use discovery::*;
 pub use handlers::*;
+pub use lv2::{
+    LV2_ID_PREFIX, Lv2ScanRecord, default_lv2_search_paths, is_lv2_bundle, is_lv2_plugin_id,
+    lv2_manifest_declares_plugin,
+};
+pub(crate) use lv2::{decode_lv2_state, parse_lv2_scan};
+#[cfg(lv2_host)]
+pub(crate) use lv2::{encode_lv2_state, lv2_midi_bytes, write_lv2_scan};
 pub(crate) use ports::*;
 pub use state::*;
+#[cfg(test)]
+mod child_node_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -82,12 +93,17 @@ enum MainInstance {
     Local(PluginInstance<OverDawClapHost>),
     #[cfg(plugin_bridge)]
     Remote(Box<bridge::Control>),
+    /// No in-process instance: the plug-in lives only in a child process.
+    Child(Box<child_node::ChildControl>),
 }
 
 enum AudioInstance {
     Local(PluginAudioProcessor<OverDawClapHost>),
     #[cfg(plugin_bridge)]
     Remote(Box<bridge::Audio>),
+    /// Child-only node: audio always goes through `isolated`. The flag
+    /// tells the main thread that an edit reached the child.
+    Child(std::sync::Arc<AtomicBool>),
 }
 
 /// Input events per plug-in per block (preallocated; never grows on the RT thread).

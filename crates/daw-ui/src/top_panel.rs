@@ -135,7 +135,6 @@ impl DawApp {
                         ui.separator();
                         let inspector_open = *self.inspector_open_mut(compact);
                         self.command_toggle(ui, Id::Inspector, inspector_open, ui_time);
-                        self.command_item(ui,Id::Studio,ui_time);
                         self.command_item(ui,Id::SoundField,ui_time);
                         self.command_item(ui,Id::CueDesk,ui_time);
                         if ui.selectable_label(self.coproducer.panel_open, "Co-Producer MCP").clicked() {
@@ -150,10 +149,14 @@ impl DawApp {
                         self.command_toggle(ui, Id::Tips, !self.layout.tips_dismissed, ui_time);
                         self.command_toggle(ui, Id::ReduceMotion, self.layout.reduce_motion, ui_time);
                         ui.separator();
+                        self.folders_menu(ui);
+                        ui.separator();
                         ui.label(theme::micro_heading("Layouts"));
                         for id in [Id::WorkspaceArrange, Id::WorkspaceEdit, Id::WorkspaceMix, Id::WorkspaceFocus] {
                             self.command_item(ui, id, ui_time);
                         }
+                        ui.label(theme::micro_heading("Saved layouts"));
+                        self.saved_layouts_menu(ui);
                     });
                     ui.menu_button("Track", |ui| {
                         ui.set_min_width(220.0);
@@ -165,7 +168,7 @@ impl DawApp {
                             self.command_item(ui, id, ui_time);
                         }
                         ui.separator();
-                        for id in [Id::ReverbReturn, Id::DelayReturn, Id::GroupBus] {
+                        for id in [Id::ReverbReturn, Id::DelayReturn, Id::GroupBus, Id::AddVca] {
                             self.command_item(ui, id, ui_time);
                         }
                         ui.separator();

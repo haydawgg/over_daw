@@ -173,6 +173,19 @@ impl DawApp {
         for cmd in routing_cmds {
             self.send_command(cmd);
         }
+        // VCA links after routing, so every VCA slot already knows its kind.
+        let vca_cmds: Vec<Command> = self
+            .project
+            .tracks
+            .iter()
+            .map(|t| Command::SetTrackVca {
+                track_id: t.id,
+                vca: t.vca,
+            })
+            .collect();
+        for cmd in vca_cmds {
+            self.send_command(cmd);
+        }
         let utility_cmds: Vec<Command> = self
             .project
             .tracks

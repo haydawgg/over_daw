@@ -13,7 +13,7 @@ impl Project {
     pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
         let mut sanitized = self.clone();
         sanitized.sanitize_floats_for_save();
-        sanitized.format_version = CURRENT_FORMAT_VERSION;
+        sanitized.format_version = sanitized.required_format_version();
         serde_json::to_string_pretty(&sanitized)
     }
 
