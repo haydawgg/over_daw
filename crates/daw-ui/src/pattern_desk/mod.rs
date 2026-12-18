@@ -7,16 +7,8 @@ mod rack;
 mod tests;
 
 use super::*;
-use egui::{Color32, RichText, Ui};
-const INK: Color32 = Color32::from_rgb(17, 27, 30);
-const SLATE: Color32 = Color32::from_rgb(34, 49, 51);
-const EDGE: Color32 = Color32::from_rgb(69, 91, 89);
-const PAPER: Color32 = Color32::from_rgb(237, 238, 217);
-const SOFT: Color32 = Color32::from_rgb(171, 191, 183);
-const MINT: Color32 = Color32::from_rgb(129, 224, 183);
-const BRASS: Color32 = Color32::from_rgb(244, 191, 115);
-const CORAL: Color32 = Color32::from_rgb(240, 158, 141);
-
+use egui::{RichText, Ui};
+use theme::pattern_desk::{BRASS, CORAL, EDGE, INK, MINT, PAPER, SLATE, SOFT, STRIPE};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Board {
     Rack,
@@ -34,9 +26,11 @@ pub(super) struct Desk {
     page: u8,
     chain_slot: u8,
     show_channels: bool,
+    pads: rack::PadNames,
 }
 impl Desk {
     pub(super) fn reset_document(&mut self) {
+        self.pads = Default::default();
         self.target_bar = None;
         self.first_bar = 0;
         self.page = 0;
@@ -157,7 +151,7 @@ impl DawApp {
         .enumerate()
         {
             let modifiers = egui::Modifiers::ALT;
-            if ctx.input(|i| i.modifiers == modifiers && i.key_pressed(key))
+            if ctx.input(|i| i.events.iter().any(|event| matches!(event,egui::Event::Key {key:pressed,pressed:true,repeat:false,modifiers:mods,..} if *pressed==key && *mods==modifiers)))
                 && !CommandId::ALL
                     .iter()
                     .any(|&id| map.matches(id, key, modifiers))
@@ -187,7 +181,11 @@ impl DawApp {
             }
         });
     }
+    fn desk_wide(ui: &Ui) -> bool {
+        ui.available_width() >= 800. && ui.ctx().input(|i| i.content_rect().height() >= 520.)
+    }
     pub(super) fn desk_nav(&mut self, ui: &mut Ui) {
+        let bank_toggle = self.on_desk_board() && !Self::desk_wide(ui);
         egui::Frame::new()
             .fill(INK)
             .inner_margin(7)
@@ -253,7 +251,10 @@ impl DawApp {
                     {
                         self.run_command(CommandId::SampleBrowser, ui.ctx(), self.last_ui_time);
                     }
-                    if ui.available_width() > 185. {
+                    if bank_toggle && chip(ui,"Channels",self.desk.show_channels,"Show or hide the project channel and clip bank").clicked(){
+                        self.desk.show_channels=!self.desk.show_channels;
+                    }
+                    if !bank_toggle && ui.available_width() > 185. {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add(
                                 egui::Label::new(RichText::new(&self.project.name).color(SOFT))
@@ -267,7 +268,7 @@ impl DawApp {
     }
     pub(super) fn draw_pattern_board(&mut self, ui: &mut Ui, time: f64) {
         let w = ui.available_width();
-        if w >= 800. && ui.available_height() > 250. {
+        if Self::desk_wide(ui) {
             let height = ui.available_height();
             ui.horizontal_top(|ui| {
                 let bank_w = (w * 0.23).clamp(190., 245.);
@@ -294,24 +295,9 @@ impl DawApp {
                 .id_salt("desk_compact")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let title = self
-                        .selected_track_id
-                        .and_then(|id| self.project.track(id))
-                        .map_or("Choose a channel", |t| t.name.as_str());
-                    if chip(
-                        ui,
-                        &format!("Channels  /  {title}"),
-                        self.desk.show_channels,
-                        "Expand or collapse the project channels and clips",
-                    )
-                    .clicked()
-                    {
-                        self.desk.show_channels = !self.desk.show_channels;
-                    }
                     if self.desk.show_channels {
                         self.desk_bank(ui, time);
                     }
-                    ui.add_space(4.);
                     self.desk_page(ui, time);
                 });
         }

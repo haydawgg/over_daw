@@ -26,6 +26,28 @@ pub(super) struct Cell {
     pub bank: u8,
     pub accent: bool,
 }
+/// A rack can contain megabytes of embedded audio. Parse it only when its immutable
+/// state allocation changes. Weak ownership means changing projects releases old samples.
+#[derive(Default)]
+pub(super) struct PadNames {
+    source: Option<std::sync::Weak<[u8]>>,
+    names: [String; 16],
+}
+impl PadNames {
+    fn get(&mut self, state: &Arc<[u8]>) -> &[String; 16] {
+        let identity = Arc::downgrade(state);
+        if !self
+            .source
+            .as_ref()
+            .is_some_and(|old| old.ptr_eq(&identity))
+        {
+            self.names = daw_engine::sample_refs::pad_metas(state).map(|p| p.name);
+            self.source = Some(identity);
+        }
+        &self.names
+    }
+}
+
 impl DawApp {
     pub(super) fn desk_hit(&mut self, tid: u64, cid: u64, cell: Cell) -> bool {
         if self.desk_edit_lock().is_some()
@@ -67,12 +89,23 @@ impl DawApp {
         let mut to_playlist = false;
         let mut listen = false;
         let target = self.pattern_target();
+        let shallow = ui.ctx().input(|i| i.content_rect().height() < 520.);
         let locked = self.desk_edit_lock().is_some();
         region().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            caption(ui, "02  /  BEAT WORKBENCH");
+            if !shallow {
+                caption(ui, "02  /  BEAT WORKBENCH");
+            }
             ui.horizontal_wrapped(|ui| {
-                heading(ui, "Channel rack");
+                if shallow {
+                    let channel = self
+                        .selected_track_id
+                        .and_then(|id| self.project.track(id))
+                        .map_or("Rack", |t| t.name.as_str());
+                    ui.label(RichText::new(channel).size(17.).strong().color(PAPER));
+                } else {
+                    heading(ui, "Channel rack");
+                }
                 if ui
                     .add_enabled(
                         !locked && self.selected_clip.is_some(),
@@ -101,11 +134,11 @@ impl DawApp {
                     .and_then(|t| t.clap_instrument.as_ref());
                 let labels = instrument
                     .filter(|i| i.plugin_id == daw_plugins::DRUM_RACK_ID)
-                    .map(|i| daw_engine::sample_refs::pad_metas(&i.state_blob));
+                    .map(|i| self.desk.pads.get(&i.state_blob));
                 let name = |index: usize| -> &str {
                     labels
                         .as_ref()
-                        .map(|l| l[(PITCHES[index] - 36) as usize].name.as_str())
+                        .map(|l| l[(PITCHES[index] - 36) as usize].as_str())
                         .filter(|s| !s.is_empty())
                         .unwrap_or(LANES[index])
                 };
@@ -132,7 +165,7 @@ impl DawApp {
                         to_native = true;
                     }
                 });
-                let per_page = if ui.available_width() < 600. { 8 } else { 16 };
+                let per_page = if ui.available_width() < 720. { 8 } else { 16 };
                 let pages = p.length.div_ceil(per_page).max(1);
                 self.desk.page = self.desk.page.min(pages - 1);
                 let offset = self.desk.page * per_page;
@@ -151,7 +184,9 @@ impl DawApp {
                             }
                         }
                     }
-                    caption(ui, "CLICK: HIT     SHIFT + CLICK: ACCENT");
+                    if !shallow || ui.available_width() > 265. {
+                        caption(ui, "CLICK: HIT     SHIFT + CLICK: ACCENT");
+                    }
                 });
                 let play = self
                     .transport
@@ -227,7 +262,7 @@ impl DawApp {
                                         Some(h) if h.accent => BRASS,
                                         Some(_) => MINT,
                                         None if (col / 4).is_multiple_of(2) => SLATE,
-                                        None => Color32::from_rgb(45, 65, 66),
+                                        None => STRIPE,
                                     };
                                     let symbol = match hit {
                                         Some(h) if h.accent => "!",
@@ -322,29 +357,7 @@ impl DawApp {
         {
             ui.label(RichText::new(&clip.name).strong().color(PAPER));
             caption(ui, format!("NOTE PHRASE  /  {} NOTES", clip.notes.len()));
-            let (rect, _) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), 76.), egui::Sense::hover());
-            let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 4., SLATE);
-            let span = clip.length_ticks.max(1) as f32;
-            for n in clip
-                .notes
-                .iter()
-                .step_by(clip.notes.len().div_ceil(600).max(1))
-            {
-                let x = rect.left() + rect.width() * n.start_tick as f32 / span;
-                let y = rect.bottom() - rect.height() * f32::from(n.pitch) / 127.;
-                painter.line_segment(
-                    [
-                        egui::pos2(x, y),
-                        egui::pos2(
-                            x + (rect.width() * n.duration_ticks as f32 / span).max(2.),
-                            y,
-                        ),
-                    ],
-                    (2., MINT),
-                );
-            }
+            note_strip(ui, clip, 74.);
             ui.weak("This is a MIDI phrase. Edit its notes in the piano roll or place a copy in the playlist.");
         } else if matches!(self.selected_clip, Some(SelectedClip::Audio(_))) {
             ui.label("Audio clip selected");
@@ -353,5 +366,56 @@ impl DawApp {
             ui.label("Start with a beat");
             ui.weak("Add a drum channel to write steps, or choose an existing clip in Channels.");
         }
+    }
+}
+
+/// A source thumbnail, not the rendered waveform. Sample at most 600 real note
+/// IDs; large imported MIDI clips have the same bounded drawing cost as small ones.
+pub(super) fn note_strip(ui: &mut Ui, clip: &daw_core::Clip, height: f32) {
+    let notes = clip
+        .notes
+        .iter()
+        .step_by(clip.notes.len().div_ceil(600).max(1));
+    let (lo, hi) = notes.clone().fold((127u8, 0u8), |(lo, hi), n| {
+        (lo.min(n.pitch), hi.max(n.pitch))
+    });
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::hover(),
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Image,
+            true,
+            format!("{} source notes", clip.notes.len()),
+        )
+    });
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4., SLATE);
+    let inside = rect.shrink(5.);
+    for i in 1..16 {
+        let x = inside.left() + inside.width() * i as f32 / 16.;
+        painter.vline(
+            x,
+            inside.y_range(),
+            (if i % 4 == 0 { 1.0 } else { 0.5 }, EDGE),
+        );
+    }
+    let span = if clip.looped {
+        clip.loop_cycle_ticks()
+    } else {
+        clip.length_ticks
+    }
+    .max(1) as f32;
+    for n in notes {
+        let x = inside.left() + inside.width() * n.start_tick as f32 / span;
+        let y = inside.bottom()
+            - inside.height() * (f32::from(n.pitch.saturating_sub(lo)) + 1.)
+                / (f32::from(hi.saturating_sub(lo)) + 2.);
+        let width = (inside.width() * n.duration_ticks as f32 / span).max(2.);
+        painter.line_segment(
+            [egui::pos2(x, y), egui::pos2(x + width, y)],
+            (2.5, if n.velocity >= 100 { BRASS } else { MINT }),
+        );
     }
 }

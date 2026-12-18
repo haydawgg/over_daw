@@ -312,6 +312,26 @@ impl DawApp {
                     "Pick an empty bar on this channel, then place. The source will not change.",
                 );
             }
+            if ui.ctx().input(|i| i.content_rect().height() >= 600.)
+                && let (Some(tid), Some(SelectedClip::Midi(id))) =
+                    (self.selected_track_id, self.selected_clip)
+                && let Some(clip) = self.project.clip(tid, id)
+            {
+                ui.add_space(9.);
+                caption(
+                    ui,
+                    format!(
+                        "SOURCE NOTES  /  {} EVENTS{}",
+                        clip.notes.len(),
+                        if clip.looped {
+                            "  /  ONE SOURCE CYCLE"
+                        } else {
+                            ""
+                        }
+                    ),
+                );
+                super::rack::note_strip(ui, clip, 61.);
+            }
         });
         if let Some((tid, clip)) = select {
             self.desk_select(tid, clip);

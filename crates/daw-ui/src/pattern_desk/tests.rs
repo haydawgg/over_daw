@@ -43,8 +43,8 @@ fn edit_place_reopen_and_undo_touch_only_the_target() {
     assert!(reopened.clip(t, copy).unwrap().pattern_in_sync());
     assert_eq!(reopened.clip(t, c), Some(&source));
     assert_eq!(
-        reopened.compile_sequence().events.len(),
-        a.project.compile_sequence().events.len()
+        reopened.compile_sequence().events,
+        a.project.compile_sequence().events
     );
     a.perform_undo(1.);
     assert!(a.project.clip(t, copy).is_some());
@@ -115,4 +115,38 @@ fn navigation_changes_only_the_workspace_and_new_documents_reset_destination() {
     a.request_project_action(ProjectAction::Demo, 1.);
     assert!(a.desk.open);
     assert_eq!(a.desk.target_bar, None);
+}
+
+#[test]
+fn play_from_clip_seeks_the_real_engine_and_yields_stereo_audio() {
+    let mut app = DawApp::new();
+    let t = app.project.tracks[0].id;
+    let start = app.project.signature_map().bar_tick(4);
+    let c = app.project.add_clip(t, "Pulse", start, 1920).unwrap();
+    app.project.add_note(t, c, 60, 108, 0, 1500).unwrap();
+    let original_loop = app.project.transport.loop_region;
+    app.set_desk_open(true);
+    app.desk_select(t, Some(SelectedClip::Midi(c)));
+    let mut engine = crate::edit::tests::attach_engine(&mut app);
+    app.desk_listen(&egui::Context::default(), 0.);
+    let mut peaks = [0.0_f32; 2];
+    for i in 0..20 {
+        let mut output = [0.; 512];
+        engine.render_interleaved_f32(&mut output, 2);
+        for s in output.chunks_exact(2) {
+            for channel in 0..2 {
+                assert!(s[channel].is_finite());
+                peaks[channel] = peaks[channel].max(s[channel].abs());
+            }
+        }
+        app.drain_engine_queues(i as f64 * 0.005);
+    }
+    assert!(
+        peaks.into_iter().all(|p| p > 0.001),
+        "selected phrase must sound on both channels: {peaks:?}"
+    );
+    assert!(app.project.transport.playing);
+    assert!(app.transport.playhead_tick >= start && app.transport.playhead_tick < start + 1920);
+    assert_eq!(app.project.transport.loop_region, original_loop);
+    assert!(!app.project.track(t).unwrap().solo);
 }
