@@ -7,16 +7,7 @@ use serde::{Deserialize, Serialize};
 
 /// The per-user OverDAW data directory (`%LOCALAPPDATA%\OverDAW` on Windows).
 pub(crate) fn data_dir() -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
-    let root = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    #[cfg(target_os = "macos")]
-    let root = std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join("Library/Application Support"));
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let root = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
-    Some(root?.join("OverDAW"))
+    daw_save::data_dir()
 }
 
 /// Most recent projects kept in File > Open Recent.

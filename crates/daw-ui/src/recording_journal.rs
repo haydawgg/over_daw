@@ -5,7 +5,7 @@
 //! header on every append and synchronizes it periodically on the writer.
 //! The journal holds an OS file lock
 //! on a `<name>.lock` sidecar (the same pattern as project recovery
-//! snapshots in `project_files.rs`): a locked journal belongs to a live
+//! snapshots in `daw_save::recovery`): a locked journal belongs to a live
 //! OverDAW, an unlocked one is crash debris. A take that is committed or
 //! cancelled deletes its journal; after a crash the next launch repairs
 //! any torn header and moves leftover journals to `Recovered Takes` (see
@@ -375,7 +375,7 @@ impl Drop for JournalLease {
 }
 
 /// Takes the OS lock on `path`'s `.lock` sidecar, mirroring
-/// `recovery_lock` in `project_files.rs`. `None` when another live
+/// `recovery_lock` in `daw_save::recovery`. `None` when another live
 /// process (or this process) already holds it.
 fn journal_lock(path: &Path) -> Option<JournalLease> {
     let file = std::fs::OpenOptions::new()

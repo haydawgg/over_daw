@@ -1247,6 +1247,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "daw-save"
+version = "1.1.1"
+dependencies = [
+ "daw-core",
+ "daw-engine",
+ "daw-plugins",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "daw-transcribe"
 version = "1.1.1"
 dependencies = [
@@ -1272,6 +1284,7 @@ dependencies = [
  "daw-engine",
  "daw-mcp",
  "daw-plugins",
+ "daw-save",
  "daw-transcribe",
  "eframe",
  "egui",

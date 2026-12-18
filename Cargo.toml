@@ -8,6 +8,7 @@ members = [
     "crates/daw-transcribe",
     "crates/overdaw-clap",
     "crates/daw-mcp",
+    "crates/daw-save",
 ]
 
 [workspace.package]
@@ -21,6 +22,7 @@ daw-core = { path = "crates/daw-core" }
 daw-engine = { path = "crates/daw-engine" }
 daw-mcp = { path = "crates/daw-mcp" }
 daw-plugins = { path = "crates/daw-plugins" }
+daw-save = { path = "crates/daw-save" }
 daw-transcribe = { path = "crates/daw-transcribe" }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
