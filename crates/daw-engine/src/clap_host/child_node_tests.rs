@@ -691,6 +691,19 @@ fn vst3_effect_round_trips_audio_parameters_and_state() {
             0.5,
             "the save refreshes the controls from the controller"
         );
+        // A later change reaches the controller too.
+        node.queue_param_value(0, 0.25);
+        render(&mut node, 0.25, blocks);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while loaded.list_params()[0].value != 0.25 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the controller missed the second change (live={live})"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            // Each save refreshes the controls from the controller.
+            let _ = loaded.save_state();
+        }
         loaded.deactivate_node(node);
         let (_restored, mut node) = load(Some(&saved));
         let (left, _) = render(&mut node, 0.25, 4);

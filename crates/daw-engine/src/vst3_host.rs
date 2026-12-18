@@ -109,6 +109,8 @@ pub(crate) struct Vst3Main {
 pub(crate) struct Vst3Audio {
     processor: Box<dyn BlockProcessor>,
     role: ClapPluginRole,
+    /// Prepared with an audio input (effects, and instruments that insist).
+    has_input: bool,
     midi_channel: u8,
     sample_rate: f64,
     bypassed: bool,
@@ -254,6 +256,7 @@ pub(crate) fn load(spec: &LoadSpec) -> Result<(Vst3Main, Box<Vst3Audio>, LoadRep
     let audio = Box::new(Vst3Audio {
         processor: hosted.processor(),
         role: spec.role,
+        has_input: config.input != Layout::None,
         midi_channel: spec.midi_channel,
         sample_rate,
         bypassed: false,
@@ -310,12 +313,14 @@ impl Vst3Main {
     /// edits, and a restart it asked for.
     pub(crate) fn poll(&mut self) {
         HostedPlugin::idle(&mut self.plugin);
-        let shown = std::mem::take(
-            &mut *self
-                .shown
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        // Drain, keeping the queue's capacity: the audio thread never
+        // grows it.
+        let shown: Vec<(u32, f64)> = self
+            .shown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
         for (id, normalized) in shown {
             self.plugin.show_parameter(u64::from(id), normalized);
         }
@@ -484,7 +489,7 @@ impl Vst3Audio {
             context = context.with_transport(transport);
         }
         let inputs: [&[f32]; 2] = [&in_l[..frames], &in_r[..frames]];
-        let inputs: &[&[f32]] = if effect { &inputs } else { &[] };
+        let inputs: &[&[f32]] = if self.has_input { &inputs } else { &[] };
         let mut outputs: [&mut [f32]; 2] = [&mut out_l[..frames], &mut out_r[..frames]];
         match self.processor.process_audio_f32(
             &context,
