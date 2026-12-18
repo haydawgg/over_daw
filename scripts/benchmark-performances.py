@@ -1,4 +1,4 @@
-"""Reproducible real-recording tests. See AUDIO_TO_MIDI.md for dataset links and usage terms.
+"""Reproducible real-recording tests. See docs/AUDIO_TO_MIDI.md for dataset links and usage terms.
 Only selected archive ranges are requested. Nothing is uploaded.
 """
 import argparse

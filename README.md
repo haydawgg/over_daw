@@ -20,7 +20,7 @@ For the optional native **Sound Field** stereo mixer and **Cue Desk** section la
 | `daw-core` | The project model, editing operations, tempo and meter maps, and project file loading and saving. |
 | `daw-engine` | The real-time audio graph, sequencer, synth, effects, audio file decoding, export, MIDI input and output, audio devices, and CLAP hosting. |
 | `daw-plugins` | The built-in instruments and effects, listed in [plugins/README.md](plugins/README.md). |
-| `daw-transcribe` | Audio to MIDI: stem separation, transcription and import. See [AUDIO_TO_MIDI.md](AUDIO_TO_MIDI.md). |
+| `daw-transcribe` | Audio to MIDI: stem separation, transcription and import. See [docs/AUDIO_TO_MIDI.md](docs/AUDIO_TO_MIDI.md). |
 | `daw-mcp` | Live Co-Producer tools, musical notation, offline analysis and the local MCP bridge. |
 | `daw-ui` | The egui desktop application. |
 | `overdaw-clap` | Packages the built-in plug-ins as `OverDAW.clap` for other hosts. |
