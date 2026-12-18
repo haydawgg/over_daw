@@ -193,8 +193,9 @@ mod tests {
         g.rotate(2, true);
         assert_eq!(g.hits(), vec![(0, 42, 127)]);
         g.set_offset(2, 0, 48);
-        let audio = g.render(12_000);
-        let start = daw_core::tick_to_sample(48, BPM, 12_000) as usize;
+        // The GM hat has a 7–10 kHz band: audition at a real output rate.
+        let audio = g.render(48_000);
+        let start = daw_core::tick_to_sample(48, BPM, 48_000) as usize;
         assert!(audio.left_slice()[..start].iter().all(|&v| v == 0.));
         assert!(audio.left_slice()[start..].iter().any(|v| v.abs() > 0.02));
         assert_eq!(audio.left_slice().last(), Some(&0.));

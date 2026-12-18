@@ -15,7 +15,7 @@ impl Harness {
     }
     fn frame(&mut self, events: Vec<egui::Event>) {
         self.t += 1. / 60.;
-        let _ = self.ctx.run_ui(
+        let mut output = self.ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -27,6 +27,8 @@ impl Harness {
             },
             |ui| self.lab.show(ui),
         );
+        // The headless harness has no texture consumer.
+        output.textures_delta.clear();
     }
     fn key(&mut self, key: Key) {
         let event = |pressed| egui::Event::Key {
