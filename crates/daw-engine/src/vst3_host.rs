@@ -88,6 +88,20 @@ impl ParamScale {
     }
 }
 
+/// The plug-in's own text for `normalized`, with its unit label unless the
+/// text already ends with it. Empty when the plug-in gives none.
+fn own_text(plugin: &mut dyn HostedPlugin, id: u32, normalized: f64, units: &str) -> String {
+    let Ok(text) = plugin.parameter_text(u64::from(id), normalized.clamp(0.0, 1.0)) else {
+        return String::new();
+    };
+    let (text, units) = (text.trim(), units.trim());
+    if text.is_empty() || units.is_empty() || text.ends_with(units) {
+        text.to_owned()
+    } else {
+        format!("{text} {units}")
+    }
+}
+
 /// Values the DAW sent the processor, for the controller to show: the
 /// newest per parameter, normalized.
 type Shown = Arc<Mutex<Vec<(u32, f64)>>>;
@@ -98,6 +112,8 @@ pub(crate) struct Vst3Main {
     shown: Shown,
     config: ProcessConfig,
     scales: Vec<(u32, ParamScale)>,
+    /// Each control's unit label (`ParameterInfo::units`), when it has one.
+    units: HashMap<u32, String>,
     /// The editor changed a value since the protocol thread last looked.
     edited: Arc<AtomicBool>,
     /// The plug-in asked to restart; the protocol thread holds processing
@@ -210,9 +226,11 @@ pub(crate) fn load(spec: &LoadSpec) -> Result<(Vst3Main, Box<Vst3Audio>, LoadRep
         audio_inputs: if config.input == Layout::None { 0 } else { 2 },
         audio_outputs: 2,
         midi_input: true,
+        sidechain_inputs: 0,
         params: Vec::new(),
     };
     let mut scales = Vec::new();
+    let mut units = HashMap::new();
     for (info, value) in hosted.parameters() {
         let flags = info.flags;
         if flags.hidden || flags.read_only || flags.bypass {
@@ -246,6 +264,7 @@ pub(crate) fn load(spec: &LoadSpec) -> Result<(Vst3Main, Box<Vst3Audio>, LoadRep
         } else {
             format!("{} ({})", info.title, info.units.trim())
         };
+        let text = own_text(hosted, id, normalized, &info.units);
         descriptor.params.push(ChildParam {
             id,
             name,
@@ -260,8 +279,13 @@ pub(crate) fn load(spec: &LoadSpec) -> Result<(Vst3Main, Box<Vst3Audio>, LoadRep
             value: scale.control(normalized),
             stepped: scale.steps > 0,
             labels,
+            unit: String::new(),
+            text,
         });
         scales.push((id, scale));
+        if !info.units.trim().is_empty() {
+            units.insert(id, info.units.trim().to_owned());
+        }
     }
     let (latency, tail) = hosted.timing().map_or((0, 0), |timing| {
         let tail = match timing.tail {
@@ -302,6 +326,7 @@ pub(crate) fn load(spec: &LoadSpec) -> Result<(Vst3Main, Box<Vst3Audio>, LoadRep
         shown,
         config,
         scales,
+        units,
         edited,
         restart,
     };
@@ -319,13 +344,15 @@ impl Vst3Main {
     /// `clap_host::vst3`).
     pub(crate) fn save_state(&mut self) -> Option<Vec<u8>> {
         let state = HostedPlugin::save_state(&mut self.plugin, StatePurpose::Project).ok()?;
-        let values: Vec<(u32, f64)> = self
+        let plugin: &mut dyn HostedPlugin = &mut self.plugin;
+        let values: Vec<(u32, f64, String)> = self
             .scales
             .iter()
             .filter_map(|&(id, scale)| {
-                let normalized =
-                    HostedPlugin::parameter_value(&mut self.plugin, u64::from(id)).ok()??;
-                Some((id, scale.control(normalized)))
+                let normalized = plugin.parameter_value(u64::from(id)).ok()??;
+                let units = self.units.get(&id).map_or("", String::as_str);
+                let text = own_text(plugin, id, normalized, units);
+                Some((id, scale.control(normalized), text))
             })
             .collect();
         Some(encode_vst3_state(&values, &state.to_bytes()))

@@ -20,17 +20,33 @@ pub(super) struct ChildControl {
     state: ChildState,
     params: Vec<ClapParamInfo>,
     labels: HashMap<u32, Vec<(f64, String)>>,
+    /// Render templates (LV2 units), by parameter.
+    units: HashMap<u32, String>,
+    /// The plug-in's own text (VST3) and the value it describes, from the
+    /// descriptor or the newest save.
+    texts: HashMap<u32, (f64, String)>,
     /// Set by the audio node when a parameter edit reached the child.
     dirty: Arc<AtomicBool>,
 }
 
-fn format_value(labels: Option<&Vec<(f64, String)>>, stepped: bool, value: f64) -> String {
-    if let Some((_, label)) = labels
-        .into_iter()
-        .flatten()
-        .find(|(at, _)| (at - value).abs() <= 1e-6 * at.abs().max(1.0))
-    {
+/// How a control shows `value`: its named value, the plug-in's own text
+/// when that describes this value, the value in its unit, or a number.
+fn format_value(
+    labels: Option<&Vec<(f64, String)>>,
+    unit: Option<&String>,
+    text: Option<&(f64, String)>,
+    stepped: bool,
+    value: f64,
+) -> String {
+    let near = |at: f64| (at - value).abs() <= 1e-6 * at.abs().max(1.0);
+    if let Some((_, label)) = labels.into_iter().flatten().find(|(at, _)| near(*at)) {
         return label.clone();
+    }
+    if let Some((_, text)) = text.filter(|(at, text)| near(*at) && !text.trim().is_empty()) {
+        return text.trim().to_owned();
+    }
+    if let Some(text) = unit.and_then(|unit| super::param_text::render_unit(unit, value, stepped)) {
+        return text;
     }
     if stepped {
         format!("{}", value.round() as i64)
@@ -66,11 +82,17 @@ impl ChildControl {
 
     pub(super) fn format(&self, param_id: u32, value: f64) -> Option<String> {
         let param = self.params.iter().find(|p| p.id == param_id)?;
-        Some(format_value(
-            self.labels.get(&param_id),
-            param.is_stepped,
+        Some(self.display(param_id, param.is_stepped, value))
+    }
+
+    fn display(&self, id: u32, stepped: bool, value: f64) -> String {
+        format_value(
+            self.labels.get(&id),
+            self.units.get(&id),
+            self.texts.get(&id),
+            stepped,
             value,
-        ))
+        )
     }
 
     pub(super) fn save(&mut self) -> Result<Vec<u8>, ClapHostError> {
@@ -85,23 +107,33 @@ impl ChildControl {
         // Refresh the generic controls from the authoritative child. A
         // VST3 reply wraps the project state with the values; the project
         // keeps only the state, as the bridge saves it elsewhere.
-        let (values, blob): (Vec<(u32, f64)>, Vec<u8>) =
+        let (values, blob): (Vec<(u32, f64, String)>, Vec<u8>) =
             if let Some((values, state)) = decode_vst3_state(&blob) {
                 (values, state.to_vec())
             } else if let Some((values, _)) = decode_lv2_state(&blob) {
                 let values = values
                     .into_iter()
-                    .map(|(id, value)| (id, f64::from(value)))
+                    .map(|(id, value)| (id, f64::from(value), String::new()))
                     .collect();
                 (values, blob)
             } else {
                 (Vec::new(), blob)
             };
-        for (id, value) in values {
-            if let Some(param) = self.params.iter_mut().find(|p| p.id == id) {
-                param.value = value.clamp(param.min_value, param.max_value);
-                param.display = format_value(self.labels.get(&id), param.is_stepped, param.value);
+        for (id, value, text) in values {
+            let Some(index) = self.params.iter().position(|p| p.id == id) else {
+                continue;
+            };
+            let param = &self.params[index];
+            let value = value.clamp(param.min_value, param.max_value);
+            if text.trim().is_empty() {
+                self.texts.remove(&id);
+            } else {
+                self.texts.insert(id, (value, text));
             }
+            let display = self.display(id, param.is_stepped, value);
+            let param = &mut self.params[index];
+            param.value = value;
+            param.display = display;
         }
         Ok(blob)
     }
@@ -226,6 +258,7 @@ pub(crate) fn spawn_child_node(
         audio_inputs,
         audio_outputs,
         midi_input,
+        sidechain_inputs: _,
         params,
     } = child.descriptor;
     // Dropping the backend on any error below kills the child.
@@ -244,6 +277,8 @@ pub(crate) fn spawn_child_node(
     }
 
     let mut labels = HashMap::new();
+    let mut units = HashMap::new();
+    let mut texts = HashMap::new();
     let mut infos: Vec<ClapParamInfo> = Vec::with_capacity(params.len());
     for param in params {
         let valid = param.min.is_finite() && param.max.is_finite() && param.min <= param.max;
@@ -260,9 +295,17 @@ pub(crate) fn spawn_child_node(
         let default_value = clamp(param.default);
         let value = clamp(param.value);
         let label_list = (!param.labels.is_empty()).then_some(param.labels);
+        let unit = (!param.unit.trim().is_empty()).then_some(param.unit);
+        let text = (!param.text.trim().is_empty()).then_some((value, param.text));
         infos.push(ClapParamInfo {
             id: param.id,
-            display: format_value(label_list.as_ref(), param.stepped, value),
+            display: format_value(
+                label_list.as_ref(),
+                unit.as_ref(),
+                text.as_ref(),
+                param.stepped,
+                value,
+            ),
             name: param.name,
             module: param.module,
             min_value: param.min,
@@ -274,6 +317,12 @@ pub(crate) fn spawn_child_node(
         });
         if let Some(list) = label_list {
             labels.insert(param.id, list);
+        }
+        if let Some(unit) = unit {
+            units.insert(param.id, unit);
+        }
+        if let Some(text) = text {
+            texts.insert(param.id, text);
         }
     }
     let mut specs: Vec<_> = infos
@@ -326,6 +375,8 @@ pub(crate) fn spawn_child_node(
             state,
             params: infos,
             labels,
+            units,
+            texts,
             dirty,
         })),
         has_sidechain: false,

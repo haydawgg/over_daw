@@ -13,8 +13,8 @@ use livi::{PortConnections, PortIndex, PortType};
 
 use crate::child_host::{ChildDescriptor, ChildParam};
 use crate::clap_host::{
-    ClapPluginRole, LV2_ID_PREFIX, Lv2ScanRecord, decode_lv2_state, encode_lv2_state,
-    lv2_midi_bytes,
+    ClapPluginRole, LV2_ID_PREFIX, LV2_UNITS, Lv2ScanRecord, decode_lv2_state, encode_lv2_state,
+    lv2_midi_bytes, lv2_predefined_unit, template_from_symbol,
 };
 use crate::plugin_isolation::{
     EVENT_BYPASS, EVENT_CHOKE, EVENT_PARAM, EVENT_PARAM_MOD, EVENT_RESET, IsolationEvent,
@@ -153,6 +153,29 @@ pub(crate) fn scan_bundle(bundle: &Path) -> Vec<Lv2ScanRecord> {
         .collect()
 }
 
+/// The render template of `port`'s `units:unit`: a unit the units
+/// extension defines, or the plug-in's own with its `units:render` or
+/// `units:symbol`. Empty when the port names no unit.
+fn unit_template(world: &livi::lilv::World, port: &livi::lilv::port::Port) -> String {
+    let unit_predicate = world.new_uri(&format!("{LV2_UNITS}unit"));
+    let Some(unit) = port.get(&unit_predicate) else {
+        return String::new();
+    };
+    if let Some(template) = unit.as_uri().and_then(lv2_predefined_unit) {
+        return template.to_owned();
+    }
+    let text = |name: &str| {
+        let predicate = world.new_uri(&format!("{LV2_UNITS}{name}"));
+        world
+            .get(Some(&unit), Some(&predicate), None)
+            .and_then(|node| node.as_str().map(str::to_owned))
+            .filter(|text| !text.trim().is_empty())
+    };
+    text("render")
+        .or_else(|| text("symbol").map(|symbol| template_from_symbol(&symbol)))
+        .unwrap_or_default()
+}
+
 /// One input control port, exposed as a generic parameter (ID = port index).
 struct Control {
     index: u32,
@@ -165,6 +188,8 @@ struct Control {
     name: String,
     default: f64,
     labels: Vec<(f64, String)>,
+    /// `units:render` template, or empty.
+    unit: String,
 }
 
 impl Control {
@@ -298,6 +323,7 @@ impl Lv2Instance {
                 name: port.name.clone(),
                 default,
                 labels,
+                unit: unit_template(raw_world, &raw),
             });
         }
 
@@ -632,6 +658,7 @@ impl Lv2Instance {
             audio_inputs: self.audio_in.len().min(2) as u8,
             audio_outputs: self.audio_out.len().min(2) as u8,
             midi_input: self.midi_port.is_some(),
+            sidechain_inputs: 0,
             params: self
                 .controls
                 .iter()
@@ -645,6 +672,8 @@ impl Lv2Instance {
                     value: control.base,
                     stepped: control.stepped,
                     labels: control.labels.clone(),
+                    unit: control.unit.clone(),
+                    text: String::new(),
                 })
                 .collect(),
         }

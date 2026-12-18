@@ -2,7 +2,8 @@
 // (https://github.com/coupler-rs/vst3-rs, MIT OR Apache-2.0), with this
 // header, the lint allowance below, edition-2024 `unsafe(no_mangle)`, and an
 // OverDAW addition: on Linux the controller keeps its component handler and
-// offers a test editor view (`mod view` at the end). Built by `cargo test` as
+// offers a test editor view (`mod view` at the end), and the gain shows in
+// decibels. Built by `cargo test` as
 // the `vst3_test_gain` example; the Linux VST3 tests bundle it as a .vst3 and
 // load it in overdaw-plugin-host.
 #![allow(unsafe_op_in_unsafe_fn, clippy::all, clippy::unwrap_used)]
@@ -439,7 +440,7 @@ impl IEditControllerTrait for GainController {
                 info.id = 0;
                 copy_wstring("Gain", &mut info.title);
                 copy_wstring("Gain", &mut info.shortTitle);
-                copy_wstring("", &mut info.units);
+                copy_wstring("dB", &mut info.units);
                 info.stepCount = 0;
                 info.defaultNormalizedValue = 1.0;
                 info.unitId = 0;
@@ -460,8 +461,13 @@ impl IEditControllerTrait for GainController {
         let slice = unsafe { &mut *string };
 
         match id {
+            // OverDAW: the gain in decibels, as real plug-ins show it.
             0 => {
-                let display = value_normalized.to_string();
+                let display = if value_normalized > 0.0 {
+                    format!("{:.1}", 20.0 * value_normalized.log10())
+                } else {
+                    "-inf".to_owned()
+                };
                 copy_wstring(&display, slice);
                 kResultOk
             }
@@ -481,8 +487,8 @@ impl IEditControllerTrait for GainController {
                 if let Ok(string) =
                     String::from_utf16(slice::from_raw_parts(string as *const u16, len))
                 {
-                    if let Ok(value) = f64::from_str(&string) {
-                        *value_normalized = value;
+                    if let Ok(db) = f64::from_str(&string) {
+                        *value_normalized = 10f64.powf(db / 20.0).clamp(0.0, 1.0);
                         return kResultOk;
                     }
                 }

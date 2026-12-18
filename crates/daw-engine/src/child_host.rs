@@ -48,7 +48,7 @@ use crate::plugin_isolation::{HostProcessor, IsolatedClient, IsolationEvent};
 /// Wire-format version exchanged in the INIT handshake. Bump it whenever
 /// the parent/child byte layout changes so a stale `overdaw-plugin-host`
 /// binary is rejected at startup instead of silently misparsing events.
-const CHILD_PROTOCOL_VERSION: u32 = 6;
+const CHILD_PROTOCOL_VERSION: u32 = 7;
 
 const MSG_INIT: u8 = 1;
 const MSG_BLOCK: u8 = 6; // Includes two sidechain planes, even for a silent key.
@@ -77,6 +77,8 @@ const INIT_FLAG_HAS_EDITOR: u8 = 0x01;
 /// make the parent allocate without limit).
 const MAX_CHILD_PARAMS: usize = 1 << 14;
 const MAX_PARAM_LABELS: usize = 1 << 10;
+/// The longest unit template or value text kept, in bytes.
+pub(crate) const MAX_PARAM_TEXT: usize = 64;
 /// How long a bundle scan may take before the helper is killed.
 const SCAN_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -269,6 +271,15 @@ pub(crate) fn write_str(out: &mut impl Write, text: &str) -> std::io::Result<()>
     write_len_prefixed(out, text.as_bytes())
 }
 
+/// `text` cut to [`MAX_PARAM_TEXT`] bytes on a character boundary.
+pub(crate) fn clip_text(text: &str) -> &str {
+    let mut end = text.len().min(MAX_PARAM_TEXT);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 pub(crate) fn read_str(input: &mut impl Read) -> std::io::Result<String> {
     read_len_prefixed(input, MAX_STRING_BYTES).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
@@ -297,6 +308,11 @@ pub struct ChildParam {
     pub stepped: bool,
     /// Named values (LV2 scale points), shown instead of the number.
     pub labels: Vec<(f64, String)>,
+    /// How to show a value in its unit, printf style as LV2 writes it
+    /// (`"%f dB"`), or empty for a bare number.
+    pub unit: String,
+    /// The plug-in's own text for `value` (VST3), or empty.
+    pub text: String,
 }
 
 /// What the parent needs to drive a plug-in it never loads itself.
@@ -305,6 +321,8 @@ pub struct ChildDescriptor {
     pub audio_inputs: u8,
     pub audio_outputs: u8,
     pub midi_input: bool,
+    /// Channels of the plug-in's sidechain input (0 for none, else 1 or 2).
+    pub sidechain_inputs: u8,
     pub params: Vec<ChildParam>,
 }
 
@@ -316,6 +334,7 @@ pub(crate) fn write_descriptor(
         descriptor.audio_inputs,
         descriptor.audio_outputs,
         u8::from(descriptor.midi_input),
+        descriptor.sidechain_inputs,
     ])?;
     let params = &descriptor.params[..descriptor.params.len().min(MAX_CHILD_PARAMS)];
     write_u32(out, params.len() as u32)?;
@@ -333,12 +352,14 @@ pub(crate) fn write_descriptor(
             write_u64(out, value.to_bits())?;
             write_str(out, label)?;
         }
+        write_str(out, clip_text(&param.unit))?;
+        write_str(out, clip_text(&param.text))?;
     }
     Ok(())
 }
 
 pub(crate) fn read_descriptor(input: &mut impl Read) -> std::io::Result<ChildDescriptor> {
-    let mut io = [0_u8; 3];
+    let mut io = [0_u8; 4];
     input.read_exact(&mut io)?;
     let count = read_bounded_count(input, MAX_CHILD_PARAMS)?;
     let mut params = Vec::with_capacity(count);
@@ -358,6 +379,8 @@ pub(crate) fn read_descriptor(input: &mut impl Read) -> std::io::Result<ChildDes
             let value = f64::from_bits(read_u64(input)?);
             labels.push((value, read_str(input)?));
         }
+        let unit = read_str(input)?;
+        let text = read_str(input)?;
         let [min, max, default, value] = values;
         params.push(ChildParam {
             id,
@@ -369,12 +392,15 @@ pub(crate) fn read_descriptor(input: &mut impl Read) -> std::io::Result<ChildDes
             value,
             stepped: stepped[0] != 0,
             labels,
+            unit,
+            text,
         });
     }
     Ok(ChildDescriptor {
         audio_inputs: io[0],
         audio_outputs: io[1],
         midi_input: io[2] != 0,
+        sidechain_inputs: io[3].min(2),
         params,
     })
 }
@@ -1379,6 +1405,8 @@ pub(crate) fn clap_descriptor(
         audio_inputs,
         audio_outputs,
         midi_input,
+        // A CLAP child's parent keeps its own instance and ports.
+        sidechain_inputs: 0,
         params: loaded
             .list_params()
             .into_iter()
@@ -1393,6 +1421,8 @@ pub(crate) fn clap_descriptor(
                 value: param.value,
                 stepped: param.is_stepped,
                 labels: Vec::new(),
+                unit: String::new(),
+                text: param.display,
             })
             .collect(),
     }
@@ -2196,6 +2226,64 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(aborted.load(Ordering::Acquire));
         assert!(err.contains("timed out"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn descriptor_round_trips_units_texts_and_the_sidechain() {
+        let descriptor = ChildDescriptor {
+            audio_inputs: 2,
+            audio_outputs: 2,
+            midi_input: true,
+            sidechain_inputs: 1,
+            params: vec![ChildParam {
+                id: 7,
+                name: "Cutoff".to_owned(),
+                module: String::new(),
+                min: 20.0,
+                max: 20_000.0,
+                default: 1_000.0,
+                value: 440.0,
+                stepped: false,
+                labels: vec![(20.0, "Low".to_owned())],
+                unit: "%f Hz".to_owned(),
+                text: "x".repeat(200),
+            }],
+        };
+        let mut bytes = Vec::new();
+        write_descriptor(&mut bytes, &descriptor).unwrap();
+        let read = read_descriptor(&mut bytes.as_slice()).unwrap();
+        assert_eq!(read.sidechain_inputs, 1);
+        assert_eq!(read.params[0].unit, "%f Hz");
+        assert_eq!(
+            read.params[0].text.len(),
+            MAX_PARAM_TEXT,
+            "long text is cut"
+        );
+        assert_eq!(
+            ChildDescriptor {
+                params: vec![ChildParam {
+                    text: String::new(),
+                    ..read.params[0].clone()
+                }],
+                ..read
+            },
+            ChildDescriptor {
+                params: vec![ChildParam {
+                    text: String::new(),
+                    ..descriptor.params[0].clone()
+                }],
+                ..descriptor
+            }
+        );
+        // A helper claiming more than stereo sidechain is held to two.
+        let mut wide = bytes.clone();
+        wide[3] = 9;
+        assert_eq!(
+            read_descriptor(&mut wide.as_slice())
+                .unwrap()
+                .sidechain_inputs,
+            2
+        );
     }
 
     #[test]

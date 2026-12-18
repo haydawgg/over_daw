@@ -265,7 +265,8 @@ fn lv2_effect_round_trips_audio_parameters_latency_and_state() {
     assert!(params[1].is_stepped, "enumerations are stepped");
     assert_eq!(params[1].display, "Clean", "scale points label values");
     assert_eq!(loaded.format_param_value(6, 1.0).as_deref(), Some("Invert"));
-    assert_eq!(loaded.format_param_value(0, 0.5).as_deref(), Some("0.500"));
+    assert_eq!(params[0].display, "1.00 x", "the port's own unit");
+    assert_eq!(loaded.format_param_value(0, 0.5).as_deref(), Some("0.50 x"));
 
     let (left, right) = render(&mut node, 0.25, 2);
     assert!(left.iter().chain(&right).all(|s| (s - 0.25).abs() < 1e-6));
@@ -293,6 +294,7 @@ fn lv2_effect_round_trips_audio_parameters_latency_and_state() {
         params[1].display, "Invert",
         "the save refreshes the controls"
     );
+    assert_eq!(params[0].display, "0.50 x");
     assert!(
         loaded.load_state(&saved).is_err(),
         "must remount both halves"
@@ -352,6 +354,11 @@ fn lv2_instrument_plays_midi_and_restores_the_state_extension() {
     );
     let (mut loaded, mut node) = load(None);
     assert_eq!(loaded.plugin_name, "Beep");
+    assert_eq!(
+        loaded.list_params()[0].display,
+        "* 0.5",
+        "a unit the LV2 units extension defines"
+    );
 
     // A note at frame 10 of a 64-frame block, full velocity, level 0.5.
     node.queue_note_on(10, 60, 127, None, Some(3));
@@ -722,6 +729,10 @@ fn vst3_effect_round_trips_audio_parameters_and_state() {
         assert_eq!((params[0].id, params[0].value), (0, 1.0));
         assert_eq!((params[0].min_value, params[0].max_value), (0.0, 1.0));
         assert_eq!(
+            params[0].display, "0.0 dB",
+            "the plug-in's own text, with its unit"
+        );
+        assert_eq!(
             loaded.has_editor(),
             live && crate::child_editor::x11_available(),
             "the fixture's X11 view, offered when it can be shown"
@@ -753,11 +764,12 @@ fn vst3_effect_round_trips_audio_parameters_and_state() {
             plughost_core::PluginState::from_bytes(&saved).is_ok(),
             "the project keeps the bridge's state format"
         );
+        let params = loaded.list_params();
         assert_eq!(
-            loaded.list_params()[0].value,
-            0.5,
+            params[0].value, 0.5,
             "the save refreshes the controls from the controller"
         );
+        assert_eq!(params[0].display, "-6.0 dB", "and their text");
         // A later change reaches the controller too.
         node.queue_param_value(0, 0.25);
         render(&mut node, 0.25, blocks);
