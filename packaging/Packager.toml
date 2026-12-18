@@ -28,6 +28,10 @@ icons = [
 resources = [
     { src = "../LICENSE-MIT", target = "LICENSE-MIT" },
     { src = "../LICENSE-APACHE", target = "LICENSE-APACHE" },
+    # The app embeds these fonts; the SIL Open Font License asks for its
+    # text to travel with them.
+    { src = "../crates/daw-ui/assets/inter/LICENSE.txt", target = "fonts/Inter-LICENSE.txt" },
+    { src = "../crates/daw-ui/assets/jetbrains-mono/LICENSE.txt", target = "fonts/JetBrainsMono-LICENSE.txt" },
 ]
 
 # The DAW and its out-of-process CLAP host. They must sit side by side:
