@@ -19,7 +19,7 @@ use daw_mcp::default_discovery_path;
 use daw_mcp::plugins::{ParamDto, inspect_builtin_params, update_builtin_state_blob};
 use daw_mcp::protocol::{handle_request, tool_call_response};
 use daw_mcp::tools::{
-    HostRuntimeStatus, LiveHostBackend, PluginScanStatus, ProjectMutation, SyncHints, TrackPeakDto,
+    EditSync, HostRuntimeStatus, LiveHostBackend, PluginScanStatus, ProjectMutation, TrackPeakDto,
     TransportCommand, search_sample_library,
 };
 use daw_mcp::transport::{LiveHttpServer, LiveRpcEnvelope};
@@ -618,7 +618,7 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
 
     fn mutate_project(
         &mut self,
-        sync_hints: SyncHints,
+        sync_hints: EditSync,
         label: &str,
         f: ProjectMutation<'_>,
     ) -> Result<Value, String> {
@@ -777,24 +777,24 @@ fn slot_label(role: ClapPluginRole) -> String {
     }
 }
 
-fn to_ui_sync(hints: SyncHints) -> edit::Sync {
+fn to_ui_sync(hints: EditSync) -> edit::Sync {
     let mut out = edit::Sync::NONE;
-    if hints.sequence {
+    if hints.contains(EditSync::SEQUENCE) {
         out |= edit::Sync::SEQUENCE;
     }
-    if hints.audio {
+    if hints.contains(EditSync::AUDIO) {
         out |= edit::Sync::AUDIO;
     }
-    if hints.tempo {
+    if hints.contains(EditSync::TEMPO) {
         out |= edit::Sync::TEMPO;
     }
-    if hints.clap {
+    if hints.contains(EditSync::CLAP) {
         out |= edit::Sync::CLAP;
     }
-    if hints.tracks {
+    if hints.contains(EditSync::TRACKS) {
         out |= edit::Sync::TRACKS;
     }
-    if hints.modulation {
+    if hints.contains(EditSync::MODULATION) {
         out |= edit::Sync::MODULATION;
     }
     out

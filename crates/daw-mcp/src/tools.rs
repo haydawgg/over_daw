@@ -36,56 +36,9 @@ use crate::plugins::{
     resolve_param_updates, resolve_plugin_config, update_builtin_state_blob,
 };
 
-/// Engine subsystems invalidated by a project mutation.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SyncHints {
-    pub sequence: bool,
-    pub audio: bool,
-    pub tempo: bool,
-    pub clap: bool,
-    pub tracks: bool,
-    pub modulation: bool,
-}
-
-impl SyncHints {
-    pub const NONE: Self = Self {
-        sequence: false,
-        audio: false,
-        tempo: false,
-        clap: false,
-        tracks: false,
-        modulation: false,
-    };
-
-    pub const SEQUENCE: Self = Self {
-        sequence: true,
-        ..Self::NONE
-    };
-
-    pub const TRACKS: Self = Self {
-        tracks: true,
-        ..Self::NONE
-    };
-
-    pub const CLAP: Self = Self {
-        clap: true,
-        ..Self::NONE
-    };
-
-    pub const TEMPO: Self = Self {
-        tempo: true,
-        ..Self::NONE
-    };
-
-    pub fn merge(&mut self, other: Self) {
-        self.sequence |= other.sequence;
-        self.audio |= other.audio;
-        self.tempo |= other.tempo;
-        self.clap |= other.clap;
-        self.tracks |= other.tracks;
-        self.modulation |= other.modulation;
-    }
-}
+/// Engine subsystems invalidated by a project mutation (the shared flags
+/// every edit host uses).
+pub use daw_core::EditSync;
 
 /// Where the host's search for installed plug-ins stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,7 +150,7 @@ pub trait LiveHostBackend {
     ) -> Result<(), String>;
     fn mutate_project(
         &mut self,
-        sync: SyncHints,
+        sync: EditSync,
         label: &str,
         f: ProjectMutation<'_>,
     ) -> Result<Value, String>;
@@ -348,7 +301,7 @@ fn handle_batch(
     if actions.is_empty() {
         return Err("batch `actions` array must not be empty".to_owned());
     }
-    let mut combined_sync = SyncHints::NONE;
+    let mut combined_sync = EditSync::NONE;
     let mut parsed_actions = Vec::with_capacity(actions.len());
     for (idx, item) in actions.iter().enumerate() {
         let obj = item
@@ -447,31 +400,18 @@ fn supports_batch_action(name: &str) -> bool {
     )
 }
 
-fn sync_for_action(name: &str) -> SyncHints {
+fn sync_for_action(name: &str) -> EditSync {
     match name {
-        "create_track" | "set_track_mix" | "delete_track" | "set_synth_patch" => SyncHints::TRACKS,
-        "mount_plugin" | "set_plugin_params" | "set_sidechain" => SyncHints {
-            clap: true,
-            sequence: true,
-            modulation: true,
-            ..SyncHints::NONE
-        },
-        "load_drum_rack_pad" => SyncHints {
-            clap: true,
-            sequence: true,
-            ..SyncHints::NONE
-        },
-        "set_tempo_meter_loop" => SyncHints {
-            tempo: true,
-            tracks: true,
-            ..SyncHints::NONE
-        },
+        "create_track" | "set_track_mix" | "delete_track" | "set_synth_patch" => EditSync::TRACKS,
+        "mount_plugin" | "set_plugin_params" | "set_sidechain" => EditSync::PLUGINS,
+        "load_drum_rack_pad" => EditSync::CLAP | EditSync::SEQUENCE,
+        "set_tempo_meter_loop" => EditSync::TEMPO | EditSync::TRACKS,
         "upsert_drum_pattern"
         | "write_midi_notes"
         | "edit_midi_notes"
         | "quantize_notes"
-        | "transform_notes" => SyncHints::SEQUENCE,
-        _ => SyncHints::NONE,
+        | "transform_notes" => EditSync::SEQUENCE,
+        _ => EditSync::NONE,
     }
 }
 
