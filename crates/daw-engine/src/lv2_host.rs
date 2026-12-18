@@ -221,6 +221,8 @@ pub(crate) struct Lv2Instance {
     cv_in: Vec<Vec<f32>>,
     cv_out: Vec<Vec<f32>>,
     controls: Vec<Control>,
+    /// The `lv2:latency` output port, read after every run.
+    latency_port: Option<usize>,
     latency: u32,
     bypassed: bool,
     failed: bool,
@@ -393,6 +395,7 @@ impl Lv2Instance {
             midi_port,
             midi_urid,
             controls,
+            latency_port,
             latency: 0,
             bypassed: false,
             failed: false,
@@ -401,19 +404,27 @@ impl Lv2Instance {
             lv2.load_state(blob)?;
         }
         lv2.apply_controls();
-        if let Some(port) = latency_port {
+        if latency_port.is_some() {
             // The latency output is valid only after a run (as in jalv).
             let frames = max_frames.min(256);
             lv2.run(frames)
                 .map_err(|err| format!("{uri} failed to run: {err}"))?;
-            let latency = lv2.instance.control_output(PortIndex(port)).unwrap_or(0.0);
-            lv2.latency = if latency.is_finite() {
-                latency.max(0.0).round() as u32
-            } else {
-                0
-            };
+            lv2.read_latency();
         }
         Ok(lv2)
+    }
+
+    /// Reads the latency the plug-in reports on its `lv2:latency` port.
+    fn read_latency(&mut self) {
+        let Some(port) = self.latency_port else {
+            return;
+        };
+        let latency = self.instance.control_output(PortIndex(port)).unwrap_or(0.0);
+        self.latency = if latency.is_finite() {
+            latency.max(0.0).round().min(u32::MAX as f32) as u32
+        } else {
+            0
+        };
     }
 
     pub(crate) fn latency(&self) -> u32 {
@@ -821,6 +832,10 @@ impl Lv2Instance {
         }
         self.apply_ui_edits();
         let ran = self.run(frames);
+        if ran.is_ok() {
+            // A plug-in may change its latency as its controls change.
+            self.read_latency();
+        }
         self.publish_controls();
         if ran.is_err() {
             self.failed = true;

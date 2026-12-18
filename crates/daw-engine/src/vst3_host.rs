@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use clack_host::events::event_types::{TransportEvent, TransportFlags};
@@ -119,6 +119,8 @@ pub(crate) struct Vst3Main {
     /// The plug-in asked to restart; the protocol thread holds processing
     /// until this thread has prepared it again.
     restart: Arc<AtomicBool>,
+    /// The plug-in's latency, read again after each restart.
+    latency: Arc<AtomicU32>,
 }
 
 /// The protocol-thread half: the block processor.
@@ -143,6 +145,7 @@ pub(crate) struct Vst3Audio {
     edited: Arc<AtomicBool>,
     restart: Arc<AtomicBool>,
     shown: Shown,
+    latency: Arc<AtomicU32>,
 }
 
 /// Loads `spec` on the main thread.
@@ -296,6 +299,7 @@ pub(crate) fn load(spec: &LoadSpec) -> Result<(Vst3Main, Box<Vst3Audio>, LoadRep
     });
     let edited = Arc::new(AtomicBool::new(false));
     let restart = Arc::new(AtomicBool::new(false));
+    let latency_now = Arc::new(AtomicU32::new(latency));
     let shown: Shown = Arc::new(Mutex::new(Vec::with_capacity(scales.len().min(4096))));
     let params = descriptor
         .params
@@ -320,6 +324,7 @@ pub(crate) fn load(spec: &LoadSpec) -> Result<(Vst3Main, Box<Vst3Audio>, LoadRep
         edited: Arc::clone(&edited),
         restart: Arc::clone(&restart),
         shown: Arc::clone(&shown),
+        latency: Arc::clone(&latency_now),
     });
     let main = Vst3Main {
         plugin,
@@ -329,6 +334,7 @@ pub(crate) fn load(spec: &LoadSpec) -> Result<(Vst3Main, Box<Vst3Audio>, LoadRep
         units,
         edited,
         restart,
+        latency: latency_now,
     };
     let report = LoadReport {
         latency,
@@ -394,7 +400,14 @@ impl Vst3Main {
         }
         if self.restart.load(Ordering::Acquire) {
             match HostedPlugin::prepare(&mut self.plugin, &self.config) {
-                Ok(()) => self.restart.store(false, Ordering::Release),
+                Ok(()) => {
+                    // A restart is how VST3 applies a new latency: publish
+                    // it before processing resumes.
+                    if let Ok(timing) = HostedPlugin::timing(&self.plugin) {
+                        self.latency.store(timing.latency, Ordering::Release);
+                    }
+                    self.restart.store(false, Ordering::Release);
+                }
                 Err(err) => {
                     eprintln!("overdaw-plugin-host: VST3 restart failed: {err}");
                     // Stay held: the block stays silent rather than crash.
@@ -444,6 +457,11 @@ impl Vst3Main {
 }
 
 impl Vst3Audio {
+    /// The plug-in's latency as of its last restart.
+    pub(crate) fn latency(&self) -> u32 {
+        self.latency.load(Ordering::Acquire)
+    }
+
     /// Whether the editor changed a value since the last call.
     pub(crate) fn take_edits(&self) -> bool {
         self.edited.swap(false, Ordering::AcqRel)

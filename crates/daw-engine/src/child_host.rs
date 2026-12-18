@@ -16,9 +16,11 @@
 //! `103` STATE (u32::MAX length = error), `104` EDITOR_REPLY, `255` ERROR.
 //!
 //! INIT_OK carries the plug-in latency and tail, then a [`ChildDescriptor`]
-//! (audio port counts, MIDI input, parameter list). The DAW builds a
-//! child-only node from it for formats that must never load in process
-//! (LV2, see `docs/linux-plugins.md`).
+//! (audio port counts, sidechain, MIDI input, parameter list with units).
+//! The DAW builds a child-only node from it for formats that must never
+//! load in process (LV2, VST3 on Linux, see `docs/linux-plugins.md`).
+//! Each BLOCK_OUT ends with status flags and the plug-in's latency now, so
+//! delay compensation follows a plug-in that changes its latency.
 //!
 //! The child runs two threads: the protocol thread reads requests and runs
 //! the audio, and the process's main thread owns everything the plug-in
@@ -598,7 +600,8 @@ pub struct IsolatedBackend {
     process_failed: Arc<AtomicBool>,
     param_output: Arc<AtomicBool>,
     ring_latency: u32,
-    total_latency: u32,
+    /// The plug-in's own latency, as the child reports it with each block.
+    plugin_latency: Arc<AtomicU32>,
 }
 
 impl IsolatedBackend {
@@ -624,10 +627,17 @@ impl IsolatedBackend {
         next
     }
 
-    /// Total PDC latency: plug-in latency plus two transport quanta.
+    /// Total PDC latency: plug-in latency plus two transport quanta. The
+    /// plug-in's part follows what the child reports with each block, so a
+    /// latency change reaches delay compensation at the next callback.
+    /// Real-time safe: one atomic load.
     #[must_use]
     pub fn total_latency(&self) -> u32 {
-        self.total_latency
+        let plugin = self
+            .plugin_latency
+            .load(Ordering::Acquire)
+            .min(crate::clap_host::MAX_PLUGIN_LATENCY as u32);
+        plugin.saturating_add(self.ring_latency)
     }
 
     /// Latency added by the in-process ring transport alone (two quanta).
@@ -760,6 +770,7 @@ struct PipeHostProcessor<W: Write + Send + 'static, R: Read + Send + 'static> {
     process_failed: Arc<AtomicBool>,
     param_output: Arc<AtomicBool>,
     editor_open: Arc<AtomicBool>,
+    plugin_latency: Arc<AtomicU32>,
 }
 
 impl<W: Write + Send + 'static, R: Read + Send + 'static> PipeHostProcessor<W, R> {
@@ -910,8 +921,9 @@ impl<W: Write + Send + 'static, R: Read + Send + 'static> HostProcessor
             self.crashed.store(true, Ordering::Release);
             return;
         }
-        // Read BLOCK_OUT: tag, seq, out_l, out_r, status flag byte.
-        let read_back = (|| -> std::io::Result<(Vec<f32>, Vec<f32>, u8)> {
+        // Read BLOCK_OUT: tag, seq, out_l, out_r, status flag byte, then
+        // the plug-in's latency.
+        let read_back = (|| -> std::io::Result<(Vec<f32>, Vec<f32>, u8, u32)> {
             let mut tag = [0_u8; 1];
             self.reader.read_exact(&mut tag)?;
             if tag[0] != MSG_BLOCK_OUT {
@@ -926,10 +938,12 @@ impl<W: Write + Send + 'static, R: Read + Send + 'static> HostProcessor
             let out_r = bytes_to_f32s(&read_exact_vec(&mut self.reader, bytes)?);
             let mut flag = [0_u8; 1];
             self.reader.read_exact(&mut flag)?;
-            Ok((out_l, out_r, flag[0]))
+            let latency = read_u32(&mut self.reader)?;
+            Ok((out_l, out_r, flag[0], latency))
         })();
         match read_back {
-            Ok((child_l, child_r, flags)) => {
+            Ok((child_l, child_r, flags, latency)) => {
+                self.plugin_latency.store(latency, Ordering::Release);
                 if let Some(edit) = events.iter().rev().find(|event| {
                     event.kind == crate::plugin_isolation::EVENT_PARAM && event.b != 0
                 }) {
@@ -1263,8 +1277,10 @@ fn spawn_child_from(
     let param_output = Arc::new(AtomicBool::new(false));
     let applied_edit = Arc::new(AtomicU32::new(0));
     let editor_open = Arc::new(AtomicBool::new(false));
+    let plugin_latency = Arc::new(AtomicU32::new(reply.latency));
     let processor = PipeHostProcessor {
         editor_open: Arc::clone(&editor_open),
+        plugin_latency: Arc::clone(&plugin_latency),
         transport: None,
         applied_edit: Arc::clone(&applied_edit),
         writer,
@@ -1301,8 +1317,6 @@ fn spawn_child_from(
             )
         }
     };
-    let plugin_latency = reply.latency;
-    let total_latency = plugin_latency.saturating_add(ring_latency);
     Ok(SpawnedChild {
         backend: IsolatedBackend {
             state: ChildState {
@@ -1321,9 +1335,9 @@ fn spawn_child_from(
             process_failed,
             param_output,
             ring_latency,
-            total_latency,
+            plugin_latency,
         },
-        plugin_latency,
+        plugin_latency: reply.latency,
         tail: reply.tail,
         descriptor: reply.descriptor,
     })
@@ -1530,6 +1544,19 @@ impl Hosted {
         }
     }
 
+    /// The plug-in's latency now: CLAP's from its activation (a change
+    /// restarts it), LV2's latency port after the last run, VST3's after
+    /// its last restart.
+    fn latency(&self) -> u32 {
+        match self {
+            Self::Clap(node) => node.plugin_latency(),
+            #[cfg(lv2_host)]
+            Self::Lv2(instance) => instance.latency(),
+            #[cfg(target_os = "linux")]
+            Self::Vst3(audio) => audio.latency(),
+        }
+    }
+
     fn save_state(&mut self, main: &MainLink) -> Option<Vec<u8>> {
         match self {
             Self::Clap(_) => main.call(MainRequest::SaveState).flatten(),
@@ -1732,12 +1759,14 @@ fn run_protocol(main: MainLink) -> i32 {
                 if main.editor.load(Ordering::Acquire) {
                     flags |= BLOCK_FLAG_EDITOR_OPEN;
                 }
+                let latency = hosted.latency();
                 let send = (|| -> std::io::Result<()> {
                     output.write_all(&[MSG_BLOCK_OUT])?;
                     write_u64(&mut output, seq)?;
                     output.write_all(&f32s_to_bytes(&out_l))?;
                     output.write_all(&f32s_to_bytes(&out_r))?;
                     output.write_all(&[flags])?;
+                    write_u32(&mut output, latency)?;
                     output.flush()
                 })();
                 if send.is_err() {
@@ -2287,13 +2316,14 @@ mod tests {
     }
 
     #[test]
-    fn block_out_flags_propagate_process_failure_and_param_output() {
+    fn block_out_flags_propagate_process_failure_param_output_and_latency() {
         let (_req_r, req_w) = std::io::pipe().unwrap();
         let (resp_r, mut resp_w) = std::io::pipe().unwrap();
         let (_control_tx, control_rx) = mpsc::channel();
         let crashed = Arc::new(AtomicBool::new(false));
         let process_failed = Arc::new(AtomicBool::new(false));
         let param_output = Arc::new(AtomicBool::new(false));
+        let plugin_latency = Arc::new(AtomicU32::new(7));
         let mut processor = PipeHostProcessor {
             transport: None,
             writer: std::io::BufWriter::new(req_w),
@@ -2304,6 +2334,7 @@ mod tests {
             process_failed: Arc::clone(&process_failed),
             param_output: Arc::clone(&param_output),
             editor_open: Arc::new(AtomicBool::new(false)),
+            plugin_latency: Arc::clone(&plugin_latency),
         };
         resp_w.write_all(&[MSG_BLOCK_OUT]).unwrap();
         write_u64(&mut resp_w, 0).unwrap();
@@ -2312,6 +2343,7 @@ mod tests {
         resp_w
             .write_all(&[BLOCK_FLAG_PARAM_OUTPUT | BLOCK_FLAG_PROCESS_FAILED])
             .unwrap();
+        write_u32(&mut resp_w, 96).unwrap();
         resp_w.flush().unwrap();
 
         let (mut out_l, mut out_r) = ([0.0_f32; 4], [0.0_f32; 4]);
@@ -2327,6 +2359,11 @@ mod tests {
         assert!(!crashed.load(Ordering::Acquire));
         assert!(process_failed.load(Ordering::Acquire));
         assert!(param_output.load(Ordering::Acquire));
+        assert_eq!(
+            plugin_latency.load(Ordering::Acquire),
+            96,
+            "a new plug-in latency arrives with the block"
+        );
         assert_eq!(out_l, [0.25; 4]);
         assert_eq!(out_r, [-0.25; 4]);
     }
@@ -2347,6 +2384,7 @@ mod tests {
             process_failed: Arc::new(AtomicBool::new(false)),
             param_output: Arc::new(AtomicBool::new(false)),
             editor_open: Arc::clone(&editor_open),
+            plugin_latency: Arc::new(AtomicU32::new(0)),
         };
         // The child accepts the open request.
         resp_w.write_all(&[MSG_EDITOR_REPLY, 1]).unwrap();
@@ -2370,6 +2408,7 @@ mod tests {
         resp_w.write_all(&f32s_to_bytes(&[0.0; 2])).unwrap();
         resp_w.write_all(&f32s_to_bytes(&[0.0; 2])).unwrap();
         resp_w.write_all(&[0]).unwrap();
+        write_u32(&mut resp_w, 0).unwrap();
         resp_w.flush().unwrap();
         let (mut out_l, mut out_r) = ([0.0_f32; 2], [0.0_f32; 2]);
         processor.process(&[0.0; 2], &[0.0; 2], &mut out_l, &mut out_r, &[]);

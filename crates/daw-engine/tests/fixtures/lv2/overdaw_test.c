@@ -4,8 +4,10 @@
  * overdaw-test.lv2/overdaw_test.so. Needs no LV2 headers: the few LV2
  * structures used are declared below, as laid out by the LV2 spec.
  *
- * urn:overdaw:test:gain  Stereo gain. Reports 7 samples of latency. "Mode"
- *                        is an enumeration; mode 1 inverts the polarity.
+ * urn:overdaw:test:gain  Stereo gain. Reports 7 samples of latency, or 64
+ *                        in mode 2 ("Hot"), so tests can change it live.
+ *                        "Mode" is an enumeration; mode 1 inverts the
+ *                        polarity.
  * urn:overdaw:test:beep  Instrument. Outputs a DC level while a note is
  *                        held: level * velocity / 127, negated when the
  *                        "shape" (set by CC 70 >= 64) is on. The shape is
@@ -112,7 +114,7 @@ static void gain_run(LV2_Handle h, uint32_t n) {
         for (uint32_t i = 0; i < n; ++i)
             g->out[c][i] = g->in[c][i] * k;
     if (g->latency)
-        *g->latency = 7.0f;
+        *g->latency = *g->mode > 1.5f ? 64.0f : 7.0f;
 }
 
 /* ---- echo ---- */

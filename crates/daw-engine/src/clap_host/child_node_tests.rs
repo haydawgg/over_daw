@@ -286,6 +286,14 @@ fn lv2_effect_round_trips_audio_parameters_latency_and_state() {
     node.queue_param_value(0, 0.5);
     render(&mut node, 0.25, 1);
 
+    // "Hot" mode reports 64 samples: the new latency applies without a reload.
+    node.queue_param_value(6, 2.0);
+    render(&mut node, 0.25, 1);
+    assert_eq!(node.latency(), 64, "a latency change applies at once");
+    node.queue_param_value(6, 1.0);
+    render(&mut node, 0.25, 1);
+    assert_eq!(node.latency(), 7);
+
     let saved = loaded.save_state_if_dirty().unwrap().unwrap();
     assert!(saved.starts_with(b"ODLV2"));
     let params = loaded.list_params();
@@ -433,6 +441,34 @@ fn lv2_instrument_crash_in_live_playback_is_silent_and_reported() {
     assert!(left[1024..].iter().chain(&right[1024..]).all(|s| *s == 0.0));
     assert!(node.processing_failed());
     wait_for_child_exit(&loaded);
+}
+
+#[test]
+fn lv2_latency_change_in_live_playback_reaches_delay_compensation() {
+    let Some((_dir, bundle)) = lv2_fixture() else {
+        return;
+    };
+    let (_loaded, mut node) = spawn_child_node(
+        &bundle.display().to_string(),
+        GAIN,
+        "",
+        ClapPluginRole::Effect(0),
+        48_000,
+        256,
+        None,
+        true,
+    )
+    .expect(HOST_REQUIRED);
+    assert_eq!(node.latency(), 7 + 512, "plug-in latency plus two quanta");
+    node.queue_param_value(6, 2.0);
+    // The change comes back with the child's next blocks; allow a few quanta.
+    for _ in 0..40 {
+        render(&mut node, 0.25, 4);
+        if node.latency() != 7 + 512 {
+            break;
+        }
+    }
+    assert_eq!(node.latency(), 64 + 512, "no reload is needed");
 }
 
 #[test]
