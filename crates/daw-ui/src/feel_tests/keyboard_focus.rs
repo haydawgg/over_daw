@@ -8,14 +8,13 @@ fn replacing_the_project_clears_controller_and_parameter_gestures() {
     let mut w = Window::new(1280., 800.);
     w.app.midi_learn.mode = true;
     w.app.midi_learn.target = Some(daw_core::MidiLearnTarget::TransportPlay);
-    w.app.midi_learn.high_ccs.insert((1, 2, 3));
     assert!(w.app.begin_param_gesture(ParamGestureKey::DeviceChain));
     let generation = w.app.doc.generation;
     w.step(modified_key(Key::N, Modifiers::COMMAND));
     assert_ne!(w.app.doc.generation, generation);
     assert!(!w.app.midi_learn.mode);
     assert!(w.app.midi_learn.target.is_none());
-    assert!(w.app.midi_learn.high_ccs.is_empty());
+    assert!(!w.app.midi_learn.local.learn_armed());
     assert!(!w.app.edits.can_undo());
     assert!(w.app.begin_param_gesture(ParamGestureKey::DeviceChain));
 }

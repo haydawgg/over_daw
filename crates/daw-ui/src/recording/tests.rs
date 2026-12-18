@@ -1419,7 +1419,7 @@ fn learned_record_stop_commits_the_preceding_midi_and_guards_new() {
     let stop = tagged(0, 0, LiveMidiEvent::ControlChange { cc: 24, value: 127 });
     app.midi_learn.mode = true;
     app.arm_midi_learn(daw_core::MidiLearnTarget::TransportRecord, 0.0);
-    assert!(app.handle_midi_learn(&stop, 0.0));
+    assert!(app.handle_hardware_midi_control(&stop, 0.0));
     app.midi_learn.mode = false;
     app.edits.reset(&app.project, app.edits.is_dirty());
     app.edits.mark_saved(app.project.clone(), &app.project);
@@ -3189,7 +3189,7 @@ fn learned_pan_is_not_recorded_but_notes_and_other_channels_are() {
     app.midi.enabled_ports = vec!["A".into()];
     app.recording.count_in_bars = 0;
     app.recording.midi_overdub = false;
-    let _engine = crate::edit::tests::attach_engine(&mut app);
+    let (mut engine, mut midi_in) = crate::edit::tests::attach_engine_with_midi(&mut app);
     app.project.midi_mappings.push(daw_core::MidiMapping {
         source: daw_core::MidiControlSource {
             channel: 0,
@@ -3200,31 +3200,37 @@ fn learned_pan_is_not_recorded_but_notes_and_other_channels_are() {
         max: 1.,
         invert: false,
     });
+    app.sync_midi_control();
     app.start_recording(0.);
     set_midi_clock(&mut app, 960);
     let cc = LiveMidiEvent::ControlChange { cc: 1, value: 127 };
-    app.process_recording_batch(
-        &mut [
-            (
-                tagged(
-                    0,
-                    0,
-                    LiveMidiEvent::NoteOn {
-                        pitch: 60,
-                        velocity: 100,
-                    },
-                ),
-                500_000_000,
+    let events = [
+        (
+            tagged(
+                0,
+                0,
+                LiveMidiEvent::NoteOn {
+                    pitch: 60,
+                    velocity: 100,
+                },
             ),
-            (tagged(0, 0, cc), 600_000_000),
-            (tagged(0, 1, cc), 650_000_000),
-            (
-                tagged(0, 0, LiveMidiEvent::NoteOff { pitch: 60 }),
-                750_000_000,
-            ),
-        ],
-        0.1,
-    );
+            500_000_000,
+        ),
+        (tagged(0, 0, cc), 600_000_000),
+        (tagged(0, 1, cc), 650_000_000),
+        (
+            tagged(0, 0, LiveMidiEvent::NoteOff { pitch: 60 }),
+            750_000_000,
+        ),
+    ];
+    // The device feeds the engine and the recorder the same events.
+    for (event, _) in events {
+        midi_in[0].push(event).unwrap();
+    }
+    let mut out = vec![0.0_f32; 256 * 2];
+    engine.render_interleaved_f32(&mut out, 2);
+    app.process_recording_batch(&mut events.clone(), 0.1);
+    app.drain_midi_control_feedback(0.1);
     assert!(app.finish_recording_as_edit(0.2));
     let project = Project::from_json(&app.project.to_json_pretty().unwrap()).unwrap();
     let track = project.track(id).unwrap();

@@ -78,6 +78,7 @@ impl DelayCapture {
             clap_garbage_rx: ch.clap_garbage_rx,
             monitor_garbage_rx: ch.monitor_garbage_rx,
             delay_grow_rx: ch.delay_grow_rx,
+            midi_control_rx: ch.midi_control_rx,
         });
         app.sync_clap_plugins_at_rate(48000, None, false);
         app.toggle_play_or_finish_recording(0.);

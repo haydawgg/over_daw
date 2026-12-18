@@ -159,6 +159,8 @@ struct ActiveEngine {
     clap_garbage_rx: Consumer<ClapPluginGarbage>,
     monitor_garbage_rx: Consumer<Box<daw_engine::MonitorFeed>>,
     delay_grow_rx: Consumer<daw_engine::DelayGrowRequest>,
+    /// What the engine's MIDI Learn applied, for the project to catch up.
+    midi_control_rx: Consumer<daw_core::MidiControlFeedback>,
 }
 
 /// Window class / Wayland app id. Packaging uses the same id for the

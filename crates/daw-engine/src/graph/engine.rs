@@ -192,6 +192,10 @@ impl AudioEngine {
         let (clap_cmd_tx, clap_cmd_rx) = RingBuffer::new(RING_CAPACITY);
         let (clap_garbage_tx, clap_garbage_rx) = RingBuffer::new(RING_CAPACITY);
         let (monitor_garbage_tx, monitor_garbage_rx) = RingBuffer::new(8);
+        // One hardware event normally maps to one control: let a busy UI
+        // retain at least the aggregate capacity of all of its raw input rings.
+        let (midi_control_tx, midi_control_rx) =
+            RingBuffer::new(MAX_MIDI_IN_PORTS * crate::midi_in::RECORD_RING_CAPACITY);
         let armed_track_id = Arc::new(AtomicU64::new(1));
         let sequencer = Sequencer::new(sample_rate, initial_sequence, loop_region);
         let telemetry = Arc::new(SharedTelemetry::new(
@@ -222,7 +226,9 @@ impl AudioEngine {
             scratch_right: vec![0.0; MAX_BLOCK_FRAMES],
             cmd_rx,
             midi_in_rxs,
-            consumed_midi_ccs: [[0; 2]; 16],
+            midi_control: MidiControlMap::new(),
+            midi_control_tx,
+            midi_control_rejected: 0,
             armed_track_id: Arc::clone(&armed_track_id),
             explicit_midi_arming: false,
             midi_held: vec![[SlotMask::EMPTY; MIDI_SOURCES]; 128].into_boxed_slice(),
@@ -255,6 +261,7 @@ impl AudioEngine {
             clap_garbage_rx,
             monitor_garbage_rx,
             delay_grow_rx,
+            midi_control_rx,
         };
         (engine, channels)
     }

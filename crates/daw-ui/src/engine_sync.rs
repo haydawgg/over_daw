@@ -235,7 +235,7 @@ impl DawApp {
         }
 
         self.engine_track_ids = self.project.tracks.iter().map(|t| t.id).collect();
-        self.sync_consumed_midi_ccs();
+        self.sync_midi_mappings();
         self.sync_armed_track();
     }
 

@@ -73,14 +73,39 @@ pub(crate) struct MidiOutputs {
 }
 
 /// MIDI Learn mode and the gesture its mapped controllers feed.
-#[derive(Default)]
 pub(crate) struct MidiLearnState {
-    /// Held CC buttons by physical port, MIDI channel and controller.
-    pub(crate) high_ccs: std::collections::HashSet<(u8, u8, u8)>,
     pub(crate) mode: bool,
     pub(crate) target: Option<daw_core::MidiLearnTarget>,
     /// UI time of the last MIDI Learn CC folded into the open gesture.
     pub(crate) gesture_last: Option<f64>,
+    /// The UI's copy of the table last sent to the engine. It learns from
+    /// the same hardware events as the engine, tracks held buttons, and
+    /// applies the mappings this thread owns (transport, or all of them
+    /// without an engine).
+    pub(crate) local: Box<daw_core::MidiControlMap>,
+    /// The mappings that table was compiled from (`None`: never sent).
+    pub(crate) synced: Option<Vec<daw_core::MidiMapping>>,
+    /// The project details that table was compiled from.
+    pub(crate) synced_signature: Vec<crate::midi_learn::TargetSignature>,
+    /// Plug-in parameter names, for automation lanes the engine's changes write.
+    pub(crate) param_names: std::collections::HashMap<(u64, u8, u32), String>,
+    /// The learn state last sent to the engine.
+    pub(crate) armed_sent: Option<bool>,
+}
+
+impl Default for MidiLearnState {
+    fn default() -> Self {
+        Self {
+            mode: false,
+            target: None,
+            gesture_last: None,
+            local: daw_core::MidiControlMap::new(),
+            synced: None,
+            synced_signature: Vec::new(),
+            param_names: std::collections::HashMap::new(),
+            armed_sent: None,
+        }
+    }
 }
 
 /// The open project file: where it lives, whether it changed, recent files.

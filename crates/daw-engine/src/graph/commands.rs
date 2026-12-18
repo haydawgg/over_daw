@@ -264,10 +264,14 @@ impl AudioEngine {
                         self.mixer.channels[index].midi_armed = armed;
                     }
                 }
-                Command::SetConsumedMidiCcs { mask_by_channel } => {
-                    self.consumed_midi_ccs = *mask_by_channel;
-                    self.retire_garbage(Garbage::MidiCcMask(mask_by_channel));
+                Command::SetMidiControlTable(table) => {
+                    if table.document_generation != self.midi_control.document_generation() {
+                        self.midi_control_rejected = 0;
+                    }
+                    self.midi_control.install(&table);
+                    self.retire_garbage(Garbage::MidiControlTable(table));
                 }
+                Command::SetMidiLearnArmed(armed) => self.midi_control.set_learn_armed(armed),
                 Command::SetTrackWaveform { track_id, waveform } => {
                     if let Some(slot) = self.mixer.find_slot_mut(track_id) {
                         slot.synth.set_waveform(waveform);
@@ -497,6 +501,12 @@ impl AudioEngine {
                         .queue_param_value(track_id, role, param_id, value);
                     // A hand edit moved the plug-in away from its lane; the lane wins again.
                     self.mixer.forget_sent_params(track_id);
+                    let slot = match role {
+                        ClapPluginRole::Instrument => 0,
+                        ClapPluginRole::Effect(index) => index.saturating_add(1),
+                    };
+                    self.midi_control
+                        .note_param_value(track_id, slot, param_id, value);
                 }
                 ClapTrackCommand::SetSidechain {
                     track_id,

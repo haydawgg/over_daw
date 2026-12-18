@@ -625,12 +625,14 @@ pub enum Command {
         track_id: u64,
         armed: bool,
     },
-    /// CCs already consumed by MIDI Learn, so they do not also reach instruments.
-    SetConsumedMidiCcs {
-        /// Boxed (256 bytes) to keep `Command` small; retired through
-        /// [`Garbage::MidiCcMask`] after the audio thread copies it.
-        mask_by_channel: Box<[[u64; 2]; 16]>,
-    },
+    /// Install the compiled MIDI Learn mapping table: the engine applies
+    /// mapped CCs and notes itself and keeps mapped CCs out of instruments.
+    /// Boxed (about 14 KB); retired through [`Garbage::MidiControlTable`]
+    /// after the audio thread copies it.
+    SetMidiControlTable(Box<crate::MidiControlTable>),
+    /// Arm (or disarm) MIDI Learn capture: the next CC or note-on is
+    /// reported as [`crate::MidiControlFeedback::Learned`].
+    SetMidiLearnArmed(bool),
     /// Switch active oscillator waveform for `track_id`.
     SetTrackWaveform {
         track_id: u64,
@@ -1419,8 +1421,8 @@ pub enum Garbage {
     PreparedSequence(Box<PreparedSequence>),
     /// A consumed [`Command::SetTrackModulators`] payload.
     Modulators(Box<TrackModulatorSet>),
-    /// A consumed [`Command::SetConsumedMidiCcs`] payload.
-    MidiCcMask(Box<[[u64; 2]; 16]>),
+    /// A consumed [`Command::SetMidiControlTable`] payload.
+    MidiControlTable(Box<crate::MidiControlTable>),
     /// A consumed [`Command::SetTrackRouting`] send table.
     Sends(Box<TrackSendTable>),
     /// The buffer a [`Command::GrowDelayLine`] replaced.

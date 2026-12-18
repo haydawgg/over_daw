@@ -1,4 +1,9 @@
-//! Hardware MIDI input routing to armed and monitored tracks.
+//! Hardware MIDI input routing to armed and monitored tracks, and MIDI
+//! Learn mappings applied on the audio thread.
+
+use daw_core::{
+    MidiControlAction, MidiControlResult, MidiControlScope, MidiControlStep, MidiControlTarget,
+};
 
 use super::*;
 
@@ -137,6 +142,10 @@ impl AudioEngine {
         if usize::from(port) >= MAX_MIDI_IN_PORTS || usize::from(channel) >= MIDI_CHANNELS {
             return;
         }
+        if self.apply_midi_control(port, channel, event) {
+            // A learned or mapped CC drives its mappings, not instruments.
+            return;
+        }
         let source = usize::from(port) * MIDI_CHANNELS + usize::from(channel);
         let targets = self.midi_targets(port, channel);
         let expression_channel = |mixer: &TrackMixer, slot: usize| {
@@ -151,13 +160,6 @@ impl AudioEngine {
             }
             LiveMidiEvent::ControlChange { cc, value } => {
                 let cc = cc.min(127);
-                let consumed = (self.consumed_midi_ccs[usize::from(channel)][usize::from(cc) / 64]
-                    >> (cc % 64))
-                    & 1
-                    != 0;
-                if consumed {
-                    return;
-                }
                 if cc == 64 {
                     // Include keys held before a filter change. Remember
                     // pedal owners even after the physical key is lifted.
@@ -224,6 +226,170 @@ impl AudioEngine {
                     }
                 }
             }
+        }
+    }
+
+    /// Learns or applies MIDI Learn mappings for one hardware event and
+    /// reports what happened to the UI. Returns whether the event is
+    /// consumed (a learned or mapped CC); notes always reach instruments.
+    pub(super) fn apply_midi_control(
+        &mut self,
+        port: u8,
+        channel: u8,
+        event: LiveMidiEvent,
+    ) -> bool {
+        let is_cc = matches!(event, LiveMidiEvent::ControlChange { .. });
+        let learning = self.midi_control.learn_armed();
+        match self.midi_control.begin(port, channel, event, learning) {
+            MidiControlStep::Ignored => false,
+            MidiControlStep::Held => true,
+            MidiControlStep::Learned(source) => {
+                // The UI learns from its own raw event even if no feedback slot is free.
+                let _ = self
+                    .midi_control_tx
+                    .push(MidiControlFeedback::Learned { source });
+                is_cc
+            }
+            MidiControlStep::Input(input) => {
+                let generation = self.midi_control.generation();
+                for index in 0..self.midi_control.len() {
+                    let Some(action) =
+                        self.midi_control
+                            .action(index, &input, MidiControlScope::Engine)
+                    else {
+                        continue;
+                    };
+                    // This thread is the sole producer; the UI can only free slots.
+                    // Reserve room for the result before changing any target, including
+                    // its toggle state or Touch baseline. Rejected actions still consume
+                    // a mapped CC, and begin() still saw its physical press/release.
+                    if self.midi_control_tx.is_full() {
+                        self.midi_control_rejected = self.midi_control_rejected.saturating_add(1);
+                        continue;
+                    }
+                    let result = if self.midi_control.is_deferred(index) {
+                        None
+                    } else {
+                        self.apply_midi_action(&action)
+                    };
+                    if result.is_none() {
+                        // Leave this mapping to the UI until the next table,
+                        // so its values never arrive from both sides.
+                        self.midi_control.defer(index);
+                    }
+                    let sent = self.midi_control_tx.push(MidiControlFeedback::Applied {
+                        generation,
+                        document_generation: self.midi_control.document_generation(),
+                        target: action.target,
+                        value: action.value,
+                        rising: action.rising,
+                        result,
+                    });
+                    debug_assert!(sent.is_ok(), "the feedback slot was reserved");
+                }
+                input.consumed
+            }
+        }
+    }
+
+    /// Moves one mapped control. `None` when the engine cannot apply it.
+    fn apply_midi_action(&mut self, action: &MidiControlAction) -> Option<MidiControlResult> {
+        let value = action.value;
+        match action.target {
+            MidiControlTarget::TransportPlay
+            | MidiControlTarget::TransportStop
+            | MidiControlTarget::TransportRecord => None,
+            MidiControlTarget::MasterVolume => {
+                self.target_master_gain = sanitize_volume(value * 1.5);
+                Some(MidiControlResult::Value(self.target_master_gain))
+            }
+            MidiControlTarget::TrackVolume { track_id } => {
+                let slot = self.mixer.find_slot_mut(track_id)?;
+                slot.volume = sanitize_volume(value * 1.5);
+                Some(MidiControlResult::Value(slot.volume))
+            }
+            MidiControlTarget::TrackPan { track_id } => {
+                let slot = self.mixer.find_slot_mut(track_id)?;
+                slot.pan = sanitize_pan(value * 2.0 - 1.0);
+                Some(MidiControlResult::Value(slot.pan))
+            }
+            MidiControlTarget::TrackMute { track_id } => {
+                let slot = self.mixer.find_slot_mut(track_id)?;
+                slot.muted = !slot.muted;
+                Some(MidiControlResult::Switch(slot.muted))
+            }
+            MidiControlTarget::TrackSolo { track_id } => {
+                let slot = self.mixer.find_slot_mut(track_id)?;
+                slot.solo = !slot.solo;
+                Some(MidiControlResult::Switch(slot.solo))
+            }
+            MidiControlTarget::TrackSend {
+                track_id,
+                return_id,
+                ready,
+            } => {
+                if !ready {
+                    return None;
+                }
+                let slot = self.mixer.find_slot_mut(track_id)?;
+                let send = slot.sends.iter_mut().find(|send| send.0 == return_id)?;
+                send.1 = value.clamp(0.0, 1.0);
+                Some(MidiControlResult::Value(send.1))
+            }
+            MidiControlTarget::TrackMacro {
+                track_id,
+                mod_index,
+            } => {
+                let slot = self.mixer.find_slot_mut(track_id)?;
+                let modulator = slot.modulators.get_mut(usize::from(mod_index))?.as_mut()?;
+                let ModSource::Macro { value: macro_value } = &mut modulator.source else {
+                    return None;
+                };
+                *macro_value = value;
+                Some(MidiControlResult::Value(value))
+            }
+            MidiControlTarget::ClapParam {
+                track_id,
+                slot,
+                param_id,
+                bounds,
+            } => {
+                let bounds = bounds?;
+                if track_id != daw_core::MASTER_BUS_ID {
+                    self.mixer.find_slot_mut(track_id)?;
+                }
+                let role = if slot == 0 {
+                    ClapPluginRole::Instrument
+                } else {
+                    ClapPluginRole::Effect(slot - 1)
+                };
+                self.mixer.clap_rack.queue_param_value(
+                    track_id,
+                    role,
+                    param_id,
+                    bounds.plain(value),
+                );
+                // Same as a hand edit: the plug-in left its lane; the lane wins again.
+                self.mixer.forget_sent_params(track_id);
+                let previous = self.midi_control.replace_baseline(action.index, value);
+                Some(MidiControlResult::Param { previous })
+            }
+        }
+    }
+
+    /// Report pressure on the next callback with room, even if the performer
+    /// has stopped playing. Never wait or allocate in the audio callback.
+    pub(super) fn flush_midi_control_rejections(&mut self) {
+        if self.midi_control_rejected != 0
+            && self
+                .midi_control_tx
+                .push(MidiControlFeedback::Rejected {
+                    document_generation: self.midi_control.document_generation(),
+                    count: self.midi_control_rejected,
+                })
+                .is_ok()
+        {
+            self.midi_control_rejected = 0;
         }
     }
 }

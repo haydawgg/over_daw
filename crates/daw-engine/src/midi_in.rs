@@ -11,6 +11,9 @@ use daw_core::{LiveMidiEvent, MAX_MIDI_IN_PORTS, TaggedMidiEvent, monotonic_ns};
 use midir::{ConnectErrorKind, Ignore, InitError, MidiInput, MidiInputConnection};
 use rtrb::{Consumer, Producer, RingBuffer};
 
+/// Raw performance events retained for the UI on each hardware input.
+pub(crate) const RECORD_RING_CAPACITY: usize = 1024;
+
 const CLIENT_NAME: &str = "OverDAW MIDI Input";
 const PORT_CONN_NAME: &str = "overdaw-midi-in";
 
@@ -170,7 +173,7 @@ impl MultiMidiInputHost {
         let mut record_producers = Vec::with_capacity(MAX_MIDI_IN_PORTS);
         let mut record_consumers = Vec::with_capacity(MAX_MIDI_IN_PORTS);
         for _ in 0..MAX_MIDI_IN_PORTS {
-            let (producer, consumer) = RingBuffer::new(1024);
+            let (producer, consumer) = RingBuffer::new(RECORD_RING_CAPACITY);
             record_producers.push(Some(producer));
             record_consumers.push(consumer);
         }

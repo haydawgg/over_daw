@@ -152,7 +152,8 @@ fn coalesces(previous: &Command, next: &Command) -> bool {
         | (SetMetronome { .. }, SetMetronome { .. })
         | (SwapPreparedSequence(_), SwapPreparedSequence(_))
         | (SwapPreparedAudioClips(_), SwapPreparedAudioClips(_))
-        | (SetConsumedMidiCcs { .. }, SetConsumedMidiCcs { .. })
+        | (SetMidiControlTable(_), SetMidiControlTable(_))
+        | (SetMidiLearnArmed(_), SetMidiLearnArmed(_))
         | (SetReference { .. }, SetReference { .. })
         | (PreviewAudio(_), PreviewAudio(_))
         | (SetPreviewGain(_), SetPreviewGain(_)) => true,
@@ -324,8 +325,7 @@ mod tests {
     }
 
     #[test]
-    fn midi_commands_coalesce_per_track_and_consumed_mask_globally() {
-        let mask = [[0_u64; 2]; 16];
+    fn midi_commands_coalesce_per_track_and_learn_table_globally() {
         assert!(coalesces(
             &Command::SetTrackMidiInput {
                 track_id: 7,
@@ -373,21 +373,15 @@ mod tests {
             },
         ));
         assert!(coalesces(
-            &Command::SetConsumedMidiCcs {
-                mask_by_channel: Box::new(mask),
-            },
-            &Command::SetConsumedMidiCcs {
-                mask_by_channel: Box::new(mask),
-            },
+            &Command::SetMidiControlTable(daw_core::MidiControlTable::new(1)),
+            &Command::SetMidiControlTable(daw_core::MidiControlTable::new(2)),
         ));
         assert!(!coalesces(
             &Command::SetTrackMidiArmed {
                 track_id: 7,
                 armed: true,
             },
-            &Command::SetConsumedMidiCcs {
-                mask_by_channel: Box::new(mask),
-            },
+            &Command::SetMidiControlTable(daw_core::MidiControlTable::new(1)),
         ));
     }
 
