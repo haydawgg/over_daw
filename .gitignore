@@ -120,6 +120,11 @@ desktop.ini
 *.midi
 *.sf2
 *.onnx
+# Screen recordings belong on the PR or release, not in history. (The few
+# already-committed QA clips stay tracked; force-add a new one deliberately.)
+*.mp4
+*.mov
+*.webm
 *.clap
 /*.png
 # Deliberately committed media fixtures under tests/ are still allowed.

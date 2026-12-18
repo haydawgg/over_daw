@@ -6,6 +6,8 @@ Start with a musician recording against an existing arrangement. Can they hear t
 
 All five phases have code changes and automated coverage. The measurements below are local results on Linux x86_64, AMD Ryzen 5 9600X. The workspace was based on the SHA above. Hardware latency, third-party compatibility and visual presentation still need independent checks.
 
+To repeat the device-free measurements before a release, run `scripts/bench.sh` (or `scripts/bench.sh --full`). It runs the MIDI preparation, `perf_probe` and `session_bench` benchmarks in release mode and writes one comparable report per commit under `target/bench/`.
+
 ## First change — establish a timing baseline
 
 - [x] Run the existing focused checks below. Reuse the impulse and latency fixtures in daw-engine/src/graph.rs and the loop recording helpers in daw-ui/src/recording.rs.
@@ -130,7 +132,7 @@ Linux tests used OverDAW 0.1.0 built-ins in native and isolated modes. The child
 
 On Windows x64 and Apple Silicon, the helper hosts VST3 and isolated CLAP instances, including supported native editors. Apple Silicon also has an Audio Unit bundle path. The live bridge adds two processing blocks of delay, included in latency compensation. Offline workers use the same formats and state through a synchronous endpoint without the extra live delay. The portable CLAP helper uses generic controls and a 512-frame pipeline. Both helpers now receive tempo and transport.
 
-The Windows fixture checks use the Rust VST3 gain example and the standalone OverDAW CLAP bundle. They cover uneven callback slices, state reload, helper failure, timed notes, and track and master gain in a WAV render. See [plug-in test instructions](plugins/README.md).
+The Windows fixture checks use the Rust VST3 gain example and the standalone OverDAW CLAP bundle. They cover uneven callback slices, state reload, helper failure, timed notes, and track and master gain in a WAV render. See [plug-in test instructions](../plugins/README.md).
 
 ## Reproduction
 

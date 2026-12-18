@@ -95,4 +95,46 @@ mod tests {
         assert!(decode("!not base64!").is_err());
         assert!(decode("A").is_err());
     }
+
+    /// Deterministic fuzz: decoding arbitrary text (as found in a shared or
+    /// corrupted project's plug-in state) never panics, and anything it
+    /// accepts re-encodes to the same canonical, padded form.
+    #[test]
+    fn decode_is_total_and_canonical_on_arbitrary_input() {
+        const CHARSET: &[u8] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=\n -_\x00\xff";
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut accepted = 0;
+        for _ in 0..20_000 {
+            let len = (next() % 24) as usize;
+            let bytes: Vec<u8> = (0..len)
+                .map(|_| CHARSET[(next() % CHARSET.len() as u64) as usize])
+                .collect();
+            let text = String::from_utf8_lossy(&bytes);
+            if let Ok(decoded) = decode(&text) {
+                accepted += 1;
+                let canonical = encode(&decoded);
+                assert_eq!(decode(&canonical).unwrap(), decoded, "{text:?}");
+                assert_eq!(canonical.trim_end_matches('='), text.trim_end_matches('='));
+            }
+        }
+        assert!(accepted > 0, "the generator should hit some valid input");
+    }
+
+    #[test]
+    fn rejects_misplaced_padding_and_non_canonical_tails() {
+        for bad in [
+            "=", "==", "===", "====", "A===", "AB=C", "ABC==", "AB=", "QR==", "QUJ=x",
+        ] {
+            assert!(decode(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(decode("QQ").unwrap(), b"A");
+        assert_eq!(decode("QQ==").unwrap(), b"A");
+    }
 }
