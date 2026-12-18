@@ -4,6 +4,7 @@ use daw_core::{CommitKind, CommitOutcome, EditLog};
 pub(crate) struct TestHost {
     pub project: Project,
     pub edits: EditLog,
+    pub preview: Option<BatchPreview>,
     pub discovered: Vec<DiscoveredClapPlugin>,
     pub playing: bool,
     pub playhead_tick: u64,
@@ -19,6 +20,7 @@ impl Default for TestHost {
         Self {
             project: Project::demo_4bar(),
             edits: EditLog::default(),
+            preview: None,
             discovered: Vec::new(),
             playing: false,
             playhead_tick: 0,
@@ -34,6 +36,14 @@ impl Default for TestHost {
 impl LiveHostBackend for TestHost {
     fn project(&self) -> &Project {
         &self.project
+    }
+
+    fn batch_preview(&mut self) -> &mut Option<BatchPreview> {
+        &mut self.preview
+    }
+
+    fn edit_revision(&self) -> (u64, u64) {
+        (0, self.edits.history().revision())
     }
 
     fn discovered_plugins(&self) -> &[DiscoveredClapPlugin] {
@@ -996,4 +1006,95 @@ fn preview_and_commit_reject_the_same_project_wide_note_budget() {
     assert_eq!(host.project, before);
     assert_eq!(host.edits.undo_len(), 0);
     assert_eq!(host.last_sync, EditSync::NONE);
+}
+
+fn stage_batch(host: &mut TestHost, actions: Value) -> Value {
+    let preview = call_tool(host, "batch", &json!({"dry_run": true,"actions": actions})).unwrap();
+    json!({"preview_id":preview["preview_id"],"actions":actions})
+}
+
+#[test]
+fn preview_cannot_delete_a_different_track_after_name_reuse() {
+    let mut host = TestHost::default();
+    let a = host.project.tracks[0].id;
+    let b = host.project.add_track("Spare").unwrap();
+    host.project.rename_track(a, "Lead");
+    let apply = stage_batch(
+        &mut host,
+        json!([{"tool":"delete_track","args":{"track":"Lead"}}]),
+    );
+    host.project.rename_track(a, "Original");
+    host.project.rename_track(b, "Lead");
+    let before = host.project.clone();
+    let unbound = json!({"actions":apply["actions"]});
+    assert!(
+        call_tool(&mut host, "batch", &unbound)
+            .unwrap_err()
+            .contains("preview_id")
+    );
+    assert!(
+        call_tool(&mut host, "batch", &apply)
+            .unwrap_err()
+            .contains("stale")
+    );
+    assert_eq!(host.project, before);
+    assert_eq!(host.edits.undo_len(), 0);
+    assert_eq!(host.last_sync, EditSync::NONE);
+}
+
+#[test]
+fn intervening_edit_and_undo_invalidate_preview_even_on_identical_project() {
+    let mut host = TestHost::default();
+    let before = host.project.clone();
+    let apply = stage_batch(
+        &mut host,
+        json!([{"tool":"create_track","args":{"name":"Pad"}}]),
+    );
+    call_tool(&mut host, "create_track", &json!({"name":"Bass"})).unwrap();
+    host.undo().unwrap();
+    assert_eq!(host.project, before);
+    assert!(
+        call_tool(&mut host, "batch", &apply)
+            .unwrap_err()
+            .contains("stale")
+    );
+    assert_eq!(host.edits.redo_len(), 1);
+    assert_eq!(host.edits.undo_len(), 0);
+}
+
+#[test]
+fn staged_batch_is_bound_to_exact_actions_single_use_and_preserves_transport() {
+    let mut host = TestHost::default();
+    let actions = json!([
+        {"tool":"create_track","args":{"name":"Keys"}},
+        {"tool":"set_track_mix","args":{"track":"Keys","volume":0.25}}
+    ]);
+    let obsolete = stage_batch(&mut host, actions.clone());
+    let apply = stage_batch(&mut host, actions);
+    let mut changed = apply.clone();
+    changed["actions"][1]["args"]["volume"] = json!(1.0);
+    for request in [&changed, &obsolete] {
+        assert!(call_tool(&mut host, "batch", request).is_err());
+    }
+    assert_eq!(host.edits.undo_len(), 0);
+    host.project.transport.playing = true;
+    host.project.transport.playhead_tick = 720;
+    let before = host.project.clone();
+    let result = call_tool(&mut host, "batch", &apply).unwrap();
+    assert_eq!(result["count"], 2);
+    assert!(host.project.transport.playing);
+    assert_eq!(host.project.transport.playhead_tick, 720);
+    assert_eq!(
+        host.project
+            .tracks
+            .iter()
+            .find(|t| t.name == "Keys")
+            .unwrap()
+            .volume,
+        0.25
+    );
+    assert!(call_tool(&mut host, "batch", &apply).is_err());
+    assert_eq!(host.edits.undo_len(), 1);
+    host.undo().unwrap();
+    assert_eq!(host.project, before);
 }

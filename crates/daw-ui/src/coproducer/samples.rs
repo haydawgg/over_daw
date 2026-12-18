@@ -77,6 +77,10 @@ impl DawApp {
                 return Err("batch `dry_run` must be a boolean".into());
             }
         }
+        // Apply uses the already resolved project, never re-open its media.
+        if name == "batch" && args.get("preview_id").is_some() {
+            return Ok(None);
+        }
         let mut paths = sample_paths(name, args);
         paths.retain(|p| self.audio_cache.get_cached(p).is_none());
         if paths.is_empty() {

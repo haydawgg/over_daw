@@ -36,6 +36,9 @@ use crate::plugins::{
     resolve_param_updates, resolve_plugin_config, update_builtin_state_blob,
 };
 
+mod preview;
+pub use preview::{BatchPreview, apply_batch_preview};
+
 /// Engine subsystems invalidated by a project mutation (the shared flags
 /// every edit host uses).
 pub use daw_core::EditSync;
@@ -126,6 +129,14 @@ pub type ProjectMutation<'a> =
 /// Host abstraction implemented by `DawApp` (live GUI) and in-memory test harnesses.
 pub trait LiveHostBackend {
     fn project(&self) -> &Project;
+    /// Only the latest successful dry run can be applied.
+    fn batch_preview(&mut self) -> &mut Option<BatchPreview>;
+    /// Document generation and history revision, independent of playback.
+    fn edit_revision(&self) -> (u64, u64);
+    /// Fold unsnapshotted device changes into the comparison baseline.
+    fn prepare_preview(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     fn discovered_plugins(&self) -> &[DiscoveredClapPlugin];
     /// Whether installed plug-ins have been scanned. Hosts that are handed
     /// their plug-in list up front report `Done`.
@@ -312,6 +323,19 @@ fn handle_batch(
         None => false,
         Some(value) => value.as_bool().ok_or("batch `dry_run` must be a boolean")?,
     };
+    if let Some(id) = args.get("preview_id") {
+        if dry_run {
+            return Err("preview_id cannot be used with dry_run".into());
+        }
+        let id = id.as_str().ok_or("preview_id must be a string")?;
+        return apply_batch_preview(host, id, actions);
+    }
+    if !dry_run && host.batch_preview().is_some() {
+        return Err("A batch preview is pending. Supply its preview_id and original actions or request a fresh dry_run.".into());
+    }
+    if dry_run {
+        host.prepare_preview()?;
+    }
     let mut combined_sync = EditSync::NONE;
     let mut parsed_actions = Vec::with_capacity(actions.len());
     for (idx, item) in actions.iter().enumerate() {
@@ -322,11 +346,11 @@ fn handle_batch(
             .get("tool")
             .and_then(Value::as_str)
             .ok_or_else(|| format!("batch action #{idx} is missing string `tool`"))?;
-        let tool_args = obj
-            .get("args")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
+        let tool_args = match obj.get("args") {
+            Some(Value::Object(args)) => args.clone(),
+            None => Map::new(),
+            _ => return Err(format!("batch action #{idx} args must be an object")),
+        };
         if !supports_batch_action(tool) {
             return Err(format!("tool {tool:?} cannot run inside batch"));
         }
@@ -340,30 +364,6 @@ fn handle_batch(
             predecode_pad_sample(host, tool_args, &mut decoded_samples)?;
         }
     }
-    if dry_run {
-        let mut preview = host.project().clone();
-        let mut focus = None;
-        let mut results = Vec::with_capacity(parsed_actions.len());
-        for (tool, tool_args) in &parsed_actions {
-            let res = apply_project_action(
-                &mut preview,
-                tool,
-                tool_args,
-                &discovered,
-                &decoded_samples,
-                &mut focus,
-            )?;
-            results.push(json!({ "tool": tool, "result": res }));
-        }
-        // Match the edit log's commit gate without adding an undo step.
-        preview.edit_budget_error(host.project())?;
-        return Ok(json!({
-            "ok": true,
-            "dry_run": true,
-            "count": results.len(),
-            "results": results,
-        }));
-    }
     let label = args
         .get("label")
         .and_then(Value::as_str)
@@ -372,29 +372,25 @@ fn handle_batch(
         .map(|s| format!("Co-Producer: {s}"))
         .unwrap_or_else(|| format!("Co-Producer: batch ({} actions)", parsed_actions.len()));
 
-    host.mutate_project(
-        combined_sync,
-        &label,
-        Box::new(move |project, focus| {
-            let mut results = Vec::with_capacity(parsed_actions.len());
-            for (tool, tool_args) in &parsed_actions {
-                let res = apply_project_action(
-                    project,
-                    tool,
-                    tool_args,
-                    &discovered,
-                    &decoded_samples,
-                    focus,
-                )?;
-                results.push(json!({ "tool": tool, "result": res }));
-            }
-            Ok(json!({
-                "ok": true,
-                "count": results.len(),
-                "results": results,
-            }))
-        }),
-    )
+    let execute = move |project: &mut Project, focus: &mut Option<(u64, Option<u64>)>| {
+        let mut results = Vec::with_capacity(parsed_actions.len());
+        for (tool, tool_args) in &parsed_actions {
+            let res = apply_project_action(
+                project,
+                tool,
+                tool_args,
+                &discovered,
+                &decoded_samples,
+                focus,
+            )?;
+            results.push(json!({ "tool": tool, "result": res }));
+        }
+        Ok(json!({"ok": true, "count": results.len(), "results": results}))
+    };
+    if dry_run {
+        return preview::stage(host, actions, combined_sync, label, execute);
+    }
+    host.mutate_project(combined_sync, &label, Box::new(execute))
 }
 
 fn predecode_pad_sample(

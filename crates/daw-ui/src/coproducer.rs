@@ -38,6 +38,7 @@ pub(crate) struct CoProducerState {
     pub(crate) panel_open: bool,
     pub(crate) last_error: Option<String>,
     pub(crate) activity_log: VecDeque<String>,
+    preview: Option<daw_mcp::tools::BatchPreview>,
     server: Option<LiveHttpServer>,
     generation: u64,
     samples: Option<PendingSamples>,
@@ -54,6 +55,7 @@ impl CoProducerState {
             panel_open: false,
             last_error: None,
             activity_log: VecDeque::new(),
+            preview: None,
             server: None,
             generation: 0,
             samples: None,
@@ -123,6 +125,7 @@ impl DawApp {
     }
 
     pub(crate) fn stop_coproducer_server(&mut self) {
+        self.coproducer.preview = None;
         self.coproducer.server = None;
         self.coproducer.rpc_rx = None;
         self.coproducer.samples = None;
@@ -406,6 +409,23 @@ pub(crate) struct DawAppMcpAdapter<'a> {
 impl LiveHostBackend for DawAppMcpAdapter<'_> {
     fn project(&self) -> &Project {
         &self.app.project
+    }
+
+    fn batch_preview(&mut self) -> &mut Option<daw_mcp::tools::BatchPreview> {
+        &mut self.app.coproducer.preview
+    }
+
+    fn edit_revision(&self) -> (u64, u64) {
+        (self.app.doc.generation, self.app.edits.history().revision())
+    }
+
+    fn prepare_preview(&mut self) -> Result<(), String> {
+        self.app.coproducer_mutation_guard()?;
+        let failures = self.app.snapshot_clap_states_into_project();
+        if let Some(message) = crate::clap_sync::snapshot_abort_message(&failures) {
+            return Err(message);
+        }
+        Ok(())
     }
 
     fn discovered_plugins(&self) -> &[DiscoveredClapPlugin] {
@@ -849,6 +869,38 @@ fn switch_param_lane_off(project: &mut Project, track_id: u64, slot: u8, param_i
 mod tests {
     use super::*;
     use daw_mcp::tools::call_tool_with_discovery;
+
+    #[test]
+    fn preview_rechecks_lock_and_document_even_with_matching_track_ids() {
+        let mut app = DawApp::new();
+        app.coproducer.read_only = false;
+        let before = app.project.clone();
+        let mut adapter = DawAppMcpAdapter {
+            app: &mut app,
+            ui_time: 1.0,
+        };
+        let mut batch = json!({
+            "dry_run":true, "actions":[{"tool":"create_track","args":{"name":"Keys"}}]
+        });
+        let result = call_tool_with_discovery(&mut adapter, "batch", &batch).unwrap();
+        batch["dry_run"] = json!(false);
+        batch["preview_id"] = result["preview_id"].clone();
+        adapter.app.coproducer.read_only = true;
+        assert!(
+            call_tool_with_discovery(&mut adapter, "batch", &batch)
+                .unwrap_err()
+                .contains("Read-Only")
+        );
+        adapter.app.coproducer.read_only = false;
+        adapter.app.doc.generation += 1;
+        assert!(
+            call_tool_with_discovery(&mut adapter, "batch", &batch)
+                .unwrap_err()
+                .contains("stale")
+        );
+        assert_eq!(app.project, before);
+        assert_eq!(app.edits.undo_len(), 0);
+    }
 
     #[test]
     fn live_adapter_respects_read_only_and_gesture_locks_and_undoes_cleanly() {

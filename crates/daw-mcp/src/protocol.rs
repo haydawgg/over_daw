@@ -209,7 +209,7 @@ fn server_instructions() -> &'static str {
      For drums, prefer upsert_drum_pattern with ASCII grids ('.' rest, 'x' hit, 'X' accent, 'o' ghost, '2'-'4' ratchets) and per-lane swing, \
      or search_samples + load_drum_rack_pad to build custom sample-based Drum Rack kits. \
      Use edit_midi_notes and quantize_notes for surgical MIDI refinements, and bounce_and_analyze to verify loudness, headroom, spectral balance, and silent tracks. \
-     Prefer batch when creating a beat section or multi-track setup so the user gets one clean Ctrl+Z undo step."
+     Prefer batch when creating a beat section or multi-track setup so the user gets one clean Ctrl+Z undo step. After a batch dry run, apply with the same actions and its preview_id. If stale, preview again."
 }
 
 /// Static MCP resource descriptors.
@@ -674,7 +674,8 @@ pub fn tool_definitions() -> Vec<Value> {
                 "required": ["actions"],
                 "properties": {
                     "label": { "type": "string", "description": "Short undo/status label for this musical action." },
-                    "dry_run": { "type": "boolean", "description": "Validate all actions against a cloned project without committing an edit or undo step." },
+                    "dry_run": { "type": "boolean", "description": "Stage these actions without editing. Returns a single-use preview_id and replaces the previous preview." },
+                    "preview_id": { "type": "string", "description": "Required to apply a pending preview. Repeat its exact actions without dry_run. Preview again after edits or undo." },
                     "actions": {
                         "type": "array",
                         "minItems": 1,
