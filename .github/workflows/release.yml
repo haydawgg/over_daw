@@ -1,7 +1,7 @@
 name: Release installers
 
 # Builds the OverDAW installers on each platform and uploads them as build
-# artifacts. A version tag (v0.1.0) also collects them into a *draft*
+# artifacts. A version tag (v1.0.0) also collects them into a *draft*
 # GitHub Release, which stays private until someone publishes it.
 on:
   push:
