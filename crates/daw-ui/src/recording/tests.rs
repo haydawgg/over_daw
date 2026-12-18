@@ -4006,6 +4006,7 @@ fn audio_passes_survive_a_missed_ui_poll_and_reload() {
 }
 
 mod deferred_save;
+mod overdub_targets;
 
 #[test]
 fn phrase_rescue_keeps_original_instruments_in_one_undo() {

@@ -445,6 +445,97 @@ mod tests {
         assert!(!p.valid(), "past half a step is not a valid pattern");
     }
 
+    fn late_hat_roll() -> (Project, u64, u64, Pattern) {
+        let mut project = Project::default();
+        let track = project.add_track("End roll").unwrap();
+        let clip = project.add_pattern(track, 0).unwrap();
+        let mut pattern = Pattern::default();
+        pattern.swing[2] = 75;
+        pattern.set(
+            0,
+            2,
+            15,
+            Some(Hit {
+                repeats: 4,
+                nudge: MAX_NUDGE,
+                ..Hit::default()
+            }),
+        );
+        assert!(project.update_pattern(track, clip, pattern.clone()));
+        (project, track, clip, pattern)
+    }
+
+    #[test]
+    fn round2_late_ratchet_survives_both_pattern_playback_and_midi_export() {
+        let (mut project, track, clip, pattern) = late_hat_roll();
+        assert!(project.set_clip_looped(track, clip, true));
+        assert!(project.resize_clip(track, clip, 2 * pattern.duration()));
+        // A four-hit hat roll on the last swung step, repeated for two bars.
+        // Delay as far as possible without stacking notes or spilling over the downbeat.
+        let starts = [3784, 3799, 3814, 3829, 7624, 7639, 7654, 7669];
+        let seq = project.compile_sequence();
+        let compiled: Vec<_> = seq
+            .events
+            .iter()
+            .filter(|e| {
+                e.track_id == track
+                    && e.pitch == PITCHES[2]
+                    && e.kind == crate::NoteEventKind::NoteOn
+            })
+            .map(|e| e.tick)
+            .collect();
+        assert_eq!(
+            compiled, starts,
+            "every ratchet must produce its own attack"
+        );
+        let file = crate::export_project_to_midi_bytes(&project).unwrap();
+        let midi = crate::import_midi_bytes(&file).unwrap();
+        let track = midi.tracks.iter().find(|t| t.name == "End roll").unwrap();
+        let exported: Vec<_> = track.notes.iter().map(|n| n.start_tick).collect();
+        assert_eq!(exported, starts, "the exported beat must match playback");
+        assert!(track.notes.iter().all(|n| n.duration_ticks == 11));
+    }
+
+    #[test]
+    fn round2_reopening_an_old_end_roll_preserves_the_take_and_detects_manual_edits() {
+        let (mut project, track, clip, mut pattern) = late_hat_roll();
+        // 1.0 individually clamped each of these four notes to cycle_end - 11.
+        let notes = &mut project.clip_mut(track, clip).unwrap().notes;
+        assert_eq!(notes.len(), 4);
+        for n in &mut *notes {
+            n.start_tick = 3829;
+        }
+        let old_take = notes.clone();
+        let mut reopened = Project::from_json(&project.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(
+            reopened.clip(track, clip).unwrap().notes,
+            old_take,
+            "loading must not silently retime previously saved MIDI"
+        );
+        assert!(
+            reopened.clip(track, clip).unwrap().pattern_in_sync(),
+            "a previous-version take that matches exactly remains editable"
+        );
+
+        pattern.set(0, 0, 0, Some(Hit::default()));
+        let mut manual = reopened.clone();
+        manual.clip_mut(track, clip).unwrap().notes[0].velocity = 17;
+        let manual_before = manual.clone();
+        assert!(!manual.update_pattern(track, clip, pattern.clone()));
+        assert_eq!(manual, manual_before, "manual MIDI is never regenerated");
+
+        assert!(reopened.update_pattern(track, clip, pattern));
+        let edited = reopened.clip(track, clip).unwrap();
+        assert!(edited.pattern_in_sync());
+        let hats: Vec<_> = edited
+            .notes
+            .iter()
+            .filter(|n| n.pitch == PITCHES[2])
+            .map(|n| n.start_tick)
+            .collect();
+        assert_eq!(hats, [3784, 3799, 3814, 3829]);
+    }
+
     #[test]
     fn older_projects_without_nudge_still_load_and_unnudged_hits_save_as_before() {
         let old = r#"{"velocity":96,"chance":100,"repeats":1,"accent":false}"#;

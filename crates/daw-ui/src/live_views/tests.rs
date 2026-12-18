@@ -221,3 +221,87 @@ fn closing_the_cue_panel_cancels_its_pending_cue() {
     app.sync_cue_panel();
     assert!(app.live_views.pending.is_none());
 }
+
+#[test]
+fn field_two_axis_trim_matches_a_level_only_drag_even_if_pan_starts_earlier() {
+    use crate::timeline::AutoWriteMode;
+    // Gain alone is the control. Adding an initial or simultaneous pan move
+    // must not change how the same vertical movement trims the mix.
+    for (pan_first, pan_together) in [(false, false), (false, true), (true, false)] {
+        let mut app = DawApp::new();
+        let id = app.project.tracks[0].id;
+        app.timeline.auto_write_mode = AutoWriteMode::Trim;
+        app.timeline.touch_return_ms = 0.0;
+        app.project.transport.playing = true;
+        let t = app.project.track_mut(id).unwrap();
+        t.pan = 0.0;
+        t.volume = 1.0;
+        for (tick, pan, gain) in [(0, -0.5, 0.4), (960, 0.5, 0.8), (1920, -0.5, 0.4)] {
+            t.pan_automation.insert_point(tick, pan);
+            t.volume_automation.insert_point(tick, gain);
+        }
+        t.pan_automation.enabled = true;
+        t.volume_automation.enabled = true;
+        let before = t.clone();
+        app.undo.frame_before = Some(app.project.clone());
+        if pan_first {
+            app.transport.playhead_tick = 240;
+            app.set_field_mix(id, Some(0.2), None, 0.0);
+            // A continued pointer move need not have its own frame snapshot.
+            app.undo.frame_before = None;
+        }
+        app.transport.playhead_tick = 480;
+        app.set_field_mix(id, pan_together.then_some(0.2), Some(0.5), 0.1);
+        app.transport.playhead_tick = 960;
+        app.poll_auto_write(0.2, true);
+        app.poll_auto_write(0.3, false);
+
+        let after = app.project.track(id).unwrap().clone();
+        let gain = after.volume_automation.value_at(960).unwrap();
+        assert!(
+            (gain - 0.4).abs() < 1e-4,
+            "half of 0.8 should sound as 0.4, got {gain} (pan first={pan_first}, together={pan_together})"
+        );
+        let expected_pan = if pan_first || pan_together { 0.7 } else { 0.5 };
+        assert!((after.pan_automation.value_at(960).unwrap() - expected_pan).abs() < 1e-4);
+        for tick in [0, 1920] {
+            assert_eq!(
+                after.volume_automation.value_at(tick),
+                before.volume_automation.value_at(tick)
+            );
+            assert_eq!(
+                after.pan_automation.value_at(tick),
+                before.pan_automation.value_at(tick)
+            );
+        }
+        assert_eq!(app.undo.history.undo_len(), 1);
+        app.perform_undo(0.4);
+        assert_eq!(app.project.track(id), Some(&before));
+        app.perform_redo(0.5);
+        assert_eq!(app.project.track(id), Some(&after));
+    }
+}
+
+#[test]
+fn field_two_axis_latch_stays_held_after_release_until_transport_stops() {
+    let mut app = DawApp::new();
+    let id = app.project.tracks[0].id;
+    app.timeline.auto_write_mode = crate::timeline::AutoWriteMode::Latch;
+    app.project.transport.playing = true;
+    let before = app.project.track(id).unwrap().clone();
+    app.undo.frame_before = Some(app.project.clone());
+    app.transport.playhead_tick = 480;
+    app.set_field_mix(id, Some(0.4), Some(0.35), 0.0);
+    app.transport.playhead_tick = 960;
+    app.poll_auto_write(0.2, false);
+    assert!(app.auto_write.writing());
+    app.project.transport.playing = false;
+    app.poll_auto_write(0.3, false);
+    let t = app.project.track(id).unwrap();
+    assert_eq!(t.pan_automation.value_at(960), Some(0.4));
+    assert_eq!(t.volume_automation.value_at(960), Some(0.35));
+    assert!(!app.auto_write.writing());
+    assert_eq!(app.undo.history.undo_len(), 1);
+    app.perform_undo(0.4);
+    assert_eq!(app.project.track(id), Some(&before));
+}
