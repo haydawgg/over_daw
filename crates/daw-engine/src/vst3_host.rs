@@ -15,9 +15,9 @@ use std::sync::{Arc, Mutex};
 
 use clack_host::events::event_types::{TransportEvent, TransportFlags};
 use plughost_core::{
-    BarPosition, BlockContext, Event, Events, HostIdentity, Layout, LoopRegion, ParameterChange,
-    ParameterEvent, PluginKind, PluginState, ProcessConfig, ProcessMode, SampleFormat,
-    StatePurpose, TimeSignature, Transport,
+    AudioBusRole, AudioDirection, BarPosition, BlockContext, Event, Events, HostIdentity, Layout,
+    LoopRegion, ParameterChange, ParameterEvent, PluginKind, PluginState, ProcessConfig,
+    ProcessMode, SampleFormat, StatePurpose, TimeSignature, Transport,
 };
 use plughost_formats::{BlockProcessor, EditorRequest, EditorView, HostedPlugin, ResizeRequest};
 
@@ -109,8 +109,12 @@ pub(crate) struct Vst3Main {
 pub(crate) struct Vst3Audio {
     processor: Box<dyn BlockProcessor>,
     role: ClapPluginRole,
-    /// Prepared with an audio input (effects, and instruments that insist).
-    has_input: bool,
+    /// Prepared input channels: 0 (none), 1 (fed L+R averaged) or 2.
+    in_channels: usize,
+    /// Prepared output channels: 1 (copied to both sides) or 2.
+    out_channels: usize,
+    /// The averaged input for a mono plug-in; never grows.
+    mono_in: Vec<f32>,
     midi_channel: u8,
     sample_rate: f64,
     bypassed: bool,
@@ -143,25 +147,37 @@ pub(crate) fn load(spec: &LoadSpec) -> Result<(Vst3Main, Box<Vst3Audio>, LoadRep
     let mut plugin = plugin;
     // The format-neutral API; the concrete type's own methods differ.
     let hosted: &mut dyn HostedPlugin = &mut plugin;
-    if let Some(blob) = spec.state.as_deref().filter(|blob| !blob.is_empty()) {
-        let state = PluginState::from_bytes(blob)
-            .map_err(|err| format!("saved VST3 state is unreadable: {err}"))?;
-        hosted
-            .restore_state(&state, StatePurpose::Project)
-            .map_err(|err| format!("the plug-in refused its saved state: {err}"))?;
-    }
     let instrument = !spec.role.is_effect();
     let sample_rate = f64::from(spec.sample_rate);
-    let layouts: &[(Layout, Layout)] = if instrument {
-        &[
-            (Layout::None, Layout::Stereo),
-            (Layout::Stereo, Layout::Stereo),
-        ]
-    } else {
-        &[(Layout::Stereo, Layout::Stereo)]
+    // The plug-in's own main buses first (mono plug-ins refuse stereo, as
+    // the Windows/macOS bridge also allows for), then stereo.
+    let width = |channels: u32| match channels {
+        0 => Layout::None,
+        1 => Layout::Mono,
+        _ => Layout::Stereo,
     };
+    let buses = hosted.audio_buses().ok();
+    let main = |direction| {
+        buses.as_ref().map(|buses| {
+            buses
+                .iter()
+                .find(|bus| bus.direction == direction && bus.role == AudioBusRole::Main)
+                .map_or(0, |bus| bus.channels)
+        })
+    };
+    let own = main(AudioDirection::Input)
+        .zip(main(AudioDirection::Output))
+        .map(|(input, output)| (width(input), width(output.max(1))))
+        .filter(|&(input, _)| instrument || input != Layout::None);
+    let mut layouts = Vec::with_capacity(3);
+    layouts.extend(own);
+    if instrument {
+        layouts.push((Layout::None, Layout::Stereo));
+    }
+    layouts.push((Layout::Stereo, Layout::Stereo));
+    layouts.dedup();
     let mut prepared = Err("no layout to try".to_owned());
-    for &(input, output) in layouts {
+    for (input, output) in layouts {
         let config = ProcessConfig::new(
             sample_rate,
             spec.max_frames.max(1),
@@ -178,7 +194,17 @@ pub(crate) fn load(spec: &LoadSpec) -> Result<(Vst3Main, Box<Vst3Audio>, LoadRep
             Err(err) => prepared = Err(err.to_string()),
         }
     }
-    let config = prepared.map_err(|err| format!("the plug-in refused stereo audio: {err}"))?;
+    let config = prepared.map_err(|err| format!("the plug-in refused its audio layout: {err}"))?;
+    // Restore only once the plug-in knows its sample rate and block size, as
+    // the Windows/macOS bridge does: LSP's VST3s crash (SIGFPE, SIGSEGV)
+    // when given a state before setupProcessing.
+    if let Some(blob) = spec.state.as_deref().filter(|blob| !blob.is_empty()) {
+        let state = PluginState::from_bytes(blob)
+            .map_err(|err| format!("saved VST3 state is unreadable: {err}"))?;
+        hosted
+            .restore_state(&state, StatePurpose::Project)
+            .map_err(|err| format!("the plug-in refused its saved state: {err}"))?;
+    }
 
     let mut descriptor = ChildDescriptor {
         audio_inputs: if config.input == Layout::None { 0 } else { 2 },
@@ -256,7 +282,9 @@ pub(crate) fn load(spec: &LoadSpec) -> Result<(Vst3Main, Box<Vst3Audio>, LoadRep
     let audio = Box::new(Vst3Audio {
         processor: hosted.processor(),
         role: spec.role,
-        has_input: config.input != Layout::None,
+        in_channels: config.input.channels(),
+        out_channels: config.output.channels(),
+        mono_in: vec![0.0; crate::MAX_BLOCK_FRAMES],
         midi_channel: spec.midi_channel,
         sample_rate,
         bypassed: false,
@@ -488,17 +516,47 @@ impl Vst3Audio {
         if let Some(transport) = transport.and_then(|t| plughost_transport(t, self.sample_rate)) {
             context = context.with_transport(transport);
         }
-        let inputs: [&[f32]; 2] = [&in_l[..frames], &in_r[..frames]];
-        let inputs: &[&[f32]] = if self.has_input { &inputs } else { &[] };
-        let mut outputs: [&mut [f32]; 2] = [&mut out_l[..frames], &mut out_r[..frames]];
-        match self.processor.process_audio_f32(
-            &context,
-            inputs,
-            &mut outputs,
-            &self.automation,
-            &self.events,
-            &mut self.produced,
-        ) {
+        if self.in_channels == 1 {
+            for ((mono, l), r) in self.mono_in[..frames]
+                .iter_mut()
+                .zip(&in_l[..frames])
+                .zip(&in_r[..frames])
+            {
+                *mono = 0.5 * (l + r);
+            }
+        }
+        let stereo_in: [&[f32]; 2] = [&in_l[..frames], &in_r[..frames]];
+        let mono_in: [&[f32]; 1] = [&self.mono_in[..frames]];
+        let inputs: &[&[f32]] = match self.in_channels {
+            0 => &[],
+            1 => &mono_in,
+            _ => &stereo_in,
+        };
+        let result = if self.out_channels == 1 {
+            let mut outputs: [&mut [f32]; 1] = [&mut out_l[..frames]];
+            self.processor.process_audio_f32(
+                &context,
+                inputs,
+                &mut outputs,
+                &self.automation,
+                &self.events,
+                &mut self.produced,
+            )
+        } else {
+            let mut outputs: [&mut [f32]; 2] = [&mut out_l[..frames], &mut out_r[..frames]];
+            self.processor.process_audio_f32(
+                &context,
+                inputs,
+                &mut outputs,
+                &self.automation,
+                &self.events,
+                &mut self.produced,
+            )
+        };
+        if result.is_ok() && self.out_channels == 1 {
+            out_r[..frames].copy_from_slice(&out_l[..frames]);
+        }
+        match result {
             Ok(()) => true,
             Err(err) if err.kind() == plughost_core::FailureKind::NotPrepared => {
                 self.restart.store(true, Ordering::Release);

@@ -13,7 +13,7 @@
 use std::cell::Cell;
 use std::ffi::{CString, c_char, c_void};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{ptr, slice};
 
 use vst3::{Class, ComRef, ComWrapper, Steinberg::Vst::*, Steinberg::*, uid};
@@ -58,9 +58,15 @@ unsafe fn len_wstring(string: *const TChar) -> usize {
 }
 
 const PLUGIN_NAME: &'static str = "Gain (vst3-rs example plugin)";
+const MONO_NAME: &'static str = "Gain Mono (vst3-rs example plugin)";
 
 struct GainProcessor {
     gain: AtomicU64,
+    /// 2, or 1 for the mono class: a plug-in that refuses stereo buses.
+    channels: i32,
+    /// Like LSP's VST3s, which crash on a state given before
+    /// setupProcessing, this one refuses it.
+    set_up: AtomicBool,
 }
 
 impl Class for GainProcessor {
@@ -69,10 +75,21 @@ impl Class for GainProcessor {
 
 impl GainProcessor {
     const CID: TUID = uid(0x6E332252, 0x54224A00, 0xAA69301A, 0xF318797D);
+    const MONO_CID: TUID = uid(0x6E332252, 0x54224A00, 0xAA69301A, 0xF318797E);
 
-    fn new() -> GainProcessor {
+    fn new(channels: i32) -> GainProcessor {
         GainProcessor {
             gain: AtomicU64::new(1.0f64.to_bits()),
+            channels,
+            set_up: AtomicBool::new(false),
+        }
+    }
+
+    fn arrangement(&self) -> SpeakerArrangement {
+        if self.channels == 1 {
+            SpeakerArr::kMono
+        } else {
+            SpeakerArr::kStereo
         }
     }
 }
@@ -124,7 +141,7 @@ impl IComponentTrait for GainProcessor {
 
                         bus.mediaType = MediaTypes_::kAudio as MediaType;
                         bus.direction = BusDirections_::kInput as BusDirection;
-                        bus.channelCount = 2;
+                        bus.channelCount = self.channels;
                         copy_wstring("Input", &mut bus.name);
                         bus.busType = BusTypes_::kMain as BusType;
                         bus.flags = BusInfo_::BusFlags_::kDefaultActive as u32;
@@ -139,7 +156,7 @@ impl IComponentTrait for GainProcessor {
 
                         bus.mediaType = MediaTypes_::kAudio as MediaType;
                         bus.direction = BusDirections_::kOutput as BusDirection;
-                        bus.channelCount = 2;
+                        bus.channelCount = self.channels;
                         copy_wstring("Output", &mut bus.name);
                         bus.busType = BusTypes_::kMain as BusType;
                         bus.flags = BusInfo_::BusFlags_::kDefaultActive as u32 as uint32;
@@ -177,13 +194,40 @@ impl IComponentTrait for GainProcessor {
         kResultOk
     }
 
-    unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
-        kResultOk
+    unsafe fn setState(&self, state: *mut IBStream) -> tresult {
+        if !self.set_up.load(Ordering::Relaxed) {
+            return kResultFalse;
+        }
+        match read_gain(state) {
+            Some(gain) => {
+                self.gain.store(gain.to_bits(), Ordering::Relaxed);
+                kResultOk
+            }
+            None => kResultFalse,
+        }
     }
 
-    unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
-        kResultOk
+    unsafe fn getState(&self, state: *mut IBStream) -> tresult {
+        write_gain(state, f64::from_bits(self.gain.load(Ordering::Relaxed)))
     }
+}
+
+/// The component state: the gain as 8 little-endian bytes.
+unsafe fn read_gain(stream: *mut IBStream) -> Option<f64> {
+    let stream = ComRef::from_raw(stream)?;
+    let mut bytes = [0u8; 8];
+    let mut read = 0;
+    let ok = stream.read(bytes.as_mut_ptr().cast(), 8, &mut read) == kResultOk;
+    (ok && read == 8).then(|| f64::from_le_bytes(bytes))
+}
+
+unsafe fn write_gain(stream: *mut IBStream, gain: f64) -> tresult {
+    let Some(stream) = ComRef::from_raw(stream) else {
+        return kInvalidArgument;
+    };
+    let mut bytes = gain.to_le_bytes();
+    let mut written = 0;
+    stream.write(bytes.as_mut_ptr().cast(), 8, &mut written)
 }
 
 impl IAudioProcessorTrait for GainProcessor {
@@ -198,7 +242,7 @@ impl IAudioProcessorTrait for GainProcessor {
             return kResultFalse;
         }
 
-        if *inputs != SpeakerArr::kStereo || *outputs != SpeakerArr::kStereo {
+        if *inputs != self.arrangement() || *outputs != self.arrangement() {
             return kResultFalse;
         }
 
@@ -214,7 +258,7 @@ impl IAudioProcessorTrait for GainProcessor {
         match dir as BusDirections {
             BusDirections_::kInput => {
                 if index == 0 {
-                    *arr = SpeakerArr::kStereo;
+                    *arr = self.arrangement();
                     kResultOk
                 } else {
                     kInvalidArgument
@@ -222,7 +266,7 @@ impl IAudioProcessorTrait for GainProcessor {
             }
             BusDirections_::kOutput => {
                 if index == 0 {
-                    *arr = SpeakerArr::kStereo;
+                    *arr = self.arrangement();
                     kResultOk
                 } else {
                     kInvalidArgument
@@ -245,6 +289,7 @@ impl IAudioProcessorTrait for GainProcessor {
     }
 
     unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
+        self.set_up.store(true, Ordering::Relaxed);
         kResultOk
     }
 
@@ -297,7 +342,8 @@ impl IAudioProcessorTrait for GainProcessor {
         let output_buses =
             slice::from_raw_parts(process_data.outputs, process_data.numOutputs as usize);
 
-        if input_buses[0].numChannels != 2 || output_buses[0].numChannels != 2 {
+        let channels = self.channels;
+        if input_buses[0].numChannels != channels || output_buses[0].numChannels != channels {
             return kResultOk;
         }
 
@@ -310,14 +356,12 @@ impl IAudioProcessorTrait for GainProcessor {
             output_buses[0].numChannels as usize,
         );
 
-        let input_l = slice::from_raw_parts(input_channels[0], num_samples);
-        let input_r = slice::from_raw_parts(input_channels[1], num_samples);
-        let output_l = slice::from_raw_parts_mut(output_channels[0], num_samples);
-        let output_r = slice::from_raw_parts_mut(output_channels[1], num_samples);
-
-        for i in 0..num_samples {
-            output_l[i] = gain * input_l[i];
-            output_r[i] = gain * input_r[i];
+        for (&input, &output) in input_channels.iter().zip(output_channels) {
+            let input = slice::from_raw_parts(input, num_samples);
+            let output = slice::from_raw_parts_mut(output, num_samples);
+            for i in 0..num_samples {
+                output[i] = gain * input[i];
+            }
         }
 
         kResultOk
@@ -365,8 +409,14 @@ impl IPluginBaseTrait for GainController {
 }
 
 impl IEditControllerTrait for GainController {
-    unsafe fn setComponentState(&self, _state: *mut IBStream) -> tresult {
-        kNotImplemented
+    unsafe fn setComponentState(&self, state: *mut IBStream) -> tresult {
+        match read_gain(state) {
+            Some(gain) => {
+                self.gain.set(gain);
+                kResultOk
+            }
+            None => kResultFalse,
+        }
     }
 
     unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
@@ -507,7 +557,7 @@ impl IPluginFactoryTrait for Factory {
     }
 
     unsafe fn countClasses(&self) -> i32 {
-        2
+        3
     }
 
     unsafe fn getClassInfo(&self, index: i32, info: *mut PClassInfo) -> tresult {
@@ -530,6 +580,15 @@ impl IPluginFactoryTrait for Factory {
 
                 kResultOk
             }
+            2 => {
+                let info = &mut *info;
+                info.cid = GainProcessor::MONO_CID;
+                info.cardinality = PClassInfo_::ClassCardinality_::kManyInstances as int32;
+                copy_cstring("Audio Module Class", &mut info.category);
+                copy_cstring(MONO_NAME, &mut info.name);
+
+                kResultOk
+            }
             _ => kInvalidArgument,
         }
     }
@@ -542,7 +601,12 @@ impl IPluginFactoryTrait for Factory {
     ) -> tresult {
         let instance = match *(cid as *const TUID) {
             GainProcessor::CID => Some(
-                ComWrapper::new(GainProcessor::new())
+                ComWrapper::new(GainProcessor::new(2))
+                    .to_com_ptr::<FUnknown>()
+                    .unwrap(),
+            ),
+            GainProcessor::MONO_CID => Some(
+                ComWrapper::new(GainProcessor::new(1))
                     .to_com_ptr::<FUnknown>()
                     .unwrap(),
             ),
