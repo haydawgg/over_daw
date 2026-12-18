@@ -848,147 +848,6 @@ fn list_plugins_starts_one_scan_pages_and_filters_by_format() {
     assert_eq!(host.scans_started, 2, "rescan starts a new scan");
 }
 
-#[test]
-fn plugin_params_filter_and_page_and_set_echoes_only_what_changed() {
-    let mut host = TestHost::default();
-    call_tool(
-        &mut host,
-        "create_track",
-        &json!({ "name": "Keys", "plugin": "fm-keys" }),
-    )
-    .unwrap();
-    let all = call_tool(&mut host, "list_plugin_params", &json!({ "track": "Keys" })).unwrap();
-    let total = all["count"].as_u64().unwrap();
-    assert!(total > 3, "{all}");
-    let page = call_tool(
-        &mut host,
-        "list_plugin_params",
-        &json!({ "track": "Keys", "limit": 2, "offset": 1 }),
-    )
-    .unwrap();
-    assert_eq!(page["returned"], 2);
-    assert_eq!(page["next_offset"], 3);
-    assert_eq!(page["params"][0]["id"], all["params"][1]["id"]);
-
-    let name = all["params"][0]["name"].as_str().unwrap().to_owned();
-    let found = call_tool(
-        &mut host,
-        "list_plugin_params",
-        &json!({ "track": "Keys", "query": name.to_uppercase() }),
-    )
-    .unwrap();
-    assert!(found["params"].as_array().unwrap().iter().all(|p| {
-        p["name"]
-            .as_str()
-            .unwrap()
-            .to_lowercase()
-            .contains(&name.to_lowercase())
-    }));
-
-    let min = all["params"][0]["min"].as_f64().unwrap();
-    let max = all["params"][0]["max"].as_f64().unwrap();
-    let target = min + (max - min) * 0.5;
-    let set = call_tool(
-        &mut host,
-        "set_plugin_params",
-        &json!({ "track": "Keys", "params": { name.clone(): target } }),
-    )
-    .unwrap();
-    let echoed = set["params"].as_array().unwrap();
-    assert_eq!(echoed.len(), 1, "only the changed parameter: {set}");
-    assert_eq!(echoed[0]["name"], name.as_str());
-    let applied = set["updated"][0]["value"].as_f64().unwrap();
-    assert!(
-        (echoed[0]["value"].as_f64().unwrap() - applied).abs() < 1e-3,
-        "{set}"
-    );
-}
-
-#[test]
-fn tool_edits_carry_their_label_into_history() {
-    let mut host = TestHost::default();
-    call_tool(&mut host, "set_tempo_meter_loop", &json!({ "bpm": 132.0 })).unwrap();
-    assert_eq!(
-        host.edits.undo_labels(&host.project),
-        vec!["Co-Producer: set_tempo_meter_loop".to_owned()]
-    );
-    assert_eq!(host.last_sync, EditSync::TEMPO | EditSync::TRACKS);
-    host.undo().unwrap();
-    assert_eq!(
-        host.edits.redo_labels(&host.project),
-        vec!["Co-Producer: set_tempo_meter_loop".to_owned()]
-    );
-}
-
-#[test]
-fn batch_preview_validates_dependent_actions_without_committing() {
-    let mut host = TestHost::default();
-    let initial_tracks = host.project.tracks.len();
-    let mut batch = json!({
-        "dry_run": true,
-        "actions": [
-            { "tool": "create_track", "args": { "name": "Preview Rack", "plugin": "drum-rack" } },
-            { "tool": "load_drum_rack_pad", "args": { "track": "Preview Rack", "pad": "kick", "clear": true } }
-        ]
-    });
-
-    let preview = call_tool_with_discovery(&mut host, "batch", &batch).unwrap();
-    assert_eq!(preview["dry_run"], true);
-    assert_eq!(preview["count"], 2);
-    assert_eq!(preview["results"][1]["result"]["cleared"], true);
-
-    batch["actions"][1]["args"]["pad"] = json!(999);
-    assert!(call_tool_with_discovery(&mut host, "batch", &batch).is_err());
-
-    batch["dry_run"] = json!("false");
-    let error = call_tool_with_discovery(&mut host, "batch", &batch).unwrap_err();
-    assert!(error.contains("must be a boolean"));
-    assert_eq!(host.project.tracks.len(), initial_tracks);
-    assert_eq!(host.edits.undo_len(), 0);
-    assert_eq!(host.last_sync, EditSync::NONE);
-}
-
-#[test]
-fn batch_rejects_oversized_action_list_without_editing() {
-    let mut host = TestHost::default();
-    let bpm = host.project.transport.bpm;
-    let action = json!({ "tool": "set_tempo_meter_loop", "args": { "bpm": 90.0 } });
-    let batch = json!({ "actions": vec![action; MAX_BATCH_ACTIONS + 1] });
-    let error = call_tool_with_discovery(&mut host, "batch", &batch).unwrap_err();
-    assert!(error.contains("exceeds the limit"));
-    assert_eq!(host.project.transport.bpm, bpm);
-    assert_eq!(host.edits.undo_len(), 0);
-}
-
-#[test]
-fn preview_and_commit_reject_the_same_project_wide_note_budget() {
-    let mut host = TestHost::default();
-    let t = host.project.add_track("Repeating phrase").unwrap();
-    let c = host.project.add_clip(t, "Phrase", 0, 960).unwrap();
-    host.project.set_clip_looped(t, c, true);
-    let iterations = daw_core::MAX_LOOP_ITERATIONS_PER_CLIP;
-    host.project.resize_clip(t, c, 960 * iterations);
-    let remaining =
-        daw_core::MAX_COMPILED_NOTE_EVENTS as u128 - host.project.compiled_note_events();
-    let notes = remaining / (2 * u128::from(iterations));
-    for i in 0..notes {
-        host.project.add_note(t, c, 60, 96, i as u64, 1).unwrap();
-    }
-    assert!(host.project.validate_loop_budgets().is_ok());
-    let before = host.project.clone();
-    let mut batch = json!({"actions": [
-        {"tool":"write_midi_notes","args":{"track":t,"clip_id":c,"notes":[{"pitch":"D4"}]}}
-    ]});
-    let real_error = call_tool_with_discovery(&mut host, "batch", &batch).unwrap_err();
-    assert!(real_error.contains("compiled note events"), "{real_error}");
-    batch["dry_run"] = json!(true);
-    let preview_error = call_tool_with_discovery(&mut host, "batch", &batch).unwrap_err();
-    assert_eq!(real_error, preview_error);
-    assert_eq!(host.project, before);
-    assert_eq!(host.edits.undo_len(), 0);
-    assert_eq!(host.last_sync, EditSync::NONE);
-}
-
 fn automated_compressors() -> TestHost {
     use daw_core::{AutomationLane, ParamLane};
     let mut host = TestHost::default();
@@ -1153,4 +1012,145 @@ fn instrument_opt_in_leaves_same_param_id_on_inserts_active() {
     assert!(!lanes.last().unwrap().lane.enabled);
     call_tool(&mut host, "undo", &json!({})).unwrap();
     assert_eq!(host.project, before);
+}
+
+#[test]
+fn plugin_params_filter_and_page_and_set_echoes_only_what_changed() {
+    let mut host = TestHost::default();
+    call_tool(
+        &mut host,
+        "create_track",
+        &json!({ "name": "Keys", "plugin": "fm-keys" }),
+    )
+    .unwrap();
+    let all = call_tool(&mut host, "list_plugin_params", &json!({ "track": "Keys" })).unwrap();
+    let total = all["count"].as_u64().unwrap();
+    assert!(total > 3, "{all}");
+    let page = call_tool(
+        &mut host,
+        "list_plugin_params",
+        &json!({ "track": "Keys", "limit": 2, "offset": 1 }),
+    )
+    .unwrap();
+    assert_eq!(page["returned"], 2);
+    assert_eq!(page["next_offset"], 3);
+    assert_eq!(page["params"][0]["id"], all["params"][1]["id"]);
+
+    let name = all["params"][0]["name"].as_str().unwrap().to_owned();
+    let found = call_tool(
+        &mut host,
+        "list_plugin_params",
+        &json!({ "track": "Keys", "query": name.to_uppercase() }),
+    )
+    .unwrap();
+    assert!(found["params"].as_array().unwrap().iter().all(|p| {
+        p["name"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains(&name.to_lowercase())
+    }));
+
+    let min = all["params"][0]["min"].as_f64().unwrap();
+    let max = all["params"][0]["max"].as_f64().unwrap();
+    let target = min + (max - min) * 0.5;
+    let set = call_tool(
+        &mut host,
+        "set_plugin_params",
+        &json!({ "track": "Keys", "params": { name.clone(): target } }),
+    )
+    .unwrap();
+    let echoed = set["params"].as_array().unwrap();
+    assert_eq!(echoed.len(), 1, "only the changed parameter: {set}");
+    assert_eq!(echoed[0]["name"], name.as_str());
+    let applied = set["updated"][0]["value"].as_f64().unwrap();
+    assert!(
+        (echoed[0]["value"].as_f64().unwrap() - applied).abs() < 1e-3,
+        "{set}"
+    );
+}
+
+#[test]
+fn tool_edits_carry_their_label_into_history() {
+    let mut host = TestHost::default();
+    call_tool(&mut host, "set_tempo_meter_loop", &json!({ "bpm": 132.0 })).unwrap();
+    assert_eq!(
+        host.edits.undo_labels(&host.project),
+        vec!["Co-Producer: set_tempo_meter_loop".to_owned()]
+    );
+    assert_eq!(host.last_sync, EditSync::TEMPO | EditSync::TRACKS);
+    host.undo().unwrap();
+    assert_eq!(
+        host.edits.redo_labels(&host.project),
+        vec!["Co-Producer: set_tempo_meter_loop".to_owned()]
+    );
+}
+
+#[test]
+fn batch_preview_validates_dependent_actions_without_committing() {
+    let mut host = TestHost::default();
+    let initial_tracks = host.project.tracks.len();
+    let mut batch = json!({
+        "dry_run": true,
+        "actions": [
+            { "tool": "create_track", "args": { "name": "Preview Rack", "plugin": "drum-rack" } },
+            { "tool": "load_drum_rack_pad", "args": { "track": "Preview Rack", "pad": "kick", "clear": true } }
+        ]
+    });
+
+    let preview = call_tool_with_discovery(&mut host, "batch", &batch).unwrap();
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["count"], 2);
+    assert_eq!(preview["results"][1]["result"]["cleared"], true);
+
+    batch["actions"][1]["args"]["pad"] = json!(999);
+    assert!(call_tool_with_discovery(&mut host, "batch", &batch).is_err());
+
+    batch["dry_run"] = json!("false");
+    let error = call_tool_with_discovery(&mut host, "batch", &batch).unwrap_err();
+    assert!(error.contains("must be a boolean"));
+    assert_eq!(host.project.tracks.len(), initial_tracks);
+    assert_eq!(host.edits.undo_len(), 0);
+    assert_eq!(host.last_sync, EditSync::NONE);
+}
+
+#[test]
+fn batch_rejects_oversized_action_list_without_editing() {
+    let mut host = TestHost::default();
+    let bpm = host.project.transport.bpm;
+    let action = json!({ "tool": "set_tempo_meter_loop", "args": { "bpm": 90.0 } });
+    let batch = json!({ "actions": vec![action; MAX_BATCH_ACTIONS + 1] });
+    let error = call_tool_with_discovery(&mut host, "batch", &batch).unwrap_err();
+    assert!(error.contains("exceeds the limit"));
+    assert_eq!(host.project.transport.bpm, bpm);
+    assert_eq!(host.edits.undo_len(), 0);
+}
+
+#[test]
+fn preview_and_commit_reject_the_same_project_wide_note_budget() {
+    let mut host = TestHost::default();
+    let t = host.project.add_track("Repeating phrase").unwrap();
+    let c = host.project.add_clip(t, "Phrase", 0, 960).unwrap();
+    host.project.set_clip_looped(t, c, true);
+    let iterations = daw_core::MAX_LOOP_ITERATIONS_PER_CLIP;
+    host.project.resize_clip(t, c, 960 * iterations);
+    let remaining =
+        daw_core::MAX_COMPILED_NOTE_EVENTS as u128 - host.project.compiled_note_events();
+    let notes = remaining / (2 * u128::from(iterations));
+    for i in 0..notes {
+        host.project.add_note(t, c, 60, 96, i as u64, 1).unwrap();
+    }
+    assert!(host.project.validate_loop_budgets().is_ok());
+    let before = host.project.clone();
+    let mut batch = json!({"actions": [
+        {"tool":"write_midi_notes","args":{"track":t,"clip_id":c,"notes":[{"pitch":"D4"}]}}
+    ]});
+    let real_error = call_tool_with_discovery(&mut host, "batch", &batch).unwrap_err();
+    assert!(real_error.contains("compiled note events"), "{real_error}");
+    batch["dry_run"] = json!(true);
+    let preview_error = call_tool_with_discovery(&mut host, "batch", &batch).unwrap_err();
+    assert_eq!(real_error, preview_error);
+    assert_eq!(host.project, before);
+    assert_eq!(host.edits.undo_len(), 0);
+    assert_eq!(host.last_sync, EditSync::NONE);
 }

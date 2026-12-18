@@ -88,12 +88,6 @@ LV2, AU) in the background, as the **Scan** button does; call it again once
 `scan` reads `done`. Large catalogs and parameter lists come back in pages:
 filter by name rather than paging through everything.
 
-Start with **Read-Only Lock** to inspect the arrangement and meters. OverDAW
-remembers the lock across restarts. Unlock to edit, control playback or bounce.
-A batch is one undo step. Updating a drum grid preserves manual MIDI by
-default. Explicitly passing `replace_modified_midi: true` discards that clip's
-manual edits, controllers and takes.
-
 `set_plugin_params` rejects the whole edit if any target has an enabled
 automation lane with points. This applies to track and master plug-ins,
 including built-ins in a batch. To use manual values, pass
@@ -102,6 +96,12 @@ active lanes switch off, and their points are kept. The result lists their
 parameter IDs in `disabled_automation` (empty when none change). Preview a
 batch with `"dry_run": true` to see this list in each action's `result`
 before applying it. Undo restores the values and lanes together.
+
+Start with **Read-Only Lock** to inspect the arrangement and meters. OverDAW
+remembers the lock across restarts. Unlock to edit, control playback or bounce.
+A batch is one undo step. Updating a drum grid preserves manual MIDI by
+default. Explicitly passing `replace_modified_midi: true` discards that clip's
+manual edits, controllers and takes.
 
 Bounces use a separate worker. Supply a new `.wav` path or keep the unique
 temporary file returned in `wav_path`. Existing files cannot be replaced.

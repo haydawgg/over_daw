@@ -14,8 +14,6 @@ use crate::plugin_worker::{self, McpBounce};
 use daw_core::{DecodedAudio, MASTER_BUS_ID, Project};
 use daw_engine::DiscoveredClapPlugin;
 use daw_engine::clap_host::{ClapPluginRole, ClapTrackCommand};
-#[cfg(test)]
-mod automation_tests;
 mod samples;
 use daw_mcp::default_discovery_path;
 use daw_mcp::plugins::{ParamDto, inspect_builtin_params};
@@ -1056,3 +1054,6 @@ mod tests {
         assert_eq!(result["isError"], false, "{result}");
     }
 }
+
+#[cfg(test)]
+mod automation_tests;
