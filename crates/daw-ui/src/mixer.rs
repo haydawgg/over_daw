@@ -181,6 +181,9 @@ pub struct MixerView {
     last_mix: Option<usize>,
     /// Integrated loudness target in LUFS (`None` = the -14 LUFS default).
     loudness_target: Option<f32>,
+    /// Visible strips drawn this frame, `(track id or MASTER_BUS_ID, rect)`:
+    /// drop targets for browser plug-ins. The app clears it each frame.
+    pub(crate) strip_drop_rects: Vec<(u64, egui::Rect)>,
 }
 
 fn track_continuous_undo(
@@ -1889,6 +1892,8 @@ impl MixerView {
                                     // Any press inside a strip (fader, pan, buttons) selects
                                     // its track, so the inspector follows what you touch.
                                     let strip_rect = strip.response.rect;
+                                    self.strip_drop_rects
+                                        .push((track.id, strip_rect.intersect(ui.clip_rect())));
                                     if reveal_track == Some(track.id) {
                                         // Reveal the new fader without moving the page underneath
                                         // the pointer when Reduce Motion is enabled.
@@ -2083,7 +2088,7 @@ impl MixerView {
             ui.vertical(|ui| {
             ui.label(theme::micro_heading("Master"));
             ui.add_space(2.0);
-            egui::Frame::new()
+            let master_frame = egui::Frame::new()
                 .fill(palette::BG2)
                 .stroke(egui::Stroke::new(
                     1.0,
@@ -2557,6 +2562,10 @@ impl MixerView {
                             });
                     });
                 });
+            self.strip_drop_rects.push((
+                daw_core::MASTER_BUS_ID,
+                master_frame.response.rect.intersect(ui.clip_rect()),
+            ));
             });
         });
 

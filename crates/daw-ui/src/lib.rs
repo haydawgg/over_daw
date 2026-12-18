@@ -14,6 +14,7 @@ mod audio_settings;
 mod audio_to_midi;
 mod auto_write;
 mod ballistics;
+mod browser_drop;
 mod capture;
 mod chord_detect;
 mod clap_matcher;
@@ -781,6 +782,10 @@ impl eframe::App for DawApp {
         edits.discrete |= self.draw_sample_browser(ui, ui_time);
 
         self.draw_keyboard_panel(ui, compact);
+        // Drop targets are rebuilt by whichever views draw this frame.
+        self.timeline.header_drop_rects.clear();
+        self.timeline.add_track_drop_rect = None;
+        self.mixer.strip_drop_rects.clear();
         self.draw_editor_panel(
             ui,
             ui_time,
@@ -790,6 +795,7 @@ impl eframe::App for DawApp {
             &mut edits,
         );
         self.sync_selection_bounds();
+        edits.discrete |= self.accept_browser_drops(&ctx, ui_time);
 
         let frame_before = self.commit_frame_edits(edits.gesture, edits.discrete);
         self.flush_queued_sync();

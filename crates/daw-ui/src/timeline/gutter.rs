@@ -64,6 +64,8 @@ impl TimelineView {
             }
             #[cfg(test)]
             self.last_track_header_rects.push((track_id, row_rect));
+            self.header_drop_rects
+                .push((track_id, row_rect.intersect(ui.clip_rect())));
             if row_resp.drag_started() {
                 self.track_drag = Some(track_id);
             }
@@ -804,6 +806,7 @@ impl TimelineView {
             let (rect, resp) =
                 ui.allocate_exact_size(egui::vec2(gutter_width, 26.0), egui::Sense::click());
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Add Track"));
+            self.add_track_drop_rect = Some(rect.intersect(ui.clip_rect()));
             let resp = resp.on_hover_text(crate::CommandId::AddTrack.hint(ui.ctx(), "Add a track"));
             let hovered = resp.hovered();
             let painter = ui.painter();
