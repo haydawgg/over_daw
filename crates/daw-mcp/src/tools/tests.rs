@@ -928,3 +928,43 @@ fn tool_edits_carry_their_label_into_history() {
         vec!["Co-Producer: set_tempo_meter_loop".to_owned()]
     );
 }
+
+#[test]
+fn batch_preview_validates_dependent_actions_without_committing() {
+    let mut host = TestHost::default();
+    let initial_tracks = host.project.tracks.len();
+    let mut batch = json!({
+        "dry_run": true,
+        "actions": [
+            { "tool": "create_track", "args": { "name": "Preview Rack", "plugin": "drum-rack" } },
+            { "tool": "load_drum_rack_pad", "args": { "track": "Preview Rack", "pad": "kick", "clear": true } }
+        ]
+    });
+
+    let preview = call_tool_with_discovery(&mut host, "batch", &batch).unwrap();
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["count"], 2);
+    assert_eq!(preview["results"][1]["result"]["cleared"], true);
+
+    batch["actions"][1]["args"]["pad"] = json!(999);
+    assert!(call_tool_with_discovery(&mut host, "batch", &batch).is_err());
+
+    batch["dry_run"] = json!("false");
+    let error = call_tool_with_discovery(&mut host, "batch", &batch).unwrap_err();
+    assert!(error.contains("must be a boolean"));
+    assert_eq!(host.project.tracks.len(), initial_tracks);
+    assert_eq!(host.edits.undo_len(), 0);
+    assert_eq!(host.last_sync, EditSync::NONE);
+}
+
+#[test]
+fn batch_rejects_oversized_action_list_without_editing() {
+    let mut host = TestHost::default();
+    let bpm = host.project.transport.bpm;
+    let action = json!({ "tool": "set_tempo_meter_loop", "args": { "bpm": 90.0 } });
+    let batch = json!({ "actions": vec![action; MAX_BATCH_ACTIONS + 1] });
+    let error = call_tool_with_discovery(&mut host, "batch", &batch).unwrap_err();
+    assert!(error.contains("exceeds the limit"));
+    assert_eq!(host.project.transport.bpm, bpm);
+    assert_eq!(host.edits.undo_len(), 0);
+}

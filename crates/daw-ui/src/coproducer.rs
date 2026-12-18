@@ -41,7 +41,7 @@ pub(crate) struct CoProducerState {
     server: Option<LiveHttpServer>,
     generation: u64,
     samples: Option<PendingSamples>,
-    bounce: Option<std::thread::JoinHandle<()>>,
+    bounce: Option<(std::time::Instant, std::thread::JoinHandle<()>)>,
     rpc_rx: Option<mpsc::Receiver<LiveRpcEnvelope>>,
 }
 
@@ -209,13 +209,14 @@ impl DawApp {
         if let Err(err) = self.coproducer_mutation_guard() {
             return reject(env, err);
         }
-        if self
-            .coproducer
-            .bounce
-            .as_ref()
-            .is_some_and(|job| !job.is_finished())
+        if let Some((started_at, job)) = self.coproducer.bounce.as_ref()
+            && !job.is_finished()
         {
-            return reject(env, "A Co-Producer bounce is already running".into());
+            let elapsed = started_at.elapsed().as_secs();
+            return reject(
+                env,
+                format!("A Co-Producer bounce is already running ({elapsed}s elapsed)"),
+            );
         }
         let id = env.request.id.clone().unwrap_or(Value::Null);
         let args_obj: Map<String, Value> = match env.request.params.get("arguments") {
@@ -253,7 +254,7 @@ impl DawApp {
                 let _ = reply_tx.send(Some(tool_call_response(id, result)));
                 wake_ctx.request_repaint();
             }) {
-            Ok(handle) => self.coproducer.bounce = Some(handle),
+            Ok(handle) => self.coproducer.bounce = Some((std::time::Instant::now(), handle)),
             Err(err) => {
                 let _ = err_reply_tx.send(Some(tool_call_response(
                     err_id,
@@ -583,7 +584,15 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
         };
         if !is_mounted {
             sync |= edit::Sync::CLAP;
-        } else if let Some(ch) = &mut self.app.audio.engine {
+        }
+
+        let msg = format!("Co-Producer: updated {} params", updates.len());
+        let changed = self.app.commit_labeled_edit(&before, sync, Some(&msg));
+        if self.app.edits.last_edit_rejected() {
+            return Err("Edit cancelled: project would exceed playback/save budget".to_owned());
+        }
+        // Dispatch live audio-thread parameter updates only after the edit commits.
+        if is_mounted && let Some(ch) = &mut self.app.audio.engine {
             for &(param_id, value) in updates {
                 ch.clap_cmd_tx.send(ClapTrackCommand::SetParam {
                     track_id,
@@ -597,12 +606,6 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
             {
                 loaded.mark_dirty();
             }
-        }
-
-        let msg = format!("Co-Producer: updated {} params", updates.len());
-        let changed = self.app.commit_labeled_edit(&before, sync, Some(&msg));
-        if self.app.edits.last_edit_rejected() {
-            return Err("Edit cancelled: project would exceed playback/save budget".to_owned());
         }
         // Third-party mounted CLAP params are updated asynchronously via the audio ring buffer,
         // so `cfg.state_blob` matches `before`'s pre-edit snapshot until the next state snapshot;
@@ -642,12 +645,19 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
         }
         if self.app.coproducer.follow_ai
             && let Some((tid, cid)) = focus
-            && self.app.project.track(tid).is_some()
+            && let Some(track) = self.app.project.track(tid)
         {
             self.app.selected_track_id = Some(tid);
             if let Some(cid) = cid {
-                self.app.selected_clip = Some(SelectedClip::Midi(cid));
-                self.app.bottom_tab = BottomTab::PianoRoll;
+                let selected = if track.audio_clips.iter().any(|c| c.id == cid) {
+                    SelectedClip::Audio(cid)
+                } else {
+                    SelectedClip::Midi(cid)
+                };
+                self.app.selected_clip = Some(selected);
+                if matches!(selected, SelectedClip::Midi(_)) {
+                    self.app.bottom_tab = BottomTab::PianoRoll;
+                }
             }
         }
         if changed {

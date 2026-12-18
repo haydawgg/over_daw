@@ -674,8 +674,11 @@ pub fn tool_definitions() -> Vec<Value> {
                 "required": ["actions"],
                 "properties": {
                     "label": { "type": "string", "description": "Short undo/status label for this musical action." },
+                    "dry_run": { "type": "boolean", "description": "Validate all actions against a cloned project without committing an edit or undo step." },
                     "actions": {
                         "type": "array",
+                        "minItems": 1,
+                        "maxItems": crate::tools::MAX_BATCH_ACTIONS,
                         "items": {
                             "type": "object",
                             "required": ["tool"],

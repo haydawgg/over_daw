@@ -15,6 +15,7 @@ fn sample_paths(name: &str, args: &Value) -> BTreeSet<PathBuf> {
     let mut paths = BTreeSet::new();
     let mut collect = |name: &str, args: &Value| {
         if name == "load_drum_rack_pad"
+            && args.get("clear").and_then(Value::as_bool) != Some(true)
             && let Some(path) = args.get("sample_path").and_then(Value::as_str)
             && !path.trim().is_empty()
         {
@@ -61,6 +62,21 @@ impl DawApp {
         args: &Value,
     ) -> Result<Option<mpsc::Receiver<Result<Samples, String>>>, String> {
         self.coproducer_mutation_guard()?;
+        if name == "batch" {
+            if let Some(actions) = args.get("actions").and_then(Value::as_array)
+                && actions.len() > daw_mcp::tools::MAX_BATCH_ACTIONS
+            {
+                return Err(format!(
+                    "batch `actions` exceeds the limit of {} actions",
+                    daw_mcp::tools::MAX_BATCH_ACTIONS
+                ));
+            }
+            if let Some(dry_run) = args.get("dry_run")
+                && !dry_run.is_boolean()
+            {
+                return Err("batch `dry_run` must be a boolean".into());
+            }
+        }
         let mut paths = sample_paths(name, args);
         paths.retain(|p| self.audio_cache.get_cached(p).is_none());
         if paths.is_empty() {

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 /// Bound the actual read as well as checking the size of the open file:
 /// a file can grow while we read it. Never parse a truncated prefix.
-pub(crate) fn read_limited(path: &Path, limit: u64, kind: &str) -> io::Result<Vec<u8>> {
+pub fn read_limited(path: &Path, limit: u64, kind: &str) -> io::Result<Vec<u8>> {
     let file = File::open(path)?;
     let too_large = || {
         io::Error::new(
