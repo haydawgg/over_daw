@@ -346,31 +346,31 @@ impl DawApp {
             return;
         }
         if previous == path {
-            // A restored-in-place bank has no project diff to trigger a CLAP reload.
-            self.snapshot_clap_states_into_project();
-            let mut failed = false;
-            for rec in self
-                .clap
-                .mounted
-                .values()
-                .filter(|rec| uses_soundfont(&rec.config, previous))
-            {
-                if !self
-                    .clap
-                    .instances
-                    .get_mut(&rec.instance_id)
-                    .is_some_and(|instance| instance.load_state(&rec.config.state_blob).is_ok())
-                {
-                    failed = true;
-                }
-            }
-            if failed {
-                self.set_status(
-                    "SoundFont found but a player could not reload it. Retry Locate File.",
-                    true,
-                    ui_time,
-                );
+            // GM opens its bank on activation. Reloading an identical ODSF blob
+            // is intentionally a no-op, even though the file now exists.
+            let failures = self.snapshot_clap_states_into_project();
+            if self.poll_snapshot_failed(&failures) {
                 return;
+            }
+            self.update_dirty_state();
+            if let Some(ch) = &mut self.audio.engine {
+                for (&slot, rec) in &self.clap.mounted {
+                    if uses_soundfont(&rec.config, previous)
+                        && self.clap.instances.contains_key(&rec.instance_id)
+                        && let std::collections::hash_map::Entry::Vacant(entry) =
+                            self.clap.restarting.entry(rec.instance_id)
+                    {
+                        // The callback returns the old node for safe main-thread
+                        // reactivation; the usual restart path preserves isolation.
+                        entry.insert(slot);
+                        ch.clap_cmd_tx
+                            .send(daw_engine::clap_host::ClapTrackCommand::SetNode {
+                                track_id: slot.0,
+                                role: slot.1,
+                                node: None,
+                            });
+                    }
+                }
             }
         } else {
             // Do not merge the finished async repair into a fader gesture.

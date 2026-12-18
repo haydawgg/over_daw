@@ -169,6 +169,16 @@ fn release_regression_locate_restored_soundfont_makes_the_mounted_player_audible
     let before = app.undo.history.undo_len();
     std::fs::write(&source, BANK).unwrap();
     locate(&mut app, &source, &source);
+    // Drive the same callback handoff and main-thread reactivation as a
+    // desktop frame. No audio device is required for the output assertion.
+    for _ in 0..8 {
+        engine.render_interleaved_f32(&mut [0.; 512], 2);
+        app.drain_clap_garbage();
+        app.service_clap_instances_at_rate_with(
+            48_000,
+            &mut daw_engine::clap_host::ClapAudioNode::isolate,
+        );
+    }
     assert!(
         play(&mut app, &mut engine) > 1e-5,
         "the existing silent player must now sound"
@@ -177,10 +187,12 @@ fn release_regression_locate_restored_soundfont_makes_the_mounted_player_audible
         daw_plugins::gm_state_params(blob(&app.project, track)),
         settings
     );
+    // Reactivation gives the new audio node its own instance ID.
+    let active_id = app.clap.mounted[&slot].instance_id;
     let active = app
         .clap
         .instances
-        .get_mut(&id)
+        .get_mut(&active_id)
         .unwrap()
         .save_state()
         .unwrap();
