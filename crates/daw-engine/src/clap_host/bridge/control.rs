@@ -115,6 +115,14 @@ impl Control {
     pub(in crate::clap_host) fn take_rescan(&mut self) -> bool {
         std::mem::take(&mut self.rescan)
     }
+    /// Whether the plug-in needs a reload to apply a timing change.
+    pub(in crate::clap_host) fn take_reload(&mut self) -> bool {
+        std::mem::take(&mut self.reload)
+    }
+    /// The most recently reported native tail, in frames.
+    pub(in crate::clap_host) fn tail(&self) -> u32 {
+        self.tail
+    }
     pub(in crate::clap_host) fn poll(&mut self) {
         if self.offline || self.last_poll.elapsed() < Duration::from_millis(100) {
             return;
@@ -124,15 +132,48 @@ impl Control {
             .chain
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if chain.helper_monitor().exit_status().is_some()
-            || chain.realtime_status().is_some_and(|status| {
-                status.stalled > Duration::from_secs(2)
-                    || status.failures != 0
-                    || (status.resync && chain.resync_realtime().is_err())
-            })
-        {
+        if chain.helper_monitor().exit_status().is_some() {
             self.shared.failed.store(true, Ordering::Release);
             return;
+        }
+        if let Some(status) = chain.realtime_status() {
+            if status.stalled > Duration::from_secs(2) || status.failures != 0 {
+                self.shared.failed.store(true, Ordering::Release);
+                return;
+            }
+            if status.resync {
+                match chain.resync_realtime() {
+                    // The node's delay compensation was fixed at load.
+                    // A resync that moved the latency needs a reload.
+                    Ok(latency) => self.reload |= latency != self.latency,
+                    Err(_) => {
+                        self.shared.failed.store(true, Ordering::Release);
+                        return;
+                    }
+                }
+            }
+        }
+        // Latency, tail and restart announcements (VST3 restartComponent,
+        // CLAP latency.changed, AU property changes) arrive here.
+        if let Ok(batch) = chain.take_changes() {
+            let timings = batch
+                .changes
+                .iter()
+                .filter(|change| change.slot == 0)
+                .map(|change| change.timing)
+                .chain(
+                    batch
+                        .resync_required
+                        .then(|| batch.snapshot.first().copied().flatten())
+                        .flatten(),
+                );
+            for timing in timings {
+                self.reload |= timing.restart_required || timing.latency_changed;
+                self.tail = match timing.tail {
+                    ph::Tail::Samples(n) => n.min(CLAP_INFINITE_TAIL),
+                    _ => CLAP_INFINITE_TAIL,
+                };
+            }
         }
         if let Ok(batch) = chain.take_parameter_events(0)
             && (batch.resync_required || !batch.events.is_empty())

@@ -231,7 +231,23 @@ impl LoadedClapPlugin {
     /// to [`CLAP_INFINITE_TAIL`]; finite values are always below it.
     #[must_use]
     pub fn tail_frames(&mut self) -> u32 {
+        #[cfg(plugin_bridge)]
+        if let MainInstance::Remote(remote) = &self.instance {
+            // Bridged plug-ins report tail changes through the helper.
+            return remote.tail();
+        }
         self.tail_frames
+    }
+
+    /// Whether this out-of-process plug-in announced a timing change
+    /// (latency, or a restart request) that only a reload applies. The
+    /// caller captures its state and remounts the slot.
+    pub fn take_reload_requested(&mut self) -> bool {
+        match &mut self.instance {
+            #[cfg(plugin_bridge)]
+            MainInstance::Remote(remote) => remote.take_reload(),
+            _ => false,
+        }
     }
 
     /// The shadow instance can outlive a crashed child. It must never
