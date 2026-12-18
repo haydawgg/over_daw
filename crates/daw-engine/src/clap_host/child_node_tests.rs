@@ -576,6 +576,12 @@ fn lv2_editor_opens_in_the_child_and_its_knob_moves_reach_the_dsp() {
 /// Bundles the `vst3_test_gain` example (built by `cargo test`) as a
 /// `.vst3`. `None` (skip) when it was not built, as with `cargo test --lib`.
 #[cfg(target_os = "linux")]
+const VST3_GAIN: &str = "vst3:6E33225254224A00AA69301AF318797D";
+/// The fixture's mono class: it accepts only mono buses.
+#[cfg(target_os = "linux")]
+const VST3_GAIN_MONO: &str = "vst3:6E33225254224A00AA69301AF318797E";
+
+#[cfg(target_os = "linux")]
 fn vst3_fixture() -> Option<(tempfile::TempDir, PathBuf)> {
     // The profile folder (target/debug) is an ancestor of the test binary,
     // at a depth that depends on cargo's layout.
@@ -610,13 +616,17 @@ fn vst3_scan_lists_the_fixture_through_the_helper() {
         "VST3 never loads in the DAW"
     );
     let found = crate::child_host::scan_vst3_bundle(&bundle).expect(HOST_REQUIRED);
-    assert_eq!(found.len(), 1, "{found:?}");
-    let gain = &found[0];
-    assert_eq!(gain.id, "vst3:6E33225254224A00AA69301AF318797D");
-    assert_eq!(gain.name, "Gain (vst3-rs example plugin)");
-    assert!(gain.is_effect && !gain.is_instrument);
-    assert_eq!(gain.format_name(), "VST3");
-    assert!(gain.default_isolation());
+    assert_eq!(found.len(), 2, "{found:?}");
+    for (id, name) in [
+        (VST3_GAIN, "Gain (vst3-rs example plugin)"),
+        (VST3_GAIN_MONO, "Gain Mono (vst3-rs example plugin)"),
+    ] {
+        let gain = found.iter().find(|p| p.id == id).expect(id);
+        assert_eq!(gain.name, name);
+        assert!(gain.is_effect && !gain.is_instrument);
+        assert_eq!(gain.format_name(), "VST3");
+        assert!(gain.default_isolation());
+    }
 
     // A broken bundle fails the scan without taking the DAW with it.
     let broken = bundle.with_file_name("Broken.vst3");
@@ -635,13 +645,12 @@ fn vst3_effect_round_trips_audio_parameters_and_state() {
     let Some((_dir, bundle)) = vst3_fixture() else {
         return;
     };
-    const GAIN_ID: &str = "vst3:6E33225254224A00AA69301AF318797D";
     let bundle = bundle.display().to_string();
     for live in [false, true] {
         let load = |state: Option<&[u8]>| {
             spawn_child_node(
                 &bundle,
-                GAIN_ID,
+                VST3_GAIN,
                 "Gain",
                 ClapPluginRole::Effect(0),
                 48_000,
@@ -714,6 +723,69 @@ fn vst3_effect_round_trips_audio_parameters_and_state() {
     }
 }
 
+/// A mono-only VST3 (most of LSP's "Mono" plug-ins) gets mono buses: it
+/// hears the average of both sides, and both sides play its output.
+#[cfg(target_os = "linux")]
+#[test]
+fn vst3_mono_effect_runs_on_mono_buses_and_restores() {
+    let Some((_dir, bundle)) = vst3_fixture() else {
+        return;
+    };
+    let bundle = bundle.display().to_string();
+    let load = |state: Option<&[u8]>| {
+        spawn_child_node(
+            &bundle,
+            VST3_GAIN_MONO,
+            "Gain Mono",
+            ClapPluginRole::Effect(0),
+            48_000,
+            256,
+            state,
+            false,
+        )
+        .expect(HOST_REQUIRED)
+    };
+    let (mut loaded, mut node) = load(None);
+    let (left, right) = render(&mut node, 0.25, 4);
+    assert!(left.iter().chain(&right).all(|s| (s - 0.25).abs() < 1e-6));
+    node.queue_param_value(0, 0.5);
+    let (left, right) = render(&mut node, 0.25, 4);
+    let last = left.len() - 64;
+    assert!(
+        left[last..]
+            .iter()
+            .chain(&right[last..])
+            .all(|s| (s - 0.125).abs() < 1e-6),
+        "the gain reaches both sides"
+    );
+    // The controller hears the change from the host's main thread; each
+    // save refreshes the controls from it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let state = loop {
+        let state = loaded.save_state().unwrap();
+        if loaded.list_params()[0].value == 0.5 {
+            break state;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the controller missed the change"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    loaded.deactivate_node(node);
+    // The fixture refuses a state before setupProcessing, as LSP's crash on
+    // one: the restore must come after preparing.
+    let (mut restored, mut node) = load(Some(&state));
+    assert_eq!(restored.list_params()[0].value, 0.5);
+    let (left, _) = render(&mut node, 0.25, 4);
+    assert!(
+        left.iter().all(|s| (s - 0.125).abs() < 1e-6),
+        "{:?}",
+        &left[..4]
+    );
+    restored.deactivate_node(node);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn vst3_editor_opens_in_the_child_and_its_run_loop_edits_reach_the_dsp() {
@@ -722,7 +794,7 @@ fn vst3_editor_opens_in_the_child_and_its_run_loop_edits_reach_the_dsp() {
     };
     let (mut loaded, mut node) = spawn_child_node(
         &bundle.display().to_string(),
-        "vst3:6E33225254224A00AA69301AF318797D",
+        VST3_GAIN,
         "Gain",
         ClapPluginRole::Effect(0),
         48_000,
@@ -768,4 +840,313 @@ fn vst3_editor_opens_in_the_child_and_its_run_loop_edits_reach_the_dsp() {
     render(&mut node, 0.25, 4);
     assert!(!loaded.editor_open());
     loaded.deactivate_node(node);
+}
+
+/// Every plug-in installed on this machine, through the app's own load path:
+/// load, play (a note for instruments), move a control, save, reload from the
+/// saved state, and load again live. Opt-in: `OVERDAW_SWEEP=lsp` limits it to
+/// names, IDs or paths containing that text.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "loads every installed plug-in; run with --ignored"]
+fn installed_plugins_sweep() {
+    use std::sync::Mutex;
+    let filter = std::env::var("OVERDAW_SWEEP")
+        .unwrap_or_default()
+        .to_lowercase();
+    let plugins: Vec<DiscoveredClapPlugin> = scan_clap_plugins()
+        .into_iter()
+        .filter(|p| !is_builtin_bundle(&p.path))
+        .filter(|p| {
+            filter.is_empty()
+                || [&p.name, &p.id, &p.path.display().to_string()]
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&filter))
+        })
+        .collect();
+    assert!(!plugins.is_empty(), "no plug-ins installed");
+    let mut formats = std::collections::BTreeMap::<&str, usize>::new();
+    for p in &plugins {
+        *formats.entry(p.format_name()).or_default() += 1;
+    }
+    eprintln!("sweeping {} plug-ins: {formats:?}", plugins.len());
+
+    let results = Mutex::new(Vec::new());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(plugin) = plugins.get(i) else { break };
+                    let started = std::time::Instant::now();
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        sweep_one(plugin)
+                    }))
+                    .unwrap_or_else(|panic| {
+                        Err(panic
+                            .downcast_ref::<String>()
+                            .cloned()
+                            .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                            .unwrap_or_else(|| "panicked".into()))
+                    });
+                    results.lock().unwrap().push((
+                        plugin.format_name(),
+                        plugin.name.clone(),
+                        plugin.id.clone(),
+                        started.elapsed(),
+                        outcome,
+                    ));
+                }
+            });
+        }
+    });
+    let mut results = results.into_inner().unwrap();
+    results.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let mut failed = 0;
+    for (format, name, id, took, outcome) in &results {
+        match outcome {
+            Ok(note) => eprintln!(
+                "ok    {format:4} {name} ({:.1}s) {note}",
+                took.as_secs_f32()
+            ),
+            Err(err) => {
+                failed += 1;
+                eprintln!("FAIL  {format:4} {name} [{id}]: {err}");
+            }
+        }
+    }
+    eprintln!("{} of {} passed", results.len() - failed, results.len());
+    assert_eq!(failed, 0, "{failed} plug-ins failed; see the FAIL lines");
+}
+
+/// Loads as `clap_sync` mounts a plug-in: `load_configured`, then, for an
+/// isolated CLAP, moving its audio into `overdaw-plugin-host`.
+#[cfg(target_os = "linux")]
+fn load_like_the_app(
+    cfg: &daw_core::ClapPluginConfig,
+    role: ClapPluginRole,
+    state: Option<&[u8]>,
+    live: Option<usize>,
+) -> Result<(LoadedClapPlugin, Box<ClapAudioNode>), String> {
+    let (mut loaded, mut node) =
+        LoadedClapPlugin::load_configured(cfg, role, 48_000, 1024, state, live)
+            .map_err(|err| err.to_string())?;
+    if cfg.isolated
+        && !node.is_isolated()
+        && let Err(err) = node.isolate(
+            Path::new(&cfg.bundle_path),
+            48_000,
+            state.map(<[u8]>::to_vec),
+        )
+    {
+        loaded.deactivate_node(node);
+        return Err(format!("isolate: {err}"));
+    }
+    Ok((loaded, node))
+}
+
+#[cfg(target_os = "linux")]
+fn sweep_one(plugin: &DiscoveredClapPlugin) -> Result<String, String> {
+    let cfg = daw_core::ClapPluginConfig {
+        plugin_id: plugin.id.clone(),
+        plugin_name: plugin.name.clone(),
+        bundle_path: plugin.path.display().to_string(),
+        isolated: plugin.default_isolation(),
+        ..Default::default()
+    };
+    let role = if plugin.is_effect {
+        ClapPluginRole::Effect(0)
+    } else {
+        ClapPluginRole::Instrument
+    };
+    let load = |state: Option<&[u8]>, live: Option<usize>| {
+        load_like_the_app(&cfg, role, state, live)
+            .map_err(|err| format!("load{}: {err}", if live.is_some() { " (live)" } else { "" }))
+    };
+    let peak = |l: &[f32], r: &[f32]| l.iter().chain(r).fold(0.0_f32, |m, s| m.max(s.abs()));
+
+    let (mut loaded, mut node) = load(None, None)?;
+    if !plugin.is_effect {
+        node.queue_note_on(0, 60, 110, None, None);
+    }
+    // About a quarter second of audio.
+    let (l, r) = render(&mut node, if plugin.is_effect { 0.25 } else { 0.0 }, 190);
+    if !l.iter().chain(&r).all(|s| s.is_finite()) {
+        return Err("output has NaN or infinity".into());
+    }
+    if node.processing_failed() {
+        return Err("processing failed".into());
+    }
+    let sound = peak(&l, &r);
+    // A sampler with no samples loaded is silent by design.
+    let empty_sampler = plugin.name.contains("Sampler");
+    if !plugin.is_effect && sound < 1e-4 && !empty_sampler {
+        return Err(format!("a note played silence (peak {sound})"));
+    }
+
+    // Move the first writable control to a value that isn't its default.
+    let params = loaded.list_params();
+    let moved = params
+        .iter()
+        .find(|p| !p.is_readonly && p.max_value > p.min_value)
+        .map(|p| {
+            let span = p.max_value - p.min_value;
+            let mut value = p.min_value + span * 0.37;
+            if p.is_stepped {
+                value = value.round();
+                if (value - p.default_value).abs() < 0.5 {
+                    value = if value + 1.0 <= p.max_value {
+                        value + 1.0
+                    } else {
+                        p.min_value
+                    };
+                }
+            }
+            (p.id, p.name.clone(), value)
+        });
+    if let Some((id, _, value)) = &moved {
+        node.queue_param_value(*id, *value);
+        render(&mut node, 0.0, 8);
+    }
+    let state = loaded.save_state().map_err(|err| format!("save: {err}"))?;
+    loaded.deactivate_node(node);
+    drop(loaded);
+
+    let (mut restored, mut node) = load(Some(&state), None)?;
+    render(&mut node, 0.0, 4);
+    if node.processing_failed() {
+        return Err("processing failed after restoring".into());
+    }
+    let mut note = format!(
+        "{} params, peak {sound:.3}, state {} B",
+        params.len(),
+        state.len()
+    );
+    if let Some((id, name, value)) = moved {
+        let back = restored
+            .list_params()
+            .into_iter()
+            .find(|p| p.id == id)
+            .map(|p| p.value);
+        match back {
+            Some(back) if (back - value).abs() <= 1e-3 * (1.0 + value.abs()) => {}
+            other => {
+                return Err(format!(
+                    "control {name:?} set to {value} came back as {other:?}"
+                ));
+            }
+        }
+    }
+    restored.deactivate_node(node);
+    drop(restored);
+
+    let (mut live, mut node) = load(Some(&state), Some(256))?;
+    let (l, r) = render(&mut node, 0.0, 64);
+    if node.processing_failed() || !l.iter().chain(&r).all(|s| s.is_finite()) {
+        return Err("live playback failed".into());
+    }
+    live.deactivate_node(node);
+    note.push_str(", live ok");
+    Ok(note)
+}
+
+/// Opens the editors of installed plug-ins named in `OVERDAW_EDITORS`
+/// (`|`-separated exact names, every format), plays audio while each is up,
+/// and, with `OVERDAW_EDITOR_SHOTS=<dir>`, screenshots each window with
+/// ImageMagick's `import`. Needs a display.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "opens windows; run with --ignored and OVERDAW_EDITORS set"]
+fn installed_editors_open() {
+    let names = std::env::var("OVERDAW_EDITORS").unwrap_or_default();
+    let names: Vec<&str> = names.split('|').filter(|n| !n.is_empty()).collect();
+    assert!(!names.is_empty(), "set OVERDAW_EDITORS");
+    assert!(crate::child_editor::x11_available(), "no X display");
+    let shots = std::env::var_os("OVERDAW_EDITOR_SHOTS").map(PathBuf::from);
+    let mut plugins: Vec<DiscoveredClapPlugin> = scan_clap_plugins()
+        .into_iter()
+        .filter(|p| names.contains(&p.name.as_str()))
+        .collect();
+    plugins.sort_by(|a, b| (&a.name, a.format_name()).cmp(&(&b.name, b.format_name())));
+    let mut failed = Vec::new();
+    for (index, plugin) in plugins.iter().enumerate() {
+        let cfg = daw_core::ClapPluginConfig {
+            plugin_id: plugin.id.clone(),
+            plugin_name: plugin.name.clone(),
+            bundle_path: plugin.path.display().to_string(),
+            isolated: plugin.default_isolation(),
+            ..Default::default()
+        };
+        let role = if plugin.is_effect {
+            ClapPluginRole::Effect(0)
+        } else {
+            ClapPluginRole::Instrument
+        };
+        let label = format!("{} {}", plugin.format_name(), plugin.name);
+        let (mut loaded, mut node) = match load_like_the_app(&cfg, role, None, Some(256)) {
+            Ok(pair) => pair,
+            Err(err) => {
+                failed.push(format!("{label}: load: {err}"));
+                continue;
+            }
+        };
+        if !loaded.has_editor() {
+            eprintln!("no editor  {label}");
+            failed.push(format!("{label}: reports no editor"));
+            loaded.deactivate_node(node);
+            continue;
+        }
+        let title = format!("OverDAW editor check {index}");
+        if let Err(err) = loaded.open_editor(&title) {
+            failed.push(format!("{label}: open: {err}"));
+            loaded.deactivate_node(node);
+            continue;
+        }
+        // Three seconds of playback with the window up.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < until {
+            if !plugin.is_effect {
+                node.queue_note_on(0, 60, 100, None, None);
+            }
+            render(&mut node, 0.1, 16);
+            loaded.poll_editor();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let mut shot = String::new();
+        if let Some(dir) = &shots {
+            let file = dir.join(format!(
+                "{index:02}-{}.png",
+                label.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+            ));
+            let ok = std::process::Command::new("import")
+                .args(["-window", &title])
+                .arg(&file)
+                .status()
+                .is_ok_and(|s| s.success());
+            shot = if ok {
+                format!(" -> {}", file.display())
+            } else {
+                " (no screenshot)".into()
+            };
+        }
+        let alive = loaded.editor_open() && !loaded.child_exited() && !node.processing_failed();
+        eprintln!(
+            "{}  {label}{shot}",
+            if alive { "open     " } else { "FAILED   " }
+        );
+        if !alive {
+            failed.push(format!(
+                "{label}: editor_open={} child_exited={} processing_failed={}",
+                loaded.editor_open(),
+                loaded.child_exited(),
+                node.processing_failed()
+            ));
+        }
+        loaded.close_editor();
+        render(&mut node, 0.1, 8);
+        loaded.deactivate_node(node);
+    }
+    eprintln!("{} editors checked", plugins.len());
+    assert!(failed.is_empty(), "{failed:#?}");
 }

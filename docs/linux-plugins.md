@@ -108,11 +108,15 @@ Linux VST3 builds. A public release has to cover LV2 first, then VST3.
 
 ### Not in phase 1
 
-- Gtk and Qt LV2 editors. Only `ui:X11UI` editors open, which is what most
-  current LV2 plug-ins ship (x42, LSP, DPF-based plug-ins). Others keep the
-  generic controls.
+- Gtk, Qt and external (`kx:Widget`) LV2 editors. Only `ui:X11UI` editors
+  open, which is what most current LV2 plug-ins ship (x42, LSP, DPF-based
+  plug-ins). Others keep the generic controls. x42's meters, for example,
+  ship only an external OpenGL editor, so they report no editor.
 - Atom-protocol editor messages (`ui:portNotification` on atom ports,
   `patch:Set`). Editors that need them to drive the plug-in do not work.
+  LSP's LV2 editors open and their controls work, but their graphs stay
+  empty and their samplers cannot load files: use LSP's CLAP or VST3 builds,
+  which have neither gap.
 - Time and transport (`time:Position` atoms) for tempo-synced plug-ins.
 - Sidechain inputs, multi-bus output, CV, MIDI output.
 - Presets (`pset:Preset`) in the browser. State save and restore works.
@@ -179,8 +183,12 @@ bridge keeps using them through `plughost`.
   through a queue the main thread drains. The audio thread never waits on
   that queue. Edits made in the editor reach the processor through plughost
   and mark the state dirty.
-- **Audio:** stereo in and out (instruments: no input, or stereo when the
-  plug-in insists). MIDI as for LV2.
+- **Audio:** the plug-in's own main-bus widths first, then stereo
+  (instruments: no input, or stereo when the plug-in insists). A mono input
+  hears the average of both sides, and a mono output plays on both, as for
+  CLAP. MIDI as for LV2.
+- **State is restored after the plug-in is prepared**, as the bridge does.
+  LSP's VST3s crash when given a state before `setupProcessing`.
 - **Parameters:** visible, writable parameters become generic controls,
   0..1 for continuous ones and whole steps (with the plug-in's choice names
   up to 128 steps) for stepped ones. Bypass is the host's.
@@ -257,3 +265,21 @@ process. Their licenses (x42 and LSP are GPL) do not affect OverDAW's.
   scan, a broken module, offline and live audio, automation, state in the
   bridge's format, and an editor view whose run-loop timer edits the gain.
   They skip when the example was not built (for example `cargo test --lib`).
+  The example also has a mono-only class, and like LSP it refuses a state
+  given before `setupProcessing`.
+- Two opt-in tests run what is installed on the machine through the app's
+  own load path (CLAPs are isolated as `clap_sync` does):
+
+  ```bash
+  cargo build -p daw-engine --bin overdaw-plugin-host --example vst3_test_gain
+  # every plug-in: load, play, move a control, save, reload, play live
+  cargo test -p daw-engine --lib installed_plugins_sweep -- --ignored --nocapture
+  # editors by exact name, all formats, with screenshots
+  OVERDAW_EDITORS="Surge XT|Compressor Stereo" OVERDAW_EDITOR_SHOTS=/tmp/shots \
+    cargo test -p daw-engine --lib installed_editors_open -- --ignored --nocapture
+  ```
+
+  `OVERDAW_SWEEP=<text>` limits the sweep to names, IDs or paths containing
+  that text. On 2026-12-18 it passed all 675 plug-ins from LSP 1.2.37,
+  Surge XT 1.3.4 and x42-plugins (200 CLAP, 275 LV2, 200 VST3), and the
+  X11 editors of Surge XT, LSP and x42 opened in every format they ship.
