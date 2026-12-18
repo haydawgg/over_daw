@@ -268,6 +268,7 @@ impl AudioEngine {
                     }
                     self.push_midi_control(MidiControlFeedback::Applied {
                         generation,
+                        document_generation: self.midi_control.document_generation(),
                         target: action.target,
                         value: action.value,
                         rising: action.rising,

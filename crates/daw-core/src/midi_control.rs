@@ -137,6 +137,8 @@ pub struct MidiControlTable {
     len: usize,
     /// Bumped by the UI on every table it sends; echoed in feedback.
     pub generation: u32,
+    /// The document whose project state may receive feedback from this table.
+    pub document_generation: u64,
 }
 
 impl MidiControlTable {
@@ -147,6 +149,7 @@ impl MidiControlTable {
             entries: [MidiControlEntry::EMPTY; MAX_MIDI_MAPPINGS],
             len: 0,
             generation,
+            document_generation: 0,
         })
     }
 
@@ -245,6 +248,8 @@ pub enum MidiControlFeedback {
     Applied {
         /// Generation of the table the engine used.
         generation: u32,
+        /// Document that owned this table, even if a newer table is installed.
+        document_generation: u64,
         target: MidiControlTarget,
         /// Normalized value `0..=1`, after the mapping's range and invert.
         value: f32,
@@ -289,6 +294,7 @@ impl MidiControlMap {
         self.table.entries[..table.len].copy_from_slice(&table.entries[..table.len]);
         self.table.len = table.len;
         self.table.generation = table.generation;
+        self.table.document_generation = table.document_generation;
         self.deferred = [false; MAX_MIDI_MAPPINGS];
         self.consumed = [[0; 2]; 16];
         for entry in table.entries() {
@@ -314,6 +320,11 @@ impl MidiControlMap {
     #[must_use]
     pub fn generation(&self) -> u32 {
         self.table.generation
+    }
+
+    #[must_use]
+    pub fn document_generation(&self) -> u64 {
+        self.table.document_generation
     }
 
     #[must_use]

@@ -279,6 +279,7 @@ impl DawApp {
     pub(crate) fn sync_midi_mappings(&mut self) {
         let generation = next_table_generation();
         let mut table = MidiControlTable::new(generation);
+        table.document_generation = self.doc.generation;
         self.midi_learn.param_names.clear();
         for mapping in self.project.midi_mappings.clone() {
             let target = self.compile_midi_target(&mapping.target);
@@ -352,9 +353,15 @@ impl DawApp {
     /// A send the engine may set directly: it exists, so raising it cannot
     /// close a routing loop. Creating one goes through the project's checks.
     fn send_ready(&self, track_id: u64, return_id: u64) -> bool {
-        self.project
-            .track(track_id)
-            .is_some_and(|track| track.sends.iter().any(|send| send.return_id == return_id))
+        // A silent pre-fader send can remain in the project after the
+        // destination has been routed back to its source. Raising it creates
+        // a new audible edge: defer to the project's routing check first.
+        self.project.track(track_id).is_some_and(|track| {
+            track
+                .sends
+                .iter()
+                .any(|send| send.return_id == return_id && send.level > 0.0)
+        })
     }
 
     /// Range and name of a plug-in parameter: from its automation lane when
@@ -581,6 +588,7 @@ impl DawApp {
             // Learning happens in the UI's copy, from the same events.
             let MidiControlFeedback::Applied {
                 generation,
+                document_generation,
                 target,
                 value,
                 rising,
@@ -589,6 +597,10 @@ impl DawApp {
             else {
                 continue;
             };
+            // A report already applied to the engine still belongs to the old song.
+            if document_generation != self.doc.generation {
+                continue;
+            }
             match result {
                 Some(result) => self.mirror_midi_result(&target, value, result, ui_time),
                 None if generation == self.midi_learn.local.generation() => {
@@ -1405,6 +1417,81 @@ mod tests {
         assert_eq!(app.edits.undo_len(), steps + 1, "one sweep, one undo step");
         let undone = app.edits.undo_project(&app.project).unwrap();
         assert!((undone.track(track).unwrap().volume - original).abs() < 1e-6);
+    }
+
+    #[test]
+    fn queued_controller_feedback_cannot_edit_a_replacement_song() {
+        let mut app = DawApp::new();
+        let mut rig = Rig::new(&mut app);
+        map_cc(&mut app, 7, MidiLearnTarget::MasterVolume);
+        app.sync_midi_control();
+        rig.render();
+        let old_generation = app.doc.generation;
+        // The hardware turn has already moved the old song's master,
+        // but its report has not yet been drained by the UI.
+        let _ = rig.turn(7, &[0]);
+        app.request_project_action(crate::project_files::ProjectAction::New, 0.0);
+        assert_ne!(app.doc.generation, old_generation);
+        let new_master = app.project.master_volume;
+        assert!(new_master > 0.0);
+        app.drain_midi_control_feedback(0.1);
+        assert_eq!(app.project.master_volume, new_master);
+        assert!(app.midi_learn.gesture_last.is_none());
+    }
+
+    #[test]
+    fn a_new_mapping_table_in_the_same_song_preserves_an_already_applied_turn() {
+        let mut app = DawApp::new();
+        let mut rig = Rig::new(&mut app);
+        map_cc(&mut app, 7, MidiLearnTarget::MasterVolume);
+        app.sync_midi_control();
+        rig.render();
+        let _ = rig.turn(7, &[0]);
+        app.sync_midi_mappings();
+        rig.render();
+        app.drain_midi_control_feedback(0.1);
+        assert_eq!(app.project.master_volume, 0.0);
+    }
+
+    #[test]
+    fn a_silent_pre_fader_send_cannot_reopen_a_feedback_route_on_the_audio_thread() {
+        let mut app = DawApp::new();
+        let group = app.project.add_group_track("Bus").unwrap();
+        let ret = app.project.add_return_track("Return").unwrap();
+        assert!(app.project.set_send_level(group, ret, 0.5));
+        assert!(app.project.set_send_pre_fader(group, ret, true));
+        assert!(app.project.set_send_level(group, ret, 0.0));
+        assert!(app.project.set_output_bus(ret, Some(group)));
+        let mut rig = Rig::new(&mut app);
+        app.sync_project_to_engine(false, None);
+        map_cc(
+            &mut app,
+            20,
+            MidiLearnTarget::TrackSend {
+                track_id: group,
+                return_id: ret,
+            },
+        );
+        app.sync_midi_control();
+        rig.render();
+        let _ = rig.turn(20, &[127]);
+        let report = app
+            .audio
+            .engine
+            .as_mut()
+            .unwrap()
+            .midi_control_rx
+            .pop()
+            .unwrap();
+        assert!(
+            matches!(report, MidiControlFeedback::Applied { result: None, .. }),
+            "an inaudible send that would feed back must be left to the project's route check: {report:?}"
+        );
+        // The next turn follows the full UI fallback path and still cannot open the loop.
+        let mut events = rig.turn(20, &[126]);
+        app.process_recording_batch(&mut events, 0.2);
+        app.drain_midi_control_feedback(0.2);
+        assert_eq!(app.project.track(group).unwrap().send_level(ret), 0.0);
     }
 
     #[test]
