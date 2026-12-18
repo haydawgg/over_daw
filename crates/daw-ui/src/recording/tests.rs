@@ -3828,13 +3828,18 @@ fn parked_finalizer_handoff_retains_written_prefix_and_unsent_tail() {
         let result = finalize_take(stopped, &settings, publish).unwrap();
         app.recording.unsaved_takes.push(result.take);
         let saved = dir.path().join("saved.wav");
-        for _ in 0..200 {
-            if app.commit_unsaved_take_to(&saved, false, 0.0) {
-                break;
-            }
+        // The journal writer seals on its own thread. Wait on the clock, as
+        // `wait_for_recording` does: 200 naps of 5 ms (about 1 s) were too
+        // short for a loaded Windows CI runner.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !app.commit_unsaved_take_to(&saved, false, 0.0) {
             assert!(!saved.exists());
             assert_eq!(app.recording.unsaved_takes.len(), 1);
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the parked take's writer never finished"
+            );
+            std::thread::sleep(Duration::from_millis(5));
         }
         assert!(app.recording.unsaved_takes.is_empty());
         let frames = hound::WavReader::open(&saved).unwrap().duration();
