@@ -1,15 +1,15 @@
 use super::*;
-use daw_core::UndoHistory;
+use daw_core::{CommitKind, CommitOutcome, EditLog};
 
 pub(crate) struct TestHost {
     pub project: Project,
-    pub history: UndoHistory,
+    pub edits: EditLog,
     pub discovered: Vec<DiscoveredClapPlugin>,
     pub playing: bool,
     pub playhead_tick: u64,
     pub metronome_enabled: bool,
     pub metronome_gain: f32,
-    pub last_sync: SyncHints,
+    pub last_sync: EditSync,
     pub scan: PluginScanStatus,
     pub scans_started: usize,
 }
@@ -18,13 +18,13 @@ impl Default for TestHost {
     fn default() -> Self {
         Self {
             project: Project::demo_4bar(),
-            history: UndoHistory::default(),
+            edits: EditLog::default(),
             discovered: Vec::new(),
             playing: false,
             playhead_tick: 0,
             metronome_enabled: false,
             metronome_gain: 0.5,
-            last_sync: SyncHints::NONE,
+            last_sync: EditSync::NONE,
             scan: PluginScanStatus::Done,
             scans_started: 0,
         }
@@ -68,8 +68,8 @@ impl LiveHostBackend for TestHost {
                 .to_string(),
             metronome_enabled: self.metronome_enabled,
             metronome_gain: self.metronome_gain,
-            undo_depth: self.history.undo_len(),
-            redo_depth: self.history.redo_labels(&self.project).len(),
+            undo_depth: self.edits.undo_len(),
+            redo_depth: self.edits.redo_len(),
             ..HostRuntimeStatus::default()
         }
     }
@@ -92,7 +92,7 @@ impl LiveHostBackend for TestHost {
         updates: &[(u32, f64)],
     ) -> Result<(), String> {
         self.mutate_project(
-            SyncHints::CLAP,
+            EditSync::CLAP,
             "Co-Producer: set_plugin_params",
             Box::new(move |project, _focus| {
                 let cfg = project_slot_mut(project, track_id, role)
@@ -108,22 +108,25 @@ impl LiveHostBackend for TestHost {
 
     fn mutate_project(
         &mut self,
-        sync: SyncHints,
-        _label: &str,
+        sync: EditSync,
+        label: &str,
         f: ProjectMutation<'_>,
     ) -> Result<Value, String> {
         let before = self.project.clone();
         let mut focus = None;
         match f(&mut self.project, &mut focus) {
             Ok(val) => {
-                self.project.normalize_derived_state();
-                if let Err(err) = self.project.validate_loop_budgets() {
-                    self.project = before;
+                // The same commit the live host uses: one labeled step, no
+                // step for a no-op, and the whole edit rolled back when it
+                // would make the project unsaveable.
+                let outcome = self.edits.commit(
+                    &before,
+                    &mut self.project,
+                    CommitKind::Immediate,
+                    Some(label),
+                );
+                if let CommitOutcome::Rejected(err) = outcome {
                     return Err(err);
-                }
-                // Mirror the live host's commit_edit behavior for no-op edits.
-                if self.project != before {
-                    self.history.record_snapshot(&before);
                 }
                 self.last_sync = sync;
                 Ok(val)
@@ -160,8 +163,8 @@ impl LiveHostBackend for TestHost {
 
     fn undo(&mut self) -> Result<Value, String> {
         let prev = self
-            .history
-            .undo(&self.project)
+            .edits
+            .undo_project(&self.project)
             .ok_or_else(|| "nothing to undo".to_owned())?;
         self.project = prev;
         Ok(json!({ "undone": true }))
@@ -169,8 +172,8 @@ impl LiveHostBackend for TestHost {
 
     fn redo(&mut self) -> Result<Value, String> {
         let next = self
-            .history
-            .redo(&self.project)
+            .edits
+            .redo_project(&self.project)
             .ok_or_else(|| "nothing to redo".to_owned())?;
         self.project = next;
         Ok(json!({ "redone": true }))
@@ -220,19 +223,19 @@ fn drum_replacement_requires_opt_in_and_undo_restores_manual_midi() {
             ..Default::default()
         });
         let before = host.project.clone();
-        let depth = host.history.undo_len();
+        let depth = host.edits.undo_len();
         let mut args = json!({"track":track, "clip_id":id, "lanes":{"snare":"....x"}});
         let err = call_tool(&mut host, "upsert_drum_pattern", &args).unwrap_err();
         assert!(err.contains("replace_modified_midi"));
         assert_eq!(host.project, before);
-        assert_eq!(host.history.undo_len(), depth);
+        assert_eq!(host.edits.undo_len(), depth);
         args["replace_modified_midi"] = json!(true);
         call_tool(&mut host, "upsert_drum_pattern", &args).unwrap();
         let replaced = host.project.clip(track, id).unwrap();
         assert!(replaced.pattern_in_sync());
         assert!(replaced.notes.iter().any(|n| n.pitch == 38));
         assert!(!replaced.notes.iter().any(|n| n.pitch == 72));
-        assert_eq!(host.history.undo_len(), depth + 1);
+        assert_eq!(host.edits.undo_len(), depth + 1);
         host.undo().unwrap();
         assert_eq!(host.project, before);
     }
@@ -318,7 +321,7 @@ fn drum_timing_is_reported_edited_and_kept_when_lanes_are_rewritten() {
 
     // Out-of-range or misplaced timing changes nothing.
     let before = host.project.clone();
-    let depth = host.history.undo_len();
+    let depth = host.edits.undo_len();
     for (args, expect) in [
         (
             json!({"lanes":{"kick":[{"step":0, "nudge":-1}]}}),
@@ -341,7 +344,7 @@ fn drum_timing_is_reported_edited_and_kept_when_lanes_are_rewritten() {
         let err = call_tool(&mut host, "upsert_drum_pattern", &args).unwrap_err();
         assert!(err.contains(expect), "{err}");
         assert_eq!(host.project, before);
-        assert_eq!(host.history.undo_len(), depth);
+        assert_eq!(host.edits.undo_len(), depth);
     }
 
     // reset_timing puts the rewritten lane back on the grid only.
@@ -368,7 +371,7 @@ fn identical_drum_retry_is_a_no_op_but_allows_loop_edits() {
         first
     );
     assert_eq!(host.project, before);
-    assert_eq!(host.history.undo_len(), 1);
+    assert_eq!(host.edits.undo_len(), 1);
     args["looped"] = json!(true);
     args["clip_length"] = json!("2 bars");
     let updated = call_tool(&mut host, "upsert_drum_pattern", &args).unwrap();
@@ -392,7 +395,7 @@ fn clear_requires_an_owned_clip_and_rolls_back_the_whole_batch() {
     )
     .unwrap();
     let before = host.project.clone();
-    let depth = host.history.undo_len();
+    let depth = host.edits.undo_len();
     for id in [9999, clip] {
         let err = call_tool(
             &mut host,
@@ -405,7 +408,7 @@ fn clear_requires_an_owned_clip_and_rolls_back_the_whole_batch() {
         .unwrap_err();
         assert!(err.contains(&format!("clip {id} not found")), "{err}");
         assert_eq!(host.project, before);
-        assert_eq!(host.history.undo_len(), depth);
+        assert_eq!(host.edits.undo_len(), depth);
     }
 }
 
@@ -414,8 +417,8 @@ fn invalid_partial_loop_edit_never_syncs_or_records_history() {
     let mut host = TestHost::default();
     call_tool(&mut host, "set_tempo_meter_loop", &json!({"loop_bars":4})).unwrap();
     let before = host.project.clone();
-    let depth = host.history.undo_len();
-    host.last_sync = SyncHints::NONE;
+    let depth = host.edits.undo_len();
+    host.last_sync = EditSync::NONE;
     for start in ["5.1.1", "6.1.1"] {
         let err = call_tool(
             &mut host,
@@ -425,8 +428,8 @@ fn invalid_partial_loop_edit_never_syncs_or_records_history() {
         .unwrap_err();
         assert!(err.contains("loop_end"));
         assert_eq!(host.project, before);
-        assert_eq!(host.history.undo_len(), depth);
-        assert_eq!(host.last_sync, SyncHints::NONE);
+        assert_eq!(host.edits.undo_len(), depth);
+        assert_eq!(host.last_sync, EditSync::NONE);
     }
 }
 
@@ -441,8 +444,8 @@ fn release_regression_loop_speed_refusal_rolls_back_coproducer_batch() {
     let b = host.project.add_note(t, c, 36, 96, 1_920, 120).unwrap();
     host.project.add_note(t, c, 38, 96, 960, 120).unwrap();
     let before = host.project.clone();
-    let depth = host.history.undo_len();
-    host.last_sync = SyncHints::NONE;
+    let depth = host.edits.undo_len();
+    host.last_sync = EditSync::NONE;
     let err = call_tool(
             &mut host,
             "batch",
@@ -453,8 +456,8 @@ fn release_regression_loop_speed_refusal_rolls_back_coproducer_batch() {
         ).unwrap_err();
     assert!(err.contains("loop cycle"), "{err}");
     assert_eq!(host.project, before);
-    assert_eq!(host.history.undo_len(), depth);
-    assert_eq!(host.last_sync, SyncHints::NONE);
+    assert_eq!(host.edits.undo_len(), depth);
+    assert_eq!(host.last_sync, EditSync::NONE);
 }
 
 #[test]
@@ -609,7 +612,7 @@ fn batch_builds_beat_as_single_undo_step() {
     assert_eq!(res["count"], 7);
     assert_eq!(host.project.transport.bpm, 92.0);
     assert_eq!(host.project.tracks.len(), initial_tracks + 2);
-    assert_eq!(host.history.undo_len(), 1);
+    assert_eq!(host.edits.undo_len(), 1);
 
     let kit = host
         .project
@@ -907,5 +910,21 @@ fn plugin_params_filter_and_page_and_set_echoes_only_what_changed() {
     assert!(
         (echoed[0]["value"].as_f64().unwrap() - applied).abs() < 1e-3,
         "{set}"
+    );
+}
+
+#[test]
+fn tool_edits_carry_their_label_into_history() {
+    let mut host = TestHost::default();
+    call_tool(&mut host, "set_tempo_meter_loop", &json!({ "bpm": 132.0 })).unwrap();
+    assert_eq!(
+        host.edits.undo_labels(&host.project),
+        vec!["Co-Producer: set_tempo_meter_loop".to_owned()]
+    );
+    assert_eq!(host.last_sync, EditSync::TEMPO | EditSync::TRACKS);
+    host.undo().unwrap();
+    assert_eq!(
+        host.edits.redo_labels(&host.project),
+        vec!["Co-Producer: set_tempo_meter_loop".to_owned()]
     );
 }

@@ -90,7 +90,7 @@ use std::time::Duration;
 
 use daw_core::{
     ClapPluginConfig, Command, Garbage, Project, SharedTelemetry, TelemetrySnapshot, Track,
-    UndoHistory, monotonic_ns,
+    monotonic_ns,
 };
 use daw_engine::{
     AudioBufferCache, AudioHost, EngineChannels, HostId,
@@ -110,7 +110,6 @@ use timeline::TimelineView;
 use transport::{TransportBar, TransportRecordUi};
 
 use commands::CommandId;
-use history::{commit_frame_undo, projects_differ_ignoring_runtime};
 use modal_focus::{EditorFocus, FocusManager};
 use track_actions::{append_track, click_mute, click_solo};
 use track_colors::{clip_accent_color, color_swatches, track_accent_color};
@@ -324,9 +323,10 @@ struct DawApp {
     capture: Option<capture::Capture>,
     coproducer: coproducer::CoProducerState,
 
-    /// Undo history and the per-frame edit transaction.
-    undo: app_state::UndoState,
-    /// The open project file, its dirty state and recent files.
+    /// Undo history, the per-frame edit transaction and the unsaved flag:
+    /// the shared edit log every edit goes through (`edit.rs`).
+    edits: daw_core::EditLog,
+    /// The open project file and recent files.
     doc: app_state::Document,
     /// Window layout, panel visibility and persisted preferences.
     layout: app_state::Layout,
@@ -345,7 +345,7 @@ impl Drop for DawApp {
     fn drop(&mut self) {
         // Always stop the audio stream and release StartedPluginAudioProcessor handles
         // before dropping UI-owned PluginInstance handles.
-        if !self.doc.dirty {
+        if !self.edits.is_dirty() {
             self.clear_recovery();
         }
         // Stop the import worker (and any yt-dlp/ffmpeg child) before the
@@ -490,12 +490,14 @@ impl DawApp {
             capture: None,
             coproducer: coproducer::CoProducerState::from_settings(&settings),
 
-            undo: app_state::UndoState::default(),
+            edits: {
+                let mut edits = daw_core::EditLog::default();
+                edits.reset(&saved_project, false);
+                edits
+            },
             doc: app_state::Document {
                 path: None,
                 generation: 0,
-                saved: Some(saved_project),
-                dirty: false,
                 title_draft: None,
                 recent: settings.recent_projects.clone(),
             },
@@ -559,20 +561,6 @@ impl DawApp {
         self.project
             .track_mut(id)
             .filter(|track| !track.is_frozen())
-    }
-
-    /// End-of-frame check for widget edits made in place (timeline pencil,
-    /// paste, drag-duplicate, piano-roll draws): re-derive plug-in refs, and
-    /// roll the whole frame back (engine resync included) when it would make
-    /// the project unsaveable.
-    pub(crate) fn guard_frame_edits(&mut self, before: &Project) {
-        // Widget edits (device chain, mixer inserts) may have changed a
-        // chain or created references this frame.
-        self.project.normalize_derived_state();
-        self.undo.last_edit_rejected = false;
-        if projects_differ_ignoring_runtime(before, &self.project) {
-            self.reject_over_budget_edit(before);
-        }
     }
 
     fn sync_selection_bounds(&mut self) {
@@ -718,7 +706,7 @@ impl eframe::App for DawApp {
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
             .unwrap_or("Untitled");
-        let dirty_suffix = if self.doc.dirty { " *" } else { "" };
+        let dirty_suffix = if self.edits.is_dirty() { " *" } else { "" };
         let desired_title = format!("OverDAW — {file_label}{dirty_suffix}");
         if desired_title != self.layout.window_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(desired_title.clone()));
@@ -786,7 +774,7 @@ impl eframe::App for DawApp {
         // sessions. Edits only come from input, so skip the copy on hover-only frames
         // (idle, playback) and while an already-started drag is just moving.
         let may_edit = self.palette.edit.is_some()
-            || frame_may_edit(&ctx, self.undo.gesture_in_progress)
+            || frame_may_edit(&ctx, self.edits.dragging())
             || self.timeline.is_renaming()
             || self.mixer.is_renaming()
             || self.doc.title_draft.is_some();
@@ -796,7 +784,8 @@ impl eframe::App for DawApp {
             // edit's Undo can never revert a parameter edit (P1-9).
             self.snapshot_clap_states_into_project();
         }
-        self.undo.frame_before = may_edit.then(|| self.project.clone());
+        self.edits
+            .begin_frame(may_edit.then(|| self.project.clone()));
 
         let mut edits = FrameEdits::default();
         let total_display_bars = project_total_bars(&self.project);
@@ -811,7 +800,7 @@ impl eframe::App for DawApp {
                 &mut edits.discrete,
             );
         }
-        let frame_snapshot = self.undo.frame_before.clone();
+        let frame_snapshot = self.edits.frame_before().cloned();
         self.drain_auto_write_requests(ui_time, frame_snapshot.as_ref());
         self.capture_new_dialogs(&ctx);
         edits.discrete |= self.draw_sample_browser(ui, ui_time);
@@ -1128,7 +1117,7 @@ mod tests {
     fn midi_mapping_edits_count_as_project_changes() {
         let a = Project::demo_4bar();
         let mut b = a.clone();
-        assert!(!projects_differ_ignoring_runtime(&a, &b));
+        assert!(!daw_core::unsaved_change(&a, &b));
         b.midi_mappings.push(daw_core::MidiMapping {
             source: daw_core::MidiControlSource {
                 channel: 0,
@@ -1140,46 +1129,31 @@ mod tests {
             invert: false,
         });
         assert!(
-            projects_differ_ignoring_runtime(&a, &b),
+            daw_core::unsaved_change(&a, &b),
             "a learned MIDI mapping is project state, not runtime state"
         );
     }
 
     #[test]
     fn end_gesture_with_release_frame_edit_records_single_undo_step() {
-        let mut history = UndoHistory::default();
+        let mut edits = daw_core::EditLog::default();
         let mut project = Project::demo_4bar();
-        let mut gesture_in_progress = false;
 
-        // Drag start/move frames hold gesture active.
-        let start = project.clone();
+        // Drag start/move frames hold the drag.
+        edits.begin_frame(Some(project.clone()));
         project.tracks[0].volume = 0.5;
-        commit_frame_undo(
-            &mut history,
-            &mut gesture_in_progress,
-            &project,
-            Some(&start),
-            true,
-            false,
-        );
-        assert!(gesture_in_progress);
-        assert_eq!(history.undo_len(), 0);
+        edits.commit_frame(&mut project, true, false);
+        assert!(edits.dragging());
+        assert_eq!(edits.undo_len(), 0);
 
         // Release frame mutates final value AND emits discrete_edited=true fallback.
-        let before_release = project.clone();
+        edits.begin_frame(Some(project.clone()));
         project.tracks[0].volume = 0.25;
-        let dirty = commit_frame_undo(
-            &mut history,
-            &mut gesture_in_progress,
-            &project,
-            Some(&before_release),
-            false,
-            true,
-        );
-        assert!(dirty);
-        assert!(!gesture_in_progress);
-        assert_eq!(history.undo_len(), 1);
-        let undone = history.undo(&project).unwrap();
+        let frame = edits.commit_frame(&mut project, false, true);
+        assert!(frame.dirty_may_have_changed);
+        assert!(!edits.dragging());
+        assert_eq!(edits.undo_len(), 1);
+        let undone = edits.undo_project(&project).unwrap();
         assert_eq!(undone.tracks[0].volume, 0.8);
     }
 }

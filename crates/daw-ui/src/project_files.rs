@@ -978,8 +978,8 @@ impl DawApp {
         }
         // An active or parked recording take blocks project replacement
         // even on a clean project — recording sets neither dirty nor gesture.
-        if self.doc.dirty
-            || self.undo.gesture_in_progress
+        if self.edits.is_dirty()
+            || self.edits.dragging()
             || self.recording.session.is_some()
             || self.recording.is_finalizing()
             || !self.recording.unsaved_takes.is_empty()
@@ -1061,8 +1061,7 @@ impl DawApp {
                         // The file needed automatic repairs: keep the
                         // original untouched until the user saves, and say
                         // why the project is dirty.
-                        self.doc.saved = None;
-                        self.doc.dirty = true;
+                        self.edits.forget_saved();
                         self.set_status(repair_warning_message(&repair_notes), true, ui_time);
                     }
                 }
@@ -1086,15 +1085,13 @@ impl DawApp {
         // Learn targets, held CC edges and active plug-in gestures all
         // belong to the previous document, even when track IDs are reused.
         self.midi_learn = Default::default();
-        self.undo.param_gesture = None;
+        self.edits.abandon_param_gesture();
         self.reset_live_views();
         self.doc.generation = self.doc.generation.wrapping_add(1);
         self.files.media_scan = None;
         self.clear_recovery();
         self.release_all_live_inputs();
         self.retro.clear(); // Track IDs and played positions belong to the old song.
-        self.undo.history.clear();
-        self.undo.gesture_in_progress = false;
         self.doc.title_draft = None;
         self.project = project;
         crate::recording::normalize_armed_tracks(&mut self.project);
@@ -1105,8 +1102,7 @@ impl DawApp {
         self.mixer = Default::default();
         self.submix_prompt = None;
         self.doc.path = path;
-        self.doc.saved = (!dirty).then(|| self.project.clone());
-        self.doc.dirty = dirty;
+        self.edits.reset(&self.project, dirty);
         self.clear_reference();
         self.audio_cache = AudioBufferCache::default();
         self.stop_sample_preview();
@@ -1119,6 +1115,7 @@ impl DawApp {
         // Transient gesture state belonging to the old project must not
         // leak into the new one (stale `before` snapshots / write targets).
         self.auto_write.discard();
+        self.edits.discard_batch();
         self.clip_process = None;
         // The old import belongs to the replaced project: cancel it and clear
         // its panel so it cannot block or attach to the new project.
@@ -1339,10 +1336,9 @@ impl DawApp {
         // Saving mid-drag is an undo boundary. Clearing only the UI flag
         // leaves the pre-drag snapshot behind for the next gesture. Commit
         // it now so even a failed write leaves the change dirty and undoable.
-        if self.undo.gesture_in_progress {
-            self.undo.history.end_gesture(&self.project);
-            self.undo.gesture_in_progress = false;
-            self.undo.rebase_frame(&self.project);
+        if self.edits.dragging() {
+            self.edits.end_drag(&self.project);
+            self.edits.rebase_frame(&self.project);
             self.update_dirty_state();
         }
         let snapshot = self.project.clone();
@@ -1434,9 +1430,8 @@ impl DawApp {
                 let origin_changed = self.doc.path.as_ref() != Some(&path);
                 self.doc.path = Some(path.clone());
                 // Edits made while the file was being written stay dirty.
-                self.doc.dirty = crate::projects_differ_ignoring_runtime(&snapshot, &self.project);
-                self.doc.saved = Some(snapshot);
-                if !self.doc.dirty {
+                self.edits.mark_saved(snapshot, &self.project);
+                if !self.edits.is_dirty() {
                     self.clear_recovery();
                 } else if origin_changed && let Some(recovery) = &mut self.files.recovery {
                     // A snapshot taken during Save As can already contain
@@ -1446,7 +1441,7 @@ impl DawApp {
                     recovery.next_save = ui_time;
                 }
                 self.set_status(format!("Saved {}", path.display()), false, ui_time);
-                if before_action && self.doc.dirty && self.files.pending_action.is_some() {
+                if before_action && self.edits.is_dirty() && self.files.pending_action.is_some() {
                     self.files.action_error =
                         Some("The project changed during saving. Save the new edits first.".into());
                     return false;
@@ -1580,7 +1575,7 @@ impl DawApp {
             );
         }
         self.finish_save(project_path, true, false, ui_time);
-        if missing.is_empty() && !self.doc.dirty {
+        if missing.is_empty() && !self.edits.is_dirty() {
             self.set_status(
                 format!("Collected {} media file(s) into Media/", mapping.len()),
                 false,
@@ -1596,8 +1591,8 @@ impl DawApp {
         self.poll_pending_save(close_requested, ui_time);
         if close_requested
             && !self.files.closing
-            && (self.doc.dirty
-                || self.undo.gesture_in_progress
+            && (self.edits.is_dirty()
+                || self.edits.dragging()
                 || self.files.export.is_running()
                 || self.audio_to_midi.is_running()
                 || self.files.pending_action.is_some()
@@ -1700,7 +1695,7 @@ impl DawApp {
             Some(r) if r.previous.is_some() => "Review pending",
             Some(r) if r.writer.is_some() => "Writing",
             Some(r) if r.last_written.is_some() => "Snapshot written",
-            Some(_) if self.doc.dirty => "Pending",
+            Some(_) if self.edits.is_dirty() => "Pending",
             Some(_) => "Idle",
         }
     }
@@ -1753,7 +1748,7 @@ impl DawApp {
         if recovery.previous.is_some() || (!wait && ui_time < recovery.next_save) {
             return wait && self.recovery_snapshot_matches_current();
         }
-        if !self.doc.dirty {
+        if !self.edits.is_dirty() {
             return wait && self.recovery_snapshot_matches_current();
         }
         recovery.next_save = ui_time + 10.0;
@@ -1813,7 +1808,7 @@ impl DawApp {
         recovery
             .last_written
             .as_ref()
-            .is_some_and(|last| !crate::projects_differ_ignoring_runtime(last, &self.project))
+            .is_some_and(|last| !daw_core::unsaved_change(last, &self.project))
             && recovery.path.is_file()
     }
 
@@ -2096,6 +2091,7 @@ impl DawApp {
                     self.finish_recording(ui_time, false);
                 }
                 self.auto_write.discard();
+                self.edits.discard_batch();
                 if let Some(action) = self.files.pending_action.take() {
                     self.apply_project_action(action, ui_time);
                 }
@@ -2107,6 +2103,7 @@ impl DawApp {
                     self.finish_recording(ui_time, false);
                 }
                 self.auto_write.discard();
+                self.edits.discard_batch();
                 if let Some(action) = self.files.pending_action.take() {
                     self.apply_project_action(action, ui_time);
                 }
@@ -2122,8 +2119,8 @@ impl DawApp {
                 // Keep the pending action: with unsaved project edits the modal
                 // redraws next frame with the normal Save prompt; without any
                 // (and no active recording), the action can proceed right away.
-                if !self.doc.dirty
-                    && !self.undo.gesture_in_progress
+                if !self.edits.is_dirty()
+                    && !self.edits.dragging()
                     && self.recording.session.is_none()
                     && !self.auto_write.writing()
                     && let Some(action) = self.files.pending_action.take()
@@ -4032,7 +4029,7 @@ mod tests {
             (FilePicker::OpenProject, false),
         ] {
             let mut app = DawApp::new();
-            app.doc.dirty = true;
+            app.edits.mark_unsaved();
             app.files.active_picker = Some(ActivePicker {
                 request,
                 future: Box::pin(std::future::ready(None)),
@@ -4041,7 +4038,7 @@ mod tests {
             app.run_file_picker(&egui::Context::default(), &frame, 0.0);
             assert!(!app.files.modal_open());
             assert_eq!(app.start_screen_visible(), from_start);
-            assert!(app.doc.dirty);
+            assert!(app.edits.is_dirty());
         }
     }
 
@@ -4907,15 +4904,15 @@ mod tests {
         assert_eq!(Project::load_from_file(&path).unwrap().name, "Unsaved song");
         assert_eq!(app.project.name, "Untitled");
         assert!(app.files.pending_action.is_none());
-        assert!(!app.doc.dirty);
+        assert!(!app.edits.is_dirty());
         std::fs::remove_file(path).unwrap();
     }
 
     fn drag_master(app: &mut DawApp, volume: f32) {
-        app.undo.frame_before = Some(app.project.clone());
+        app.edits.begin_frame(Some(app.project.clone()));
         app.project.master_volume = volume;
         app.commit_frame_edits(true, false);
-        assert!(app.undo.gesture_in_progress);
+        assert!(app.edits.dragging());
     }
 
     fn check_save_during_drag(save_as: bool) {
@@ -4934,7 +4931,7 @@ mod tests {
         assert!(app.poll_pending_save(true, 0.1));
         assert_eq!(Project::load_from_file(&path).unwrap().master_volume, 0.3);
         app.commit_frame_edits(false, false); // Release the saved drag.
-        assert!(!app.doc.dirty);
+        assert!(!app.edits.is_dirty());
 
         app.edit(crate::edit::Sync::NONE, |app| {
             app.project.name = "Mix".into()
@@ -4947,17 +4944,17 @@ mod tests {
             "Undo should only revert the last drag"
         );
         assert_eq!(app.project.master_volume, 0.3);
-        assert!(app.doc.dirty);
+        assert!(app.edits.is_dirty());
         app.perform_undo(0.3);
         assert!(
-            !app.doc.dirty,
+            !app.edits.is_dirty(),
             "Undoing the rename returns to the saved mix"
         );
         app.perform_undo(0.4);
         assert_eq!(app.project.master_volume, original);
-        assert!(!app.undo.history.can_undo());
+        assert!(!app.edits.can_undo());
         app.perform_redo(0.5);
-        assert!(!app.doc.dirty);
+        assert!(!app.edits.is_dirty());
         app.perform_redo(0.6);
         app.perform_redo(0.7);
         assert_eq!(app.project.name, "Mix");
@@ -4985,10 +4982,10 @@ mod tests {
         app.save_project_as(path.clone(), false, false, 0.0);
         app.commit_frame_edits(false, false);
         assert_eq!(std::fs::read(&path).unwrap(), b"existing");
-        assert!(app.doc.dirty);
+        assert!(app.edits.is_dirty());
         app.perform_undo(0.1);
         assert_eq!(app.project.master_volume, original);
-        assert!(!app.doc.dirty);
+        assert!(!app.edits.is_dirty());
     }
 
     #[test]
@@ -5003,7 +5000,7 @@ mod tests {
         drag_master(&mut app, original);
         app.save_project_as(dir.path().join("song.overdaw.json"), false, false, 0.1);
         app.commit_frame_edits(false, false);
-        assert!(!app.undo.history.can_undo());
+        assert!(!app.edits.can_undo());
         app.perform_redo(0.2);
         assert_eq!(app.project.name, "Mix");
     }
@@ -5025,10 +5022,16 @@ mod tests {
         assert!(!app.save_in_progress());
         assert_eq!(Project::load_from_file(&path).unwrap().name, "Written");
         assert_eq!(app.doc.path.as_deref(), Some(path.as_path()));
-        assert!(app.doc.dirty, "the edit made during the write is unsaved");
+        assert!(
+            app.edits.is_dirty(),
+            "the edit made during the write is unsaved"
+        );
         app.project.name = "Written".to_owned();
         app.update_dirty_state();
-        assert!(!app.doc.dirty, "the baseline is the project as written");
+        assert!(
+            !app.edits.is_dirty(),
+            "the baseline is the project as written"
+        );
     }
 
     #[test]
@@ -5111,7 +5114,7 @@ mod tests {
         // its completion, so the snapshot still points at the original.
         assert!(app.write_recovery_now(0.2));
         assert!(app.poll_pending_save(true, 0.3));
-        assert!(app.doc.dirty);
+        assert!(app.edits.is_dirty());
         app.poll_recovery(0.4);
         assert!(app.reap_recovery_writer(true, 0.5));
         drop(app);
@@ -5165,7 +5168,7 @@ mod tests {
         assert_eq!(app.doc.path.as_deref(), Some(new.as_path()));
         assert_eq!(Project::load_from_file(&old).unwrap().name, "Original");
         assert_eq!(Project::load_from_file(&new).unwrap().name, "New version");
-        assert!(!app.doc.dirty);
+        assert!(!app.edits.is_dirty());
     }
 
     #[test]
@@ -5188,7 +5191,7 @@ mod tests {
 
         assert_eq!(Project::load_from_file(&old).unwrap().name, "Original");
         assert_eq!(std::fs::read(&new).unwrap(), b"unrelated");
-        assert!(app.doc.dirty);
+        assert!(app.edits.is_dirty());
     }
 
     #[test]
@@ -5208,8 +5211,8 @@ mod tests {
 
         assert!(!app.save_in_progress());
         assert_eq!(app.doc.path.as_deref(), Some(next_path.as_path()));
-        assert_eq!(app.doc.saved.as_ref().unwrap().name, "Other");
-        assert!(!app.doc.dirty);
+        assert_eq!(app.edits.saved().unwrap().name, "Other");
+        assert!(!app.edits.is_dirty());
         assert_eq!(Project::load_from_file(&old_path).unwrap().name, "Original");
 
         app.project.name = "Other, edited".to_owned();
@@ -5236,7 +5239,7 @@ mod tests {
         app.project.name = "Last edit".to_owned();
         app.poll_pending_save(true, 0.2);
 
-        assert!(app.doc.dirty);
+        assert!(app.edits.is_dirty());
         assert!(matches!(app.files.pending_action, Some(ProjectAction::New)));
         assert_eq!(app.project.name, "Last edit");
         assert_eq!(
@@ -5258,7 +5261,7 @@ mod tests {
         // Piano Roll focus swallowing arrangement shortcuts.
         let mut app = DawApp::new();
         app.focus.editor = crate::EditorFocus::PianoRoll;
-        assert!(!app.doc.dirty);
+        assert!(!app.edits.is_dirty());
 
         app.request_project_action(ProjectAction::New, 0.0);
 
@@ -5281,7 +5284,7 @@ mod tests {
             .requests
             .push((track_id, crate::auto_write::AutoLaneKind::Volume, 0.5));
         app.project.name = "Guarded song".to_owned();
-        assert!(!app.doc.dirty);
+        assert!(!app.edits.is_dirty());
 
         // A clean project with a live write session is guarded: New queues
         // instead of silently replacing (which would drop the gesture).
@@ -5339,7 +5342,7 @@ mod tests {
         std::fs::write(&path, &original).unwrap();
 
         let mut app = DawApp::new();
-        assert!(!app.doc.dirty);
+        assert!(!app.edits.is_dirty());
         app.apply_project_action(ProjectAction::Open(path.clone()), 0.0);
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
@@ -5348,7 +5351,10 @@ mod tests {
                 .iter()
                 .any(|msg| msg.contains(&format!("{}-track limit", daw_core::MAX_TRACKS)))
         );
-        assert!(app.doc.dirty, "repaired load must mark the project dirty");
+        assert!(
+            app.edits.is_dirty(),
+            "repaired load must mark the project dirty"
+        );
         assert!(
             app.status_messages_for_test()
                 .iter()

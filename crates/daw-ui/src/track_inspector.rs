@@ -1511,9 +1511,9 @@ impl DawApp {
                 if instrument_swapped {
                     // Resync after the end-of-frame normalization, so the
                     // engine drops the old instrument's lanes/modulators.
-                    self.undo.queue_sync(crate::edit::Sync::TRACKS);
+                    self.edits.queue_sync(crate::edit::Sync::TRACKS);
                 } else if clap_sync_needed {
-                    self.undo.queue_sync(crate::edit::Sync::PLUGINS);
+                    self.edits.queue_sync(crate::edit::Sync::PLUGINS);
                 }
 
                 if inspector_tab == InspectorTab::Fx || inspector_tid.is_none() {

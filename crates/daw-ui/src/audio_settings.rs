@@ -1647,7 +1647,7 @@ mod tests {
         app.audio.setup_complete = false;
         app.layout.show_audio_settings = true;
         let before = app.current_settings();
-        let history = app.undo.history.undo_len();
+        let history = app.edits.undo_len();
         let draw = |app: &mut DawApp, events| {
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -1702,6 +1702,6 @@ mod tests {
         click(&mut app, "Cancel");
         assert!(app.audio.draft.is_none() && !app.layout.show_audio_settings);
         assert_eq!(before, app.current_settings());
-        assert_eq!(history, app.undo.history.undo_len());
+        assert_eq!(history, app.edits.undo_len());
     }
 }

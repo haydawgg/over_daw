@@ -1,78 +1,29 @@
-//! The single funnel for undoable project edits (Architecture plan, Phase 2).
+//! The app's side of the shared edit funnel ([`daw_core::EditLog`]).
 //!
 //! Every mutation of `DawApp::project` has to keep five invariants in step:
 //! fold live plug-in state into the project first, record exactly one undo
 //! step from the pre-edit project, refresh the dirty flag, resync the parts
 //! of the engine the edit touched, and leave the per-frame widget-undo
 //! snapshot consistent so a later edit in the same frame is neither lost nor
-//! recorded twice. [`DawApp::edit`] does all of it; call sites only say what
-//! changed ([`Sync`]) and perform the mutation.
+//! recorded twice. The edit log decides the steps; [`DawApp::edit`] adds
+//! what only the app can do (plug-in state, engine resyncs, status, the
+//! selection after a rolled-back edit). Call sites only say what changed
+//! ([`Sync`]) and perform the mutation.
 //!
 //! Widget edits that mutate the project in place during drawing (timeline,
-//! piano roll, mixer faders) still use the frame transaction: `frame_before`
-//! is captured at the start of a frame that may edit and committed at its
-//! end. An explicit edit mid-frame *rebases* that snapshot onto its own
-//! result ([`UndoState::rebase_frame`](crate::app_state::UndoState::rebase_frame)) instead of suppressing the frame
-//! commit, which used to swallow any second edit made in the same frame.
+//! piano roll, mixer faders) still use the frame transaction: the frame's
+//! pre-edit project is captured at the start of a frame that may edit and
+//! committed at its end. An explicit edit mid-frame *rebases* that snapshot
+//! onto its own result instead of suppressing the frame commit, which used
+//! to swallow any second edit made in the same frame.
 
-use daw_core::Project;
+use daw_core::{BatchEnd, CommitKind, CommitOutcome, GestureKey, Project};
 
 use crate::DawApp;
 
-/// Engine state an edit invalidated. Combine with `|`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Sync(u8);
-
-impl Sync {
-    /// Nothing beyond what the edit sent itself.
-    pub(crate) const NONE: Self = Self(0);
-    /// Notes, controllers and automation (recompile and swap the sequence).
-    pub(crate) const SEQUENCE: Self = Self(1);
-    /// Audio clip schedule.
-    pub(crate) const AUDIO: Self = Self(1 << 1);
-    /// Tempo map.
-    pub(crate) const TEMPO: Self = Self(1 << 2);
-    /// Mounted CLAP plug-ins (insert/remove/reorder/state).
-    pub(crate) const CLAP: Self = Self(1 << 3);
-    /// Every track's mixer/routing/modulator state (full engine resync).
-    pub(crate) const TRACKS: Self = Self(1 << 4);
-    /// Modulator targets and learned-CC ownership (after plug-in refs change).
-    pub(crate) const MODULATION: Self = Self(1 << 5);
-    /// Plug-ins plus the sequence that addresses their parameters, and the
-    /// modulator/CC state that references their slot/UIDs.
-    pub(crate) const PLUGINS: Self = Self(Self::CLAP.0 | Self::SEQUENCE.0 | Self::MODULATION.0);
-
-    pub(crate) const fn contains(self, other: Self) -> bool {
-        self.0 & other.0 == other.0 && other.0 != 0
-    }
-
-    pub(crate) const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-}
-
-impl std::ops::BitOr for Sync {
-    type Output = Self;
-
-    fn bitor(self, rhs: Self) -> Self {
-        Self(self.0 | rhs.0)
-    }
-}
-
-impl std::ops::BitOrAssign for Sync {
-    fn bitor_assign(&mut self, rhs: Self) {
-        self.0 |= rhs.0;
-    }
-}
-
-/// Recording commits and multi-frame automation sessions have different
-/// undo boundaries from a normal, immediate editor command.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CommitSource {
-    Immediate,
-    RecordedTake,
-    Session,
-}
+/// Engine state an edit invalidated. Combine with `|`. The same flags the
+/// co-producer's tools report.
+pub(crate) type Sync = daw_core::EditSync;
 
 impl DawApp {
     /// Performs one undoable edit: snapshots dirty plug-in state, runs `f`,
@@ -88,7 +39,7 @@ impl DawApp {
         );
         let result = f(self);
         self.commit_edit(&before, sync);
-        if self.undo.last_edit_rejected {
+        if self.edits.last_edit_rejected() {
             // The edit may have selected entities it created; go back to
             // what the user had selected before it.
             (
@@ -109,7 +60,21 @@ impl DawApp {
     /// whether the project changed. Callers capture `before` after
     /// `snapshot_clap_states_into_project`, as [`Self::edit`] does.
     pub(crate) fn commit_edit(&mut self, before: &Project, sync: Sync) -> bool {
-        self.commit_edit_inner(before, sync, CommitSource::Immediate)
+        self.commit_labeled_edit(before, sync, None)
+    }
+
+    /// [`Self::commit_edit`] with a name for the step, shown in Edit >
+    /// History and in the Undo/Redo status.
+    pub(crate) fn commit_labeled_edit(
+        &mut self,
+        before: &Project,
+        sync: Sync,
+        label: Option<&str>,
+    ) -> bool {
+        let outcome = self
+            .edits
+            .commit(before, &mut self.project, CommitKind::Immediate, label);
+        self.finish_commit(outcome, sync)
     }
 
     /// Commits a recorded take. Recording is never rolled back (the take's
@@ -128,19 +93,48 @@ impl DawApp {
                 self.last_ui_time,
             );
         }
-        self.commit_edit_inner(before, sync, CommitSource::RecordedTake)
+        let outcome = self
+            .edits
+            .commit(before, &mut self.project, CommitKind::RecordedTake, None);
+        self.finish_commit(outcome, sync)
     }
 
-    /// Rolls back an edit that would make the project unsaveable (past the
-    /// compiled-event or scheduled-audio budgets the loader enforces). The
-    /// whole edit is undone, never a part of it, and the user is told why.
-    /// Returns whether the edit was rejected.
-    pub(crate) fn reject_over_budget_edit(&mut self, before: &Project) -> bool {
-        let Err(err) = self.project.edit_budget_error(before) else {
-            return false;
-        };
-        self.project = before.clone();
-        self.undo.last_edit_rejected = true;
+    /// Ends the open automation-write batch (its last lane finished):
+    /// the whole write becomes one undo step.
+    pub(crate) fn commit_write_batch(&mut self, sync: Sync) {
+        match self.edits.end_batch(&mut self.project) {
+            BatchEnd::Committed(outcome) => {
+                self.finish_commit(outcome, sync);
+            }
+            BatchEnd::NotOpen | BatchEnd::Unchanged => self.apply_sync(sync),
+        }
+    }
+
+    /// The app's part of a commit: dirty flag, engine resync, and the
+    /// status and full resync after a rolled-back edit.
+    fn finish_commit(&mut self, outcome: CommitOutcome, sync: Sync) -> bool {
+        match outcome {
+            // Engine-only changes (e.g. a send already pushed) still resync.
+            CommitOutcome::Unchanged => {
+                self.apply_sync(sync);
+                false
+            }
+            CommitOutcome::Rejected(err) => {
+                self.after_rejected_edit(&err);
+                false
+            }
+            CommitOutcome::Recorded => {
+                self.update_dirty_state();
+                self.apply_sync(sync);
+                true
+            }
+        }
+    }
+
+    /// The edit log rolled an edit back because it would make the project
+    /// unsaveable (past the compiled-event or scheduled-audio budgets the
+    /// loader enforces): resync the engine and tell the user why.
+    pub(crate) fn after_rejected_edit(&mut self, err: &str) {
         // Parts of the edit may already have reached the engine (helpers
         // such as track duplication publish immediately): a full resync
         // removes rejected tracks, unmounts their plug-ins, and rebuilds
@@ -153,131 +147,26 @@ impl DawApp {
             true,
             self.last_ui_time,
         );
-        true
-    }
-
-    /// Commits a multi-frame session whose `before` predates this frame (live
-    /// automation writes). The frame's widget snapshot is not flushed: it
-    /// already contains the session's intermediate points, and recording it
-    /// before `before` would put the undo stack out of order.
-    pub(crate) fn commit_session_edit(&mut self, before: &Project, sync: Sync) -> bool {
-        self.commit_edit_inner(before, sync, CommitSource::Session)
-    }
-
-    fn commit_edit_inner(&mut self, before: &Project, sync: Sync, source: CommitSource) -> bool {
-        self.undo.last_edit_rejected = false;
-        // Chain edits only mutate chains: references re-derive their slots
-        // from stable plug-in uids here (and drop when their plug-in left).
-        self.project.normalize_derived_state();
-        if before.device_comparisons == self.project.device_comparisons
-            && !crate::projects_differ_ignoring_runtime(before, &self.project)
-        {
-            // Engine-only changes (e.g. a send already pushed) still resync.
-            self.apply_sync(sync);
-            return false;
-        }
-        if source != CommitSource::RecordedTake && self.reject_over_budget_edit(before) {
-            return false;
-        }
-        // A take can finish between two frames of the same fader drag.
-        // Split the drag at this real edit: undo walks back the movement
-        // after landing, the take, then the movement before landing.
-        let split_gesture = source == CommitSource::RecordedTake && self.undo.gesture_in_progress;
-        if split_gesture {
-            if self.auto_write.writing() {
-                // The active automation batch owns the pre-drag snapshot.
-                // checkpoint_auto_write below records it exactly once.
-                self.undo.history.cancel_gesture();
-            } else {
-                self.undo.history.end_gesture(before);
-            }
-        }
-        if !self.undo.gesture_in_progress || split_gesture {
-            // Other in-gesture widget edits still belong to the same drag.
-            // An earlier same-frame widget edit is not yet in history: record
-            // its snapshot before this edit's, or rebasing below would drop it.
-            if source != CommitSource::Session {
-                self.checkpoint_auto_write(before);
-            }
-            if source != CommitSource::Session
-                && !split_gesture
-                && let Some(frame_before) = self.undo.frame_before.as_ref()
-                && crate::projects_differ_ignoring_runtime(frame_before, before)
-            {
-                self.undo.history.record_snapshot(frame_before);
-            }
-            self.undo.history.record_snapshot(before);
-        }
-        if split_gesture {
-            // Continuing an already-held drag doesn't clone a new frame
-            // snapshot on pointer motion; provide its new starting point.
-            self.undo.history.begin_gesture(&self.project);
-        }
-        self.undo.rebase_frame(&self.project);
-        self.update_dirty_state();
-        self.apply_sync(sync);
-        true
     }
 
     /// Records this frame's widget edits (piano roll, arrangement, mixer) as
-    /// one undo step, or extends or ends the gesture they belong to.
+    /// one undo step, or extends or ends the drag they belong to.
     /// Returns the frame's pre-edit snapshot.
     pub(crate) fn commit_frame_edits(&mut self, gesture: bool, discrete: bool) -> Option<Project> {
-        let frame_before = self.undo.frame_before.take();
-        if let Some(before) = &frame_before {
-            self.guard_frame_edits(before);
-            // A held Latch fader and a discrete keyboard edit can share
-            // a frame. Commit the write so far, then the edit. A new
-            // gesture starts *after* the edit so release cannot replay
-            // the old pre-fader snapshot. A release alone still belongs
-            // to the original gesture (some controls report it as discrete).
-            if discrete
-                && self.auto_write.writing()
-                && (gesture || !self.undo.gesture_in_progress)
-                && crate::projects_differ_ignoring_runtime(before, &self.project)
-            {
-                self.checkpoint_auto_write(before);
-                if gesture {
-                    self.undo.history.cancel_gesture();
-                    self.undo.history.record_snapshot(before);
-                    self.undo.history.begin_gesture(&self.project);
-                    self.update_dirty_state();
-                }
-            }
-        }
-        if crate::commit_frame_undo(
-            &mut self.undo.history,
-            &mut self.undo.gesture_in_progress,
-            &self.project,
-            frame_before.as_ref(),
-            gesture,
-            discrete,
-        ) {
+        let frame = self
+            .edits
+            .commit_frame(&mut self.project, gesture, discrete);
+        if let Some(err) = &frame.rejected {
+            self.after_rejected_edit(err);
+        } else if frame.dirty_may_have_changed {
             self.update_dirty_state();
         }
-        frame_before
+        frame.frame_before
     }
 
-    /// An explicit edit made while live automation is still being written
-    /// (Latch holds until playback stops): the points written so far become
-    /// their own undo step before this edit's, and the write continues as a
-    /// new step after it. Otherwise the write's pre-session snapshot would
-    /// land on the stack after this edit, and one Undo would skip back past
-    /// both.
-    fn checkpoint_auto_write(&mut self, edit_before: &Project) {
-        let Some(batch_before) = self.auto_write.batch_before.as_ref() else {
-            return;
-        };
-        if crate::projects_differ_ignoring_runtime(batch_before, edit_before) {
-            self.undo.history.record_snapshot(batch_before);
-        }
-        self.auto_write.batch_before = Some(self.project.clone());
-        self.auto_write.batch_changed = false;
-    }
-
-    /// Applies resyncs queued with [`UndoState::queue_sync`](crate::app_state::UndoState::queue_sync).
+    /// Applies resyncs queued with `EditLog::queue_sync`.
     pub(crate) fn flush_queued_sync(&mut self) {
-        let sync = std::mem::take(&mut self.undo.frame_sync);
+        let sync = self.edits.take_queued_sync();
         self.apply_sync(sync);
     }
 
@@ -320,28 +209,24 @@ impl DawApp {
     /// step from the pre-edit project; later frames of the same gesture
     /// fold into it. Returns whether this call started the gesture.
     pub(crate) fn begin_param_gesture(&mut self, key: ParamGestureKey) -> bool {
-        if self.undo.param_gesture == Some(key) {
+        if self.edits.param_gesture_active(key.key()) {
             return false;
         }
         // The project still holds the pre-edit state; refresh it from the
         // plug-ins first so Undo returns to exactly what was heard.
         self.snapshot_clap_states_into_project();
-        self.undo.history.record_snapshot(&self.project);
-        self.undo.param_gesture = Some(key);
-        self.undo.rebase_frame(&self.project);
-        true
+        self.edits.begin_param_gesture(key.key(), &self.project)
     }
 
     /// Ends the gesture started by [`Self::begin_param_gesture`] (if `key`
     /// owns it), folding the final plug-in state into the project without
     /// recording another undo step.
     pub(crate) fn end_param_gesture(&mut self, key: ParamGestureKey) {
-        if self.undo.param_gesture != Some(key) {
+        if !self.edits.end_param_gesture(key.key()) {
             return;
         }
-        self.undo.param_gesture = None;
         self.snapshot_clap_states_into_project();
-        self.undo.rebase_frame(&self.project);
+        self.edits.rebase_frame(&self.project);
         self.update_dirty_state();
     }
 }
@@ -357,6 +242,17 @@ pub(crate) enum ParamGestureKey {
     /// A hardware MIDI Learn CC sweep: every CC of one sweep folds into
     /// a single undo step instead of one step per message.
     MidiLearn,
+}
+
+impl ParamGestureKey {
+    /// The edit log's name for this owner.
+    pub(crate) const fn key(self) -> GestureKey {
+        match self {
+            Self::ClapWindow => GestureKey::new("clap-window"),
+            Self::DeviceChain => GestureKey::new("device-chain"),
+            Self::MidiLearn => GestureKey::new("midi-learn"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -375,34 +271,22 @@ pub(crate) mod tests {
         let mut app = app();
         let original = app.project.clone();
         // Start of a frame that may edit.
-        app.undo.frame_before = Some(app.project.clone());
+        app.edits.begin_frame(Some(app.project.clone()));
         app.edit(Sync::NONE, |app| app.project.add_marker(0));
         app.edit(Sync::NONE, |app| app.project.master_volume = 0.5);
         // A widget edit in the same frame after both explicit edits.
         app.project.tracks[0].volume = 0.25;
-        let frame_before = app.undo.frame_before.take();
-        crate::commit_frame_undo(
-            &mut app.undo.history,
-            &mut app.undo.gesture_in_progress,
-            &app.project,
-            frame_before.as_ref(),
-            false,
-            true,
-        );
-        assert_eq!(
-            app.undo.history.undo_len(),
-            3,
-            "marker, master volume, fader"
-        );
-        let step1 = app.undo.history.undo(&app.project).unwrap();
+        app.commit_frame_edits(false, true);
+        assert_eq!(app.edits.undo_len(), 3, "marker, master volume, fader");
+        let step1 = app.edits.undo_project(&app.project).unwrap();
         assert_eq!(step1.tracks[0].volume, original.tracks[0].volume);
         assert_eq!(step1.master_volume, 0.5, "fader undone alone");
-        let step2 = app.undo.history.undo(&step1).unwrap();
+        let step2 = app.edits.undo_project(&step1).unwrap();
         assert_eq!(step2.master_volume, original.master_volume);
         assert_eq!(step2.markers.len(), 1, "master volume undone alone");
-        let step3 = app.undo.history.undo(&step2).unwrap();
+        let step3 = app.edits.undo_project(&step2).unwrap();
         assert!(
-            !crate::projects_differ_ignoring_runtime(&step3, &original),
+            !daw_core::unsaved_change(&step3, &original),
             "all edits undone"
         );
     }
@@ -411,29 +295,21 @@ pub(crate) mod tests {
     fn explicit_edit_after_a_same_frame_widget_edit_keeps_both_undo_steps() {
         let mut app = app();
         let original = app.project.clone();
-        app.undo.frame_before = Some(app.project.clone());
+        app.edits.begin_frame(Some(app.project.clone()));
         // A widget mutates directly before the explicit edit.
         app.project.tracks[0].volume = 0.25;
         // The explicit edit captures the post-widget state and mutates again.
         app.edit(Sync::NONE, |app| app.project.master_volume = 0.5);
-        let frame_before = app.undo.frame_before.take();
-        crate::commit_frame_undo(
-            &mut app.undo.history,
-            &mut app.undo.gesture_in_progress,
-            &app.project,
-            frame_before.as_ref(),
-            false,
-            true,
-        );
+        app.commit_frame_edits(false, true);
         assert_eq!(
-            app.undo.history.undo_len(),
+            app.edits.undo_len(),
             2,
             "widget fader and explicit edit are separate steps"
         );
-        let step1 = app.undo.history.undo(&app.project).unwrap();
+        let step1 = app.edits.undo_project(&app.project).unwrap();
         assert_eq!(step1.master_volume, original.master_volume);
         assert_eq!(step1.tracks[0].volume, 0.25, "fader edit survives");
-        let step2 = app.undo.history.undo(&step1).unwrap();
+        let step2 = app.edits.undo_project(&step1).unwrap();
         assert_eq!(step2.tracks[0].volume, original.tracks[0].volume);
     }
 
@@ -443,8 +319,8 @@ pub(crate) mod tests {
         app.edit(Sync::NONE, |_| {});
         let volume = app.project.master_volume;
         app.edit(Sync::NONE, |app| app.project.master_volume = volume);
-        assert_eq!(app.undo.history.undo_len(), 0);
-        assert!(!app.doc.dirty);
+        assert_eq!(app.edits.undo_len(), 0);
+        assert!(!app.edits.is_dirty());
     }
 
     #[test]
@@ -453,7 +329,8 @@ pub(crate) mod tests {
         assert!(app.begin_param_gesture(ParamGestureKey::DeviceChain));
         app.perform_undo(0.0);
         assert!(
-            !app.undo.param_gesture_active(ParamGestureKey::DeviceChain),
+            !app.edits
+                .param_gesture_active(ParamGestureKey::DeviceChain.key()),
             "undo abandons the in-flight drag gesture"
         );
         assert!(
@@ -464,17 +341,19 @@ pub(crate) mod tests {
         // Redo path: stage a redoable edit, then simulate a live gesture.
         app.edit(Sync::NONE, |app| app.project.master_volume = 0.5);
         app.perform_undo(0.0);
-        app.undo.param_gesture = Some(ParamGestureKey::ClapWindow);
+        assert!(app.begin_param_gesture(ParamGestureKey::ClapWindow));
         app.perform_redo(0.0);
         assert!(
-            !app.undo.param_gesture_active(ParamGestureKey::ClapWindow),
+            !app.edits
+                .param_gesture_active(ParamGestureKey::ClapWindow.key()),
             "redo abandons the in-flight drag gesture"
         );
         // History-jump path.
-        app.undo.param_gesture = Some(ParamGestureKey::DeviceChain);
+        assert!(app.begin_param_gesture(ParamGestureKey::DeviceChain));
         app.jump_history(-1, 0.0);
         assert!(
-            !app.undo.param_gesture_active(ParamGestureKey::DeviceChain),
+            !app.edits
+                .param_gesture_active(ParamGestureKey::DeviceChain.key()),
             "jumping through history abandons the in-flight drag gesture"
         );
     }
@@ -517,71 +396,55 @@ pub(crate) mod tests {
                 edits += 1;
             }
         }
-        assert!(app.undo.history.undo_len() > 0 && app.undo.history.undo_len() <= edits);
-        while let Some(prev) = app.undo.history.undo(&app.project) {
+        assert!(app.edits.undo_len() > 0 && app.edits.undo_len() <= edits);
+        while let Some(prev) = app.edits.undo_project(&app.project) {
             app.project = prev;
         }
-        assert!(!crate::projects_differ_ignoring_runtime(
-            &app.project,
-            &original
-        ));
+        assert!(!daw_core::unsaved_change(&app.project, &original));
     }
 
-    /// Guard: undo steps are recorded only by the funnel (`edit.rs`) and the
-    /// frame transaction (`commit_frame_undo`). A new direct
-    /// `self.undo.history.record_snapshot` would bypass dirty-state, plug-in
-    /// snapshots and frame rebasing again.
     #[test]
-    fn undo_steps_are_only_recorded_through_the_funnel() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut dirs = vec![root.clone()];
-        let mut offenders = Vec::new();
-        while let Some(dir) = dirs.pop() {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let entry = entry.unwrap();
-                let path = entry.path();
-                if entry.file_type().unwrap().is_dir() {
-                    dirs.push(path);
-                    continue;
-                }
-                let name = path.strip_prefix(&root).unwrap();
-                if name == std::path::Path::new("edit.rs")
-                    || path.extension().is_none_or(|e| e != "rs")
-                {
-                    continue;
-                }
-                let text = std::fs::read_to_string(&path).unwrap();
-                // Match rustfmt line breaks as well as single-line calls.
-                let compact: String = text
-                    .lines()
-                    .map(|line| line.split("//").next().unwrap())
-                    .flat_map(str::split_whitespace)
-                    .collect();
-                for call in [
-                    "self.undo.history.record_snapshot(",
-                    "self.undo.history.begin_gesture(",
-                ] {
-                    if compact.contains(call) {
-                        offenders.push(format!("{}: {call}", name.display()));
-                    }
-                }
-            }
-        }
+    fn a_labeled_edit_names_its_step_in_history_and_status() {
+        let mut app = app();
+        let before = app.project.clone();
+        app.project.master_volume = 0.5;
+        assert!(app.commit_labeled_edit(&before, Sync::NONE, Some("Co-Producer: set volume")));
+        assert_eq!(
+            app.edits
+                .undo_labels(&app.project)
+                .last()
+                .map(String::as_str),
+            Some("Co-Producer: set volume")
+        );
+        app.perform_undo(0.0);
         assert!(
-            offenders.is_empty(),
-            "record undo through DawApp::edit/commit_edit instead:\n{}",
-            offenders.join("\n")
+            app.status_messages_for_test()
+                .iter()
+                .any(|msg| msg == "Undid: Co-Producer: set volume")
+        );
+        assert_eq!(
+            app.edits
+                .redo_labels(&app.project)
+                .first()
+                .map(String::as_str),
+            Some("Co-Producer: set volume")
+        );
+        app.perform_redo(0.0);
+        assert!(
+            app.status_messages_for_test()
+                .iter()
+                .any(|msg| msg == "Redid: Co-Producer: set volume")
         );
     }
 
     #[test]
     fn queued_syncs_coalesce_until_flushed() {
         let mut app = app();
-        app.undo.queue_sync(Sync::SEQUENCE);
-        app.undo.queue_sync(Sync::SEQUENCE | Sync::AUDIO);
-        assert_eq!(app.undo.frame_sync, Sync::SEQUENCE | Sync::AUDIO);
+        app.edits.queue_sync(Sync::SEQUENCE);
+        app.edits.queue_sync(Sync::SEQUENCE | Sync::AUDIO);
+        assert_eq!(app.edits.queued_sync(), Sync::SEQUENCE | Sync::AUDIO);
         app.flush_queued_sync();
-        assert!(app.undo.frame_sync.is_empty());
+        assert!(app.edits.queued_sync().is_empty());
     }
 
     #[test]
@@ -625,11 +488,11 @@ pub(crate) mod tests {
             overfill(&mut app.project); // part two breaks the budget
         });
         assert!(
-            !crate::projects_differ_ignoring_runtime(&original, &app.project),
+            !daw_core::unsaved_change(&original, &app.project),
             "no part of the rejected edit may remain"
         );
         assert_eq!(
-            app.undo.history.undo_len(),
+            app.edits.undo_len(),
             0,
             "a rejected edit records no undo step"
         );
@@ -668,10 +531,7 @@ pub(crate) mod tests {
                 .notes
                 .truncate(10);
         });
-        assert!(crate::projects_differ_ignoring_runtime(
-            &before,
-            &app.project
-        ));
+        assert!(daw_core::unsaved_change(&before, &app.project));
         assert!(app.project.validate_loop_budgets().is_ok());
     }
 
@@ -753,11 +613,8 @@ pub(crate) mod tests {
 
     /// Everything a rejected edit must leave as it was.
     fn assert_rolled_back(app: &DawApp, engine: &mut daw_engine::AudioEngine, before: &Project) {
-        assert!(!crate::projects_differ_ignoring_runtime(
-            before,
-            &app.project
-        ));
-        assert_eq!(app.undo.history.undo_len(), 0, "no undo step");
+        assert!(!daw_core::unsaved_change(before, &app.project));
+        assert_eq!(app.edits.undo_len(), 0, "no undo step");
         assert_eq!(
             engine_ids(engine),
             project_ids(app),
@@ -776,7 +633,7 @@ pub(crate) mod tests {
         let mut app = dense_app(70_000);
         let mut engine = attach_engine(&mut app);
         let before = app.project.clone();
-        let dirty = app.doc.dirty;
+        let dirty = app.edits.is_dirty();
         let selected = (app.selected_track_id, app.selected_clip);
         let track = app.project.tracks[0].id;
         // The keyboard shortcut path: `duplicate_track` publishes the copy
@@ -792,15 +649,15 @@ pub(crate) mod tests {
             "{:?}",
             app.status_messages_for_test()
         );
-        assert_eq!(app.doc.dirty, dirty, "dirty flag unchanged");
+        assert_eq!(app.edits.is_dirty(), dirty, "dirty flag unchanged");
         assert_eq!((app.selected_track_id, app.selected_clip), selected);
         // The same edit on a light project still commits normally.
         let mut light = dense_app(10);
         let mut engine = attach_engine(&mut light);
         let track = light.project.tracks[0].id;
         light.edit(Sync::NONE, |app| app.duplicate_track(track, 0.0));
-        assert!(!light.undo.last_edit_rejected);
-        assert_eq!(light.undo.history.undo_len(), 1);
+        assert!(!light.edits.last_edit_rejected());
+        assert_eq!(light.edits.undo_len(), 1);
         assert_eq!(engine_ids(&mut engine), project_ids(&light));
     }
 
@@ -810,21 +667,21 @@ pub(crate) mod tests {
         let mut app = dense_app(124_000);
         let mut engine = attach_engine(&mut app);
         let before = app.project.clone();
-        let dirty = app.doc.dirty;
+        let dirty = app.edits.is_dirty();
         let (track, clip) = (app.project.tracks[0].id, app.project.tracks[0].clips[0].id);
         app.edit(Sync::SEQUENCE, |app| {
             for i in 0..2_000 {
                 app.project.add_note(track, clip, 60, 100, i, 10);
             }
         });
-        assert!(app.undo.last_edit_rejected);
+        assert!(app.edits.last_edit_rejected());
         assert_rolled_back(&app, &mut engine, &before);
-        assert_eq!(app.doc.dirty, dirty, "dirty flag unchanged");
+        assert_eq!(app.edits.is_dirty(), dirty, "dirty flag unchanged");
 
         let mut app = dense_app(70_000);
         let mut engine = attach_engine(&mut app);
         let before = app.project.clone();
-        let dirty = app.doc.dirty;
+        let dirty = app.edits.is_dirty();
         let (track, clip) = (app.project.tracks[0].id, app.project.tracks[0].clips[0].id);
         app.edit(Sync::SEQUENCE, |app| {
             let dup = crate::clipboard::duplicate_clips(
@@ -835,7 +692,7 @@ pub(crate) mod tests {
             app.selected_clip = dup.first().map(|(_, c)| *c);
         });
         assert_rolled_back(&app, &mut engine, &before);
-        assert_eq!(app.doc.dirty, dirty, "dirty flag unchanged");
+        assert_eq!(app.edits.is_dirty(), dirty, "dirty flag unchanged");
         assert_eq!(app.selected_clip, Some(crate::SelectedClip::Midi(clip)));
     }
 
@@ -846,7 +703,7 @@ pub(crate) mod tests {
         let mut app = dense_app(70_000);
         let mut engine = attach_engine(&mut app);
         let before = app.project.clone();
-        let dirty = app.doc.dirty;
+        let dirty = app.edits.is_dirty();
         let track = app.project.tracks[0].id;
         // A widget adds a dense copy of the track and publishes it (built
         // by hand: the core duplicate would refuse it up front).
@@ -863,16 +720,17 @@ pub(crate) mod tests {
             !engine_ids(&mut engine).contains(&copy),
             "over-budget state must not be prepared for the engine"
         );
-        app.guard_frame_edits(&before);
-        assert!(app.undo.last_edit_rejected);
+        app.edits.begin_frame(Some(before.clone()));
+        app.commit_frame_edits(false, true);
+        assert!(app.edits.last_edit_rejected());
         assert!(
             !engine_ids(&mut engine).contains(&copy),
             "rejected track removed"
         );
         assert_eq!(engine_ids(&mut engine), project_ids(&app));
         assert!(app.project.track(app.selected_track_id.unwrap()).is_some());
-        assert_eq!(app.doc.dirty, dirty, "dirty flag unchanged");
-        assert_eq!(app.undo.history.undo_len(), 0);
+        assert_eq!(app.edits.is_dirty(), dirty, "dirty flag unchanged");
+        assert_eq!(app.edits.undo_len(), 0);
     }
 
     #[test]
@@ -886,9 +744,9 @@ pub(crate) mod tests {
         let mut app = dense_app(70_000);
         let mut engine = attach_engine(&mut app);
         let before = app.project.clone();
-        let dirty = app.doc.dirty;
+        let dirty = app.edits.is_dirty();
         app.import_midi(&path, 0.0);
         assert_rolled_back(&app, &mut engine, &before);
-        assert_eq!(app.doc.dirty, dirty, "dirty flag unchanged");
+        assert_eq!(app.edits.is_dirty(), dirty, "dirty flag unchanged");
     }
 }

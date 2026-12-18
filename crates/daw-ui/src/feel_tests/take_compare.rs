@@ -96,7 +96,7 @@ fn compare_the_same_bar_then_keep_it_as_one_edit() {
     assert_eq!(sample(&mut engine), 0.);
     assert_eq!(w.app.project, before);
     assert_eq!(w.app.transport.playhead_tick, 0);
-    assert!(!w.app.undo.history.can_undo());
+    assert!(!w.app.edits.can_undo());
 
     click(&mut w, "Listen 1");
     click(&mut w, "Keep bar");
@@ -113,7 +113,7 @@ fn compare_the_same_bar_then_keep_it_as_one_edit() {
     let after = w.app.project.clone();
     w.app.perform_undo(0.);
     assert_eq!(w.app.project, before);
-    assert!(!w.app.undo.history.can_undo());
+    assert!(!w.app.edits.can_undo());
     w.app.perform_redo(0.);
     assert_eq!(w.app.project, after);
 }
@@ -128,7 +128,7 @@ fn keep_whole_take_is_atomic_across_linked_microphones() {
     }
     w.app.project.audio_clip_mut(other, id).unwrap().takes[0].file_path = "missing.wav".into();
     click(&mut w, "Keep take");
-    assert!(!w.app.undo.history.can_undo());
+    assert!(!w.app.edits.can_undo());
     assert!(
         w.app
             .project

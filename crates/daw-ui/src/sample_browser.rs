@@ -599,7 +599,7 @@ impl DawApp {
                 app.selected_clip = None;
             }
         });
-        if self.undo.last_edit_rejected {
+        if self.edits.last_edit_rejected() {
             return false;
         }
         self.samples.note_recent_plugin(&plugin.id);
@@ -656,7 +656,7 @@ impl DawApp {
                 }
             }
         });
-        if !mounted || self.undo.last_edit_rejected {
+        if !mounted || self.edits.last_edit_rejected() {
             self.set_status("Selected track cannot accept that plug-in", true, ui_time);
             return false;
         }

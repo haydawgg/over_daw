@@ -7,12 +7,12 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use daw_core::{Project, TelemetrySnapshot, UndoHistory};
+use daw_core::TelemetrySnapshot;
 use daw_engine::clap_host::ClapPluginRole;
 use daw_engine::{AudioHost, AudioHostInfo, ClapParamInfo, HostId, OutputDeviceInfo};
 use eframe::egui;
 
-use crate::{ActiveEngine, app_settings, audio_settings, auto_write, edit};
+use crate::{ActiveEngine, app_settings, audio_settings, auto_write};
 
 /// The audio backend, the running engine and the device setup flow.
 pub(crate) struct AudioDevice {
@@ -83,64 +83,12 @@ pub(crate) struct MidiLearnState {
     pub(crate) gesture_last: Option<f64>,
 }
 
-/// Undo history and the per-frame edit transaction (see `edit.rs`).
-pub(crate) struct UndoState {
-    pub(crate) history: UndoHistory,
-    pub(crate) gesture_in_progress: bool,
-    /// The last committed edit was rolled back by the budget guard.
-    pub(crate) last_edit_rejected: bool,
-    /// This frame's pre-edit project for widget edits made while drawing
-    /// (`None` on frames that cannot edit). See `edit.rs`.
-    pub(crate) frame_before: Option<Project>,
-    /// The surface owning the current plug-in parameter gesture, if any.
-    pub(crate) param_gesture: Option<edit::ParamGestureKey>,
-    /// Engine resyncs requested by this frame's widget edits (`edit.rs`).
-    pub(crate) frame_sync: edit::Sync,
-}
-
-impl Default for UndoState {
-    fn default() -> Self {
-        Self {
-            history: UndoHistory::default(),
-            gesture_in_progress: false,
-            last_edit_rejected: false,
-            frame_before: None,
-            param_gesture: None,
-            frame_sync: edit::Sync::NONE,
-        }
-    }
-}
-
-impl UndoState {
-    /// Re-anchors this frame's widget-undo snapshot at `project`, after an
-    /// explicit edit (already recorded) or a project replacement.
-    pub(crate) fn rebase_frame(&mut self, project: &Project) {
-        if self.frame_before.is_some() {
-            self.frame_before = Some(project.clone());
-        }
-    }
-
-    /// Defers a resync to the end of the frame, after every editor has
-    /// drawn: several widget edits in one frame resync each subsystem once.
-    pub(crate) fn queue_sync(&mut self, sync: edit::Sync) {
-        self.frame_sync |= sync;
-    }
-
-    /// Whether `key` currently owns the parameter gesture.
-    pub(crate) fn param_gesture_active(&self, key: edit::ParamGestureKey) -> bool {
-        self.param_gesture == Some(key)
-    }
-}
-
 /// The open project file: where it lives, whether it changed, recent files.
 pub(crate) struct Document {
     pub(crate) path: Option<PathBuf>,
     /// Bumped on every project replacement; exports stamp the generation
     /// they started under so a mid-render switch can't inherit stale state.
     pub(crate) generation: u64,
-    /// The project as last saved or opened, for the dirty check.
-    pub(crate) saved: Option<Project>,
-    pub(crate) dirty: bool,
     /// The project name being edited in the title field, if any.
     pub(crate) title_draft: Option<String>,
     pub(crate) recent: Vec<PathBuf>,
@@ -288,11 +236,6 @@ pub(crate) struct AutoWriteState {
     /// In-progress Touch/Latch live automation writes, one per
     /// `(track, lane)`; several lanes can be written at once.
     pub(crate) sessions: Vec<auto_write::AutoWriteSession>,
-    /// Project before the first lane of the current batch started: the
-    /// whole batch commits as one undo step when its last lane finishes.
-    pub(crate) batch_before: Option<daw_core::Project>,
-    /// Whether any already-finished lane of the batch changed.
-    pub(crate) batch_changed: bool,
     /// UI time of the last throttled sequence sync from live writing.
     pub(crate) last_sync: f64,
     /// Live-write requests queued by control drags this frame (applied by
@@ -317,11 +260,10 @@ impl AutoWriteState {
     }
 
     /// Drops every live-write session and queued request without
-    /// committing (undo/redo, project replacement).
+    /// committing (undo/redo, project replacement). Callers also drop the
+    /// open batch with `EditLog::discard_batch`.
     pub(crate) fn discard(&mut self) {
         self.sessions.clear();
-        self.batch_before = None;
-        self.batch_changed = false;
         self.requests.clear();
         self.pending_origins.clear();
     }
@@ -432,8 +374,6 @@ mod tests {
         let mut doc = Document {
             path: None,
             generation: 0,
-            saved: None,
-            dirty: false,
             title_draft: None,
             recent: vec!["a".into(), "b".into()],
         };

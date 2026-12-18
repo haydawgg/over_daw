@@ -41,7 +41,7 @@ fn sample_navigation_never_operates_the_editor_behind_it() {
             before.tracks[0].clips[0].notes, w.app.project.tracks[0].clips[0].notes,
             "{editor:?}"
         );
-        assert!(!w.app.undo.history.can_undo());
+        assert!(!w.app.edits.can_undo());
         w.click_at(egui::pos2(2., 3.));
         w.step(key_stroke(Key::ArrowDown));
         assert!(!w.app.samples.has_focus);
@@ -75,7 +75,7 @@ fn duplicate_track_works_in_each_editor_and_undo_takes_one_step() {
         assert_eq!(w.app.project.tracks.len(), original + 1, "{focus:?}");
         w.step(modified_key(Key::Z, M::COMMAND));
         assert_eq!(w.app.project.tracks.len(), original, "{focus:?}");
-        assert!(!w.app.undo.history.can_undo());
+        assert!(!w.app.edits.can_undo());
     }
 }
 

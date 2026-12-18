@@ -1139,7 +1139,7 @@ impl DawApp {
                 "The source clip or tempo changed. Discard this take and analyze again.".into(),
             );
         }
-        if self.recording.session.is_some() || self.undo.gesture_in_progress {
+        if self.recording.session.is_some() || self.edits.dragging() {
             return Err("Finish recording or editing first.".into());
         }
         if self.project.tracks.len() >= daw_core::MAX_TRACKS {
@@ -1168,7 +1168,7 @@ impl DawApp {
             app.selected_track_id = Some(tid);
             app.selected_clip = Some(crate::SelectedClip::Midi(cid));
         });
-        if self.undo.last_edit_rejected {
+        if self.edits.last_edit_rejected() {
             return Err("The MIDI exceeds the project event budget.".into());
         }
         self.bottom_tab = crate::BottomTab::PianoRoll;
@@ -1527,7 +1527,7 @@ mod tests {
         theme::install(&ctx);
         let mut app = DawApp::new();
         app.capture_correction();
-        let history = app.undo.history.undo_len();
+        let history = app.edits.undo_len();
         for (button, count) in [("Back without changes", 16), ("Apply corrections", 15)] {
             if app.audio_to_midi.correction.is_none() {
                 click(&mut app, &ctx, "Edit notes");
@@ -1545,7 +1545,7 @@ mod tests {
                     .len(),
                 count
             );
-            assert_eq!(app.undo.history.undo_len(), history);
+            assert_eq!(app.edits.undo_len(), history);
         }
     }
 
@@ -1573,7 +1573,7 @@ mod tests {
         app.selected_clip = Some(crate::SelectedClip::Audio(cid));
         let original = app.project.audio_clip(track, cid).unwrap().clone();
         let tracks = app.project.tracks.len();
-        let history = app.undo.history.undo_len();
+        let history = app.edits.undo_len();
         app.transcribe_clip(MidiStemKind::Piano, 0.);
         for _ in 0..600 {
             app.poll_audio_to_midi(0.1);
@@ -1591,7 +1591,7 @@ mod tests {
         assert!(app.commit_clip_notes(&notes, 0.).is_err());
         app.project.audio_clip_mut(track, cid).unwrap().offset_secs = original.offset_secs;
         assert_eq!(app.project.tracks.len(), tracks);
-        assert_eq!(app.undo.history.undo_len(), history);
+        assert_eq!(app.edits.undo_len(), history);
         let ctx = egui::Context::default();
         theme::install(&ctx);
         click(&mut app, &ctx, "Add MIDI track");
@@ -1607,7 +1607,7 @@ mod tests {
         assert_eq!((clip.start_tick, clip.length_ticks), (3840, 1920));
         assert_eq!(clip.notes.len(), notes.len());
         assert_eq!(app.project.audio_clip(track, cid), Some(&original));
-        assert_eq!(app.undo.history.undo_len(), history + 1);
+        assert_eq!(app.edits.undo_len(), history + 1);
         app.perform_undo(0.);
         assert_eq!(app.project.tracks.len(), tracks);
         assert_eq!(app.project.audio_clip(track, cid), Some(&original));

@@ -841,8 +841,8 @@ impl DawApp {
                 // applied the edit and make the slider jump back.
                 *id != instance_id
                     || (!self
-                        .undo
-                        .param_gesture_active(crate::edit::ParamGestureKey::ClapWindow)
+                        .edits
+                        .param_gesture_active(crate::edit::ParamGestureKey::ClapWindow.key())
                         && ui_time - fetched >= PARAM_REFRESH_SECS)
             });
         if stale {
@@ -1467,7 +1467,7 @@ impl DawApp {
                 // snapshot and after `begin_param_gesture` rebased the frame
                 // transaction; re-anchor it so the frame end does not record
                 // this as a second undo step.
-                self.undo.rebase_frame(&self.project);
+                self.edits.rebase_frame(&self.project);
                 // The engine still compiles the lane as Read until the next
                 // sequence sync, and would override this hand edit within a
                 // chunk. Push the recompiled sequence now (the SetParam
@@ -1494,7 +1494,7 @@ impl DawApp {
                     });
                 }
             }
-            self.doc.dirty = true;
+            self.edits.mark_unsaved();
         }
         // Gesture finished: snapshot final plug-in state into the project
         // without recording another undo step (P1-9).
@@ -1902,7 +1902,7 @@ mod tests {
             });
 
         let before = app.project.clone();
-        app.undo.history.record_snapshot(&before);
+        app.edits.record_pending_change(&before, None);
         assert!(switch_param_lane_off(
             &mut app.project,
             daw_core::MASTER_BUS_ID,
@@ -1911,7 +1911,7 @@ mod tests {
         ));
         assert!(!app.project.master_param_automation[0].lane.enabled);
 
-        let restored = app.undo.history.undo(&app.project).unwrap();
+        let restored = app.edits.undo_project(&app.project).unwrap();
         assert!(
             restored.master_param_automation[0].lane.enabled,
             "one Undo restores the master lane to Read"
@@ -1924,43 +1924,36 @@ mod tests {
         // state, lane still Read), then switches the lane Off.
         let (mut app, track_id) = app_with_read_lane();
         let before = app.project.clone();
-        app.undo.history.record_snapshot(&before);
+        app.edits.record_pending_change(&before, None);
         assert!(switch_param_lane_off(&mut app.project, track_id, 1, 5));
         assert!(
             !app.project.track(track_id).unwrap().param_automation[0]
                 .lane
                 .enabled
         );
-        assert_eq!(app.undo.history.undo_len(), 1);
+        assert_eq!(app.edits.undo_len(), 1);
 
-        let restored = app.undo.history.undo(&app.project).unwrap();
+        let restored = app.edits.undo_project(&app.project).unwrap();
         assert!(
             restored.track(track_id).unwrap().param_automation[0]
                 .lane
                 .enabled,
             "one Undo restores the lane to Read"
         );
-        assert_eq!(app.undo.history.undo_len(), 0);
+        assert_eq!(app.edits.undo_len(), 0);
     }
 
     #[test]
     fn in_frame_param_edit_switches_lane_off_without_double_recording() {
         // The in-frame (inline) ordering: the frame clone is the pre-edit
-        // snapshot, so commit_frame_undo must record exactly one step.
+        // snapshot, so the frame commit must record exactly one step.
         let (mut app, track_id) = app_with_read_lane();
         let frame_before = app.project.clone();
         assert!(switch_param_lane_off(&mut app.project, track_id, 1, 5));
-        let mut gesture = false;
-        crate::commit_frame_undo(
-            &mut app.undo.history,
-            &mut gesture,
-            &app.project,
-            Some(&frame_before),
-            false,
-            true,
-        );
-        assert_eq!(app.undo.history.undo_len(), 1);
-        let restored = app.undo.history.undo(&app.project).unwrap();
+        app.edits.begin_frame(Some(frame_before));
+        app.commit_frame_edits(false, true);
+        assert_eq!(app.edits.undo_len(), 1);
+        let restored = app.edits.undo_project(&app.project).unwrap();
         assert!(
             restored.track(track_id).unwrap().param_automation[0]
                 .lane

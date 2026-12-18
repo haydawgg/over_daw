@@ -149,11 +149,11 @@ fn strip_edits_are_one_undo_step_each() {
     let mut w = with_strip(1600., 900.);
     let track = w.app.project.tracks[0].id;
     let filter = w.app.project.tracks[0].filter.enabled;
-    let history = w.app.undo.history.undo_len();
+    let history = w.app.edits.undo_len();
     w.click_at(w.find("Low-pass").center());
     w.settle();
     assert_ne!(w.app.project.track(track).unwrap().filter.enabled, filter);
-    assert_eq!(w.app.undo.history.undo_len(), history + 1);
+    assert_eq!(w.app.edits.undo_len(), history + 1);
     w.step(modified_key(Key::Z, Modifiers::COMMAND));
     w.settle();
     assert_eq!(w.app.project.track(track).unwrap().filter.enabled, filter);
@@ -313,7 +313,7 @@ fn dragging_a_plugin_onto_the_strip_adds_it_in_one_undo_step() {
     w.settle();
     let track = w.app.project.tracks[0].id;
     let before = w.app.project.track(track).unwrap().clap_effects.len();
-    let history = w.app.undo.history.undo_len();
+    let history = w.app.edits.undo_len();
     let eq = w
         .nodes
         .iter()
@@ -325,7 +325,7 @@ fn dragging_a_plugin_onto_the_strip_adds_it_in_one_undo_step() {
     let effects = &w.app.project.track(track).unwrap().clap_effects;
     assert_eq!(effects.len(), before + 1);
     assert_eq!(effects.last().unwrap().plugin_id, "org.overdaw.eq");
-    assert_eq!(w.app.undo.history.undo_len(), history + 1);
+    assert_eq!(w.app.edits.undo_len(), history + 1);
     assert_eq!(
         w.app.samples.recent_plugins.first().map(String::as_str),
         Some("org.overdaw.eq")

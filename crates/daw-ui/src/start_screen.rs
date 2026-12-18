@@ -477,16 +477,13 @@ mod tests {
             app.pattern_target().is_some(),
             "the beat opens on its step pattern"
         );
-        assert!(
-            !app.undo.history.can_undo(),
-            "a fresh project has no history"
-        );
+        assert!(!app.edits.can_undo(), "a fresh project has no history");
     }
 
     #[test]
     fn a_starting_point_never_discards_unsaved_work() {
         let mut app = DawApp::new();
-        app.doc.dirty = true;
+        app.edits.mark_unsaved();
         let before = app.project.tracks.len();
         app.apply_start_choice(Choice::Starter(Starter::Song), 0.0);
         assert_eq!(app.project.tracks.len(), before, "nothing replaced yet");
@@ -502,16 +499,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Missing.overdaw.json");
         let before = app.project.clone();
-        app.doc.dirty = true;
+        app.edits.mark_unsaved();
         app.apply_start_choice(Choice::UseSetup(path.clone()), 0.);
         assert!(
             matches!(&app.files.pending_action, Some(ProjectAction::NewFromSetup(p)) if p == &path)
         );
         app.apply_project_guard_choice("Cancel", 1.);
-        assert!(app.doc.dirty && app.files.pending_action.is_none());
+        assert!(app.edits.is_dirty() && app.files.pending_action.is_none());
         assert_eq!(app.project, before);
 
-        app.doc.dirty = false;
+        app.edits.mark_clean();
         app.apply_start_choice(Choice::UseSetup(path), 2.);
         assert_eq!(app.project, before);
         assert!(

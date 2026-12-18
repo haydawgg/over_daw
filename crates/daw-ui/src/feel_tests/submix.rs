@@ -62,16 +62,13 @@ fn mixer_submix_routes_the_chosen_channels_as_one_undo_step() {
         assert!(w.app.project.track(bus).unwrap().is_group());
         assert_eq!(w.app.project.track(a).unwrap().output_bus, Some(bus));
         assert_eq!(w.app.project.track(b).unwrap().output_bus, Some(bus));
-        assert_eq!(w.app.undo.history.undo_len(), 1);
-        assert_eq!(
-            w.app.undo.history.undo_labels(&w.app.project),
-            ["Create Submix"]
-        );
+        assert_eq!(w.app.edits.undo_len(), 1);
+        assert_eq!(w.app.edits.undo_labels(&w.app.project), ["Create Submix"]);
 
         let after = w.app.project.clone();
         release_key(&mut w, Key::Z, Modifiers::COMMAND);
         assert_eq!(w.app.project, before);
-        assert!(!w.app.undo.history.can_undo());
+        assert!(!w.app.edits.can_undo());
         release_key(&mut w, Key::Z, Modifiers::COMMAND.plus(Modifiers::SHIFT));
         assert_eq!(w.app.project, after);
     }
@@ -95,7 +92,7 @@ fn mixer_submix_mixed_outputs_and_escape_do_not_change_the_project() {
     release_key(&mut w, Key::Escape, Modifiers::NONE);
     assert!(w.app.submix_prompt.is_none());
     assert_eq!(w.app.project, before);
-    assert!(!w.app.undo.history.can_undo());
+    assert!(!w.app.edits.can_undo());
 }
 
 #[test]
@@ -108,6 +105,6 @@ fn mixer_submix_escape_from_focused_name_is_not_a_global_command() {
     assert!(w.ctx.text_edit_focused());
     release_key(&mut w, Key::Escape, Modifiers::NONE);
     assert!(w.app.submix_prompt.is_none());
-    assert!(!w.app.undo.history.can_undo());
+    assert!(!w.app.edits.can_undo());
     assert_eq!(w.app.project, before);
 }

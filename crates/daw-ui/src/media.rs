@@ -374,14 +374,13 @@ impl DawApp {
             }
         } else {
             // Do not merge the finished async repair into a fader gesture.
-            if self.undo.gesture_in_progress {
-                self.undo.history.end_gesture(&self.project);
-                self.undo.gesture_in_progress = false;
+            if self.edits.dragging() {
+                self.edits.end_drag(&self.project);
             }
             self.edit(crate::edit::Sync::CLAP, |app| {
                 daw_engine::sample_refs::relink_project_soundfont(&mut app.project, previous, path);
             });
-            if self.undo.last_edit_rejected {
+            if self.edits.last_edit_rejected() {
                 return;
             }
         }
@@ -515,9 +514,8 @@ impl DawApp {
                     if self.project.tracks.len() >= daw_core::MAX_TRACKS {
                         continue;
                     }
-                    if self.undo.gesture_in_progress {
-                        self.undo.history.end_gesture(&self.project);
-                        self.undo.gesture_in_progress = false;
+                    if self.edits.dragging() {
+                        self.edits.end_drag(&self.project);
                     }
                     let before = self.project.clone();
                     let tempo = self.project.tempo_map();
@@ -571,9 +569,8 @@ impl DawApp {
                         );
                         continue;
                     }
-                    if self.undo.gesture_in_progress {
-                        self.undo.history.end_gesture(&self.project);
-                        self.undo.gesture_in_progress = false;
+                    if self.edits.dragging() {
+                        self.edits.end_drag(&self.project);
                     }
                     let before = self.project.clone();
                     let tempo = self.project.tempo_map();
@@ -609,9 +606,8 @@ impl DawApp {
                         continue;
                     }
                     if path != previous {
-                        if self.undo.gesture_in_progress {
-                            self.undo.history.end_gesture(&self.project);
-                            self.undo.gesture_in_progress = false;
+                        if self.edits.dragging() {
+                            self.edits.end_drag(&self.project);
                         }
                         let before = self.project.clone();
                         let new_path = path.to_string_lossy().into_owned();
@@ -808,7 +804,7 @@ mod tests {
         app.poll_media(0.);
         assert_eq!(sample_path(&app, track).as_deref(), Some("new.wav"));
         assert_eq!(app.status_messages_for_test(), status);
-        assert_eq!(app.undo.history.undo_len(), 1);
+        assert_eq!(app.edits.undo_len(), 1);
         assert!(!app.media_loader.is_loading());
     }
 
@@ -831,7 +827,7 @@ mod tests {
         app.poll_media(0.);
         assert_eq!(sample_path(&app, a).as_deref(), Some("new.wav"));
         assert_eq!(sample_path(&app, b).as_deref(), Some("other.wav"));
-        assert_eq!(app.undo.history.undo_len(), 2);
+        assert_eq!(app.edits.undo_len(), 2);
         assert!(!app.media_loader.is_loading());
     }
 
@@ -857,7 +853,7 @@ mod tests {
                 .iter()
                 .any(|msg| msg.contains("Could not load missing.wav"))
         );
-        assert_eq!(app.undo.history.undo_len(), 0);
+        assert_eq!(app.edits.undo_len(), 0);
         assert!(!app.media_loader.is_loading());
     }
 
@@ -882,7 +878,7 @@ mod tests {
             .unwrap();
         app.poll_media(0.);
         assert!(sample_path(&app, track).is_none());
-        assert_eq!(app.undo.history.undo_len(), 0);
+        assert_eq!(app.edits.undo_len(), 0);
         assert!(!app.media_loader.is_loading());
     }
 
@@ -979,7 +975,7 @@ mod tests {
                 .as_deref(),
             Some(previous.as_path())
         );
-        assert_eq!(app.undo.history.undo_len(), 0);
+        assert_eq!(app.edits.undo_len(), 0);
         assert!(!app.media_loader.is_loading());
         assert!(app.audio_cache.get_cached(&replacement).is_none());
     }

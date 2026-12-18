@@ -77,7 +77,7 @@ impl DawApp {
             || self.transport.playing_target(&self.project.transport)
         {
             Some("Close this dialog and stop playback before creating a submix.")
-        } else if self.undo.gesture_in_progress {
+        } else if self.edits.dragging() {
             Some("Finish the current edit before creating a submix.")
         } else {
             None
@@ -103,7 +103,7 @@ impl DawApp {
             result
         });
         match result {
-            Ok(group) if !self.undo.last_edit_rejected => {
+            Ok(group) if !self.edits.last_edit_rejected() => {
                 self.bottom_tab = BottomTab::Mixer;
                 self.focus.editor = crate::modal_focus::EditorFocus::Mixer;
                 self.mixer.reveal_track(group);
@@ -299,6 +299,6 @@ mod tests {
         let before = app.project.clone();
         assert!(!app.commit_submix("Busy", &sources, 0.));
         assert_eq!(app.project, before);
-        assert!(!app.undo.history.can_undo());
+        assert!(!app.edits.can_undo());
     }
 }

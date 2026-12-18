@@ -274,7 +274,7 @@ impl DawApp {
             cache_budget_bytes: self.audio_cache.max_bytes(),
             failed_media: self.audio_cache.project_failure_count(),
             recovery: self.recovery_activity(),
-            unsaved: self.doc.dirty,
+            unsaved: self.edits.is_dirty(),
         }
     }
 
@@ -838,7 +838,7 @@ mod tests {
         let ctx = egui::Context::default();
         theme::install(&ctx);
         let mut app = DawApp::new();
-        let history = app.undo.history.undo_len();
+        let history = app.edits.undo_len();
         app.run_command(CommandId::Reliability, &ctx, 0.);
         assert!(app.reliability.open);
         let draw = |app: &mut DawApp, events| {
@@ -889,6 +889,6 @@ mod tests {
         assert!(app.reliability.open);
         click(&mut app, "Audio settings");
         assert!(!app.reliability.open && app.layout.show_audio_settings);
-        assert_eq!(app.undo.history.undo_len(), history);
+        assert_eq!(app.edits.undo_len(), history);
     }
 }

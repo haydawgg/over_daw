@@ -6,8 +6,8 @@
 //! unit-tested quickly in isolation.
 
 pub mod command;
+pub mod edit;
 pub mod file_io;
-pub mod history;
 mod intervals;
 pub mod master_fx_migration;
 pub mod midi;
@@ -30,7 +30,12 @@ pub use command::{
     TaggedMidiEvent, TelemetryBlockExtras, TelemetrySnapshot, TrackAutomation, TrackModulatorSet,
     TrackPeakSnapshot, TrackSendTable, monotonic_ns,
 };
-pub use history::{UndoHistory, describe_change};
+/// The undo stack moved under [`edit`]; this path stays for existing users.
+pub use edit::history;
+pub use edit::{
+    BatchEnd, CommitKind, CommitOutcome, EditLog, EditSync, FrameOutcome, GestureKey, UndoHistory,
+    UndoStep, describe_change, undoable_change, unsaved_change,
+};
 pub(crate) mod base64;
 
 pub use master_fx_migration::{

@@ -16,7 +16,7 @@ impl DawApp {
     pub(super) fn session_tools_unlocked(&self) -> bool {
         self.recording.session.is_none()
             && !self.recording.is_finalizing()
-            && !self.undo.gesture_in_progress
+            && !self.edits.dragging()
     }
 
     pub(super) fn take_report(&mut self, ui: &mut Ui, unlocked: bool) {

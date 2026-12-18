@@ -25,12 +25,12 @@ fn phrase_repeat_is_one_undo_preserves_the_grabbed_row_and_keeps_the_pickup() {
     for (to, cancel) in [((0, 7.5), true), ((1, 0.5), false), ((1, 2.25), false)] {
         drag_clips(&mut app, (1, 1.5), to, cancel, true);
         assert_eq!(app.project.tracks, before.tracks);
-        assert_eq!(app.undo.history.undo_len(), 0);
+        assert_eq!(app.edits.undo_len(), 0);
     }
     let cursor = drag_clips(&mut app, (1, 1.5), (0, 7.5), false, true);
     let after = app.project.clone();
     assert_eq!(cursor, egui::CursorIcon::Copy);
-    assert_eq!(app.undo.history.undo_len(), 1);
+    assert_eq!(app.edits.undo_len(), 1);
     let lead = &after.tracks[0];
     let room = &after.tracks[1].audio_clips;
     assert_eq!(lead.clips.len(), 4);
@@ -113,7 +113,7 @@ fn phrase_repeat_loop_end_leaves_remainders_and_survives_reopen() {
     assert!(app.command_enabled(Id::RepeatToLoopEnd, &ctx));
     app.run_command(Id::RepeatToLoopEnd, &ctx, 0.);
     draw(&mut app);
-    assert_eq!(app.undo.history.undo_len(), 1);
+    assert_eq!(app.edits.undo_len(), 1);
     assert_eq!(
         app.project.transport.loop_region,
         before.transport.loop_region
@@ -192,7 +192,7 @@ fn phrase_repeat_drag_previews_late_tempo_change_before_drop() {
     let cursor = drag_clips(&mut app, (0, 0.5), (0, 2.5), false, true);
     assert_eq!(cursor, egui::CursorIcon::NotAllowed);
     assert_eq!(app.project, before);
-    assert_eq!(app.undo.history.undo_len(), 0);
+    assert_eq!(app.edits.undo_len(), 0);
     let ctx = egui::Context::default();
     app.focus.editor = EditorFocus::Timeline;
     assert!(!app.command_enabled(Id::RepeatToLoopEnd, &ctx));
@@ -207,7 +207,7 @@ fn phrase_repeat_drag_previews_late_tempo_change_before_drop() {
     let cursor = drag_clips(&mut app, (0, 0.5), (0, 2.5), false, true);
     assert_eq!(cursor, egui::CursorIcon::Copy);
     assert_eq!(app.project.tracks[0].audio_clips.len(), 3);
-    assert_eq!(app.undo.history.undo_len(), 1);
+    assert_eq!(app.edits.undo_len(), 1);
 }
 
 #[test]

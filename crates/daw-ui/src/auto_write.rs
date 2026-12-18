@@ -274,7 +274,7 @@ impl DawApp {
             // for the batch's single undo step. Later lanes (including a
             // lane re-touched while another stays held) read only their own
             // current lane and static value, with no further project clone.
-            let (before_lane, before_static) = if self.auto_write.batch_before.is_some() {
+            let (before_lane, before_static) = if self.edits.batch_open() {
                 (
                     Self::auto_lane_ref(&self.project, track_id, &kind).cloned(),
                     Self::auto_static_value(&self.project, track_id, &kind),
@@ -283,8 +283,7 @@ impl DawApp {
                 let snapshot = before_snapshot.unwrap_or_else(|| self.project.clone());
                 let before_lane = Self::auto_lane_ref(&snapshot, track_id, &kind).cloned();
                 let before_static = Self::auto_static_value(&snapshot, track_id, &kind);
-                self.auto_write.batch_before = Some(snapshot);
-                self.auto_write.batch_changed = false;
+                self.edits.begin_batch(snapshot);
                 (before_lane, before_static)
             };
             self.auto_write.sessions.push(AutoWriteSession {
@@ -567,26 +566,17 @@ impl DawApp {
             (Some(_), None) => true,
             (None, None) => false,
         };
-        self.auto_write.batch_changed |= lane_changed;
+        self.edits.note_batch_change(lane_changed);
         if !self.auto_write.sessions.is_empty() {
             // Other lanes are still writing: the batch commits once, with
             // the last of them.
             self.sync_sequence_to_engine();
             return;
         }
-        let before = self.auto_write.batch_before.take();
-        let changed = std::mem::take(&mut self.auto_write.batch_changed);
-        match before {
-            Some(before) if changed => {
-                // The slider drag that drove this write may also have a
-                // coalesced gesture entry pending; cancel it so the frame
-                // commit does not record a second, slightly different step.
-                self.undo.history.cancel_gesture();
-                self.undo.gesture_in_progress = false;
-                self.commit_session_edit(&before, crate::edit::Sync::SEQUENCE);
-            }
-            _ => self.sync_sequence_to_engine(),
-        }
+        // The whole write is one step. The slider drag that drove it may
+        // also have a drag step pending; the edit log folds it in so the
+        // frame commit does not record a second, slightly different step.
+        self.commit_write_batch(crate::edit::Sync::SEQUENCE);
     }
 
     /// The value a lane sounded at `at_tick` before its write gesture: the
@@ -850,14 +840,17 @@ mod tests {
         // The fader drag that drives the write also has a coalesced
         // gesture pending; finishing the write must cancel it so the
         // frame commit records exactly one undo step.
-        app.undo.history.begin_gesture(&app.project);
+        app.edits.begin_frame(Some(app.project.clone()));
+        app.commit_frame_edits(true, false);
         app.transport.playhead_tick = 0;
         app.note_auto_write(track, AutoLaneKind::Volume, 0.5, 0.0);
         app.project.track_mut(track).unwrap().volume = 0.5;
         app.poll_auto_write(0.2, false);
-        assert_eq!(app.undo.history.undo_len(), 1);
-        assert!(!app.undo.history.end_gesture(&app.project));
-        assert_eq!(app.undo.history.undo_len(), 1);
+        assert_eq!(app.edits.undo_len(), 1);
+        // Releasing the fader records nothing more.
+        app.edits.begin_frame(Some(app.project.clone()));
+        app.commit_frame_edits(false, false);
+        assert_eq!(app.edits.undo_len(), 1);
     }
 
     #[test]
@@ -877,21 +870,17 @@ mod tests {
         // A later frame's widget snapshot already contains the written
         // points; flushing it before the session's pre-gesture snapshot would
         // put the undo stack out of order.
-        app.undo.frame_before = Some(app.project.clone());
+        app.edits.begin_frame(Some(app.project.clone()));
         app.finish_auto_write(0.02);
-        assert_eq!(
-            app.undo.history.undo_len(),
-            1,
-            "one step for the whole write"
-        );
-        let restored = app.undo.history.undo(&app.project).unwrap();
+        assert_eq!(app.edits.undo_len(), 1, "one step for the whole write");
+        let restored = app.edits.undo_project(&app.project).unwrap();
         let lane = &restored.track(track).unwrap().volume_automation;
         assert!(
             !lane.enabled && lane.points.is_empty(),
             "undo must land on the pre-gesture lane"
         );
         assert!(
-            app.undo.history.undo(&restored).is_none(),
+            app.edits.undo_project(&restored).is_none(),
             "no intermediate frame snapshot may remain on the undo stack"
         );
     }
@@ -1061,7 +1050,7 @@ mod tests {
             Some(static_volume)
         );
         // Undo restores the disabled lane exactly.
-        let undone = app.undo.history.undo(&app.project).unwrap();
+        let undone = app.edits.undo_project(&app.project).unwrap();
         let lane = &undone.track(track).unwrap().volume_automation;
         assert!(!lane.enabled && lane.points.len() == 2);
     }
@@ -1160,7 +1149,7 @@ mod tests {
                     lane.points
                 );
             }
-            assert_eq!(app.undo.history.undo_len(), 1);
+            assert_eq!(app.edits.undo_len(), 1);
         }
     }
 
@@ -1226,8 +1215,8 @@ mod tests {
         app.project.transport.playing = false;
         app.poll_auto_write(0.3, false);
         assert!(!app.auto_write.writing());
-        assert_eq!(app.undo.history.undo_len(), 1);
-        let restored = app.undo.history.undo(&app.project).unwrap();
+        assert_eq!(app.edits.undo_len(), 1);
+        let restored = app.edits.undo_project(&app.project).unwrap();
         let t = restored.track(track).unwrap();
         let b = before.track(track).unwrap();
         assert_eq!(t.volume_automation, b.volume_automation);
@@ -1253,7 +1242,7 @@ mod tests {
         app.poll_auto_write(0.2, false);
         assert_eq!(app.auto_write.sessions.len(), 1);
         assert_eq!(app.auto_write.sessions[0].kind, AutoLaneKind::Pan);
-        assert_eq!(app.undo.history.undo_len(), 0, "batch still open");
+        assert_eq!(app.edits.undo_len(), 0, "batch still open");
         let t = app.project.track(track).unwrap();
         assert_eq!(
             daw_core::automation_value(&t.volume_automation.points, 50_000),
@@ -1264,7 +1253,7 @@ mod tests {
         app.transport.playhead_tick = 960;
         app.poll_auto_write(0.6, false);
         assert!(!app.auto_write.writing());
-        assert_eq!(app.undo.history.undo_len(), 1);
+        assert_eq!(app.edits.undo_len(), 1);
         let t = app.project.track(track).unwrap();
         assert_eq!(
             daw_core::automation_value(&t.pan_automation.points, 480),
@@ -1274,7 +1263,7 @@ mod tests {
             daw_core::automation_value(&t.pan_automation.points, 50_000),
             Some(static_pan)
         );
-        let restored = app.undo.history.undo(&app.project).unwrap();
+        let restored = app.edits.undo_project(&app.project).unwrap();
         let t = restored.track(track).unwrap();
         assert!(t.volume_automation.points.is_empty() && t.pan_automation.points.is_empty());
     }
@@ -1301,7 +1290,7 @@ mod tests {
         let after = daw_core::automation_value(&pan.points, 3_000).unwrap();
         assert!((after - 0.5).abs() < 1e-6, "{after}: {:?}", pan.points);
         app.finish_auto_write(0.2);
-        assert_eq!(app.undo.history.undo_len(), 1);
+        assert_eq!(app.edits.undo_len(), 1);
     }
 
     #[test]
@@ -1408,7 +1397,7 @@ mod tests {
         app.project.track_mut(latch_track).unwrap().automation_mode = Some(AutoWriteMode::Read);
         app.poll_auto_write(0.3, false);
         assert!(!app.auto_write.writing());
-        assert_eq!(app.undo.history.undo_len(), 1, "one step for the batch");
+        assert_eq!(app.edits.undo_len(), 1, "one step for the batch");
     }
 
     #[test]
@@ -1447,14 +1436,11 @@ mod tests {
             .add_track_from_template(&template, None)
             .expect("template adds");
         assert_eq!(other.track(added).unwrap().automation_mode, None);
-        assert!(crate::history::projects_differ_ignoring_runtime(
-            &project,
-            &{
-                let mut p = project.clone();
-                p.master_automation_mode = None;
-                p
-            }
-        ));
+        assert!(daw_core::unsaved_change(&project, &{
+            let mut p = project.clone();
+            p.master_automation_mode = None;
+            p
+        }));
     }
 
     fn pan_ticks(app: &DawApp, track: u64) -> Vec<u64> {
@@ -1507,7 +1493,7 @@ mod tests {
         let (mut app, track) = playing_app(AutoWriteMode::Latch);
         let clip = app.project.add_clip(track, "Beat", 0, 1920).unwrap();
         let note = app.project.add_note(track, clip, 65, 90, 0, 120).unwrap();
-        app.undo.frame_before = Some(app.project.clone());
+        app.edits.begin_frame(Some(app.project.clone()));
         app.note_auto_write(track, AutoLaneKind::Pan, 0.25, 0.0);
         app.commit_frame_edits(true, false);
         app.transport.playhead_tick = 480;
@@ -1517,7 +1503,7 @@ mod tests {
 
         // Delete is a discrete editor edit while the pointer still owns
         // the live gesture. Latch continues writing after pointer release.
-        app.undo.frame_before = Some(app.project.clone());
+        app.edits.begin_frame(Some(app.project.clone()));
         assert_eq!(app.project.delete_notes(track, clip, &[note]), 1);
         app.commit_frame_edits(true, true);
         app.commit_frame_edits(false, false);
@@ -1535,7 +1521,7 @@ mod tests {
         assert_eq!(pan_ticks(&app, track), first);
         app.perform_undo(1.2);
         assert!(pan_ticks(&app, track).is_empty());
-        assert!(!app.undo.history.can_undo());
+        assert!(!app.edits.can_undo());
         for i in 0..3 {
             app.perform_redo(2.0 + f64::from(i));
         }
@@ -1551,7 +1537,7 @@ mod tests {
         app.transport.playhead_tick = 480;
         app.note_auto_write(track, AutoLaneKind::Pan, -0.25, 0.01);
         // A frame-level editor edit (not the `edit` funnel) while Latch holds.
-        app.undo.frame_before = Some(app.project.clone());
+        app.edits.begin_frame(Some(app.project.clone()));
         app.project.add_marker(3_840);
         let _ = app.commit_frame_edits(false, true);
         app.transport.playhead_tick = 960;
@@ -1616,7 +1602,7 @@ mod tests {
             t.pan = 0.25;
             t.volume_automation = lane(&[(0, 0.2), (960, 0.9), (1920, 0.2), (2880, 0.7)]);
         }
-        let undo_before = app.undo.history.undo_len();
+        let undo_before = app.edits.undo_len();
         for (i, tick) in [480, 960, 1440, 1920].into_iter().enumerate() {
             app.transport.playhead_tick = tick;
             app.poll_auto_write(i as f64 * 0.1, false);
@@ -1646,7 +1632,7 @@ mod tests {
         assert!(t.pan_automation.is_active());
         assert_eq!(t.pan_automation.value_at(1440), Some(0.25));
         assert_eq!(
-            app.undo.history.undo_len(),
+            app.edits.undo_len(),
             undo_before + 1,
             "the pass undoes as one step"
         );
@@ -1700,7 +1686,7 @@ mod tests {
         app.project.track_mut(track).unwrap().pan_automation =
             lane(&[(0, -0.5), (960, 0.5), (1920, -0.5), (3840, -0.5)]);
         let before = app.project.clone();
-        let undo_before = app.undo.history.undo_len();
+        let undo_before = app.edits.undo_len();
         // The pan knob moves from 0.0 to 0.2 and is held there.
         app.project.track_mut(track).unwrap().pan = 0.2;
         app.transport.playhead_tick = 480;
@@ -1719,7 +1705,7 @@ mod tests {
         assert!((pan.value_at(1440).unwrap() - 0.2).abs() < 1e-4);
         assert_eq!(pan.value_at(1920), Some(-0.5), "after the release");
         assert_eq!(pan.value_at(3840), Some(-0.5));
-        assert_eq!(app.undo.history.undo_len(), undo_before + 1);
+        assert_eq!(app.edits.undo_len(), undo_before + 1);
     }
 
     #[test]

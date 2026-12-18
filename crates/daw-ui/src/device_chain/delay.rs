@@ -285,7 +285,7 @@ mod tests {
             .find(|p| p.name == "Ducked Lead")
             .unwrap();
         let before = app.project.clone();
-        let undo = app.undo.history.undo_len();
+        let undo = app.edits.undo_len();
         app.apply_chain_request(
             ret,
             ChainRequest::BuiltinPreset {
@@ -294,7 +294,7 @@ mod tests {
             },
             0.,
         );
-        assert_eq!(app.undo.history.undo_len(), undo + 1);
+        assert_eq!(app.edits.undo_len(), undo + 1);
         let mut params = preset.params.to_vec();
         params.insert(0, (delay::MIX, 1.));
         let state = daw_plugins::preset_state(daw_plugins::DELAY_ID, &params).unwrap();
@@ -310,9 +310,9 @@ mod tests {
             &*reload.track(ret).unwrap().clap_effects[0].state_blob,
             state
         );
-        let undone = app.undo.history.undo(&app.project).unwrap();
+        let undone = app.edits.undo_project(&app.project).unwrap();
         assert_eq!(undone, before);
-        let redone = app.undo.history.redo(&undone).unwrap();
+        let redone = app.edits.redo_project(&undone).unwrap();
         assert_eq!(redone, app.project);
     }
 }

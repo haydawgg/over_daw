@@ -406,7 +406,7 @@ impl DawApp {
         for request in std::mem::take(&mut self.mixer.requests) {
             let locked = self.recording.session.is_some()
                 || self.recording.is_finalizing()
-                || self.undo.gesture_in_progress;
+                || self.edits.dragging();
             if locked {
                 self.set_status("Finish recording or editing first", true, ui_time);
                 continue;

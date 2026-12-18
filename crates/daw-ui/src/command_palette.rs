@@ -452,7 +452,7 @@ impl PaletteEntry {
                 "Finish recording first"
             }
             DrumTrack | NewPattern | ConvertPattern if app.is_recording() => "Stop recording first",
-            _ if app.undo.gesture_in_progress => "Finish the current edit",
+            _ if app.edits.dragging() => "Finish the current edit",
             DrumTrack | AddTrack | NewPattern | GroupBus | AddVca => "Track limit reached",
             ConvertPattern => "Select a step pattern",
             DuplicateTrack => "Check track limits",
@@ -745,7 +745,7 @@ impl DawApp {
                 action: PaletteAction::Recent(path.clone()),
             });
         }
-        let undo = self.undo.history.undo_labels(&self.project);
+        let undo = self.edits.undo_labels(&self.project);
         for (age, label) in undo.iter().rev().take(40).enumerate().skip(1) {
             entries.push(PaletteEntry::history(label, -(age as isize)));
         }
@@ -756,8 +756,7 @@ impl DawApp {
             ));
         }
         for (index, label) in self
-            .undo
-            .history
+            .edits
             .redo_labels(&self.project)
             .iter()
             .take(40)

@@ -331,8 +331,7 @@ mod tests {
         mixer: MixerView,
         project: Project,
         selected: Option<u64>,
-        undo: daw_core::UndoHistory,
-        gesture: bool,
+        undo: daw_core::EditLog,
         labels: Vec<(String, egui::Rect)>,
         compact: bool,
     }
@@ -348,7 +347,6 @@ mod tests {
                 project: crate::empty_project(),
                 selected: None,
                 undo: Default::default(),
-                gesture: false,
                 labels: vec![],
                 compact: false,
             }
@@ -398,11 +396,9 @@ mod tests {
                     ))
                 })
                 .collect();
-            crate::history::commit_frame_undo(
-                &mut self.undo,
-                &mut self.gesture,
-                &self.project,
-                Some(&before),
+            self.undo.begin_frame(Some(before));
+            let _ = self.undo.commit_frame(
+                &mut self.project,
                 output.gesture_active,
                 output.discrete_edited,
             );
@@ -576,7 +572,7 @@ mod tests {
         expected.set_send_level(src, cue, 1.);
         assert_eq!(panel.project, expected);
         assert_eq!(panel.undo.undo_len(), 2);
-        assert_eq!(panel.undo.undo(&panel.project).unwrap(), before);
+        assert_eq!(panel.undo.undo_project(&panel.project).unwrap(), before);
     }
 
     #[test]

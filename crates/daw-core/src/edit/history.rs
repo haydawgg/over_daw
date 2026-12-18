@@ -1,5 +1,8 @@
 //! Coalesced project-level Undo/Redo history stack.
 //!
+//! This is the raw stack. Hosts record steps through [`super::EditLog`],
+//! which owns the rules for when a step is recorded and how steps merge.
+//!
 //! Snapshots normalize transient playback fields (`transport.playing` and
 //! `transport.playhead_tick`) so live playback never interferes with edit history,
 //! and restoring a snapshot preserves the caller's live transport playback state.
@@ -10,12 +13,26 @@ use crate::model::{Project, SubmixOutput, Track};
 
 const DEFAULT_HISTORY_CAPACITY: usize = 100;
 
+/// One stored state and, optionally, the name the host gave the edit that
+/// left it (used instead of the guessed [`describe_change`] label).
+#[derive(Debug, Clone)]
+struct Entry {
+    project: Project,
+    label: Option<String>,
+}
+
+impl Entry {
+    fn new(project: Project, label: Option<String>) -> Self {
+        Self { project, label }
+    }
+}
+
 /// Coalesced Undo/Redo history stack storing normalized [`Project`] snapshots.
 #[derive(Debug, Clone)]
 pub struct UndoHistory {
     capacity: usize,
-    undo_stack: VecDeque<Project>,
-    redo_stack: Vec<Project>,
+    undo_stack: VecDeque<Entry>,
+    redo_stack: Vec<Entry>,
     gesture_start: Option<Project>,
 }
 
@@ -55,6 +72,12 @@ impl UndoHistory {
         self.undo_stack.len()
     }
 
+    /// Number of stored redo steps.
+    #[must_use]
+    pub fn redo_len(&self) -> usize {
+        self.redo_stack.len()
+    }
+
     /// Clears all undo, redo, and active gesture snapshots.
     pub fn clear(&mut self) {
         self.undo_stack.clear();
@@ -64,12 +87,35 @@ impl UndoHistory {
 
     /// Records a pre-edit snapshot for a discrete mutation, clearing redo and ignoring duplicates.
     pub fn record_snapshot(&mut self, before_edit: &Project) {
+        self.record_labeled_snapshot(before_edit, None);
+    }
+
+    /// Like [`Self::record_snapshot`], naming the edit (shown in the history
+    /// list and in "Undid: …" instead of a label guessed from the change).
+    pub fn record_labeled_snapshot(&mut self, before_edit: &Project, label: Option<&str>) {
         let norm = normalize_snapshot(before_edit);
-        if self.undo_stack.back() == Some(&norm) {
+        if let Some(back) = self.undo_stack.back_mut()
+            && back.project == norm
+        {
+            if back.label.is_none() {
+                back.label = label.map(str::to_owned);
+            }
             return;
         }
-        self.push_normalized(norm);
+        self.push_normalized(Entry::new(norm, label.map(str::to_owned)));
         self.redo_stack.clear();
+    }
+
+    /// Whether a drag/slider gesture is open.
+    #[must_use]
+    pub fn gesture_active(&self) -> bool {
+        self.gesture_start.is_some()
+    }
+
+    /// The snapshot the open gesture started from.
+    #[must_use]
+    pub fn gesture_start(&self) -> Option<&Project> {
+        self.gesture_start.as_ref()
     }
 
     /// Begins a continuous drag/slider gesture, capturing `before_edit` if none is active.
@@ -96,8 +142,12 @@ impl UndoHistory {
         if start == end {
             return false;
         }
-        if self.undo_stack.back() != Some(&start) {
-            self.push_normalized(start);
+        if self
+            .undo_stack
+            .back()
+            .is_none_or(|back| back.project != start)
+        {
+            self.push_normalized(Entry::new(start, None));
         }
         self.redo_stack.clear();
         true
@@ -105,18 +155,41 @@ impl UndoHistory {
 
     /// Undoes the most recent edit while preserving `current`'s live `playing` & `playhead_tick`.
     pub fn undo(&mut self, current: &Project) -> Option<Project> {
-        self.gesture_start = None;
-        let prev = self.undo_stack.pop_back()?;
-        self.redo_stack.push(normalize_snapshot(current));
-        Some(restore_preserving_transport(&prev, current))
+        self.undo_labeled(current).map(|(project, _)| project)
     }
 
     /// Redoes the most recently undone edit while preserving `current`'s live `playing` & `playhead_tick`.
     pub fn redo(&mut self, current: &Project) -> Option<Project> {
+        self.redo_labeled(current).map(|(project, _)| project)
+    }
+
+    /// [`Self::undo`], also returning the name of the edit that was undone.
+    pub fn undo_labeled(&mut self, current: &Project) -> Option<(Project, String)> {
+        // With nothing to undo, a drag in progress stays open: dropping
+        // its start here used to lose the drag's step.
+        let prev = self.undo_stack.pop_back()?;
         self.gesture_start = None;
+        let label = prev
+            .label
+            .clone()
+            .unwrap_or_else(|| describe_change(&prev.project, current));
+        let restored = restore_preserving_transport(&prev.project, current);
+        self.redo_stack
+            .push(Entry::new(normalize_snapshot(current), prev.label));
+        Some((restored, label))
+    }
+
+    /// [`Self::redo`], also returning the name of the edit that was redone.
+    pub fn redo_labeled(&mut self, current: &Project) -> Option<(Project, String)> {
         let next = self.redo_stack.pop()?;
-        self.push_normalized(normalize_snapshot(current));
-        Some(restore_preserving_transport(&next, current))
+        self.gesture_start = None;
+        let label = next
+            .label
+            .clone()
+            .unwrap_or_else(|| describe_change(current, &next.project));
+        let restored = restore_preserving_transport(&next.project, current);
+        self.push_normalized(Entry::new(normalize_snapshot(current), next.label));
+        Some((restored, label))
     }
 
     /// Labels for the stored undo steps, oldest first: what each step changed on the way
@@ -126,12 +199,16 @@ impl UndoHistory {
         let len = self.undo_stack.len();
         (0..len)
             .map(|i| {
+                let entry = &self.undo_stack[i];
+                if let Some(label) = &entry.label {
+                    return label.clone();
+                }
                 let after = if i + 1 < len {
-                    &self.undo_stack[i + 1]
+                    &self.undo_stack[i + 1].project
                 } else {
                     current
                 };
-                describe_change(&self.undo_stack[i], after)
+                describe_change(&entry.project, after)
             })
             .collect()
     }
@@ -143,17 +220,21 @@ impl UndoHistory {
         (0..len)
             .rev()
             .map(|i| {
+                let entry = &self.redo_stack[i];
+                if let Some(label) = &entry.label {
+                    return label.clone();
+                }
                 let before = if i + 1 < len {
-                    &self.redo_stack[i + 1]
+                    &self.redo_stack[i + 1].project
                 } else {
                     current
                 };
-                describe_change(before, &self.redo_stack[i])
+                describe_change(before, &entry.project)
             })
             .collect()
     }
 
-    fn push_normalized(&mut self, snapshot: Project) {
+    fn push_normalized(&mut self, snapshot: Entry) {
         if self.undo_stack.len() >= self.capacity {
             self.undo_stack.pop_front();
         }
