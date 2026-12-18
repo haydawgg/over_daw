@@ -272,6 +272,11 @@ pub struct TimelineView {
     /// Per-track lane rects from the last frame (test positioning).
     #[cfg(test)]
     pub(crate) last_lane_rects: Vec<(u64, egui::Rect)>,
+    /// Visible track headers drawn this frame: drop targets for browser
+    /// plug-ins and templates. The app clears these each frame.
+    pub(crate) header_drop_rects: Vec<(u64, egui::Rect)>,
+    /// The "+ Add Track" row: instruments and templates dropped here make a new track.
+    pub(crate) add_track_drop_rect: Option<egui::Rect>,
 }
 
 /// The arrangement preview of a pending Strip Silence edit.
@@ -345,6 +350,8 @@ impl Default for TimelineView {
             last_track_header_rects: Vec::new(),
             #[cfg(test)]
             last_lane_rects: Vec::new(),
+            header_drop_rects: Vec::new(),
+            add_track_drop_rect: None,
         }
     }
 }
