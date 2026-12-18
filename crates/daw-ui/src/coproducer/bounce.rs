@@ -1,0 +1,327 @@
+//! A bounce belongs to the document snapshot sent to the supervised worker.
+
+use std::sync::{Arc, mpsc};
+use std::time::Instant;
+
+use daw_mcp::protocol::tool_call_response;
+use daw_mcp::transport::LiveRpcEnvelope;
+use eframe::egui;
+use serde_json::{Map, Value, json};
+
+use super::reject;
+use crate::DawApp;
+use crate::plugin_worker::McpBounce;
+
+pub(super) struct PendingBounce {
+    started: Instant,
+    generation: u64,
+    result: mpsc::Receiver<Arc<Value>>,
+}
+
+fn comparison(previous: &Value, current: &Value) -> Option<Value> {
+    if !current["render"].is_object() || current["render"] != previous["render"] {
+        return None;
+    }
+    let before = &previous["mix"];
+    let after = &current["mix"];
+    let delta = |key: &str| {
+        let diff = after[key].as_f64()? - before[key].as_f64()?;
+        Some((diff * 10.0).round() / 10.0)
+    };
+    Some(json!({
+        "before": before, "after": after,
+        "delta": {
+            "peak_dbfs": delta("peak_dbfs"),
+            "rms_dbfs": delta("rms_dbfs"),
+            "integrated_lufs": delta("integrated_lufs"),
+            "crest_factor_db": delta("crest_factor_db"),
+        }
+    }))
+}
+
+impl DawApp {
+    /// The last successful report for the open document, including any comparison.
+    pub(crate) fn latest_coproducer_bounce(&self) -> Option<Arc<Value>> {
+        self.coproducer
+            .latest_bounce
+            .as_ref()
+            .filter(|(generation, _)| *generation == self.doc.generation)
+            .map(|(_, report)| Arc::clone(report))
+    }
+
+    pub(super) fn poll_coproducer_bounce(&mut self) {
+        let Some(pending) = &self.coproducer.bounce else {
+            return;
+        };
+        match pending.result.try_recv() {
+            Ok(report) if pending.generation == self.doc.generation => {
+                self.coproducer.latest_bounce = Some((pending.generation, report));
+            }
+            Err(mpsc::TryRecvError::Empty) => return,
+            // A failed worker or an old document must never replace the baseline.
+            Ok(_) | Err(mpsc::TryRecvError::Disconnected) => {}
+        }
+        self.coproducer.bounce = None;
+    }
+
+    pub(super) fn spawn_coproducer_bounce(
+        &mut self,
+        ctx: &egui::Context,
+        env: LiveRpcEnvelope,
+        render: impl FnOnce(McpBounce) -> Result<Value, String> + Send + 'static,
+    ) {
+        if let Err(err) = self.coproducer_mutation_guard() {
+            return reject(env, err);
+        }
+        // A previous worker may have replied since the start of this frame.
+        self.poll_coproducer_bounce();
+        if let Some(pending) = &self.coproducer.bounce {
+            let elapsed = pending.started.elapsed().as_secs();
+            return reject(
+                env,
+                format!("A Co-Producer bounce is already running ({elapsed}s elapsed)"),
+            );
+        }
+        let args = match env.request.params.get("arguments") {
+            None | Some(Value::Null) => Map::new(),
+            Some(Value::Object(map)) => map.clone(),
+            Some(_) => return reject(env, "tool arguments must be a JSON object".into()),
+        };
+
+        let failures = self.snapshot_all_clap_states_into_project();
+        if let Some(err) = crate::clap_sync::snapshot_abort_message(&failures) {
+            return reject(env, err);
+        }
+        let job = McpBounce {
+            project: self.project.clone(),
+            origin: self.doc.path.clone(),
+            args,
+        };
+        self.coproducer
+            .record_activity("Co-Producer: bounce_and_analyze");
+        let wake_ctx = ctx.clone();
+        let id = env.request.id.clone().unwrap_or(Value::Null);
+        let reply_tx = env.reply_tx.clone();
+        let previous = self.latest_coproducer_bounce();
+        let (tx, result) = mpsc::channel();
+        let generation = self.doc.generation;
+        match std::thread::Builder::new()
+            .name("overdaw-mcp-bounce".into())
+            .spawn(move || {
+                let result = render(job).map(|mut report| {
+                    let diff = previous
+                        .as_ref()
+                        .and_then(|before| comparison(before, &report));
+                    report["comparison"] = diff.unwrap_or(Value::Null);
+                    let _ = tx.send(Arc::new(report.clone()));
+                    report
+                });
+                drop(tx);
+                // Reply directly to the original caller even if the UI changed songs.
+                let _ = reply_tx.send(Some(tool_call_response(id, result)));
+                wake_ctx.request_repaint();
+            }) {
+            Ok(_) => {
+                self.coproducer.bounce = Some(PendingBounce {
+                    started: Instant::now(),
+                    generation,
+                    result,
+                })
+            }
+            Err(err) => reject(env, format!("failed to start offline bounce thread: {err}")),
+        }
+    }
+}
+
+/// Previous and latest refer to completed renders, never live meter values.
+pub(super) fn draw_report(ui: &mut egui::Ui, report: &Value) {
+    let range = report["range"].as_str().unwrap_or("Mix");
+    ui.collapsing(format!("Latest bounce · {range}"), |ui| {
+        let comparison = &report["comparison"];
+        let paired = comparison.is_object();
+        let measurement = |v: &Value| {
+            v.as_f64()
+                .map_or_else(|| "—".to_owned(), |n| format!("{n:.1}"))
+        };
+        egui::Grid::new("bounce-measurements")
+            .striped(true)
+            .show(ui, |ui| {
+                ui.strong("Mix");
+                if paired {
+                    ui.strong("Previous");
+                }
+                ui.strong("Latest");
+                if paired {
+                    ui.strong("Change");
+                }
+                ui.end_row();
+                for (label, key) in [
+                    ("Peak (dBFS)", "peak_dbfs"),
+                    ("RMS (dBFS)", "rms_dbfs"),
+                    ("Loudness (LUFS)", "integrated_lufs"),
+                    ("Crest (dB)", "crest_factor_db"),
+                ] {
+                    ui.label(label);
+                    if paired {
+                        ui.monospace(measurement(&comparison["before"][key]));
+                    }
+                    ui.monospace(measurement(&report["mix"][key]));
+                    if paired {
+                        ui.monospace(
+                            comparison["delta"][key]
+                                .as_f64()
+                                .map_or_else(|| "—".to_owned(), |n| format!("{n:+.1}")),
+                        );
+                    }
+                    ui.end_row();
+                }
+            });
+        let bands = &report["mix"]["spectral_balance"];
+        ui.collapsing("Frequency balance", |ui| {
+            for (name, key) in [
+                ("20–60 Hz", "sub_20_60_hz_pct"),
+                ("60–250 Hz", "bass_60_250_hz_pct"),
+                ("250–500 Hz", "low_mid_250_500_hz_pct"),
+                ("500 Hz–2 kHz", "mid_500_2k_hz_pct"),
+                ("2–6 kHz", "presence_2k_6k_hz_pct"),
+                ("6–20 kHz", "air_6k_20k_hz_pct"),
+            ] {
+                if let Some(pct) = bands[key].as_f64() {
+                    ui.add(
+                        egui::ProgressBar::new(pct as f32 / 100.)
+                            .text(format!("{name} · {pct:.1}%")),
+                    );
+                }
+            }
+        });
+        if !paired {
+            ui.weak("Bounce again with the same range and settings to compare.");
+        }
+        let coverage = &report["stem_coverage"];
+        if coverage["enabled"] == true {
+            ui.small(format!(
+                "Tracks measured {} of {} · {} skipped · {} failed",
+                coverage["measured"], coverage["eligible"], coverage["skipped"], coverage["failed"]
+            ));
+        } else {
+            ui.small("Track analysis was off for this bounce.");
+        }
+        for message in report["diagnostics"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            ui.colored_label(crate::theme::role::SOLO, message);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coproducer::tests::{finish, submit};
+    use crate::project_files::ProjectAction;
+
+    fn report(peak: f64) -> Value {
+        json!({
+            "render": {
+                "range": "Loop Region", "start_tick": 0, "end_tick": 960,
+                "start_sample": 0, "end_sample": 24000,
+                "sample_rate": 48000, "frames": 48000, "format": "float32",
+                "tail_secs": 0.5, "auto_plugin_tail": false,
+            },
+            "mix": {"peak_dbfs": peak, "rms_dbfs": -16.0, "integrated_lufs": null},
+        })
+    }
+
+    #[test]
+    fn comparison_requires_the_same_bounds_and_effective_settings() {
+        let previous = report(-4.2);
+        let mut changed = report(-2.0);
+        for (key, value) in [
+            ("range", json!("Full Song")),
+            ("start_tick", json!(120)),
+            ("end_tick", json!(1080)),
+            ("start_sample", json!(6000)),
+            ("end_sample", json!(30000)),
+            ("sample_rate", json!(44100)),
+            ("frames", json!(48001)),
+            ("format", json!("pcm24")),
+            ("tail_secs", json!(0.0)),
+            ("auto_plugin_tail", json!(true)),
+        ] {
+            changed["render"][key] = value;
+            assert!(comparison(&previous, &changed).is_none(), "{key}");
+            changed["render"][key] = previous["render"][key].clone();
+        }
+        changed["mix"]["integrated_lufs"] = json!(-12.5);
+        let diff = comparison(&previous, &changed).unwrap();
+        assert_eq!(diff["delta"]["peak_dbfs"], 2.2);
+        assert_eq!(diff["delta"]["rms_dbfs"], 0.0);
+        assert!(diff["delta"]["integrated_lufs"].is_null());
+    }
+
+    #[test]
+    fn a_bounce_finishing_after_new_song_only_replies_to_its_original_client() {
+        let ctx = egui::Context::default();
+        let mut app = DawApp::new();
+        app.coproducer.enabled = true;
+        app.ensure_coproducer_at(&ctx, || None);
+
+        // Use the live HTTP transport and hold the renderer until the switch.
+        let start = |app: &mut DawApp| {
+            let client = submit(app, "bounce_and_analyze", json!({}));
+            let env = app
+                .coproducer
+                .rpc_rx
+                .as_ref()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            assert!(env.try_start());
+            let (release, wait) = mpsc::channel();
+            app.spawn_coproducer_bounce(&ctx, env, move |_| wait.recv().unwrap());
+            (client, release)
+        };
+        let response = |app: &mut DawApp, client| {
+            let result = finish(app, &ctx, client);
+            app.poll_coproducer_bounce();
+            assert_eq!(result["isError"], false, "{result}");
+            serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        let (client, release) = start(&mut app);
+        release.send(Ok(report(-4.0))).unwrap();
+        let first = response(&mut app, client);
+        assert!(first["comparison"].is_null());
+        assert_eq!(*app.latest_coproducer_bounce().unwrap(), first);
+
+        let (client, release) = start(&mut app);
+        app.request_project_action(ProjectAction::New, 1.0);
+        app.ensure_coproducer_at(&ctx, || None);
+        assert!(app.latest_coproducer_bounce().is_none());
+        release.send(Ok(report(-2.0))).unwrap();
+        let old = response(&mut app, client);
+        assert_eq!(old["comparison"]["before"], first["mix"]);
+        assert_eq!(old["comparison"]["after"], old["mix"]);
+        assert_eq!(old["comparison"]["delta"]["peak_dbfs"], 2.0);
+        assert!(app.latest_coproducer_bounce().is_none());
+
+        let (client, release) = start(&mut app);
+        release.send(Ok(report(-1.0))).unwrap();
+        let new = response(&mut app, client);
+        assert!(new["comparison"].is_null());
+        assert_eq!(*app.latest_coproducer_bounce().unwrap(), new);
+
+        let (client, release) = start(&mut app);
+        release.send(Err("render failed".into())).unwrap();
+        assert_eq!(finish(&mut app, &ctx, client)["isError"], true);
+        let (client, release) = start(&mut app);
+        release.send(Ok(report(-3.0))).unwrap();
+        let compared = response(&mut app, client);
+        assert_eq!(compared["comparison"]["before"], new["mix"]);
+        assert_eq!(compared["comparison"]["delta"]["peak_dbfs"], -2.0);
+        assert_eq!(*app.latest_coproducer_bounce().unwrap(), compared);
+    }
+}

@@ -10,17 +10,20 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc;
 
-use crate::plugin_worker::{self, McpBounce};
+mod audition;
+mod bounce;
+mod samples;
+
+use bounce::PendingBounce;
 use daw_core::{DecodedAudio, MASTER_BUS_ID, Project};
 use daw_engine::DiscoveredClapPlugin;
 use daw_engine::clap_host::{ClapPluginRole, ClapTrackCommand};
-mod samples;
 use daw_mcp::default_discovery_path;
-use daw_mcp::plugins::{ParamDto, inspect_builtin_params, update_builtin_state_blob};
+use daw_mcp::plugins::{ParamDto, inspect_builtin_params};
 use daw_mcp::protocol::{handle_request, tool_call_response};
 use daw_mcp::tools::{
-    EditSync, HostRuntimeStatus, LiveHostBackend, PluginScanStatus, ProjectMutation, TrackPeakDto,
-    TransportCommand, search_sample_library,
+    EditSync, HostRuntimeStatus, LiveHostBackend, PluginParamEdit, PluginScanStatus,
+    ProjectMutation, TrackPeakDto, TransportCommand, search_sample_library,
 };
 use daw_mcp::transport::{LiveHttpServer, LiveRpcEnvelope};
 use eframe::egui;
@@ -40,11 +43,15 @@ pub(crate) struct CoProducerState {
     pub(crate) panel_open: bool,
     pub(crate) last_error: Option<String>,
     pub(crate) activity_log: VecDeque<String>,
+    audition: Option<audition::Audition>,
+    highlight: Option<(u64, u64, Vec<u32>, f64)>,
+    memory: daw_mcp::tools::SessionMemory,
     preview: Option<daw_mcp::tools::BatchPreview>,
     server: Option<LiveHttpServer>,
     generation: u64,
     samples: Option<PendingSamples>,
-    bounce: Option<(std::time::Instant, std::thread::JoinHandle<()>)>,
+    bounce: Option<PendingBounce>,
+    latest_bounce: Option<(u64, Arc<Value>)>,
     rpc_rx: Option<mpsc::Receiver<LiveRpcEnvelope>>,
 }
 
@@ -57,12 +64,28 @@ impl CoProducerState {
             panel_open: false,
             last_error: None,
             activity_log: VecDeque::new(),
+            audition: None,
+            highlight: None,
+            memory: Default::default(),
             preview: None,
             server: None,
             generation: 0,
             samples: None,
             bounce: None,
+            latest_bounce: None,
             rpc_rx: None,
+        }
+    }
+
+    pub(crate) fn highlighted_parameters(&self, track: u64, uid: u64, now: f64) -> &[u32] {
+        if self.follow_ai
+            && let Some((t, u, ids, until)) = &self.highlight
+            && (*t, *u) == (track, uid)
+            && now < *until
+        {
+            ids
+        } else {
+            &[]
         }
     }
 
@@ -87,6 +110,26 @@ impl CoProducerState {
 }
 
 impl DawApp {
+    pub(crate) fn device_chain_param_uid(&self, track: u64, role: ClapPluginRole) -> Option<u64> {
+        self.coproducer.highlight.as_ref()?;
+        slot_cfg(&self.project, track, role).map(|cfg| cfg.uid)
+    }
+    fn follow_parameters(&mut self, track: u64, role: ClapPluginRole, params: Vec<u32>, time: f64) {
+        if !self.coproducer.follow_ai || params.is_empty() {
+            return;
+        }
+        let Some(cfg) = slot_cfg(&self.project, track, role) else {
+            return;
+        };
+        self.device_chain.reveal = Some((track, cfg.uid));
+        self.coproducer.highlight = Some((track, cfg.uid, params, time + 6.0));
+        if self.selected_track_id != Some(track) {
+            self.selected_clip = None;
+        }
+        self.selected_track_id = Some(track);
+        self.bottom_tab = BottomTab::Devices;
+    }
+
     pub(crate) fn ensure_coproducer_server(&mut self, ctx: &egui::Context) {
         self.ensure_coproducer_at(ctx, default_discovery_path);
     }
@@ -127,6 +170,9 @@ impl DawApp {
     }
 
     pub(crate) fn stop_coproducer_server(&mut self) {
+        self.cancel_audition();
+        self.coproducer.highlight = None;
+        self.coproducer.memory = Default::default();
         self.coproducer.preview = None;
         self.coproducer.server = None;
         self.coproducer.rpc_rx = None;
@@ -134,6 +180,8 @@ impl DawApp {
     }
 
     pub(crate) fn poll_coproducer(&mut self, ctx: &egui::Context, ui_time: f64) {
+        self.poll_coproducer_bounce();
+        self.poll_audition();
         self.ensure_coproducer_server(ctx);
         if !self.coproducer.is_running() {
             return;
@@ -197,8 +245,14 @@ impl DawApp {
         if !env.try_start() {
             return;
         }
-        if tool == Some("bounce_and_analyze") {
-            self.spawn_coproducer_bounce(ctx, env);
+        if tool == Some("audition_preview") {
+            let result = self.audition(ctx, &env.request.params["arguments"]);
+            let _ = env.reply_tx.send(Some(tool_call_response(
+                env.request.id.unwrap_or(Value::Null),
+                result,
+            )));
+        } else if matches!(tool, Some("bounce_and_analyze" | "analyze_mix")) {
+            self.spawn_coproducer_bounce(ctx, env, crate::plugin_worker::mcp_bounce);
         } else {
             self.execute_coproducer(env, ui_time);
         }
@@ -219,65 +273,6 @@ impl DawApp {
             self.coproducer.record_activity("Batch preview ready");
         }
         let _ = env.reply_tx.send(resp);
-    }
-
-    fn spawn_coproducer_bounce(&mut self, ctx: &egui::Context, env: LiveRpcEnvelope) {
-        if let Err(err) = self.coproducer_mutation_guard() {
-            return reject(env, err);
-        }
-        if let Some((started_at, job)) = self.coproducer.bounce.as_ref()
-            && !job.is_finished()
-        {
-            let elapsed = started_at.elapsed().as_secs();
-            return reject(
-                env,
-                format!("A Co-Producer bounce is already running ({elapsed}s elapsed)"),
-            );
-        }
-        let id = env.request.id.clone().unwrap_or(Value::Null);
-        let args_obj: Map<String, Value> = match env.request.params.get("arguments") {
-            None | Some(Value::Null) => Map::new(),
-            Some(Value::Object(map)) => map.clone(),
-            Some(_) => {
-                let _ = env.reply_tx.send(Some(tool_call_response(
-                    id,
-                    Err("tool arguments must be a JSON object".to_owned()),
-                )));
-                return;
-            }
-        };
-
-        let failures = self.snapshot_all_clap_states_into_project();
-        if let Some(err) = crate::clap_sync::snapshot_abort_message(&failures) {
-            return reject(env, err);
-        }
-        let job = McpBounce {
-            project: self.project.clone(),
-            origin: self.doc.path.clone(),
-            args: args_obj,
-        };
-        self.coproducer
-            .record_activity("Co-Producer: bounce_and_analyze");
-        let wake_ctx = ctx.clone();
-        let err_reply_tx = env.reply_tx.clone();
-        let reply_tx = env.reply_tx;
-        let err_id = id.clone();
-
-        match std::thread::Builder::new()
-            .name("overdaw-mcp-bounce".into())
-            .spawn(move || {
-                let result = plugin_worker::mcp_bounce(job);
-                let _ = reply_tx.send(Some(tool_call_response(id, result)));
-                wake_ctx.request_repaint();
-            }) {
-            Ok(handle) => self.coproducer.bounce = Some((std::time::Instant::now(), handle)),
-            Err(err) => {
-                let _ = err_reply_tx.send(Some(tool_call_response(
-                    err_id,
-                    Err(format!("failed to start offline bounce thread: {err}")),
-                )));
-            }
-        }
     }
 
     pub(crate) fn draw_coproducer_window(&mut self, ctx: &egui::Context) {
@@ -318,6 +313,9 @@ impl DawApp {
                     });
                 });
 
+                if let Some(report) = self.latest_coproducer_bounce() {
+                    bounce::draw_report(ui, &report);
+                }
                 if let Some(err) = &self.coproducer.last_error {
                     ui.colored_label(theme::role::DANGER, err);
                 }
@@ -330,7 +328,15 @@ impl DawApp {
                         .on_hover_text("Select the tracks and clips edited by Co-Producer.");
                 });
 
+                self.draw_production_status(ui);
                 self.draw_batch_preview(ui);
+                if self.coproducer.memory.history().any(|r|r.2=="applied"){
+                    ui.collapsing("Accepted proposals",|ui|{
+                        for (_,label,_) in self.coproducer.memory.history().filter(|r|r.2=="applied"){
+                            ui.small(label.trim_start_matches("Co-Producer: "));
+                        }
+                    });
+                }
                 ui.collapsing("MCP client connection", |ui| self.draw_mcp_connection(ui, ctx));
                 ui.separator();
                 ui.label(theme::micro_heading("Recent Co-Producer Activity"));
@@ -428,6 +434,15 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
         &self.app.project
     }
 
+    fn memory(&mut self) -> &mut daw_mcp::tools::SessionMemory {
+        &mut self.app.coproducer.memory
+    }
+    fn session_access(&self) -> Value {
+        json!({"read_only":self.app.coproducer.read_only,"recording":self.app.recording.session.is_some(),"finalizing":self.app.recording.is_finalizing(),"follow_ai":self.app.coproducer.follow_ai})
+    }
+    fn edit_blocker(&self) -> Option<String> {
+        self.app.coproducer_mutation_guard().err()
+    }
     fn batch_preview(&mut self) -> &mut Option<daw_mcp::tools::BatchPreview> {
         &mut self.app.coproducer.preview
     }
@@ -581,44 +596,15 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
         })
     }
 
-    fn set_live_params(
-        &mut self,
-        track_id: u64,
-        role: ClapPluginRole,
-        updates: &[(u32, f64)],
-    ) -> Result<(), String> {
+    fn set_live_params(&mut self, edit: &PluginParamEdit) -> Result<(), String> {
+        let (track_id, role, updates) = (edit.track_id, edit.role, &edit.updates);
         self.app.coproducer_mutation_guard()?;
         self.app.snapshot_clap_states_into_project();
         let before = self.app.project.clone();
 
         let is_mounted = self.app.clap.mounted.contains_key(&(track_id, role));
-        let mut sync = edit::Sync::NONE;
-        let auto_slot = match role {
-            ClapPluginRole::Instrument => 0_u8,
-            ClapPluginRole::Effect(idx) => idx.saturating_add(1),
-        };
-        let mut switched_off = false;
-        for (param_id, _) in updates {
-            switched_off |=
-                switch_param_lane_off(&mut self.app.project, track_id, auto_slot, *param_id);
-        }
-        if switched_off {
-            sync |= edit::Sync::SEQUENCE;
-        }
-
-        let cfg = slot_cfg_mut(&mut self.app.project, track_id, role)
-            .ok_or_else(|| "no plug-in mounted in that slot".to_owned())?;
-        let is_builtin_updated = if let Some(new_blob) =
-            update_builtin_state_blob(&cfg.plugin_id, &cfg.state_blob, updates)
-        {
-            cfg.state_blob = new_blob.into();
-            // Trigger `sync_clap_plugins` so any mounted built-in loads `new_blob` in-place
-            // and updates `rec.config.state_blob` (keeping future state snapshots in sync).
-            sync |= edit::Sync::CLAP;
-            true
-        } else {
-            false
-        };
+        let mut sync = edit.apply_to_project(&mut self.app.project)?;
+        let is_builtin_updated = sync.contains(edit::Sync::CLAP);
         if !is_mounted {
             sync |= edit::Sync::CLAP;
         }
@@ -650,6 +636,12 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
         if !changed && !is_builtin_updated && is_mounted && !updates.is_empty() {
             self.app.edits.record_pending_change(&before, Some(&msg));
         }
+        self.app.follow_parameters(
+            track_id,
+            role,
+            updates.iter().map(|u| u.0).collect(),
+            self.ui_time,
+        );
         self.app.coproducer.record_activity(msg.clone());
         self.app.set_undoable_status(msg, self.ui_time);
         Ok(())
@@ -684,8 +676,15 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
             && let Some((tid, cid)) = focus
             && let Some(track) = self.app.project.track(tid)
         {
+            if self.app.selected_track_id != Some(tid) {
+                self.app.selected_clip = None;
+            }
             self.app.selected_track_id = Some(tid);
-            if let Some(cid) = cid {
+            self.app.mixer.reveal_track(tid);
+            if let Some(cid) = cid.filter(|&id| {
+                track.clips.iter().any(|c| c.id == id)
+                    || track.audio_clips.iter().any(|c| c.id == id)
+            }) {
                 let selected = if track.audio_clips.iter().any(|c| c.id == cid) {
                     SelectedClip::Audio(cid)
                 } else {
@@ -698,6 +697,33 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
             }
         }
         if changed {
+            if self.app.coproducer.follow_ai
+                && let Some(row) = value["results"]
+                    .as_array()
+                    .and_then(|rows| rows.iter().rev().find(|r| r["tool"] == "set_plugin_params"))
+                && let Some(t) = row["result"]["track_id"].as_u64()
+                && let Some(role) = row["result"]["role"].as_str().and_then(|s| {
+                    if s == "instrument" {
+                        Some(ClapPluginRole::Instrument)
+                    } else {
+                        s.strip_prefix("effect:")?
+                            .parse()
+                            .ok()
+                            .map(ClapPluginRole::Effect)
+                    }
+                })
+                && let Some(updates) = row["result"]["updated"].as_array()
+            {
+                self.app.follow_parameters(
+                    t,
+                    role,
+                    updates
+                        .iter()
+                        .filter_map(|v| v["id"].as_u64().and_then(|id| id.try_into().ok()))
+                        .collect(),
+                    self.ui_time,
+                );
+            }
             self.app.coproducer.record_activity(label);
             self.app.set_undoable_status(label, self.ui_time);
         }
@@ -840,46 +866,6 @@ fn slot_cfg(
         ClapPluginRole::Instrument => track.clap_instrument.as_ref(),
         ClapPluginRole::Effect(idx) => track.clap_effects.get(usize::from(idx)),
     }
-}
-
-fn slot_cfg_mut(
-    project: &mut Project,
-    track_id: u64,
-    role: ClapPluginRole,
-) -> Option<&mut daw_core::ClapPluginConfig> {
-    if track_id == MASTER_BUS_ID {
-        return match role {
-            ClapPluginRole::Effect(idx) => project.master_effects.get_mut(usize::from(idx)),
-            ClapPluginRole::Instrument => None,
-        };
-    }
-    let track = project.track_mut(track_id)?;
-    match role {
-        ClapPluginRole::Instrument => track.clap_instrument.as_mut(),
-        ClapPluginRole::Effect(idx) => track.clap_effects.get_mut(usize::from(idx)),
-    }
-}
-
-fn switch_param_lane_off(project: &mut Project, track_id: u64, slot: u8, param_id: u32) -> bool {
-    let lane = if track_id == MASTER_BUS_ID {
-        project
-            .master_param_automation
-            .iter_mut()
-            .find(|l| l.slot == slot && l.param_id == param_id)
-    } else {
-        project.track_mut(track_id).and_then(|t| {
-            t.param_automation
-                .iter_mut()
-                .find(|l| l.slot == slot && l.param_id == param_id)
-        })
-    };
-    if let Some(lane) = lane
-        && lane.lane.is_active()
-    {
-        lane.lane.enabled = false;
-        return true;
-    }
-    false
 }
 
 #[cfg(test)]
@@ -1109,7 +1095,11 @@ mod tests {
         std::fs::write(path, bytes).unwrap();
     }
 
-    fn submit(app: &DawApp, tool: &str, args: Value) -> std::thread::JoinHandle<(u16, Vec<u8>)> {
+    pub(super) fn submit(
+        app: &DawApp,
+        tool: &str,
+        args: Value,
+    ) -> std::thread::JoinHandle<(u16, Vec<u8>)> {
         let server = app.coproducer.server.as_ref().unwrap();
         let port = server.port();
         let token = server.token().to_owned();
@@ -1129,7 +1119,7 @@ mod tests {
         }
     }
 
-    fn finish(
+    pub(super) fn finish(
         app: &mut DawApp,
         ctx: &egui::Context,
         client: std::thread::JoinHandle<(u16, Vec<u8>)>,
@@ -1231,3 +1221,6 @@ mod tests {
         assert_eq!(result["isError"], false, "{result}");
     }
 }
+
+#[cfg(test)]
+mod automation_tests;

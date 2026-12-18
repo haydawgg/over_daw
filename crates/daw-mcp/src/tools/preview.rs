@@ -1,7 +1,7 @@
-//! A host owns at most one staged batch. The project shares unchanged tracks
+//! One active batch with opt-in alternatives. The project shares unchanged tracks
 //! with history, and the resolved result survives catalog and selection changes.
 use super::*;
-mod summary;
+pub(super) mod summary;
 pub use summary::{ChangeKind, PreviewChange};
 
 const STALE: &str = "Batch preview is stale or unavailable. Request a new dry_run.";
@@ -18,11 +18,19 @@ pub struct BatchPreview {
     label: String,
     changes: Vec<PreviewChange>,
     skipped: Vec<String>,
+    description: String,
+    warnings: Vec<String>,
 }
 
 impl BatchPreview {
     pub fn id(&self) -> &str {
         &self.id
+    }
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
     pub fn label(&self) -> &str {
         &self.label
@@ -45,6 +53,8 @@ pub(super) fn stage(
     actions: &[Value],
     sync: EditSync,
     label: String,
+    alternative: bool,
+    description: &str,
     execute: impl FnOnce(&mut Project, &mut Option<(u64, Option<u64>)>) -> Result<Value, String>,
 ) -> Result<Value, String> {
     let before = host.project().clone();
@@ -55,6 +65,35 @@ pub(super) fn stage(
     after.edit_budget_error(&before)?;
     let id = crate::generate_session_token().map_err(|e| format!("Cannot create preview: {e}"))?;
     let changes = summary::changes(&before, &after);
+    let mut warnings = Vec::new();
+    let removed = changes
+        .iter()
+        .filter(|c| c.kind == ChangeKind::Remove)
+        .count();
+    if removed > 0 {
+        warnings.push(format!(
+            "Removes {removed} track or clip entries. Review the affected material."
+        ));
+    }
+    for change in &changes {
+        if let (Some(t), Some(c)) = (change.track_id, change.clip_id)
+            && let (Some(a), Some(b)) = (before.clip(t, c), after.clip(t, c))
+            && (a.takes.len() > b.takes.len()
+                || a.trimmed_takes.len() > b.trimmed_takes.len()
+                || a.control_events.len() > b.control_events.len()
+                || a.trimmed_notes.len() > b.trimmed_notes.len()
+                || a.trimmed_control_events.len() > b.trimmed_control_events.len())
+        {
+            warnings.push(format!(
+                "Clip #{c} loses takes, controller events or trimmed material."
+            ));
+            if warnings.len() >= 8 {
+                break;
+            }
+        }
+    }
+    result["warnings"] = json!(warnings);
+    result["description"] = json!(description);
     let skipped = result["results"]
         .as_array()
         .into_iter()
@@ -70,8 +109,25 @@ pub(super) fn stage(
     // of clips. The desktop keeps the full list.
     result["change_count"] = json!(changes.len());
     result["changes"] = json!(changes.iter().take(MAX_BATCH_ACTIONS).collect::<Vec<_>>());
+    if !alternative {
+        host.memory().expire_others();
+    }
+    if let Some(old) = host.batch_preview().take() {
+        if alternative {
+            let m = host.memory();
+            if m.others.len() >= 3 {
+                let removed = m.others.remove(0);
+                m.remember(&removed, "replaced");
+            }
+            m.others.push(old);
+        } else {
+            host.memory().remember(&old, "replaced");
+        }
+    }
     *host.batch_preview() = Some(BatchPreview {
         changes,
+        description: description.into(),
+        warnings,
         skipped,
         id: id.clone(),
         revision: host.edit_revision(),
@@ -95,7 +151,7 @@ pub fn apply_batch_preview(
     id: &str,
     actions: &[Value],
 ) -> Result<Value, String> {
-    let preview = host.batch_preview().as_ref().ok_or(STALE)?;
+    let preview = find(host, id).ok_or(STALE)?;
     if id != preview.id || actions != preview.actions {
         return Err(STALE.into());
     }
@@ -104,14 +160,13 @@ pub fn apply_batch_preview(
 
 /// Desktop approval is tied to the ID that was visible when clicked.
 pub fn accept_preview(host: &mut impl LiveHostBackend, id: &str) -> Result<Value, String> {
-    if host.batch_preview().as_ref().is_none_or(|p| p.id != id) {
-        return Err(STALE.into());
-    }
     host.prepare_preview()?;
+    select_preview(host, id)?;
     let revision = host.edit_revision();
     let mut preview = host.batch_preview().take().ok_or(STALE)?;
     let label = preview.label.clone();
-    host.mutate_project(
+    let receipt = (preview.id.clone(), label.clone());
+    let result = host.mutate_project(
         preview.sync,
         &label,
         Box::new(move |project, focus| {
@@ -124,5 +179,116 @@ pub fn accept_preview(host: &mut impl LiveHostBackend, id: &str) -> Result<Value
             *focus = preview.focus;
             Ok(preview.result)
         }),
-    )
+    );
+    let state = if result.is_ok() { "applied" } else { "failed" };
+    let m = host.memory();
+    m.record(receipt.0, receipt.1, state);
+    if result.is_ok() {
+        m.expire_others()
+    } else {
+        *host.batch_preview() = host.memory().others.pop();
+    }
+    result
+}
+
+#[derive(Default)]
+pub struct SessionMemory {
+    pub(super) context: std::collections::VecDeque<(String, Project)>,
+    others: Vec<BatchPreview>,
+    history: std::collections::VecDeque<(String, String, &'static str)>,
+}
+
+impl SessionMemory {
+    fn record(&mut self, id: String, label: String, status: &'static str) {
+        self.history.push_front((id, label, status));
+        self.history.truncate(24);
+    }
+    fn remember(&mut self, p: &BatchPreview, status: &'static str) {
+        self.record(p.id.clone(), p.label.clone(), status)
+    }
+    fn expire_others(&mut self) {
+        for p in std::mem::take(&mut self.others) {
+            self.remember(&p, "replaced");
+        }
+    }
+    pub fn alternatives(&self) -> &[BatchPreview] {
+        &self.others
+    }
+    pub fn history(&self) -> impl Iterator<Item = &(String, String, &'static str)> {
+        self.history.iter()
+    }
+}
+impl BatchPreview {
+    pub fn projects(&self) -> (&Project, &Project) {
+        (&self.before, &self.after)
+    }
+}
+pub(super) fn required_id(a: &Map<String, Value>) -> Result<&str, String> {
+    a.get("preview_id")
+        .and_then(Value::as_str)
+        .ok_or("preview_id required".into())
+}
+fn find<'a>(host: &'a mut impl LiveHostBackend, id: &str) -> Option<&'a BatchPreview> {
+    if host.batch_preview().as_ref().is_some_and(|p| p.id == id) {
+        return host.batch_preview().as_ref();
+    }
+    host.memory().others.iter().find(|p| p.id == id)
+}
+pub fn select_preview(host: &mut impl LiveHostBackend, id: &str) -> Result<(), String> {
+    if host.batch_preview().as_ref().is_some_and(|p| p.id == id) {
+        return Ok(());
+    }
+    let others = &mut host.memory().others;
+    let i = others.iter().position(|p| p.id == id).ok_or(STALE)?;
+    let p = others.remove(i);
+    if let Some(old) = host.batch_preview().replace(p) {
+        host.memory().others.push(old);
+    }
+    Ok(())
+}
+pub fn discard_preview(host: &mut impl LiveHostBackend, id: &str) -> Result<(), String> {
+    select_preview(host, id)?;
+    let p = host.batch_preview().take().ok_or(STALE)?;
+    host.memory().remember(&p, "discarded");
+    *host.batch_preview() = host.memory().others.pop();
+    Ok(())
+}
+pub(super) fn status(
+    host: &mut impl LiveHostBackend,
+    args: &Map<String, Value>,
+) -> Result<Value, String> {
+    let rev = host.edit_revision();
+    let project = host.project().clone();
+    let describe = |p: &BatchPreview| json!({"preview_id":p.id,"label":p.label,"status":if p.is_current(rev,&project){"pending"}else{"stale"},"change_count":p.changes.len()});
+    if args.contains_key("preview_id") {
+        let id = required_id(args)?;
+        if let Some(p) = find(host, id) {
+            let mut row = describe(p);
+            row["description"] = json!(p.description);
+            row["warnings"] = json!(p.warnings);
+            let (offset, limit) = page_args(args, 32, 128);
+            row["changes"] = json!(
+                p.changes
+                    .iter()
+                    .skip(offset)
+                    .take(limit)
+                    .collect::<Vec<_>>()
+            );
+            return Ok(row);
+        }
+        let (_, label, state) = host
+            .memory()
+            .history
+            .iter()
+            .find(|r| r.0 == id)
+            .ok_or(STALE)?;
+        return Ok(json!({"preview_id":id,"label":label,"status":state}));
+    }
+    let mut pending = host
+        .batch_preview()
+        .iter()
+        .map(describe)
+        .collect::<Vec<_>>();
+    pending.extend(host.memory().others.iter().map(describe));
+    Ok(json!({"previews":pending}))
 }

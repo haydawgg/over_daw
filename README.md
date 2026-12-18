@@ -84,19 +84,108 @@ token private. The stdio bridge connects to the most recently published window
 on its first live request. Reconnect and inspect the project again after
 switching windows or opening another project.
 
-An agent's first `list_plugins` call scans the installed plug-ins (CLAP, VST3,
-LV2, AU) in the background, as the **Scan** button does; call it again once
-`scan` reads `done`. Large catalogs and parameter lists come back in pages:
-filter by name rather than paging through everything.
+### Inspect the song
 
-Start with **Read-Only Lock** to inspect the arrangement and meters. OverDAW
-remembers the lock across restarts. Unlock to edit, control playback or bounce.
-A batch is one undo step. To preview it, send `batch` with `dry_run: true`.
-Apply by repeating the exact `actions` with the returned `preview_id` and
-omitting `dry_run`. Only the latest successful preview is available. It
-can be used once. If the song changes, including undo or redo, preview
-again. Playback alone does not invalidate a preview. Direct batches still
-work when there is no pending preview.
+Start with **Read-Only Lock** and call `get_musical_context`. By default it
+reads one bar around the selected clip or playhead. It returns the selection,
+loop, nearby sections, tempo, meter, write blockers and a key estimate for the
+focused MIDI track. The compact arrays include column names in the response.
+Pass `track`, `start` and `bars` to change the focus. Use `offset` to page tracks
+and `note_offset` to page notes. For subsequent requests, pass the returned
+`cursor` as `since` to get a summary of changes, with `offset` and `limit` for
+paging. Four recent project baselines are retained in memory. Refresh without
+`since` if a cursor expires. Use `get_session_overview` for the full project.
+
+`get_clip_detail` accepts clip-local `start` and `bars`, plus `offset` and
+`limit` for notes. For a single drum lane, try `"lane": "kick"`,
+`"include_hits": true` and `"include_notes": false`. The exact step objects in
+`pattern.hits` include velocity, chance, repeats, accent and nudge.
+`analyze_harmony` estimates a major or minor key and per-bar triads from
+unmuted non-pattern MIDI. It cannot identify chords in recorded audio.
+
+Use `list_plugins` when choosing a device. Its first call starts a background
+scan of installed plug-ins. Filter by name, kind or format and retry while
+`scan` is `running`. Catalog and parameter results are paged.
+
+### Produce and arrange
+
+Unlock editing to stage a batch, play audio or bounce. OverDAW remembers
+the lock across restarts. Use numeric IDs when names repeat. A missing or
+ambiguous clip, conflicting selectors, or an explicitly empty or invalid
+`note_ids` selection will reject an edit. Omit `note_ids` to transform or
+quantize the whole clip. Clearing or replacing a clip with takes, controllers
+or trimmed data requires `discard_clip_data: true` to erase that material.
+
+| Tool | Use |
+|---|---|
+| `list_sections`, `edit_arrangement`, `duplicate_section` | Read marker IDs and add, rename, move, copy, duplicate or delete whole sections. Deletion removes music and closes the gap. |
+| `edit_clips`, `edit_audio_clips` | Move, duplicate, trim the start, resize, split or delete by track and clip ID. Audio also supports gain, fades and stretch. Stretch preserves the source duration and requires an unlooped clip without warp pins. |
+| `edit_automation` | Merge timeline points for volume, pan or a plug-in parameter. Parameter values are normalized from 0 to 1. Create third-party lanes in the desktop first. Passing `replace: true` replaces the lane's points. |
+| `edit_drum_hits` | Change individual zero-based steps in a synchronized pattern, retaining unspecified attributes. |
+| `apply_groove` | Align target MIDI starts to the nearest source notes. Choose `source_track`, `source_clip`, optional `source_pitch`, `window_ticks` and `strength`. Repetitions share the edited source. |
+| `mix_snapshot` | Capture or recall mixer settings in project slot A or B. Capture overwrites that slot. Preview a recall to compare mixes. |
+
+`set_plugin_params` rejects the whole edit if any target has an enabled
+automation lane with points. This applies to track and master plug-ins,
+including built-ins in a batch. To use manual values, pass
+`"disable_automation": true` in the action's arguments. Only the targeted
+active lanes switch off, and their points are kept. The result lists their
+parameter IDs in `disabled_automation` (empty when none change). Preview a
+batch with `"dry_run": true` to see this list in each action's `result`
+before applying it. Undo restores the values and lanes together.
+
+### Compare proposals
+
+A batch applies as one undo step. Use `dry_run: true` and a short musical
+`description` to stage it. For example, given a four-bar chorus with marker
+7 and a MIDI clip as its first copied clip, the following batch changes only
+the last bar of the copy. Obtain actual IDs from `list_sections` and inspect
+the proposal before applying.
+
+```json
+{
+  "label": "Chorus variation",
+  "description": "Listen for a softer final bar on the repeat.",
+  "dry_run": true,
+  "actions": [
+    {"tool": "duplicate_section", "args": {"marker_id": 7}},
+    {"tool": "edit_midi_notes", "args": {
+      "track": {"from_action": "1/clips/0/track_id"},
+      "clip_id": {"from_action": "1/clips/0/clip_id"},
+      "start_from": "4.1.1",
+      "velocity": 55
+    }}
+  ]
+}
+```
+
+A top-level action argument can reference a numeric result of an earlier
+action. For example, `{"from_action": "1/track_id"}` selects the track
+created by the first action. Paths start with a one-based action number and
+use zero-based array indexes. Failed edits report the action, tool and argument path. Each new
+successful dry run replaces prior proposals by default. Set `keep_previous`
+to true to keep up to four alternatives based on the current project.
+
+Pause playback and choose **Hear changes** to prepare a comparison.
+Choose a start bar and 1–8 bars, up to 30 seconds per render. Compare
+**A · Original** and **B · Proposed** with optional loudness matching.
+OverDAW attenuates the louder version using integrated LUFS or an RMS
+fallback. The project and history stay unchanged during audition.
+**Stop & clear** cancels the render or releases the prepared audio.
+
+Clients can send `audition_preview` with `preview_id` and action `prepare`,
+optionally setting `start` and `bars`. Wait a second before requesting
+`status`. While it returns `rendering`, double the wait up to four seconds
+between requests. On `failed`, inspect `reason`. On `ready`, send `original`
+or `proposed` to play through the desktop. Use `matched: false`
+for the original levels and `stop` to release the comparison.
+`apply_preview` and `discard_preview` take just `preview_id`. Applying one
+proposal expires the others. The legacy exact-action replay still works.
+Use `get_preview_status` without an ID to list proposals, or with an ID to
+read changes or check a recent outcome. The last 24 outcomes are kept until
+the server stops or the document changes. Re-preview after edits, Undo or
+Redo. Playback alone leaves the proposal valid. Direct batches still work
+when no proposal is pending.
 
 A successful dry run opens **Pending edit** in the Co-Producer window.
 Review the track and clip IDs, before and after values, and skipped actions.
@@ -110,10 +199,38 @@ Updating a drum grid preserves manual MIDI by
 default. Explicitly passing `replace_modified_midi: true` discards that clip's
 manual edits, controllers and takes.
 
-Bounces use a separate worker. Supply a new `.wav` path or keep the unique
-temporary file returned in `wav_path`. Existing files cannot be replaced.
-Check `stem_failures` for tracks that could not be measured. If a request
-times out after starting, inspect the project before retrying.
+### Check the mix
+
+`analyze_mix` and `bounce_and_analyze` use the same separate worker.
+Track diagnostics include quiet parts and possible masking. A pair is flagged
+when both tracks have at least 40% of sampled energy in the same broad band
+and their RMS levels differ by at most 12 dB. The analysis samples up to 96
+windows per stem. Listen to verify overlap, since tracks may play at different
+times.
+
+Supply a new `.wav` path or keep the unique temporary file returned in
+`wav_path`. Existing files cannot be
+replaced. If a request times out after starting, inspect the project before
+retrying.
+
+Expand **Latest bounce** in Co-Producer to see mix levels and track coverage.
+The desktop compares each successful bounce with the preceding successful
+bounce of the same open song. `comparison` is null on the first bounce or when
+`render` differs. This includes the range, tick and sample bounds, sample rate,
+WAV format, tail settings and actual frame count. Use the same format for both
+renders. Temporary WAVs default to float32 and custom paths default to pcm24.
+`comparison.before` and `comparison.after` contain the mix measurements.
+`comparison.delta` gives after minus before for peak, RMS, crest factor and
+integrated loudness. Missing loudness stays null. Opening another song resets
+the comparison even if a previous render finishes later.
+
+`stem_coverage` counts eligible source tracks, measured tracks, failed attempts
+and skipped tracks. The worker attempts the first 16 sources in project order.
+Groups, returns and VCA faders are excluded. With `analyze_tracks` disabled,
+all eligible tracks count as skipped. Only measured stems appear in `tracks`.
+Check `stem_failures` for render or decode errors. A track silence warning
+requires an unmuted track with an unmuted playback clip overlapping the
+rendered region, excluding the tail.
 
 ## Start a new song from an existing setup
 
