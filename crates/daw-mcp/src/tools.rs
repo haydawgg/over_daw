@@ -37,8 +37,11 @@ use crate::plugins::{
     update_builtin_state_blob,
 };
 
+mod context;
 mod preview;
+mod production;
 pub use preview::{BatchPreview, ChangeKind, PreviewChange, accept_preview};
+pub use preview::{SessionMemory, discard_preview, select_preview};
 
 /// Engine subsystems invalidated by a project mutation (the shared flags
 /// every edit host uses).
@@ -130,7 +133,14 @@ pub type ProjectMutation<'a> =
 /// Host abstraction implemented by `DawApp` (live GUI) and in-memory test harnesses.
 pub trait LiveHostBackend {
     fn project(&self) -> &Project;
-    /// Only the latest successful dry run can be applied.
+    /// Session-local baselines, proposal alternatives and receipts.
+    fn memory(&mut self) -> &mut SessionMemory;
+    fn session_access(&self) -> Value {
+        json!({"read_only":false,"recording":false})
+    }
+    fn edit_blocker(&self) -> Option<String> {
+        None
+    }
     fn batch_preview(&mut self) -> &mut Option<BatchPreview>;
     /// Document generation and history revision, independent of playback.
     fn edit_revision(&self) -> (u64, u64);
@@ -193,6 +203,17 @@ pub fn call_tool(
         .as_object()
         .ok_or_else(|| "tool arguments must be a JSON object".to_owned())?;
     match name {
+        "get_musical_context" => context::read(host, args_obj),
+        "list_sections" => Ok(context::sections(host.project())),
+        "analyze_harmony" => context::harmony(host.project(), args_obj),
+        "get_preview_status" => preview::status(host, args_obj),
+        "discard_preview" => {
+            let id = preview::required_id(args_obj)?;
+            discard_preview(host, id)?;
+            Ok(json!({"status":"discarded","preview_id":id}))
+        }
+        "apply_preview" => accept_preview(host, preview::required_id(args_obj)?),
+        "audition_preview" => Err("Audition requires the desktop audio worker".into()),
         "get_session_overview" => Ok(build_session_overview(host)),
         "get_clip_detail" => get_clip_detail(host.project(), args_obj),
         "list_plugins" => Ok(list_plugins(host, args_obj)),
@@ -200,7 +221,7 @@ pub fn call_tool(
         "list_plugin_params" => list_plugin_params(host, args_obj),
         "set_plugin_params" => set_plugin_params(host, args_obj),
         "search_samples" => host.search_samples(args_obj),
-        "bounce_and_analyze" => host.bounce_and_analyze(args_obj),
+        "analyze_mix" | "bounce_and_analyze" => host.bounce_and_analyze(args_obj),
         "transport" => handle_transport(host, args_obj),
         "undo" => host.undo(),
         "redo" => host.redo(),
@@ -300,6 +321,20 @@ pub fn read_resource(host: &mut impl LiveHostBackend, uri: &str) -> Result<Value
     Err(format!("unknown resource URI: {uri:?}"))
 }
 
+fn batch_error(index: usize, tool: &str, key: &str, message: &str) -> String {
+    let key = if key.is_empty() && message.starts_with("track ID") {
+        "track"
+    } else {
+        key
+    };
+    let mut path = format!("actions[{index}].args");
+    if !key.is_empty() {
+        path.push('.');
+        path.push_str(key);
+    }
+    json!({"code":"invalid_action","action":index+1,"tool":tool,"path":path,"message":message,"hint":"Correct this action and resubmit the batch. No edits were committed."}).to_string()
+}
+
 fn handle_batch(
     host: &mut impl LiveHostBackend,
     args: &Map<String, Value>,
@@ -338,27 +373,33 @@ fn handle_batch(
     for (idx, item) in actions.iter().enumerate() {
         let obj = item
             .as_object()
-            .ok_or_else(|| format!("batch action #{idx} must be an object"))?;
+            .ok_or_else(|| batch_error(idx, "", "", "Expected an object"))?;
         let tool = obj
             .get("tool")
             .and_then(Value::as_str)
-            .ok_or_else(|| format!("batch action #{idx} is missing string `tool`"))?;
+            .ok_or_else(|| batch_error(idx, "", "", "Missing tool name"))?;
         let tool_args = match obj.get("args") {
             Some(Value::Object(args)) => args.clone(),
             None => Map::new(),
-            _ => return Err(format!("batch action #{idx} args must be an object")),
+            _ => return Err(batch_error(idx, tool, "", "Expected an arguments object")),
         };
         if !supports_batch_action(tool) {
-            return Err(format!("tool {tool:?} cannot run inside batch"));
+            return Err(batch_error(
+                idx,
+                tool,
+                "",
+                "This tool cannot run inside batch",
+            ));
         }
         combined_sync.merge(sync_for_action(tool));
         parsed_actions.push((tool.to_owned(), tool_args));
     }
     let discovered = host.discovered_plugins().to_vec();
     let mut decoded_samples = HashMap::new();
-    for (tool, tool_args) in &parsed_actions {
+    for (idx, (tool, tool_args)) in parsed_actions.iter().enumerate() {
         if tool == "load_drum_rack_pad" {
-            predecode_pad_sample(host, tool_args, &mut decoded_samples)?;
+            predecode_pad_sample(host, tool_args, &mut decoded_samples)
+                .map_err(|e| batch_error(idx, tool, "sample_path", &e))?;
         }
     }
     let label = args
@@ -369,18 +410,46 @@ fn handle_batch(
         .map(|s| format!("Co-Producer: {s}"))
         .unwrap_or_else(|| format!("Co-Producer: batch ({} actions)", parsed_actions.len()));
 
+    let alternative = args
+        .get("keep_previous")
+        .map(|v| v.as_bool().ok_or("keep_previous must be boolean"))
+        .transpose()?
+        .unwrap_or(false);
     let execute = move |project: &mut Project, focus: &mut Option<(u64, Option<u64>)>| {
         let mut results = Vec::with_capacity(parsed_actions.len());
-        for (tool, tool_args) in &parsed_actions {
+        for (index, (tool, original)) in parsed_actions.iter().enumerate() {
+            let mut tool_args = original.clone();
+            for (key, value) in &mut tool_args {
+                if let Some(path) = value.get("from_action").and_then(Value::as_str) {
+                    let resolved = path.split_once('/').and_then(|(n, ptr)| {
+                        let i = n.parse::<usize>().ok()?.checked_sub(1)?;
+                        let row: &Value = results.get(i)?;
+                        row["result"]
+                            .pointer(&format!("/{ptr}"))
+                            .filter(|v| v.is_u64())
+                    });
+                    *value = resolved
+                        .ok_or_else(|| {
+                            batch_error(
+                                index,
+                                tool,
+                                key,
+                                "Expected a numeric ID from an earlier action",
+                            )
+                        })?
+                        .clone();
+                }
+            }
             let before = dry_run.then(|| project.clone());
             let res = apply_project_action(
                 project,
                 tool,
-                tool_args,
+                &tool_args,
                 &discovered,
                 &decoded_samples,
                 focus,
-            )?;
+            )
+            .map_err(|e| batch_error(index, tool, "", &e))?;
             let mut row = json!({ "tool": tool, "result": res });
             if let Some(before) = before
                 && !daw_core::edit::undoable_change(&before, project)
@@ -402,7 +471,24 @@ fn handle_batch(
         Ok(json!({"ok": true, "count": results.len(), "results": results}))
     };
     if dry_run {
-        return preview::stage(host, actions, combined_sync, label, execute);
+        let description = args
+            .get("description")
+            .map(|v| {
+                v.as_str()
+                    .filter(|s| s.len() <= 1024)
+                    .ok_or("description must be up to 1024 bytes")
+            })
+            .transpose()?
+            .unwrap_or_default();
+        return preview::stage(
+            host,
+            actions,
+            combined_sync,
+            label,
+            alternative,
+            description,
+            execute,
+        );
     }
     host.mutate_project(combined_sync, &label, Box::new(execute))
 }
@@ -428,10 +514,18 @@ fn predecode_pad_sample(
     Ok(())
 }
 
-fn supports_batch_action(name: &str) -> bool {
+pub(crate) fn supports_batch_action(name: &str) -> bool {
     matches!(
         name,
-        "create_track"
+        "edit_arrangement"
+            | "duplicate_section"
+            | "edit_clips"
+            | "edit_audio_clips"
+            | "edit_automation"
+            | "edit_drum_hits"
+            | "apply_groove"
+            | "mix_snapshot"
+            | "create_track"
             | "set_track_mix"
             | "delete_track"
             | "mount_plugin"
@@ -450,6 +544,12 @@ fn supports_batch_action(name: &str) -> bool {
 
 fn sync_for_action(name: &str) -> EditSync {
     match name {
+        "edit_arrangement" | "duplicate_section" => {
+            EditSync::TEMPO | EditSync::TRACKS | EditSync::SEQUENCE | EditSync::AUDIO
+        }
+        "edit_clips" | "edit_drum_hits" | "apply_groove" => EditSync::SEQUENCE,
+        "edit_audio_clips" => EditSync::AUDIO,
+        "edit_automation" | "mix_snapshot" => EditSync::TRACKS | EditSync::SEQUENCE,
         "create_track" | "set_track_mix" | "delete_track" | "set_synth_patch" => EditSync::TRACKS,
         "mount_plugin" | "set_plugin_params" | "set_sidechain" => EditSync::PLUGINS,
         "load_drum_rack_pad" => EditSync::CLAP | EditSync::SEQUENCE,
@@ -472,6 +572,16 @@ fn apply_project_action(
     focus: &mut Option<(u64, Option<u64>)>,
 ) -> Result<Value, String> {
     match name {
+        "edit_arrangement" | "duplicate_section" => {
+            production::arrange(project, args, name == "duplicate_section")
+        }
+        "edit_clips" | "edit_audio_clips" => {
+            production::clips(project, args, name == "edit_audio_clips", focus)
+        }
+        "edit_automation" => production::automation(project, args, focus),
+        "mix_snapshot" => production::mix(project, args),
+        "apply_groove" => production::groove(project, args, focus),
+        "edit_drum_hits" => production::drum(project, args, focus),
         "create_track" => action_create_track(project, args, discovered, focus),
         "set_track_mix" => action_set_track_mix(project, args, focus),
         "delete_track" => action_delete_track(project, args),
@@ -661,11 +771,22 @@ fn get_clip_detail(project: &Project, args: &Map<String, Value>) -> Result<Value
         .ok_or_else(|| format!("MIDI clip {clip_id} not found on track {}", track.name))?;
     let meter = clip_signature_map(project, clip.start_tick);
 
+    let lane_filter = args.get("lane").map(resolve_drum_lane).transpose()?;
+    let full = args.get("include_hits") == Some(&Value::Bool(true));
     let pattern_json = clip.pattern.as_ref().map(|pat| {
+        let mut hits=json!({});
         let mut variations = serde_json::Map::new();
         for bank in 0..4_u8 {
             let mut lanes = serde_json::Map::new();
             for lane in 0..16_u8 {
+                if lane_filter.is_some_and(|l|l!=lane){continue}
+                if full{
+                    let details=(0..pat.length).filter_map(|step|{
+                        let h=pat.hit(bank,lane,step)?;
+                        Some(json!({"step":step,"velocity":h.velocity,"chance":h.chance,"repeats":h.repeats,"accent":h.accent,"nudge":h.nudge}))
+                    }).collect::<Vec<_>>();
+                    if !details.is_empty(){hits[["A","B","C","D"][usize::from(bank)]][drum_lane_name(usize::from(lane))]=json!(details);}
+                }
                 let has_any = (0..pat.length).any(|step| pat.hit(bank, lane, step).is_some());
                 if has_any {
                     lanes.insert(
@@ -687,6 +808,7 @@ fn get_clip_detail(project: &Project, args: &Map<String, Value>) -> Result<Value
         for bank in 0..4_u8 {
             let mut lanes = serde_json::Map::new();
             for lane in 0..16_u8 {
+                if lane_filter.is_some_and(|l|l!=lane){continue}
                 let moved: serde_json::Map<String, Value> = (0..pat.length)
                     .filter_map(|step| {
                         let nudge = pat.hit(bank, lane, step)?.nudge;
@@ -717,13 +839,39 @@ fn get_clip_detail(project: &Project, args: &Map<String, Value>) -> Result<Value
             "seed": pat.seed,
             "swing": pat.swing,
             "in_sync": clip.pattern_in_sync(),
-            "variations": variations,
+            "variations": variations,"hits":hits,
         })
     });
 
-    let notes: Vec<Value> = clip
-        .notes
-        .iter()
+    let from = args
+        .get("start")
+        .map(|v| parse_position(v, &meter))
+        .transpose()?
+        .unwrap_or(0);
+    let end = if let Some(bars) = args.get("bars") {
+        meter.shift_bars(
+            from,
+            bars.as_i64()
+                .filter(|n| (1..=64).contains(n))
+                .ok_or("bars must be 1..64")?,
+        )
+    } else {
+        u64::MAX
+    };
+    let (offset, limit) = page_args(args, clip.notes.len().max(1), usize::MAX);
+    let filtered = clip.notes.iter().filter(|n| {
+        n.start_tick >= from
+            && n.start_tick < end
+            && lane_filter.is_none_or(|l| n.pitch == PITCHES[l as usize])
+    });
+    let total = filtered.clone().count();
+    let notes: Vec<Value> = filtered
+        .skip(offset)
+        .take(if args.get("include_notes") == Some(&Value::Bool(false)) {
+            0
+        } else {
+            limit
+        })
         .map(|n| {
             json!({
                 "id": n.id,
@@ -748,7 +896,7 @@ fn get_clip_detail(project: &Project, args: &Map<String, Value>) -> Result<Value
         "looped": clip.looped,
         "loop_length_ticks": clip.loop_length_ticks,
         "muted": clip.muted,
-        "pattern": pattern_json,
+        "pattern": pattern_json,"note_count":total,"next_offset":(offset.saturating_add(notes.len())<total&&!notes.is_empty()).then_some(offset.saturating_add(notes.len())),"takes":clip.takes.len(),"controllers":clip.control_events.len(),
         "notes": notes,
     }))
 }
@@ -1144,7 +1292,9 @@ fn action_create_track(
     project.normalize_derived_state();
     *focus = Some((track_id, None));
     let t = project.track(track_id).unwrap();
-    Ok(summarize_track(t, &project.signature_map()))
+    let mut result = summarize_track(t, &project.signature_map());
+    result["track_id"] = json!(track_id);
+    Ok(result)
 }
 
 fn action_set_track_mix(
@@ -1152,12 +1302,36 @@ fn action_set_track_mix(
     args: &Map<String, Value>,
     focus: &mut Option<(u64, Option<u64>)>,
 ) -> Result<Value, String> {
+    for (key, value) in args {
+        let valid = match key.as_str() {
+            "track" | "track_id" | "output_bus" => true,
+            "name" | "folder" => value.is_string(),
+            "muted" | "solo" | "mono" | "clear_sends" => value.is_boolean(),
+            "volume" | "pan" | "stereo_width" | "input_trim_db" => value.is_number(),
+            "sends" => value.is_array(),
+            _ => return Err(format!("Unknown mix setting {key}")),
+        };
+        if !valid {
+            return Err(format!("Invalid value for mix setting {key}"));
+        }
+    }
     let is_master = args
         .get("track")
         .and_then(Value::as_str)
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("master"))
         || args.get("track_id").and_then(Value::as_u64) == Some(MASTER_BUS_ID);
+    if args.contains_key("track") && args.contains_key("track_id") {
+        return Err("Use only one track selector".into());
+    }
     let track_id = if is_master {
+        if let Some(key) = args
+            .keys()
+            .find(|k| !matches!(k.as_str(), "track" | "track_id" | "volume" | "mono"))
+        {
+            return Err(format!(
+                "Master does not support {key}. Use volume or mono."
+            ));
+        }
         if let Some(vol) = args.get("volume").and_then(Value::as_f64) {
             project.master_volume = (vol as f32).clamp(0.0, 1.5);
         }
@@ -1173,6 +1347,11 @@ fn action_set_track_mix(
         resolve_track_id(project, args, "track")?
     };
 
+    if args.contains_key("mono")
+        || (args.contains_key("solo") && project.track(track_id).unwrap().is_return())
+    {
+        return Err("mono is master-only and return tracks do not support solo".into());
+    }
     if let Some(new_name) = args.get("name").and_then(Value::as_str) {
         project.rename_track(track_id, new_name);
     }
@@ -1249,7 +1428,9 @@ fn action_set_track_mix(
     }
     *focus = Some((track_id, None));
     let t = project.track(track_id).unwrap();
-    Ok(summarize_track(t, &project.signature_map()))
+    let mut result = summarize_track(t, &project.signature_map());
+    result["track_id"] = json!(track_id);
+    Ok(result)
 }
 
 fn action_delete_track(project: &mut Project, args: &Map<String, Value>) -> Result<Value, String> {
@@ -1596,8 +1777,17 @@ fn action_upsert_drum_pattern(
         None => 0,
     };
 
-    let (clip_id, existed) = if let Some(cid) = args.get("clip_id").and_then(Value::as_u64) {
-        (cid, true)
+    let track = project.track(track_id).unwrap();
+    let (clip_id, existed) = if args.contains_key("clip_id") || args.contains_key("clip") {
+        (resolve_clip_id(track, args)?, true)
+    } else if track
+        .clips
+        .iter()
+        .filter(|c| c.pattern.is_some() && c.start_tick == start_tick)
+        .count()
+        > 1
+    {
+        return Err("Multiple patterns at this position. Specify clip_id.".into());
     } else if let Some(existing) = project
         .track(track_id)
         .unwrap()
@@ -1848,6 +2038,23 @@ fn apply_lanes_to_variation(
         if let Some(grid) = val.as_str() {
             for (step, hit) in parse_step_grid(grid, pattern.length, default_vel)? {
                 let nudge = kept_nudge(lane, step);
+                // ASCII cannot encode probability or exact dynamics. Keep surviving
+                // hits when their glyph is unchanged, including accented ratchets.
+                let old = prior.hit(bank, lane, step);
+                let hit = if let Some(prev) = old
+                    && !clear_existing
+                {
+                    if crate::music::hit_glyph(prev) == crate::music::hit_glyph(hit) {
+                        prev
+                    } else {
+                        Hit {
+                            chance: prev.chance,
+                            ..hit
+                        }
+                    }
+                } else {
+                    hit
+                };
                 pattern.set(bank, lane, step, Some(Hit { nudge, ..hit }));
             }
         } else if let Some(steps) = val.as_array() {
@@ -2015,30 +2222,45 @@ fn action_write_midi_notes(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let clip_id = if let Some(cid) = args.get("clip_id") {
-        cid.as_u64()
-            .ok_or_else(|| "clip_id must be a non-negative integer".to_owned())?
-    } else if let Some(name) = clip_name
-        && let Some(found) = project
-            .track(track_id)
-            .unwrap()
+    let track = project.track(track_id).unwrap();
+    let mode = args
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("append")
+        .trim()
+        .to_ascii_lowercase();
+    if args.contains_key("clip_name") && clip_name.is_none() {
+        return Err("clip_name must be nonempty".into());
+    }
+    let existing = if args.contains_key("clip_id") || args.contains_key("clip") {
+        Some(resolve_clip_id(track, args)?)
+    } else if let Some(name) = clip_name {
+        let mut matching = track
             .clips
             .iter()
-            .find(|c| c.name.eq_ignore_ascii_case(name))
-            .map(|c| c.id)
-    {
+            .filter(|c| c.name.eq_ignore_ascii_case(name));
+        let found = matching.next().map(|c| c.id);
+        if matching.next().is_some() {
+            return Err("Multiple clips have this name. Use clip_id.".into());
+        }
         found
     } else if !args.contains_key("clip_start")
-        && clip_name.is_none()
-        && let Some(first) = project
-            .track(track_id)
-            .unwrap()
-            .clips
-            .iter()
-            .find(|c| c.pattern.is_none())
-            .map(|c| c.id)
+        && (mode == "clear" || track.clips.iter().any(|c| c.pattern.is_none()))
     {
-        first
+        Some(resolve_clip_id(track, args)?)
+    } else {
+        None
+    };
+    let clip_id = if let Some(id) = existing {
+        let c = project.clip(track_id, id).unwrap();
+        if clip_name.is_some_and(|name| !c.name.eq_ignore_ascii_case(name))
+            || args.contains_key("clip_start") && c.start_tick != clip_start
+        {
+            return Err("clip_name or clip_start conflicts with the selected clip".into());
+        }
+        id
+    } else if mode == "clear" {
+        return Err("Clear requires an existing clip".into());
     } else {
         let len_ticks = match args.get("clip_length") {
             Some(v) => parse_duration(v, &meter, clip_start)?,
@@ -2067,15 +2289,19 @@ fn action_write_midi_notes(
         project.set_clip_looped(track_id, clip_id, looped);
     }
 
-    let mode = args
-        .get("mode")
-        .and_then(Value::as_str)
-        .unwrap_or("append")
-        .trim()
-        .to_ascii_lowercase();
     match mode.as_str() {
         "append" => {}
         "replace" | "clear" => {
+            let c = project.clip(track_id, clip_id).unwrap();
+            if (!c.control_events.is_empty()
+                || !c.takes.is_empty()
+                || !c.trimmed_control_events.is_empty()
+                || !c.trimmed_notes.is_empty()
+                || !c.trimmed_takes.is_empty())
+                && args.get("discard_clip_data") != Some(&Value::Bool(true))
+            {
+                return Err("This clip contains controllers, takes or trimmed material. Use edit_midi_notes or explicitly set discard_clip_data:true to erase them.".into());
+            }
             project.clear_clip(track_id, clip_id);
         }
         other => {
@@ -2192,11 +2418,7 @@ fn action_transform_notes(
         .track(track_id)
         .ok_or_else(|| format!("track {track_id} not found"))?;
     let clip_id = resolve_clip_id(track, args)?;
-    let note_ids: Vec<u64> = args
-        .get("note_ids")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
-        .unwrap_or_default();
+    let note_ids = note_selection(track, clip_id, args)?;
     let op = args
         .get("operation")
         .and_then(Value::as_str)
@@ -2312,11 +2534,7 @@ fn action_edit_midi_notes(
         .ok_or_else(|| format!("clip {clip_id} not found on track {track_id}"))?;
     let meter = clip_signature_map(project, clip.start_tick);
 
-    let note_ids: Vec<u64> = args
-        .get("note_ids")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
-        .unwrap_or_default();
+    let note_ids = note_selection(track, clip_id, args)?;
     let filter_pitch = args.get("pitch_filter").map(parse_pitch).transpose()?;
     let start_from = args
         .get("start_from")
@@ -2344,7 +2562,7 @@ fn action_edit_midi_notes(
         let ids: Vec<u64> = clip
             .notes
             .iter()
-            .filter(|n| note_ids.is_empty() || note_ids.contains(&n.id))
+            .filter(|n| note_ids.is_empty() || note_ids.binary_search(&n.id).is_ok())
             .filter(|n| filter_pitch.is_none_or(|p| n.pitch == p))
             .filter(|n| match (start_from, start_to) {
                 (Some(from), Some(to)) if from == to => n.start_tick == from,
@@ -2494,11 +2712,7 @@ fn action_quantize_notes(
         .and_then(Value::as_f64)
         .unwrap_or(0.0)
         .clamp(0.0, 1.0) as f32;
-    let note_ids: Vec<u64> = args
-        .get("note_ids")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
-        .unwrap_or_default();
+    let note_ids = note_selection(track, clip_id, args)?;
 
     let meter = project.signature_map();
     let (clip_start, is_looped, loop_len, notes_snapshot) = {
@@ -2508,7 +2722,7 @@ fn action_quantize_notes(
         let snap: Vec<(u64, u64, u8)> = clip
             .notes
             .iter()
-            .filter(|n| note_ids.is_empty() || note_ids.contains(&n.id))
+            .filter(|n| note_ids.is_empty() || note_ids.binary_search(&n.id).is_ok())
             .map(|n| (n.id, n.start_tick, n.pitch))
             .collect();
         (
@@ -2849,6 +3063,9 @@ fn resolve_track_id(
     args: &Map<String, Value>,
     key: &str,
 ) -> Result<u64, String> {
+    if args.contains_key(key) && args.contains_key(&format!("{key}_id")) {
+        return Err(format!("Provide only one of {key} or {key}_id"));
+    }
     if let Some(v) = args.get(key) {
         return resolve_track_id_value(project, v);
     }
@@ -2896,47 +3113,94 @@ fn resolve_track_id_str(project: &Project, raw: &str) -> Result<u64, String> {
 }
 
 fn resolve_clip_id(track: &Track, args: &Map<String, Value>) -> Result<u64, String> {
-    if let Some(v) = args.get("clip_id").or_else(|| args.get("clip")) {
-        if let Some(id) = v.as_u64() {
-            if track.clips.iter().any(|c| c.id == id) {
-                return Ok(id);
-            }
-            return Err(format!(
-                "MIDI clip {id} not found on track {:?}",
-                track.name
-            ));
-        }
-        if let Some(s) = v.as_str() {
-            let trimmed = s.trim();
-            if let Ok(id) = trimmed.parse::<u64>()
-                && track.clips.iter().any(|c| c.id == id)
-            {
-                return Ok(id);
-            }
-            if let Some(c) = track
+    if args.contains_key("clip_id") && args.contains_key("clip") {
+        return Err("Use only one of clip or clip_id".into());
+    }
+    if args.get("clip_id").is_some_and(|v| !v.is_u64()) {
+        return Err("clip_id must be a non-negative integer. Use clip for a name.".into());
+    }
+    let selector = args.get("clip_id").or_else(|| args.get("clip"));
+    let id = selector.and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()));
+    if let Some(id) = id {
+        return track
+            .clips
+            .iter()
+            .any(|c| c.id == id)
+            .then_some(id)
+            .ok_or_else(|| format!("MIDI clip {id} not found on track {:?}", track.name));
+    }
+    let name = selector
+        .map(|v| {
+            v.as_str()
+                .map(str::trim)
+                .ok_or("clip must be an ID or name")
+        })
+        .transpose()?;
+    let mut found = track
+        .clips
+        .iter()
+        .filter(|c| name.is_none_or(|n| c.name.eq_ignore_ascii_case(n)));
+    let c = found
+        .next()
+        .ok_or_else(|| format!("No matching MIDI clip on track {:?}", track.name))?;
+    if found.next().is_some() {
+        return Err(format!(
+            "Ambiguous MIDI clip on {:?}. Use an ID. Candidates (id, start tick, end tick): {:?}",
+            track.name,
+            track
                 .clips
                 .iter()
-                .find(|c| c.name.eq_ignore_ascii_case(trimmed))
-            {
-                return Ok(c.id);
-            }
-            return Err(format!(
-                "MIDI clip {trimmed:?} not found on track {:?}",
-                track.name
-            ));
-        }
+                .filter(|c| name.is_none_or(|n| c.name.eq_ignore_ascii_case(n)))
+                .take(12)
+                .map(|c| (
+                    c.id,
+                    c.start_tick,
+                    c.start_tick.saturating_add(c.length_ticks)
+                ))
+                .collect::<Vec<_>>()
+        ));
     }
-    track
+    Ok(c.id)
+}
+
+fn note_selection(
+    track: &Track,
+    clip_id: u64,
+    args: &Map<String, Value>,
+) -> Result<Vec<u64>, String> {
+    let Some(value) = args.get("note_ids") else {
+        return Ok(Vec::new());
+    };
+    let ids = value
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or("note_ids must be a nonempty array. Omit it for a whole-clip transform.")?;
+    let clip = track
         .clips
-        .first()
-        .map(|c| c.id)
-        .ok_or_else(|| format!("track {:?} has no MIDI clips", track.name))
+        .iter()
+        .find(|c| c.id == clip_id)
+        .ok_or("Missing clip")?;
+    let valid: std::collections::HashSet<_> = clip.notes.iter().map(|n| n.id).collect();
+    let mut selected = Vec::new();
+    for (i, v) in ids.iter().enumerate() {
+        selected.push(
+            v.as_u64()
+                .filter(|n| valid.contains(n))
+                .ok_or_else(|| format!("note_ids[{i}] is not an ID in clip {clip_id}"))?,
+        );
+    }
+    selected.sort_unstable();
+    selected.dedup();
+    Ok(selected)
 }
 
 fn resolve_target_slot(
     project: &Project,
     args: &Map<String, Value>,
 ) -> Result<(u64, ClapPluginRole), String> {
+    if args.contains_key("track") && args.contains_key("track_id") {
+        return Err("Use only one track selector".into());
+    }
     let is_master = args
         .get("track")
         .and_then(Value::as_str)
@@ -2965,8 +3229,13 @@ fn resolve_target_slot(
     } else if matches!(slot_str.as_str(), "effect" | "fx") {
         let idx = args
             .get("effect_index")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as u8;
+            .map(|v| {
+                v.as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .ok_or("Invalid effect_index")
+            })
+            .transpose()?
+            .unwrap_or(0);
         ClapPluginRole::Effect(idx)
     } else {
         return Err(format!(

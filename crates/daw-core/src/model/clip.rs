@@ -235,6 +235,30 @@ impl Clip {
         }
     }
 
+    /// Playback occurrences overlapping a half-open clip-local range. Skip whole
+    /// cycles before the range without allocating all repetitions of the clip.
+    pub fn note_occurrences_in(
+        &self,
+        from: u64,
+        to: u64,
+    ) -> impl Iterator<Item = (&MidiNote, u64, u64)> {
+        let window = self.midi_occurrence_window();
+        let first = from / window.cycle;
+        let last = to
+            .div_ceil(window.cycle)
+            .min(window.complete + u64::from(window.tail > 0));
+        (first..last).flat_map(move |index| {
+            let base = index * window.cycle;
+            let end = base.saturating_add(window.cycle).min(self.length_ticks);
+            self.notes.iter().filter_map(move |note| {
+                let start = base.saturating_add(note.start_tick);
+                let until = start.saturating_add(note.duration_ticks.max(1)).min(end);
+                (start < end && start < to && until > from && from < to)
+                    .then_some((note, start, until))
+            })
+        })
+    }
+
     /// Bounded loop expansion shared by compilation and SMF export:
     /// (note, local_start, local_end) per repetition, each clamped at its
     /// cycle end and at the clip end (matching playback exactly).

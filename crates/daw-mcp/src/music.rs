@@ -540,18 +540,22 @@ pub fn format_step_grid(pattern: &Pattern, bank: u8, lane: u8) -> String {
         if step > 0 && step % 4 == 0 {
             out.push(' ');
         }
-        let ch = match pattern.hit(bank, lane, step) {
-            None => '.',
-            Some(hit) if hit.repeats > 1 => {
-                char::from_digit(u32::from(hit.repeats), 10).unwrap_or('x')
-            }
-            Some(hit) if hit.accent => 'X',
-            Some(hit) if hit.velocity <= 64 => 'o',
-            Some(_) => 'x',
-        };
+        let ch = pattern.hit(bank, lane, step).map_or('.', hit_glyph);
         out.push(ch);
     }
     out
+}
+
+pub(crate) fn hit_glyph(hit: daw_core::steps::Hit) -> char {
+    if hit.repeats > 1 {
+        char::from_digit(u32::from(hit.repeats), 10).unwrap_or('x')
+    } else if hit.accent {
+        'X'
+    } else if hit.velocity <= 64 {
+        'o'
+    } else {
+        'x'
+    }
 }
 
 #[cfg(test)]

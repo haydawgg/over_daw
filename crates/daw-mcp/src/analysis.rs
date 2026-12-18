@@ -63,6 +63,7 @@ pub struct TrackAnalysisDto {
     pub peak_dbfs: f32,
     pub rms_dbfs: f32,
     pub silent_warning: bool,
+    pub spectral_balance: SpectralBalanceDto,
 }
 
 fn custom_wav_path(
@@ -352,6 +353,12 @@ fn bounce_with_stem_renderer(
                 has_content_in_range,
                 peak_dbfs: amp_to_db(peak),
                 rms_dbfs: amp_to_db(rms_amp),
+                spectral_balance: compute_spectral_balance(
+                    stem_audio.sample_rate,
+                    stem_audio.left_slice(),
+                    stem_audio.right_slice(),
+                    Some(96),
+                ),
                 silent_warning: !track.muted
                     && has_content_in_range
                     && peak < SILENCE_PEAK_THRESHOLD,
@@ -381,6 +388,60 @@ fn bounce_with_stem_renderer(
         }
     }
 
+    // Broad-band overlap is a listening cue. It cannot establish perceptual masking.
+    let mut overlap = Vec::new();
+    let bands = |b: &SpectralBalanceDto| {
+        [
+            b.sub_20_60_hz_pct,
+            b.bass_60_250_hz_pct,
+            b.low_mid_250_500_hz_pct,
+            b.mid_500_2k_hz_pct,
+            b.presence_2k_6k_hz_pct,
+            b.air_6k_20k_hz_pct,
+        ]
+    };
+    for (i, left) in track_reports.iter().enumerate() {
+        if left.muted || !left.has_content_in_range || left.silent_warning {
+            continue;
+        }
+        if left.rms_dbfs < mix.rms_dbfs - 30. {
+            diagnostics.push(format!(
+                "{} (#{}): RMS is over 30 dB below the mix. Check that its level is intentional.",
+                left.name, left.track_id
+            ));
+        }
+        for right in &track_reports[..i] {
+            if right.muted
+                || !right.has_content_in_range
+                || right.silent_warning
+                || (left.rms_dbfs - right.rms_dbfs).abs() > 12.
+            {
+                continue;
+            }
+            let shared = bands(&left.spectral_balance)
+                .into_iter()
+                .zip(bands(&right.spectral_balance))
+                .enumerate()
+                .map(|(idx, (a, b))| (idx, a.min(b)))
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((idx, share)) = shared
+                && share >= 40.
+            {
+                let band = [
+                    "20–60 Hz",
+                    "60–250 Hz",
+                    "250–500 Hz",
+                    "500 Hz–2 kHz",
+                    "2–6 kHz",
+                    "6–20 kHz",
+                ][idx];
+                overlap.push(json!({"tracks":[left.track_id,right.track_id],"band":band,"shared_min_pct":share}));
+                if overlap.len() <= 4 {
+                    diagnostics.push(format!("{} (#{}), {} (#{}): both concentrate energy at {band}. Listen together for possible masking before adjusting EQ.",left.name,left.track_id,right.name,right.track_id));
+                }
+            }
+        }
+    }
     // A racing writer can still claim the name after preflight. Never
     // replace it or remove anything at the caller's destination on error.
     check_cancelled()?;
@@ -415,7 +476,7 @@ fn bounce_with_stem_renderer(
         "mix": mix,
         "tracks": track_reports,
         "stem_failures": stem_failures,
-        "diagnostics": diagnostics,
+        "diagnostics": diagnostics,"spectral_overlap":overlap,
     }))
 }
 
@@ -475,11 +536,17 @@ pub fn analyze_decoded_audio(audio: &DecodedAudio, summary_peak: Option<f32>) ->
             audio.sample_rate,
             &left[..frames],
             &right[..frames],
+            None,
         ),
     }
 }
 
-fn compute_spectral_balance(sample_rate: u32, left: &[f32], right: &[f32]) -> SpectralBalanceDto {
+fn compute_spectral_balance(
+    sample_rate: u32,
+    left: &[f32],
+    right: &[f32],
+    max_windows: Option<usize>,
+) -> SpectralBalanceDto {
     if left.is_empty() || sample_rate == 0 {
         return SpectralBalanceDto {
             sub_20_60_hz_pct: 0.0,
@@ -540,7 +607,7 @@ fn compute_spectral_balance(sample_rate: u32, left: &[f32], right: &[f32]) -> Sp
         if pos + FFT_SIZE >= left.len() {
             break;
         }
-        pos += FFT_HOP;
+        pos += max_windows.map_or(FFT_HOP, |count| FFT_HOP.max(left.len().div_ceil(count)));
     }
 
     let total: f64 = bands.iter().sum();

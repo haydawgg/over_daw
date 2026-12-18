@@ -2073,6 +2073,18 @@ impl DawApp {
                 }
             }
         });
+        if !self
+            .coproducer
+            .highlighted_parameters(track_id, cfg.uid, ui_time)
+            .is_empty()
+        {
+            ui.painter().rect_stroke(
+                card.response.rect,
+                4.,
+                egui::Stroke::new(2., role::ACCENT),
+                egui::StrokeKind::Inside,
+            );
+        }
         if self.device_chain.reveal == Some(key) {
             ui.scroll_to_rect(card.response.rect, Some(egui::Align::Center));
             self.device_chain.reveal = None;
@@ -2180,6 +2192,19 @@ impl DawApp {
             ClapPluginRole::Instrument => 0,
             ClapPluginRole::Effect(i) => i + 1,
         };
+        if let Some(uid) = self.device_chain_param_uid(track_id, role_slot)
+            && self
+                .coproducer
+                .highlighted_parameters(track_id, uid, self.last_ui_time)
+                .contains(&param.id)
+        {
+            ui.painter().rect_stroke(
+                resp.rect,
+                4.,
+                egui::Stroke::new(1.5, role::ACCENT),
+                egui::StrokeKind::Inside,
+            );
+        }
         if self.midi_learn.mode {
             let target = daw_core::MidiLearnTarget::ClapParam {
                 track_id,

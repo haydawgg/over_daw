@@ -131,10 +131,13 @@ pub fn tool_call_response(id: Value, result: Result<Value, String>) -> JsonRpcRe
                 "isError": false,
             })
         }
-        Err(err) => json!({
-            "content": [{ "type": "text", "text": err }],
-            "isError": true,
-        }),
+        Err(err) => {
+            let detail = serde_json::from_str::<Value>(&err)
+                .ok()
+                .filter(|v| v["code"] == "invalid_action")
+                .unwrap_or_else(|| json!({"code":"request_failed","message":err}));
+            json!({"content":[{"type":"text","text":err}],"isError":true,"structuredContent":detail})
+        }
     };
     JsonRpcResponse::ok(id, response)
 }
@@ -204,12 +207,12 @@ pub fn handle_request(
 
 fn server_instructions() -> &'static str {
     "You are a live co-producer inside OverDAW. \
-     Start by calling get_session_overview and list_plugins to inspect existing tracks and instruments. \
+     Start with get_musical_context. Use its cursor as since to read changes. Only call list_plugins when discovering a device. Use list_sections for arrangement work. \
      Musical positions accept bar.beat.sixteenth strings like \"1.1.1\" (1-based), \"2 bars\", beat numbers, or {\"ticks\": N} (PPQ=960). \
      For drums, prefer upsert_drum_pattern with ASCII grids ('.' rest, 'x' hit, 'X' accent, 'o' ghost, '2'-'4' ratchets) and per-lane swing, \
      or search_samples + load_drum_rack_pad to build custom sample-based Drum Rack kits. \
      Use edit_midi_notes and quantize_notes for surgical MIDI refinements, and bounce_and_analyze to verify loudness, headroom, spectral balance, and silent tracks. \
-     Prefer batch when creating a beat section or multi-track setup so the user gets one clean Ctrl+Z undo step. After a batch dry run, apply with the same actions and its preview_id. If stale, preview again."
+     Prefer batch when creating a beat section or multi-track setup so the user gets one clean Ctrl+Z undo step. Stage with dry_run:true. Offer audition_preview before approval. Use apply_preview or discard_preview with its preview_id. If stale, preview again."
 }
 
 /// Static MCP resource descriptors.
@@ -253,7 +256,7 @@ pub fn resource_templates() -> Vec<Value> {
 /// JSON schemas for all OverDAW Live Co-Producer MCP tools.
 #[must_use]
 pub fn tool_definitions() -> Vec<Value> {
-    vec![
+    let mut tools = vec![
         json!({
             "name": "get_session_overview",
             "description": "Inspect the live OverDAW project: tempo, time signature, loop region, markers, tracks, routing, mounted plug-ins, clip spans, and current transport/meters.",
@@ -270,7 +273,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "required": ["track"],
                 "properties": {
                     "track": { "description": "Track ID (number) or exact track name (string)." },
-                    "clip": { "description": "Optional MIDI clip ID or name; defaults to the first MIDI clip on the track." }
+                    "clip": { "description": "MIDI clip ID or unique name. Required if several clips exist." }
                 }
             }
         }),
@@ -558,7 +561,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "track": { "description": "Track ID or name." },
                     "clip": { "description": "Optional clip ID or name." },
                     "operation": { "type": "string", "enum": ["humanize", "chop", "strum", "transpose", "scale_time", "legato", "reverse", "invert"] },
-                    "note_ids": { "type": "array", "items": { "type": "integer" } },
+                    "note_ids": { "type": "array", "minItems":1, "items": { "type": "integer" } },
                     "timing_ticks": { "type": "integer", "description": "For humanize (default 16)." },
                     "velocity_range": { "type": "integer", "description": "For humanize (default 10)." },
                     "seed": { "type": "integer", "description": "For humanize." },
@@ -579,7 +582,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "track": { "description": "Track ID or name." },
                     "clip": { "description": "Optional clip ID or name." },
-                    "note_ids": { "type": "array", "items": { "type": "integer" } },
+                    "note_ids": { "type": "array", "minItems":1, "items": { "type": "integer" } },
                     "pitch_filter": { "description": "Only match notes with this pitch (e.g. \"E4\" or 64)." },
                     "start_from": { "description": "Match notes starting at or after this clip-local position." },
                     "start_to": { "description": "Match notes starting before this clip-local position (exact match if equal to start_from)." },
@@ -605,7 +608,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "grid": { "type": "string", "enum": ["bar", "beat", "1/1", "1/4", "1/8", "1/8t", "1/16", "1/16t", "1/32"], "default": "1/16", "description": "Bar and beat follow the meter. Fractions are fixed note values." },
                     "strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 1.0 },
                     "swing": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0 },
-                    "note_ids": { "type": "array", "items": { "type": "integer" } }
+                    "note_ids": { "type": "array", "minItems":1, "items": { "type": "integer" } }
                 }
             }
         }),
@@ -672,14 +675,14 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "batch",
-            "description": "Execute multiple project-editing tools atomically inside ONE Ctrl+Z undo step.",
+            "description": "One undo step. Batch parameter edits support built-ins only. Use {from_action: 1/track_id} with a string path as an argument to reference an earlier numeric result. Index actions from 1 and arrays from 0, e.g. 2/clips/0/clip_id.",
             "inputSchema": {
                 "type": "object",
                 "required": ["actions"],
                 "properties": {
                     "label": { "type": "string", "description": "Short undo/status label for this musical action." },
-                    "dry_run": { "type": "boolean", "description": "Stage these actions without editing. Returns a single-use preview_id and replaces the previous preview." },
-                    "preview_id": { "type": "string", "description": "Required to apply a pending preview. Repeat its exact actions without dry_run. Preview again after edits or undo." },
+                    "dry_run": { "type": "boolean", "description": "Stage these actions without editing. Returns a single-use preview_id. Replaces previous proposals unless keep_previous is true." },
+                    "preview_id": { "type": "string", "description": "Legacy apply by replaying exact actions. Prefer apply_preview with only the ID. Preview again after edits or undo." },
                     "actions": {
                         "type": "array",
                         "minItems": 1,
@@ -696,7 +699,183 @@ pub fn tool_definitions() -> Vec<Value> {
                 }
             }
         }),
-    ]
+    ];
+    extend_tools(&mut tools);
+    tools
+}
+
+fn extend_tools(tools: &mut Vec<Value>) {
+    let id = json!({"type":"integer","minimum":0});
+    let target = json!({"description":"Track ID or unique name"});
+    let position = json!({"description":"Musical position or ticks object"});
+    let string = json!({"type":"string"});
+    let boolean = json!({"type":"boolean"});
+    for tool in tools.iter_mut() {
+        let name = tool["name"].as_str().unwrap().to_owned();
+        let props = &mut tool["inputSchema"]["properties"];
+        match name.as_str() {
+            "get_clip_detail" => {
+                props["start"] = json!({"description":"Clip-local start, inclusive"});
+                props["bars"] = json!({"type":"integer","minimum":1,"maximum":64});
+                props["offset"] = id.clone();
+                props["limit"] = id.clone();
+                props["lane"] = json!({"description":"Drum lane name or index"});
+                props["include_hits"] = json!({"type":"boolean","description":"Return exact pattern.hits per variation and lane, suitable for upsert_drum_pattern variations."});
+                props["include_notes"] = json!({"type":"boolean","default":true});
+            }
+            "write_midi_notes" => {
+                props["discard_clip_data"] = json!({"type":"boolean","default":false,"description":"Allow replace/clear to erase controllers, takes and trimmed material."});
+                props["clip"] =
+                    json!({"description":"Alternative to clip_id. Existing unique name or ID."});
+            }
+            "upsert_drum_pattern" | "edit_midi_notes" | "transform_notes" | "quantize_notes" => {
+                props["clip_id"] = id.clone();
+            }
+            "batch" => {
+                props["description"] = json!({"type":"string","description":"Short musical explanation of what to listen for, up to 1024 UTF-8 bytes."});
+                props["keep_previous"] = json!({"type":"boolean","description":"Keep up to four alternative proposals, including this one."});
+            }
+            "set_track_mix" => {
+                tool["description"] = json!(
+                    "Track mix and routing. Master accepts only volume and mono. Return tracks cannot solo."
+                )
+            }
+            _ => {}
+        }
+    }
+    let mut bounce = tools
+        .iter()
+        .find(|t| t["name"] == "bounce_and_analyze")
+        .unwrap()
+        .clone();
+    bounce["name"] = json!("analyze_mix");
+    bounce["description"] = json!(
+        "Bounce to a new WAV and analyze level, spectrum, quiet tracks and possible masking. Requires write access. Keep analyze_tracks enabled for track comparisons."
+    );
+    tools.push(bounce);
+    let mut add = |name: &str, description: &str, required: &[&str], properties: Value| {
+        tools.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","required":required,"properties":properties}}))
+    };
+    let bars = json!({"type":"integer","minimum":1,"maximum":64,"default":1});
+    add(
+        "get_musical_context",
+        "Start here. Selected clip or playhead bar, nearby sections, tracks, note IDs, write blocker and pending preview. Use since with a recent cursor for changes only. Page tracks or changes with offset and notes with note_offset.",
+        &[],
+        json!({"track":target,"start":position,"bars":bars,"since":string,"offset":id,"note_offset":id,"limit":id}),
+    );
+    add(
+        "list_sections",
+        "List section marker IDs and timeline bounds.",
+        &[],
+        json!({}),
+    );
+    add(
+        "analyze_harmony",
+        "Estimate a key and per-bar major or minor triads from MIDI. Defaults to bar 1.",
+        &[],
+        json!({"track":target,"start":position,"bars":bars}),
+    );
+    add(
+        "edit_arrangement",
+        "Add a named section at position. Copy or move before position. Delete removes the section and its music. Existing sections require marker_id.",
+        &["operation"],
+        json!({"operation":{"enum":["add","rename","move","copy","duplicate","delete"],"type":"string"},"marker_id":id,"name":string,"position":position}),
+    );
+    add(
+        "duplicate_section",
+        "Insert a copy including clips, markers, tempo and automation immediately after a section. Returns marker_id and clips with new IDs.",
+        &["marker_id"],
+        json!({"marker_id":id}),
+    );
+    for audio in [false, true] {
+        let mut ops = vec![
+            "move",
+            "duplicate",
+            "resize",
+            "split",
+            "trim_start",
+            "delete",
+        ];
+        if audio {
+            ops.extend(["gain", "fade", "stretch"])
+        }
+        let mut props = json!({"track":target,"clip_id":id,"operation":{"type":"string","enum":ops},"position":position,"length":{"description":"Musical duration for resize or stretch"}});
+        if audio {
+            props["gain"] = json!({"type":"number","minimum":0,"maximum":2});
+            props["fade_in"] = json!({"description":"Fade duration, 0 to clear"});
+            props["fade_out"] = props["fade_in"].clone();
+        }
+        add(
+            if audio {
+                "edit_audio_clips"
+            } else {
+                "edit_clips"
+            },
+            if audio {
+                "Edit an audio clip. Stretch preserves source duration on unlooped clips without warp pins. Move, duplicate, trim_start and split take timeline position."
+            } else {
+                "Edit a MIDI clip. Move, duplicate, trim_start and split take timeline position. Split returns right clip_id."
+            },
+            &["track", "clip_id", "operation"],
+            props,
+        );
+    }
+    add(
+        "edit_automation",
+        "Merge points by timeline position. Volume 0..1.5, pan -1..1, plug-in parameter normalized 0..1. Use param_id from list_plugin_params. Built-in and existing third-party lanes. replace clears the entire lane.",
+        &["track", "lane"],
+        json!({"track":target,"lane":{"type":"string","enum":["volume","pan","parameter"]},"slot":string,"effect_index":id,"param_id":id,"replace":boolean,"enabled":boolean,"points":{"type":"array","minItems":1,"maxItems":2048,"items":{"type":"object","required":["position","value"],"properties":{"position":position,"value":{"type":"number"},"curve":{"type":"number","minimum":-1,"maximum":1}}}}}),
+    );
+    add(
+        "edit_drum_hits",
+        "Insert, patch or delete individual zero-based steps. Omitted attributes of existing hits are preserved.",
+        &["track", "clip_id", "hits"],
+        json!({"track":target,"clip_id":id,"variation":{"description":"A to D or 0 to 3"},"hits":{"type":"array","minItems":1,"maxItems":1024,"items":{"type":"object","required":["lane","step"],"properties":{"lane":{"description":"Drum alias or index"},"step":id,"velocity":id,"chance":id,"repeats":id,"accent":boolean,"nudge":{"type":"integer"},"delete":boolean}}}}),
+    );
+    add(
+        "apply_groove",
+        "Pull target note starts toward nearest source onsets in timeline ticks, optionally filtering source pitch (e.g. kick 36). Target edits affect all repeats.",
+        &["track", "clip_id", "source_track", "source_clip"],
+        json!({"track":target,"clip_id":id,"source_track":target,"source_clip":id,"source_pitch":{},"strength":{"type":"number","minimum":0,"maximum":1},"window_ticks":{"type":"integer","default":120,"maximum":3840},"note_ids":{"type":"array","items":id,"minItems":1}}),
+    );
+    add(
+        "mix_snapshot",
+        "Capture (overwrite) or recall one of the two project mixer snapshots. Stage recall with batch dry_run for comparison.",
+        &["operation", "slot"],
+        json!({"operation":{"type":"string","enum":["capture","recall"]},"slot":{"type":"string","enum":["A","B"]}}),
+    );
+    add(
+        "get_preview_status",
+        "List proposals or retrieve the state and paged changes for an ID, including recent applied and discarded receipts.",
+        &[],
+        json!({"preview_id":string,"offset":id,"limit":id}),
+    );
+    add(
+        "apply_preview",
+        "Apply the exact reviewed proposal once. Invalidates alternatives.",
+        &["preview_id"],
+        json!({"preview_id":string}),
+    );
+    add(
+        "discard_preview",
+        "Discard one proposal without changing the song.",
+        &["preview_id"],
+        json!({"preview_id":string}),
+    );
+    add(
+        "audition_preview",
+        "Prepare a short original/proposed A/B in the desktop without applying. Poll with status, then play original or proposed. Stop cancels playback and pending work.",
+        &["preview_id", "action"],
+        json!({"preview_id":string,"action":{"type":"string","enum":["prepare","status","original","proposed","stop"]},"start":position,"bars":{"type":"integer","minimum":1,"maximum":8},"matched":{"type":"boolean","default":true}}),
+    );
+    let names = tools
+        .iter()
+        .filter(|t| crate::tools::supports_batch_action(t["name"].as_str().unwrap()))
+        .map(|t| t["name"].clone())
+        .collect::<Vec<_>>();
+    let batch = tools.iter_mut().find(|t| t["name"] == "batch").unwrap();
+    batch["inputSchema"]["properties"]["actions"]["items"]["properties"]["tool"]["enum"] =
+        json!(names);
 }
 
 #[cfg(test)]

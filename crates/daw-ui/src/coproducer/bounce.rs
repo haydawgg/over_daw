@@ -176,6 +176,24 @@ pub(super) fn draw_report(ui: &mut egui::Ui, report: &Value) {
                     ui.end_row();
                 }
             });
+        let bands = &report["mix"]["spectral_balance"];
+        ui.collapsing("Frequency balance", |ui| {
+            for (name, key) in [
+                ("20–60 Hz", "sub_20_60_hz_pct"),
+                ("60–250 Hz", "bass_60_250_hz_pct"),
+                ("250–500 Hz", "low_mid_250_500_hz_pct"),
+                ("500 Hz–2 kHz", "mid_500_2k_hz_pct"),
+                ("2–6 kHz", "presence_2k_6k_hz_pct"),
+                ("6–20 kHz", "air_6k_20k_hz_pct"),
+            ] {
+                if let Some(pct) = bands[key].as_f64() {
+                    ui.add(
+                        egui::ProgressBar::new(pct as f32 / 100.)
+                            .text(format!("{name} · {pct:.1}%")),
+                    );
+                }
+            }
+        });
         if !paired {
             ui.weak("Bounce again with the same range and settings to compare.");
         }

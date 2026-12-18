@@ -26,6 +26,12 @@ impl DawApp {
             ui.label(theme::heading(
                 preview.label().trim_start_matches("Co-Producer: "),
             ));
+            if !preview.description().is_empty() {
+                ui.label(preview.description());
+            }
+            for message in preview.warnings() {
+                ui.colored_label(theme::role::DANGER, message);
+            }
             ui.add_space(3.0);
             let height = (ui.ctx().content_rect().height() * 0.44).clamp(96., 380.);
             egui::Frame::new()
@@ -70,8 +76,14 @@ impl DawApp {
                 }
             });
         });
+        self.draw_audition(ui, &id, blocked.is_none());
+        if discard || apply {
+            self.cancel_audition();
+        }
         if discard {
-            self.coproducer.preview = None;
+            let ui_time = self.last_ui_time;
+            let _ =
+                daw_mcp::tools::discard_preview(&mut DawAppMcpAdapter { app: self, ui_time }, &id);
             self.coproducer.record_activity("Preview discarded");
         } else if apply {
             let ui_time = self.last_ui_time;

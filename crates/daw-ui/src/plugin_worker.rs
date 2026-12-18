@@ -262,9 +262,20 @@ pub(crate) struct McpBounce {
 const MCP_WORKER_TIMEOUT: Duration = Duration::from_secs(55);
 
 pub(crate) fn mcp_bounce(job: McpBounce) -> Result<serde_json::Value, String> {
+    mcp_bounce_controlled(job, None)
+}
+
+pub(crate) fn mcp_bounce_controlled(
+    job: McpBounce,
+    cancel: Option<&AtomicBool>,
+) -> Result<serde_json::Value, String> {
     let workspace =
         daw_mcp::analysis::bounce_workspace(&job.project, job.origin.as_deref(), &job.args)?;
-    fn run(job: McpBounce, workspace: &Path) -> io::Result<Result<serde_json::Value, String>> {
+    fn run(
+        job: McpBounce,
+        workspace: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> io::Result<Result<serde_json::Value, String>> {
         let dir = tempfile::tempdir()?;
         let input = dir.path().join("bounce.json");
         let output = dir.path().join("result.json");
@@ -278,12 +289,13 @@ pub(crate) fn mcp_bounce(job: McpBounce) -> Result<serde_json::Value, String> {
             Some(MCP_WORKER_TIMEOUT),
             None,
             None,
-            None,
+            cancel,
             None,
         )?;
         Ok(serde_json::from_reader(fs::File::open(output)?)?)
     }
-    run(job, workspace.path()).map_err(|err| format!("Offline bounce worker failed: {err}"))?
+    run(job, workspace.path(), cancel)
+        .map_err(|err| format!("Offline bounce worker failed: {err}"))?
 }
 
 pub fn run_requested() -> Option<io::Result<()>> {

@@ -101,7 +101,34 @@ fn route(id: Option<u64>) -> String {
     id.map_or_else(|| "None".into(), |n| format!("track #{n}"))
 }
 
+fn lane_changes(
+    out: &mut Vec<String>,
+    name: &str,
+    a: &daw_core::AutomationLane,
+    b: &daw_core::AutomationLane,
+) {
+    if a != b {
+        out.push(format!(
+            "{name} automation · {} → {} points, {}",
+            a.points.len(),
+            b.points.len(),
+            if b.enabled { "on" } else { "off" }
+        ));
+    }
+}
+
 fn automation(out: &mut Vec<String>, a: &[ParamLane], b: &[ParamLane]) {
+    for l in b {
+        let old = a
+            .iter()
+            .find(|x| x.plugin_uid == l.plugin_uid && x.param_id == l.param_id);
+        lane_changes(
+            out,
+            &l.name,
+            old.map(|x| &x.lane).unwrap_or(&Default::default()),
+            &l.lane,
+        );
+    }
     for lane in a.iter().filter(|l| l.lane.is_active()) {
         let matching = b
             .iter()
@@ -136,6 +163,13 @@ fn track_details(old: Option<&Track>, new: Option<&Track>) -> Vec<String> {
         if a.patch != b.patch || a.filter != b.filter {
             out.push("Synth patch changed".into());
         }
+        lane_changes(
+            &mut out,
+            "Volume",
+            &a.volume_automation,
+            &b.volume_automation,
+        );
+        lane_changes(&mut out, "Pan", &a.pan_automation, &b.pan_automation);
         automation(&mut out, &a.param_automation, &b.param_automation);
     }
     plugins(
@@ -156,7 +190,33 @@ fn track_details(old: Option<&Track>, new: Option<&Track>) -> Vec<String> {
 fn midi_details(a: Option<&Clip>, b: Option<&Clip>) -> Vec<String> {
     let mut out = Vec::new();
     if let (Some(x), Some(y)) = (a, b) {
+        delta(&mut out, "Start (ticks)", x.start_tick, y.start_tick);
         delta(&mut out, "Length (ticks)", x.length_ticks, y.length_ticks);
+        delta(
+            &mut out,
+            "Controllers",
+            x.control_events.len(),
+            y.control_events.len(),
+        );
+        delta(&mut out, "Takes", x.takes.len(), y.takes.len());
+        delta(
+            &mut out,
+            "Trimmed takes",
+            x.trimmed_takes.len(),
+            y.trimmed_takes.len(),
+        );
+        delta(
+            &mut out,
+            "Trimmed notes",
+            x.trimmed_notes.len(),
+            y.trimmed_notes.len(),
+        );
+        delta(
+            &mut out,
+            "Trimmed controllers",
+            x.trimmed_control_events.len(),
+            y.trimmed_control_events.len(),
+        );
         delta(&mut out, "Loop", x.looped, y.looped);
         if x.notes != y.notes {
             let mut counts = [0; 3];
@@ -185,9 +245,32 @@ fn midi_details(a: Option<&Clip>, b: Option<&Clip>) -> Vec<String> {
     out
 }
 
-pub(super) fn changes(before: &Project, after: &Project) -> Vec<PreviewChange> {
+pub(crate) fn changes(before: &Project, after: &Project) -> Vec<PreviewChange> {
     let mut rows = Vec::new();
     let mut details = Vec::new();
+    if before.markers != after.markers {
+        details.push(format!(
+            "Sections changed · {} → {} markers",
+            before.markers.len(),
+            after.markers.len()
+        ));
+    }
+    if before.tempo_points != after.tempo_points
+        || before.signature_points != after.signature_points
+    {
+        details.push("Tempo or meter map changed".into())
+    }
+    for (i, (a, b)) in before.mixes.iter().zip(&after.mixes).enumerate() {
+        if a != b {
+            details.push(format!("Mix {} captured", ["A", "B"][i]));
+        }
+    }
+    lane_changes(
+        &mut details,
+        "Master volume",
+        &before.master_volume_automation,
+        &after.master_volume_automation,
+    );
     let (a, b) = (&before.transport, &after.transport);
     delta(&mut details, "Tempo (BPM)", a.bpm, b.bpm);
     let meter = |s: TimeSignature| format!("{}/{}", s.numerator, s.denominator);
@@ -277,6 +360,10 @@ pub(super) fn changes(before: &Project, after: &Project) -> Vec<PreviewChange> {
             let mut details = Vec::new();
             if let (Some(l), Some(r)) = (x, y) {
                 delta(&mut details, "Start (ticks)", l.start_tick, r.start_tick);
+                delta(&mut details, "Gain", l.gain, r.gain);
+                delta(&mut details, "Fade in", l.fade_in_ticks, r.fade_in_ticks);
+                delta(&mut details, "Fade out", l.fade_out_ticks, r.fade_out_ticks);
+                delta(&mut details, "Follow tempo", l.follow_tempo, r.follow_tempo);
                 delta(
                     &mut details,
                     "Length (ticks)",

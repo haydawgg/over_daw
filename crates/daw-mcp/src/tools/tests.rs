@@ -2,6 +2,7 @@ use super::*;
 use daw_core::{CommitKind, CommitOutcome, EditLog};
 
 pub(crate) struct TestHost {
+    memory: SessionMemory,
     pub project: Project,
     pub edits: EditLog,
     pub preview: Option<BatchPreview>,
@@ -18,6 +19,7 @@ pub(crate) struct TestHost {
 impl Default for TestHost {
     fn default() -> Self {
         Self {
+            memory: Default::default(),
             project: Project::demo_4bar(),
             edits: EditLog::default(),
             preview: None,
@@ -38,6 +40,9 @@ impl LiveHostBackend for TestHost {
         &self.project
     }
 
+    fn memory(&mut self) -> &mut SessionMemory {
+        &mut self.memory
+    }
     fn batch_preview(&mut self) -> &mut Option<BatchPreview> {
         &mut self.preview
     }
@@ -1254,4 +1259,356 @@ fn staged_batch_is_bound_to_exact_actions_single_use_and_preserves_transport() {
     assert_eq!(host.edits.undo_len(), 1);
     host.undo().unwrap();
     assert_eq!(host.project, before);
+}
+
+#[test]
+fn selectors_cannot_expand_an_edit_or_clear_the_wrong_clip() {
+    let mut h = TestHost::default();
+    let t = h.project.add_track("Keys").unwrap();
+    let a = h.project.add_clip(t, "Motif", 0, 3840).unwrap();
+    let b = h.project.add_clip(t, "Motif", 3840, 3840).unwrap();
+    for c in [a, b] {
+        h.project.add_note(t, c, 60, 99, 15, 120).unwrap();
+    }
+    let before = h.project.clone();
+    for args in [
+        json!({"track":t,"clip":"Motif","all":true,"delete":true}),
+        json!({"track":t,"all":true,"delete":true}),
+        json!({"track":t,"clip":a,"clip_id":b,"all":true,"delete":true}),
+    ] {
+        assert!(call_tool(&mut h, "edit_midi_notes", &args).is_err());
+    }
+    for bad in [json!([]), json!(["stale"]), json!([99999]), json!(null)] {
+        for tool in ["quantize_notes", "transform_notes", "edit_midi_notes"] {
+            let args = json!({"track":t,"clip":b,"operation":"transpose","semitones":3,"note_ids":bad,"pitch_filter":60,"delete":true});
+            assert!(call_tool(&mut h, tool, &args).is_err());
+            let batch = json!({"dry_run":true,"actions":[{"tool":tool,"args":args}]});
+            assert!(call_tool(&mut h, "batch", &batch).is_err());
+        }
+    }
+    assert_eq!(h.project, before);
+    assert_eq!(h.edits.undo_len(), 0);
+    call_tool(
+        &mut h,
+        "write_midi_notes",
+        &json!({"track":t,"clip":b,"mode":"clear"}),
+    )
+    .unwrap();
+    assert_eq!(h.project.clip(t, a).unwrap().notes.len(), 1);
+    assert!(h.project.clip(t, b).unwrap().notes.is_empty());
+}
+
+#[test]
+fn controller_loss_requires_consent_and_appears_in_the_preview() {
+    let mut h = TestHost::default();
+    let t = h.project.add_track("Keys").unwrap();
+    let c = h.project.add_clip(t, "CC", 0, 3840).unwrap();
+    let id = h.project.allocate_id();
+    let clip = h.project.clip_mut(t, c).unwrap();
+    clip.control_events.push(daw_core::MidiControlPoint {
+        id,
+        tick: 100,
+        kind: daw_core::MidiControlKind::ControlChange(1),
+        value: 45,
+        channel: None,
+    });
+    clip.takes.push(Default::default());
+    let before = h.project.clone();
+    let mut args = json!({"track":t,"clip_id":c,"mode":"clear"});
+    assert!(
+        call_tool(&mut h, "write_midi_notes", &args)
+            .unwrap_err()
+            .contains("discard_clip_data")
+    );
+    assert_eq!(h.project, before);
+    args["discard_clip_data"] = json!(true);
+    let staged = call_tool(
+        &mut h,
+        "batch",
+        &json!({"dry_run":true,"actions":[{"tool":"write_midi_notes","args":args}]}),
+    )
+    .unwrap();
+    let details = staged["changes"].to_string();
+    assert!(
+        details.contains("Controllers 1 → 0") && details.contains("Takes 1 → 0"),
+        "{details}"
+    );
+    call_tool(
+        &mut h,
+        "apply_preview",
+        &json!({"preview_id":staged["preview_id"]}),
+    )
+    .unwrap();
+    h.undo().unwrap();
+    assert_eq!(h.project, before);
+}
+
+#[test]
+fn drum_round_trip_and_sparse_changes_preserve_custom_groove() {
+    let mut h = TestHost::default();
+    let t = h.project.add_track("Kit").unwrap();
+    let args = json!({"track":t,"lanes":{"kick":[{"step":0,"velocity":73,"chance":37,"repeats":2,"accent":true,"nudge":11}],"snare":"....x"}});
+    let c = call_tool(&mut h, "upsert_drum_pattern", &args).unwrap()["clip_id"]
+        .as_u64()
+        .unwrap();
+    let before = h.project.clone();
+    let q = json!({"track":t,"clip":c,"lane":"kick","include_hits":true,"include_notes":false});
+    let read = call_tool(&mut h, "get_clip_detail", &q).unwrap();
+    assert_eq!(read["notes"], json!([]));
+    assert!(read["pattern"]["variations"]["A"].get("snare").is_none());
+    assert_eq!(read["pattern"]["hits"]["A"]["kick"][0]["chance"], 37);
+    for key in ["hits", "variations"] {
+        call_tool(
+            &mut h,
+            "upsert_drum_pattern",
+            &json!({"track":t,"clip_id":c,"variations":read["pattern"][key]}),
+        )
+        .unwrap();
+        assert_eq!(h.project, before);
+    }
+    call_tool(
+        &mut h,
+        "edit_drum_hits",
+        &json!({"track":t,"clip_id":c,"hits":[{"lane":"kick","step":0,"velocity":76}]}),
+    )
+    .unwrap();
+    let patched = call_tool(&mut h, "get_clip_detail", &q).unwrap();
+    let mut expected = read["pattern"]["hits"].clone();
+    expected["A"]["kick"][0]["velocity"] = json!(76);
+    assert_eq!(patched["pattern"]["hits"], expected);
+    h.undo().unwrap();
+    assert_eq!(h.project, before);
+}
+
+#[test]
+fn focused_read_and_delta_stay_small_and_never_scan() {
+    let mut h = TestHost {
+        scan: PluginScanStatus::NotRun,
+        ..Default::default()
+    };
+    while h.project.tracks.len() < 32 {
+        let t = h.project.add_track("Backing Vocal").unwrap();
+        for i in 0..16 {
+            h.project.add_clip(t, "Phrase", 3840 * i, 3840).unwrap();
+        }
+    }
+    let q = call_tool(&mut h, "get_musical_context", &json!({"track":1})).unwrap();
+    let size = crate::protocol::tool_call_response(json!(1), Ok(q.clone()))
+        .result
+        .unwrap()["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .len();
+    println!("Focused context {size} bytes");
+    assert!(size < 8192);
+    assert_eq!(q["track_count"], 32);
+    call_tool(&mut h, "set_track_mix", &json!({"track":1,"pan":0.33})).unwrap();
+    let d = call_tool(&mut h, "get_musical_context", &json!({"since":q["cursor"]})).unwrap();
+    assert_eq!(d["total"], 1);
+    assert_eq!(d["changes"][0]["track_id"], 1);
+    assert_eq!(h.scans_started, 0);
+}
+
+#[test]
+fn one_proposal_can_be_approved_by_id_and_other_ids_expire() {
+    let mut h = TestHost::default();
+    let before = h.project.clone();
+    let mut ids = Vec::new();
+    for name in ["Brass", "Strings", "Choir"] {
+        let p=call_tool(&mut h,"batch",&json!({"dry_run":true,"keep_previous":true,"label":name,"actions":[{"tool":"create_track","args":{"name":name}}]})).unwrap();
+        ids.push(json!({"preview_id":p["preview_id"]}));
+    }
+    assert_eq!(h.project, before);
+    call_tool(&mut h, "discard_preview", &ids[1]).unwrap();
+    call_tool(&mut h, "apply_preview", &ids[0]).unwrap();
+    for (arg, status) in ids.iter().zip(["applied", "discarded", "replaced"]) {
+        assert_eq!(
+            call_tool(&mut h, "get_preview_status", arg).unwrap()["status"],
+            status
+        );
+        assert!(call_tool(&mut h, "apply_preview", arg).is_err());
+    }
+    assert_eq!(h.edits.undo_len(), 1);
+    assert_eq!(h.project.tracks.last().unwrap().name, "Brass");
+    h.undo().unwrap();
+    assert_eq!(h.project, before);
+}
+
+#[test]
+fn batch_errors_identify_the_action_and_roll_back() {
+    let mut h = TestHost::default();
+    let before = h.project.clone();
+    assert!(
+        call_tool(
+            &mut h,
+            "set_track_mix",
+            &json!({"track":"master","muted":true})
+        )
+        .is_err()
+    );
+    let mut actions = vec![json!({"tool":"set_track_mix","args":{"track":1,"pan":0.5}}); 10];
+    actions[7]["args"]["track"] = json!(99999);
+    let err = call_tool(&mut h, "batch", &json!({"actions":actions}));
+    let response = crate::protocol::tool_call_response(json!(1), err)
+        .result
+        .unwrap();
+    assert_eq!(response["structuredContent"]["action"], 8);
+    assert_eq!(
+        response["structuredContent"]["path"],
+        "actions[7].args.track"
+    );
+    assert_eq!(h.project, before);
+}
+
+#[test]
+fn section_variation_uses_new_ids_and_undo_restores_the_song() {
+    let mut h = TestHost::default();
+    let marker = h.project.add_section(0, "Chorus");
+    let before = h.project.clone();
+    let p=call_tool(&mut h,"batch",&json!({"dry_run":true,"actions":[
+        {"tool":"duplicate_section","args":{"marker_id":marker}},
+        {"tool":"edit_midi_notes","args":{"track":1,"clip_id":{"from_action":"1/clips/0/clip_id"},"start_from":"4.1.1","velocity":55}}
+    ]})).unwrap();
+    assert_eq!(h.project, before);
+    let c = p["results"][0]["result"]["clips"][0]["clip_id"]
+        .as_u64()
+        .unwrap();
+    call_tool(
+        &mut h,
+        "apply_preview",
+        &json!({"preview_id":p["preview_id"]}),
+    )
+    .unwrap();
+    assert_eq!(h.project.sections().len(), 2);
+    assert!(
+        h.project
+            .clip(1, c)
+            .unwrap()
+            .notes
+            .iter()
+            .any(|n| n.velocity == 55)
+    );
+    assert_eq!(h.project.tracks[0].clips[0], before.tracks[0].clips[0]);
+    h.undo().unwrap();
+    assert_eq!(h.project, before);
+}
+
+#[test]
+fn mix_automation_audio_clip_and_groove_actions_share_one_undo() {
+    let mut h = TestHost::default();
+    let t = h.project.add_track("Chords").unwrap();
+    let c = h.project.add_clip(t, "Keys", 0, 3840).unwrap();
+    let src = h.project.add_clip(t, "Pulse", 0, 3840).unwrap();
+    let audio = h
+        .project
+        .add_audio_clip(t, "Loop", "loop.wav", 0, 3840)
+        .unwrap();
+    for pitch in [60, 64, 67] {
+        h.project.add_note(t, c, pitch, 100, 27, 240).unwrap();
+    }
+    h.project.add_note(t, src, 36, 127, 0, 240).unwrap();
+    let before = h.project.clone();
+    let q = call_tool(&mut h, "analyze_harmony", &json!({"track":t})).unwrap();
+    assert_eq!(q["bars"][0]["triad"], "C major");
+    let r=call_tool(&mut h,"batch",&json!({"actions":[
+        {"tool":"mix_snapshot","args":{"operation":"capture","slot":"A"}},
+        {"tool":"set_track_mix","args":{"track":t,"pan":0.75}},
+        {"tool":"mix_snapshot","args":{"operation":"recall","slot":"A"}},
+        {"tool":"edit_automation","args":{"track":t,"lane":"volume","points":[{"position":0,"value":0.2},{"position":"2.1.1","value":1.0}]}},
+        {"tool":"edit_audio_clips","args":{"track":t,"clip_id":audio,"operation":"stretch","length":"2 bars"}},
+        {"tool":"edit_audio_clips","args":{"track":t,"clip_id":audio,"operation":"fade","fade_in":"1/4"}},
+        {"tool":"apply_groove","args":{"track":t,"clip_id":c,"source_track":t,"source_clip":src,"source_pitch":36}},
+        {"tool":"edit_clips","args":{"track":t,"clip_id":c,"operation":"duplicate","position":"3.1.1"}}
+    ]})).unwrap();
+    assert_eq!(r["results"][6]["result"]["moved"], 3);
+    assert_eq!(
+        h.project.track(t).unwrap().pan,
+        before.track(t).unwrap().pan
+    );
+    assert!(h.project.track(t).unwrap().volume_automation.is_active());
+    assert_eq!(h.project.audio_clip(t, audio).unwrap().length_ticks, 7680);
+    assert_eq!(h.project.audio_clip(t, audio).unwrap().fade_in_ticks, 960);
+    assert_eq!(h.project.track(t).unwrap().clips.len(), 3);
+    assert_eq!(h.edits.undo_len(), 1);
+    h.undo().unwrap();
+    assert_eq!(h.project, before);
+}
+
+#[test]
+fn clip_pages_and_bar_windows_use_clip_local_ticks_and_repeat_boundedly() {
+    let mut h = TestHost::default();
+    let t = h.project.add_track("Loop").unwrap();
+    let c = h.project.add_clip(t, "Loop", 3840, 7680).unwrap();
+    for i in 0..8 {
+        h.project.add_note(t, c, 60, 100, i * 960, 240).unwrap();
+    }
+    let page = call_tool(
+        &mut h,
+        "get_clip_detail",
+        &json!({"track":t,"clip_id":c,"start":"2.1.1","bars":1,"offset":1,"limit":2}),
+    )
+    .unwrap();
+    assert_eq!(page["note_count"], 4);
+    assert_eq!(page["notes"][0]["start_tick"], 4800);
+    assert_eq!(page["next_offset"], 3);
+    h.project.set_clip_looped(t, c, true);
+    h.project.resize_clip(t, c, 7680 * 4 + 480);
+    let clip = h.project.clip(t, c).unwrap();
+    for (start, end) in [
+        (0, 1),
+        (480, 1200),
+        (7480, 8000),
+        (15000, 30000),
+        (30720, 31680),
+    ] {
+        let mut expected = clip
+            .effective_note_occurrences()
+            .into_iter()
+            .filter(|(_, x, y)| *x < end && *y > start)
+            .collect::<Vec<_>>();
+        expected.sort_by_key(|(_, x, _)| *x);
+        assert_eq!(
+            clip.note_occurrences_in(start, end).collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn plugin_automation_and_snapshot_proposals_disclose_targets() {
+    let mut h = TestHost::default();
+    let before = h.project.clone();
+    let p=call_tool(&mut h,"batch",&json!({"dry_run":true,"description":"Listen for the compressor opening up.","actions":[
+        {"tool":"mix_snapshot","args":{"operation":"capture","slot":"B"}},
+        {"tool":"mount_plugin","args":{"track":1,"slot":"effect","plugin":"compressor"}},
+        {"tool":"edit_automation","args":{"track":1,"lane":"parameter","slot":"effect","param_id":5,"points":[{"position":0,"value":0.2},{"position":"3.1.1","value":0.8}]}}
+    ]})).unwrap();
+    let id = json!({"preview_id":p["preview_id"]});
+    let info = call_tool(&mut h, "get_preview_status", &id).unwrap();
+    assert!(info["description"].as_str().unwrap().contains("compressor"));
+    assert!(info["changes"].to_string().contains("Mix B captured"));
+    assert!(info["changes"].to_string().contains("Makeup"));
+    call_tool(&mut h, "apply_preview", &id).unwrap();
+    let track = h.project.track(1).unwrap();
+    let lane = &track.param_automation[0];
+    assert!(lane.lane.is_active());
+    assert_eq!(lane.plugin_uid, track.clap_effects[0].uid);
+    assert_ne!(lane.plugin_uid, 0);
+    h.undo().unwrap();
+    assert_eq!(h.project, before);
+}
+
+#[test]
+fn fresh_track_reference_works_even_when_the_name_already_exists() {
+    let mut h = TestHost::default();
+    let original = h.project.tracks[0].clone();
+    let result=call_tool(&mut h,"batch",&json!({"actions":[
+        {"tool":"create_track","args":{"name":original.name}},
+        {"tool":"write_midi_notes","args":{"track":{"from_action":"1/track_id"},"notes":[{"start":0,"pitch":"D4"}]}}
+    ]})).unwrap();
+    assert_eq!(
+        result["results"][0]["result"]["id"],
+        result["results"][1]["result"]["track_id"]
+    );
+    assert_eq!(h.project.tracks[0], original);
 }
