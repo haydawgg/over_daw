@@ -22,6 +22,7 @@ For the optional native **Sound Field** stereo mixer and **Cue Desk** section la
 | `daw-plugins` | The built-in instruments and effects, listed in [plugins/README.md](plugins/README.md). |
 | `daw-transcribe` | Audio to MIDI: stem separation, transcription and import. See [docs/AUDIO_TO_MIDI.md](docs/AUDIO_TO_MIDI.md). |
 | `daw-mcp` | Live Co-Producer tools, musical notation, offline analysis and the local MCP bridge. |
+| `daw-save` | Saving projects off the UI thread, crash-recovery snapshots, project-relative media paths and Collect All. See [docs/saving-and-recovery.md](docs/saving-and-recovery.md). |
 | `daw-ui` | The egui desktop application. |
 | `overdaw-clap` | Packages the built-in plug-ins as `OverDAW.clap` for other hosts. |
 

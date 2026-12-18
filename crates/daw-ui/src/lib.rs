@@ -103,7 +103,7 @@ use media::MediaLoader;
 use midi_input::MidiInput;
 use mixer::MixerView;
 use piano_roll::PianoRollView;
-use project_files::{FilePicker, FileWorkflow, ProjectAction, Recovery};
+use project_files::{FilePicker, FileWorkflow, ProjectAction};
 use rtrb::Consumer;
 use status_bar::StatusBar;
 use timeline::TimelineView;
@@ -238,7 +238,7 @@ pub fn run() -> eframe::Result {
                 app.apply_capture_scenario(capture.scenario);
                 app.capture = Some(capture);
             } else {
-                app.files.recovery = Recovery::discover();
+                app.files.recovery = daw_save::RecoveryStore::discover();
                 app.recover_journaled_takes();
                 app.restore_layout(&cc.egui_ctx);
                 app.layout.show_audio_settings =

@@ -1,0 +1,21 @@
+[package]
+name = "daw-save"
+description = "Saving and crash recovery for OverDAW projects, independent of the UI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+daw-core.workspace = true
+daw-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+daw-plugins.workspace = true
+tempfile.workspace = true
+
+[lints.clippy]
+unwrap_used = "warn"
