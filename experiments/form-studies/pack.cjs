@@ -8,7 +8,9 @@ if (!target) {
   console.error("Usage: node pack.cjs output.html");
   process.exit(2);
 }
-const src = (name) => fs.readFileSync(path.join(__dirname, name), "utf8");
+// Produce the same portable document from LF and Windows CRLF checkouts.
+const src = (name) =>
+  fs.readFileSync(path.join(__dirname, name), "utf8").replace(/\r\n/g, "\n");
 const standalone = src("index.html")
   .replace(
     '<link rel="stylesheet" href="lab.css">',

@@ -1,0 +1,26 @@
+name: Form studies preview
+
+on:
+  pull_request:
+    paths:
+      - 'experiments/form-studies/**'
+      - '.github/workflows/form-studies.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'experiments/form-studies/**'
+      - '.github/workflows/form-studies.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  offline-preview:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test experiments/form-studies/session.test.cjs
+      - run: python3 experiments/form-studies/bundle.py --check

@@ -4,6 +4,8 @@ Three playable alternatives to tracks-and-faders. They all use **Glass Transit**
 
 ## Preview without a build
 
+**[Download the offline preview ZIP](OverDAW-Form-Studies.zip?raw=true)**, extract it, and open `OverDAW-Form-Studies.html` in your browser. All three studies run locally. `Start-here.txt` has one gesture to try per study. You do not need to clone the repo or install anything.
+
 Open [index.html](index.html) **from a local copy of this folder** in a modern browser. No web server, npm, Rust toolchain, audio input, account, or internet connection is required. GitHub's source browser shows the code, not the running lab.
 
 To share a single file instead, run this from the repository root with Node:
@@ -32,6 +34,9 @@ With focus on the step grid, arrow keys move and Enter/Space edits. On a focused
 
 ```sh
 node --test experiments/form-studies/session.test.cjs
+# Verify the downloadable ZIP matches the current source and guide (Python 3 + Node).
+python3 experiments/form-studies/bundle.py --check
+# After editing the lab or its guide, run without --check to rebuild the ZIP.
 # Optional UI checks. Use a Python environment with Playwright and its Chromium installed.
 python experiments/form-studies/browser_smoke.py
 # Test a packed file instead; optionally pass --browser /path/to/chromium.
