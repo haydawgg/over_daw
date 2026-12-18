@@ -77,7 +77,8 @@ Optional features, passed to `daw-ui`:
 ## Live Co-Producer
 
 Open **View → Co-Producer MCP** and choose **Enable Server**. The server
-starts disabled on a fresh install. Use **Copy stdio MCP config** to connect
+starts disabled on a fresh install. Open **MCP client connection** and
+choose **Copy stdio MCP config** to connect
 a local MCP client, or copy the loopback HTTP URL and bearer token. Keep the
 token private. The stdio bridge connects to the most recently published window
 on its first live request. Reconnect and inspect the project again after
@@ -96,6 +97,14 @@ omitting `dry_run`. Only the latest successful preview is available. It
 can be used once. If the song changes, including undo or redo, preview
 again. Playback alone does not invalidate a preview. Direct batches still
 work when there is no pending preview.
+
+A successful dry run opens **Pending edit** in the Co-Producer window.
+Review the track and clip IDs, before and after values, and skipped actions.
+Choose **Apply** to commit the preview locally or **Discard** to invalidate
+its ID. Closing the window keeps the preview. A client can also apply it
+using the ID. The MCP response includes up to 128 rows in `changes` and
+the total in `change_count`. The window shows the full list. Invalid actions
+reject the whole batch.
 
 Updating a drum grid preserves manual MIDI by
 default. Explicitly passing `replace_modified_midi: true` discards that clip's

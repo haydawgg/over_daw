@@ -1,6 +1,8 @@
 //! A host owns at most one staged batch. The project shares unchanged tracks
 //! with history, and the resolved result survives catalog and selection changes.
 use super::*;
+mod summary;
+pub use summary::{ChangeKind, PreviewChange};
 
 const STALE: &str = "Batch preview is stale or unavailable. Request a new dry_run.";
 
@@ -14,9 +16,24 @@ pub struct BatchPreview {
     focus: Option<(u64, Option<u64>)>,
     sync: EditSync,
     label: String,
+    changes: Vec<PreviewChange>,
+    skipped: Vec<String>,
 }
 
 impl BatchPreview {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+    pub fn changes(&self) -> &[PreviewChange] {
+        &self.changes
+    }
+    pub fn skipped(&self) -> &[String] {
+        &self.skipped
+    }
+
     /// Also compare the model for changes outside history, e.g. device snapshots.
     pub fn is_current(&self, revision: (u64, u64), project: &Project) -> bool {
         self.revision == revision && !daw_core::edit::undoable_change(&self.before, project)
@@ -37,7 +54,25 @@ pub(super) fn stage(
     after.normalize_derived_state();
     after.edit_budget_error(&before)?;
     let id = crate::generate_session_token().map_err(|e| format!("Cannot create preview: {e}"))?;
+    let changes = summary::changes(&before, &after);
+    let skipped = result["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(i, row)| {
+            let reason = row["skipped"].as_str()?;
+            let tool = row["tool"].as_str()?.replace('_', " ");
+            Some(format!("{} · {tool} — {reason}", i + 1))
+        })
+        .collect();
+    // Keep the response bounded when a single delete removes thousands
+    // of clips. The desktop keeps the full list.
+    result["change_count"] = json!(changes.len());
+    result["changes"] = json!(changes.iter().take(MAX_BATCH_ACTIONS).collect::<Vec<_>>());
     *host.batch_preview() = Some(BatchPreview {
+        changes,
+        skipped,
         id: id.clone(),
         revision: host.edit_revision(),
         before,
@@ -62,6 +97,14 @@ pub fn apply_batch_preview(
 ) -> Result<Value, String> {
     let preview = host.batch_preview().as_ref().ok_or(STALE)?;
     if id != preview.id || actions != preview.actions {
+        return Err(STALE.into());
+    }
+    accept_preview(host, id)
+}
+
+/// Desktop approval is tied to the ID that was visible when clicked.
+pub fn accept_preview(host: &mut impl LiveHostBackend, id: &str) -> Result<Value, String> {
+    if host.batch_preview().as_ref().is_none_or(|p| p.id != id) {
         return Err(STALE.into());
     }
     host.prepare_preview()?;
