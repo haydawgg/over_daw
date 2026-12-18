@@ -313,15 +313,17 @@ impl RecoveryStore {
     /// last written state matches and the file still exists.
     #[must_use]
     pub fn matches(&self, project: &Project) -> bool {
-        self.last_written
-            .as_ref()
-            .is_some_and(|last| !daw_core::unsaved_change(last, project))
+        self.writer.is_none()
+            && self
+                .last_written
+                .as_ref()
+                .is_some_and(|last| !daw_core::unsaved_change(last, project))
             && self.path.is_file()
     }
 
     /// Starts writing `project` (opened from or saved to `origin`) as this
-    /// session's snapshot on a worker thread. Call [`Self::reap`] first: a
-    /// running writer is replaced only after it was collected. If the
+    /// session's snapshot on a worker thread. Returns [`std::io::ErrorKind::WouldBlock`]
+    /// until the previous write is collected by [`Self::reap`]. If the
     /// thread cannot start, nothing is remembered as written, so the next
     /// attempt retries the same state.
     pub fn start_write(
@@ -329,6 +331,12 @@ impl RecoveryStore {
         origin: Option<PathBuf>,
         project: &Project,
     ) -> std::io::Result<()> {
+        if self.writer.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "collect the outstanding recovery write first",
+            ));
+        }
         self.last_written = Some(project.clone());
         let mut backup_project = project.clone();
         backup_project.sanitize_floats_for_save();

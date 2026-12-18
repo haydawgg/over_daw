@@ -222,3 +222,32 @@ fn snapshots_sanitize_floats_so_the_file_parses() {
     let snapshot = read_snapshot(&path).unwrap();
     assert!(snapshot.project.tracks[0].volume.is_finite());
 }
+
+#[test]
+fn an_unreaped_snapshot_cannot_be_replaced_or_claimed_as_durable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    let mut store = RecoveryStore::unlocked(path.clone(), None);
+    let mut project = Project::demo_4bar();
+    store.start_write(None, &project).unwrap();
+    store.reap(true).unwrap().unwrap();
+
+    project.name = "Second snapshot".into();
+    store.start_write(None, &project).unwrap();
+    assert!(
+        !store.matches(&project),
+        "the previous file is not proof that the write succeeded"
+    );
+    let mut later = project.clone();
+    later.name = "Third snapshot".into();
+    let err = store.start_write(None, &later).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    store.reap(true).unwrap().unwrap();
+    assert!(store.matches(&project));
+    assert!(!store.matches(&later));
+    assert_eq!(read_snapshot(&path).unwrap().project.name, project.name);
+    store.start_write(None, &later).unwrap();
+    store.clear();
+    assert!(!path.exists());
+    assert!(!store.is_writing());
+}
