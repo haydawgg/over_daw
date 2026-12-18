@@ -28,7 +28,7 @@ For the optional native **Sound Field** stereo mixer and **Cue Desk** section la
 
 ## Installing
 
-The current release is **OverDAW 1.1.1**: see the [release notes](docs/releases/1.1.1.md).
+The current release is **OverDAW 1.1.2**: see the [release notes](docs/releases/1.1.2.md).
 
 Installers for Windows (setup `.exe`), macOS (`.dmg`) and Linux (`.deb`
 and AppImage) are built by the
