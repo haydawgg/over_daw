@@ -212,6 +212,8 @@ pub(crate) fn decode_vst3_state(blob: &[u8]) -> Option<ValuesAndState<'_>> {
 mod tests {
     use super::*;
 
+    // Linux folders, and VST3_PATH split the Unix way (`:`).
+    #[cfg(target_os = "linux")]
     #[test]
     fn search_paths_put_vst3_path_first_then_home_and_system() {
         let paths = vst3_search_paths_from(
