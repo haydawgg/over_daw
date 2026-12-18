@@ -1,0 +1,1115 @@
+//! Live Co-Producer MCP bridge inside `DawApp`.
+//!
+//! Hosts a loopback Streamable HTTP MCP server on a background thread and drains
+//! incoming tool/resource requests cleanly inside `DawApp::logic`, executing every
+//! project mutation through `DawApp::edit` for single-step `Ctrl+Z` undo and
+//! targeted audio-engine synchronization.
+
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::mpsc;
+
+use crate::plugin_worker::{self, McpBounce};
+use daw_core::{DecodedAudio, MASTER_BUS_ID, Project};
+use daw_engine::DiscoveredClapPlugin;
+use daw_engine::clap_host::{ClapPluginRole, ClapTrackCommand};
+mod samples;
+use daw_mcp::default_discovery_path;
+use daw_mcp::plugins::{ParamDto, inspect_builtin_params, update_builtin_state_blob};
+use daw_mcp::protocol::{handle_request, tool_call_response};
+use daw_mcp::tools::{
+    HostRuntimeStatus, LiveHostBackend, ProjectMutation, SyncHints, TrackPeakDto, TransportCommand,
+    search_sample_library,
+};
+use daw_mcp::transport::{LiveHttpServer, LiveRpcEnvelope};
+use eframe::egui;
+use samples::PendingSamples;
+use serde_json::{Map, Value, json};
+
+use crate::{BottomTab, DawApp, SelectedClip, edit, theme};
+
+const MAX_ACTIVITY_LOG: usize = 25;
+
+pub(crate) struct CoProducerState {
+    pub(crate) enabled: bool,
+    pub(crate) follow_ai: bool,
+    pub(crate) read_only: bool,
+    pub(crate) panel_open: bool,
+    pub(crate) last_error: Option<String>,
+    pub(crate) activity_log: VecDeque<String>,
+    server: Option<LiveHttpServer>,
+    generation: u64,
+    samples: Option<PendingSamples>,
+    bounce: Option<std::thread::JoinHandle<()>>,
+    rpc_rx: Option<mpsc::Receiver<LiveRpcEnvelope>>,
+}
+
+impl CoProducerState {
+    pub(crate) fn from_settings(settings: &crate::app_settings::AppSettings) -> Self {
+        Self {
+            enabled: settings.coproducer_enabled,
+            follow_ai: settings.coproducer_follow_ai,
+            read_only: settings.coproducer_read_only,
+            panel_open: false,
+            last_error: None,
+            activity_log: VecDeque::new(),
+            server: None,
+            generation: 0,
+            samples: None,
+            bounce: None,
+            rpc_rx: None,
+        }
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        self.server.is_some()
+    }
+
+    pub(crate) fn url(&self) -> Option<String> {
+        self.server.as_ref().map(LiveHttpServer::url)
+    }
+
+    pub(crate) fn token(&self) -> Option<&str> {
+        self.server.as_ref().map(LiveHttpServer::token)
+    }
+
+    pub(crate) fn record_activity(&mut self, entry: impl Into<String>) {
+        if self.activity_log.len() >= MAX_ACTIVITY_LOG {
+            self.activity_log.pop_back();
+        }
+        self.activity_log.push_front(entry.into());
+    }
+}
+
+impl DawApp {
+    pub(crate) fn ensure_coproducer_server(&mut self, ctx: &egui::Context) {
+        self.ensure_coproducer_at(ctx, default_discovery_path);
+    }
+
+    fn ensure_coproducer_at(
+        &mut self,
+        ctx: &egui::Context,
+        discovery: impl FnOnce() -> Option<std::path::PathBuf>,
+    ) {
+        if !self.coproducer.enabled {
+            self.stop_coproducer_server();
+            return;
+        }
+        // Endpoint credentials belong to one open project. A switched document
+        // cannot receive an earlier client's requests, including prepared edits.
+        if self.coproducer.generation != self.doc.generation {
+            self.stop_coproducer_server();
+        }
+        if self.coproducer.server.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let wake_ctx = ctx.clone();
+        let wake = Arc::new(move || wake_ctx.request_repaint());
+        match LiveHttpServer::start(None, discovery(), tx, wake) {
+            Ok(server) => {
+                self.coproducer.last_error = None;
+                self.coproducer.generation = self.doc.generation;
+                self.coproducer.rpc_rx = Some(rx);
+                self.coproducer.server = Some(server);
+            }
+            Err(err) => {
+                self.coproducer.last_error =
+                    Some(format!("Failed to start Co-Producer MCP: {err}"));
+                self.coproducer.enabled = false;
+            }
+        }
+    }
+
+    pub(crate) fn stop_coproducer_server(&mut self) {
+        self.coproducer.server = None;
+        self.coproducer.rpc_rx = None;
+        self.coproducer.samples = None;
+    }
+
+    pub(crate) fn poll_coproducer(&mut self, ctx: &egui::Context, ui_time: f64) {
+        self.ensure_coproducer_server(ctx);
+        if !self.coproducer.is_running() {
+            return;
+        }
+
+        // Keep requests ordered while the sampler works. A single request per
+        // frame bounds dispatch and lets the DAW service input and recording.
+        if let Some(pending) = self.coproducer.samples.take() {
+            let decoded = match pending.result.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.coproducer.samples = Some(pending);
+                    return;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => Err("Sample worker stopped".into()),
+            };
+            ctx.request_repaint();
+            if !pending.env.try_start() {
+                return;
+            }
+            match self.coproducer_mutation_guard().and(decoded) {
+                Ok(samples) => {
+                    for (path, audio) in samples {
+                        self.audio_cache.insert(path, audio);
+                    }
+                    self.execute_coproducer(pending.env, ui_time);
+                }
+                Err(err) => reject(pending.env, err),
+            }
+            return;
+        }
+
+        let Some(env) = self
+            .coproducer
+            .rpc_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        else {
+            return;
+        };
+        ctx.request_repaint();
+        let tool = (env.request.method == "tools/call")
+            .then(|| env.request.params["name"].as_str())
+            .flatten();
+        if let Some(name @ ("load_drum_rack_pad" | "batch")) = tool {
+            if !env.is_pending() {
+                return;
+            }
+            match self.prepare_samples(ctx, name, &env.request.params["arguments"]) {
+                Ok(Some(result)) => {
+                    self.coproducer.samples = Some(PendingSamples { env, result });
+                    return;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    reject(env, err);
+                    return;
+                }
+            }
+        }
+        if !env.try_start() {
+            return;
+        }
+        if tool == Some("bounce_and_analyze") {
+            self.spawn_coproducer_bounce(ctx, env);
+        } else {
+            self.execute_coproducer(env, ui_time);
+        }
+    }
+
+    fn execute_coproducer(&mut self, env: LiveRpcEnvelope, ui_time: f64) {
+        let mut adapter = DawAppMcpAdapter { app: self, ui_time };
+        let resp = handle_request(&mut adapter, env.request);
+        let _ = env.reply_tx.send(resp);
+    }
+
+    fn spawn_coproducer_bounce(&mut self, ctx: &egui::Context, env: LiveRpcEnvelope) {
+        if let Err(err) = self.coproducer_mutation_guard() {
+            return reject(env, err);
+        }
+        if self
+            .coproducer
+            .bounce
+            .as_ref()
+            .is_some_and(|job| !job.is_finished())
+        {
+            return reject(env, "A Co-Producer bounce is already running".into());
+        }
+        let id = env.request.id.clone().unwrap_or(Value::Null);
+        let args_obj: Map<String, Value> = match env.request.params.get("arguments") {
+            None | Some(Value::Null) => Map::new(),
+            Some(Value::Object(map)) => map.clone(),
+            Some(_) => {
+                let _ = env.reply_tx.send(Some(tool_call_response(
+                    id,
+                    Err("tool arguments must be a JSON object".to_owned()),
+                )));
+                return;
+            }
+        };
+
+        let failures = self.snapshot_all_clap_states_into_project();
+        if let Some(err) = crate::clap_sync::snapshot_abort_message(&failures) {
+            return reject(env, err);
+        }
+        let job = McpBounce {
+            project: self.project.clone(),
+            origin: self.doc.path.clone(),
+            args: args_obj,
+        };
+        self.coproducer
+            .record_activity("Co-Producer: bounce_and_analyze");
+        let wake_ctx = ctx.clone();
+        let err_reply_tx = env.reply_tx.clone();
+        let reply_tx = env.reply_tx;
+        let err_id = id.clone();
+
+        match std::thread::Builder::new()
+            .name("overdaw-mcp-bounce".into())
+            .spawn(move || {
+                let result = plugin_worker::mcp_bounce(job);
+                let _ = reply_tx.send(Some(tool_call_response(id, result)));
+                wake_ctx.request_repaint();
+            }) {
+            Ok(handle) => self.coproducer.bounce = Some(handle),
+            Err(err) => {
+                let _ = err_reply_tx.send(Some(tool_call_response(
+                    err_id,
+                    Err(format!("failed to start offline bounce thread: {err}")),
+                )));
+            }
+        }
+    }
+
+    pub(crate) fn draw_coproducer_window(&mut self, ctx: &egui::Context) {
+        if !self.coproducer.panel_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Co-Producer MCP")
+            .open(&mut open)
+            .default_width(430.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let running = self.coproducer.is_running();
+                    let status = if !self.coproducer.enabled {
+                        ("Stopped", theme::palette::TEXT_FAINT)
+                    } else if !running {
+                        ("Error", theme::role::DANGER)
+                    } else if self.coproducer.read_only {
+                        ("Read-Only", theme::role::SOLO)
+                    } else {
+                        ("Live", theme::role::ONLINE)
+                    };
+                    ui.colored_label(status.1, format!("● {}", status.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .checkbox(&mut self.coproducer.enabled, "Enable Server")
+                            .changed()
+                        {
+                            if self.coproducer.enabled {
+                                self.ensure_coproducer_server(ctx);
+                            } else {
+                                self.stop_coproducer_server();
+                            }
+                        }
+                    });
+                });
+
+                if let Some(err) = &self.coproducer.last_error {
+                    ui.colored_label(theme::role::DANGER, err);
+                }
+
+                ui.separator();
+                ui.checkbox(
+                    &mut self.coproducer.read_only,
+                    "Read-Only Lock (block AI edits while keeping meters/overview readable)",
+                );
+                ui.checkbox(
+                    &mut self.coproducer.follow_ai,
+                    "Follow AI (auto-select tracks & clips edited by the agent)",
+                );
+
+                if let (Some(url), Some(token)) = (
+                    self.coproducer.url(),
+                    self.coproducer.token().map(str::to_owned),
+                ) {
+                    ui.separator();
+                    ui.label(theme::micro_heading("MCP Client Connection"));
+                    let exe_path = std::env::current_exe()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|_| "daw-ui".to_owned());
+                    let stdio_snippet = serde_json::to_string_pretty(&json!({
+                        "mcpServers": {
+                            "overdaw": {
+                                "command": exe_path,
+                                "args": ["--mcp-stdio"]
+                            }
+                        }
+                    }))
+                    .unwrap_or_default();
+
+                    ui.horizontal(|ui| {
+                        if ui.button("Copy stdio MCP config").clicked() {
+                            ctx.copy_text(stdio_snippet.clone());
+                            self.set_status(
+                                "Copied stdio MCP config JSON",
+                                false,
+                                self.last_ui_time,
+                            );
+                        }
+                        if ui.button("Copy HTTP URL + token").clicked() {
+                            ctx.copy_text(format!("{url}\nAuthorization: Bearer {token}"));
+                            self.set_status(
+                                "Copied live HTTP URL & bearer token",
+                                false,
+                                self.last_ui_time,
+                            );
+                        }
+                    });
+                    ui.small(format!("Loopback URL: {url}"));
+                    ui.small("Stdio connects to the last enabled window. Reconnect after switching projects.");
+                }
+
+                ui.separator();
+                ui.label(theme::micro_heading("Recent Co-Producer Activity"));
+                if self.coproducer.activity_log.is_empty() {
+                    ui.weak("No agent calls yet. Connect an MCP client to jam live.");
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(140.0)
+                        .show(ui, |ui| {
+                            for line in &self.coproducer.activity_log {
+                                ui.small(line);
+                            }
+                        });
+                }
+            });
+        self.coproducer.panel_open = open;
+    }
+
+    fn coproducer_mutation_guard(&self) -> Result<(), String> {
+        if self.coproducer.read_only {
+            return Err("Co-Producer is currently in Read-Only Lock mode".to_owned());
+        }
+        if self.recording.timing_locked() {
+            return Err("User is currently recording; retry after recording finishes".to_owned());
+        }
+        if self.undo.gesture_in_progress || self.undo.param_gesture.is_some() {
+            return Err("User is actively dragging a control; retry in a moment".to_owned());
+        }
+        if self.files.modal_open() {
+            return Err("A file dialog is currently open in OverDAW".to_owned());
+        }
+        Ok(())
+    }
+}
+
+fn reject(env: LiveRpcEnvelope, message: String) {
+    let id = env.request.id.unwrap_or(Value::Null);
+    let _ = env
+        .reply_tx
+        .send(Some(tool_call_response(id, Err(message))));
+}
+
+pub(crate) struct DawAppMcpAdapter<'a> {
+    pub(crate) app: &'a mut DawApp,
+    pub(crate) ui_time: f64,
+}
+
+impl LiveHostBackend for DawAppMcpAdapter<'_> {
+    fn project(&self) -> &Project {
+        &self.app.project
+    }
+
+    fn discovered_plugins(&self) -> &[DiscoveredClapPlugin] {
+        &self.app.clap.discovered
+    }
+
+    fn selection(&self) -> (Option<u64>, Option<u64>) {
+        let clip_id = self.app.selected_clip.map(|sel| match sel {
+            SelectedClip::Midi(id) | SelectedClip::Audio(id) => id,
+        });
+        (self.app.selected_track_id, clip_id)
+    }
+
+    fn runtime_status(&self) -> HostRuntimeStatus {
+        let snap = self.app.latest_telemetry.as_ref();
+        let meter = self.app.project.signature_map();
+        let playhead_tick = self.app.transport.playhead_tick;
+        let track_peaks = snap
+            .map(|s| {
+                self.app
+                    .project
+                    .tracks
+                    .iter()
+                    .filter_map(|t| {
+                        let (l, r) = s.track_peak(t.id);
+                        (l > 0.0 || r > 0.0).then(|| TrackPeakDto {
+                            track_id: t.id,
+                            name: t.name.clone(),
+                            left: l,
+                            right: r,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut pending_plugin_probes: Vec<String> = self
+            .app
+            .clap
+            .probe_held
+            .iter()
+            .map(|((tid, role), (key, err))| match err {
+                Some(e) => format!("track:{tid} {}: {key} ({e})", slot_label(*role)),
+                None => format!("track:{tid} {}: {key} (probing)", slot_label(*role)),
+            })
+            .collect();
+        pending_plugin_probes.sort();
+
+        let mut failed_plugins: Vec<String> = self
+            .app
+            .clap
+            .failed_mounts
+            .iter()
+            .map(|((tid, role), (name, err))| {
+                format!("track:{tid} {}: {name}: {err}", slot_label(*role))
+            })
+            .collect();
+        failed_plugins.sort();
+
+        HostRuntimeStatus {
+            playing: self
+                .app
+                .transport
+                .playing_target(&self.app.project.transport),
+            playhead_tick,
+            playhead_pos: meter.position(playhead_tick).to_string(),
+            metronome_enabled: self.app.metronome.enabled,
+            metronome_gain: self.app.metronome.gain,
+            audio_online: self.app.audio.host.is_some(),
+            active_voices: snap.map_or(0, |s| u32::from(s.active_voices)),
+            peak_left: snap.map_or(0.0, |s| s.peak_left),
+            peak_right: snap.map_or(0.0, |s| s.peak_right),
+            momentary_lufs: snap.map_or(f32::NEG_INFINITY, |s| s.momentary_lufs),
+            short_term_lufs: snap.map_or(f32::NEG_INFINITY, |s| s.short_term_lufs),
+            integrated_lufs: snap.map_or(f32::NEG_INFINITY, |s| s.integrated_lufs),
+            dsp_load: snap.map_or(0.0, |s| s.dsp_load),
+            overruns: snap.map_or(0, |s| s.overruns),
+            track_peaks,
+            pending_plugin_probes,
+            failed_plugins,
+            undo_depth: self.app.undo.history.undo_len(),
+            redo_depth: self.app.undo.history.redo_labels(&self.app.project).len(),
+        }
+    }
+
+    fn list_slot_params(
+        &mut self,
+        track_id: u64,
+        role: ClapPluginRole,
+    ) -> Result<Vec<ParamDto>, String> {
+        if let Some(rec) = self.app.clap.mounted.get(&(track_id, role))
+            && let Some(loaded) = self.app.clap.instances.get_mut(&rec.instance_id)
+        {
+            return Ok(loaded
+                .list_params()
+                .into_iter()
+                .map(|p| ParamDto {
+                    id: p.id,
+                    name: p.name,
+                    min: p.min_value,
+                    max: p.max_value,
+                    default: p.default_value,
+                    value: p.value,
+                    stepped: p.is_stepped,
+                    readonly: p.is_readonly,
+                    unit: String::new(),
+                    display: p.display,
+                })
+                .collect());
+        }
+
+        let cfg = slot_cfg(&self.app.project, track_id, role)
+            .ok_or_else(|| "no plug-in mounted in that slot".to_owned())?;
+        inspect_builtin_params(&cfg.plugin_id, &cfg.state_blob).ok_or_else(|| {
+            "plug-in is not currently mounted live; make sure audio is online or wait a frame for mounting"
+                .to_owned()
+        })
+    }
+
+    fn set_live_params(
+        &mut self,
+        track_id: u64,
+        role: ClapPluginRole,
+        updates: &[(u32, f64)],
+    ) -> Result<(), String> {
+        self.app.coproducer_mutation_guard()?;
+        self.app.snapshot_clap_states_into_project();
+        let before = self.app.project.clone();
+
+        let is_mounted = self.app.clap.mounted.contains_key(&(track_id, role));
+        let mut sync = edit::Sync::NONE;
+        let auto_slot = match role {
+            ClapPluginRole::Instrument => 0_u8,
+            ClapPluginRole::Effect(idx) => idx.saturating_add(1),
+        };
+        let mut switched_off = false;
+        for (param_id, _) in updates {
+            switched_off |=
+                switch_param_lane_off(&mut self.app.project, track_id, auto_slot, *param_id);
+        }
+        if switched_off {
+            sync |= edit::Sync::SEQUENCE;
+        }
+
+        let cfg = slot_cfg_mut(&mut self.app.project, track_id, role)
+            .ok_or_else(|| "no plug-in mounted in that slot".to_owned())?;
+        let is_builtin_updated = if let Some(new_blob) =
+            update_builtin_state_blob(&cfg.plugin_id, &cfg.state_blob, updates)
+        {
+            cfg.state_blob = new_blob.into();
+            // Trigger `sync_clap_plugins` so any mounted built-in loads `new_blob` in-place
+            // and updates `rec.config.state_blob` (keeping future state snapshots in sync).
+            sync |= edit::Sync::CLAP;
+            true
+        } else {
+            false
+        };
+        if !is_mounted {
+            sync |= edit::Sync::CLAP;
+        } else if let Some(ch) = &mut self.app.audio.engine {
+            for &(param_id, value) in updates {
+                ch.clap_cmd_tx.send(ClapTrackCommand::SetParam {
+                    track_id,
+                    role,
+                    param_id,
+                    value,
+                });
+            }
+            if let Some(rec) = self.app.clap.mounted.get(&(track_id, role))
+                && let Some(loaded) = self.app.clap.instances.get_mut(&rec.instance_id)
+            {
+                loaded.mark_dirty();
+            }
+        }
+
+        let changed = self.app.commit_edit(&before, sync);
+        if self.app.undo.last_edit_rejected {
+            return Err("Edit cancelled: project would exceed playback/save budget".to_owned());
+        }
+        // Third-party mounted CLAP params are updated asynchronously via the audio ring buffer,
+        // so `cfg.state_blob` matches `before`'s pre-edit snapshot until the next state snapshot;
+        // record the snapshot explicitly so Ctrl+Z still reverts the parameter edit.
+        if !changed && !is_builtin_updated && is_mounted && !updates.is_empty() {
+            self.app.undo.history.record_snapshot(&before);
+            self.app.doc.dirty = true;
+        }
+        let msg = format!("Co-Producer: updated {} params", updates.len());
+        self.app.coproducer.record_activity(msg.clone());
+        self.app.set_undoable_status(msg, self.ui_time);
+        Ok(())
+    }
+
+    fn mutate_project(
+        &mut self,
+        sync_hints: SyncHints,
+        label: &str,
+        f: ProjectMutation<'_>,
+    ) -> Result<Value, String> {
+        self.app.coproducer_mutation_guard()?;
+        self.app.snapshot_clap_states_into_project();
+        let before = self.app.project.clone();
+        let mut focus = None;
+
+        let value = match f(&mut self.app.project, &mut focus) {
+            Ok(val) => val,
+            Err(err) => {
+                self.app.project = before;
+                return Err(err);
+            }
+        };
+
+        let sync = to_ui_sync(sync_hints);
+        let changed = self.app.commit_edit(&before, sync);
+        if self.app.undo.last_edit_rejected {
+            return Err("Edit cancelled: project would exceed playback/save budget".to_owned());
+        }
+        if self.app.coproducer.follow_ai
+            && let Some((tid, cid)) = focus
+            && self.app.project.track(tid).is_some()
+        {
+            self.app.selected_track_id = Some(tid);
+            if let Some(cid) = cid {
+                self.app.selected_clip = Some(SelectedClip::Midi(cid));
+                self.app.bottom_tab = BottomTab::PianoRoll;
+            }
+        }
+        if changed {
+            self.app.coproducer.record_activity(label);
+            self.app.set_undoable_status(label, self.ui_time);
+        }
+        Ok(value)
+    }
+
+    fn run_transport(&mut self, cmd: TransportCommand) -> Result<Value, String> {
+        self.app.coproducer_mutation_guard()?;
+        match cmd {
+            TransportCommand::Play => {
+                if self.app.playback_blocked_over_budget() {
+                    return Err("Playback disabled: project exceeds playback budget".to_owned());
+                }
+                if self.app.audio.engine.is_some() {
+                    let tx = self.app.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
+                    self.app
+                        .transport
+                        .set_playing(&mut self.app.project.transport, true, tx);
+                } else {
+                    self.app.project.transport.playing = true;
+                }
+            }
+            TransportCommand::Pause => {
+                if self.app.audio.engine.is_some() {
+                    let tx = self.app.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
+                    self.app
+                        .transport
+                        .set_playing(&mut self.app.project.transport, false, tx);
+                } else {
+                    self.app.project.transport.playing = false;
+                }
+            }
+            TransportCommand::TogglePlay => {
+                if self.app.audio.engine.is_some() {
+                    self.app.toggle_play_or_finish_recording(self.ui_time);
+                } else {
+                    self.app.project.transport.playing = !self.app.project.transport.playing;
+                }
+            }
+            TransportCommand::Stop => {
+                let tx = self.app.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
+                self.app
+                    .transport
+                    .stop_and_rewind(&mut self.app.project.transport, tx);
+            }
+            TransportCommand::SeekTick(tick) => {
+                let tx = self.app.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
+                self.app
+                    .transport
+                    .issue_seek_tick(tick, &mut self.app.project.transport, tx);
+            }
+            TransportCommand::SetLoopEnabled(enabled) => {
+                self.app.edit(edit::Sync::NONE, |app| {
+                    app.project.transport.loop_region.enabled = enabled;
+                    app.send_command(daw_core::Command::SetLoopEnabled(enabled));
+                });
+            }
+            TransportCommand::SetMetronome { enabled, gain } => {
+                if let Some(en) = enabled {
+                    self.app.metronome.enabled = en;
+                }
+                if let Some(g) = gain
+                    && g.is_finite()
+                {
+                    self.app.metronome.gain = g.clamp(0.0, 1.0);
+                }
+                self.app.send_metronome_params();
+            }
+        }
+        serde_json::to_value(self.runtime_status()).map_err(|e| e.to_string())
+    }
+
+    fn undo(&mut self) -> Result<Value, String> {
+        self.app.coproducer_mutation_guard()?;
+        if !self.app.undo.history.can_undo() {
+            return Err("nothing to undo".to_owned());
+        }
+        self.app.perform_undo(self.ui_time);
+        self.app.coproducer.record_activity("Co-Producer: undo");
+        Ok(json!({ "undone": true }))
+    }
+
+    fn redo(&mut self) -> Result<Value, String> {
+        self.app.coproducer_mutation_guard()?;
+        if !self.app.undo.history.can_redo() {
+            return Err("nothing to redo".to_owned());
+        }
+        self.app.perform_redo(self.ui_time);
+        self.app.coproducer.record_activity("Co-Producer: redo");
+        Ok(json!({ "redone": true }))
+    }
+
+    fn project_path(&self) -> Option<&Path> {
+        self.app.doc.path.as_deref()
+    }
+
+    fn decode_sample_file(&mut self, path: &Path) -> Result<Arc<DecodedAudio>, String> {
+        self.app.coproducer_mutation_guard()?;
+        self.app
+            .audio_cache
+            .get_cached(path)
+            .cloned()
+            .ok_or_else(|| format!("Sample has not been prepared: {}", path.display()))
+    }
+
+    fn bounce_and_analyze(&mut self, _: &Map<String, Value>) -> Result<Value, String> {
+        Err("Desktop bounces require the supervised render worker".into())
+    }
+
+    fn search_samples(&self, args: &Map<String, Value>) -> Result<Value, String> {
+        search_sample_library(
+            &self.app.samples.folders,
+            &self.app.samples.files,
+            &self.app.samples.favorites,
+            args,
+        )
+    }
+}
+
+fn slot_label(role: ClapPluginRole) -> String {
+    match role {
+        ClapPluginRole::Instrument => "instrument".to_owned(),
+        ClapPluginRole::Effect(idx) => format!("effect:{idx}"),
+    }
+}
+
+fn to_ui_sync(hints: SyncHints) -> edit::Sync {
+    let mut out = edit::Sync::NONE;
+    if hints.sequence {
+        out |= edit::Sync::SEQUENCE;
+    }
+    if hints.audio {
+        out |= edit::Sync::AUDIO;
+    }
+    if hints.tempo {
+        out |= edit::Sync::TEMPO;
+    }
+    if hints.clap {
+        out |= edit::Sync::CLAP;
+    }
+    if hints.tracks {
+        out |= edit::Sync::TRACKS;
+    }
+    if hints.modulation {
+        out |= edit::Sync::MODULATION;
+    }
+    out
+}
+
+fn slot_cfg(
+    project: &Project,
+    track_id: u64,
+    role: ClapPluginRole,
+) -> Option<&daw_core::ClapPluginConfig> {
+    if track_id == MASTER_BUS_ID {
+        return match role {
+            ClapPluginRole::Effect(idx) => project.master_effects.get(usize::from(idx)),
+            ClapPluginRole::Instrument => None,
+        };
+    }
+    let track = project.track(track_id)?;
+    match role {
+        ClapPluginRole::Instrument => track.clap_instrument.as_ref(),
+        ClapPluginRole::Effect(idx) => track.clap_effects.get(usize::from(idx)),
+    }
+}
+
+fn slot_cfg_mut(
+    project: &mut Project,
+    track_id: u64,
+    role: ClapPluginRole,
+) -> Option<&mut daw_core::ClapPluginConfig> {
+    if track_id == MASTER_BUS_ID {
+        return match role {
+            ClapPluginRole::Effect(idx) => project.master_effects.get_mut(usize::from(idx)),
+            ClapPluginRole::Instrument => None,
+        };
+    }
+    let track = project.track_mut(track_id)?;
+    match role {
+        ClapPluginRole::Instrument => track.clap_instrument.as_mut(),
+        ClapPluginRole::Effect(idx) => track.clap_effects.get_mut(usize::from(idx)),
+    }
+}
+
+fn switch_param_lane_off(project: &mut Project, track_id: u64, slot: u8, param_id: u32) -> bool {
+    let lane = if track_id == MASTER_BUS_ID {
+        project
+            .master_param_automation
+            .iter_mut()
+            .find(|l| l.slot == slot && l.param_id == param_id)
+    } else {
+        project.track_mut(track_id).and_then(|t| {
+            t.param_automation
+                .iter_mut()
+                .find(|l| l.slot == slot && l.param_id == param_id)
+        })
+    };
+    if let Some(lane) = lane
+        && lane.lane.is_active()
+    {
+        lane.lane.enabled = false;
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use daw_mcp::tools::call_tool_with_discovery;
+
+    #[test]
+    fn live_adapter_respects_read_only_and_gesture_locks_and_undoes_cleanly() {
+        let mut app = DawApp::new();
+        let initial_tracks = app.project.tracks.len();
+
+        let batch = json!({
+            "label": "Test Beat",
+            "actions": [
+                { "tool": "create_track", "args": { "name": "Live Drums", "plugin": "drums", "preset": "Crisp House" } },
+                { "tool": "upsert_drum_pattern", "args": { "track": "Live Drums", "lanes": { "kick": "x...x...x...x..." } } }
+            ]
+        });
+
+        // Blocked while read-only.
+        app.coproducer.read_only = true;
+        {
+            let mut adapter = DawAppMcpAdapter {
+                app: &mut app,
+                ui_time: 1.0,
+            };
+            assert!(call_tool_with_discovery(&mut adapter, "batch", &batch).is_err());
+        }
+        app.coproducer.read_only = false;
+
+        // Blocked while user drags a slider.
+        app.undo.gesture_in_progress = true;
+        {
+            let mut adapter = DawAppMcpAdapter {
+                app: &mut app,
+                ui_time: 1.0,
+            };
+            assert!(call_tool_with_discovery(&mut adapter, "batch", &batch).is_err());
+        }
+        app.undo.gesture_in_progress = false;
+
+        // Succeeds when unlocked, selects track/clip under follow_ai, and creates 1 undo step.
+        app.coproducer.follow_ai = true;
+        {
+            let mut adapter = DawAppMcpAdapter {
+                app: &mut app,
+                ui_time: 2.0,
+            };
+            let res = call_tool_with_discovery(&mut adapter, "batch", &batch).unwrap();
+            assert_eq!(res["count"], 2);
+        }
+        assert_eq!(app.project.tracks.len(), initial_tracks + 1);
+        assert_eq!(app.undo.history.undo_len(), 1);
+        let drum_id = app
+            .project
+            .tracks
+            .iter()
+            .find(|t| t.name == "Live Drums")
+            .unwrap()
+            .id;
+        assert_eq!(app.selected_track_id, Some(drum_id));
+        assert!(matches!(app.selected_clip, Some(SelectedClip::Midi(_))));
+
+        // Single undo reverts both track and pattern.
+        {
+            let mut adapter = DawAppMcpAdapter {
+                app: &mut app,
+                ui_time: 3.0,
+            };
+            call_tool_with_discovery(&mut adapter, "undo", &json!({})).unwrap();
+        }
+        assert_eq!(app.project.tracks.len(), initial_tracks);
+    }
+
+    #[test]
+    fn http_server_and_poll_coproducer_round_trip_and_window_draws() {
+        let mut app = DawApp::new();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+
+        let dir = tempfile::tempdir().unwrap();
+        let disc = dir.path().join("live-mcp.json");
+        let (tx, rx) = mpsc::channel();
+        let wake_ctx = ctx.clone();
+        let server = LiveHttpServer::start(
+            None,
+            Some(disc),
+            tx,
+            Arc::new(move || wake_ctx.request_repaint()),
+        )
+        .unwrap();
+        let port = server.port();
+        let token = server.token().to_owned();
+        app.coproducer.enabled = true;
+        app.coproducer.rpc_rx = Some(rx);
+        app.coproducer.server = Some(server);
+        app.coproducer.panel_open = true;
+
+        let rpc = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "set_tempo_meter_loop",
+                "arguments": { "bpm": 96.0, "loop_bars": 4 }
+            }
+        });
+        let client = std::thread::spawn(move || {
+            daw_mcp::transport::post_mcp_http(port, &token, rpc.to_string().as_bytes()).unwrap()
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !client.is_finished() && std::time::Instant::now() < deadline {
+            app.poll_coproducer(&ctx, 1.0);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let (status, body) = client.join().unwrap();
+        assert_eq!(status, 200);
+        let resp: daw_mcp::protocol::JsonRpcResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(resp.result.unwrap()["isError"], false);
+        assert_eq!(app.project.transport.bpm, 96.0);
+
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.draw_coproducer_window(ui.ctx());
+        });
+        output.textures_delta.clear();
+        app.stop_coproducer_server();
+        app.coproducer.enabled = false;
+    }
+
+    fn write_wav(path: &Path, sample_rate: u32, left: &[f32]) {
+        let frames = left.len();
+        let data_bytes = (frames * 4) as u32;
+        let riff_size = 36 + data_bytes;
+        let mut bytes = Vec::with_capacity(44 + data_bytes as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&riff_size.to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16_u32.to_le_bytes());
+        bytes.extend_from_slice(&1_u16.to_le_bytes());
+        bytes.extend_from_slice(&2_u16.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+        bytes.extend_from_slice(&4_u16.to_le_bytes());
+        bytes.extend_from_slice(&16_u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_bytes.to_le_bytes());
+        for &s in left {
+            let q = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            bytes.extend_from_slice(&q.to_le_bytes());
+            bytes.extend_from_slice(&q.to_le_bytes());
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn submit(app: &DawApp, tool: &str, args: Value) -> std::thread::JoinHandle<(u16, Vec<u8>)> {
+        let server = app.coproducer.server.as_ref().unwrap();
+        let port = server.port();
+        let token = server.token().to_owned();
+        let rpc = json!({"jsonrpc":"2.0","id":12,"method":"tools/call",
+            "params":{"name":tool,"arguments":args}});
+        std::thread::spawn(move || {
+            daw_mcp::transport::post_mcp_http(port, &token, rpc.to_string().as_bytes()).unwrap()
+        })
+    }
+
+    fn pump_until(app: &mut DawApp, ctx: &egui::Context, done: impl Fn(&DawApp) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done(app) {
+            assert!(std::time::Instant::now() < deadline);
+            app.poll_coproducer(ctx, 2.);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn finish(
+        app: &mut DawApp,
+        ctx: &egui::Context,
+        client: std::thread::JoinHandle<(u16, Vec<u8>)>,
+    ) -> Value {
+        pump_until(app, ctx, |_| client.is_finished());
+        let (status, body) = client.join().unwrap();
+        assert_eq!(status, 200);
+        serde_json::from_slice::<Value>(&body).unwrap()["result"].clone()
+    }
+
+    #[test]
+    fn locked_restart_rejects_bounce_before_launch_and_keeps_overview_available() {
+        let mut app = DawApp::new();
+        assert!(!app.coproducer.enabled);
+        app.coproducer.enabled = true;
+        app.coproducer.read_only = true;
+        let mut app = DawApp::from_settings(app.current_settings(), Vec::new());
+        let ctx = egui::Context::default();
+        app.ensure_coproducer_at(&ctx, || None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing.wav");
+        std::fs::write(&path, b"keep").unwrap();
+        let client = submit(
+            &app,
+            "bounce_and_analyze",
+            json!({"output_path":path,"overwrite":true}),
+        );
+        let result = finish(&mut app, &ctx, client);
+        assert_eq!(result["isError"], true);
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Read-Only")
+        );
+        assert!(app.coproducer.bounce.is_none());
+        assert_eq!(std::fs::read(path).unwrap(), b"keep");
+        let client = submit(&app, "get_session_overview", json!({}));
+        assert_eq!(finish(&mut app, &ctx, client)["isError"], false);
+    }
+
+    #[test]
+    fn sample_batch_prepares_off_thread_and_rechecks_lock_and_document() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let snare = dir.path().join("snappy_snare.wav");
+        write_wav(&snare, 44_100, &[0.1; 2205]);
+        let mut app = DawApp::new();
+        let before = app.project.clone();
+        app.samples.folders = vec![dir.path().to_path_buf()];
+        app.coproducer.enabled = true;
+        app.ensure_coproducer_at(&ctx, || None);
+        let batch = json!({"actions":[
+            {"tool":"create_track","args":{"name":"Rack","plugin":"drum-rack"}},
+            {"tool":"load_drum_rack_pad","args":{"track":"Rack","pad":"snare","sample_path":snare}},
+            {"tool":"upsert_drum_pattern","args":{"track":"Rack","lanes":{"snare":"....x.......x..."}}}
+        ]});
+        app.coproducer.read_only = true;
+        assert!(app.prepare_samples(&ctx, "batch", &batch).is_err());
+        assert!(
+            app.prepare_samples(&ctx, "load_drum_rack_pad", &batch["actions"][1]["args"])
+                .is_err()
+        );
+        app.coproducer.read_only = false;
+        let client = submit(&app, "batch", batch.clone());
+        pump_until(&mut app, &ctx, |app| app.coproducer.samples.is_some());
+        app.coproducer.read_only = true;
+        assert_eq!(finish(&mut app, &ctx, client)["isError"], true);
+        assert_eq!(app.project, before);
+        assert!(app.audio_cache.get_cached(&snare).is_none());
+        app.coproducer.read_only = false;
+        let old = app.coproducer.token().unwrap().to_owned();
+        let client = submit(&app, "batch", batch.clone());
+        pump_until(&mut app, &ctx, |app| app.coproducer.samples.is_some());
+        app.doc.generation += 1;
+        app.ensure_coproducer_at(&ctx, || None);
+        assert_ne!(app.coproducer.token().unwrap(), old);
+        assert_eq!(client.join().unwrap().0, 503);
+        assert!(app.coproducer.samples.is_none());
+        assert_eq!(app.project, before);
+
+        let client = submit(&app, "search_samples", json!({"query":"snare"}));
+        let found = finish(&mut app, &ctx, client);
+        assert_eq!(
+            serde_json::from_str::<Value>(found["content"][0]["text"].as_str().unwrap()).unwrap()["count"],
+            1
+        );
+        let client = submit(&app, "batch", batch);
+        let result = finish(&mut app, &ctx, client);
+        assert_eq!(result["isError"], false, "{result}");
+        assert!(app.audio_cache.get_cached(&snare).is_some());
+        assert_eq!(app.undo.history.undo_len(), 1);
+        let client = submit(
+            &app,
+            "set_plugin_params",
+            json!({"track":"Rack","params":{"Master":0.8}}),
+        );
+        let result = finish(&mut app, &ctx, client);
+        assert_eq!(result["isError"], false, "{result}");
+    }
+}

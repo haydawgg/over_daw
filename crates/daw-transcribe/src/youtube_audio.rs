@@ -110,6 +110,7 @@ pub fn download_youtube_mp3(
     .arg(&ffmpeg)
     .arg("-o")
     .arg(&template)
+    .arg("--")
     .arg(url);
     run_checked(
         &mut cmd,
@@ -159,6 +160,7 @@ fn probe_metadata(yt_dlp: &Path, url: &str, cancel: &AtomicBool) -> Result<Metad
         "--print",
         "%(title)s",
     ])
+    .arg("--")
     .arg(url);
     Ok(run_probe(&mut cmd, cancel, PROBE_TIMEOUT)?
         .map(|stdout| parse_metadata(&stdout))

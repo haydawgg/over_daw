@@ -409,6 +409,10 @@ pub struct Track {
     /// Slash-separated arrangement path, independent of signal routing.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub folder: String,
+    /// Arrangement row height in UI points, set by dragging the track
+    /// header's bottom edge. `None` follows the global row size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane_height: Option<f32>,
     #[serde(default = "default_true")]
     pub monitor_input: bool,
     pub patch: SynthPatch,
@@ -529,6 +533,7 @@ impl Track {
             vca: None,
             edit_group: 0,
             folder: String::new(),
+            lane_height: None,
             sends: Vec::new(),
             send_automation: Vec::new(),
             color: Some(color),
@@ -711,7 +716,7 @@ impl Track {
             count += 1;
         }
         // An automated send may have no static entry (its fader sits at
-        // zero, which removes `TrackSend`): route it at level 0 so the
+        // zero on a post-fader send): route it at level 0 so the
         // engine can still evaluate its lane.
         for lane in &self.send_automation {
             if count >= MAX_RETURNS || self.sends.iter().any(|s| s.return_id == lane.return_id) {
@@ -723,28 +728,39 @@ impl Track {
         (self.kind, self.output_bus, self.hardware_output, sends)
     }
 
-    /// Sets this track's send to `return_id` (removing it at 0) without checking that the
-    /// target is a return; [`Project::set_send_level`] validates, and `sanitize` prunes.
+    /// Adjust only the level. A pre-fader cue stays pre-fader through silence.
     pub fn set_send(&mut self, return_id: u64, level: f32) {
-        let level = if level.is_finite() {
-            level.clamp(0.0, 1.0)
+        let pre_fader = self
+            .sends
+            .iter()
+            .any(|s| s.return_id == return_id && s.pre_fader);
+        self.set_send_with_tap(TrackSend {
+            return_id,
+            level,
+            pre_fader,
+        });
+    }
+
+    /// Store a send on an already validated route. Zero Post is the default
+    /// (no entry); zero Pre is a real tap setting, even when automation is
+    /// the only thing driving the return.
+    pub fn set_send_with_tap(&mut self, mut send: TrackSend) {
+        send.level = if send.level.is_finite() {
+            send.level.clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let full = self.sends.len() >= MAX_RETURNS;
         match self
             .sends
-            .iter_mut()
-            .find(|send| send.return_id == return_id)
+            .iter()
+            .position(|s| s.return_id == send.return_id)
         {
-            Some(send) if level > 0.0 => send.level = level,
-            Some(_) => self.sends.retain(|send| send.return_id != return_id),
-            None if level > 0.0 && !full => {
-                self.sends.push(TrackSend {
-                    return_id,
-                    level,
-                    pre_fader: false,
-                });
+            Some(i) if send.level == 0.0 && !send.pre_fader => {
+                self.sends.remove(i);
+            }
+            Some(i) => self.sends[i] = send,
+            None if (send.level > 0.0 || send.pre_fader) && self.sends.len() < MAX_RETURNS => {
+                self.sends.push(send);
             }
             None => {}
         }

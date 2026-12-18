@@ -28,6 +28,7 @@ mod sanitize;
 mod sections;
 pub use sections::SongSection;
 mod split;
+pub use split::RangePiece;
 mod time_edit;
 mod track;
 mod tracks;
@@ -47,6 +48,10 @@ pub const MAX_NOTE_FX: usize = 4;
 
 /// Maximum number of pre-allocated tracks (including buses) supported by the audio mixer.
 pub const MAX_TRACKS: usize = 128;
+/// Smallest arrangement row a track can be resized to, in UI points.
+pub const MIN_LANE_HEIGHT: f32 = 32.0;
+/// Largest arrangement row a track can be resized to, in UI points.
+pub const MAX_LANE_HEIGHT: f32 = 240.0;
 /// Insert-effect slots in each track's CLAP chain.
 pub const MAX_TRACK_EFFECTS: usize = 16;
 /// Return (send effect) tracks a project may have.
@@ -507,6 +512,7 @@ impl Project {
             vca: None,
             edit_group: 0,
             folder: String::new(),
+            lane_height: None,
             sends: Vec::new(),
             send_automation: Vec::new(),
             color: Some(0),

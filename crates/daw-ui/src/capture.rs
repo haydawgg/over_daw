@@ -39,6 +39,9 @@ pub(crate) enum Scenario {
     Shortcuts,
     /// Help ▸ Quick Guide over the demo.
     Guide,
+    /// The demo with the Range tool selecting bars 2–3 on two tracks, and
+    /// the bass row made taller.
+    Range,
     Bindings,
     Steps,
     Correction,
@@ -65,6 +68,10 @@ pub(crate) enum Scenario {
     /// A spoken-style take with quiet room noise between phrases, selected
     /// in the clip editor.
     VocalTake,
+    /// The demo's first clip in the piano roll with its track's devices in
+    /// the strip below, and the library's instruments (one starred, one
+    /// recent) docked beside it; the inspector's Instrument tab links there.
+    DevicesUnder,
 }
 
 pub(crate) struct Capture {
@@ -96,6 +103,7 @@ impl Capture {
             Ok("bindings") => Scenario::Bindings,
             Ok("shortcuts") => Scenario::Shortcuts,
             Ok("guide") => Scenario::Guide,
+            Ok("range") => Scenario::Range,
             Ok("panels") => Scenario::Panels,
             Ok("recording") => Scenario::Recording,
             Ok("recorded") => Scenario::Recorded,
@@ -105,6 +113,7 @@ impl Capture {
             Ok("spectrum") => Scenario::Spectrum,
             Ok("tuner") => Scenario::Tuner,
             Ok("vocal-take") => Scenario::VocalTake,
+            Ok("devices-under") => Scenario::DevicesUnder,
             _ => Scenario::Demo,
         };
         Some(Self {
@@ -291,6 +300,20 @@ impl DawApp {
             }
             Scenario::Shortcuts => self.layout.show_shortcuts = true,
             Scenario::Guide => self.layout.show_guide = true,
+            Scenario::Range => {
+                let bar = self.project.transport.time_signature.ticks_per_bar();
+                let ids: Vec<u64> = self.project.tracks.iter().map(|t| t.id).collect();
+                if let Some(track) = ids.get(2).and_then(|&id| self.project.track_mut(id)) {
+                    track.lane_height = Some(96.0);
+                }
+                self.timeline
+                    .set_edit_mode(crate::timeline::EditMode::Range);
+                self.timeline.range = Some(crate::timeline::TimeRange {
+                    start: bar,
+                    end: bar * 3,
+                    tracks: ids.iter().take(2).copied().collect(),
+                });
+            }
             Scenario::Panels => {
                 self.layout.show_keyboard_panel = true;
                 self.files.export.open = true;
@@ -503,6 +526,22 @@ impl DawApp {
             }
             Scenario::VocalTake => {
                 self.capture_vocal_take();
+            }
+            Scenario::DevicesUnder => {
+                let first = self.project.tracks.first().map(|t| t.id);
+                self.selected_track_id = first;
+                self.selected_clip = first
+                    .and_then(|id| self.project.track(id))
+                    .and_then(|t| t.clips.first())
+                    .map(|c| SelectedClip::Midi(c.id));
+                self.bottom_tab = BottomTab::PianoRoll;
+                self.focus.editor = crate::EditorFocus::PianoRoll;
+                self.layout.devices_under = true;
+                self.layout.inspector_tab = crate::track_inspector::InspectorTab::Instrument;
+                self.samples.open = true;
+                self.samples.tab = crate::sample_browser::BrowserTab::Instruments;
+                self.samples.favorite_plugins = vec![daw_plugins::DRUMS_ID.to_owned()];
+                self.samples.recent_plugins = vec!["org.overdaw.fm-keys".to_owned()];
             }
             Scenario::Empty | Scenario::Start | Scenario::Demo => {}
         }

@@ -2241,6 +2241,7 @@ fn compile_sequence_enforces_clip_bounds_and_tags_ids() {
         vca: None,
         edit_group: 0,
         folder: String::new(),
+        lane_height: None,
         sends: Vec::new(),
         send_automation: Vec::new(),
         color: Some(0),
@@ -6247,4 +6248,74 @@ fn deleting_a_vca_clears_every_members_link() {
     assert_eq!(project.vca_gain_at(vca, 0), 0.0);
     assert!(project.delete_track(vca));
     assert!(project.tracks.iter().all(|t| t.vca.is_none()));
+}
+
+#[test]
+fn clear_range_cuts_clips_at_the_edges_and_leaves_other_tracks() {
+    let mut project = Project::demo_4bar();
+    let a = project.add_track("A").unwrap();
+    let b = project.add_track("B").unwrap();
+    let beat = u64::from(PPQ);
+    let midi = project.add_clip(a, "M", 0, beat * 8).unwrap();
+    project.add_clip(b, "Other", 0, beat * 8).unwrap();
+    let audio = project
+        .add_audio_clip(a, "S", "s.wav", beat * 8, beat * 4)
+        .unwrap();
+    assert!(project.clear_range(&[a], beat * 2, beat * 10));
+    let mut midi_spans: Vec<_> = project
+        .track(a)
+        .unwrap()
+        .clips
+        .iter()
+        .map(|c| (c.start_tick, c.length_ticks))
+        .collect();
+    midi_spans.sort_unstable();
+    assert_eq!(
+        midi_spans,
+        vec![(0, beat * 2)],
+        "MIDI keeps the part before the range"
+    );
+    assert!(
+        project.clip(a, midi).is_some(),
+        "the left piece keeps its id"
+    );
+    let audio_spans: Vec<_> = project
+        .track(a)
+        .unwrap()
+        .audio_clips
+        .iter()
+        .map(|c| (c.start_tick, c.end_tick()))
+        .collect();
+    assert_eq!(
+        audio_spans,
+        vec![(beat * 10, beat * 12)],
+        "audio keeps the part after it"
+    );
+    assert!(
+        project.audio_clip(a, audio).is_none(),
+        "the piece inside the range (which kept the clip id) is gone"
+    );
+    assert_eq!(project.track(b).unwrap().clips[0].length_ticks, beat * 8);
+    assert!(
+        !project.clear_range(&[a], beat * 4, beat * 4),
+        "an empty range is a no-op"
+    );
+}
+
+#[test]
+fn lane_heights_survive_save_and_are_clamped_on_load() {
+    let mut project = Project::demo_4bar();
+    let id = project.tracks[0].id;
+    project.track_mut(id).unwrap().lane_height = Some(500.0);
+    let json = serde_json::to_string(&project).unwrap();
+    let (loaded, _) = serde_json::from_str::<Project>(&json)
+        .unwrap()
+        .sanitized_with_report();
+    assert_eq!(loaded.track(id).unwrap().lane_height, Some(MAX_LANE_HEIGHT));
+    project.track_mut(id).unwrap().lane_height = None;
+    assert!(
+        !serde_json::to_string(&project)
+            .unwrap()
+            .contains("lane_height")
+    );
 }

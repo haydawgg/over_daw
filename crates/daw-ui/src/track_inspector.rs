@@ -431,6 +431,7 @@ impl DawApp {
                     )
                 });
                 let mut inspector_tab = self.layout.inspector_tab;
+                let mut show_in_devices = false;
                 let generation = self.doc.generation;
                 if let Some(track) = self.active_track_mut() {
                     let tid = track.id;
@@ -707,6 +708,20 @@ impl DawApp {
                     ui.horizontal(|ui| {
                         theme::segmented(ui, "inspector_tab", &mut inspector_tab, &tabs, theme::Size::Small);
                     });
+                    // The full chain (cards, modulators, note FX) lives in
+                    // Devices; link there from the two tabs that summarize it.
+                    if matches!(inspector_tab, InspectorTab::Instrument | InspectorTab::Fx) {
+                        ui.horizontal(|ui| {
+                            show_in_devices = ui
+                                .add(
+                                    theme::Button::new("Show in Devices")
+                                        .small()
+                                        .kind(theme::Kind::Ghost)
+                                        .tooltip("Open this track's full device chain under the clip editor or in the Devices tab"),
+                                )
+                                .clicked();
+                        });
+                    }
                     ui.add_space(2.0);
                     if inspector_tab == InspectorTab::Track {
                     theme::card(ui, |ui| {
@@ -1351,8 +1366,9 @@ impl DawApp {
                             }
                             if let Some(send) = track
                                 .sends
-                                .iter_mut()
+                                .iter()
                                 .find(|s| s.return_id == *return_id)
+                                .copied()
                             {
                                 let pre = send.pre_fader;
                                 if ui
@@ -1370,7 +1386,7 @@ impl DawApp {
                                     )
                                     .clicked()
                                 {
-                                    send.pre_fader = !pre;
+                                    track.set_send_with_tap(daw_core::TrackSend { pre_fader: !pre, ..send });
                                     routing_changed = true;
                                     synth_discrete = true;
                                 }
@@ -1444,6 +1460,9 @@ impl DawApp {
                     ui.label("No tracks available.");
                 }
                 self.layout.inspector_tab = inspector_tab;
+                if show_in_devices {
+                    self.show_selected_track_devices();
+                }
                 if let Some((track_id, armed)) = arm_request {
                     set_track_armed(&mut self.project, track_id, armed);
                     midi_routing_changed = true;

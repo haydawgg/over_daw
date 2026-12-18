@@ -3618,6 +3618,9 @@ fn parked_multi_part_journal_retry_keeps_every_part() {
     // A journal that rolled over: `long.wav` then `long.part2.wav`.
     let first = dir.path().join("long.wav");
     let second = dir.path().join("long.part2.wav");
+    // A backup adjacent to a rolled WAV is not a third part of the take.
+    let backup = dir.path().join("long.part2.wav.bak");
+    std::fs::write(&backup, b"keep this backup").unwrap();
     daw_engine::write_recording_wav(&first, 48_000, &vec![0.1_f32; 4_800 * 2]).unwrap();
     daw_engine::write_recording_wav(&second, 48_000, &vec![0.3_f32; 2_400 * 2]).unwrap();
     let take = UnsavedTake {
@@ -3647,6 +3650,7 @@ fn parked_multi_part_journal_retry_keeps_every_part() {
         0.3,
         "the second part is in the clip"
     );
+    assert_eq!(std::fs::read(backup).unwrap(), b"keep this backup");
 }
 
 fn parked_memory_take(app: &DawApp) -> UnsavedTake {
@@ -4373,4 +4377,40 @@ fn phrase_keeps_controller_lead_in_after_gap() {
     assert_eq!(phrase[0].at_ns, 10_000_000_000);
     b.push(on, None, 16_000_000_000, None);
     assert_eq!(b.phrase(3840).len(), 3, "a held key spans the gap");
+}
+
+#[test]
+fn coproducer_transport_cannot_interrupt_a_take_or_bypass_read_only() {
+    use daw_mcp::tools::{LiveHostBackend, TransportCommand::*};
+    let (mut app, id) = midi_test_app();
+    let _engine = crate::edit::tests::attach_engine(&mut app);
+    for recording in [true, false] {
+        app.recording.session = recording.then(|| midi_recording_session(id));
+        app.coproducer.read_only = !recording;
+        let before = app.project.clone();
+        let click = app.metronome.enabled;
+        for cmd in [
+            Play,
+            Pause,
+            TogglePlay,
+            Stop,
+            SeekTick(720),
+            SetLoopEnabled(true),
+            SetMetronome {
+                enabled: Some(!click),
+                gain: Some(0.5),
+            },
+        ] {
+            let mut host = crate::coproducer::DawAppMcpAdapter {
+                app: &mut app,
+                ui_time: 1.,
+            };
+            let err = host.run_transport(cmd).unwrap_err();
+            assert!(err.contains(if recording { "recording" } else { "Read-Only" }));
+            assert_eq!(app.recording.session.is_some(), recording);
+            assert_eq!(app.metronome.enabled, click);
+            assert_eq!(app.project, before);
+            assert_eq!(app.undo.history.undo_len(), 0);
+        }
+    }
 }

@@ -1665,6 +1665,30 @@ fn queue_offline_node(
     Ok(())
 }
 
+/// Retirement is a shared queue, not a synchronous reply for the last
+/// slot detached. In particular a replaced or rejected mount can already
+/// be waiting. Only the owner may deactivate the returned processor.
+fn deactivate_retired_nodes(
+    channels: &mut EngineChannels,
+    plugins: &mut [(u64, Option<u64>, LoadedClapPlugin)],
+    preferred: usize,
+) -> bool {
+    let preferred_id = plugins[preferred].2.instance_id();
+    let mut returned = false;
+    while let Ok(ClapPluginGarbage::Node(node)) = channels.clap_garbage_rx.pop() {
+        let id = node.instance_id();
+        if id == preferred_id {
+            plugins[preferred].2.deactivate_node(node);
+            returned = true;
+        } else if let Some((_, _, owner)) =
+            plugins.iter_mut().find(|(_, _, p)| p.instance_id() == id)
+        {
+            owner.deactivate_node(node);
+        }
+    }
+    returned
+}
+
 /// Detaches every offline CLAP node and runs the plug-in's `deactivate` on
 /// the returned node. Called on success and on every early error path.
 fn detach_offline_plugins(
@@ -1678,7 +1702,8 @@ fn detach_offline_plugins(
     // Setup may have stopped with a completely full ring, before the
     // first render. Make the mounts visible before asking for nodes back.
     engine.render_interleaved_f32(&mut [], 2);
-    for (track_id, _sidechain, plugin) in plugins.iter_mut() {
+    for index in 0..plugins.len() {
+        let (track_id, _, plugin) = &plugins[index];
         let role = plugin.role;
         channels
             .clap_cmd_tx
@@ -1689,9 +1714,7 @@ fn detach_offline_plugins(
             })
             .expect("drained offline plug-in commands before detach");
         engine.render_interleaved_f32(&mut [], 2);
-        while let Ok(ClapPluginGarbage::Node(node)) = channels.clap_garbage_rx.pop() {
-            plugin.deactivate_node(node);
-        }
+        deactivate_retired_nodes(channels, plugins, index);
     }
 }
 
@@ -1701,13 +1724,15 @@ fn poll_offline_plugins(
     plugins: &mut [(u64, Option<u64>, LoadedClapPlugin)],
     sample_rate: u32,
 ) -> Result<(), ExportError> {
-    for (track_id, sidechain_track_id, plugin) in plugins {
+    for index in 0..plugins.len() {
+        let (track_id, sidechain_track_id, plugin) = &mut plugins[index];
+        let (track_id, sidechain_track_id) = (*track_id, *sidechain_track_id);
         plugin.poll_main_thread();
         if !plugin.take_restart_requested() {
             continue;
         }
         let error_plugin_id = plugin.plugin_id.clone();
-        let error_track_id = *track_id;
+        let error_track_id = track_id;
         let error = |source| ExportError::Clap {
             track_id: error_track_id,
             plugin_id: error_plugin_id.clone(),
@@ -1717,40 +1742,28 @@ fn poll_offline_plugins(
         channels
             .clap_cmd_tx
             .push(ClapTrackCommand::SetNode {
-                track_id: *track_id,
+                track_id,
                 role,
                 node: None,
             })
             .map_err(|_| error(ClapHostError::TrackCapacityReached))?;
         engine.render_interleaved_f32(&mut [], 2);
-        let ClapPluginGarbage::Node(retired) = channels.clap_garbage_rx.pop().map_err(|_| {
-            error(ClapHostError::Instance(
-                "restart node was not returned".to_owned(),
-            ))
-        })?;
-        if retired.instance_id() != plugin.instance_id() {
+        if !deactivate_retired_nodes(channels, plugins, index) {
             return Err(error(ClapHostError::Instance(
-                "unexpected node returned during restart".to_owned(),
+                "restart node was not returned".to_owned(),
             )));
         }
+        let plugin = &mut plugins[index].2;
         let plugin_id = plugin.plugin_id.clone();
-        plugin.deactivate_node(retired);
         let node = plugin
             .reactivate(sample_rate, MAX_BLOCK_FRAMES)
             .map_err(|source| ExportError::Clap {
-                track_id: *track_id,
+                track_id,
                 plugin_id: plugin_id.clone(),
                 source,
             })?;
         // Restarts reset the route, so re-use the same paired mount.
-        queue_offline_node(
-            engine,
-            channels,
-            *track_id,
-            *sidechain_track_id,
-            plugin,
-            node,
-        )?;
+        queue_offline_node(engine, channels, track_id, sidechain_track_id, plugin, node)?;
         engine.render_interleaved_f32(&mut [], 2);
     }
     Ok(())
@@ -2088,6 +2101,43 @@ mod tests {
             offline.mount(track_id, Some(source), plugin, node).unwrap();
             offline.engine.render_interleaved_f32(&mut [], 2);
             assert_eq!(offline.engine.test_sidechain_source(track_id, 0), source);
+        }
+    }
+
+    #[test]
+    fn offline_teardown_returns_nodes_to_their_own_instances_out_of_order() {
+        let mut project = Project::demo_4bar();
+        let first = project.tracks[0].id;
+        let second = project.add_track("Second compressor").unwrap();
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        engine.disable_clap_swap_budget();
+        let mut plugins = Vec::new();
+        {
+            let mut offline = OfflineMounts {
+                engine: &mut engine,
+                channels: &mut channels,
+                plugins: &mut plugins,
+            };
+            for track in [first, second] {
+                let (plugin, node) = compressor();
+                offline.mount(track, None, plugin, node).unwrap();
+            }
+            // Ordinary nodes; complete a pending detach of the second before
+            // cleanup starts with the first. Both owners must be reusable.
+            offline
+                .channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetNode {
+                    track_id: second,
+                    role: ClapPluginRole::Effect(0),
+                    node: None,
+                })
+                .unwrap();
+        }
+        assert!(channels.clap_garbage_rx.pop().is_err());
+        for (_, _, owner) in &mut plugins {
+            let node = owner.reactivate(48_000, MAX_BLOCK_FRAMES).unwrap();
+            owner.deactivate_node(node);
         }
     }
 

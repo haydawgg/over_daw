@@ -738,6 +738,72 @@ mod tests {
     }
 
     #[test]
+    fn cue_send_midi_fader_sweep_preserves_headphone_audio() {
+        let mut app = DawApp::new();
+        let source = app.project.tracks[0].id;
+        let cue = app.project.add_return_track("Headphones").unwrap();
+        app.project.track_mut(source).unwrap().volume = 0.0;
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("source.wav");
+        let tone: Vec<f32> = (0..8_000)
+            .map(|n| 0.2 * (n as f32 * std::f32::consts::TAU * 220.0 / 8_000.0).sin())
+            .collect();
+        daw_engine::audio_input::write_recording_wav(&media, 8_000, &tone).unwrap();
+        app.project
+            .add_audio_clip(source, "Tone", media.to_string_lossy(), 0, 960)
+            .unwrap();
+        assert!(app.project.set_send_level(source, cue, 1.0));
+        assert!(app.project.set_send_pre_fader(source, cue, true));
+        let render = |project: &daw_core::Project, name: &str| {
+            let path = dir.path().join(name);
+            let summary = daw_engine::export_tracks_to_wav(
+                project,
+                &path,
+                daw_engine::ExportConfig {
+                    sample_rate: 8000,
+                    format: daw_engine::WavFormat::Float32,
+                    tail_secs: 0.0,
+                    ..Default::default()
+                },
+                Default::default(),
+                &[cue],
+            )
+            .unwrap();
+            let samples: Vec<_> = hound::WavReader::open(path)
+                .unwrap()
+                .samples::<f32>()
+                .map(|x| x.unwrap().to_bits())
+                .collect();
+            (summary.peak_amplitude, samples)
+        };
+        let (before_peak, before) = render(&app.project, "before.wav");
+        assert!(before_peak > 0.005);
+
+        app.midi_learn.mode = true;
+        app.arm_midi_learn(
+            MidiLearnTarget::TrackSend {
+                track_id: source,
+                return_id: cue,
+            },
+            0.,
+        );
+        let cc = |value| TaggedMidiEvent {
+            port_index: 0,
+            channel: 0,
+            event: daw_core::LiveMidiEvent::ControlChange { cc: 20, value },
+        };
+        assert!(app.handle_midi_learn(&cc(127), 0.));
+        assert!(app.apply_midi_mappings(&cc(0), 0.1));
+        assert!(app.apply_midi_mappings(&cc(127), 0.2));
+        let (after_peak, after) = render(&app.project, "after.wav");
+        assert_eq!(
+            after_peak, before_peak,
+            "the headphone mix changed after the round trip"
+        );
+        assert!(before == after, "all headphone samples must match");
+    }
+
+    #[test]
     fn learned_buttons_trigger_once_per_press_while_pan_keeps_moving() {
         let mut app = DawApp::new();
         let id = app.project.tracks[0].id;

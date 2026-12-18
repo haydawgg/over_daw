@@ -435,6 +435,21 @@ impl TimelineView {
                 }
             }
 
+            // The Range tool's span, along the ruler's bottom edge.
+            if let Some(range) = self.active_range() {
+                let band = egui::Rect::from_min_max(
+                    egui::pos2(
+                        ruler_origin_x + range.start as f32 * px_per_tick,
+                        ruler_viewport_rect.bottom() - 4.0,
+                    ),
+                    egui::pos2(
+                        ruler_origin_x + range.end as f32 * px_per_tick,
+                        ruler_viewport_rect.bottom(),
+                    ),
+                );
+                rp.rect_filled(band, 0.0, theme::role::ACCENT);
+            }
+
             if let Some((x0, x1)) = loop_new_preview {
                 let band = egui::Rect::from_x_y_ranges(x0..=x1, ruler_viewport_rect.y_range());
                 rp.rect_filled(band, 0.0, theme::alpha(theme::role::LOOP, 60));

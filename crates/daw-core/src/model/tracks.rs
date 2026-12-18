@@ -67,6 +67,7 @@ impl Project {
             vca: None,
             edit_group: 0,
             folder: String::new(),
+            lane_height: None,
             sends: Vec::new(),
             send_automation: Vec::new(),
             color: Some(color),

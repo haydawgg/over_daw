@@ -189,6 +189,11 @@ pub(crate) struct Layout {
     pub(crate) show_start: bool,
     /// Open the start screen at launch (persisted in app settings).
     pub(crate) start_at_launch: bool,
+    /// The selected track's devices show as a strip under the clip editor
+    /// (View > Devices Under Clip Editor, persisted in app settings).
+    pub(crate) devices_under: bool,
+    /// Height of that strip in points (persisted in app settings).
+    pub(crate) devices_under_height: f32,
 }
 
 /// Transport meter and keyboard-flash state decayed each frame.

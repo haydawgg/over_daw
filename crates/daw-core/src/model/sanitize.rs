@@ -715,6 +715,10 @@ impl Project {
             repaired += finite32(&mut track.pan, 0.0) as usize;
             repaired += finite32(&mut track.input_trim_db, 0.0) as usize;
             repaired += finite32(&mut track.stereo_width, 1.0) as usize;
+            if track.lane_height.is_some_and(|h| !h.is_finite()) {
+                track.lane_height = None;
+                repaired += 1;
+            }
             repaired += finite32(&mut track.patch.gain, 0.25) as usize;
             repaired += [
                 track.patch.adsr.attack_secs,
@@ -924,6 +928,7 @@ fn fallback_instrument_track(id: u64) -> Track {
         vca: None,
         edit_group: 0,
         folder: String::new(),
+        lane_height: None,
         sends: Vec::new(),
         send_automation: Vec::new(),
         color: Some(0),
@@ -1003,6 +1008,10 @@ fn repair_track_mix(track: &mut Track) {
     } else {
         1.0
     };
+    track.lane_height = track
+        .lane_height
+        .filter(|h| h.is_finite())
+        .map(|h| h.clamp(MIN_LANE_HEIGHT, MAX_LANE_HEIGHT));
 }
 
 /// Clamps modulator sources and targets. Returns how many excess targets

@@ -397,6 +397,7 @@ impl DawApp {
         let notes = match self.focus.editor {
             EditorFocus::PianoRoll => self.piano_roll.selection_summary(&self.project),
             EditorFocus::Mixer => return None,
+            EditorFocus::Devices => None,
             EditorFocus::Timeline => None,
         };
         notes.or_else(|| {
