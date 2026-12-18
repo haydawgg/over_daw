@@ -242,6 +242,7 @@ impl TrackMixer {
         if let Some(slot) = self.find_slot_mut(track_id) {
             let is_return = kind == daw_core::TrackKind::Return;
             let is_group = kind == daw_core::TrackKind::Group;
+            slot.is_vca = kind == daw_core::TrackKind::Vca;
             if slot.is_return != is_return || slot.is_group != is_group {
                 slot.synth.hard_reset();
             }
@@ -596,6 +597,13 @@ impl TrackMixer {
         }
     }
 
+    /// Links `track_id` to the VCA `vca` (`None` = no VCA).
+    pub(super) fn set_vca(&mut self, track_id: u64, vca: Option<u64>) {
+        if let Some(slot) = self.find_slot_mut(track_id) {
+            slot.vca = vca.filter(|&id| id != track_id).unwrap_or(0);
+        }
+    }
+
     pub(super) fn snap_all_gains(&mut self) {
         let solo_mask = self.solo_mask();
         let any_solo = !solo_mask.is_empty();
@@ -647,6 +655,9 @@ impl TrackMixer {
             slot.util_width_current = 1.0;
             slot.in_use = false;
             slot.track_id = 0;
+            slot.is_vca = false;
+            slot.vca = 0;
+            slot.vca_gain = 1.0;
             slot.block_peak_l = 0.0;
             slot.block_peak_r = 0.0;
         }

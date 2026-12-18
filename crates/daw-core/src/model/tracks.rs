@@ -64,6 +64,7 @@ impl Project {
             output_bus: None,
             hardware_output: None,
             automation_mode: None,
+            vca: None,
             edit_group: 0,
             folder: String::new(),
             lane_height: None,
@@ -123,6 +124,99 @@ impl Project {
         track.monitor_input = false;
         track.volume = 1.0;
         Some(id)
+    }
+
+    /// Number of VCA faders.
+    #[must_use]
+    pub fn vca_count(&self) -> usize {
+        self.tracks.iter().filter(|t| t.is_vca()).count()
+    }
+
+    /// Appends a VCA fader track. `None` at the track or VCA limit.
+    pub fn add_vca_track(&mut self, name: impl Into<String>) -> Option<u64> {
+        if self.vca_count() >= MAX_VCAS {
+            return None;
+        }
+        let id = self.add_track(name)?;
+        let track = self.track_mut(id)?;
+        track.kind = TrackKind::Vca;
+        track.monitor_input = false;
+        track.volume = 1.0;
+        Some(id)
+    }
+
+    /// Assigns `track_id` to the VCA `vca` (`None` clears it). Refuses a
+    /// target that is not a VCA and never links a VCA to another VCA.
+    /// Returns whether the assignment changed.
+    pub fn set_track_vca(&mut self, track_id: u64, vca: Option<u64>) -> bool {
+        if let Some(vca) = vca
+            && !self.track(vca).is_some_and(Track::is_vca)
+        {
+            return false;
+        }
+        let Some(track) = self.track_mut(track_id) else {
+            return false;
+        };
+        let vca = vca.filter(|_| !track.is_vca());
+        if track.vca == vca {
+            return false;
+        }
+        track.vca = vca;
+        true
+    }
+
+    /// The tracks assigned to VCA `vca_id`, in track order.
+    #[must_use]
+    pub fn vca_members(&self, vca_id: u64) -> Vec<u64> {
+        self.tracks
+            .iter()
+            .filter(|t| t.vca == Some(vca_id))
+            .map(|t| t.id)
+            .collect()
+    }
+
+    /// Linear gain the VCA `vca_id` applies to its members at `tick`: its
+    /// volume lane when active, otherwise its fader, and silence while the
+    /// VCA is muted. `1.0` when `vca_id` is not a VCA.
+    #[must_use]
+    pub fn vca_gain_at(&self, vca_id: u64, tick: u64) -> f32 {
+        let Some(vca) = self.track(vca_id).filter(|t| t.is_vca()) else {
+            return 1.0;
+        };
+        if vca.muted {
+            return 0.0;
+        }
+        let lane = &vca.volume_automation;
+        let gain = if lane.is_active() {
+            lane.value_at(tick).unwrap_or(vca.volume)
+        } else {
+            vca.volume
+        };
+        if gain.is_finite() {
+            gain.clamp(0.0, 1.5)
+        } else {
+            1.0
+        }
+    }
+
+    /// The lowest project format that can represent this project: VCAs and
+    /// the Write/Trim automation modes need format 6, so projects without
+    /// them stay readable by builds that only know format 5.
+    #[must_use]
+    pub fn required_format_version(&self) -> u32 {
+        let new_mode = |mode: Option<AutomationMode>| {
+            matches!(mode, Some(AutomationMode::Write | AutomationMode::Trim))
+        };
+        let needs_six = new_mode(self.master_automation_mode)
+            || self
+                .tracks
+                .iter()
+                .any(|t| t.is_vca() || t.vca.is_some() || new_mode(t.automation_mode));
+        if needs_six {
+            CURRENT_FORMAT_VERSION
+        } else {
+            CURRENT_FORMAT_VERSION.min(5)
+        }
     }
 
     /// The least-used palette slot (lowest first), so new tracks step through the palette
@@ -279,6 +373,9 @@ impl Project {
                 .retain(|lane| lane.return_id != track_id);
             if track.output_bus == Some(track_id) {
                 track.output_bus = None;
+            }
+            if track.vca == Some(track_id) {
+                track.vca = None;
             }
             let clear_ref = |cfg: &mut ClapPluginConfig| {
                 if cfg.sidechain_track_id == Some(track_id) {

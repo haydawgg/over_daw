@@ -42,6 +42,7 @@ impl Project {
             repair_track(track, &mut ids, &mut counts, loaded_format, &tempo);
         }
         self.cap_bus_tracks();
+        self.repair_vcas();
         counts.invalid_hardware_outputs = self.repair_hardware_outputs();
         counts.invalid_output_buses = self.repair_output_buses();
         self.repair_sidechains();
@@ -108,7 +109,8 @@ impl Project {
             .iter()
             .any(|track| track.kind == TrackKind::Instrument)
             || self.tracks.iter().filter(|t| t.is_return()).count() > MAX_RETURNS
-            || self.tracks.iter().filter(|t| t.is_group()).count() > MAX_GROUPS;
+            || self.tracks.iter().filter(|t| t.is_group()).count() > MAX_GROUPS
+            || self.tracks.iter().filter(|t| t.is_vca()).count() > MAX_VCAS;
         if !will_have_instrument {
             // Unreachable at MAX_TRACKS (capped buses would be demoted), but
             // never push past the limit.
@@ -301,6 +303,34 @@ impl Project {
                 next_fresh
             },
             repairs: 0,
+        }
+    }
+
+    /// Keeps the first `MAX_VCAS` VCAs (extras become plain instruments) and
+    /// clears member links that do not name a surviving VCA.
+    fn repair_vcas(&mut self) {
+        let mut vcas = 0;
+        for track in &mut self.tracks {
+            if track.is_vca() {
+                vcas += 1;
+                if vcas > MAX_VCAS {
+                    track.kind = TrackKind::Instrument;
+                }
+            }
+        }
+        let vca_ids: Vec<u64> = self
+            .tracks
+            .iter()
+            .filter(|t| t.is_vca())
+            .map(|t| t.id)
+            .collect();
+        for track in &mut self.tracks {
+            if track
+                .vca
+                .is_some_and(|id| track.is_vca() || !vca_ids.contains(&id))
+            {
+                track.vca = None;
+            }
         }
     }
 
@@ -895,6 +925,7 @@ fn fallback_instrument_track(id: u64) -> Track {
         output_bus: None,
         hardware_output: None,
         automation_mode: None,
+        vca: None,
         edit_group: 0,
         folder: String::new(),
         lane_height: None,
@@ -1389,6 +1420,26 @@ fn apply_track_kind_rules(track: &mut Track) {
         track.armed = false;
         track.sends.clear();
         track.send_automation.clear();
+    }
+    if track.is_vca() {
+        // A VCA is a fader only: no audio, routing, plug-ins or solo. Its
+        // mute and volume (and volume lane) scale its members.
+        track.clips.clear();
+        track.audio_clips.clear();
+        track.frozen = None;
+        track.clap_instrument = None;
+        track.clap_effects.clear();
+        track.armed = false;
+        track.solo = false;
+        track.sends.clear();
+        track.send_automation.clear();
+        track.param_automation.clear();
+        track.pan_automation = AutomationLane::default();
+        track.modulators.clear();
+        track.note_fx.clear();
+        track.output_bus = None;
+        track.hardware_output = None;
+        track.vca = None;
     }
     if track.is_group() {
         // Groups sum member outputs; they carry no clips of their own

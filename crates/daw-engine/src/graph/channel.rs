@@ -82,6 +82,9 @@ impl TrackChannel {
             mod_runtime: [ModRuntime::default(); MAX_MODULATORS],
             note_fx: TrackNoteFxChain::new(sample_rate),
             auto_volume: None,
+            is_vca: false,
+            vca: 0,
+            vca_gain: 1.0,
             auto_pan: None,
             auto_sends: [None; MAX_RETURNS],
             muted: false,
@@ -146,6 +149,9 @@ impl TrackChannel {
         self.volume = sanitize_volume(params.volume);
         self.pan = sanitize_pan(params.pan);
         self.auto_volume = None;
+        self.is_vca = false;
+        self.vca = 0;
+        self.vca_gain = 1.0;
         self.auto_pan = None;
         self.auto_sends = [None; MAX_RETURNS];
         self.muted = params.muted;
@@ -208,15 +214,21 @@ impl TrackChannel {
         // Mute/solo is applied once by `current_gate` (see the render loop);
         // folding it in here as well squared the gate and made reused slots
         // fade in at the wrong level.
+        if self.is_vca {
+            // A VCA only scales its members; it never reaches a bus.
+            return (0.0, 0.0);
+        }
         if self.frozen {
+            // The frozen render already holds the fader and VCA gain.
             return (1.0, 1.0);
         }
+        let vca = self.vca_gain;
         if self.is_group || self.is_return {
             // Stereo buses pass audio through: unity at center pan and
             // never above 1.0 per channel. Constant-power law here cost
             // every group bus 3 dB at pan 0.
             let pan = self.auto_pan.unwrap_or(self.pan).clamp(-1.0, 1.0);
-            let g = self.auto_volume.unwrap_or(self.volume);
+            let g = self.auto_volume.unwrap_or(self.volume) * vca;
             return (
                 g * (1.0 - pan).clamp(0.0, 1.0),
                 g * (1.0 + pan).clamp(0.0, 1.0),
@@ -232,7 +244,7 @@ impl TrackChannel {
         if pan_r < 1e-6 {
             pan_r = 0.0;
         }
-        let g = self.auto_volume.unwrap_or(self.volume);
+        let g = self.auto_volume.unwrap_or(self.volume) * vca;
         (g * pan_l, g * pan_r)
     }
 }

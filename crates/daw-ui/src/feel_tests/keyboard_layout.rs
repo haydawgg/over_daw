@@ -80,7 +80,7 @@ fn duplicate_track_works_in_each_editor_and_undo_takes_one_step() {
 }
 
 #[test]
-fn studio_layout_recall_retargets_shortcuts_after_the_editors_have_drawn() {
+fn saved_layout_recall_retargets_shortcuts_after_the_editors_have_drawn() {
     let mut w = demo();
     w.app.studio.library = serde_json::from_value(serde_json::json!({
         "grooves":{}, "layouts":{
@@ -89,27 +89,24 @@ fn studio_layout_recall_retargets_shortcuts_after_the_editors_have_drawn() {
             "Notes":{"tab":0,"height":null,"inspector":false,"mixer_inspector":false,"samples":false,"keyboard":false,"overview":false,"zoom":25.}
         }
     })).unwrap();
-    w.app.studio.open = true;
+    w.click_at(w.find("View").center());
     w.settle();
-    let at = w
-        .nodes
-        .iter()
-        .find(|(name, _, _)| name == "Library")
-        .expect("Library tab")
-        .2
-        .center();
-    w.click_at(at);
-    w.settle();
-    w.click_at(w.find("Layout · Console").center());
+    w.click_at(w.find("Console").center());
     assert_eq!(w.app.bottom_tab, BottomTab::Mixer);
     assert_eq!(w.app.focus.editor, EditorFocus::Mixer);
     assert!(matches!(w.app.selected_clip, Some(SelectedClip::Midi(_))));
-    w.click_at(w.find("Layout · Notes").center());
+    w.click_at(w.find("View").center());
+    w.settle();
+    w.click_at(w.find("Notes").center());
     assert_eq!(w.app.bottom_tab, BottomTab::PianoRoll);
     assert_eq!(w.app.focus.editor, EditorFocus::PianoRoll);
-    w.click_at(w.find("Layout · Rack").center());
+    w.click_at(w.find("View").center());
+    w.settle();
+    w.click_at(w.find("Rack").center());
     assert_eq!(w.app.bottom_tab, BottomTab::Devices);
     assert_eq!(w.app.focus.editor, EditorFocus::Timeline);
+    // The menu closes on the next frame.
+    w.settle();
     w.step(key_stroke(Key::ArrowDown));
     assert_eq!(w.app.selected_track_id, Some(w.app.project.tracks[1].id));
 }

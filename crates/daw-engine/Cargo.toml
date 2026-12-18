@@ -6,7 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = []
+# LV2 hosting (Linux only, through lilv). Plug-ins run only inside the
+# `overdaw-plugin-host` child; see docs/linux-plugins.md. The dependency is
+# Linux-only, so this feature does nothing on Windows and macOS.
+default = ["lv2"]
+lv2 = ["dep:livi", "dep:libc"]
 asio = ["cpal/asio"]
 jack = ["cpal/jack"]
 pipewire = ["cpal/pipewire"]
@@ -37,6 +41,10 @@ clack-plugin.workspace = true
 [target.'cfg(any(all(target_os = "windows", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
 plughost = "=0.4.2"
 plughost-helper = "=0.4.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+livi = { version = "0.9", optional = true }
+libc = { version = "0.2", optional = true }
 
 [lints.clippy]
 unwrap_used = "warn"

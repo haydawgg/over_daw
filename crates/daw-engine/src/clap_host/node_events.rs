@@ -428,6 +428,7 @@ impl ClapAudioNode {
                 }
                 #[cfg(plugin_bridge)]
                 AudioInstance::Remote(_) => (),
+                AudioInstance::Child(dirty) => dirty.store(true, Ordering::Release),
             }
         }
     }

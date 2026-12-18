@@ -14,6 +14,10 @@ impl Project {
         let Some(source) = self.track(track_id) else {
             return false;
         };
+        // A VCA carries no audio, so it has no output to route.
+        if source.is_vca() {
+            return false;
+        }
         if let Some(target_id) = group_id {
             let Some(target) = self.track(target_id) else {
                 return false;
@@ -51,7 +55,7 @@ impl Project {
         if pair.is_some_and(|pair| usize::from(pair) >= MAX_OUTPUT_PAIRS) {
             return false;
         }
-        let Some(track) = self.track_mut(track_id) else {
+        let Some(track) = self.track_mut(track_id).filter(|t| !t.is_vca()) else {
             return false;
         };
         // `None` explicitly returns the track to Master, so a previous bus
@@ -68,7 +72,7 @@ impl Project {
     /// cycle: groups for instruments, groups and returns for buses.
     #[must_use]
     pub fn output_bus_targets(&self, track_id: u64) -> Vec<u64> {
-        let Some(source) = self.track(track_id) else {
+        let Some(source) = self.track(track_id).filter(|t| !t.is_vca()) else {
             return Vec::new();
         };
         self.tracks
@@ -139,6 +143,9 @@ impl Project {
     /// Return ids `track_id` may send to without closing a routing cycle.
     #[must_use]
     pub fn send_targets(&self, track_id: u64) -> Vec<u64> {
+        if self.track(track_id).is_some_and(Track::is_vca) {
+            return Vec::new();
+        }
         self.tracks
             .iter()
             .filter(|target| target.is_return() && target.id != track_id)
@@ -192,6 +199,7 @@ impl Project {
         if level.is_finite() && level > 0.0 && self.routing_reaches(return_id, track_id) {
             return None;
         }
-        self.track_mut(track_id).filter(|track| !track.is_return())
+        self.track_mut(track_id)
+            .filter(|track| !track.is_return() && !track.is_vca())
     }
 }

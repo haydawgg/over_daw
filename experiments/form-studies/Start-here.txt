@@ -1,0 +1,16 @@
+OverDAW Form Studies — PR #114
+
+Extract the ZIP and open OverDAW-Form-Studies.html in a desktop browser.
+No account, build, install, or internet connection is required.
+
+01 Cut Sheet: Move or edit a strip. Play demo uses the shared playhead;
+   Play from [section] auditions the strip you selected.
+02 Sound Field: Drag a source sideways to change pan and vertically to change
+   level. Sliders and Undo are available.
+03 Cue Desk: Choose an on-deck section while stopped. While playing, use
+   1–4 to queue a section. The status confirms when it starts at the next bar.
+
+Export score MIDI exports the written notes and order. Mix levels, pan,
+mutes and live cues are not included. Import it in OverDAW via File > Import MIDI.
+
+Review branch: https://github.com/haydawgg/over_daw/pull/114
