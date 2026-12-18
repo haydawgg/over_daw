@@ -689,9 +689,14 @@ Right-click: set a punch locator or add a marker",
             clip_has_focus: false,
             section_time_locked,
         };
-        egui::ScrollArea::vertical()
+        #[cfg(test)]
+        let given_bottom = ui.max_rect().bottom();
+        let _tracks = egui::ScrollArea::vertical()
             .id_salt("timeline_vertical_scroll")
             .auto_shrink([false, false])
+            // Never taller than the space left: overflowing past the clip
+            // would push the editor below down behind a blank band.
+            .min_scrolled_height(0.0)
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
@@ -719,6 +724,10 @@ Right-click: set a punch locator or add a marker",
                     lanes_viewport = h_out.inner_rect;
                 });
             });
+        #[cfg(test)]
+        {
+            self.last_tracks_viewport = (_tracks.inner_rect, given_bottom);
+        }
         self.apply_drag_autoscroll(ui, lanes_viewport, h_scroll_x, canvas_width, px_per_tick);
 
         self.draw_ruler(

@@ -116,13 +116,16 @@ impl DawApp {
         let column = egui::Layout::top_down(egui::Align::Min);
         ui.horizontal_top(|ui| {
             egui::Frame::new()
-                .inner_margin(egui::Margin::symmetric(10, 8))
+                .inner_margin(egui::Margin::symmetric(
+                    10,
+                    if height < 100. { 5 } else { 8 },
+                ))
                 .corner_radius(7.)
                 .fill(theme::palette::CUE_SURFACE)
                 .show(ui, |ui| {
                     ui.set_width(150.);
                     ui.set_min_height(height - 16.);
-                    ui.vertical(|ui| self.now_and_next(ui, current_name, queued));
+                    ui.vertical(|ui| self.now_and_next(ui, current_name, queued, height < 100.));
                 });
             // The bar dial needs its full height and some width.
             if height >= 104. && ui.available_width() > 600. {
@@ -137,10 +140,28 @@ impl DawApp {
         });
     }
 
-    fn now_and_next(&self, ui: &mut egui::Ui, current: &str, queued: Option<&SongSection>) {
+    fn now_and_next(
+        &self,
+        ui: &mut egui::Ui,
+        current: &str,
+        queued: Option<&SongSection>,
+        slim: bool,
+    ) {
+        if slim {
+            ui.spacing_mut().item_spacing.y = 1.;
+        }
         eyebrow(ui, "NOW", DESK);
-        ui.add(egui::Label::new(RichText::new(current).size(18.).strong()).truncate());
-        ui.add_space(2.);
+        ui.add(
+            egui::Label::new(
+                RichText::new(current)
+                    .size(if slim { 15. } else { 18. })
+                    .strong(),
+            )
+            .truncate(),
+        );
+        if !slim {
+            ui.add_space(2.);
+        }
         if let Some(s) = queued {
             eyebrow(ui, "NEXT DOWNBEAT", DESK);
             ui.add(egui::Label::new(RichText::new(&s.name).strong()).truncate());

@@ -275,6 +275,10 @@ pub struct TimelineView {
     /// Per-track lane rects from the last frame (test positioning).
     #[cfg(test)]
     pub(crate) last_lane_rects: Vec<(u64, egui::Rect)>,
+    /// The track list's scroll viewport and the bottom of the space the
+    /// arrangement was given, from the last frame (layout tests).
+    #[cfg(test)]
+    pub(crate) last_tracks_viewport: (egui::Rect, f32),
     /// Visible track headers drawn this frame: drop targets for browser
     /// plug-ins and templates. The app clears these each frame.
     pub(crate) header_drop_rects: Vec<(u64, egui::Rect)>,
@@ -354,6 +358,8 @@ impl Default for TimelineView {
             last_track_header_rects: Vec::new(),
             #[cfg(test)]
             last_lane_rects: Vec::new(),
+            #[cfg(test)]
+            last_tracks_viewport: (egui::Rect::NOTHING, 0.0),
             header_drop_rects: Vec::new(),
             add_track_drop_rect: None,
         }

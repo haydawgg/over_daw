@@ -22,7 +22,7 @@ With the pointer over the Cue Desk and playback stopped, press **2** to stage Cl
 
 ### Same song, three native screens
 
-[Watch the 9-second silent native walkthrough](evidence/06-native-walkthrough.mp4): drag the Kick in Sound Field, then stage Climb and cue Rush from the running song. The next-section indicator stays on screen until the engine confirms the launch. [After the fader drag](evidence/07-field-after-drag.webp) · [Rush queued while Climb is playing](evidence/08-desk-rush-queued.webp). The full untrimmed 13-second recording is also in the CI gallery.
+The **Native live views** CI check records a silent walkthrough from the real binary: it drags the Kick in Sound Field, then, with the pointer on the Cue Desk, stages Climb, starts the main transport with Space and cues Rush from the running song. The NEXT indicator stays on screen until the engine confirms the launch.
 
 [Normal Arrangement](evidence/01-arrangement.webp) · [02 Sound Field](evidence/02-sound-field.webp) · [03 Cue Desk](evidence/03-cue-desk.webp)
 
@@ -30,7 +30,7 @@ With the pointer over the Cue Desk and playback stopped, press **2** to stage Cl
 
 ![Cue Desk in the desktop DAW on the same session](evidence/03-cue-desk.webp)
 
-Compact window at 160% UI scale: [Sound Field](evidence/04-compact-field.webp) · [Cue Desk](evidence/05-compact-desk.webp). Sound Field reflows into one column. The Cue Desk needs a little width beside the arrangement; in a window too narrow to dock it, it closes and says so.
+Compact window at 160% UI scale: [Sound Field](evidence/04-compact-field.webp) · [Cue Desk](evidence/05-compact-desk.webp). Sound Field reflows into one column. The Cue Desk takes its height from the note editor and switches to a slim bar on short screens (it docks at 1080p with 150% scaling); in a window too short for even that, it stays closed and says so.
 
 ### Review evidence
 

@@ -75,3 +75,34 @@ fn sound_field_sits_in_the_mixer_and_cue_desk_by_the_sections() {
         ));
     }
 }
+
+/// A short window (1080p at 200%, or a small laptop at 150%) once squeezed the
+/// track list below egui's minimum scroll height: it overflowed past the
+/// arrangement's clip, leaving a sliver of the first track above a blank band.
+#[test]
+fn a_short_window_keeps_a_visible_track_row_with_or_without_the_cue_desk() {
+    for (width, height) in [(600., 394.), (853., 480.)] {
+        for cue in [false, true] {
+            let mut w = Window::new(width, height);
+            w.app.timeline.cue_panel_open = cue;
+            w.settle();
+            if width > 800. {
+                // 1080p at 150%: the slim Cue Desk docks.
+                assert_eq!(
+                    w.app.timeline.cue_panel_open, cue,
+                    "{width}x{height} docks it"
+                );
+            }
+            let (tracks, bottom) = w.app.timeline.last_tracks_viewport;
+            assert!(
+                tracks.bottom() <= bottom + 0.5,
+                "{width}x{height} cue={cue}: track list {tracks:?} overflows {bottom}"
+            );
+            assert!(
+                tracks.height() >= 40.0,
+                "{width}x{height} cue={cue}: only {} of the tracks shows",
+                tracks.height()
+            );
+        }
+    }
+}
