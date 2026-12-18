@@ -242,6 +242,7 @@ pub(crate) enum ParamGestureKey {
     /// A hardware MIDI Learn CC sweep: every CC of one sweep folds into
     /// a single undo step instead of one step per message.
     MidiLearn,
+    MidiMappingRange,
 }
 
 impl ParamGestureKey {
@@ -251,6 +252,7 @@ impl ParamGestureKey {
             Self::ClapWindow => GestureKey::new("clap-window"),
             Self::DeviceChain => GestureKey::new("device-chain"),
             Self::MidiLearn => GestureKey::new("midi-learn"),
+            Self::MidiMappingRange => GestureKey::new("midi-mapping-range"),
         }
     }
 }

@@ -527,6 +527,10 @@ fn tempo_stays_locked_until_async_finalization_completes() {
 
     assert!(!app.finish_recording(0.0, true));
     assert!(app.recording.is_finalizing());
+    let ctx = egui::Context::default();
+    for id in [crate::CommandId::ToggleLoop, crate::CommandId::SetTempo] {
+        assert!(!app.command_enabled(id, &ctx));
+    }
     app.project.transport.bpm = locked_bpm * 2.0;
     app.enforce_timing_lock(0.0);
     assert_eq!(

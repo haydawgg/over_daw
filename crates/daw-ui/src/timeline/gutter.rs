@@ -458,6 +458,7 @@ impl TimelineView {
                                             let track = &project.tracks[idx];
                                             let reading = track.volume_automation.is_active()
                                                 || track.pan_automation.is_active()
+                                                || track.send_automation.iter().any(|s| s.lane.is_active())
                                                 || track.param_automation.iter().any(|p| p.lane.is_active());
                                             let a_tip = if reading {
                                                 "Automation (in use): show or hide the automation lane"

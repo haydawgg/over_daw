@@ -674,16 +674,17 @@ impl AudioClipEditor {
         }
 
         let length = clip.length_ticks.max(1);
-        let fade_in_x = x_of_source(
-            clip.offset_secs + (clip.fade_in_ticks as f64 / length as f64) * window_secs,
+        let visible_len = window_end_tick.saturating_sub(clip.start_tick).max(1);
+        let fade_in_x = x_of_tick(
+            clip.start_tick
+                .saturating_add(clip.fade_in_ticks.min(visible_len)),
         );
-        let fade_out_x = x_of_source(
-            clip.offset_secs
-                + ((length.saturating_sub(clip.fade_out_ticks)) as f64 / length as f64)
-                    * window_secs,
+        let fade_out_x = x_of_tick(
+            clip.start_tick
+                .saturating_add(length.saturating_sub(clip.fade_out_ticks).min(visible_len)),
         );
-        let clip_left_x = x_of_source(clip.offset_secs);
-        let clip_right_x = x_of_source(clip.offset_secs + window_secs);
+        let clip_left_x = x_of_tick(clip.start_tick);
+        let clip_right_x = x_of_tick(window_end_tick);
 
         // Fade shading: translucent mask over the faded-away part + curve line.
         let shade_fade =
@@ -815,8 +816,12 @@ impl AudioClipEditor {
 
         // Playhead needle.
         if playhead_tick >= clip.start_tick && playhead_tick <= clip.end_tick() {
-            let frac = (playhead_tick - clip.start_tick) as f64 / length as f64;
-            let x = x_of_source(clip.offset_secs + frac * window_secs);
+            let tick = if clip.looped {
+                clip.start_tick + (playhead_tick - clip.start_tick) % clip.loop_cycle_ticks().max(1)
+            } else {
+                playhead_tick
+            };
+            let x = x_of_tick(tick);
             if x >= wave_rect.left() && x <= wave_rect.right() {
                 wp.line_segment(
                     [
@@ -867,6 +872,41 @@ impl AudioClipEditor {
                 self.span_secs = Some(new_span);
                 self.scroll_secs = (src_at_pointer - clip.offset_secs - frac_x * new_span)
                     .clamp(0.0, (window_secs - new_span).max(0.0));
+            }
+        }
+
+        if wave_resp.hovered() && span < window_secs {
+            let delta = ui.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|event| match event {
+                        egui::Event::MouseWheel {
+                            unit,
+                            delta,
+                            modifiers,
+                            ..
+                        } if !modifiers.ctrl && !modifiers.command => {
+                            let x = if modifiers.shift && delta.x == 0. {
+                                delta.y
+                            } else {
+                                delta.x
+                            };
+                            Some(
+                                x * match unit {
+                                    egui::MouseWheelUnit::Point => 1.,
+                                    egui::MouseWheelUnit::Line => 24.,
+                                    egui::MouseWheelUnit::Page => wave_rect.width(),
+                                },
+                            )
+                        }
+                        _ => None,
+                    })
+                    .sum::<f32>()
+            });
+            if delta != 0. {
+                self.scroll_secs = (self.scroll_secs
+                    - f64::from(delta / wave_rect.width().max(1.)) * span)
+                    .clamp(0., window_secs - span);
             }
         }
 

@@ -590,6 +590,8 @@ impl DawApp {
                                 let resp = crate::theme::native_slider(
                                     ui,
                                     egui::Slider::new(&mut filter.cutoff_hz, 40.0..=18_000.0)
+                                        .logarithmic(true)
+                                        .suffix(" Hz")
                                         .text("Cutoff"),
                                 );
                                 changed |= resp.changed();
@@ -598,6 +600,7 @@ impl DawApp {
                                     &mut gesture_active,
                                     &mut discrete_edited,
                                 );
+                                theme::caption(ui, &format!("Resonance {:.2}", filter.resonance));
                                 let resp2 = ui.add(
                                     theme::Slider::new(&mut filter.resonance, 0.0..=0.9)
                                         .label("Resonance"),
@@ -1118,9 +1121,19 @@ impl DawApp {
                             }
                         });
                         let slider_resp = if synced {
-                            ui.add(theme::Slider::new(&mut beats, 0.25..=8.0).label("Beats"))
+                            crate::theme::native_slider(
+                                ui,
+                                egui::Slider::new(&mut beats, 0.25..=8.0)
+                                    .logarithmic(true)
+                                    .text("Beats"),
+                            )
                         } else {
-                            ui.add(theme::Slider::new(&mut rate, 0.05..=20.0).label("Rate Hz"))
+                            crate::theme::native_slider(
+                                ui,
+                                egui::Slider::new(&mut rate, 0.05..=20.0)
+                                    .logarithmic(true)
+                                    .text("Rate Hz"),
+                            )
                         };
                         crate::track_slider_undo(&slider_resp, &mut gesture, &mut discrete);
                         let slider_changed = slider_resp.changed();
@@ -1147,11 +1160,18 @@ impl DawApp {
                     } => {
                         let mut attack = attack_ms;
                         let mut release = release_ms;
-                        let ra =
-                            ui.add(theme::Slider::new(&mut attack, 0.1..=200.0).label("Attack ms"));
+                        let ra = crate::theme::native_slider(
+                            ui,
+                            egui::Slider::new(&mut attack, 0.1..=200.0)
+                                .logarithmic(true)
+                                .text("Attack ms"),
+                        );
                         crate::track_slider_undo(&ra, &mut gesture, &mut discrete);
-                        let rr = ui.add(
-                            theme::Slider::new(&mut release, 1.0..=2000.0).label("Release ms"),
+                        let rr = crate::theme::native_slider(
+                            ui,
+                            egui::Slider::new(&mut release, 1.0..=2000.0)
+                                .logarithmic(true)
+                                .text("Release ms"),
                         );
                         crate::track_slider_undo(&rr, &mut gesture, &mut discrete);
                         if (ra.changed() || rr.changed())
@@ -1174,7 +1194,10 @@ impl DawApp {
                     }
                     daw_core::ModSource::Macro { value } => {
                         let mut v = value;
-                        let resp = ui.add(theme::Slider::new(&mut v, 0.0..=1.0).label("Value"));
+                        let resp = crate::theme::native_slider(
+                            ui,
+                            egui::Slider::new(&mut v, 0.0..=1.0).text("Value"),
+                        );
                         crate::track_slider_undo(&resp, &mut gesture, &mut discrete);
                         if resp.changed()
                             && let Some(track) = self.project.track_mut(track_id)
@@ -1633,8 +1656,13 @@ impl DawApp {
                 ("Sustain", &mut adsr.sustain_level, 0.0..=1.0_f32),
                 ("Release", &mut adsr.release_secs, 0.005..=2.5_f32),
             ] {
-                let resp =
-                    crate::theme::native_slider(ui, egui::Slider::new(value, range).text(label));
+                let resp = crate::theme::native_slider(
+                    ui,
+                    egui::Slider::new(value, range)
+                        .logarithmic(label != "Sustain")
+                        .suffix(if label == "Sustain" { "" } else { " s" })
+                        .text(label),
+                );
                 changed |= resp.changed();
                 crate::track_slider_undo(&resp, &mut *gesture, &mut *discrete);
             }
@@ -2008,9 +2036,11 @@ impl DawApp {
                 }
                 crate::clap_ui::BuiltinKind::Compressor => {
                     self.dynamics_face(ui, &params, instance_id, false);
+                    self.compact_sliders(ui, track_id, &params, edited, param_held, role_slot);
                 }
                 crate::clap_ui::BuiltinKind::Limiter => {
                     self.dynamics_face(ui, &params, instance_id, true);
+                    self.compact_sliders(ui, track_id, &params, edited, param_held, role_slot);
                 }
                 crate::clap_ui::BuiltinKind::Drums => {
                     let meter = self.chain_meter(instance_id);
@@ -2087,11 +2117,11 @@ impl DawApp {
         param_held: &mut bool,
         role_slot: ClapPluginRole,
     ) {
-        for param in params.iter().take(6) {
-            let slot = match role_slot {
-                ClapPluginRole::Instrument => 0,
-                ClapPluginRole::Effect(i) => i + 1,
-            };
+        let slot = match role_slot {
+            ClapPluginRole::Instrument => 0,
+            ClapPluginRole::Effect(i) => i + 1,
+        };
+        for param in params.iter().filter(|p| !p.is_readonly).take(6) {
             let live = crate::midi_learn::param_live_value(
                 &self.project,
                 track_id,
@@ -2100,15 +2130,46 @@ impl DawApp {
                 self.transport.playhead_tick,
             );
             let mut value = param.value as f32;
+            let readout = if param.display.is_empty() {
+                format!("{value:.2}")
+            } else {
+                param.display.clone()
+            };
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&param.name)
+                            .size(11.0)
+                            .color(theme::palette::TEXT_MUTED),
+                    )
+                    .truncate(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(&readout)
+                            .monospace()
+                            .size(10.5)
+                            .color(theme::palette::TEXT_FAINT),
+                    );
+                });
+            });
             let mut slider =
                 theme::Slider::new(&mut value, param.min_value as f32..=param.max_value as f32)
+                    .width(ui.available_width())
+                    .reset(param.default_value as f32)
                     .label(param.name.clone());
+            if param.is_stepped {
+                slider = slider.step_by(1.0);
+            }
             if let Some(live) = live {
                 slider = slider
                     .automation(Some(theme::role::AUTO_PARAM))
                     .live_value(Some(live));
             }
-            let resp = ui.add(slider);
+            let resp = ui.add(slider).on_hover_text(format!(
+                "{}: {readout} · Shift+drag for fine · double-click to reset",
+                param.name
+            ));
             self.finish_chain_slider(
                 ui, track_id, role_slot, param, resp, value, edited, param_held,
             );
@@ -2164,8 +2225,8 @@ impl DawApp {
         }
         let primary_held =
             resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
-        *param_held |= resp.dragged() || primary_held;
-        if resp.dragged() || primary_held {
+        *param_held |= primary_held;
+        if resp.double_clicked() || primary_held {
             self.auto_write
                 .queue_param(track_id, role_slot, param, f64::from(value));
         }
@@ -2903,6 +2964,7 @@ impl DawApp {
                         theme::caption_fixed(ui, label);
                         let resp = ui.add(
                             egui::DragValue::new(value)
+                                .update_while_editing(false)
                                 .range(range)
                                 .speed(0.05)
                                 .custom_formatter(move |v, _| format!("{v:.2}{suffix}")),

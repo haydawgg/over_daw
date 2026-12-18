@@ -338,7 +338,7 @@ impl DawApp {
             Redo => self.edits.can_redo(),
             ClearRecent => !self.doc.recent.is_empty(),
             ActualSize => (ctx.zoom_factor() - 1.0).abs() > 0.001,
-            SetTempo => !self.is_recording(),
+            SetTempo => !self.recording.timing_locked(),
             RepeatToLoopEnd
                 if self.recording.session.is_some() || self.recording.is_finalizing() =>
             {
@@ -423,7 +423,11 @@ impl DawApp {
                         (Some(t), Some(SelectedClip::Audio(c))) if self.project.audio_clip(t,c).is_some()
                         && self.project.track(t).is_some_and(|track| !track.is_frozen()))
             }
-            SliceSampler => matches!(self.selected_clip, Some(SelectedClip::Audio(_))),
+            SliceSampler => {
+                !self.recording.timing_locked()
+                    && track().is_some_and(|t| !t.is_frozen())
+                    && matches!(self.selected_clip, Some(SelectedClip::Audio(_)))
+            }
             OctaveDown => self.keys.base_octave > 1,
             OctaveUp => self.keys.base_octave < 7,
             PreviousMarker | NextMarker => {
@@ -437,10 +441,10 @@ impl DawApp {
             // Track commands act on the selected track, not on whichever
             // editor has focus: keep them available (and routed to the
             // arrangement) while the piano roll or step editor is focused.
-            _ if is_track_command(id)
-                && self.bottom_tab != BottomTab::Mixer
+            _ if (is_track_command(id) || is_clip_command(id))
                 && !self.edits.dragging()
-                && self.timeline_visible(crate::modal_focus::compact(ctx)) =>
+                && (self.bottom_tab == BottomTab::Mixer
+                    || self.timeline_visible(crate::modal_focus::compact(ctx))) =>
             {
                 self.timeline.command_enabled(
                     id,
@@ -452,12 +456,12 @@ impl DawApp {
                 )
             }
             // The loop button is locked while recording; so is its key.
-            ToggleLoop => !self.is_recording(),
+            ToggleLoop => !self.recording.timing_locked(),
             _ => match id.spec().group {
                 Group::General | Group::Computer => true,
                 _ if self.bottom_tab == BottomTab::Mixer || self.edits.dragging() => false,
                 Group::Notes | Group::Editing
-                    if self.focus.editor == EditorFocus::PianoRoll
+                    if (self.focus.editor == EditorFocus::PianoRoll || id == Quantize)
                         && self.bottom_tab == BottomTab::PianoRoll =>
                 {
                     let (Some(t), Some(SelectedClip::Midi(c))) =
@@ -595,7 +599,12 @@ impl DawApp {
             | EditTool
             | DrawTool
             | EraseTool => {
-                let owner = if is_track_command(id) {
+                let owner = if id == Quantize {
+                    EditorFocus::PianoRoll
+                } else if is_track_command(id) || is_clip_command(id) {
+                    if !self.timeline_visible(crate::modal_focus::compact(ctx)) {
+                        self.reveal_timeline();
+                    }
                     EditorFocus::Timeline
                 } else {
                     self.focus.editor
@@ -699,20 +708,18 @@ impl DawApp {
             CreateClip => {
                 if let Some(tid) = track {
                     self.edit(edit::Sync::SEQUENCE, |app| {
-                        let start = app.transport.playhead_tick;
+                        let start = app
+                            .project
+                            .signature_map()
+                            .floor(app.transport.playhead_tick, app.timeline.snap);
                         let length = app.project.new_clip_length(
                             start,
                             app.project
                                 .signature_map()
-                                .shift_bars(start, 1)
+                                .shift_bars(start, 2)
                                 .saturating_sub(start),
                         );
-                        if let Some(clip) = app.project.add_clip(
-                            tid,
-                            "MIDI clip",
-                            app.transport.playhead_tick,
-                            length,
-                        ) {
+                        if let Some(clip) = app.project.add_clip(tid, "MIDI clip", start, length) {
                             app.selected_track_id = Some(tid);
                             app.selected_clip = Some(SelectedClip::Midi(clip));
                             app.bottom_tab = BottomTab::PianoRoll;
@@ -934,6 +941,12 @@ impl DawApp {
 }
 
 /// Commands that act on the selected track whichever editor has focus.
+fn is_clip_command(id: CommandId) -> bool {
+    matches!(
+        id,
+        ReverseAudio | NormalizeAudio | LoopClip | MuteClip | RepeatToLoopEnd | Split | Join
+    )
+}
 fn is_track_command(id: CommandId) -> bool {
     matches!(
         id,

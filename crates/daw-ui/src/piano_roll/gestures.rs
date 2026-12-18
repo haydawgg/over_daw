@@ -983,7 +983,9 @@ impl PianoRollView {
                         } else {
                             end.saturating_sub(*anchor_tick - pointer_tick)
                         };
-                        let new_dur = snap(target)
+                        let bypass = ui.input(|i| i.modifiers.alt);
+                        let min_note_len = |tick| if bypass { 1 } else { min_note_len(tick) };
+                        let new_dur = (if bypass { target } else { snap(target) })
                             .saturating_sub(note_start)
                             .max(min_note_len(note_start))
                             .min(clip_len.saturating_sub(note_start).max(1));
@@ -1021,9 +1023,14 @@ impl PianoRollView {
                     let max_start = clip_len
                         .saturating_sub(rightmost.saturating_sub(*min_start))
                         .saturating_sub(1);
-                    let target_min_start =
-                        snap((*min_start as i64 + raw_delta_ticks).max(0) as u64);
-                    let target_min_start = target_min_start.min(max_start);
+                    let raw_target = (*min_start as i64 + raw_delta_ticks).max(0) as u64;
+                    let target_min_start = if ui.input(|i| i.modifiers.alt) {
+                        raw_target
+                    } else {
+                        snap(raw_target)
+                    }
+                    .min(max_start);
+
                     let delta_ticks =
                         (target_min_start as i64 - *min_start as i64).max(-(*min_start as i64));
 
@@ -1157,6 +1164,10 @@ impl PianoRollView {
         display_ticks: u64,
         out: &mut PianoRollOutput,
     ) -> Option<(u64, u64)> {
+        if self.timing_locked {
+            self.ruler_loop_anchor = None;
+            return None;
+        }
         let meter = project.signature_map();
         let song_tick = |x: f32| {
             let local = ((x - viewport.left() + scroll_x).max(0.0) / px_per_tick).round() as u64;
