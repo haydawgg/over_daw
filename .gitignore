@@ -131,3 +131,7 @@ desktop.ini
 !crates/*/tests/**/*.aiff
 !crates/*/tests/**/*.mid
 !crates/*/tests/**/*.midi
+
+# --- Installer packaging (scripts/package.py) ---
+/packaging/.packager-*.json
+/dist/

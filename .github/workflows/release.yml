@@ -1,0 +1,170 @@
+name: Release installers
+
+# Builds the OverDAW installers on each platform and uploads them as build
+# artifacts. A version tag (v0.1.0) also collects them into a *draft*
+# GitHub Release, which stays private until someone publishes it.
+on:
+  push:
+    tags: ["v*"]
+    # Pushing to a packaging/* branch test-builds the installers.
+    branches: ["packaging/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PACKAGER_VERSION: "0.11.8"
+
+jobs:
+  package:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x64 (.deb, .AppImage)
+            # The oldest supported runner: packages built here run on
+            # glibc 2.35 and newer (Ubuntu 22.04, Debian 12, Fedora 36+).
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - name: macOS Apple Silicon (.dmg)
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - name: macOS Intel (.dmg)
+            os: macos-latest
+            target: x86_64-apple-darwin
+          - name: Windows x64 (setup .exe)
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag matches the Cargo version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match workspace version ${version} in Cargo.toml"
+            exit 1
+          fi
+
+      # Keep in step with rust-toolchain.toml.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100"
+          targets: ${{ matrix.target }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libudev-dev libxkbcommon-dev libjack-jackd2-dev liblilv-dev libfuse2 file
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install cargo-packager
+        shell: bash
+        run: |
+          if ! cargo packager --version 2>/dev/null | grep -q "$CARGO_PACKAGER_VERSION"; then
+            cargo install cargo-packager --locked --version "$CARGO_PACKAGER_VERSION"
+          fi
+
+      - name: Build installers
+        shell: bash
+        env:
+          # linuxdeploy is itself an AppImage; runners have no FUSE mount.
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          # Optional signing. Without these secrets the macOS app is
+          # ad-hoc signed and the Windows installer is unsigned.
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          # Empty secrets arrive as empty strings; cargo-packager treats a
+          # set-but-empty certificate as present, so drop them.
+          for var in APPLE_SIGNING_IDENTITY APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [ -z "${!var}" ]; then unset "$var"; fi
+          done
+          python scripts/package.py --target ${{ matrix.target }}
+
+      - name: Smoke-test the Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          deb=$(ls dist/${{ matrix.target }}/*.deb)
+          dpkg-deb --info "$deb"
+          sudo apt-get install -y "./$deb"
+          test -x /usr/bin/overdaw
+          test -x /usr/bin/overdaw-plugin-host
+          ldd /usr/bin/overdaw | tee /dev/stderr | (! grep "not found")
+          # The plug-in host speaks a binary protocol on stdin; with no
+          # input it must exit cleanly rather than crash on load.
+          set +e
+          timeout 10 /usr/bin/overdaw-plugin-host < /dev/null
+          code=$?
+          set -e
+          echo "overdaw-plugin-host exited with $code"
+          # 124 is a timeout, above 128 a signal (a crash).
+          [ "$code" -lt 124 ]
+          appimage=$(ls dist/${{ matrix.target }}/*.AppImage)
+          chmod +x "$appimage"
+          "$appimage" --appimage-extract > /dev/null
+          test -x squashfs-root/usr/bin/overdaw
+          test -x squashfs-root/usr/bin/overdaw-plugin-host
+
+      - name: Smoke-test the macOS app
+        if: runner.os == 'macOS'
+        run: |
+          app="dist/${{ matrix.target }}/OverDAW.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          plutil -p "$app/Contents/Info.plist"
+          test -x "$app/Contents/MacOS/overdaw"
+          test -x "$app/Contents/MacOS/overdaw-plugin-host"
+          lipo -archs "$app/Contents/MacOS/overdaw"
+          hdiutil verify dist/${{ matrix.target }}/*.dmg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: overdaw-${{ matrix.target }}
+          if-no-files-found: error
+          path: |
+            dist/${{ matrix.target }}/*.deb
+            dist/${{ matrix.target }}/*.AppImage
+            dist/${{ matrix.target }}/*.dmg
+            dist/${{ matrix.target }}/*.app.zip
+            dist/${{ matrix.target }}/*-setup.exe
+
+  draft-release:
+    name: Draft GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create a draft release with the installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l artifacts
+          gh release create "$GITHUB_REF_NAME" artifacts/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --title "OverDAW ${GITHUB_REF_NAME#v}" \
+            --generate-notes
