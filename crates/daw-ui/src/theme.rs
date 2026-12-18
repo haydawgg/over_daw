@@ -28,6 +28,20 @@ pub mod radius {
     pub const LG: u8 = 16;
 }
 
+/// Tonal roles for the opt-in Pattern Desk. Other workspaces are unchanged.
+pub mod pattern_desk {
+    use eframe::egui::Color32;
+    pub const INK: Color32 = Color32::from_rgb(17, 27, 30);
+    pub const SLATE: Color32 = Color32::from_rgb(34, 49, 51);
+    pub const EDGE: Color32 = Color32::from_rgb(69, 91, 89);
+    pub const PAPER: Color32 = Color32::from_rgb(237, 238, 217);
+    pub const SOFT: Color32 = Color32::from_rgb(171, 191, 183);
+    pub const MINT: Color32 = Color32::from_rgb(129, 224, 183);
+    pub const BRASS: Color32 = Color32::from_rgb(244, 191, 115);
+    pub const CORAL: Color32 = Color32::from_rgb(240, 158, 141);
+    pub const STRIPE: Color32 = Color32::from_rgb(45, 65, 66);
+}
+
 /// Surface and text colors (Material 3 Dark cool slate-navy tonal ramp).
 pub mod palette {
     use eframe::egui::Color32;

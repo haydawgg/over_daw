@@ -29,7 +29,7 @@ jobs:
       - name: Native dependencies and isolated virtual display
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y libasound2-dev libudev-dev libxkbcommon-dev libxkbcommon-x11-dev libjack-jackd2-dev libpipewire-0.3-dev libspa-0.2-dev xvfb xauth xdotool x11-utils imagemagick mesa-vulkan-drivers
+          sudo apt-get install -y libasound2-dev libudev-dev libxkbcommon-dev libxkbcommon-x11-dev libjack-jackd2-dev libpipewire-0.3-dev libspa-0.2-dev liblilv-dev xvfb xauth xdotool x11-utils imagemagick mesa-vulkan-drivers
       - name: Build and test the actual desktop entry point
         run: |
           cargo build --locked -p daw-ui --bin daw-ui

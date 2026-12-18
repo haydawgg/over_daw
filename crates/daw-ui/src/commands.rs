@@ -497,6 +497,9 @@ impl DawApp {
         if !self.command_enabled(id, ctx) {
             return;
         }
+        if self.desk.open {
+            self.route_desk_command(id);
+        }
         let track = self.active_track_id();
         match id {
             FindCommand => self.palette.open(),

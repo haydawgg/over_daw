@@ -5,6 +5,7 @@
 mod browser_drop;
 mod devices_under;
 mod keyboard_focus;
+mod pattern_desk;
 mod section_move;
 mod submix;
 mod take_compare;

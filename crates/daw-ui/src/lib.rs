@@ -30,6 +30,7 @@ mod delay_capture;
 mod demo;
 mod device_chain;
 mod edit;
+mod edit_target;
 mod editor_panel;
 mod engine_commands;
 mod engine_sync;
@@ -45,6 +46,7 @@ mod midi_learn;
 mod mixer;
 mod modal_focus;
 mod motion;
+mod pattern_desk;
 mod piano_roll;
 mod plugin_probe;
 mod plugin_worker;
@@ -243,6 +245,16 @@ pub fn run() -> eframe::Result {
                 app.refresh_track_templates();
                 app.layout.show_start = app.layout.start_at_launch;
             }
+            if std::env::args_os().any(|arg| arg == "--pattern-desk") {
+                app.set_desk_open(true);
+                if app.capture.is_some() {
+                    match std::env::var("OVERDAW_CAPTURE_DESK_VIEW").as_deref() {
+                        Ok("playlist") => app.desk_show_board(pattern_desk::Board::Playlist),
+                        Ok("mixer") => app.desk_native(BottomTab::Mixer),
+                        _ => {}
+                    }
+                }
+            }
             Ok(Box::new(app))
         }),
     )
@@ -253,6 +265,7 @@ struct DawApp {
     audio_cache: AudioBufferCache,
     reference: reference::ReferenceState,
     step_editor: step_editor::StepEditor,
+    desk: pattern_desk::Desk,
     studio: studio::Studio,
     shortcuts: shortcuts::Editor,
     palette: command_palette::Palette,
@@ -415,6 +428,7 @@ impl DawApp {
             audio_cache: AudioBufferCache::default(),
             reference: Default::default(),
             step_editor: Default::default(),
+            desk: Default::default(),
             studio: studio::Studio::new(settings.studio.clone()),
             shortcuts: shortcuts::Editor::new(settings.shortcuts.clone()),
             palette: Default::default(),
@@ -622,9 +636,9 @@ struct FrameEdits {
 }
 
 impl eframe::App for DawApp {
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         if let Some(sequence) = self.capture.as_mut().and_then(|c| c.sequence.as_mut()) {
-            sequence.input(input);
+            sequence.input(ctx, input);
         }
     }
 
@@ -759,6 +773,7 @@ impl eframe::App for DawApp {
             self.last_pane_tab = self.bottom_tab;
         }
         self.handle_keyboard_input(&ctx, ui_time);
+        self.desk_keys(&ctx);
         let content_height = ctx.input(|i| i.content_rect().height());
         self.handle_workspace_hotkeys(&ctx, content_height, ui_time);
 
@@ -782,13 +797,15 @@ impl eframe::App for DawApp {
         let total_display_bars = project_total_bars(&self.project);
         self.draw_top_panel(ui, ui_time, compact, total_display_bars, &mut edits);
         self.draw_status_bar(ui, ui_time);
-        self.show_track_inspector(
-            ui,
-            ui_time,
-            compact,
-            &mut edits.gesture,
-            &mut edits.discrete,
-        );
+        if !self.on_desk_board() {
+            self.show_track_inspector(
+                ui,
+                ui_time,
+                compact,
+                &mut edits.gesture,
+                &mut edits.discrete,
+            );
+        }
         let frame_snapshot = self.undo.frame_before.clone();
         self.drain_auto_write_requests(ui_time, frame_snapshot.as_ref());
         self.capture_new_dialogs(&ctx);
