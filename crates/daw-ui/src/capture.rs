@@ -48,6 +48,9 @@ pub(crate) enum Scenario {
     Range,
     Bindings,
     Steps,
+    /// The Steps pattern in Pattern Desk's rack, with the velocity lane on
+    /// the closed hat.
+    PatternDesk,
     Correction,
     Reference,
     Setup,
@@ -107,6 +110,7 @@ impl Capture {
             Ok("reliability") => Scenario::Reliability,
             Ok("correction") => Scenario::Correction,
             Ok("steps") => Scenario::Steps,
+            Ok("pattern-desk") => Scenario::PatternDesk,
             Ok("bindings") => Scenario::Bindings,
             Ok("shortcuts") => Scenario::Shortcuts,
             Ok("guide") => Scenario::Guide,
@@ -309,7 +313,7 @@ impl DawApp {
             }
             Scenario::Reliability => self.reliability.open = true,
             Scenario::Correction => self.capture_correction(),
-            Scenario::Steps => {
+            Scenario::Steps | Scenario::PatternDesk => {
                 self.new_pattern();
                 let (t, c) = self.pattern_target().unwrap();
                 let mut pattern = daw_core::steps::Pattern::default();
@@ -347,6 +351,10 @@ impl DawApp {
                 self.step_editor.select((t, c), 2, 6);
                 self.layout.show_synth_panel = false;
                 self.layout.arrange_height = Some(210.);
+                if scenario == Scenario::PatternDesk {
+                    self.set_desk_open(true);
+                    self.desk_show_velocity(2);
+                }
             }
             Scenario::Palette => self.palette.open(),
             Scenario::Bindings => {

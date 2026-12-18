@@ -227,3 +227,124 @@ fn record_into_timeline_leaves_the_desk_with_the_record_track_armed() {
     let (editing, _) = a.editing_target().unwrap();
     assert_ne!(Some(editing), a.recording_target());
 }
+#[test]
+fn rack_velocity_lane_draws_a_contour_on_the_chosen_voice_in_one_undo() {
+    use daw_core::steps::{Hit, Pattern};
+    use egui::{Event, PointerButton, pos2};
+    let (mut a, t, c) = seed();
+    let mut p = Pattern::default();
+    for step in [0, 4] {
+        p.set(0, 0, step, Some(Hit::default()));
+    }
+    p.set(0, 1, 4, Some(Hit::default()));
+    assert!(a.project.update_pattern(t, c, p.clone()));
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    ctx.enable_accesskit();
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut draw = |a: &mut DawApp, events| {
+        let raw = egui::RawInput {
+            events,
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600., 900.),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| eframe::App::ui(a, ui, &mut frame));
+        out.textures_delta.clear();
+        out.platform_output.accesskit_update.unwrap()
+    };
+    let pointer = |pos, pressed: Option<bool>| {
+        let mut events = vec![Event::PointerMoved(pos)];
+        if let Some(pressed) = pressed {
+            events.push(Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        events
+    };
+    let label_of = |tree: &egui::accesskit::TreeUpdate, prefix: &str| {
+        tree.nodes
+            .iter()
+            .find(|(_, n)| n.label().is_some_and(|l| l.starts_with(prefix)))
+            .map(|(_, n)| (n.label().unwrap().to_owned(), n.bounds()))
+    };
+    draw(&mut a, vec![]);
+    let tree = draw(&mut a, vec![]);
+    assert!(a.on_desk_board());
+    let (plot, cols) = a.desk.lane_plot.clone().expect("velocity lane drawn");
+    assert_eq!(cols.len(), 16, "one bar per visible step");
+    assert!(plot.height() > 30., "{plot:?}");
+    assert_eq!(
+        label_of(&tree, "Kick velocity").unwrap().0,
+        "Kick velocity, steps 1–16"
+    );
+    assert!(label_of(&tree, "Kick step 5: on, velocity 96").is_some());
+
+    // One stroke from quiet to loud across Kick steps 1-8.
+    let history = a.undo.history.undo_len();
+    let at =
+        |col: usize, level: f32| pos2(cols[col].center(), plot.bottom() - plot.height() * level);
+    draw(&mut a, pointer(at(0, 0.1), None));
+    draw(&mut a, pointer(at(0, 0.1), Some(true)));
+    draw(&mut a, pointer(at(3, 0.5), None));
+    draw(&mut a, pointer(at(7, 0.95), None));
+    assert!(a.undo.gesture_in_progress, "the stroke is one gesture");
+    draw(&mut a, pointer(at(7, 0.95), Some(false)));
+    draw(&mut a, vec![]);
+    let clip = a.project.clip(t, c).unwrap();
+    assert!(clip.pattern_in_sync(), "the MIDI follows the pattern");
+    let pressed = clip.pattern.as_deref().unwrap();
+    let ramp: Vec<u8> = (0..8)
+        .map(|s| {
+            pressed
+                .hit(0, 0, s)
+                .expect("crossed steps become hits")
+                .velocity
+        })
+        .collect();
+    assert!(
+        ramp.windows(2).all(|w| w[0] <= w[1]) && ramp[0] < 30 && ramp[7] > 110,
+        "{ramp:?}"
+    );
+    assert!(pressed.hit(0, 0, 8).is_none());
+    assert_eq!(
+        pressed.hit(0, 1, 4),
+        p.hit(0, 1, 4),
+        "other voices untouched"
+    );
+    assert_eq!(a.undo.history.undo_len(), history + 1, "one drag, one Undo");
+    a.perform_undo(1.);
+    assert_eq!(a.project.clip(t, c).unwrap().pattern.as_deref(), Some(&p));
+
+    // Clicking a voice name moves the lane to that voice.
+    let tree = draw(&mut a, vec![]);
+    let bounds = label_of(&tree, "Show Snare velocities").unwrap().1.unwrap();
+    let name = pos2(
+        ((bounds.x0 + bounds.x1) / 2.) as f32,
+        ((bounds.y0 + bounds.y1) / 2.) as f32,
+    );
+    draw(&mut a, pointer(name, Some(true)));
+    draw(&mut a, pointer(name, Some(false)));
+    let tree = draw(&mut a, vec![]);
+    assert_eq!(a.desk.lane, 1);
+    assert!(label_of(&tree, "Snare velocity, steps 1–16").is_some());
+    assert_eq!(
+        a.project.clip(t, c).unwrap().pattern.as_deref(),
+        Some(&p),
+        "choosing a voice edits nothing"
+    );
+
+    // No velocity edits while a take is recording.
+    a.project.track_mut(t).unwrap().armed = true;
+    let _engine = crate::edit::tests::attach_engine(&mut a);
+    a.start_recording(1.);
+    let mut edits = FrameEdits::default();
+    assert!(!a.desk_press_velocity(t, c, 0, 1, (0, 20), (3, 120), &mut edits));
+    assert!(!edits.discrete);
+    a.finish_recording(1.5, false);
+}

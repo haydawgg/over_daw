@@ -17,12 +17,12 @@ fn columns(width: f32) -> (f32, f32) {
 }
 
 /// A shorter velocity lane on a short panel, so the grid keeps its rows.
-fn lane_height(available: f32) -> f32 {
+pub(crate) fn lane_height(available: f32) -> f32 {
     if available < 300. { 46. } else { 66. }
 }
 
 /// Lane height to velocity, 1 at the bottom and 127 at the top.
-fn velocity_at(plot: Rect, y: f32) -> u8 {
+pub(crate) fn velocity_at(plot: Rect, y: f32) -> u8 {
     (((plot.bottom() - y) / plot.height() * 126.).round() + 1.).clamp(1., 127.) as u8
 }
 

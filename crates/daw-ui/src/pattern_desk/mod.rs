@@ -27,6 +27,13 @@ pub(super) struct Desk {
     chain_slot: u8,
     show_channels: bool,
     pads: rack::PadNames,
+    /// The voice the velocity lane shows, chosen by clicking its name or a step.
+    lane: u8,
+    /// Accent Press in progress: the last step and velocity the stroke set.
+    press: Option<(u8, u8)>,
+    /// Where the velocity lane and its step columns were drawn (test pointers).
+    #[cfg(test)]
+    lane_plot: Option<(egui::Rect, Vec<egui::Rangef>)>,
 }
 impl Desk {
     pub(super) fn reset_document(&mut self) {
@@ -35,6 +42,8 @@ impl Desk {
         self.first_bar = 0;
         self.page = 0;
         self.chain_slot = 0;
+        self.lane = 0;
+        self.press = None;
     }
 }
 fn caption(ui: &mut Ui, text: impl Into<String>) {
@@ -285,7 +294,7 @@ impl DawApp {
             });
         ui.add_space(5.);
     }
-    pub(super) fn draw_pattern_board(&mut self, ui: &mut Ui, time: f64) {
+    pub(super) fn draw_pattern_board(&mut self, ui: &mut Ui, time: f64, edits: &mut FrameEdits) {
         let w = ui.available_width();
         if Self::desk_wide(ui) {
             let height = ui.available_height();
@@ -305,7 +314,7 @@ impl DawApp {
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.set_max_width(content_w);
-                        self.desk_page(ui, time);
+                        self.desk_page(ui, time, edits);
                     },
                 );
             });
@@ -317,13 +326,13 @@ impl DawApp {
                     if self.desk.show_channels {
                         self.desk_bank(ui, time);
                     }
-                    self.desk_page(ui, time);
+                    self.desk_page(ui, time, edits);
                 });
         }
     }
-    fn desk_page(&mut self, ui: &mut Ui, time: f64) {
+    fn desk_page(&mut self, ui: &mut Ui, time: f64, edits: &mut FrameEdits) {
         match self.desk.board {
-            Some(Board::Rack) => self.desk_rack(ui, time),
+            Some(Board::Rack) => self.desk_rack(ui, time, edits),
             Some(Board::Playlist) => self.desk_playlist(ui, time),
             None => {}
         }
@@ -385,6 +394,10 @@ impl DawApp {
             false,
             time,
         );
+    }
+    /// Points the rack's velocity lane at `lane` (capture scenarios).
+    pub(crate) fn desk_show_velocity(&mut self, lane: u8) {
+        self.desk.lane = lane.min(15);
     }
     fn desk_edit_lock(&self) -> Option<&'static str> {
         if self.recording.timing_locked() {
