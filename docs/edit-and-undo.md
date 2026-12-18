@@ -55,4 +55,4 @@ long mixed sequences end to end.
   name, a co-producer action).
 
 Not covered here: private undo stacks inside self-contained tools
-(audio-to-MIDI correction, groove studies) and project persistence.
+(audio-to-MIDI correction) and project persistence.
