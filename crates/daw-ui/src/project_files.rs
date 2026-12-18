@@ -290,6 +290,16 @@ pub(crate) struct ExportDialog {
     start_after_pick: bool,
 }
 
+impl ExportDialog {
+    /// A render (or its destination check) is still running.
+    pub(crate) fn rendering(&self) -> bool {
+        matches!(
+            self.state,
+            ExportState::FindingVersion(_) | ExportState::Rendering(_)
+        )
+    }
+}
+
 #[derive(Default)]
 pub(crate) enum ExportState {
     #[default]
@@ -2274,6 +2284,15 @@ impl DawApp {
             let Some(request) = self.files.picker.take() else {
                 return;
             };
+            if let Some(sequence) = self.capture.as_mut().and_then(|c| c.sequence.as_mut()) {
+                // Scripted captures answer pickers themselves, never with a native dialog.
+                let picked = sequence.take_pick().map(rfd::FileHandle::from);
+                self.files.active_picker = Some(ActivePicker {
+                    request,
+                    future: Box::pin(std::future::ready(picked)),
+                });
+                return self.run_file_picker(ctx, frame, ui_time);
+            }
             let mut dialog = rfd::AsyncFileDialog::new().set_parent(frame);
             if let Some(dir) = &self.files.last_directory {
                 dialog = dialog.set_directory(dir);
@@ -5495,5 +5514,50 @@ mod tests {
             &[4, 5, 6],
             "drum-pad decode must not overwrite a replaced slot"
         );
+    }
+
+    #[test]
+    fn scripted_capture_answers_the_export_picker_and_never_opens_a_dialog() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("walk mix");
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut app = DawApp::new();
+        let frames = serde_json::json!([{ "pick": out }]).to_string();
+        app.capture = Some(crate::capture::Capture::scripted(&frames));
+        let mut raw = egui::RawInput::default();
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+
+        // Export pressed without a destination: the scripted pick answers.
+        app.files.export.open = true;
+        app.files.export.start_after_pick = true;
+        app.files.picker = Some(app.files.export.picker());
+        app.run_file_picker(&ctx, &eframe::Frame::_new_kittest(), 0.);
+        assert!(
+            app.files.active_picker.is_none(),
+            "answered in the same pass"
+        );
+        let wav = dir.path().join("walk mix.wav");
+        assert_eq!(
+            app.files.export.destination.as_ref(),
+            Some(&wav),
+            "suffix added"
+        );
+        assert!(app.files.export.rendering(), "the pick started the export");
+        // A libtest executable cannot relaunch itself as the --render-wav
+        // worker, so the job ends in an error here. The release-build walk
+        // checks the written file; this checks the scripted wiring.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.files.export.rendering() {
+            assert!(std::time::Instant::now() < end, "export job did not end");
+            app.poll_file_jobs(&ctx, 0.1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // A second picker has no queued answer: it is cancelled, not shown.
+        app.files.picker = Some(FilePicker::OpenProject);
+        app.run_file_picker(&ctx, &eframe::Frame::_new_kittest(), 0.2);
+        assert!(app.files.active_picker.is_none() && app.files.picker.is_none());
+        assert!(!app.files.modal_open());
     }
 }

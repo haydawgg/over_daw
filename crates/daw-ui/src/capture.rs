@@ -141,6 +141,19 @@ impl Capture {
         })
     }
 
+    /// A scripted capture from inline frames, for tests.
+    #[cfg(test)]
+    pub(crate) fn scripted(frames: &str) -> Self {
+        Self {
+            path: PathBuf::from("-"),
+            sequence: Some(sequence::Sequence::from_json(frames)),
+            scenario: Scenario::Empty,
+            frames: 0,
+            requested: false,
+            done: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     /// `true` on the one frame where the Recorded scenario stops its take.
     pub(crate) fn stop_recording_now(&self) -> bool {
         self.scenario == Scenario::Recorded && self.frames == 150

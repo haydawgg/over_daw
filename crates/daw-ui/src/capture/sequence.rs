@@ -4,8 +4,15 @@
 //! "cmd":true,"shift":true}]. Pipe stdout to ffmpeg -f image2pipe -framerate 30
 //! -vcodec ppm -i - -pix_fmt yuv420p output.mp4. Use only trusted local input:
 //! these are real UI actions. No synthetic musical time: audio uses the device clock.
-use std::collections::HashMap;
+//!
+//! Frames may also hold `"alt": true`; `"pick": "/abs/out.wav"`, which answers
+//! the next file picker with that path (`""` cancels it); and `"wait": true`,
+//! which holds the frame until a running export finishes. A scripted run never
+//! opens a native file dialog: a picker with no queued answer is cancelled.
+//! A picked save path that exists counts as consent to replace it.
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -24,8 +31,13 @@ struct Frame {
     right: bool,
     cmd: bool,
     shift: bool,
+    alt: bool,
     key: String,
     text: String,
+    /// Answer for the next file picker; an empty string cancels it.
+    pick: Option<String>,
+    /// Hold this frame until no export is rendering.
+    wait: bool,
 }
 
 pub(crate) struct Sequence {
@@ -36,6 +48,10 @@ pub(crate) struct Sequence {
     targets: HashMap<String, egui::Pos2>,
     pointer: egui::Pos2,
     completed: Arc<AtomicUsize>,
+    /// Queued answers for file pickers, oldest first (`None` cancels).
+    picks: VecDeque<Option<PathBuf>>,
+    /// The frame whose `pick` was already queued, so a held frame queues once.
+    queued: Option<usize>,
 }
 
 impl Sequence {
@@ -43,7 +59,16 @@ impl Sequence {
         let script = std::env::var_os("OVERDAW_CAPTURE_SCRIPT")?;
         let data = std::fs::read(script).expect("read capture script");
         let frames: Vec<Frame> = serde_json::from_slice(&data).expect("parse capture frames");
-        Some(Self {
+        Some(Self::new(frames))
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_json(frames: &str) -> Self {
+        Self::new(serde_json::from_str(frames).expect("parse capture frames"))
+    }
+
+    fn new(frames: Vec<Frame>) -> Self {
+        Self {
             semantic: frames.iter().any(|f| f.target.is_some()),
             targets: HashMap::new(),
             pointer: egui::Pos2::ZERO,
@@ -51,10 +76,28 @@ impl Sequence {
             index: 0,
             active: false,
             completed: Arc::default(),
-        })
+            picks: VecDeque::new(),
+            queued: None,
+        }
     }
 
-    pub(crate) fn input(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+    /// The answer for a file picker opening now: the next queued `pick`, or a
+    /// cancel when none is queued (a script never opens a native dialog).
+    pub(crate) fn take_pick(&mut self) -> Option<PathBuf> {
+        let answer = self.picks.pop_front().flatten();
+        if answer.is_none() {
+            eprintln!("capture: file picker cancelled (no scripted pick)");
+        }
+        answer
+    }
+
+    /// `exporting`: an export is still rendering, which holds a `wait` frame.
+    pub(crate) fn input(
+        &mut self,
+        ctx: &egui::Context,
+        input: &mut egui::RawInput,
+        exporting: bool,
+    ) {
         if input.viewport_id != egui::ViewportId::ROOT {
             return;
         }
@@ -73,6 +116,19 @@ impl Sequence {
             std::process::exit(0);
         }
         let frame = &self.frames[self.index];
+        if self.queued != Some(self.index) {
+            self.queued = Some(self.index);
+            if let Some(pick) = &frame.pick {
+                self.picks
+                    .push_back((!pick.is_empty()).then(|| PathBuf::from(pick)));
+            }
+        }
+        if frame.wait && exporting {
+            // Hold without a screenshot; the frame runs once the render ends.
+            self.active = false;
+            input.events.push(Event::PointerMoved(self.pointer));
+            return;
+        }
         let previous = self.index.checked_sub(1).map(|i| &self.frames[i]);
         let pos = frame
             .target
@@ -89,7 +145,7 @@ impl Sequence {
             ctrl: frame.cmd && !cfg!(target_os = "macos"),
             mac_cmd: frame.cmd && cfg!(target_os = "macos"),
             shift: frame.shift,
-            ..Default::default()
+            alt: frame.alt,
         };
         input.events.push(Event::ModifiersChanged(modifiers));
         input.focused = true;
@@ -184,5 +240,63 @@ impl Sequence {
             .expect("root viewport")
             .commands
             .push(egui::ViewportCommand::Screenshot(screenshot));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs one input pass; returns the events and marks the frame painted.
+    fn step(seq: &mut Sequence, exporting: bool) -> Vec<Event> {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        seq.input(&ctx, &mut raw, exporting);
+        if seq.active {
+            seq.index += 1;
+            seq.completed.fetch_add(1, Ordering::Release);
+        }
+        raw.events
+    }
+
+    #[test]
+    fn alt_frames_send_the_alt_modifier_with_their_key() {
+        let mut seq = Sequence::from_json(
+            r#"[{"key":"ArrowRight","alt":true},{"key":"ArrowRight","alt":true,"shift":true}]"#,
+        );
+        for shift in [false, true] {
+            let events = step(&mut seq, false);
+            let pressed = events.iter().find_map(|e| match e {
+                Event::Key {
+                    key: egui::Key::ArrowRight,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => Some(*modifiers),
+                _ => None,
+            });
+            let m = pressed.expect("key press sent");
+            assert!(m.alt && m.shift == shift && !m.command, "{m:?}");
+        }
+    }
+
+    #[test]
+    fn picks_queue_in_order_cancel_by_default_and_wait_holds_for_the_export() {
+        let mut seq = Sequence::from_json(
+            r#"[{"pick":"/tmp/a.wav"},{"pick":""},{"wait":true,"pick":"/tmp/b.wav"},{}]"#,
+        );
+        step(&mut seq, false);
+        step(&mut seq, false);
+        // A held frame queues its pick once and does not advance.
+        for _ in 0..3 {
+            assert_eq!(step(&mut seq, true).len(), 1, "only the pointer");
+            assert_eq!(seq.index, 2);
+        }
+        step(&mut seq, false);
+        assert_eq!(seq.index, 3);
+        assert_eq!(seq.take_pick(), Some(PathBuf::from("/tmp/a.wav")));
+        assert_eq!(seq.take_pick(), None, "an empty pick cancels");
+        assert_eq!(seq.take_pick(), Some(PathBuf::from("/tmp/b.wav")));
+        assert_eq!(seq.take_pick(), None, "nothing queued cancels");
     }
 }
