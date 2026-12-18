@@ -4,6 +4,7 @@
 //! "cmd":true,"shift":true}]. Pipe stdout to ffmpeg -f image2pipe -framerate 30
 //! -vcodec ppm -i - -pix_fmt yuv420p output.mp4. Use only trusted local input:
 //! these are real UI actions. No synthetic musical time: audio uses the device clock.
+use std::collections::HashMap;
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,6 +16,8 @@ use crate::theme::{palette, role};
 #[derive(serde::Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct Frame {
+    /// Optional accessible widget name from the previous native frame (logical points).
+    target: Option<String>,
     x: f32,
     y: f32,
     left: bool,
@@ -29,6 +32,9 @@ pub(crate) struct Sequence {
     frames: Vec<Frame>,
     index: usize,
     active: bool,
+    semantic: bool,
+    targets: HashMap<String, egui::Pos2>,
+    pointer: egui::Pos2,
     completed: Arc<AtomicUsize>,
 }
 
@@ -36,27 +42,31 @@ impl Sequence {
     pub(super) fn from_env() -> Option<Self> {
         let script = std::env::var_os("OVERDAW_CAPTURE_SCRIPT")?;
         let data = std::fs::read(script).expect("read capture script");
+        let frames: Vec<Frame> = serde_json::from_slice(&data).expect("parse capture frames");
         Some(Self {
-            frames: serde_json::from_slice(&data).expect("parse capture frames"),
+            semantic: frames.iter().any(|f| f.target.is_some()),
+            targets: HashMap::new(),
+            pointer: egui::Pos2::ZERO,
+            frames,
             index: 0,
             active: false,
             completed: Arc::default(),
         })
     }
 
-    pub(crate) fn input(&mut self, input: &mut egui::RawInput) {
+    pub(crate) fn input(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         if input.viewport_id != egui::ViewportId::ROOT {
             return;
+        }
+        if self.semantic {
+            ctx.enable_accesskit();
         }
         input.events.clear();
         // Keep just one readback in flight. Native renderers can deliver
         // callbacks asynchronously; don't repeat clicks while waiting.
         self.active = self.index == self.completed.load(Ordering::Acquire);
         if !self.active {
-            let last = &self.frames[self.index - 1];
-            input
-                .events
-                .push(Event::PointerMoved(egui::pos2(last.x, last.y)));
+            input.events.push(Event::PointerMoved(self.pointer));
             return;
         }
         if self.index == self.frames.len() {
@@ -64,7 +74,16 @@ impl Sequence {
         }
         let frame = &self.frames[self.index];
         let previous = self.index.checked_sub(1).map(|i| &self.frames[i]);
-        let pos = egui::pos2(frame.x, frame.y);
+        let pos = frame
+            .target
+            .as_ref()
+            .map(|name| {
+                *self.targets.get(name).unwrap_or_else(|| {
+                    panic!("capture target {name:?} missing on frame {}", self.index)
+                })
+            })
+            .unwrap_or_else(|| egui::pos2(frame.x, frame.y));
+        self.pointer = pos;
         let modifiers = egui::Modifiers {
             command: frame.cmd,
             ctrl: frame.cmd && !cfg!(target_os = "macos"),
@@ -118,7 +137,7 @@ impl Sequence {
             return;
         }
         let frame = &self.frames[self.index];
-        let pos = egui::pos2(frame.x, frame.y);
+        let pos = self.pointer;
         // Compositor cursors are not part of a framebuffer. Display the input
         // location, including button state, even when rendering offscreen.
         let color = if frame.left || frame.right {
@@ -135,6 +154,20 @@ impl Sequence {
     pub(crate) fn output(&mut self, output: &mut egui::FullOutput) {
         if !self.active {
             return;
+        }
+        if self.semantic
+            && let Some(update) = &output.platform_output.accesskit_update
+        {
+            self.targets.clear();
+            for (_, node) in &update.nodes {
+                if let (Some(b), Some(label)) =
+                    (node.bounds(), node.label().or_else(|| node.value()))
+                {
+                    self.targets.entry(label.to_owned()).or_insert_with(|| {
+                        egui::pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5)
+                    });
+                }
+            }
         }
         self.index += 1;
         let completed = Arc::clone(&self.completed);

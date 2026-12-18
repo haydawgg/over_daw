@@ -1077,6 +1077,7 @@ impl DawApp {
         crate::recording::normalize_armed_tracks(&mut self.project);
         let _ = self.piano_roll.close_clip();
         self.timeline.reset_project_state();
+        self.desk.reset_document();
         self.studio.last_takes.clear();
         self.mixer = Default::default();
         self.submix_prompt = None;

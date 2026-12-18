@@ -142,17 +142,24 @@ impl Capture {
         self.scenario == Scenario::Recorded && self.frames == 150
     }
 
+    /// Applies `OVERDAW_CAPTURE_SCALE`. Called when the app is created, so the
+    /// very first frame is laid out at that scale, as on a scaled display.
+    pub(crate) fn apply_scale(ctx: &egui::Context) {
+        if let Some(scale) = std::env::var("OVERDAW_CAPTURE_SCALE")
+            .ok()
+            .and_then(|value| value.parse::<f32>().ok())
+            .filter(|scale| (0.75..=3.0).contains(scale))
+        {
+            ctx.set_pixels_per_point(scale);
+        }
+    }
+
     /// Call once per frame. Requests the screenshot after the layout has settled and exits
     /// the process once the image is written.
     pub(crate) fn tick(&mut self, ctx: &egui::Context) {
         ctx.request_repaint();
-        if self.frames == 0
-            && let Some(scale) = std::env::var("OVERDAW_CAPTURE_SCALE")
-                .ok()
-                .and_then(|value| value.parse::<f32>().ok())
-                .filter(|scale| (0.75..=3.0).contains(scale))
-        {
-            ctx.set_pixels_per_point(scale);
+        if self.frames == 0 {
+            Self::apply_scale(ctx);
         }
         self.frames += 1;
         if let Some(sequence) = &self.sequence {
@@ -324,12 +331,20 @@ impl DawApp {
                                 accent: lane == 0 && step == 0,
                                 repeats: if lane == 2 && step == 14 { 3 } else { 1 },
                                 velocity: if step % 4 == 0 { 112 } else { 80 },
+                                // A laid-back hat and an early snare show the
+                                // timing marks.
+                                nudge: match (lane, step) {
+                                    (2, 6) => 60,
+                                    (1, 12) => -36,
+                                    _ => 0,
+                                },
                                 ..Default::default()
                             }),
                         );
                     }
                 }
                 self.project.update_pattern(t, c, pattern);
+                self.step_editor.select((t, c), 2, 6);
                 self.layout.show_synth_panel = false;
                 self.layout.arrange_height = Some(210.);
             }
