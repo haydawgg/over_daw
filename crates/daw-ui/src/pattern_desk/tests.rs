@@ -128,12 +128,15 @@ fn play_from_clip_seeks_the_real_engine_and_yields_stereo_audio() {
     app.set_desk_open(true);
     app.desk_select(t, Some(SelectedClip::Midi(c)));
     let mut engine = crate::edit::tests::attach_engine(&mut app);
-    app.desk_listen(&egui::Context::default(), 0.);
+    let ctx = egui::Context::default();
+    app.desk_listen(&ctx, 0.);
+    // A second click before the first callback acknowledges Play must not toggle it off.
+    app.desk_listen(&ctx, 0.001);
     let mut peaks = [0.0_f32; 2];
     for _ in 0..20 {
         let mut output = [0.; 512];
         engine.render_interleaved_f32(&mut output, 2);
-        for s in output.chunks_exact(2) {
+        for s in output.as_chunks::<2>().0 {
             for (peak, sample) in peaks.iter_mut().zip(s) {
                 assert!(sample.is_finite());
                 *peak = peak.max(sample.abs());

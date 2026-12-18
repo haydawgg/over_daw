@@ -130,7 +130,7 @@ impl DawApp {
             &mut self.project.transport,
             self.audio.engine.as_mut().map(|ch| &mut ch.cmd_tx),
         );
-        if !self.project.transport.playing {
+        if !self.transport.playing_target(&self.project.transport) {
             self.run_command(CommandId::Play, ctx, time);
         }
     }
