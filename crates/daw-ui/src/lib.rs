@@ -40,6 +40,7 @@ mod go_to_bar;
 mod guide;
 mod history;
 mod keyboard_input;
+mod live_views;
 mod media;
 mod midi_input;
 mod midi_learn;
@@ -265,6 +266,7 @@ struct DawApp {
     project: Project,
     audio_cache: AudioBufferCache,
     reference: reference::ReferenceState,
+    live_views: live_views::LiveViews,
     step_editor: step_editor::StepEditor,
     desk: pattern_desk::Desk,
     studio: studio::Studio,
@@ -428,6 +430,7 @@ impl DawApp {
             project,
             audio_cache: AudioBufferCache::default(),
             reference: Default::default(),
+            live_views: Default::default(),
             step_editor: Default::default(),
             desk: Default::default(),
             studio: studio::Studio::new(settings.studio.clone()),
@@ -828,6 +831,7 @@ impl eframe::App for DawApp {
         self.sync_selection_bounds();
         edits.discrete |= self.accept_browser_drops(&ctx, ui_time);
 
+        self.sync_cue_panel();
         let frame_before = self.commit_frame_edits(edits.gesture, edits.discrete);
         self.flush_queued_sync();
         self.apply_mixer_requests(ui_time);

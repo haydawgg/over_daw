@@ -28,6 +28,7 @@ impl DawApp {
                 return;
             }
         };
+        self.clear_live_cues();
         let meter = self.project.signature_map();
         let punch = self.project.transport.punch_region;
         if punch.punch_in && !punch.is_valid() {

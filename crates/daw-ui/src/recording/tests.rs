@@ -4044,6 +4044,14 @@ fn phrase_rescue_keeps_original_instruments_in_one_undo() {
 
 #[test]
 fn phrase_rescue_unfolds_sustain_across_loop_after_many_previous_passes() {
+    check_phrase_across_loop(false);
+}
+#[test]
+fn sound_held_across_a_live_section_wrap_is_not_a_one_tick_note() {
+    check_phrase_across_loop(true);
+}
+
+fn check_phrase_across_loop(held: bool) {
     let mut app = DawApp::new();
     app.project = Project::default();
     for t in &mut app.project.tracks {
@@ -4058,9 +4066,13 @@ fn phrase_rescue_unfolds_sustain_across_loop_after_many_previous_passes() {
         start_tick: 960,
         end_tick: 4800,
     };
-    app.project.transport.loop_region = region;
+    app.project.transport.loop_region.enabled = false;
+    if !held {
+        app.project.transport.loop_region = region;
+    }
     let mut t = daw_core::SharedTelemetry::new(48_000, 120., true).read_and_reset_peaks();
     t.playing = true;
+    t.held_section = held.then_some(region);
     t.loop_wraps = 23;
     t.published_at_ns = 10_000_000_000;
     t.playhead_tick = 4560;
@@ -4082,6 +4094,37 @@ fn phrase_rescue_unfolds_sustain_across_loop_after_many_previous_passes() {
     let clip = &app.project.track(keys).unwrap().clips[0];
     assert_eq!((clip.start_tick, clip.notes[0].duration_ticks), (4560, 480));
     assert_eq!(clip.length_ticks, 480);
+}
+
+#[test]
+fn launching_a_cue_preserves_the_last_phrase_until_a_new_one_is_played() {
+    // No recording session: these are notes a player can rescue retrospectively.
+    let mut app = DawApp::new();
+    app.project.tracks[0].armed = true;
+    app.project.transport.playing = true;
+    app.project.transport.loop_region.enabled = false;
+    let mut t = SharedTelemetry::new(48_000, 120., false).read_and_reset_peaks();
+    t.playing = true;
+    t.published_at_ns = 10_000_000_000;
+    t.playhead_tick = 960;
+    t.playhead_sample = 24_000;
+    app.latest_telemetry = Some(t);
+    app.record_note_on(60, 110, t.published_at_ns);
+    // The player releases a held note just after the cue's discontinuity.
+    t.cue_launched = 7;
+    t.playhead_tick = 15_360;
+    t.playhead_sample = 384_000;
+    t.published_at_ns += 250_000_000;
+    app.latest_telemetry = Some(t);
+    app.record_note_off(60, t.published_at_ns);
+    let old = app.retro.phrase(3840);
+    assert_eq!(old.len(), 2);
+    assert_eq!(old[1].song_tick.unwrap() - old[0].song_tick.unwrap(), 480);
+    // Only the next played onset starts a new phrase in the new section.
+    app.record_note_on(68, 100, t.published_at_ns);
+    let new = app.retro.phrase(3840);
+    assert_eq!(new.len(), 1);
+    assert_eq!(new[0].song_tick, Some(15_360));
 }
 
 #[test]

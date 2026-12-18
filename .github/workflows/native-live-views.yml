@@ -1,0 +1,75 @@
+name: Native live views
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/daw-ui/src/live_views/**'
+      - 'crates/daw-engine/src/graph/cues.rs'
+      - 'crates/daw-ui/src/capture.rs'
+      - 'docs/live-views/glass-transit.overdaw.json'
+      - 'scripts/capture-live-views.sh'
+      - 'scripts/live-view-rehearsal.py'
+      - '.github/workflows/native-live-views.yml'
+permissions:
+  contents: read
+concurrency:
+  group: native-live-views-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  preview:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check
+          save-if: false
+      - name: Native dependencies and isolated virtual display
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libasound2-dev libudev-dev libxkbcommon-dev libxkbcommon-x11-dev libjack-jackd2-dev libpipewire-0.3-dev libspa-0.2-dev liblilv-dev xvfb xauth imagemagick mesa-vulkan-drivers ffmpeg python3-pil pulseaudio pulseaudio-utils libasound2-plugins
+      - name: Build matching desktop and plug-in host
+        run: cargo build --locked -p daw-ui --bin daw-ui -p daw-engine --bin overdaw-plugin-host
+      - name: Capture working windows
+        if: runner.os == 'Linux'
+        run: xvfb-run -a -s '-screen 0 1280x900x24' bash scripts/capture-live-views.sh target/debug/daw-ui "$RUNNER_TEMP/gallery"
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: Native-gallery
+          path: ${{ runner.temp }}/gallery
+          retention-days: 14
+      - name: Package paired executables with Linux executable bits intact
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p "$RUNNER_TEMP/preview"
+          cp target/debug/daw-ui target/debug/overdaw-plugin-host docs/live-views/glass-transit.overdaw.json "$RUNNER_TEMP/preview"
+          strip "$RUNNER_TEMP/preview/daw-ui" "$RUNNER_TEMP/preview/overdaw-plugin-host"
+          tar -C "$RUNNER_TEMP/preview" -czf "$RUNNER_TEMP/OverDAW-linux-x64.tar.gz" daw-ui overdaw-plugin-host glass-transit.overdaw.json
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: OverDAW-Linux-x64
+          path: ${{ runner.temp }}/OverDAW-linux-x64.tar.gz
+          retention-days: 14
+      - name: Put the example project beside the Windows executables
+        if: runner.os == 'Windows'
+        run: Copy-Item docs/live-views/glass-transit.overdaw.json target/debug/
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: OverDAW-Windows-x64
+          path: |
+            target/debug/daw-ui.exe
+            target/debug/overdaw-plugin-host.exe
+            target/debug/glass-transit.overdaw.json
+          retention-days: 14

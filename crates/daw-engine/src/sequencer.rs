@@ -433,8 +433,19 @@ impl Sequencer {
     /// Returns the current playhead tick floored to avoid premature beat flicker.
     #[must_use]
     pub fn playhead_tick_display(&self) -> u64 {
-        self.tempo_map
-            .sample_to_tick_floor(self.playhead_sample, self.sample_rate)
+        let floor = self
+            .tempo_map
+            .sample_to_tick_floor(self.playhead_sample, self.sample_rate);
+        let next = floor.saturating_add(1);
+        // A stopped seek is placed on the *rounded audio frame* of a tick.
+        // At 112 BPM bar 2 is frame 102857 at 48 kHz: the exact inverse
+        // floors to the last tick of bar 1 although we have already reached
+        // the scheduled frame. Preserve normal floor behavior during play.
+        if !self.playing && self.tick_to_sample(next) == self.playhead_sample {
+            next
+        } else {
+            floor
+        }
     }
 
     /// Active track automation from the current sequence.

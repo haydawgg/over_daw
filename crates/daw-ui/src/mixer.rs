@@ -184,6 +184,40 @@ pub struct MixerView {
     /// Visible strips drawn this frame, `(track id or MASTER_BUS_ID, rect)`:
     /// drop targets for browser plug-ins. The app clears it each frame.
     pub(crate) strip_drop_rects: Vec<(u64, egui::Rect)>,
+    /// Field mode: the Sound Field stands in for the strips. The app draws
+    /// it below this header (see `live_views`).
+    pub(crate) field_mode: bool,
+}
+
+impl MixerView {
+    /// Faders | Field: the precise strips, or the Sound Field beside them.
+    fn view_toggle(&mut self, ui: &mut egui::Ui) {
+        for (field, label, tip) in [
+            (
+                false,
+                "Faders",
+                "Channel strips: precise level, pan, sends and inserts",
+            ),
+            (
+                true,
+                "Field",
+                "Sound Field: place each track by ear. Left and right set pan, height sets level",
+            ),
+        ] {
+            if ui
+                .add(
+                    Button::new(label)
+                        .small()
+                        .toggled(self.field_mode == field, role::ACCENT, OnStyle::Tint)
+                        .tooltip(tip),
+                )
+                .clicked()
+            {
+                self.field_mode = field;
+            }
+        }
+        ui.add_space(6.0);
+    }
 }
 
 fn track_continuous_undo(
@@ -305,10 +339,12 @@ impl MixerView {
             .filter(|&id| project.track(id).is_some_and(daw_core::Track::is_return));
         let has_returns = project.return_count() != 0;
         ui.horizontal_wrapped(|ui| {
-            if has_returns {
+            self.view_toggle(ui);
+            if has_returns && !self.field_mode {
                 self.send_picker(ui, project);
             }
             if compact
+                && !self.field_mode
                 && self.send_return.is_none()
                 && ui
                     .add(
@@ -340,6 +376,9 @@ impl MixerView {
             self.loudness_target_menu(ui);
         });
         ui.add_space(4.0);
+        if self.field_mode {
+            return out;
+        }
 
         if let Some(return_id) = self.send_return {
             self.send_bank(

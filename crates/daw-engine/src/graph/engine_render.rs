@@ -64,13 +64,15 @@ impl AudioEngine {
         while remaining > 0 {
             // Chunks never cross the control grid; automation is evaluated
             // at each control block start (see CONTROL_BLOCK_FRAMES).
+            // Split at the cue boundary before processing any destination samples.
+            let until_cue = self.frames_until_cue();
             let block_start = self.mixer.control_frames_left == 0;
             let grid_left = if block_start {
                 CONTROL_BLOCK_FRAMES
             } else {
                 self.mixer.control_frames_left
             };
-            let chunk_frames = remaining.min(grid_left);
+            let chunk_frames = remaining.min(grid_left).min(until_cue);
             if block_start {
                 let sequencer = &self.sequencer;
                 self.mixer
@@ -495,6 +497,12 @@ impl AudioEngine {
             &track_peaks,
             timing,
             daw_core::TelemetryBlockExtras {
+                cue_retired: self.cues.retired,
+                cue_launched: self.cues.launched,
+                held_section: self
+                    .cues
+                    .original_loop
+                    .map(|_| self.sequencer.render_context().loop_region),
                 loop_wraps: self.sequencer.loop_wraps,
                 output_latency_frames: u32::try_from(self.output_latency_frames())
                     .unwrap_or(u32::MAX),

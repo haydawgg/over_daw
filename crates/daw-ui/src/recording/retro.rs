@@ -79,13 +79,15 @@ impl DawApp {
             MidiSource::Hardware { port, .. } => Some(port),
         };
         let pos = if self.project.transport.playing {
-            let region = self.project.transport.loop_region;
+            let telemetry = self.latest_telemetry.filter(|t| t.playing);
+            let region = telemetry
+                .and_then(|t| t.held_section)
+                .unwrap_or(self.project.transport.loop_region);
             let cycle = (region.enabled && region.is_valid()).then_some(region);
             let len = cycle.map_or(0, |r| r.length_ticks());
-            let (pass, seek) = self
-                .latest_telemetry
-                .filter(|t| t.playing)
-                .map_or((0, 0), |t| (t.loop_wraps, t.applied_seek_generation));
+            let (pass, seek, cue) = telemetry.map_or((0, 0, 0), |t| {
+                (t.loop_wraps, t.applied_seek_generation, t.cue_launched)
+            });
             let linear = self.hardware_midi_tick(at_ns, tempo, pass, len);
             let base = pass.saturating_mul(len);
             let raw = linear.checked_sub(base);
@@ -96,7 +98,7 @@ impl DawApp {
                 _ => raw.unwrap_or(linear),
             };
             Position {
-                domain: Domain::Playing { seek, cycle },
+                domain: Domain::Playing { seek, cue, cycle },
                 song: Some(song),
                 linear: Some(linear),
             }

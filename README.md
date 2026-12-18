@@ -11,6 +11,8 @@ For an interactive comparison of three experimental interfaces, try the
 [Form studies design lab](experiments/form-studies/README.md). The lab is separate
 from the desktop application.
 
+For the optional native **Sound Field** stereo mixer and **Cue Desk** section launcher, see the [hands-on preview guide](docs/live-views/README.md).
+
 ## Workspace
 
 | Crate | What it holds |

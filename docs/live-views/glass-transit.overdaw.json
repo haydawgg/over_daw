@@ -1,0 +1,936 @@
+{
+  "name": "Glass Transit",
+  "format_version": 5,
+  "transport": {
+    "playing": false,
+    "bpm": 112.0,
+    "loop_region": {
+      "enabled": false,
+      "start_tick": 0,
+      "end_tick": 15360
+    },
+    "punch_region": {
+      "punch_in": false,
+      "punch_out": false,
+      "start_tick": 0,
+      "end_tick": 0
+    },
+    "time_signature": {
+      "numerator": 4,
+      "denominator": 4
+    },
+    "playhead_tick": 0
+  },
+  "signature_points": [],
+  "tracks": [
+    {
+      "id": 43,
+      "name": "Kick",
+      "volume": 0.56234133,
+      "pan": 0.0,
+      "muted": false,
+      "solo": false,
+      "armed": false,
+      "edit_group": 0,
+      "monitor_input": false,
+      "patch": {
+        "mpe": {
+          "upper": false,
+          "members": 0,
+          "bend_semitones": 48
+        },
+        "waveform": "Saw",
+        "adsr": {
+          "attack_secs": 0.008,
+          "decay_secs": 0.16,
+          "sustain_level": 0.65,
+          "release_secs": 0.18
+        },
+        "gain": 0.25
+      },
+      "filter": {
+        "enabled": false,
+        "cutoff_hz": 8000.0,
+        "resonance": 0.15
+      },
+      "clips": [
+        {
+          "id": 44,
+          "name": "Kick · Wake",
+          "start_tick": 0,
+          "length_ticks": 3840,
+          "notes": [
+            {
+              "id": 45,
+              "pitch": 36,
+              "velocity": 112,
+              "start_tick": 0,
+              "duration_ticks": 192,
+              "channel": 9
+            },
+            {
+              "id": 46,
+              "pitch": 36,
+              "velocity": 72,
+              "start_tick": 1920,
+              "duration_ticks": 192,
+              "channel": 9
+            },
+            {
+              "id": 47,
+              "pitch": 36,
+              "velocity": 72,
+              "start_tick": 2880,
+              "duration_ticks": 192,
+              "channel": 9
+            }
+          ],
+          "offset_ticks": 0,
+          "active_take": 0
+        },
+        {
+          "id": 48,
+          "name": "Kick · Climb",
+          "start_tick": 3840,
+          "length_ticks": 3840,
+          "notes": [
+            {
+              "id": 49,
+              "pitch": 36,
+              "velocity": 112,
+              "start_tick": 0,
+              "duration_ticks": 192,
+              "channel": 9
+            },
+            {
+              "id": 50,
+              "pitch": 36,
+              "velocity": 72,
+              "start_tick": 1440,
+              "duration_ticks": 192,
+              "channel": 9
+            },
+            {
+              "id": 51,
+              "pitch": 36,
+              "velocity": 112,
+              "start_tick": 1920,
+              "duration_ticks": 192,
+              "channel": 9
+            },
+            {
+              "id": 52,
+              "pitch": 36,
+              "velocity": 72,
+              "start_tick": 3360,
+              "duration_ticks": 192,
+              "channel": 9
+            }
+          ],
+          "offset_ticks": 0,
+          "active_take": 0
+        },
+        {
+          "id": 53,
+          "name": "Kick · Fold",
+          "start_tick": 7680,
+          "length_ticks": 3840,
+          "notes": [
+            {
+              "id": 54,
+              "pitch": 36,
+              "velocity": 112,
+              "start_tick": 0,
+              "duration_ticks": 192,
+              "channel": 9
+            },
+            {
+              "id": 55,
+              "pitch": 36,
+              "velocity": 72,
+              "start_tick": 2880,
+              "duration_ticks": 192,
+              "channel": 9
+            }
+          ],
+          "offset_ticks": 0,
+          "active_take": 0
+        },
+        {
+          "id": 56,
+          "name": "Kick · Rush",
+          "start_tick": 11520,
+          "length_ticks": 3840,
+          "notes": [
+            {
+              "id": 57,
+              "pitch": 36,
+              "velocity": 112,
+              "start_tick": 0,
+              "duration_ticks": 192,
+              "channel": 9
+            },
+            {
+              "id": 58,
+              "pitch": 36,
+              "velocity": 72,
+              "start_tick": 960,
+              "duration_ticks": 192,
+              "channel": 9
+            },
+            {
+              "id": 59,
+              "pitch": 36,
+              "velocity": 112,
+              "start_tick": 1920,
+              "duration_ticks": 192,
+              "channel": 9
+            },
+            {
+              "id": 60,
+              "pitch": 36,
+              "velocity": 72,
+              "start_tick": 2640,
+              "duration_ticks": 192,
+              "channel": 9
+            },
+            {
+              "id": 61,
+              "pitch": 36,
+              "velocity": 72,
+              "start_tick": 2880,
+              "duration_ticks": 192,
+              "channel": 9
+            }
+          ],
+          "offset_ticks": 0,
+          "active_take": 0
+        }
+      ],
+      "audio_clips": [],
+      "clap_instrument": {
+        "bundle_path": "builtin:overdaw",
+        "plugin_id": "org.overdaw.drums",
+        "plugin_name": "Drums",
+        "bypassed": false,
+        "isolated": false,
+        "state_blob": "",
+        "uid": 128
+      },
+      "clap_effects": [],
+      "kind": "Instrument",
+      "sends": [],
+      "color": 0,
+      "volume_automation": {
+        "enabled": false,
+        "points": []
+      },
+      "pan_automation": {
+        "enabled": false,
+        "points": []
+      },
+      "param_automation": [],
+      "input_trim_db": 0.0,
+      "phase_invert": false,
+      "stereo_width": 1.0,
+      "midi_output_channel": 0,
+      "input_source": "Midi"
+    },
+    {
+      "id": 62,
+      "name": "Rim",
+      "volume": 0.14125374,
+      "pan": -0.63,
+      "muted": false,
+      "solo": false,
+      "armed": false,
+      "edit_group": 0,
+      "monitor_input": false,
+      "patch": {
+        "mpe": {
+          "upper": false,
+          "members": 0,
+          "bend_semitones": 48
+        },
+        "waveform": "Saw",
+        "adsr": {
+          "attack_secs": 0.008,
+          "decay_secs": 0.16,
+          "sustain_level": 0.65,
+          "release_secs": 0.18
+        },
+        "gain": 0.25
+      },
+      "filter": {
+        "enabled": false,
+        "cutoff_hz": 8000.0,
+        "resonance": 0.15
+      },
+      "clips": [
+        {
+          "id": 63,
+          "name": "Rim · Wake",
+          "start_tick": 0,
+          "length_ticks": 3840,
+          "notes": [
+            {
+              "id": 64,
+              "pitch": 37,
+              "velocity": 72,
+              "start_tick": 960,
+              "duration_ticks": 192,
+              "channel": 9
+            },
+            {
+              "id": 65,
+              "pitch": 37,
+              "velocity": 112,
+              "start_tick": 2880,
+              "duration_ticks": 192,
+              "channel": 9
+            }
+          ],
+          "offset_ticks": 0,
+          "active_take": 0
+        },
+        {
+          "id": 66,
+          "name": "Rim · Climb",
+          "start_tick": 3840,
+          "length_ticks": 3840,
+          "notes": [
+            {
+              "id": 67,
+              "pitch": 37,
+              "velocity": 112,
+              "start_tick": 960,
+              "duration_ticks": 192,
+              "channel": 9
+            },
+            {
+              "id": 68,
+              "pitch": 37,
+              "velocity": 72,
+              "start_tick": 2400,
+              "duration_ticks": 192,
+              "channel": 9
+            },
+            {
+              "id": 69,
+              "pitch": 37,
+              "velocity": 112,
+              "start_tick": 2880,
+              "duration_ticks": 192,
+              "channel": 9
+            }
+          ],
+          "offset_ticks": 0,
+          "active_take": 0
+        },
+        {
+          "id": 70,
+          "name": "Rim · Fold",
+          "start_tick": 7680,
+          "length_ticks": 3840,
+          "notes": [
+            {
+              "id": 71,
+              "pitch": 37,
+              "velocity": 72,
+              "start_tick": 1440,
+              "duration_ticks": 192,
+              "channel": 9
+            },
+            {
+              "id": 72,
+              "pitch": 37,
+              "velocity": 112,
+              "start_tick": 1920,
+              "duration_ticks": 192,
+              "channel": 9
+            }
+          ],
+          "offset_ticks": 0,
+          "active_take": 0
+        },
+        {
+          "id": 73,
+          "name": "Rim · Rush",
+          "start_tick": 11520,
+          "length_ticks": 3840,
+          "notes": [
+            {
+              "id": 74,
+              "pitch": 37,
+              "velocity": 112,
+              "start_tick": 960,
+              "duration_ticks": 192,
+              "channel": 9
+            },
+            {
+              "id": 75,
+              "pitch": 37,
+              "velocity": 72,
+              "start_tick": 1440,
+              "duration_ticks": 192,
+              "channel": 9
+            },
+            {
+              "id": 76,
+              "pitch": 37,
+              "velocity": 112,
+              "start_tick": 2880,
+              "duration_ticks": 192,
+              "channel": 9
+            },
+            {
+              "id": 77,
+              "pitch": 37,
+              "velocity": 72,
+              "start_tick": 3360,
+              "duration_ticks": 192,
+              "channel": 9
+            }
+          ],
+          "offset_ticks": 0,
+          "active_take": 0
+        }
+      ],
+      "audio_clips": [],
+      "clap_instrument": {
+        "bundle_path": "builtin:overdaw",
+        "plugin_id": "org.overdaw.drums",
+        "plugin_name": "Drums",
+        "bypassed": false,
+        "isolated": false,
+        "state_blob": "",
+        "uid": 129
+      },
+      "clap_effects": [],
+      "kind": "Instrument",
+      "sends": [],
+      "color": 1,
+      "volume_automation": {
+        "enabled": false,
+        "points": []
+      },
+      "pan_automation": {
+        "enabled": false,
+        "points": []
+      },
+      "param_automation": [],
+      "input_trim_db": 0.0,
+      "phase_invert": false,
+      "stereo_width": 1.0,
+      "midi_output_channel": 0,
+      "input_source": "Midi"
+    },
+    {
+      "id": 78,
+      "name": "Wire",
+      "volume": 0.17782794,
+      "pan": -0.15,
+      "muted": false,
+      "solo": false,
+      "armed": false,
+      "edit_group": 0,
+      "monitor_input": false,
+      "patch": {
+        "mpe": {
+          "upper": false,
+          "members": 0,
+          "bend_semitones": 48
+        },
+        "waveform": "Saw",
+        "adsr": {
+          "attack_secs": 0.003,
+          "decay_secs": 0.13,
+          "sustain_level": 0.38,
+          "release_secs": 0.08
+        },
+        "gain": 0.32
+      },
+      "filter": {
+        "enabled": false,
+        "cutoff_hz": 8000.0,
+        "resonance": 0.15
+      },
+      "clips": [
+        {
+          "id": 79,
+          "name": "Wire · Wake",
+          "start_tick": 0,
+          "length_ticks": 3840,
+          "notes": [
+            {
+              "id": 80,
+              "pitch": 38,
+              "velocity": 112,
+              "start_tick": 0,
+              "duration_ticks": 192,
+              "channel": 1
+            },
+            {
+              "id": 81,
+              "pitch": 41,
+              "velocity": 112,
+              "start_tick": 1920,
+              "duration_ticks": 192,
+              "channel": 1
+            },
+            {
+              "id": 82,
+              "pitch": 43,
+              "velocity": 72,
+              "start_tick": 2880,
+              "duration_ticks": 192,
+              "channel": 1
+            }
+          ],
+          "offset_ticks": 0,
+          "active_take": 0
+        },
+        {
+          "id": 83,
+          "name": "Wire · Climb",
+          "start_tick": 3840,
+          "length_ticks": 3840,
+          "notes": [
+            {
+              "id": 84,
+              "pitch": 38,
+              "velocity": 112,
+              "start_tick": 0,
+              "duration_ticks": 192,
+              "channel": 1
+            },
+            {
+              "id": 85,
+              "pitch": 38,
+              "velocity": 72,
+              "start_tick": 720,
+              "duration_ticks": 192,
+              "channel": 1
+            },
+            {
+              "id": 86,
+              "pitch": 43,
+              "velocity": 72,
+              "start_tick": 960,
+              "duration_ticks": 192,
+              "channel": 1
+            },
+            {
+              "id": 87,
+              "pitch": 45,
+              "velocity": 112,
+              "start_tick": 1920,
+              "duration_ticks": 192,
+              "channel": 1
+            },
+            {
+              "id": 88,
+              "pitch": 45,
+              "velocity": 72,
+              "start_tick": 2640,
+              "duration_ticks": 192,
+              "channel": 1
+            },
+            {
+              "id": 89,
+              "pitch": 41,
+              "velocity": 72,
+              "start_tick": 3600,
+              "duration_ticks": 192,
+              "channel": 1
+            }
+          ],
+          "offset_ticks": 0,
+          "active_take": 0
+        },
+        {
+          "id": 90,
+          "name": "Wire · Fold",
+          "start_tick": 7680,
+          "length_ticks": 3840,
+          "notes": [
+            {
+              "id": 91,
+              "pitch": 33,
+              "velocity": 112,
+              "start_tick": 0,
+              "duration_ticks": 192,
+              "channel": 1
+            },
+            {
+              "id": 92,
+              "pitch": 40,
+              "velocity": 72,
+              "start_tick": 1440,
+              "duration_ticks": 192,
+              "channel": 1
+            },
+            {
+              "id": 93,
+              "pitch": 43,
+              "velocity": 72,
+              "start_tick": 3120,
+              "duration_ticks": 192,
+              "channel": 1
+            }
+          ],
+          "offset_ticks": 0,
+          "active_take": 0
+        },
+        {
+          "id": 94,
+          "name": "Wire · Rush",
+          "start_tick": 11520,
+          "length_ticks": 3840,
+          "notes": [
+            {
+              "id": 95,
+              "pitch": 38,
+              "velocity": 112,
+              "start_tick": 0,
+              "duration_ticks": 192,
+              "channel": 1
+            },
+            {
+              "id": 96,
+              "pitch": 38,
+              "velocity": 72,
+              "start_tick": 240,
+              "duration_ticks": 192,
+              "channel": 1
+            },
+            {
+              "id": 97,
+              "pitch": 45,
+              "velocity": 112,
+              "start_tick": 960,
+              "duration_ticks": 192,
+              "channel": 1
+            },
+            {
+              "id": 98,
+              "pitch": 45,
+              "velocity": 72,
+              "start_tick": 1440,
+              "duration_ticks": 192,
+              "channel": 1
+            },
+            {
+              "id": 99,
+              "pitch": 41,
+              "velocity": 112,
+              "start_tick": 1920,
+              "duration_ticks": 192,
+              "channel": 1
+            },
+            {
+              "id": 100,
+              "pitch": 41,
+              "velocity": 72,
+              "start_tick": 2160,
+              "duration_ticks": 192,
+              "channel": 1
+            },
+            {
+              "id": 101,
+              "pitch": 43,
+              "velocity": 112,
+              "start_tick": 2880,
+              "duration_ticks": 192,
+              "channel": 1
+            },
+            {
+              "id": 102,
+              "pitch": 43,
+              "velocity": 72,
+              "start_tick": 3360,
+              "duration_ticks": 192,
+              "channel": 1
+            }
+          ],
+          "offset_ticks": 0,
+          "active_take": 0
+        }
+      ],
+      "audio_clips": [],
+      "clap_instrument": null,
+      "clap_effects": [],
+      "kind": "Instrument",
+      "sends": [],
+      "color": 2,
+      "volume_automation": {
+        "enabled": false,
+        "points": []
+      },
+      "pan_automation": {
+        "enabled": false,
+        "points": []
+      },
+      "param_automation": [],
+      "input_trim_db": 0.0,
+      "phase_invert": false,
+      "stereo_width": 1.0,
+      "midi_output_channel": 0,
+      "input_source": "Midi"
+    },
+    {
+      "id": 103,
+      "name": "Glass",
+      "volume": 0.2818383,
+      "pan": 0.59,
+      "muted": false,
+      "solo": false,
+      "armed": false,
+      "edit_group": 0,
+      "monitor_input": false,
+      "patch": {
+        "mpe": {
+          "upper": false,
+          "members": 0,
+          "bend_semitones": 48
+        },
+        "waveform": "Sine",
+        "adsr": {
+          "attack_secs": 0.003,
+          "decay_secs": 0.22,
+          "sustain_level": 0.38,
+          "release_secs": 0.08
+        },
+        "gain": 0.32
+      },
+      "filter": {
+        "enabled": false,
+        "cutoff_hz": 8000.0,
+        "resonance": 0.15
+      },
+      "clips": [
+        {
+          "id": 104,
+          "name": "Glass · Wake",
+          "start_tick": 0,
+          "length_ticks": 3840,
+          "notes": [
+            {
+              "id": 105,
+              "pitch": 62,
+              "velocity": 112,
+              "start_tick": 720,
+              "duration_ticks": 192,
+              "channel": 2
+            },
+            {
+              "id": 106,
+              "pitch": 67,
+              "velocity": 72,
+              "start_tick": 2880,
+              "duration_ticks": 192,
+              "channel": 2
+            }
+          ],
+          "offset_ticks": 0,
+          "active_take": 0
+        },
+        {
+          "id": 107,
+          "name": "Glass · Climb",
+          "start_tick": 3840,
+          "length_ticks": 3840,
+          "notes": [
+            {
+              "id": 108,
+              "pitch": 62,
+              "velocity": 112,
+              "start_tick": 720,
+              "duration_ticks": 192,
+              "channel": 2
+            },
+            {
+              "id": 109,
+              "pitch": 74,
+              "velocity": 72,
+              "start_tick": 1440,
+              "duration_ticks": 192,
+              "channel": 2
+            },
+            {
+              "id": 110,
+              "pitch": 69,
+              "velocity": 112,
+              "start_tick": 2640,
+              "duration_ticks": 192,
+              "channel": 2
+            },
+            {
+              "id": 111,
+              "pitch": 72,
+              "velocity": 72,
+              "start_tick": 3360,
+              "duration_ticks": 192,
+              "channel": 2
+            }
+          ],
+          "offset_ticks": 0,
+          "active_take": 0
+        },
+        {
+          "id": 112,
+          "name": "Glass · Fold",
+          "start_tick": 7680,
+          "length_ticks": 3840,
+          "notes": [
+            {
+              "id": 113,
+              "pitch": 57,
+              "velocity": 112,
+              "start_tick": 0,
+              "duration_ticks": 192,
+              "channel": 2
+            },
+            {
+              "id": 114,
+              "pitch": 64,
+              "velocity": 72,
+              "start_tick": 960,
+              "duration_ticks": 192,
+              "channel": 2
+            },
+            {
+              "id": 115,
+              "pitch": 69,
+              "velocity": 112,
+              "start_tick": 2400,
+              "duration_ticks": 192,
+              "channel": 2
+            },
+            {
+              "id": 116,
+              "pitch": 67,
+              "velocity": 72,
+              "start_tick": 3120,
+              "duration_ticks": 192,
+              "channel": 2
+            }
+          ],
+          "offset_ticks": 0,
+          "active_take": 0
+        },
+        {
+          "id": 117,
+          "name": "Glass · Rush",
+          "start_tick": 11520,
+          "length_ticks": 3840,
+          "notes": [
+            {
+              "id": 118,
+              "pitch": 69,
+              "velocity": 112,
+              "start_tick": 480,
+              "duration_ticks": 192,
+              "channel": 2
+            },
+            {
+              "id": 119,
+              "pitch": 62,
+              "velocity": 72,
+              "start_tick": 720,
+              "duration_ticks": 192,
+              "channel": 2
+            },
+            {
+              "id": 120,
+              "pitch": 76,
+              "velocity": 112,
+              "start_tick": 1440,
+              "duration_ticks": 192,
+              "channel": 2
+            },
+            {
+              "id": 121,
+              "pitch": 65,
+              "velocity": 72,
+              "start_tick": 2160,
+              "duration_ticks": 192,
+              "channel": 2
+            },
+            {
+              "id": 122,
+              "pitch": 65,
+              "velocity": 112,
+              "start_tick": 2640,
+              "duration_ticks": 192,
+              "channel": 2
+            },
+            {
+              "id": 123,
+              "pitch": 74,
+              "velocity": 72,
+              "start_tick": 3360,
+              "duration_ticks": 192,
+              "channel": 2
+            }
+          ],
+          "offset_ticks": 0,
+          "active_take": 0
+        }
+      ],
+      "audio_clips": [],
+      "clap_instrument": null,
+      "clap_effects": [],
+      "kind": "Instrument",
+      "sends": [],
+      "color": 3,
+      "volume_automation": {
+        "enabled": false,
+        "points": []
+      },
+      "pan_automation": {
+        "enabled": false,
+        "points": []
+      },
+      "param_automation": [],
+      "input_trim_db": 0.0,
+      "phase_invert": false,
+      "stereo_width": 1.0,
+      "midi_output_channel": 0,
+      "input_source": "Midi"
+    }
+  ],
+  "next_id": 130,
+  "master_volume": 0.8,
+  "mixes": [
+    null,
+    null
+  ],
+  "markers": [
+    {
+      "id": 124,
+      "tick": 0,
+      "name": "Wake"
+    },
+    {
+      "id": 125,
+      "tick": 3840,
+      "name": "Climb"
+    },
+    {
+      "id": 126,
+      "tick": 7680,
+      "name": "Fold"
+    },
+    {
+      "id": 127,
+      "tick": 11520,
+      "name": "Rush"
+    }
+  ],
+  "master_mono": false,
+  "master_volume_automation": {
+    "enabled": false,
+    "points": []
+  }
+}

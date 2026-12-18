@@ -1064,6 +1064,7 @@ impl DawApp {
         // belong to the previous document, even when track IDs are reused.
         self.midi_learn = Default::default();
         self.undo.param_gesture = None;
+        self.reset_live_views();
         self.doc.generation = self.doc.generation.wrapping_add(1);
         self.files.media_scan = None;
         self.clear_recovery();

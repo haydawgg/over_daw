@@ -290,7 +290,7 @@ impl DawApp {
             && let Some(mut sample) = heard_sample(&t, at_ns)
         {
             if pass > 0 {
-                let region = self.project.transport.loop_region;
+                let region = t.held_section.unwrap_or(self.project.transport.loop_region);
                 let start = tempo.tick_to_sample(region.start_tick, t.sample_rate) as f64;
                 let span = tempo.tick_to_sample(region.end_tick, t.sample_rate) as f64 - start;
                 if sample < start && span > 0.0 {
