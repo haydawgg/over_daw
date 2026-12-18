@@ -14,6 +14,19 @@ impl LoadedClapPlugin {
         live_buffer: Option<usize>,
     ) -> Result<(Self, Box<ClapAudioNode>), ClapHostError> {
         let path = Path::new(&cfg.bundle_path);
+        // LV2 never loads in process, whatever the isolation setting.
+        if is_lv2_plugin_id(&cfg.plugin_id) {
+            return child_node::load_lv2(
+                path,
+                &cfg.plugin_id,
+                &cfg.plugin_name,
+                role,
+                sample_rate,
+                max_frames,
+                state,
+                live_buffer.is_some(),
+            );
+        }
         #[cfg(plugin_bridge)]
         if requires_plugin_bridge(path) || (cfg.isolated && !is_builtin_bundle(path)) {
             return bridge::load(
@@ -50,6 +63,19 @@ impl LoadedClapPlugin {
         max_frames: usize,
         initial_state: Option<&[u8]>,
     ) -> Result<(Self, Box<ClapAudioNode>), ClapHostError> {
+        // No live buffer here: offline transport (export, probes, tests).
+        if is_lv2_plugin_id(plugin_id) {
+            return child_node::load_lv2(
+                path,
+                plugin_id,
+                plugin_name,
+                role,
+                sample_rate,
+                max_frames,
+                initial_state,
+                false,
+            );
+        }
         #[cfg(plugin_bridge)]
         if requires_plugin_bridge(path) {
             return bridge::load(
@@ -213,6 +239,7 @@ impl LoadedClapPlugin {
     pub fn child_exited(&self) -> bool {
         let local = match &self.instance {
             MainInstance::Local(local) => local,
+            MainInstance::Child(child) => return child.crashed(),
             #[cfg(plugin_bridge)]
             MainInstance::Remote(remote) => return remote.failed_now(),
         };
@@ -229,6 +256,7 @@ impl LoadedClapPlugin {
     pub fn save_state(&mut self) -> Result<Vec<u8>, ClapHostError> {
         let local = match &mut self.instance {
             MainInstance::Local(local) => local,
+            MainInstance::Child(child) => return child.save(),
             #[cfg(plugin_bridge)]
             MainInstance::Remote(remote) => return remote.save(),
         };
@@ -266,6 +294,11 @@ impl LoadedClapPlugin {
     pub fn load_state(&mut self, blob: &[u8]) -> Result<(), ClapHostError> {
         let local = match &mut self.instance {
             MainInstance::Local(local) => local,
+            MainInstance::Child(_) => {
+                return Err(ClapHostError::State(
+                    "reload the isolated instance".to_owned(),
+                ));
+            }
             #[cfg(plugin_bridge)]
             MainInstance::Remote(remote) => return remote.restore(blob),
         };
@@ -284,6 +317,7 @@ impl LoadedClapPlugin {
     pub fn next_timer(&self) -> Option<std::time::Instant> {
         let local = match &self.instance {
             MainInstance::Local(local) => local,
+            MainInstance::Child(_) => return None,
             #[cfg(plugin_bridge)]
             MainInstance::Remote(_) => return None,
         };
@@ -294,6 +328,7 @@ impl LoadedClapPlugin {
     pub fn poll_main_thread(&mut self) {
         let local = match &mut self.instance {
             MainInstance::Local(local) => local,
+            MainInstance::Child(_) => return,
             #[cfg(plugin_bridge)]
             MainInstance::Remote(remote) => {
                 return {
@@ -336,6 +371,7 @@ impl LoadedClapPlugin {
     pub fn take_params_rescan(&mut self) -> bool {
         let local = match &mut self.instance {
             MainInstance::Local(local) => local,
+            MainInstance::Child(_) => return false,
             #[cfg(plugin_bridge)]
             MainInstance::Remote(remote) => return remote.take_rescan(),
         };
@@ -345,6 +381,7 @@ impl LoadedClapPlugin {
     pub fn take_restart_requested(&self) -> bool {
         let local = match &self.instance {
             MainInstance::Local(local) => local,
+            MainInstance::Child(_) => return false,
             #[cfg(plugin_bridge)]
             MainInstance::Remote(_) => return false,
         };
@@ -359,6 +396,7 @@ impl LoadedClapPlugin {
     fn take_state_dirty(&self) -> bool {
         let local = match &self.instance {
             MainInstance::Local(local) => local,
+            MainInstance::Child(child) => return child.take_dirty(),
             #[cfg(plugin_bridge)]
             MainInstance::Remote(remote) => return remote.take_dirty(),
         };
@@ -401,6 +439,7 @@ impl LoadedClapPlugin {
     fn edit_pending(&self) -> bool {
         let local = match &self.instance {
             MainInstance::Local(local) => local,
+            MainInstance::Child(child) => return child.pending(),
             #[cfg(plugin_bridge)]
             MainInstance::Remote(remote) => return remote.pending(),
         };
@@ -428,6 +467,11 @@ impl LoadedClapPlugin {
     ) -> Result<Box<ClapAudioNode>, ClapHostError> {
         let local = match &mut self.instance {
             MainInstance::Local(local) => local,
+            MainInstance::Child(_) => {
+                return Err(ClapHostError::ActivationFailed(
+                    "reload the isolated plug-in".into(),
+                ));
+            }
             #[cfg(plugin_bridge)]
             MainInstance::Remote(_) => {
                 return Err(ClapHostError::ActivationFailed(
@@ -477,6 +521,7 @@ impl LoadedClapPlugin {
     pub fn has_editor(&mut self) -> bool {
         let local = match &mut self.instance {
             MainInstance::Local(local) => local,
+            MainInstance::Child(_) => return false,
             #[cfg(plugin_bridge)]
             MainInstance::Remote(remote) => return remote.has_editor,
         };
@@ -493,6 +538,12 @@ impl LoadedClapPlugin {
     pub fn open_editor(&mut self, title: &str) -> Result<(), ClapHostError> {
         let local = match &mut self.instance {
             MainInstance::Local(local) => local,
+            MainInstance::Child(_) => {
+                return Err(ClapHostError::Editor(
+                    "this plug-in has no editor window in OverDAW yet. Use the generic controls"
+                        .to_owned(),
+                ));
+            }
             #[cfg(plugin_bridge)]
             MainInstance::Remote(remote) => {
                 return {
@@ -525,6 +576,7 @@ impl LoadedClapPlugin {
     pub fn close_editor(&mut self) {
         let local = match &mut self.instance {
             MainInstance::Local(local) => local,
+            MainInstance::Child(_) => return,
             #[cfg(plugin_bridge)]
             MainInstance::Remote(remote) => {
                 return {
@@ -556,6 +608,7 @@ impl LoadedClapPlugin {
     pub fn poll_editor(&mut self) {
         let local = match &mut self.instance {
             MainInstance::Local(local) => local,
+            MainInstance::Child(_) => return,
             #[cfg(plugin_bridge)]
             MainInstance::Remote(remote) => {
                 return {
@@ -599,6 +652,7 @@ impl LoadedClapPlugin {
     pub fn param_count(&mut self) -> u32 {
         let local = match &mut self.instance {
             MainInstance::Local(local) => local,
+            MainInstance::Child(child) => return child.param_count(),
             #[cfg(plugin_bridge)]
             MainInstance::Remote(remote) => return remote.params.len() as u32,
         };
@@ -616,6 +670,7 @@ impl LoadedClapPlugin {
     pub fn read_builtin_meter(&mut self) -> Option<f32> {
         let local = match &mut self.instance {
             MainInstance::Local(local) => local,
+            MainInstance::Child(_) => return None,
             #[cfg(plugin_bridge)]
             MainInstance::Remote(_) => return None,
         };
@@ -631,6 +686,7 @@ impl LoadedClapPlugin {
     pub fn list_params(&mut self) -> Vec<ClapParamInfo> {
         let local = match &mut self.instance {
             MainInstance::Local(local) => local,
+            MainInstance::Child(child) => return child.list_params(),
             #[cfg(plugin_bridge)]
             MainInstance::Remote(remote) => return remote.list_params(),
         };
@@ -698,6 +754,7 @@ impl LoadedClapPlugin {
     pub fn format_param_value(&mut self, param_id: u32, value: f64) -> Option<String> {
         let local = match &mut self.instance {
             MainInstance::Local(local) => local,
+            MainInstance::Child(child) => return child.format(param_id, value),
             #[cfg(plugin_bridge)]
             MainInstance::Remote(remote) => return remote.format(param_id, value),
         };
@@ -715,6 +772,7 @@ impl LoadedClapPlugin {
     pub fn deactivate_node(&mut self, node: Box<ClapAudioNode>) {
         let local = match &mut self.instance {
             MainInstance::Local(local) => local,
+            MainInstance::Child(_) => return,
             #[cfg(plugin_bridge)]
             MainInstance::Remote(_) => return,
         };

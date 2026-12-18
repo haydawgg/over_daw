@@ -15,8 +15,16 @@
 //! `5` SHUTDOWN. Child → parent: `101` INIT_OK, `102` BLOCK_OUT,
 //! `103` STATE (u32::MAX length = error), `255` ERROR.
 //!
+//! INIT_OK carries the plug-in latency and tail, then a [`ChildDescriptor`]
+//! (audio port counts, MIDI input, parameter list). The DAW builds a
+//! child-only node from it for formats that must never load in process
+//! (LV2, see `docs/linux-plugins.md`).
+//!
 //! The portable CLAP helper uses generic controls. The native bridge
 //! uses its own shared-memory protocol and hosts the editor as well.
+//!
+//! The same binary answers `overdaw-plugin-host --scan-lv2 <bundle>` with
+//! one record per LV2 plug-in in the bundle (see [`run_lv2_scan`]).
 
 use clack_host::events::{
     EventFlags, EventHeader,
@@ -35,7 +43,7 @@ use crate::plugin_isolation::{HostProcessor, IsolatedClient, IsolationEvent};
 /// Wire-format version exchanged in the INIT handshake. Bump it whenever
 /// the parent/child byte layout changes so a stale `overdaw-plugin-host`
 /// binary is rejected at startup instead of silently misparsing events.
-const CHILD_PROTOCOL_VERSION: u32 = 4;
+const CHILD_PROTOCOL_VERSION: u32 = 5;
 
 const MSG_INIT: u8 = 1;
 const MSG_BLOCK: u8 = 6; // Includes two sidechain planes, even for a silent key.
@@ -52,33 +60,39 @@ const MAX_STATE_BYTES: usize = 1 << 26;
 const INIT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const BLOCK_FLAG_PARAM_OUTPUT: u8 = 0x01;
 const BLOCK_FLAG_PROCESS_FAILED: u8 = 0x02;
+/// Generous bounds for the INIT_OK descriptor (a malformed reply must not
+/// make the parent allocate without limit).
+const MAX_CHILD_PARAMS: usize = 1 << 14;
+const MAX_PARAM_LABELS: usize = 1 << 10;
+/// How long an LV2 bundle scan may take before the helper is killed.
+const LV2_SCAN_TIMEOUT: Duration = Duration::from_secs(20);
 
-fn write_u32(out: &mut impl Write, value: u32) -> std::io::Result<()> {
+pub(crate) fn write_u32(out: &mut impl Write, value: u32) -> std::io::Result<()> {
     out.write_all(&value.to_le_bytes())
 }
 
-fn write_u64(out: &mut impl Write, value: u64) -> std::io::Result<()> {
+pub(crate) fn write_u64(out: &mut impl Write, value: u64) -> std::io::Result<()> {
     out.write_all(&value.to_le_bytes())
 }
 
-fn write_len_prefixed(out: &mut impl Write, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_len_prefixed(out: &mut impl Write, bytes: &[u8]) -> std::io::Result<()> {
     write_u32(out, bytes.len() as u32)?;
     out.write_all(bytes)
 }
 
-fn read_exact_vec(input: &mut impl Read, len: usize) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_exact_vec(input: &mut impl Read, len: usize) -> std::io::Result<Vec<u8>> {
     let mut buf = vec![0_u8; len];
     input.read_exact(&mut buf)?;
     Ok(buf)
 }
 
-fn read_u32(input: &mut impl Read) -> std::io::Result<u32> {
+pub(crate) fn read_u32(input: &mut impl Read) -> std::io::Result<u32> {
     let mut buf = [0_u8; 4];
     input.read_exact(&mut buf)?;
     Ok(u32::from_le_bytes(buf))
 }
 
-fn read_u64(input: &mut impl Read) -> std::io::Result<u64> {
+pub(crate) fn read_u64(input: &mut impl Read) -> std::io::Result<u64> {
     let mut buf = [0_u8; 8];
     input.read_exact(&mut buf)?;
     Ok(u64::from_le_bytes(buf))
@@ -206,7 +220,7 @@ pub(crate) fn read_transport(input: &mut impl Read) -> std::io::Result<Option<Tr
     }))
 }
 
-fn read_len_prefixed(input: &mut impl Read, max: usize) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_len_prefixed(input: &mut impl Read, max: usize) -> std::io::Result<Vec<u8>> {
     let len = read_u32(input)? as usize;
     if len > max {
         return Err(std::io::Error::new(
@@ -236,6 +250,120 @@ fn bytes_to_f32s(bytes: &[u8]) -> Vec<f32> {
         .iter()
         .map(|chunk| f32::from_le_bytes(*chunk))
         .collect()
+}
+
+pub(crate) fn write_str(out: &mut impl Write, text: &str) -> std::io::Result<()> {
+    write_len_prefixed(out, text.as_bytes())
+}
+
+pub(crate) fn read_str(input: &mut impl Read) -> std::io::Result<String> {
+    read_len_prefixed(input, MAX_STRING_BYTES).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+fn read_bounded_count(input: &mut impl Read, max: usize) -> std::io::Result<usize> {
+    let count = read_u32(input)? as usize;
+    if count > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "child-host list too long",
+        ));
+    }
+    Ok(count)
+}
+
+/// One parameter as the child reports it in INIT_OK.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChildParam {
+    pub id: u32,
+    pub name: String,
+    pub module: String,
+    pub min: f64,
+    pub max: f64,
+    pub default: f64,
+    pub value: f64,
+    pub stepped: bool,
+    /// Named values (LV2 scale points), shown instead of the number.
+    pub labels: Vec<(f64, String)>,
+}
+
+/// What the parent needs to drive a plug-in it never loads itself.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ChildDescriptor {
+    pub audio_inputs: u8,
+    pub audio_outputs: u8,
+    pub midi_input: bool,
+    pub params: Vec<ChildParam>,
+}
+
+pub(crate) fn write_descriptor(
+    out: &mut impl Write,
+    descriptor: &ChildDescriptor,
+) -> std::io::Result<()> {
+    out.write_all(&[
+        descriptor.audio_inputs,
+        descriptor.audio_outputs,
+        u8::from(descriptor.midi_input),
+    ])?;
+    let params = &descriptor.params[..descriptor.params.len().min(MAX_CHILD_PARAMS)];
+    write_u32(out, params.len() as u32)?;
+    for param in params {
+        write_u32(out, param.id)?;
+        write_str(out, &param.name)?;
+        write_str(out, &param.module)?;
+        for value in [param.min, param.max, param.default, param.value] {
+            write_u64(out, value.to_bits())?;
+        }
+        out.write_all(&[u8::from(param.stepped)])?;
+        let labels = &param.labels[..param.labels.len().min(MAX_PARAM_LABELS)];
+        write_u32(out, labels.len() as u32)?;
+        for (value, label) in labels {
+            write_u64(out, value.to_bits())?;
+            write_str(out, label)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn read_descriptor(input: &mut impl Read) -> std::io::Result<ChildDescriptor> {
+    let mut io = [0_u8; 3];
+    input.read_exact(&mut io)?;
+    let count = read_bounded_count(input, MAX_CHILD_PARAMS)?;
+    let mut params = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = read_u32(input)?;
+        let name = read_str(input)?;
+        let module = read_str(input)?;
+        let mut values = [0.0_f64; 4];
+        for value in &mut values {
+            *value = f64::from_bits(read_u64(input)?);
+        }
+        let mut stepped = [0_u8; 1];
+        input.read_exact(&mut stepped)?;
+        let label_count = read_bounded_count(input, MAX_PARAM_LABELS)?;
+        let mut labels = Vec::with_capacity(label_count);
+        for _ in 0..label_count {
+            let value = f64::from_bits(read_u64(input)?);
+            labels.push((value, read_str(input)?));
+        }
+        let [min, max, default, value] = values;
+        params.push(ChildParam {
+            id,
+            name,
+            module,
+            min,
+            max,
+            default,
+            value,
+            stepped: stepped[0] != 0,
+            labels,
+        });
+    }
+    Ok(ChildDescriptor {
+        audio_inputs: io[0],
+        audio_outputs: io[1],
+        midi_input: io[2] != 0,
+        params,
+    })
 }
 
 /// Everything the child needs to load and activate one instance.
@@ -275,18 +403,41 @@ struct PendingSave {
     response: mpsc::Receiver<Option<Vec<u8>>>,
 }
 
+/// The parent end of one child's pipes.
+type ChildPipe = PipeHostProcessor<std::process::ChildStdin, std::process::ChildStdout>;
+
 /// Main-thread access to the audio instance. The audio node owns teardown.
 #[derive(Clone)]
 pub(crate) struct ChildState {
     control_tx: mpsc::Sender<ControlRequest>,
     pending_save: Arc<Mutex<Option<PendingSave>>>,
     worker: std::thread::Thread,
+    /// Offline transport: no host thread services control requests, so
+    /// the caller does it on the shared pipe.
+    sync: Option<Arc<Mutex<ChildPipe>>>,
     crashed: Arc<AtomicBool>,
     last_edit: Arc<AtomicU32>,
     applied_edit: Arc<AtomicU32>,
 }
 
 impl ChildState {
+    /// Sends `request` to whoever owns the pipe: the ring transport's host
+    /// thread, or (offline) this thread through the shared pipe.
+    fn request(&self, request: ControlRequest) -> bool {
+        if self.control_tx.send(request).is_err() {
+            return false;
+        }
+        match &self.sync {
+            Some(pipe) => {
+                if let Ok(mut pipe) = pipe.lock() {
+                    pipe.idle();
+                }
+            }
+            None => self.worker.unpark(),
+        }
+        true
+    }
+
     pub(crate) fn crashed(&self) -> bool {
         self.crashed.load(Ordering::Acquire)
     }
@@ -322,11 +473,10 @@ impl ChildState {
             }
         }
         let (tx, rx) = mpsc::channel();
-        if self.control_tx.send(ControlRequest::SaveState(tx)).is_err() {
+        if !self.request(ControlRequest::SaveState(tx)) {
             self.crashed.store(true, Ordering::Release);
             return None;
         }
-        self.worker.unpark();
         match rx.recv_timeout(timeout) {
             Ok(blob) => self.current_snapshot(requested, blob),
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -353,9 +503,20 @@ impl ChildState {
     }
 }
 
+/// How blocks reach the child.
+enum Transport {
+    /// Live playback: the ring transport, paced by the audio clock. The
+    /// audio thread never waits for the child.
+    Ring(Box<IsolatedClient>),
+    /// Offline work (export, safety probe): each block is a blocking round
+    /// trip on the caller's thread, as fast as the child can go. The ring
+    /// would miss every deadline faster than real time.
+    Sync(Arc<Mutex<ChildPipe>>),
+}
+
 /// Parent-side handle to an isolated node's child process.
 pub struct IsolatedBackend {
-    client: IsolatedClient,
+    transport: Transport,
     pub(crate) state: ChildState,
     child: Arc<Mutex<Option<std::process::Child>>>,
     process_failed: Arc<AtomicBool>,
@@ -366,7 +527,10 @@ pub struct IsolatedBackend {
 
 impl IsolatedBackend {
     pub(crate) fn accepts_param(&self, id: u32, manual: bool) -> bool {
-        self.client.accepts_param(id, manual)
+        match &self.transport {
+            Transport::Ring(client) => client.accepts_param(id, manual),
+            Transport::Sync(_) => true,
+        }
     }
 
     /// The child may still be waiting for a full quantum. Never save an
@@ -410,7 +574,10 @@ impl IsolatedBackend {
     /// Whether the child missed `STALL_AFTER_MISSES` consecutive deadlines (hung).
     #[must_use]
     pub fn stalled(&self) -> bool {
-        self.client.stalled()
+        match &self.transport {
+            Transport::Ring(client) => client.stalled(),
+            Transport::Sync(_) => false,
+        }
     }
 
     /// Quanta the child host has completed so far. Tests pace feeding
@@ -420,7 +587,10 @@ impl IsolatedBackend {
     #[must_use]
     #[cfg(test)]
     pub(crate) fn host_blocks(&self) -> u64 {
-        self.client.host_blocks()
+        match &self.transport {
+            Transport::Ring(client) => client.host_blocks(),
+            Transport::Sync(_) => u64::MAX,
+        }
     }
 
     pub(crate) fn take_param_output(&self) -> bool {
@@ -439,9 +609,22 @@ impl IsolatedBackend {
         events: &[IsolationEvent],
         transport: Option<&TransportEvent>,
     ) -> bool {
-        self.client.process_with_transport(
-            input_l, input_r, sidechain, output_l, output_r, events, transport,
-        )
+        match &mut self.transport {
+            Transport::Ring(client) => client.process_with_transport(
+                input_l, input_r, sidechain, output_l, output_r, events, transport,
+            ),
+            Transport::Sync(pipe) => {
+                let Ok(mut pipe) = pipe.lock() else {
+                    output_l.fill(0.0);
+                    output_r.fill(0.0);
+                    return false;
+                };
+                pipe.set_transport(transport.copied());
+                let (sc_l, sc_r) = sidechain.unwrap_or((&[], &[]));
+                pipe.process_sc(input_l, input_r, sc_l, sc_r, output_l, output_r, events);
+                !self.state.crashed()
+            }
+        }
     }
 
     /// Asks the child for its current state blob (bounded wait).
@@ -452,15 +635,12 @@ impl IsolatedBackend {
     /// Loads a state blob into the child (bounded wait).
     pub fn load_state(&self, blob: &[u8], timeout: Duration) -> bool {
         let (tx, rx) = mpsc::channel();
-        if self
+        if !self
             .state
-            .control_tx
-            .send(ControlRequest::LoadState(blob.to_vec(), tx))
-            .is_err()
+            .request(ControlRequest::LoadState(blob.to_vec(), tx))
         {
             return false;
         }
-        self.state.worker.unpark();
         rx.recv_timeout(timeout).is_ok_and(|ok| ok)
     }
 
@@ -806,6 +986,14 @@ fn encode_init_message(init: &ChildInit) -> Vec<u8> {
     bytes
 }
 
+/// What INIT_OK reports about the loaded instance.
+#[derive(Debug)]
+struct InitReply {
+    latency: u32,
+    tail: u32,
+    descriptor: ChildDescriptor,
+}
+
 fn run_init_handshake<W, R>(
     mut writer: W,
     mut reader: R,
@@ -813,7 +1001,7 @@ fn run_init_handshake<W, R>(
     plugin_id: &str,
     timeout: Duration,
     on_abort: impl FnOnce(),
-) -> Result<((u32, u32), W, R), String>
+) -> Result<(InitReply, W, R), String>
 where
     W: Write + Send + 'static,
     R: Read + Send + 'static,
@@ -823,7 +1011,7 @@ where
     let handle = std::thread::Builder::new()
         .name("plugin-host-init".to_owned())
         .spawn(move || {
-            let result = (|| -> Result<(u32, u32), String> {
+            let result = (|| -> Result<InitReply, String> {
                 writer.write_all(&init_bytes).map_err(|e| e.to_string())?;
                 writer.flush().map_err(|e| e.to_string())?;
                 let mut tag = [0_u8; 1];
@@ -838,10 +1026,11 @@ where
                 if tag[0] != MSG_INIT_OK {
                     return Err("unexpected plug-in host handshake reply".into());
                 }
-                Ok((
-                    read_u32(&mut reader).map_err(|e| e.to_string())?,
-                    read_u32(&mut reader).map_err(|e| e.to_string())?,
-                ))
+                Ok(InitReply {
+                    latency: read_u32(&mut reader).map_err(|e| e.to_string())?,
+                    tail: read_u32(&mut reader).map_err(|e| e.to_string())?,
+                    descriptor: read_descriptor(&mut reader).map_err(|e| e.to_string())?,
+                })
             })();
             let _ = tx.send(result.map(|values| (values, writer, reader)));
         })
@@ -871,21 +1060,43 @@ where
     }
 }
 
+/// How a spawned child receives audio (see [`Transport`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChildMode {
+    /// Ring transport with this quantum, for the live audio thread.
+    Live { quantum: usize },
+    /// Blocking round trips, for export and other offline rendering.
+    Offline,
+}
+
+/// A started child and what it reported at INIT.
+pub(crate) struct SpawnedChild {
+    pub(crate) backend: IsolatedBackend,
+    pub(crate) plugin_latency: u32,
+    pub(crate) tail: u32,
+    pub(crate) descriptor: ChildDescriptor,
+}
+
 /// Spawns the child host for one instance, performs a bounded INIT handshake,
 /// and returns the parent-side backend. Blocking (up to `INIT_HANDSHAKE_TIMEOUT`);
 /// call from mount/setup code, never audio.
 pub fn spawn_isolated_node(init: &ChildInit, quantum: usize) -> Result<IsolatedBackend, String> {
-    let exe = resolve_host_executable()
-        .ok_or_else(|| "overdaw-plugin-host executable not found".to_owned())?;
-    spawn_isolated_node_from(&exe, init, quantum, INIT_HANDSHAKE_TIMEOUT)
+    spawn_child(init, ChildMode::Live { quantum }).map(|child| child.backend)
 }
 
-fn spawn_isolated_node_from(
+/// Like [`spawn_isolated_node`], also returning the child's descriptor.
+pub(crate) fn spawn_child(init: &ChildInit, mode: ChildMode) -> Result<SpawnedChild, String> {
+    let exe = resolve_host_executable()
+        .ok_or_else(|| "overdaw-plugin-host executable not found".to_owned())?;
+    spawn_child_from(&exe, init, mode, INIT_HANDSHAKE_TIMEOUT)
+}
+
+fn spawn_child_from(
     exe: &Path,
     init: &ChildInit,
-    quantum: usize,
+    mode: ChildMode,
     timeout: Duration,
-) -> Result<IsolatedBackend, String> {
+) -> Result<SpawnedChild, String> {
     let mut child = std::process::Command::new(exe)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -913,7 +1124,7 @@ fn spawn_isolated_node_from(
             let _ = child.wait();
         }
     };
-    let ((plugin_latency, _tail), writer, reader) = run_init_handshake(
+    let (reply, writer, reader) = run_init_handshake(
         writer,
         reader,
         init_bytes,
@@ -936,26 +1147,56 @@ fn spawn_isolated_node_from(
         process_failed: Arc::clone(&process_failed),
         param_output: Arc::clone(&param_output),
     };
-    let client =
-        crate::plugin_isolation::spawn_in_process_host(processor, init.sample_rate, quantum)
+    let (transport, worker, sync, ring_latency) = match mode {
+        ChildMode::Live { quantum } => {
+            let client = crate::plugin_isolation::spawn_in_process_host(
+                processor,
+                init.sample_rate,
+                quantum,
+            )
             .map_err(|err| format!("could not start isolation transport: {err}"))?;
-    let ring_latency = client.latency_frames();
+            let worker = client.worker();
+            let ring_latency = client.latency_frames();
+            (
+                Transport::Ring(Box::new(client)),
+                worker,
+                None,
+                ring_latency,
+            )
+        }
+        ChildMode::Offline => {
+            let pipe = Arc::new(Mutex::new(processor));
+            (
+                Transport::Sync(Arc::clone(&pipe)),
+                std::thread::current(),
+                Some(pipe),
+                0,
+            )
+        }
+    };
+    let plugin_latency = reply.latency;
     let total_latency = plugin_latency.saturating_add(ring_latency);
-    Ok(IsolatedBackend {
-        state: ChildState {
-            worker: client.worker(),
-            pending_save: Arc::default(),
-            control_tx,
-            crashed: Arc::clone(&crashed),
-            last_edit: Arc::new(AtomicU32::new(0)),
-            applied_edit,
+    Ok(SpawnedChild {
+        backend: IsolatedBackend {
+            state: ChildState {
+                worker,
+                sync,
+                pending_save: Arc::default(),
+                control_tx,
+                crashed: Arc::clone(&crashed),
+                last_edit: Arc::new(AtomicU32::new(0)),
+                applied_edit,
+            },
+            transport,
+            child: child_slot,
+            process_failed,
+            param_output,
+            ring_latency,
+            total_latency,
         },
-        client,
-        child: child_slot,
-        process_failed,
-        param_output,
-        ring_latency,
-        total_latency,
+        plugin_latency,
+        tail: reply.tail,
+        descriptor: reply.descriptor,
     })
 }
 
@@ -1025,15 +1266,171 @@ fn apply_event(node: &mut ClapAudioNode, event: &IsolationEvent) {
     }
 }
 
+/// The descriptor a CLAP child reports, from its loaded instance.
+fn clap_descriptor(loaded: &mut LoadedClapPlugin, node: &ClapAudioNode) -> ChildDescriptor {
+    let (audio_inputs, audio_outputs, midi_input) = node.child_io();
+    ChildDescriptor {
+        audio_inputs,
+        audio_outputs,
+        midi_input,
+        params: loaded
+            .list_params()
+            .into_iter()
+            .filter(|param| !param.is_readonly)
+            .map(|param| ChildParam {
+                id: param.id,
+                name: param.name,
+                module: param.module,
+                min: param.min_value,
+                max: param.max_value,
+                default: param.default_value,
+                value: param.value,
+                stepped: param.is_stepped,
+                labels: Vec::new(),
+            })
+            .collect(),
+    }
+}
+
+/// The plug-in a child process hosts.
+enum Hosted {
+    Clap {
+        loaded: LoadedClapPlugin,
+        node: Box<ClapAudioNode>,
+    },
+    #[cfg(lv2_host)]
+    Lv2(Box<crate::lv2_host::Lv2Instance>),
+}
+
+impl Hosted {
+    #[allow(clippy::too_many_arguments)]
+    fn load(
+        bundle: &str,
+        plugin_id: &str,
+        plugin_name: &str,
+        role: ClapPluginRole,
+        sample_rate: u32,
+        max_frames: usize,
+        midi_channel: u8,
+        state: Option<&[u8]>,
+    ) -> Result<(Self, u32, u32, ChildDescriptor), String> {
+        if crate::clap_host::is_lv2_plugin_id(plugin_id) {
+            #[cfg(lv2_host)]
+            {
+                let instance = crate::lv2_host::Lv2Instance::load(
+                    Path::new(bundle),
+                    plugin_id,
+                    role,
+                    sample_rate,
+                    max_frames,
+                    midi_channel,
+                    state,
+                )?;
+                let descriptor = instance.descriptor();
+                let latency = instance.latency();
+                return Ok((Self::Lv2(Box::new(instance)), latency, 0, descriptor));
+            }
+            #[cfg(not(lv2_host))]
+            return Err("this overdaw-plugin-host was built without LV2 support".to_owned());
+        }
+        let (mut loaded, mut node) = LoadedClapPlugin::load_from_path(
+            Path::new(bundle),
+            plugin_id,
+            plugin_name,
+            role,
+            sample_rate,
+            max_frames,
+            state,
+        )
+        .map_err(|err| err.to_string())?;
+        if midi_channel != 0 {
+            node.set_midi_channel(midi_channel);
+        }
+        let latency = node.latency() as u32;
+        let tail = node.tail_frames();
+        let descriptor = clap_descriptor(&mut loaded, &node);
+        Ok((Self::Clap { loaded, node }, latency, tail, descriptor))
+    }
+
+    /// Runs one block. Returns the BLOCK_OUT status flags.
+    #[allow(clippy::too_many_arguments)]
+    fn process(
+        &mut self,
+        in_l: &[f32],
+        in_r: &[f32],
+        sidechain: Option<(&[f32], &[f32])>,
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+        frames: usize,
+        transport: Option<&TransportEvent>,
+        events: &[IsolationEvent],
+    ) -> u8 {
+        match self {
+            Self::Clap { node, .. } => {
+                for event in events {
+                    apply_event(node, event);
+                }
+                node.process_block_sc(in_l, in_r, sidechain, out_l, out_r, frames, transport);
+                let param_output = node.take_plugin_param_output();
+                let process_failed = node.processing_failed();
+                u8::from(param_output) | (u8::from(process_failed) * BLOCK_FLAG_PROCESS_FAILED)
+            }
+            #[cfg(lv2_host)]
+            Self::Lv2(instance) => {
+                let _ = (sidechain, transport);
+                let ok = instance.process(in_l, in_r, out_l, out_r, frames, events);
+                u8::from(!ok) * BLOCK_FLAG_PROCESS_FAILED
+            }
+        }
+    }
+
+    fn save_state(&mut self) -> Option<Vec<u8>> {
+        match self {
+            Self::Clap { loaded, .. } => loaded.save_state().ok(),
+            #[cfg(lv2_host)]
+            Self::Lv2(instance) => instance.save_state(),
+        }
+    }
+
+    fn load_state(&mut self, blob: &[u8]) -> bool {
+        match self {
+            Self::Clap { loaded, .. } => loaded.load_state(blob).is_ok(),
+            #[cfg(lv2_host)]
+            Self::Lv2(instance) => instance.load_state(blob).is_ok(),
+        }
+    }
+}
+
+/// The child's end of the protocol pipe. With LV2 support the protocol
+/// moves to a private copy of fd 1 and fd 1 is pointed at stderr: plug-ins
+/// (and lilv) that print to stdout must not corrupt the byte stream.
+fn protocol_output() -> Box<dyn Write> {
+    #[cfg(lv2_host)]
+    {
+        use std::os::fd::FromRawFd;
+        // SAFETY: plain descriptor calls. `dup` returns a fresh descriptor
+        // this process owns, which the File takes over. `dup2` only
+        // replaces fd 1, whose previous target the duplicate still holds.
+        unsafe {
+            let private = libc::dup(1);
+            if private >= 0 && libc::dup2(2, 1) >= 0 {
+                return Box::new(std::fs::File::from_raw_fd(private));
+            }
+            if private >= 0 {
+                libc::close(private);
+            }
+        }
+    }
+    Box::new(std::io::stdout().lock())
+}
+
 /// Child-process main loop (the `overdaw-plugin-host` binary). Returns
 /// the process exit code.
 pub fn run_child_host() -> i32 {
     let stdin = std::io::stdin();
     let mut input = std::io::BufReader::new(stdin.lock());
-    let stdout = std::io::stdout();
-    let mut output = std::io::BufWriter::new(stdout.lock());
-    let mut loaded: Option<LoadedClapPlugin> = None;
-    let mut node: Option<Box<ClapAudioNode>> = None;
+    let mut output = std::io::BufWriter::new(protocol_output());
+    let mut hosted: Option<Hosted> = None;
     loop {
         let mut tag = [0_u8; 1];
         match input.read_exact(&mut tag) {
@@ -1082,32 +1479,30 @@ pub fn run_child_host() -> i32 {
                         .ok_or_else(|| "bad role byte".to_owned())?;
                     let state = match state_len {
                         Some(u32::MAX) | None => None,
+                        Some(len) if len as usize > MAX_STATE_BYTES => {
+                            return Err("initial state too large".to_owned());
+                        }
                         Some(len) => Some(
                             read_exact_vec(&mut input, len as usize).map_err(|e| e.to_string())?,
                         ),
                     };
-                    let (new_loaded, mut new_node) = LoadedClapPlugin::load_from_path(
-                        Path::new(&bundle),
+                    let (new_hosted, latency, tail, descriptor) = Hosted::load(
+                        &bundle,
                         &plugin_id,
                         &plugin_name,
                         role,
                         sample_rate.unwrap_or(48_000).max(8_000),
-                        max_frames.unwrap_or(4096) as usize,
+                        (max_frames.unwrap_or(4096) as usize).clamp(1, crate::MAX_BLOCK_FRAMES),
+                        midi_channel.unwrap_or(0).min(15),
                         state.as_deref(),
-                    )
-                    .map_err(|err| err.to_string())?;
-                    if let Some(channel) = midi_channel.filter(|c| *c != 0) {
-                        new_node.set_midi_channel(channel);
-                    }
-                    let latency = new_node.latency() as u32;
-                    let tail = new_node.tail_frames();
-                    loaded = Some(new_loaded);
-                    node = Some(new_node);
+                    )?;
+                    hosted = Some(new_hosted);
                     output
                         .write_all(&[MSG_INIT_OK])
                         .map_err(|e| e.to_string())?;
                     write_u32(&mut output, latency).map_err(|e| e.to_string())?;
                     write_u32(&mut output, tail).map_err(|e| e.to_string())?;
+                    write_descriptor(&mut output, &descriptor).map_err(|e| e.to_string())?;
                     output.flush().map_err(|e| e.to_string())
                 })();
                 if let Err(message) = parsed {
@@ -1118,7 +1513,7 @@ pub fn run_child_host() -> i32 {
                 }
             }
             MSG_BLOCK | MSG_BLOCK_NO_SIDECHAIN => {
-                let Some(node) = node.as_mut() else {
+                let Some(hosted) = hosted.as_mut() else {
                     return 1;
                 };
                 let seq = read_u64(&mut input).unwrap_or(0);
@@ -1157,12 +1552,9 @@ pub fn run_child_host() -> i32 {
                         Err(_) => return 0,
                     }
                 }
-                for event in &events {
-                    apply_event(node, event);
-                }
                 let mut out_l = vec![0.0_f32; frames];
                 let mut out_r = vec![0.0_f32; frames];
-                node.process_block_sc(
+                let flags = hosted.process(
                     &in_l,
                     &in_r,
                     sidechain
@@ -1172,11 +1564,8 @@ pub fn run_child_host() -> i32 {
                     &mut out_r,
                     frames,
                     transport.as_ref(),
+                    &events,
                 );
-                let param_output = node.take_plugin_param_output();
-                let process_failed = node.processing_failed();
-                let flags =
-                    u8::from(param_output) | (u8::from(process_failed) * BLOCK_FLAG_PROCESS_FAILED);
                 let send = (|| -> std::io::Result<()> {
                     output.write_all(&[MSG_BLOCK_OUT])?;
                     write_u64(&mut output, seq)?;
@@ -1190,7 +1579,7 @@ pub fn run_child_host() -> i32 {
                 }
             }
             MSG_SAVE_STATE => {
-                let blob = loaded.as_mut().and_then(|loaded| loaded.save_state().ok());
+                let blob = hosted.as_mut().and_then(Hosted::save_state);
                 let failed = output.write_all(&[MSG_STATE]).is_err();
                 if failed {
                     return 0;
@@ -1210,9 +1599,9 @@ pub fn run_child_host() -> i32 {
                     Ok(blob) => blob,
                     Err(_) => return 0,
                 };
-                let ok = loaded
+                let ok = hosted
                     .as_mut()
-                    .is_some_and(|loaded| loaded.load_state(&blob).is_ok());
+                    .is_some_and(|hosted| hosted.load_state(&blob));
                 let _ = output.write_all(&[MSG_STATE]);
                 if ok {
                     let _ = write_u32(&mut output, 0);
@@ -1225,6 +1614,86 @@ pub fn run_child_host() -> i32 {
             _ => return 1,
         }
     }
+}
+
+/// `overdaw-plugin-host --scan-lv2 <bundle>`: writes one record per LV2
+/// plug-in in `bundle` to stdout (see `clap_host::lv2`). Reads metadata
+/// only; no plug-in code runs. Returns the process exit code.
+pub fn run_lv2_scan(bundle: &Path) -> i32 {
+    let mut output = std::io::BufWriter::new(protocol_output());
+    #[cfg(lv2_host)]
+    {
+        let records = crate::lv2_host::scan_bundle(bundle);
+        let written =
+            crate::clap_host::write_lv2_scan(&mut output, &records).and_then(|()| output.flush());
+        i32::from(written.is_err())
+    }
+    #[cfg(not(lv2_host))]
+    {
+        let _ = (bundle, &mut output);
+        eprintln!("overdaw-plugin-host was built without LV2 support");
+        2
+    }
+}
+
+/// Describes the LV2 plug-ins in `bundle` through `overdaw-plugin-host
+/// --scan-lv2`, killing the helper if it takes longer than the scan timeout.
+pub(crate) fn scan_lv2_bundle(
+    bundle: &Path,
+) -> Result<Vec<crate::clap_host::DiscoveredClapPlugin>, String> {
+    let exe = resolve_host_executable().ok_or_else(|| {
+        "overdaw-plugin-host is missing. Build or install it alongside the DAW".to_owned()
+    })?;
+    scan_lv2_bundle_with(&exe, bundle, LV2_SCAN_TIMEOUT)
+}
+
+fn scan_lv2_bundle_with(
+    exe: &Path,
+    bundle: &Path,
+    timeout: Duration,
+) -> Result<Vec<crate::clap_host::DiscoveredClapPlugin>, String> {
+    let mut child = std::process::Command::new(exe)
+        .arg("--scan-lv2")
+        .arg(bundle)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("could not spawn plug-in host {}: {err}", exe.display()))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "plug-in host stdout unavailable".to_owned())?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("lv2-scan".to_owned())
+        .spawn(move || {
+            let mut bytes = Vec::new();
+            let result = stdout.read_to_end(&mut bytes).map(|_| bytes);
+            let _ = tx.send(result);
+        })
+        .map_err(|err| format!("could not start the LV2 scan reader: {err}"))?;
+    let bytes = match rx.recv_timeout(timeout) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("LV2 scan of {} failed: {err}", bundle.display()));
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("LV2 scan of {} timed out", bundle.display()));
+        }
+    };
+    let status = child.wait().map_err(|err| err.to_string())?;
+    if !status.success() {
+        return Err(format!(
+            "LV2 scan of {} failed ({status})",
+            bundle.display()
+        ));
+    }
+    crate::clap_host::parse_lv2_scan(bundle, &mut std::io::Cursor::new(bytes))
+        .map_err(|err| format!("LV2 scan of {} returned bad data: {err}", bundle.display()))
 }
 
 #[cfg(test)]
