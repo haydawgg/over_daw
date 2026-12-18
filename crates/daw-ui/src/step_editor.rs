@@ -2,11 +2,43 @@
 //! MIDI take it produces are committed together through the normal frame undo.
 use super::*;
 use crate::theme::{palette, role};
-use daw_core::steps::{Hit, MAX_CHAIN, PITCHES, Pattern, TICKS};
+use daw_core::steps::{Hit, MAX_CHAIN, MAX_NUDGE, PITCHES, Pattern, TICKS};
 use egui::{Key, Rect, Sense, pos2, vec2};
 
 const BANKS: [(u8, &str); 4] = [(0, "A"), (1, "B"), (2, "C"), (3, "D")];
-const GRID_KEYS: &str = "Arrows move · Enter toggles · Shift+Enter fills every fourth step on this page\nShift+Left/Right jumps four steps · Shift+Up/Down adjusts velocity · Tab leaves the grid";
+const GRID_KEYS: &str = "Arrows move · Enter toggles · Shift+Enter fills every fourth step on this page\nShift+Left/Right jumps four steps · Shift+Up/Down adjusts velocity\nAlt+Left/Right moves the hit early or late (add Shift for one tick) · Tab leaves the grid";
+/// Alt+Left/Right moves a hit this many ticks; Alt+Shift moves it one.
+const NUDGE_KEY_TICKS: i16 = 10;
+
+/// The grid and the velocity lane share these columns: name gutter, step width.
+fn columns(width: f32) -> (f32, f32) {
+    let gutter = (width * 0.17).clamp(78., 126.);
+    (gutter, (width - gutter) / 16.)
+}
+
+/// A shorter velocity lane on a short panel, so the grid keeps its rows.
+fn lane_height(available: f32) -> f32 {
+    if available < 300. { 46. } else { 66. }
+}
+
+/// Lane height to velocity, 1 at the bottom and 127 at the top.
+fn velocity_at(plot: Rect, y: f32) -> u8 {
+    (((plot.bottom() - y) / plot.height() * 126.).round() + 1.).clamp(1., 127.) as u8
+}
+
+/// "12 ticks late · 6.3 ms" for the inspector and screen readers.
+fn describe_nudge(nudge: i16, ms_per_tick: f64) -> String {
+    if nudge == 0 {
+        return "on the grid".to_owned();
+    }
+    let ms = f64::from(nudge.unsigned_abs()) * ms_per_tick;
+    format!(
+        "{} tick{} {} · {ms:.1} ms",
+        nudge.unsigned_abs(),
+        if nudge.abs() == 1 { "" } else { "s" },
+        if nudge < 0 { "early" } else { "late" }
+    )
+}
 
 // A shortened pattern can still contain hidden hits. Never overwrite those.
 fn free_bank(p: &Pattern) -> Option<u8> {
@@ -36,6 +68,8 @@ pub(super) struct StepEditor {
     bank: u8,
     page: u8,
     paint: Option<(bool, u8, u8)>,
+    /// Accent Press in progress: the last step and velocity the stroke set.
+    press: Option<(u8, u8)>,
     reveal_cursor: bool,
     expanded: bool,
     // Compare before re-rendering. A dense 16-slot chain can contain 65,536 notes.
@@ -44,6 +78,11 @@ pub(super) struct StepEditor {
     pops: Vec<PadPop>,
     /// The step the playhead entered last, and when, for the trigger flash.
     beat: Option<(u8, f64)>,
+    /// A pad to start on when this clip opens.
+    cursor_request: Option<((u64, u64), u8, u8)>,
+    /// Where the velocity lane's plot was drawn last frame (test pointers).
+    #[cfg(test)]
+    lane_plot: Option<Rect>,
 }
 
 /// One pad turned on or off by hand, and when.
@@ -166,10 +205,19 @@ impl DawApp {
         }
         let view = &mut self.step_editor;
         if view.clip != Some((tid, cid)) {
+            let (lane, step) = view
+                .cursor_request
+                .filter(|(clip, ..)| *clip == (tid, cid))
+                .map_or((0, 0), |(_, lane, step)| {
+                    (lane, step.min(source.length - 1))
+                });
             *view = StepEditor {
                 clip: Some((tid, cid)),
                 expanded: modal_focus::compact(ui.ctx()),
                 bank: source.chain.first().copied().unwrap_or(source.solo),
+                lane,
+                step,
+                page: step / 16,
                 ..Default::default()
             };
         }
@@ -284,6 +332,7 @@ impl DawApp {
                 ("Enter", "Toggle"),
                 ("Shift + ← →", "Jump 4"),
                 ("Shift + ↑ ↓", "Velocity"),
+                ("Alt + ← →", "Timing"),
             ] {
                 if ui.available_size_before_wrap().x < 150. {
                     break;
@@ -292,12 +341,19 @@ impl DawApp {
                 theme::caption(ui, action);
             }
         });
+        let ms_per_tick =
+            60_000. / (self.project.tempo_map().bpm_at_tick(start_tick) * f64::from(daw_core::PPQ));
         let (convert, loop_clicked) = view.toolbar(ui, p, play, loop_active);
         view.keyboard(ui, p);
-        view.inspector(ui, p, &labels, edits);
+        view.inspector(ui, p, &labels, ms_per_tick, edits);
+        // The velocity lane stays in view under the grid; the grid scrolls.
+        let lane = lane_height(ui.available_height());
+        let room = ui.available_height() - lane - ui.spacing().item_spacing.y;
         egui::ScrollArea::vertical()
             .id_salt(("steps", tid, cid))
+            .max_height(room.max(22. + 28. * 3.))
             .show(ui, |ui| view.grid(ui, p, &labels, play, edits));
+        view.velocity_lane(ui, p, &labels, lane, edits);
         if ui.memory(|m| m.has_focus(view.grid_id())) {
             self.focus.editor = EditorFocus::PianoRoll;
         }
@@ -336,6 +392,15 @@ impl DawApp {
 }
 
 impl StepEditor {
+    /// Puts the cursor on one pad when `clip` next opens (screenshot
+    /// scenarios). Opening still expands the editor on a compact window.
+    pub(super) fn select(&mut self, clip: (u64, u64), lane: u8, step: u8) {
+        *self = StepEditor {
+            cursor_request: Some((clip, lane.min(15), step.min(63))),
+            ..Default::default()
+        };
+    }
+
     pub(super) fn expanded(&self, target: (u64, u64), compact: bool) -> bool {
         if self.clip == Some(target) {
             self.expanded
@@ -518,6 +583,7 @@ impl StepEditor {
         if !ui.is_enabled()
             || !modal_focus::shortcuts_allowed(ui.ctx())
             || self.paint.is_some()
+            || self.press.is_some()
             || ui.input(|i| i.pointer.any_down())
         {
             return;
@@ -553,6 +619,16 @@ impl StepEditor {
                 else {
                     return true;
                 };
+                let alt_only =
+                    modifiers.alt && !modifiers.ctrl && !modifiers.command && !modifiers.mac_cmd;
+                if alt_only && matches!(key, Key::ArrowLeft | Key::ArrowRight) {
+                    if !repeat {
+                        let n = if modifiers.shift { 1 } else { NUDGE_KEY_TICKS };
+                        self.nudge(p, if *key == Key::ArrowLeft { -n } else { n });
+                    }
+                    handled = true;
+                    return false;
+                }
                 if modifiers.any() && !modifiers.shift_only() {
                     return true;
                 }
@@ -598,11 +674,24 @@ impl StepEditor {
         }
     }
 
+    /// Pocket Bench from the keyboard: moves the selected hit early or late.
+    fn nudge(&mut self, p: &mut Pattern, delta: i16) {
+        if let Some(mut h) = p.hit(self.bank, self.lane, self.step) {
+            let range = Pattern::nudge_range(self.step);
+            h.nudge = h
+                .nudge
+                .saturating_add(delta)
+                .clamp(*range.start(), *range.end());
+            p.set(self.bank, self.lane, self.step, Some(h));
+        }
+    }
+
     fn inspector(
         &mut self,
         ui: &mut egui::Ui,
         p: &mut Pattern,
         labels: &[String; 16],
+        ms_per_tick: f64,
         edits: &mut FrameEdits,
     ) {
         ui.horizontal_wrapped(|ui| {
@@ -625,6 +714,7 @@ impl StepEditor {
                 theme::badge(ui, "Rest", palette::TEXT_FAINT);
             }
             let mut h = hit.unwrap_or_default();
+            let mut ruler = None;
             let mut control =
                 |ui: &mut egui::Ui, label: &str, value: &mut u8, range, suffix: &str| {
                     ui.weak(label);
@@ -638,6 +728,14 @@ impl StepEditor {
                     control(ui, "Ratchet", &mut h.repeats, 1..=4, "×");
                     ui.toggle_value(&mut h.accent, "Accent")
                         .on_hover_text("Add 24 velocity");
+                    ui.weak("Timing");
+                    ruler = Some(timing_ruler(
+                        ui,
+                        &mut h.nudge,
+                        Pattern::nudge_range(self.step),
+                        ms_per_tick,
+                    ));
+                    theme::caption(ui, &describe_nudge(h.nudge, ms_per_tick));
                 });
             });
             if hit.is_some() {
@@ -650,6 +748,9 @@ impl StepEditor {
                 0..=75,
                 "%",
             );
+            if let Some(r) = ruler {
+                track_slider_undo(&r, &mut edits.gesture, &mut edits.discrete);
+            }
             let slots = self.fill_steps();
             let vacant = slots.iter().any(|&step| p.hit(self.bank, self.lane, step).is_none());
             let [a, b, c, d] = slots.map(|s| s + 1);
@@ -683,8 +784,7 @@ impl StepEditor {
         edits: &mut FrameEdits,
     ) {
         let width = ui.available_width();
-        let gutter = (width * 0.17).clamp(78., 126.);
-        let dx = (width - gutter) / 16.;
+        let (gutter, dx) = columns(width);
         let dy = 28.;
         let (_, rect) = ui.allocate_space(vec2(width, 22. + dy * 16.));
         let r = ui.interact(rect, self.grid_id(), Sense::click_and_drag());
@@ -754,11 +854,20 @@ impl StepEditor {
                 || "off".to_owned(),
                 |h| {
                     format!(
-                        "on, velocity {}, chance {}%, repeats {}{}",
+                        "on, velocity {}, chance {}%, repeats {}{}{}",
                         h.velocity,
                         h.chance,
                         h.repeats,
-                        if h.accent { ", accent" } else { "" }
+                        if h.accent { ", accent" } else { "" },
+                        if h.nudge == 0 {
+                            String::new()
+                        } else {
+                            format!(
+                                ", {} ticks {}",
+                                h.nudge.unsigned_abs(),
+                                if h.nudge < 0 { "early" } else { "late" }
+                            )
+                        }
                     )
                 },
             );
@@ -969,6 +1078,18 @@ impl StepEditor {
                     if h.accent {
                         painter.circle_filled(face.center(), 2.5, theme::palette::HIGHLIGHT);
                     }
+                    if h.nudge != 0 {
+                        // Off the grid: a line from the pad's centre toward
+                        // where it plays, at most half the pad's width.
+                        let reach = face.width() / 2. - 2.;
+                        let y = face.top() + 3.;
+                        let x = face.center().x + reach * f32::from(h.nudge) / f32::from(MAX_NUDGE);
+                        painter.line_segment(
+                            [pos2(face.center().x, y), pos2(x, y)],
+                            egui::Stroke::new(2., theme::palette::HIGHLIGHT),
+                        );
+                        painter.circle_filled(pos2(x, y), 2., theme::palette::HIGHLIGHT);
+                    }
                 } else if let Some((false, elapsed)) = pop {
                     // An erased pad goes out: its light shrinks toward the center.
                     let k = crate::motion::ease_out_cubic((elapsed / ERASE_SECONDS).min(1.0));
@@ -1024,6 +1145,255 @@ impl StepEditor {
             ui.label(GRID_KEYS);
         });
     }
+
+    /// Accent Press: the selected lane's velocities on this page, in the
+    /// grid's columns. One drag draws a contour across every step it crosses
+    /// (empty steps become hits) and is one undo step.
+    fn velocity_lane(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &mut Pattern,
+        labels: &[String; 16],
+        height: f32,
+        edits: &mut FrameEdits,
+    ) {
+        let width = ui.available_width();
+        let (gutter, dx) = columns(width);
+        let (_, rect) = ui.allocate_space(vec2(width, height));
+        let plot = Rect::from_min_max(
+            pos2(rect.left() + gutter, rect.top() + 3.),
+            pos2(rect.right(), rect.bottom() - 3.),
+        );
+        let r = ui.interact(
+            plot,
+            egui::Id::NULL.with(("velocity lane", self.clip)),
+            Sense::click_and_drag(),
+        );
+        #[cfg(test)]
+        {
+            self.lane_plot = Some(plot);
+        }
+        let first = self.page * 16;
+        if let Some(pos) = r.interact_pointer_pos()
+            && ((r.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down()))
+                || (r.clicked() && self.press.is_none()))
+        {
+            let step = first + ((pos.x - plot.left()) / dx).floor().clamp(0., 15.) as u8;
+            let to = (step, velocity_at(plot, pos.y));
+            let from = self.press.unwrap_or(to);
+            let now = ui.input(|i| i.time);
+            let (bank, lane) = (self.bank, self.lane);
+            for step in p.press_velocity(bank, lane, from, to) {
+                self.pops
+                    .retain(|q| !(q.bank == bank && q.lane == lane && q.step == step));
+                self.pops.push(PadPop {
+                    bank,
+                    lane,
+                    step,
+                    on: true,
+                    at: now,
+                });
+            }
+            if self.press.is_none() {
+                // Keys keep working on the step the stroke ends on.
+                ui.memory_mut(|m| m.request_focus(self.grid_id()));
+            }
+            self.step = step;
+            self.press = Some(to);
+        }
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.press = None;
+        }
+        edits.gesture |= self.press.is_some();
+
+        let lane = self.lane as usize;
+        let tint = [role::ACCENT, role::AUTO_PARAM, role::PLAY, role::SOLO][lane % 4];
+        let painter = ui.painter();
+        let label = Rect::from_min_max(rect.min, pos2(rect.left() + gutter - 3., rect.bottom()));
+        let names = painter.with_clip_rect(label.intersect(ui.clip_rect()));
+        names.text(
+            label.left_top() + vec2(5., 4.),
+            egui::Align2::LEFT_TOP,
+            &labels[lane],
+            egui::FontId::proportional(12.),
+            tint,
+        );
+        names.text(
+            label.left_top() + vec2(5., 20.),
+            egui::Align2::LEFT_TOP,
+            "Velocity",
+            egui::FontId::proportional(11.),
+            palette::TEXT_FAINT,
+        );
+        painter.rect_filled(plot, 4., palette::BG1);
+        let level = |velocity: f32| plot.bottom() - plot.height() * (velocity - 1.) / 126.;
+        painter.line_segment(
+            [
+                pos2(plot.left(), level(64.)),
+                pos2(plot.right(), level(64.)),
+            ],
+            egui::Stroke::new(1., palette::BG3),
+        );
+        for col in 0..16u8 {
+            let step = first + col;
+            let left = plot.left() + col as f32 * dx;
+            let column = Rect::from_min_max(
+                pos2(left + 2., plot.top() + 1.),
+                pos2(left + dx - 2., plot.bottom() - 1.),
+            );
+            if col / 4 % 2 == 1 {
+                painter.rect_filled(column, 2., palette::BG2.gamma_multiply(0.6));
+            }
+            if let Some(h) = p.hit(self.bank, self.lane, step) {
+                let top = level(f32::from(h.velocity)).min(column.bottom() - 2.);
+                let bar = Rect::from_min_max(
+                    pos2(column.left() + 1., top),
+                    pos2(column.right() - 1., column.bottom()),
+                );
+                painter.rect_filled(
+                    bar,
+                    2.,
+                    tint.gamma_multiply(0.3 + 0.5 * f32::from(h.velocity) / 127.),
+                );
+                painter.line_segment(
+                    [bar.left_top(), bar.right_top()],
+                    egui::Stroke::new(2., tint),
+                );
+                if h.accent {
+                    painter.circle_filled(pos2(bar.center().x, top + 5.), 2., palette::HIGHLIGHT);
+                }
+                if dx >= 30. {
+                    let inside = top - plot.top() < 13.;
+                    painter.text(
+                        pos2(bar.center().x, if inside { top + 3. } else { top - 2. }),
+                        if inside {
+                            egui::Align2::CENTER_TOP
+                        } else {
+                            egui::Align2::CENTER_BOTTOM
+                        },
+                        h.velocity.to_string(),
+                        egui::FontId::monospace(10.),
+                        palette::TEXT_MUTED,
+                    );
+                }
+            } else {
+                painter.circle_stroke(
+                    pos2(column.center().x, column.bottom() - 4.),
+                    2.,
+                    egui::Stroke::new(1., palette::TEXT_FAINT.gamma_multiply(0.6)),
+                );
+            }
+            if step == self.step {
+                painter.rect_stroke(
+                    column,
+                    2.,
+                    egui::Stroke::new(1., palette::TEXT_MUTED),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        if let Some(pos) = r.hover_pos().filter(|pos| plot.contains(*pos)) {
+            let y = level(f32::from(velocity_at(plot, pos.y)));
+            painter.line_segment(
+                [pos2(plot.left(), y), pos2(plot.right(), y)],
+                egui::Stroke::new(1., palette::TEXT_FAINT.gamma_multiply(0.5)),
+            );
+            painter.text(
+                pos2(plot.right() - 4., plot.top() + 2.),
+                egui::Align2::RIGHT_TOP,
+                format!("vel {}", velocity_at(plot, pos.y)),
+                egui::FontId::monospace(10.),
+                palette::TEXT,
+            );
+        }
+        r.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Group,
+                true,
+                format!(
+                    "{} velocity, steps {}–{}",
+                    labels[lane],
+                    first + 1,
+                    first + 16
+                ),
+            )
+        });
+        r.on_hover_text(
+            "Drag across the steps to draw their velocities. Steps you cross become hits. One drag is one Undo.",
+        );
+    }
+}
+
+/// Pocket Bench on the selected hit: a ruler half a step wide either side.
+/// Drag to move the hit early or late, double-click to put it back on the grid.
+fn timing_ruler(
+    ui: &mut egui::Ui,
+    nudge: &mut i16,
+    range: std::ops::RangeInclusive<i16>,
+    ms_per_tick: f64,
+) -> egui::Response {
+    let (rect, mut r) = ui.allocate_exact_size(vec2(96., 18.), Sense::click_and_drag());
+    let half = rect.width() / 2. - 5.;
+    let before = *nudge;
+    if r.double_clicked() {
+        *nudge = 0;
+    } else if let Some(pos) = r.interact_pointer_pos()
+        && (r.dragged() || r.is_pointer_button_down_on())
+    {
+        let value = ((pos.x - rect.center().x) / half * f32::from(MAX_NUDGE)).round();
+        *nudge = (value as i16).clamp(*range.start(), *range.end());
+    }
+    if *nudge != before {
+        r.mark_changed();
+    }
+    if ui.is_rect_visible(rect) {
+        let enabled = ui.is_enabled();
+        let painter = ui.painter();
+        painter.rect_filled(rect, 3., palette::BG2);
+        let (cx, cy) = (rect.center().x, rect.center().y);
+        painter.line_segment(
+            [pos2(cx - half, cy), pos2(cx + half, cy)],
+            egui::Stroke::new(1., palette::BG4),
+        );
+        for k in [-1., -0.5, 0.5, 1.] {
+            let x = cx + half * k;
+            painter.line_segment(
+                [pos2(x, cy - 3.), pos2(x, cy + 3.)],
+                egui::Stroke::new(1., palette::BG4),
+            );
+        }
+        painter.line_segment(
+            [pos2(cx, rect.top() + 2.), pos2(cx, rect.bottom() - 2.)],
+            egui::Stroke::new(1., palette::TEXT_FAINT),
+        );
+        let x = cx + half * f32::from(*nudge) / f32::from(MAX_NUDGE);
+        let ink = if !enabled {
+            palette::TEXT_FAINT
+        } else if *nudge < 0 {
+            role::AUTO_PARAM
+        } else {
+            role::ACCENT
+        };
+        painter.line_segment([pos2(cx, cy), pos2(x, cy)], egui::Stroke::new(3., ink));
+        painter.circle_filled(pos2(x, cy), 4., ink);
+        if r.has_focus() || r.hovered() {
+            painter.rect_stroke(
+                rect,
+                3.,
+                egui::Stroke::new(1., palette::TEXT_MUTED),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+    let text = describe_nudge(*nudge, ms_per_tick);
+    r.widget_info(|| {
+        egui::WidgetInfo::slider(
+            ui.is_enabled(),
+            f64::from(*nudge),
+            format!("Timing, {text}"),
+        )
+    });
+    r.on_hover_text("Drag left to play early, right to play late, up to half a step. Double-click returns it to the grid. Alt+Left/Right in the grid.")
 }
 
 #[cfg(test)]
@@ -1170,6 +1540,8 @@ mod tests {
         ctx.enable_accesskit();
         let mut app = DawApp::new();
         app.apply_capture_scenario(crate::capture::Scenario::Steps);
+        // Start on Kick step 1, not on the scenario's screenshot pad.
+        app.step_editor = StepEditor::default();
         let (t, c) = app.pattern_target().unwrap();
         let mut p = Pattern::default();
         p.length = 32;
@@ -1283,6 +1655,223 @@ mod tests {
         draw(&mut app, key(Key::F7, M::NONE));
         draw(&mut app, key(Key::Enter, M::NONE));
         assert_eq!(clip(&app).pattern.as_deref(), Some(&p), "dialog owns keys");
+    }
+
+    #[test]
+    fn accent_press_and_timing_edit_the_real_pattern_one_undo_at_a_time() {
+        use egui::{Event, Modifiers as M};
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        ctx.enable_accesskit();
+        let mut app = DawApp::new();
+        app.apply_capture_scenario(crate::capture::Scenario::Steps);
+        // Start on Kick step 1, not on the scenario's screenshot pad.
+        app.step_editor = StepEditor::default();
+        let (t, c) = app.pattern_target().unwrap();
+        let mut p = Pattern::default();
+        for step in [0, 4] {
+            p.set(0, 0, step, Some(Hit::default()));
+        }
+        assert!(app.project.update_pattern(t, c, p.clone()));
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut draw = |app: &mut DawApp, events| {
+            let raw = egui::RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280., 800.))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, &mut frame));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.unwrap()
+        };
+        let key = |key, modifiers| {
+            [true, false]
+                .map(|pressed| Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                })
+                .to_vec()
+        };
+        let pointer = |pos, pressed: Option<bool>| {
+            let mut events = vec![Event::PointerMoved(pos)];
+            if let Some(pressed) = pressed {
+                events.push(Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: M::NONE,
+                });
+            }
+            events
+        };
+        let clip = |app: &DawApp| app.project.clip(t, c).unwrap().clone();
+        let kick_at = |app: &DawApp, step: u64| {
+            let clip = clip(app);
+            assert!(clip.pattern_in_sync());
+            clip.notes
+                .iter()
+                .find(|n| n.pitch == PITCHES[0] && n.start_tick.abs_diff(step * TICKS) <= TICKS / 2)
+                .map(|n| n.start_tick as i64 - (step * TICKS) as i64)
+        };
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![]);
+        let history = app.undo.history.undo_len();
+
+        // Accent Press: one stroke from quiet to loud across steps 1-8 of Kick.
+        let plot = app.step_editor.lane_plot.expect("velocity lane drawn");
+        assert!(plot.width() > 300. && plot.height() > 30., "{plot:?}");
+        let dx = plot.width() / 16.;
+        let at = |col: f32, level: f32| {
+            pos2(
+                plot.left() + dx * (col + 0.5),
+                plot.bottom() - plot.height() * level,
+            )
+        };
+        draw(&mut app, pointer(at(0., 0.1), None));
+        draw(&mut app, pointer(at(0., 0.1), Some(true)));
+        draw(&mut app, pointer(at(3., 0.5), None));
+        draw(&mut app, pointer(at(7., 0.95), None));
+        assert!(app.undo.gesture_in_progress, "the stroke is one gesture");
+        draw(&mut app, pointer(at(7., 0.95), Some(false)));
+        draw(&mut app, vec![]);
+        let pressed = clip(&app).pattern.unwrap();
+        let ramp: Vec<u8> = (0..8)
+            .map(|s| {
+                pressed
+                    .hit(0, 0, s)
+                    .expect("every crossed step is a hit")
+                    .velocity
+            })
+            .collect();
+        assert!(
+            ramp.windows(2).all(|w| w[0] <= w[1]) && ramp[0] < 30 && ramp[7] > 110,
+            "{ramp:?}"
+        );
+        assert!(pressed.hit(0, 0, 8).is_none());
+        assert_eq!(
+            app.undo.history.undo_len(),
+            history + 1,
+            "one drag, one Undo"
+        );
+        app.perform_undo(0.);
+        assert_eq!(clip(&app).pattern.as_deref(), Some(&p));
+
+        // Pocket Bench from the keyboard on Kick step 5.
+        assert_eq!(app.step_editor.step, 7, "the cursor follows the stroke");
+        draw(&mut app, key(Key::F7, M::NONE));
+        (app.step_editor.lane, app.step_editor.step) = (0, 0);
+        for _ in 0..4 {
+            draw(&mut app, key(Key::ArrowRight, M::NONE));
+        }
+        assert_eq!(app.step_editor.step, 4);
+        let history = app.undo.history.undo_len();
+        draw(&mut app, key(Key::ArrowRight, M::ALT));
+        draw(&mut app, key(Key::ArrowRight, M::ALT | M::SHIFT));
+        assert_eq!(kick_at(&app, 4), Some(11), "late by 10 + 1 ticks");
+        for _ in 0..3 {
+            draw(&mut app, key(Key::ArrowLeft, M::ALT));
+        }
+        assert_eq!(kick_at(&app, 4), Some(-19), "early");
+        for _ in 0..20 {
+            draw(&mut app, key(Key::ArrowLeft, M::ALT));
+        }
+        assert_eq!(
+            kick_at(&app, 4),
+            Some(-i64::from(MAX_NUDGE)),
+            "at most half a step"
+        );
+        assert_eq!(
+            app.undo.history.undo_len(),
+            history + 1 + 1 + 3 + 11,
+            "one Undo per press that moved it"
+        );
+        let tree = draw(&mut app, vec![]);
+        let grid = app.step_editor.grid_id().accesskit_id();
+        let node = &tree.nodes.iter().find(|(id, _)| *id == grid).unwrap().1;
+        assert!(
+            node.label()
+                .unwrap()
+                .contains(&format!("{MAX_NUDGE} ticks early")),
+            "{:?}",
+            node.label()
+        );
+        app.perform_undo(0.);
+        assert_eq!(
+            kick_at(&app, 4),
+            Some(-i64::from(MAX_NUDGE) + 1),
+            "the clamped press undoes"
+        );
+
+        // The inspector's ruler shows the same timing; double-click resets it.
+        let tree = draw(&mut app, vec![]);
+        let (_, ruler) = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label().is_some_and(|l| l.starts_with("Timing, ")))
+            .expect("timing ruler");
+        assert_eq!(ruler.numeric_value(), Some(-f64::from(MAX_NUDGE) + 1.));
+        assert!(ruler.label().unwrap().contains("ticks early"));
+        let b = ruler.bounds().unwrap();
+        // Off-centre: a press there alone would make it late, not reset it.
+        let late = pos2(
+            (b.x0 + (b.x1 - b.x0) * 0.8) as f32,
+            ((b.y0 + b.y1) / 2.) as f32,
+        );
+        draw(&mut app, pointer(late, None));
+        draw(&mut app, pointer(late, Some(true)));
+        draw(&mut app, pointer(late, Some(false)));
+        assert!(kick_at(&app, 4).unwrap() > 40, "a press sets the timing");
+        draw(&mut app, pointer(late, Some(true)));
+        draw(&mut app, pointer(late, Some(false)));
+        draw(&mut app, vec![]);
+        assert_eq!(
+            kick_at(&app, 4),
+            Some(0),
+            "double-click puts it back on the grid"
+        );
+
+        // The first step never plays before the pattern starts.
+        draw(&mut app, key(Key::F7, M::NONE));
+        for _ in 0..4 {
+            draw(&mut app, key(Key::ArrowLeft, M::NONE));
+        }
+        assert_eq!(app.step_editor.step, 0);
+        draw(&mut app, key(Key::ArrowLeft, M::ALT));
+        assert_eq!(clip(&app).pattern.unwrap().hit(0, 0, 0).unwrap().nudge, 0);
+        draw(&mut app, key(Key::ArrowRight, M::ALT));
+        assert_eq!(kick_at(&app, 0), Some(10));
+    }
+
+    #[test]
+    fn at_1080p_150_percent_the_velocity_lane_and_three_grid_rows_stay_in_view() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = DawApp::new();
+        app.apply_capture_scenario(crate::capture::Scenario::Steps);
+        let mut frame = eframe::Frame::_new_kittest();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280. / 1.5, 720. / 1.5));
+        for _ in 0..3 {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| eframe::App::ui(&mut app, ui, &mut frame))
+                .textures_delta
+                .clear();
+        }
+        assert!(
+            app.step_editor.expanded,
+            "a compact window opens the editor expanded"
+        );
+        let lane = app.step_editor.lane_plot.expect("velocity lane drawn");
+        assert!(screen.contains_rect(lane), "{lane:?} inside {screen:?}");
+        assert!(lane.height() >= 38., "{lane:?}");
+        // The grid's three-row minimum sits right above the lane.
+        assert!(lane.top() - (22. + 28. * 3.) > 0., "{lane:?}");
     }
 
     #[test]

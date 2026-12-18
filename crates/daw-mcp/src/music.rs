@@ -495,24 +495,28 @@ pub fn parse_step_grid(
                 chance: 100,
                 repeats: 1,
                 accent: false,
+                nudge: 0,
             }),
             'X' | '!' => Some(Hit {
                 velocity: default_velocity,
                 chance: 100,
                 repeats: 1,
                 accent: true,
+                nudge: 0,
             }),
             'o' | 'g' => Some(Hit {
                 velocity: ghost_velocity,
                 chance: 100,
                 repeats: 1,
                 accent: false,
+                nudge: 0,
             }),
             '2' | '3' | '4' => Some(Hit {
                 velocity: default_velocity,
                 chance: 100,
                 repeats: ch.to_digit(10).unwrap_or(1) as u8,
                 accent: false,
+                nudge: 0,
             }),
             other => {
                 return Err(format!(

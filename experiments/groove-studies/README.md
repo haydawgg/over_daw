@@ -26,6 +26,7 @@ Use the tabs or **1 / 2 / 3**. Choose Hi-hat, press **2**, paint a rising accent
 - **Audition bar / P** snapshots the score, synthesizes one bar with OverDAW Drums, and sends it to the default output through OverDAW’s native preview path. It does not loop, record, scan plug-ins, or start on launch. Without audio output, the editors and MIDI export still work.
 - **Export MIDI / Ctrl/Cmd+E** saves a new Standard MIDI File: tempo, note velocities, microtiming, and General MIDI percussion channel 10. Import it in OverDAW with a drum instrument to bring it into a real project. Existing destination files are never replaced.
 - The scratch score is not saved between launches. **Reset demo** is undoable. Launch without the flag to open the regular DAW. Compare the [original step editor](gallery/original.webp); the lab does not replace it.
+- **In the regular editor since OverDAW 1.0:** Accent Press is the step editor's velocity lane (drag a contour across the selected drum's steps; one drag is one Undo), and Pocket Bench is the selected hit's **Timing** ruler (Alt+←/→ in the grid). Timing is saved with the project. Phase Dial stays here. See [the editor at 1600×900](gallery/in-editor.webp) and [at 1080p with 150% scaling](gallery/in-editor-150.webp).
 
 ## Checks
 
