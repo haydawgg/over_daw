@@ -438,7 +438,12 @@ fn is_unmodified_starter_project(app: &DawApp) -> bool {
     app.doc.path.is_none()
         && !app.edits.is_dirty()
         && app.project.tracks.len() == 1
-        && app.project.tracks[0].name == "Lead Synth"
+        && app.project.tracks[0].clips.is_empty()
+        && app.project.tracks[0].audio_clips.is_empty()
+        && matches!(
+            app.project.tracks[0].name.as_str(),
+            "Track 1" | "Lead Synth"
+        )
 }
 
 fn choice_label(choice: &InstrumentChoice) -> String {
@@ -1020,7 +1025,8 @@ impl DawApp {
 
         let modal = egui::Modal::new(egui::Id::unique("audio_to_midi_import")).show(ctx, |ui| {
             let reviewing = self.audio_to_midi.review.is_some();
-            ui.set_width(if reviewing { (ctx.content_rect().width()-48.).clamp(540.,700.) } else {540.});
+            let modal_w = (ctx.content_rect().width() - 48.).clamp(320., if reviewing { 700. } else { 540. });
+            ui.set_width(modal_w);
             ui.label(
                 crate::theme::heading(if reviewing {
                     "Review & Choose Instruments"
@@ -1429,9 +1435,10 @@ impl DawApp {
                 .is_some_and(|job| job.cancel_requested);
 
             egui::ScrollArea::vertical()
-                .max_height(460.0)
+                .max_height((ctx.content_rect().height() - 220.).clamp(110., 460.))
                 .show(ui, |ui| {
-                    ui.set_width(516.0);
+                    let inner_w = modal_w - 24.;
+                    ui.set_width(inner_w);
                     ui.add_enabled_ui(!running, |ui| {
                         #[cfg(feature = "youtube")]
                         ui.horizontal(|ui| {
@@ -1439,7 +1446,7 @@ impl DawApp {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.audio_to_midi.url)
                                     .hint_text("https://www.youtube.com/watch?v=…")
-                                    .desired_width(360.0),
+                                    .desired_width((inner_w - 156.).max(120.)),
                             );
                         });
                         ui.horizontal(|ui| {
@@ -1497,7 +1504,7 @@ impl DawApp {
                         let percent = self.audio_to_midi.progress_fraction * 100.0;
                         ui.add(
                             egui::ProgressBar::new(self.audio_to_midi.progress_fraction)
-                                .desired_width(516.0)
+                                .desired_width(inner_w)
                                 .text(format!("{} — {percent:.0}%", self.audio_to_midi.stage)),
                         );
                     }
@@ -1585,6 +1592,18 @@ mod tests {
     use super::*;
     #[cfg(not(feature = "onnx"))]
     use std::f32::consts::TAU;
+
+    #[test]
+    fn default_replacement_requires_an_empty_starter() {
+        let mut app = DawApp::new();
+        app.project = crate::empty_project();
+        assert!(is_unmodified_starter_project(&app));
+        let id = app.project.tracks[0].id;
+        app.project
+            .add_audio_clip(id, "Take", "take.wav", 0, 1920)
+            .unwrap();
+        assert!(!is_unmodified_starter_project(&app));
+    }
 
     #[cfg(not(feature = "onnx"))]
     fn write_tone_wav(path: &std::path::Path) {

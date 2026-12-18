@@ -258,6 +258,7 @@ pub struct PianoRollView {
     pending_click_audition: Option<(u64, u8, f64)>,
     drag: PianoDrag,
     /// Shift+drag on the ruler: the loop's anchor as a song tick.
+    pub(crate) timing_locked: bool,
     ruler_loop_anchor: Option<u64>,
     /// Absolute `(x, y)` scroll offsets to apply next frame (pointer-anchored zoom).
     pending_scroll: (Option<f32>, Option<f32>),
@@ -314,6 +315,7 @@ impl Default for PianoRollView {
             handled_vel_press_as_drag: false,
             pending_click_audition: None,
             drag: PianoDrag::None,
+            timing_locked: false,
             ruler_loop_anchor: None,
             pending_scroll: (None, None),
             last_viewport: None,

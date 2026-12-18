@@ -32,6 +32,7 @@ impl TimelineView {
                 ui,
                 &response,
                 tempo_lane::LaneLayout {
+                    locked: frame.section_time_locked,
                     origin_x: ruler_viewport_rect.left() - h_scroll_x,
                     px_per_tick,
                     snap: self.snap,
@@ -44,7 +45,15 @@ impl TimelineView {
         }
         if let Some(response) = meter_response {
             let origin = ruler_viewport_rect.left() - h_scroll_x;
-            let changed = draw_meter_lane(ui, response, origin, px_per_tick, project, meter);
+            let changed = draw_meter_lane(
+                ui,
+                response,
+                origin,
+                px_per_tick,
+                project,
+                meter,
+                frame.section_time_locked,
+            );
             out.meter_changed |= changed;
             out.discrete_edited |= changed;
         }
@@ -564,6 +573,7 @@ fn draw_meter_lane(
     px: f32,
     project: &mut Project,
     meter: &daw_core::SignatureMap,
+    locked: bool,
 ) -> bool {
     let rect = response.rect;
     let painter = ui.painter_at(rect);
@@ -596,6 +606,9 @@ fn draw_meter_lane(
             egui::FontId::monospace(11.0),
             theme::role::ACCENT,
         );
+    }
+    if locked {
+        return false;
     }
     let key = response.id.with("meter_target");
     if response.secondary_clicked()

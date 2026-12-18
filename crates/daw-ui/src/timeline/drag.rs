@@ -223,7 +223,11 @@ impl TimelineView {
                 {
                     let relative = (pointer_tick(pos, rect, px_per_tick) as i64 - grab_offset_ticks)
                         .max(0) as u64;
-                    let tick = meter.snap(relative, self.snap);
+                    let tick = if modifiers.alt {
+                        relative
+                    } else {
+                        meter.snap(relative, self.snap)
+                    };
                     let mut group =
                         if self.selection.len() > 1 && self.selection.contains(&(track_id, clip)) {
                             self.selection.clone()
@@ -426,7 +430,12 @@ impl TimelineView {
                     && let Some((_, rect, _)) = lane_rects.iter().find(|(id, _, _)| *id == track_id)
                     && let Some((old_start, length)) = clip.bounds(project, track_id)
                 {
-                    let tick = meter.snap(pointer_tick(pos, *rect, px_per_tick), self.snap);
+                    let raw = pointer_tick(pos, *rect, px_per_tick);
+                    let tick = if ui.input(|i| i.modifiers.alt) {
+                        raw
+                    } else {
+                        meter.snap(raw, self.snap)
+                    };
                     let end = old_start.saturating_add(length);
                     let min_len = self.snap.ticks(meter.at(old_start)).max(60);
                     let (next_start, next_length) = if start {

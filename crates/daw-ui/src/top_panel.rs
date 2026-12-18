@@ -17,7 +17,13 @@ impl DawApp {
     }
 
     fn command_toggle(&mut self, ui: &mut egui::Ui, id: Id, mut checked: bool, time: f64) {
-        if ui.checkbox(&mut checked, id.menu_label()).changed() {
+        if ui
+            .add_enabled(
+                self.command_enabled(id, ui.ctx()),
+                egui::Checkbox::new(&mut checked, id.menu_label()),
+            )
+            .changed()
+        {
             self.run_command(id, ui.ctx(), time);
         }
     }
@@ -727,6 +733,9 @@ impl DawApp {
                 }
                 if transport_out.capture_clicked {
                     self.capture_retrospective_midi(ui_time);
+                }
+                if transport_out.play_toggled {
+                    self.toggle_play_or_finish_recording(ui_time);
                 }
                 if transport_out.record_toggled {
                     if self.recording.session.is_some() {

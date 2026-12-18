@@ -593,6 +593,9 @@ impl DawApp {
 
     /// Finishes the active recording (keeping the take) as one undoable edit.
     pub(crate) fn finish_recording_as_edit(&mut self, ui_time: f64) -> bool {
+        if self.recording.session.is_none() {
+            return false;
+        }
         let before = self.project.clone();
         self.finish_recording(ui_time, true) && self.commit_recorded_edit(&before, edit::Sync::NONE)
     }
@@ -707,7 +710,7 @@ impl eframe::App for DawApp {
             .as_ref()
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
-            .unwrap_or("Untitled");
+            .unwrap_or(&self.project.name);
         let dirty_suffix = if self.edits.is_dirty() { " *" } else { "" };
         let desired_title = format!("OverDAW — {file_label}{dirty_suffix}");
         if desired_title != self.layout.window_title {
@@ -767,11 +770,6 @@ impl eframe::App for DawApp {
         if self.bottom_tab != BottomTab::Mixer {
             self.last_pane_tab = self.bottom_tab;
         }
-        self.handle_keyboard_input(&ctx, ui_time);
-        self.desk_keys(&ctx);
-        let content_height = ctx.input(|i| i.content_rect().height());
-        self.handle_workspace_hotkeys(&ctx, content_height, ui_time);
-
         // Undo needs the pre-edit project, but cloning it every frame is costly for big
         // sessions. Edits only come from input, so skip the copy on hover-only frames
         // (idle, playback) and while an already-started drag is just moving.
@@ -786,6 +784,11 @@ impl eframe::App for DawApp {
             // edit's Undo can never revert a parameter edit (P1-9).
             self.snapshot_clap_states_into_project();
         }
+        self.handle_keyboard_input(&ctx, ui_time);
+        self.desk_keys(&ctx);
+        let content_height = ctx.input(|i| i.content_rect().height());
+        self.handle_workspace_hotkeys(&ctx, content_height, ui_time);
+
         self.edits
             .begin_frame(may_edit.then(|| self.project.clone()));
 

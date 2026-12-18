@@ -597,7 +597,7 @@ impl DawApp {
                             changed = true;
                         }
                         track_slider_undo(&value, &mut synth_gesture, &mut synth_discrete);
-                        if slider.dragged()
+                        if slider.double_clicked() || slider.dragged_by(egui::PointerButton::Primary)
                             || value.dragged()
                             || ((slider.is_pointer_button_down_on()
                                 || value.is_pointer_button_down_on())
@@ -673,7 +673,7 @@ impl DawApp {
                             changed = true;
                         }
                         track_slider_undo(&value, &mut synth_gesture, &mut synth_discrete);
-                        if slider.dragged()
+                        if slider.double_clicked() || slider.dragged_by(egui::PointerButton::Primary)
                             || value.dragged()
                             || ((slider.is_pointer_button_down_on()
                                 || value.is_pointer_button_down_on())

@@ -994,3 +994,86 @@ fn template_insertion_is_one_undoable_unsaved_edit_from_either_view() {
         assert!(w.app.edits.is_dirty());
     }
 }
+
+#[test]
+fn slider_secondary_drag_and_shift_press_do_not_jump_to_pointer() {
+    for vertical in [false, true] {
+        for (button, modifiers) in [
+            (egui::PointerButton::Secondary, egui::Modifiers::NONE),
+            (egui::PointerButton::Primary, egui::Modifiers::SHIFT),
+            (egui::PointerButton::Primary, egui::Modifiers::NONE),
+        ] {
+            let ctx = egui::Context::default();
+            let mut value = 0.25;
+            let mut frame = |events| {
+                let mut rect = egui::Rect::NOTHING;
+                ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let slider = theme::Slider::new(&mut value, 0.0..=1.0).width(180.);
+                        rect = ui
+                            .add(if vertical { slider.vertical() } else { slider })
+                            .rect;
+                    },
+                )
+                .textures_delta
+                .clear();
+                (rect, value)
+            };
+            let pos = frame(vec![egui::Event::ModifiersChanged(modifiers)])
+                .0
+                .center();
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            let pressed = frame(vec![egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: true,
+                modifiers,
+            }])
+            .1;
+            let moved = frame(vec![egui::Event::PointerMoved(
+                pos + if vertical {
+                    egui::vec2(0., -12.)
+                } else {
+                    egui::vec2(12., 0.)
+                },
+            )])
+            .1;
+            if button == egui::PointerButton::Secondary {
+                assert_eq!((pressed, moved), (0.25, 0.25));
+            } else if modifiers.shift {
+                assert_eq!(pressed, 0.25);
+                assert!((0.25..0.30).contains(&moved) && moved > pressed);
+            } else {
+                assert!((pressed - 0.5).abs() < 0.01 && moved > pressed);
+            }
+        }
+    }
+}
+
+#[test]
+fn play_button_rechecks_the_playback_budget_after_repair() {
+    let mut window = Window::new(1280., 800.);
+    let _engine = crate::edit::tests::attach_engine(&mut window.app);
+    window.app.playback_over_budget = Some("previously over budget".into());
+    window.click_at(window.find("Play").center());
+    assert!(window.app.playback_over_budget.is_none());
+    assert!(
+        window
+            .app
+            .transport
+            .playing_target(&window.app.project.transport)
+    );
+}
+
+#[test]
+fn transcription_setup_footer_fits_a_compact_window() {
+    let mut window = Window::new(960., 540.);
+    window.app.audio_to_midi.open = true;
+    window.settle();
+    let analyze = window.find("Analyze");
+    assert!(window.screen.contains_rect(analyze), "{analyze:?}");
+}

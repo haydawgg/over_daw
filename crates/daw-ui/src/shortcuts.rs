@@ -184,17 +184,29 @@ fn decode(value: &str) -> Result<Shortcut, String> {
 
 impl Editor {
     pub fn new(mut preferences: Preferences) -> Self {
-        // An older preset can already assign Cmd/Ctrl+G. Don't let a new
-        // default invalidate the entire keymap (or steal that assignment).
+        // When a release adds a default, preserve existing user assignments.
+        // Explicit conflicts still go through normal keymap validation.
         for bindings in
             std::iter::once(&mut preferences.current).chain(preferences.presets.values_mut())
         {
-            if !bindings.contains_key(Id::GoToBar.code())
-                && bindings.values().flatten().any(|key| {
-                    decode(key).is_ok_and(|chord| Id::GoToBar.spec().keys.contains(&chord))
+            let assigned: Vec<_> = Id::ALL
+                .iter()
+                .copied()
+                .filter(|&id| !fixed(id))
+                .filter_map(|id| {
+                    bindings
+                        .get(id.code())?
+                        .as_deref()
+                        .and_then(|key| decode(key).ok())
                 })
-            {
-                bindings.insert(Id::GoToBar.code().into(), None);
+                .collect();
+            for &id in Id::ALL {
+                if !fixed(id)
+                    && !bindings.contains_key(id.code())
+                    && assigned.iter().any(|key| id.spec().keys.contains(key))
+                {
+                    bindings.insert(id.code().into(), None);
+                }
             }
         }
         let map = Keymap::parse(&preferences.current);
@@ -698,6 +710,20 @@ mod tests {
         assert!(editor.change(Id::GoToBar, Change::Reset).is_err());
     }
 
+    #[test]
+    fn custom_binding_wins_over_a_new_default_outside_go_to_bar() {
+        let mut prefs = Preferences::default();
+        prefs
+            .current
+            .insert(Id::Capture.code().into(), Some("Backspace".into()));
+        let editor = Editor::new(prefs);
+        assert!(
+            editor
+                .map
+                .matches(Id::Capture, Key::Backspace, Modifiers::NONE)
+        );
+        assert!(editor.map.keys(Id::Delete).is_empty());
+    }
     #[test]
     fn conflicts_are_atomic_and_include_secondary_bindings() {
         let mut editor = Editor::default();

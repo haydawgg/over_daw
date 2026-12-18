@@ -259,7 +259,7 @@ impl DawApp {
         if source.chain.is_empty() {
             view.bank = source.solo;
         }
-        let tick = self.transport.playhead_tick;
+        let tick = self.transport.display_tick();
         let play = (self.project.transport.playing
             && tick >= clip.start_tick
             && tick < clip.start_tick.saturating_add(clip.length_ticks))

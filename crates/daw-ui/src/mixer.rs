@@ -225,11 +225,7 @@ fn track_continuous_undo(
     gesture_active: &mut bool,
     discrete_edited: &mut bool,
 ) {
-    if resp.drag_started() || resp.dragged() || resp.dragged_by(egui::PointerButton::Primary) {
-        *gesture_active = true;
-    } else if resp.double_clicked() || resp.changed() {
-        *discrete_edited = true;
-    }
+    crate::track_slider_undo(resp, gesture_active, discrete_edited);
 }
 
 impl MixerView {
@@ -964,6 +960,7 @@ impl MixerView {
                                                                     pre_fader,
                                                                     (strip_w - 6.0).max(60.0),
                                                                     live_send,
+                                                                    self.midi_learn_mode,
                                                                 );
                                                             let resp = resp.on_hover_text(format!(
                                                                 "Send to “{return_name}”. Double-click to reset."
@@ -983,22 +980,28 @@ impl MixerView {
                                                                     out.learn_target = Some(target);
                                                                 }
                                                             }
-                                                            if resp.changed()
-                                                                || resp.dragged()
-                                                                || resp.double_clicked()
-                                                                || pre_toggled
-                                                            {
+                                                            resp.context_menu(|ui| {
+                                                                if ui.button("Automate Send (Show Lane)").clicked() {
+                                                                    out.open_auto_lane = Some((track.id, crate::timeline::AutoParam::Send { return_id: *return_id }));
+                                                                    ui.close();
+                                                                }
+                                                                if ui.button("MIDI Learn").clicked() {
+                                                                    out.learn_target = Some(daw_core::MidiLearnTarget::TrackSend { track_id: track.id, return_id: *return_id });
+                                                                    ui.close();
+                                                                }
+                                                            });
+                                                            if resp.changed() || pre_toggled {
                                                                 track.set_send(*return_id, level);
                                                                 sends_changed = true;
                                                             }
-                                                            if resp.double_clicked() || pre_toggled {
+                                                            if pre_toggled {
                                                                 out.discrete_edited = true;
                                                             }
-                                                            if resp.dragged()
+                                                            if !self.midi_learn_mode && (resp.changed()
                                                                 || (resp.is_pointer_button_down_on()
                                                                     && ui.input(|i| {
                                                                         i.pointer.primary_down()
-                                                                    }))
+                                                                    })))
                                                             {
                                                                 out.auto_write = Some((
                                                                     track.id,
@@ -1139,7 +1142,7 @@ impl MixerView {
                                                     );
                                                     // Touch/Latch: a held pan writes even
                                                     // when the value stops changing.
-                                                    let pan_held = pan_resp.dragged()
+                                                    let pan_held = pan_resp.double_clicked() || pan_resp.dragged_by(egui::PointerButton::Primary)
                                                         || pan_value.dragged()
                                                         || ((pan_resp.is_pointer_button_down_on()
                                                             || pan_value
@@ -1342,7 +1345,7 @@ impl MixerView {
                                                     );
                                                     // Touch/Latch held writes (the dB box
                                                     // below does the same for its own drags).
-                                                    let vol_held = vol_resp.dragged()
+                                                    let vol_held = vol_resp.double_clicked() || vol_resp.dragged_by(egui::PointerButton::Primary)
                                                         || (vol_resp.is_pointer_button_down_on()
                                                             && ui.input(|i| {
                                                                 i.pointer.primary_down()
@@ -2232,7 +2235,7 @@ impl MixerView {
                                         &mut out.gesture_active,
                                         &mut out.discrete_edited,
                                     );
-                                    let master_held = mv_resp.dragged()
+                                    let master_held = mv_resp.double_clicked() || mv_resp.dragged_by(egui::PointerButton::Primary)
                                         || (mv_resp.is_pointer_button_down_on()
                                             && ui.input(|i| i.pointer.primary_down()));
                                     if master_held {
@@ -2760,6 +2763,7 @@ fn compact_send_row(
     pre_fader: Option<&mut bool>,
     width: f32,
     live_level: Option<f32>,
+    learning: bool,
 ) -> (egui::Response, bool) {
     let mut pre_toggled = false;
     let bar_w = if pre_fader.is_some() {
@@ -2770,14 +2774,19 @@ fn compact_send_row(
     let resp = ui
         .horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
-            let (rect, resp) =
+            let before = *level;
+            let (rect, mut resp) =
                 ui.allocate_exact_size(egui::vec2(bar_w, 18.0), egui::Sense::click_and_drag());
-            if resp.double_clicked() {
+            if !learning && resp.double_clicked() {
                 *level = 0.0;
-            } else if resp.dragged()
+            } else if !learning
+                && (resp.clicked() || resp.dragged_by(egui::PointerButton::Primary))
                 && let Some(pos) = resp.interact_pointer_pos()
             {
                 *level = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+            }
+            if before != *level {
+                resp.mark_changed();
             }
             let painter = ui.painter_at(rect);
             painter.rect_filled(rect, 3.0, palette::BG0);

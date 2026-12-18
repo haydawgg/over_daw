@@ -848,6 +848,9 @@ impl DawApp {
             }
         }
         self.layout.show_audio_settings = open && !close;
+        if !self.layout.show_audio_settings || !ctx.input(|i| i.pointer.primary_down()) {
+            self.end_param_gesture(crate::edit::ParamGestureKey::MidiMappingRange);
+        }
         if self.layout.show_audio_settings {
             self.audio.draft = Some(d);
         } else {
@@ -1241,29 +1244,28 @@ impl DawApp {
                         ));
                         let mut min = mapping.min;
                         let mut max = mapping.max;
-                        let range_changed = ui
-                            .add(
-                                egui::DragValue::new(&mut min)
-                                    .range(0.0..=1.0)
-                                    .speed(0.01)
-                                    .prefix("Min "),
-                            )
-                            .changed()
-                            || ui
-                                .add(
-                                    egui::DragValue::new(&mut max)
-                                        .range(0.0..=1.0)
-                                        .speed(0.01)
-                                        .prefix("Max "),
-                                )
-                                .changed();
-                        if range_changed {
-                            let before = self.project.clone();
+                        let min_resp = ui.add(
+                            egui::DragValue::new(&mut min)
+                                .range(0.0..=1.0)
+                                .update_while_editing(false)
+                                .speed(0.01)
+                                .prefix("Min "),
+                        );
+                        let max_resp = ui.add(
+                            egui::DragValue::new(&mut max)
+                                .range(0.0..=1.0)
+                                .update_while_editing(false)
+                                .speed(0.01)
+                                .prefix("Max "),
+                        );
+                        if min_resp.changed() || max_resp.changed() {
+                            self.begin_param_gesture(
+                                crate::edit::ParamGestureKey::MidiMappingRange,
+                            );
                             if let Some(stored) = self.project.midi_mappings.get_mut(index) {
                                 stored.min = min.min(max);
                                 stored.max = max.max(min);
                             }
-                            self.commit_edit(&before, crate::edit::Sync::NONE);
                         }
                         let mut invert = mapping.invert;
                         if ui.checkbox(&mut invert, "Invert").changed() {

@@ -95,12 +95,14 @@ pub(crate) enum Window {
     Shortcuts,
     Guide,
     Export,
+    CoProducer,
     MissingMedia,
 }
 
 impl Window {
     pub(crate) fn id(self) -> egui::Id {
         match self {
+            Self::CoProducer => egui::Id::unique("Co-Producer MCP"),
             Self::Inspector => egui::Id::unique("Track Inspector"),
             Self::Tempo => egui::Id::unique("arrangement_tempo_change"),
             Self::Reliability => egui::Id::unique("Session reliability"),
@@ -130,7 +132,7 @@ pub(crate) enum Modal {
 /// but still allows transport shortcuts while auditioning a sound.
 struct ModalStack {
     foreground: Option<Modal>,
-    windows: [(Window, bool); 9],
+    windows: [(Window, bool); 10],
 }
 
 impl ModalStack {
@@ -169,6 +171,7 @@ impl ModalStack {
                 (Window::Plugin, app.clap.editor_slot.is_some()),
                 (Window::Shortcuts, app.layout.show_shortcuts),
                 (Window::Guide, app.layout.show_guide),
+                (Window::CoProducer, app.coproducer.panel_open),
                 (Window::Export, app.files.export.open),
                 (Window::MissingMedia, app.files.show_missing_media),
             ],
@@ -182,7 +185,9 @@ impl ModalStack {
                 .iter()
                 // The inspector is a modeless panel at every zoom. Keep
                 // it in the stack for Escape, not as a transport lock.
-                .any(|&(w, open)| open && !matches!(w, Window::Plugin | Window::Inspector))
+                .any(|&(w, open)| {
+                    open && !matches!(w, Window::Plugin | Window::Inspector | Window::CoProducer)
+                })
     }
 
     fn top_window(&self, ctx: &Context) -> Option<Window> {
@@ -331,12 +336,20 @@ impl DawApp {
             Some(Window::Reliability) => self.reliability.open = false,
             Some(Window::Settings) => self.layout.show_audio_settings = false,
             Some(Window::Shortcuts) => self.layout.show_shortcuts = false,
+            Some(Window::CoProducer) => self.coproducer.panel_open = false,
             Some(Window::Guide) => self.layout.show_guide = false,
             Some(Window::Tempo) => self.timeline.tempo_lane.cancel_editor(),
             Some(Window::Plugin) => self.clap.editor_slot = None,
             Some(Window::Inspector) => self.layout.show_compact_inspector = false,
             // These windows have explicit close controls only.
             Some(Window::Export | Window::MissingMedia) => return None,
+            None if self.samples.open
+                && self.samples.has_focus
+                && (self.samples.previewing.is_some()
+                    || self.samples.preview_pending.is_some()) =>
+            {
+                self.stop_sample_preview()
+            }
             None if self.timeline.cancel_punch_drag() => {}
             None if self.timeline.clear_range_selection() => {}
             None if self.midi_learn.mode => return Some(Escape::ExitLearn),
@@ -642,6 +655,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn coproducer_owns_escape_before_midi_learn() {
+        let ctx = context();
+        let mut app = DawApp::new();
+        app.coproducer.panel_open = true;
+        app.midi_learn.mode = true;
+        run(&mut app, &ctx, stroke(Key::Escape, Modifiers::NONE));
+        assert!(!app.coproducer.panel_open);
+        assert!(app.midi_learn.mode);
+    }
+    #[test]
+    fn clip_commands_route_to_arrangement_from_the_note_editor() {
+        let ctx = context();
+        let mut app = DawApp::new();
+        app.project = daw_core::Project::demo_4bar();
+        let track = &app.project.tracks[0];
+        app.selected_track_id = Some(track.id);
+        app.selected_clip = Some(crate::SelectedClip::Midi(track.clips[0].id));
+        app.focus.editor = EditorFocus::PianoRoll;
+        pass(&ctx, input(vec![]), |ui| {
+            app.run_command(CommandId::MuteClip, ui.ctx(), 0.);
+            assert_eq!(
+                app.palette.edit,
+                Some((EditorFocus::Timeline, CommandId::MuteClip))
+            );
+        });
+    }
     #[test]
     fn front_window_owns_escape_even_when_it_was_drawn_first() {
         let mut app = DawApp::new();

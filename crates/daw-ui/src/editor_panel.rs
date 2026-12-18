@@ -652,6 +652,8 @@ impl DawApp {
                                 self.slice_clip_to_sampler(tid, ac_id, ui_time);
                             }
                             if editor_out.delete_clip && self.project.delete_audio_clip(tid, ac_id) {
+                                self.timeline.selection.clear();
+                                self.strip_silence = None;
                                 self.selected_clip = first_selected_clip(&self.project, Some(tid));
                                 audio_clips_dirty = true;
                                 edits.discrete = true;
@@ -771,6 +773,7 @@ impl DawApp {
                             if timeline_dirty { self.edits.queue_sync(edit::Sync::SEQUENCE); }
                             if audio_clips_dirty { self.edits.queue_sync(edit::Sync::AUDIO); }
                         } else {
+                            self.piano_roll.timing_locked = self.recording.timing_locked();
                             self.piano_roll.pitch_flash = self.meters.pitch_flash;
                             let p_out = self.piano_roll.ui(
                                 ui,
@@ -971,6 +974,11 @@ impl DawApp {
                     // Right-click Automate / MIDI Learn / Master devices
                     // (UX Batch 1.1 + 3.4).
                     if let Some((track_id, param)) = m_out.open_auto_lane {
+                        if track_id != daw_core::MASTER_BUS_ID && self.selected_track_id != Some(track_id) {
+                            self.selected_track_id = Some(track_id);
+                            self.selected_clip = first_selected_clip(&self.project, Some(track_id));
+                        }
+                        self.reveal_timeline();
                         if track_id == daw_core::MASTER_BUS_ID {
                             self.timeline.show_master_automation = true;
                             if !self.timeline.master_auto_lanes.contains(&param) {

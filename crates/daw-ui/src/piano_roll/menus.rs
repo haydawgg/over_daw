@@ -184,10 +184,8 @@ impl PianoRollView {
                         .labelled_by(velocity.id),
                 );
                 for response in responses {
-                    out.gesture_active |=
-                        response.dragged() || response.is_pointer_button_down_on();
+                    crate::track_slider_undo(&response, &mut out.gesture_active, &mut out.discrete_edited);
                     if response.changed() {
-                        out.discrete_edited = true;
                         edit = Some(value);
                     }
                 }
@@ -200,6 +198,10 @@ impl PianoRollView {
                 .clicked();
         });
         if let Some(value) = edit {
+            let original = project
+                .clip(track_id, clip_id)
+                .and_then(|c| c.notes.iter().find(|n| n.id == value.id))
+                .copied();
             *editor_focus = EditorFocus::PianoRoll;
             self.selected_notes.clear();
             self.selected_notes.push(value.id);
@@ -223,6 +225,13 @@ impl PianoRollView {
             );
             out.sequence_dirty |=
                 project.set_note_velocity(track_id, clip_id, value.id, value.velocity);
+            if let Some(old) = original
+                && let Some(clip) = project.clip_mut(track_id, clip_id)
+                && let Some(new) = clip.notes.iter().find(|n| n.id == value.id).copied()
+                && old != new
+            {
+                move_poly_pressure(clip, &[(old, new)]);
+            }
         }
         if let Some(id) = remove {
             focus_piano_roll(ui, editor_focus);
@@ -230,11 +239,16 @@ impl PianoRollView {
             self.selected_notes.clear();
             out.discrete_edited = true;
         }
+        let pitch = if self.pitch_view_mode == PitchViewMode::DrumKit {
+            36
+        } else {
+            self.locked_pitch(60)
+        };
         if add
             && let Some(id) = project.add_note_with_channel(
                 track_id,
                 clip_id,
-                60,
+                pitch,
                 100,
                 0,
                 self.last_duration_ticks.min(length),
@@ -244,8 +258,12 @@ impl PianoRollView {
             focus_piano_roll(ui, editor_focus);
             self.selected_notes.clear();
             self.selected_notes.push(id);
-            self.pending_center_scroll =
-                Some(pitch_to_y(0.0, 60, self.row_height, &self.visible_pitches));
+            self.pending_center_scroll = Some(pitch_to_y(
+                0.0,
+                pitch,
+                self.row_height,
+                &self.visible_pitches,
+            ));
             out.sequence_dirty = true;
             out.discrete_edited = true;
         }
