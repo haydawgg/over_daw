@@ -1,0 +1,354 @@
+//! An optional pattern-first shell on top of the *same* document and engine.
+//! There is no alternate song format, shadow pattern store, or second transport.
+mod bank;
+mod playlist;
+mod rack;
+#[cfg(test)]
+mod tests;
+
+use super::*;
+use egui::{Color32, RichText, Ui};
+const INK: Color32 = Color32::from_rgb(17, 27, 30);
+const SLATE: Color32 = Color32::from_rgb(34, 49, 51);
+const EDGE: Color32 = Color32::from_rgb(69, 91, 89);
+const PAPER: Color32 = Color32::from_rgb(237, 238, 217);
+const SOFT: Color32 = Color32::from_rgb(171, 191, 183);
+const MINT: Color32 = Color32::from_rgb(129, 224, 183);
+const BRASS: Color32 = Color32::from_rgb(244, 191, 115);
+const CORAL: Color32 = Color32::from_rgb(240, 158, 141);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Board {
+    Rack,
+    Playlist,
+}
+
+#[derive(Default)]
+pub(super) struct Desk {
+    pub(super) open: bool,
+    pub(super) board: Option<Board>,
+    previous: Option<(BottomTab, EditorFocus)>,
+    // No clip or track references survive replacement of the project.
+    target_bar: Option<u64>,
+    first_bar: u64,
+    page: u8,
+    chain_slot: u8,
+    show_channels: bool,
+}
+impl Desk {
+    pub(super) fn reset_document(&mut self) {
+        self.target_bar = None;
+        self.first_bar = 0;
+        self.page = 0;
+        self.chain_slot = 0;
+    }
+}
+fn caption(ui: &mut Ui, text: impl Into<String>) {
+    ui.label(RichText::new(text).monospace().size(11.).color(SOFT));
+}
+fn heading(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).size(21.).strong().color(PAPER));
+}
+fn chip(ui: &mut Ui, label: &str, selected: bool, hint: &str) -> egui::Response {
+    let text = RichText::new(label)
+        .strong()
+        .color(if selected { INK } else { PAPER });
+    ui.add(
+        egui::Button::new(text)
+            .selected(selected)
+            .fill(if selected { MINT } else { SLATE })
+            .min_size(egui::vec2(0., 26.))
+            .corner_radius(4),
+    )
+    .on_hover_text(hint)
+}
+fn region() -> egui::Frame {
+    egui::Frame::new()
+        .fill(INK)
+        .corner_radius(7)
+        .inner_margin(9)
+}
+
+impl DawApp {
+    pub(super) fn on_desk_board(&self) -> bool {
+        self.desk.open
+            && self.desk.board.is_some()
+            && self.bottom_tab == BottomTab::PianoRoll
+            && !self.recording.timing_locked()
+    }
+    pub(super) fn set_desk_open(&mut self, open: bool) {
+        if open == self.desk.open {
+            return;
+        }
+        self.desk.open = open;
+        if open {
+            self.desk.previous = Some((self.bottom_tab, self.focus.editor));
+            self.desk_show_board(Board::Rack);
+        } else if let Some((tab, focus)) = self.desk.previous.take() {
+            self.bottom_tab = tab;
+            self.focus.editor = focus;
+        }
+    }
+    pub(super) fn desk_show_board(&mut self, board: Board) {
+        if let Some((track_id, pitch)) = self.piano_roll.cancel_active_drag() {
+            self.send_command(Command::NoteOff { track_id, pitch });
+        }
+        self.bottom_tab = BottomTab::PianoRoll;
+        self.focus.editor = EditorFocus::Timeline;
+        self.desk.board = Some(board);
+    }
+    pub(super) fn desk_native(&mut self, tab: BottomTab) {
+        self.desk.board = None;
+        self.bottom_tab = tab;
+        self.focus.editor = match tab {
+            BottomTab::Mixer => EditorFocus::Mixer,
+            BottomTab::Devices => EditorFocus::Devices,
+            BottomTab::PianoRoll => EditorFocus::PianoRoll,
+        };
+    }
+    pub(super) fn route_desk_command(&mut self, id: CommandId) {
+        use CommandId::*;
+        match id {
+            Arrangement => self.desk_show_board(Board::Playlist),
+            OpenPiano | ShowDevices | ToggleDevices | Mixer | Inspector | WorkspaceArrange
+            | WorkspaceFocus | WorkspaceEdit | WorkspaceMix | CreateClip => {
+                self.desk.board = None;
+            }
+            NewPattern | DrumTrack => self.desk_show_board(Board::Rack),
+            _ => {}
+        }
+    }
+    // The transport is shared. Listening here plays the song at the selected clip;
+    // it never secretly solos a channel or substitutes an unsaved audio graph.
+    pub(super) fn desk_listen(&mut self, ctx: &egui::Context, time: f64) {
+        if self.desk_edit_lock().is_some() || self.playback_blocked_over_budget() {
+            return;
+        }
+        let Some((start, _)) = self
+            .selected_track_id
+            .zip(self.selected_clip)
+            .and_then(|(tid, c)| c.bounds(&self.project, tid))
+        else {
+            return;
+        };
+        self.transport.issue_seek_tick(
+            start,
+            &mut self.project.transport,
+            self.audio.engine.as_mut().map(|ch| &mut ch.cmd_tx),
+        );
+        if !self.project.transport.playing {
+            self.run_command(CommandId::Play, ctx, time);
+        }
+    }
+
+    // Stock command bindings (including user overrides) always win.
+    pub(super) fn desk_keys(&mut self, ctx: &egui::Context) {
+        if !self.desk.open || !modal_focus::shortcuts_allowed(ctx) {
+            return;
+        }
+        let map = shortcuts::Keymap::get(ctx);
+        for (index, key) in [
+            egui::Key::Num1,
+            egui::Key::Num2,
+            egui::Key::Num3,
+            egui::Key::Num4,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let modifiers = egui::Modifiers::ALT;
+            if ctx.input(|i| i.modifiers == modifiers && i.key_pressed(key))
+                && !CommandId::ALL
+                    .iter()
+                    .any(|&id| map.matches(id, key, modifiers))
+                && ctx.input_mut(|i| i.consume_key(modifiers, key))
+            {
+                match index {
+                    0 => self.desk_show_board(Board::Rack),
+                    1 => self.desk_show_board(Board::Playlist),
+                    2 => self.desk_native(BottomTab::PianoRoll),
+                    _ => self.desk_native(BottomTab::Mixer),
+                }
+                break;
+            }
+        }
+    }
+    pub(super) fn desk_menubar(&mut self, ui: &mut Ui, time: f64) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("Classic view")
+                .on_hover_text("Return to the standard workspace; your song stays open")
+                .clicked()
+            {
+                self.set_desk_open(false);
+            }
+            if ui.available_width() > 125. && ui.small_button("Commands…").clicked() {
+                self.run_command(CommandId::FindCommand, ui.ctx(), time);
+            }
+        });
+    }
+    pub(super) fn desk_nav(&mut self, ui: &mut Ui) {
+        egui::Frame::new()
+            .fill(INK)
+            .inner_margin(7)
+            .corner_radius(6)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.;
+                    ui.label(
+                        RichText::new("OD / PATTERN DESK")
+                            .monospace()
+                            .strong()
+                            .color(BRASS),
+                    );
+                    ui.add_space(4.);
+                    if chip(
+                        ui,
+                        "Rack",
+                        self.on_desk_board() && self.desk.board == Some(Board::Rack),
+                        "Build a beat in the channel rack (Alt+1)",
+                    )
+                    .clicked()
+                    {
+                        self.desk_show_board(Board::Rack);
+                    }
+                    if chip(
+                        ui,
+                        "Playlist",
+                        self.on_desk_board() && self.desk.board == Some(Board::Playlist),
+                        "Lay independent phrases out by bar (Alt+2)",
+                    )
+                    .clicked()
+                    {
+                        self.desk_show_board(Board::Playlist);
+                    }
+                    if chip(
+                        ui,
+                        "Clip editor",
+                        !self.on_desk_board() && self.bottom_tab == BottomTab::PianoRoll,
+                        "Open the selected clip's native piano roll, step editor, or audio editor (Alt+3)",
+                    )
+                    .clicked()
+                    {
+                        self.desk_native(BottomTab::PianoRoll);
+                    }
+                    if chip(
+                        ui,
+                        "Mixer",
+                        self.bottom_tab == BottomTab::Mixer,
+                        "Open the live mixer and routing (Alt+4)",
+                    )
+                    .clicked()
+                    {
+                        self.desk_native(BottomTab::Mixer);
+                    }
+                    if chip(
+                        ui,
+                        "Sounds",
+                        self.samples.open,
+                        "Show or hide the instrument and sample browser",
+                    )
+                    .clicked()
+                    {
+                        self.run_command(CommandId::SampleBrowser, ui.ctx(), self.last_ui_time);
+                    }
+                    if ui.available_width() > 185. {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(&self.project.name).color(SOFT))
+                                    .truncate(),
+                            );
+                        });
+                    }
+                });
+            });
+        ui.add_space(5.);
+    }
+    pub(super) fn draw_pattern_board(&mut self, ui: &mut Ui, time: f64) {
+        let w = ui.available_width();
+        if w >= 800. && ui.available_height() > 250. {
+            let height = ui.available_height();
+            ui.horizontal_top(|ui| {
+                let bank_w = (w * 0.23).clamp(190., 245.);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(bank_w, height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(bank_w);
+                        self.desk_bank(ui, time);
+                    },
+                );
+                let content_w = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(content_w, height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(content_w);
+                        self.desk_page(ui, time);
+                    },
+                );
+            });
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("desk_compact")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let title = self
+                        .selected_track_id
+                        .and_then(|id| self.project.track(id))
+                        .map_or("Choose a channel", |t| t.name.as_str());
+                    if chip(
+                        ui,
+                        &format!("Channels  /  {title}"),
+                        self.desk.show_channels,
+                        "Expand or collapse the project channels and clips",
+                    )
+                    .clicked()
+                    {
+                        self.desk.show_channels = !self.desk.show_channels;
+                    }
+                    if self.desk.show_channels {
+                        self.desk_bank(ui, time);
+                    }
+                    ui.add_space(4.);
+                    self.desk_page(ui, time);
+                });
+        }
+    }
+    fn desk_page(&mut self, ui: &mut Ui, time: f64) {
+        match self.desk.board {
+            Some(Board::Rack) => self.desk_rack(ui, time),
+            Some(Board::Playlist) => self.desk_playlist(ui, time),
+            None => {}
+        }
+    }
+    fn desk_select(&mut self, tid: u64, selected: Option<SelectedClip>) {
+        let Some(track) = self.project.track(tid) else {
+            return;
+        };
+        let selected = selected.filter(|clip| clip.bounds(&self.project, tid).is_some());
+        if selected.is_none() && !track.accepts_clips() {
+            return;
+        }
+        self.timeline.clear_range_selection();
+        self.timeline.selection.clear();
+        if let Some(clip) = selected {
+            self.timeline.selection.push((tid, clip));
+        }
+        self.selected_track_id = Some(tid);
+        self.selected_clip = selected;
+        self.desk.target_bar = None;
+        self.desk.page = 0;
+        self.desk.chain_slot = 0;
+    }
+    fn desk_edit_lock(&self) -> Option<&'static str> {
+        if self.recording.timing_locked() {
+            Some("Finish recording and let the take finalize first.")
+        } else if self.undo.gesture_in_progress {
+            Some("Finish the current drag first.")
+        } else {
+            None
+        }
+    }
+}

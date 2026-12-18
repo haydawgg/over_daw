@@ -148,6 +148,10 @@ impl DawApp {
                         self.command_toggle(ui, Id::Tips, !self.layout.tips_dismissed, ui_time);
                         self.command_toggle(ui, Id::ReduceMotion, self.layout.reduce_motion, ui_time);
                         ui.separator();
+                        if ui.selectable_label(self.desk.open, "Pattern Desk").clicked() {
+                            self.set_desk_open(!self.desk.open);
+                            ui.close();
+                        }
                         ui.label(theme::micro_heading("Layouts"));
                         for id in [Id::WorkspaceArrange, Id::WorkspaceEdit, Id::WorkspaceMix, Id::WorkspaceFocus] {
                             self.command_item(ui, id, ui_time);
@@ -250,6 +254,10 @@ impl DawApp {
                         ui.menu_button("Menu", menus);
                     } else {
                         menus(ui);
+                    }
+                    if self.desk.open {
+                        self.desk_menubar(ui, ui_time);
+                        return;
                     }
                     let micro = width < 456.;
                     if micro {

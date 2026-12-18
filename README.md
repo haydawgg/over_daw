@@ -5,6 +5,8 @@ edits audio and MIDI, hosts CLAP plug-ins (optionally in a separate process),
 ships its own instruments and effects, and can turn recorded or imported audio
 into MIDI.
 
+**Alternative workspace:** [Pattern Desk](docs/pattern-desk/README.md) puts a channel rack and bar-based playlist in the native app. Try View → Pattern Desk; the classic view remains the default.
+
 ## Workspace
 
 | Crate | What it holds |

@@ -1,0 +1,42 @@
+name: Pattern Desk preview
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/daw-ui/src/pattern_desk/**'
+      - 'crates/daw-ui/src/feel_tests/pattern_desk.rs'
+      - 'scripts/capture-pattern-desk.sh'
+      - '.github/workflows/pattern-desk-preview.yml'
+permissions:
+  contents: read
+concurrency:
+  group: pattern-desk-preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  gallery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check
+          save-if: false
+      - name: Native audio / display dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libasound2-dev libudev-dev libxkbcommon-dev libxkbcommon-x11-dev libjack-jackd2-dev libpipewire-0.3-dev libspa-0.2-dev xvfb xauth imagemagick mesa-vulkan-drivers ffmpeg pulseaudio pulseaudio-utils libasound2-plugins
+      - name: Build desktop and companion host
+        run: cargo build --locked -p daw-ui --bin daw-ui -p daw-engine --bin overdaw-plugin-host
+      - name: Native screenshots and interaction walkthrough
+        run: xvfb-run -a -s '-screen 0 1440x960x24' bash scripts/capture-pattern-desk.sh target/debug/daw-ui "$RUNNER_TEMP/pattern-desk"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Pattern-Desk-gallery
+          path: ${{ runner.temp }}/pattern-desk
+          retention-days: 30
+          if-no-files-found: ignore

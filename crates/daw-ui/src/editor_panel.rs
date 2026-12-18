@@ -202,6 +202,9 @@ impl DawApp {
     }
 
     pub(super) fn timeline_visible(&self, compact: bool) -> bool {
+        if self.on_desk_board() {
+            return false;
+        }
         // Devices sits under the arrangement like the clip editor does; only the
         // mixer and an expanded step editor take the whole main area.
         if self.bottom_tab == BottomTab::Devices {
@@ -228,12 +231,23 @@ impl DawApp {
     ) {
         // A palette edit belongs to this pass and to exactly one editor. Taking it
         // here also discards it if the user switched tabs or closed the clip.
+        // Editor commands from the menu/palette must reach a rendered native editor.
+        if self.desk.open && self.palette.edit.is_some() {
+            self.desk.board = None;
+        }
         let edit = self.palette.edit.take();
         let command_for = |target| edit.filter(|(owner, _)| *owner == target).map(|(_, id)| id);
         egui::CentralPanel::default().show(ui, |ui| {
             // A parked failed take outranks tips: it is data at risk.
             self.draw_unsaved_take_banner(ui, ui_time);
             self.draw_midi_learn_banner(ui, ui_time);
+            if self.desk.open {
+                self.desk_nav(ui);
+                if self.on_desk_board() {
+                    self.draw_pattern_board(ui, ui_time);
+                    return;
+                }
+            }
             // Tips are about arranging and editing; the mixer gets the full height.
             if self.bottom_tab != BottomTab::Mixer {
                 self.draw_tip_strip(ui);
