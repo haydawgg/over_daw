@@ -62,12 +62,13 @@ globalThis.FormAudio = class {
         dt = 60 / this.session.bpm / 4;
       if (this.due < t - dt) this.due = t + 0.008; // No burst of stale notes after a suspended frame.
       if (this.due <= t + 0.018) {
-        const { scene, step } = FormSession.next(this.session, this.cursor);
+        const beat = FormSession.next(this.session, this.cursor),
+          { scene, step } = beat;
         const at = Math.max(this.due, t + 0.002);
         this.session.scenes[scene].notes.forEach((row, tr) => {
           if (row[step]) this.note(scene, tr, step, row[step], at);
         });
-        this.beat(scene, step);
+        this.beat(beat);
         this.due += dt;
       }
       this.timer = setTimeout(poll, 9);
@@ -128,6 +129,7 @@ globalThis.FormAudio = class {
     source.stop(at + dur);
   }
   stop() {
+    const canceledCue = this.cursor.queued;
     this.gen++;
     clearTimeout(this.timer);
     this.playing = false;
@@ -138,6 +140,6 @@ globalThis.FormAudio = class {
       this.master.gain.cancelScheduledValues(t);
       this.master.gain.setTargetAtTime(0, t, 0.006);
     }
-    this.stopped();
+    this.stopped(canceledCue);
   }
 };

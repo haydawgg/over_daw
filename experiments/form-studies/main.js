@@ -16,9 +16,10 @@
     rangeGesture = null,
     shown = -1,
     pending = false;
-  const audio = new FormAudio(s, c, beat, () => {
+  const audio = new FormAudio(s, c, beat, (canceledCue) => {
     pending = false;
     paint();
+    if (canceledCue !== null) say("Playback stopped. Queued cue cleared.");
   });
   function say(text) {
     $("#status").textContent = text;
@@ -102,13 +103,14 @@
       );
     }
   }
-  function beat() {
+  function beat({ launchedCue }) {
     if (c.scene !== shown && u.view === "cue") paint();
     else {
       shown = c.scene;
       marks();
       transport();
     }
+    if (launchedCue !== null) say(`${s.scenes[launchedCue].name} started playing.`);
   }
   function setView(v) {
     if (!["cut", "field", "cue"].includes(v)) return;
@@ -124,7 +126,6 @@
       audio.stop();
       return;
     }
-    if (u.view === "cut") c.scene = u.edit;
     pending = true;
     transport();
     try {
@@ -198,7 +199,7 @@
     paint();
     say(
       !audio.playing
-        ? `${s.scenes[id].name} is on deck.`
+        ? `${s.scenes[id].name} selected as the start section.`
         : c.queued === null
           ? "Cue cleared."
           : `${s.scenes[c.queued].name} is queued for the next bar.`,
@@ -231,7 +232,7 @@
     a.download = "Glass Transit.mid";
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 5000);
-    say("Exported the written score. In OverDAW use File → Import MIDI.");
+    say("Score MIDI exported. In OverDAW, choose File → Import MIDI.");
   }
   $("nav").addEventListener("click", (e) => {
     const b = e.target.closest("[data-view]");
@@ -249,8 +250,14 @@
     switch (b.dataset.do) {
       case "edit":
         u.edit = v;
-        if (!audio.playing) c.scene = v;
         paint();
+        break;
+      case "audition":
+        if (audio.playing || pending) break;
+        S.launch(c, u.edit, false);
+        // The strip's button disables during playback. Keep Stop in reach.
+        play.focus({ preventScroll: true });
+        void toggle();
         break;
       case "note":
         changeNote(tr, v);

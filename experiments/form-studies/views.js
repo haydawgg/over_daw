@@ -31,7 +31,7 @@ globalThis.FormViews = (function () {
   function heading(k, v, title, desc, aside) {
     return `<header class="study-head"><div>${eyebrow(k, v)}<h1>${title}</h1><p class="lede">${desc}</p></div>${aside || ""}</header>`;
   }
-  function cut(s, c, u) {
+  function cut(s, c, u, playing) {
     const id = u.edit,
       scene = s.scenes[id],
       order = s.order,
@@ -73,7 +73,7 @@ globalThis.FormViews = (function () {
        <div class="cut-lower"><section class="score" data-page="${u.page}"><div class="capline"><h2><b>02</b> Note proof</h2><span>${scene.letter} / ${scene.name.toUpperCase()}</span></div>
        <div class="score-body"><div class="page-tools"><span>STEPS</span>${[0, 1].map((v) => `<button data-do="page" data-v="${v}" data-key="pg${v}" aria-pressed="${u.page === v}">${v ? "09–16" : "01–08"}</button>`).join("")}</div><div class="beat-row"><span>BEAT</span>${beats}</div>${notes}</div>
        <div class="score-legend"><span><i></i> Rest</span><span><i></i> Hit</span><span><i></i> Accent</span><small>Click to cycle · Arrows to move</small></div></section>
-       <aside class="edit-docket"><div class="capline"><h2><b>03</b> Edit strip</h2><span>${num(idx + 1)}/04</span></div><div class="docket-center"><div class="docket-letter">${scene.letter}</div><div><strong>${scene.name}</strong><small>${scene.notes.flat().filter(Boolean).length} HITS · 1 BAR</small></div></div><div class="move">${[-1, 1].map((d) => `<button type="button" data-do="move" data-v="${d}" data-key="move${d}" ${idx + d < 0 || idx + d >= 4 ? "disabled" : ""}>${d < 0 ? "← Earlier" : "Later →"}</button>`).join("")}</div></aside></div>`
+       <aside class="edit-docket"><div class="capline"><h2><b>03</b> Edit strip</h2><span>${num(idx + 1)}/04</span></div><div class="docket-center"><div class="docket-letter">${scene.letter}</div><div><strong>${scene.name}</strong><small>${scene.notes.flat().filter(Boolean).length} HITS · 1 BAR</small></div></div><div class="move">${[-1, 1].map((d) => `<button type="button" data-do="move" data-v="${d}" data-key="move${d}" ${idx + d < 0 || idx + d >= 4 ? "disabled" : ""}>${d < 0 ? "← Earlier" : "Later →"}</button>`).join("")}</div><button type="button" class="strip-audition" data-do="audition" data-key="audition" ${playing ? "disabled" : ""}>Play from ${scene.name}</button></aside></div>`
     );
   }
   function fieldInspector(s, u) {

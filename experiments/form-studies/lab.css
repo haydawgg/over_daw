@@ -472,13 +472,18 @@ a {
   gap: 5px;
 }
 .move button,
-.page-tools button {
+.page-tools button,
+.strip-audition {
   border: 1px solid var(--line);
   padding: 8px 9px;
   font-size: 12px;
   flex: 1;
   background: var(--bar);
   border-radius: 2px;
+}
+.strip-audition {
+  margin-top: 5px;
+  width: 100%;
 }
 [data-view="field"] .study-head h1 {
   font-family: "Arial Black", "Helvetica Neue", Arial, sans-serif;
@@ -1006,8 +1011,18 @@ a {
   min-width: 37px;
   font-variant-numeric: tabular-nums;
 }
+.session-actions {
+  display: grid;
+  justify-items: start;
+}
 .session-tools {
   gap: 4px;
+}
+.midi-scope {
+  margin: 0 0 1px;
+  padding-left: 10px;
+  font-size: 11px;
+  color: var(--sub);
 }
 .session-tools button {
   padding: 6px 10px;
@@ -1032,13 +1047,11 @@ a {
   letter-spacing: 0.02em;
 }
 .feedback {
-  font-size: 13px;
-  min-height: 20px;
-  padding-bottom: 12px;
   color: var(--sub);
+  font-size: 13px;
 }
-.feedback:empty {
-  display: none;
+.feedback:not(:empty) {
+  padding-top: 8px;
 }
 h1,
 h2,
@@ -1257,6 +1270,12 @@ p {
     min-width: 65px;
     padding: 7px 9px;
   }
+  .strip-audition {
+    grid-column: 1 / -1;
+    justify-self: end;
+    margin-top: 0;
+    width: auto;
+  }
   .field-layout {
     grid-template-columns: 1fr;
     gap: 8px;
@@ -1359,6 +1378,9 @@ p {
   }
   .session-tools button {
     padding: 5px 7px;
+  }
+  .midi-scope {
+    padding-left: 7px;
   }
   .colophon {
     font-size: 7px;

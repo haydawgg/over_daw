@@ -59,7 +59,10 @@ def desktop(browser):
     cell.press("ArrowDown");expect(p.locator('[data-key="n-1-1"]')).to_be_focused()
     tab(p,"cue");expect(p.locator(".cue-row").first).to_contain_text("Climb")
     tab(p,"cut");expect(cell).to_have_attribute("data-val","1")
-    with p.expect_download() as dl: p.locator("#save-midi").click()
+    export=p.get_by_role("button", name="Export score MIDI", exact=True)
+    expect(p.locator("#midi-scope")).to_be_visible()
+    expect(export).to_have_accessible_description("Mix and live cues are not exported.")
+    with p.expect_download() as dl: export.click()
     d=dl.value;assert d.suggested_filename.endswith(".mid")
     data=Path(d.path()).read_bytes();assert data.startswith(b"MThd")
     if opt.captures: (opt.captures/"browser-edited.mid").write_bytes(data)
@@ -87,17 +90,47 @@ def desktop(browser):
     assert max(p.evaluate('probeRms()')) < .0001
     p.locator("#reset").click();expect(p.locator("#transport-state")).to_have_text("STOPPED")
 
-    tab(p,"cue");p.locator('[data-key="hold"]').click()
+    # Picking an edit strip is not a seek. The shared Play button must agree
+    # with the stopped readout even after editing and moving between views.
+    tab(p,"cue");p.locator('[data-key="cue2"]').click()
+    expect(p.locator(".air-type h2")).to_have_text("Fold")
+    tab(p,"cut");p.locator('[data-key="edit-1"]').click()
+    expect(p.locator("#position")).to_have_text("03.01")
+    p.locator("#play").click()
+    expect(p.locator(".strip.sounding")).to_contain_text("Fold")
+    expect(p.locator(".strip.is-edited")).to_contain_text("Climb")
+    p.locator("#play").click()
+    p.get_by_role("button", name="Play from Climb", exact=True).press("Enter")
+    expect(p.locator(".strip.sounding")).to_contain_text("Climb")
+    expect(p.locator("#play")).to_be_focused()
+    p.locator("#play").click();expect(p.locator("#transport-state")).to_have_text("STOPPED")
+
+    # On-air feedback must describe the committed cue, not leave it queued.
+    # The live region must already be in the accessibility tree while empty.
+    p.locator("#reset").click();tab(p,"cue")
+    status=p.locator('#status[role="status"][aria-live="polite"][aria-atomic="true"]')
+    expect(status).to_be_attached()
+    assert p.evaluate('getComputedStyle(document.querySelector("#status")).display') != "none"
+    p.locator('[data-key="hold"]').click()
     p.locator("#play").click();p.wait_for_function("document.querySelector('#cue-count').textContent.startsWith('03')")
     p.keyboard.press("4")
     expect(p.locator(".cue-row.queued")).to_contain_text("Rush")
     expect(p.locator(".air-type h2")).to_have_text("Wake")
+    expect(status).to_have_text("Rush is queued for the next bar.")
     expect(p.locator(".air-type h2")).to_have_text("Rush", timeout=4000)
+    expect(p.locator(".cue-row.queued")).to_have_count(0)
+    expect(status).to_have_text("Rush started playing.")
+    expect(status).to_be_visible()
+    p.wait_for_function("document.querySelector('#cue-count').textContent.startsWith('03')")
+    p.keyboard.press("3")
+    expect(p.locator(".cue-row.queued")).to_contain_text("Fold")
     p.locator("#play").click();expect(p.locator("#transport-state")).to_have_text("STOPPED")
+    expect(p.locator(".cue-row.queued")).to_have_count(0)
+    expect(status).to_have_text("Playback stopped. Queued cue cleared.")
     assert not errors,errors
     assert not [url for url in requests if url.startswith(("https:","http:"))],requests
     ctx.close()
-    print("PASS desktop: drag/order, edit, keyboard, shared state, MIDI download, mix drag+undo, stereo audio RMS, mute, stop, hold and quantized launch; no HTTP or page errors")
+    print("PASS desktop: drag/order, edit, keyboard, shared state, MIDI download, mix drag+undo, stereo audio RMS, mute, shared stopped playhead, strip audition, MIDI scope, quantized launch status and stop cancellation; no HTTP or page errors")
 
 def phone(browser):
     ctx=browser.new_context(viewport={"width":390,"height":844},is_mobile=True,has_touch=True,device_scale_factor=1)
@@ -107,6 +140,8 @@ def phone(browser):
         p.locator(f'nav [data-view="{mode}"]').tap()
         shot(p,"phone-"+mode)
         assert p.evaluate("document.documentElement.scrollWidth===innerWidth")
+        expect(p.get_by_role("button", name="Export score MIDI", exact=True)).to_be_visible()
+        expect(p.locator("#midi-scope")).to_be_visible()
     p.locator('nav [data-view="cut"]').tap()
     p.locator('[data-key="pg1"]').tap();cell=p.locator('[data-key="n-0-15"]')
     expect(cell).to_be_visible();assert cell.bounding_box()["width"]>=24

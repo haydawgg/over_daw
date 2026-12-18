@@ -103,16 +103,18 @@ globalThis.FormSession = (() => {
   }
   function next(s, c) {
     const step = (c.step + 1) % N;
+    let launchedCue = null;
     if (step === 0 && c.step >= 0) {
+      launchedCue = c.queued;
       c.scene =
-        c.queued ??
+        launchedCue ??
         (c.hold
           ? c.scene
           : s.order[(s.order.indexOf(c.scene) + 1) % s.order.length]);
       c.queued = null;
     }
     c.step = step;
-    return { scene: c.scene, step };
+    return { scene: c.scene, step, launchedCue };
   }
   function pitchAt(scene, track, step) {
     if (track < 2) return tracks[track].pitch;

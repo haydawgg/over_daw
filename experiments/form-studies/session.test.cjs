@@ -39,12 +39,13 @@ test("reordering moves by stable scene identity; notes and edits go along", () =
 test("scene switches never interrupt a sixteenth-note phrase", () => {
   const s = S.create(),
     c = S.cursor(0);
-  S.next(s, c);
+  assert.deepEqual(S.next(s, c), { scene: 0, step: 0, launchedCue: null });
   S.launch(c, 2, true);
   for (let i = 1; i < 16; i++)
-    assert.deepEqual(S.next(s, c), { scene: 0, step: i });
-  assert.deepEqual(S.next(s, c), { scene: 2, step: 0 });
+    assert.deepEqual(S.next(s, c), { scene: 0, step: i, launchedCue: null });
+  assert.deepEqual(S.next(s, c), { scene: 2, step: 0, launchedCue: 2 });
   assert.equal(c.queued, null);
+  assert.deepEqual(S.next(s, c), { scene: 2, step: 1, launchedCue: null });
 });
 
 test("last cue wins; tapping it again or the active section clears it; stopped cues select immediately", () => {
@@ -67,14 +68,14 @@ test("hold repeats current bar, queued cue overrides hold, releasing follows the
     c = S.cursor(2);
   c.step = 15;
   c.hold = true;
-  assert.equal(S.next(s, c).scene, 2);
+  assert.deepEqual(S.next(s, c), { scene: 2, step: 0, launchedCue: null });
   S.launch(c, 3, true);
   c.step = 15;
-  assert.equal(S.next(s, c).scene, 3);
+  assert.deepEqual(S.next(s, c), { scene: 3, step: 0, launchedCue: 3 });
   S.move(s, 0, 1);
   c.hold = false;
   c.step = 15;
-  assert.equal(S.next(s, c).scene, 1);
+  assert.deepEqual(S.next(s, c), { scene: 1, step: 0, launchedCue: null });
 });
 
 test("stereo and decibel changes clamp consistently at all four field edges", () => {
