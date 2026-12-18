@@ -113,3 +113,48 @@ fn release_regression_humanize_never_hides_a_late_hit_on_all_repeats() {
     }
     assert!(varied, "Humanize still moves the hit where it can");
 }
+
+#[test]
+fn humanize_moves_a_note_that_rings_to_the_loop_end_both_ways() {
+    // A legato chord ending at the cycle end must not only ever rush.
+    let (mut base, t, c) = riff(3_840, 15_360);
+    let chord = base.add_note(t, c, 60, 90, 1_920, 1_920).unwrap();
+    let (mut early, mut late) = (false, false);
+    for seed in 1..=32 {
+        let mut p = base.clone();
+        p.humanize_notes(t, c, &[chord], 20, 0, seed);
+        let start = p.clip(t, c).unwrap().notes[0].start_tick;
+        assert!(start.abs_diff(1_920) <= 20, "seed {seed}: {start}");
+        early |= start < 1_920;
+        late |= start > 1_920;
+        assert_eq!(audible(&p, t, 60).len(), 4, "seed {seed} lost a repeat");
+    }
+    assert!(early && late, "offsets stay two-sided");
+}
+
+#[test]
+fn partial_speed_change_ignores_notes_already_past_a_short_window() {
+    // Only 1920 of the 3840-tick cycle is arranged: 2400 and 3000 are silent.
+    let (mut p, t, c) = riff(3_840, 1_920);
+    p.add_note(t, c, 36, 100, 0, 120).unwrap();
+    let a = p.add_note(t, c, 38, 100, 2_400, 120).unwrap();
+    let b = p.add_note(t, c, 38, 100, 3_000, 120).unwrap();
+    assert!(audible(&p, t, 38).is_empty());
+    assert_eq!(p.try_scale_notes_time(t, c, &[a, b], 1, 2), Ok(2));
+    let starts: Vec<u64> = p
+        .clip(t, c)
+        .unwrap()
+        .notes
+        .iter()
+        .map(|n| n.start_tick)
+        .collect();
+    assert_eq!(starts, [0, 2_400, 2_700]);
+    // A note inside the window still may not be pushed out of it.
+    let (mut p, t, c) = riff(3_840, 1_920);
+    let x = p.add_note(t, c, 36, 100, 0, 120).unwrap();
+    let y = p.add_note(t, c, 36, 100, 1_200, 120).unwrap();
+    p.add_note(t, c, 38, 100, 480, 120).unwrap();
+    let before = p.clone();
+    assert!(p.try_scale_notes_time(t, c, &[x, y], 2, 1).is_err());
+    assert_eq!(p, before);
+}

@@ -214,10 +214,11 @@ impl Project {
             let limit = clip.editable_midi_ticks();
             // All repeats share these notes. Don't partially stretch the
             // phrase or lengthen the cycle (which would move other voices).
-            if targeted
-                .iter()
-                .any(|&i| position(clip.notes[i].start_tick) >= limit)
-            {
+            // Notes already past an arranged window are silent either way.
+            if targeted.iter().any(|&i| {
+                let start = clip.notes[i].start_tick;
+                start < limit && position(start) >= limit
+            }) {
                 return Err(
                     "Selected notes would start outside the loop cycle. Select the whole pattern to resize it, or turn off looping.",
                 );
@@ -765,10 +766,17 @@ impl Project {
                     // Don't pull a currently hidden note into every repeat.
                     continue;
                 }
-                // Delay a late hit only as far as it can keep its audible
-                // duration. Clamping its onset to the final tick makes a click.
-                let sounding = note.duration_ticks.max(1).min(source_end - note.start_tick);
-                source_end - sounding
+                let remaining = source_end - note.start_tick;
+                if note.duration_ticks.max(1) < remaining {
+                    // Delay a short hit only as far as it can keep its whole
+                    // duration. Clamping its onset to the final tick makes a click.
+                    source_end - note.duration_ticks.max(1)
+                } else {
+                    // A note that rings to the cycle end is gated there anyway.
+                    // Let it move late too (or Humanize only rushes), keeping
+                    // at least the humanize window audible.
+                    source_end.saturating_sub(timing_ticks).max(note.start_tick)
+                }
             } else {
                 source_end.saturating_sub(1)
             };
