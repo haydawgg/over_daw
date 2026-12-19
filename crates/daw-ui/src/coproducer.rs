@@ -1162,6 +1162,41 @@ mod tests {
     }
 
     #[test]
+    fn http_first_context_reflects_selected_track_and_lock_without_side_effects() {
+        let mut app = DawApp::new();
+        app.coproducer.enabled = true;
+        app.coproducer.read_only = true;
+        app.clap.scanned = false;
+        app.project.name = "First context".into();
+        let track = app.project.tracks.first().unwrap().id;
+        app.selected_track_id = Some(track);
+        let initial = app.project.clone();
+        let undo = app.edits.undo_len();
+        let ctx = egui::Context::default();
+        app.ensure_coproducer_at(&ctx, || None);
+        let client = submit(&app, "get_overdaw_context", json!({}));
+        let response = finish(&mut app, &ctx, client);
+        assert_eq!(response["isError"], false);
+        let data: Value =
+            serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(data["project"]["name"], "First context");
+        assert_eq!(data["selection"]["track_id"], track);
+        assert_eq!(data["access"]["read_only"], true);
+        assert!(
+            data["access"]["write_blocker"]
+                .as_str()
+                .unwrap()
+                .contains("Read-Only")
+        );
+        assert_eq!(data["installed_catalog"]["scan"], "not_run");
+        assert!(app.clap.scan_rx.is_none());
+        assert!(app.coproducer.preview.is_none());
+        assert!(app.coproducer.read_only);
+        assert_eq!(app.project, initial);
+        assert_eq!(app.edits.undo_len(), undo);
+    }
+
+    #[test]
     fn sample_batch_prepares_off_thread_and_rechecks_lock_and_document() {
         let ctx = egui::Context::default();
         let dir = tempfile::tempdir().unwrap();

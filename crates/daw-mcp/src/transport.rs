@@ -770,6 +770,63 @@ mod tests {
     const CREATE_TRACK: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_track","arguments":{"name":"New track","plugin":"drums"}}}"#;
 
     #[test]
+    fn stdio_discovers_and_reads_guide_offline_but_requires_desktop_for_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let inputs = [
+            json!({"method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
+            json!({"method":"tools/list"}),
+            json!({"method":"resources/list"}),
+            json!({"method":"resources/read","params":{"uri": crate::protocol::GUIDE_URI}}),
+            json!({"method":"tools/call","params":{"name":"get_overdaw_context"}}),
+        ];
+        let mut input = Vec::new();
+        for (i, mut request) in inputs.into_iter().enumerate() {
+            request["id"] = json!(i);
+            request["jsonrpc"] = json!("2.0");
+            serde_json::to_writer(&mut input, &request).unwrap();
+            input.push(b'\n');
+        }
+        let mut out = Vec::new();
+        serve_stdio(
+            Some(&dir.path().join("absent.json")),
+            input.as_slice(),
+            &mut out,
+        )
+        .unwrap();
+        let rows: Vec<Value> = serde_json::Deserializer::from_slice(&out)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 5);
+        let info = &rows[0]["result"];
+        assert_eq!(info["protocolVersion"], "2025-03-26");
+        assert!(
+            info["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("get_overdaw_context")
+        );
+        let tool = rows[1]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "get_overdaw_context")
+            .unwrap();
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        assert!(rows[2]["result"]["resources"].as_array().unwrap().iter().any(|r|r["uri"]==crate::protocol::GUIDE_URI && r["mimeType"]=="text/markdown"));
+        let guide = &rows[3]["result"]["contents"][0];
+        assert_eq!(guide["mimeType"], "text/markdown");
+        assert_eq!(guide["uri"], crate::protocol::GUIDE_URI);
+        assert!(
+            guide["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("# OverDAW Co-Producer guide")
+        );
+        assert_eq!(rows[4]["result"]["isError"], true);
+    }
+
+    #[test]
     fn stdio_refuses_to_edit_a_second_window_until_reconnected() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("live-mcp.json");
@@ -787,8 +844,8 @@ mod tests {
             env.reply_tx.send(resp).unwrap();
             (second, rx)
         });
-        let overview = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_session_overview","arguments":{}}}"#;
-        let input = format!("{overview}\n{CREATE_TRACK}\n");
+        let context = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_overdaw_context","arguments":{}}}"#;
+        let input = format!("{context}\n{context}\n{CREATE_TRACK}\n");
         let mut output = Vec::new();
         serve_stdio(Some(&path), input.as_bytes(), &mut output).unwrap();
         let (second, first_rx) = ui.join().unwrap();
@@ -797,7 +854,15 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(responses[0]["result"]["isError"], false);
+        let context: Value = serde_json::from_str(
+            responses[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(context["app"]["name"], "OverDAW");
         assert_eq!(responses[1]["result"]["isError"], true);
+        assert_eq!(responses[2]["result"]["isError"], true);
         assert!(
             responses[1]["result"]["content"][0]["text"]
                 .as_str()

@@ -86,7 +86,13 @@ switching windows or opening another project.
 
 ### Inspect the song
 
-Start with **Read-Only Lock** and call `get_musical_context`. By default it
+Start with **Read-Only Lock** and call `get_overdaw_context`. It identifies the
+song, selected track and clip, configured plug-in slots, edit blockers and
+catalog scan status without starting a scan. The [Co-Producer guide](docs/mcp/co-producer-guide.md)
+is also bundled as the MCP resource `overdaw://guide/co-producer`; stdio can
+read the guide even when the desktop is closed.
+
+For the music near the selection, call `get_musical_context`. By default it
 reads one bar around the selected clip or playhead. It returns the selection,
 loop, nearby sections, tempo, meter, write blockers and a key estimate for the
 focused MIDI track. The compact arrays include column names in the response.

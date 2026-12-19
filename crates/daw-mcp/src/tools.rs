@@ -38,6 +38,7 @@ use crate::plugins::{
 };
 
 mod context;
+mod orientation;
 mod preview;
 mod production;
 pub use preview::{BatchPreview, ChangeKind, PreviewChange, accept_preview};
@@ -54,6 +55,16 @@ pub enum PluginScanStatus {
     NotRun,
     Running,
     Done,
+}
+
+impl PluginScanStatus {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NotRun => "not_run",
+            Self::Running => "running",
+            Self::Done => "done",
+        }
+    }
 }
 
 /// `list_plugins` returns at most this many entries unless asked for more.
@@ -203,6 +214,8 @@ pub fn call_tool(
         .as_object()
         .ok_or_else(|| "tool arguments must be a JSON object".to_owned())?;
     match name {
+        "get_overdaw_context" if args_obj.is_empty() => Ok(orientation::read(host)),
+        "get_overdaw_context" => Err("get_overdaw_context takes no arguments".into()),
         "get_musical_context" => context::read(host, args_obj),
         "list_sections" => Ok(context::sections(host.project())),
         "analyze_harmony" => context::harmony(host.project(), args_obj),
@@ -968,11 +981,7 @@ fn list_plugins(host: &mut impl LiveHostBackend, args: &Map<String, Value>) -> V
         "offset": offset,
         "returned": plugins.len(),
         "plugins": plugins,
-        "scan": match status {
-            PluginScanStatus::NotRun => "not_run",
-            PluginScanStatus::Running => "running",
-            PluginScanStatus::Done => "done",
-        },
+        "scan": status.label(),
     });
     if offset + limit < total {
         out["next_offset"] = json!(offset + limit);
