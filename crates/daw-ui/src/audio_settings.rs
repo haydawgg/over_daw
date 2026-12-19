@@ -1222,6 +1222,10 @@ impl DawApp {
                 }
             });
         }
+        self.midi_mapping_editor(ui);
+    }
+
+    fn midi_mapping_editor(&mut self, ui: &mut egui::Ui) {
         let mappings = self.project.midi_mappings.clone();
         if !mappings.is_empty() {
             ui.collapsing(format!("MIDI Mappings ({})", mappings.len()), |ui| {
@@ -1288,10 +1292,15 @@ impl DawApp {
                     if index < self.project.midi_mappings.len() {
                         self.project.midi_mappings.remove(index);
                         self.commit_edit(&before, crate::edit::Sync::NONE);
-                        self.sync_midi_mappings();
                     }
                 }
             });
+        }
+        // Publish once after the widgets have handled this pass, not on the
+        // next recording poll (which may not run again while the UI is idle).
+        // The engine queue already coalesces pending table replacements.
+        if self.project.midi_mappings != mappings {
+            self.sync_midi_mappings();
         }
     }
 }
@@ -1429,6 +1438,119 @@ fn choose<T: PartialEq>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn midi_mapping_widgets_update_the_running_engine_before_the_next_poll() {
+        use daw_core::{MidiControlFeedback, MidiControlResult, MidiLearnTarget};
+        use egui::{Event, Modifiers, PointerButton, Pos2};
+
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| style.animation_time = 0.0);
+        let mut app = DawApp::new();
+        app.project.midi_mappings.push(daw_core::MidiMapping {
+            source: daw_core::MidiControlSource {
+                channel: 0,
+                kind: daw_core::MidiLearnSourceKind::Cc(7),
+            },
+            target: MidiLearnTarget::MasterVolume,
+            min: 0.0,
+            max: 1.0,
+            invert: false,
+        });
+        let (mut engine, mut midi_in) = crate::edit::tests::attach_engine_with_midi(&mut app);
+        app.sync_midi_mappings();
+        let mut cc_low = |app: &mut DawApp| {
+            midi_in[0]
+                .push(daw_core::TaggedMidiEvent {
+                    port_index: 0,
+                    channel: 0,
+                    event: daw_core::LiveMidiEvent::ControlChange { cc: 7, value: 0 },
+                })
+                .unwrap();
+            engine.render_interleaved_f32(&mut [0.0; 512], 2);
+            let report = app.audio.engine.as_mut().unwrap().midi_control_rx.pop();
+            let Ok(MidiControlFeedback::Applied {
+                result: Some(MidiControlResult::Value(gain)),
+                ..
+            }) = report
+            else {
+                panic!("expected an applied master volume, got {report:?}");
+            };
+            gain
+        };
+        let frame = |app: &mut DawApp, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.midi_mapping_editor(ui),
+            )
+        };
+        let label = |output: egui::FullOutput, prefix: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text().starts_with(prefix) => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing widget: {prefix}"))
+        };
+        let button = |pos: Pos2, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let click = |app: &mut DawApp, pos| {
+            frame(app, vec![Event::PointerMoved(pos), button(pos, true)]);
+            frame(app, vec![button(pos, false)]);
+        };
+        let queued = |app: &DawApp| app.audio.engine.as_ref().unwrap().cmd_tx.queue_stats().0;
+
+        assert_eq!(cc_low(&mut app), 0.0);
+        let header = label(frame(&mut app, vec![]), "MIDI Mappings");
+        click(&mut app, header);
+        let pos = label(frame(&mut app, vec![]), "Min ");
+        let steps = app.edits.undo_len();
+        frame(&mut app, vec![Event::PointerMoved(pos), button(pos, true)]);
+        let mut previous = 0.0;
+        for dx in [15., 30., 45.] {
+            let moved = pos + egui::vec2(dx, 0.);
+            frame(&mut app, vec![Event::PointerMoved(moved)]);
+            let min = app.project.midi_mappings[0].min;
+            assert!(min > previous);
+            previous = min;
+            assert_eq!(queued(&app), 1, "one table per changed UI pass");
+            assert!((cc_low(&mut app) - min * 1.5).abs() < 1e-6);
+        }
+        let moved = pos + egui::vec2(45., 0.);
+        frame(&mut app, vec![button(moved, false)]);
+        app.end_param_gesture(crate::edit::ParamGestureKey::MidiMappingRange);
+        assert_eq!(app.edits.undo_len(), steps + 1);
+        assert_eq!(
+            queued(&app),
+            0,
+            "release without a change does not republish"
+        );
+
+        let invert = label(frame(&mut app, vec![]), "Invert");
+        click(&mut app, invert);
+        assert!(app.project.midi_mappings[0].invert);
+        assert_eq!(queued(&app), 1);
+        assert_eq!(cc_low(&mut app), 1.5);
+        app.perform_undo(1.0);
+        assert!((cc_low(&mut app) - previous * 1.5).abs() < 1e-6);
+        app.perform_undo(2.0);
+        assert_eq!(cc_low(&mut app), 0.0);
+        app.perform_redo(3.0);
+        assert!((cc_low(&mut app) - previous * 1.5).abs() < 1e-6);
+        app.perform_redo(4.0);
+        assert_eq!(cc_low(&mut app), 1.5);
+    }
 
     #[test]
     fn closing_settings_stops_a_sounding_pair_tone() {
