@@ -363,6 +363,42 @@ impl Project {
         true
     }
 
+    /// Snap a note only when every currently audible occurrence will keep its duration.
+    /// Explicit move/resize commands remain free to edit beyond the arranged range.
+    pub fn quantize_note_to(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        note_id: u64,
+        target: u64,
+    ) -> bool {
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        let end = clip.editable_midi_ticks();
+        let tail = if clip.looped {
+            clip.length_ticks % clip.loop_cycle_ticks()
+        } else {
+            0
+        };
+        let Some(note) = clip.notes.iter_mut().find(|n| n.id == note_id) else {
+            return false;
+        };
+        if note.start_tick == target || note.start_tick >= end || target >= end {
+            return false;
+        };
+        for boundary in [end, tail] {
+            let audible = boundary
+                .saturating_sub(note.start_tick)
+                .min(note.duration_ticks.max(1));
+            if boundary.saturating_sub(target) < audible {
+                return false;
+            }
+        }
+        note.start_tick = target;
+        true
+    }
+
     /// Resizes a note's `duration_ticks` (clamped `>= 1`). Returns `true` if changed.
     pub fn resize_note(
         &mut self,

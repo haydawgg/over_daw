@@ -453,6 +453,7 @@ fn successful_stem_export_does_not_authorize_the_next_selection() {
         duration_secs: 1.0,
         peak_amplitude: 0.5,
         latency_capped: false,
+        omissions: vec![],
     }))
     .unwrap();
     let ctx = egui::Context::default();
@@ -821,6 +822,7 @@ fn export_recovery_progress_and_stem_controls_fit_a_compact_window() {
             .map(|i| daw_engine::MissingMedia {
                 path: format!("take-{i}.wav"),
                 reason: "unavailable".into(),
+                clips: vec![],
             })
             .collect(),
     )));
