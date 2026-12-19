@@ -41,7 +41,6 @@ impl DawApp {
                 host.requested_buffer_size,
             )
         });
-        self.clear_reference();
         self.end_recording_for_engine_restart();
         let position = self.transport.playhead_tick;
         let was_playing = self.project.transport.playing;
@@ -225,6 +224,11 @@ impl DawApp {
         self.sync_audio_clips_to_engine();
         self.sync_clap_plugins_to_engine(None);
         self.send_metronome_params();
+        // The reference belongs to the session, not the departing engine.
+        // Restore it on both the requested and fallback devices before playback resumes.
+        if self.reference_ready() {
+            self.sync_reference();
+        }
         let cmd_tx = self.audio.engine.as_mut().map(|ch| &mut ch.cmd_tx);
         self.transport
             .issue_seek_tick(position, &mut self.project.transport, cmd_tx);

@@ -42,7 +42,7 @@ impl DawApp {
         self.sync_reference();
     }
 
-    fn sync_reference(&mut self) {
+    pub(super) fn sync_reference(&mut self) {
         self.send_command(Command::SetReference {
             audio: self
                 .reference
@@ -199,6 +199,48 @@ mod tests {
         assert!(app.audio_cache.get_cached(&first).is_none());
         assert!(app.audio_cache.get_cached(&second).is_some());
         assert_eq!(before, app.project);
+    }
+
+    #[test]
+    fn reference_monitor_survives_failed_audio_start_during_replacement() {
+        let mut app = DawApp::new();
+        let source = PathBuf::from("reference.wav");
+        let audio = Arc::new(DecodedAudio::from_channels(
+            48_000,
+            vec![0.1; 16],
+            vec![0.2; 16],
+            vec![],
+        ));
+        app.audio_cache.insert(source.clone(), audio.clone());
+        app.load_reference(source.clone(), app.reference.generation, 0.0);
+        app.toggle_reference();
+        app.reference.trim_db = -6.0;
+
+        // A decode worker has not yet delivered the replacement. Complete it
+        // explicitly after the restart attempt so the test does not race it.
+        app.reference.generation = app.reference.generation.wrapping_add(1);
+        app.reference.loading = true;
+        let pending = app.reference.generation;
+        let before = app.project.clone();
+        let mut request = app.audio.requested_output.clone();
+        request.backend = None;
+        request.device = Some("\0OverDAW missing output".to_owned());
+        let error = app.start_audio_device(request).unwrap_err();
+        assert!(error.starts_with("Audio failed to start."), "{error}");
+
+        let (path, retained) = app.reference.source.as_ref().unwrap();
+        assert_eq!(path, &source);
+        assert!(Arc::ptr_eq(retained, &audio));
+        assert!(app.reference.listen);
+        assert_eq!(app.reference.trim_db, -6.0);
+        assert_eq!(app.reference.generation, pending);
+        assert!(app.reference.loading);
+
+        let replacement = PathBuf::from("replacement.wav");
+        app.finish_reference(replacement.clone(), pending, Ok(audio), 0.0);
+        assert_eq!(app.reference.source.as_ref().unwrap().0, replacement);
+        assert!(!app.reference.loading);
+        assert_eq!(app.project, before);
     }
 
     #[test]
