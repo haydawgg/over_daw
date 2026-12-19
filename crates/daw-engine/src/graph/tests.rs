@@ -3166,6 +3166,8 @@ fn frozen_track_renders_unity_without_double_utility() {
     ));
     let schedule = AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            fade_in_offset_ticks: 0,
+            fade_out_offset_ticks: 0,
             joins_previous: false,
             joins_next: false,
             track_id: track,
@@ -3211,6 +3213,8 @@ fn audio_clip_fades_ramp_from_silence_with_an_equal_power_curve() {
     ));
     let schedule = AudioClips::Legacy(Box::new(AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            fade_in_offset_ticks: 0,
+            fade_out_offset_ticks: 0,
             joins_previous: false,
             joins_next: false,
             track_id: 7,
@@ -3272,6 +3276,8 @@ fn dc_clip_entries(entries: &[(u64, u64, bool, bool)]) -> AudioClips {
             .iter()
             .map(
                 |&(start_tick, end_tick, joins_previous, joins_next)| ScheduledAudioClip {
+                    fade_in_offset_ticks: 0,
+                    fade_out_offset_ticks: 0,
                     joins_previous,
                     joins_next,
                     track_id: 7,
@@ -3353,6 +3359,8 @@ fn audio_clip_fades_use_mapped_tick_spans_and_keep_source_speed_fixed() {
     let source: Vec<_> = (0..16_000).map(|sample| sample as f32 / 16_000.0).collect();
     let schedule = AudioClips::Prepared(Box::new(PreparedAudioClips::new(AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            fade_in_offset_ticks: 0,
+            fade_out_offset_ticks: 0,
             joins_previous: false,
             joins_next: false,
             track_id: 7,
@@ -3481,6 +3489,8 @@ fn audio_clip_pitch_resampling_and_swap_are_allocation_free() {
 
     let initial_schedule = AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            fade_in_offset_ticks: 0,
+            fade_out_offset_ticks: 0,
             joins_previous: false,
             joins_next: false,
             track_id: 1,
@@ -3499,6 +3509,8 @@ fn audio_clip_pitch_resampling_and_swap_are_allocation_free() {
     };
     let replacement_schedule = Box::new(AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            fade_in_offset_ticks: 0,
+            fade_out_offset_ticks: 0,
             joins_previous: false,
             joins_next: false,
             track_id: 1,
@@ -3793,6 +3805,8 @@ fn latent_return_effects_stay_in_time_with_the_dry_tracks() {
     ));
     let schedule = AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            fade_in_offset_ticks: 0,
+            fade_out_offset_ticks: 0,
             joins_previous: false,
             joins_next: false,
             track_id: dry,
@@ -4018,6 +4032,8 @@ fn grouped_track_and_direct_track_align_under_assert_no_alloc() {
         let mut samples = vec![0.0; 512];
         samples[256] = 0.5;
         daw_core::ScheduledAudioClip {
+            fade_in_offset_ticks: 0,
+            fade_out_offset_ticks: 0,
             joins_previous: false,
             joins_next: false,
             track_id,
@@ -4652,6 +4668,8 @@ fn two_sidechained_inserts_preserve_impulse_shape() {
     ));
     let schedule = AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            fade_in_offset_ticks: 0,
+            fade_out_offset_ticks: 0,
             joins_previous: false,
             joins_next: false,
             track_id: cons,
@@ -4977,6 +4995,8 @@ fn master_sidechain_tap_accumulates_across_chunk_sub_slices() {
     ));
     let schedule = AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            fade_in_offset_ticks: 0,
+            fade_out_offset_ticks: 0,
             joins_previous: false,
             joins_next: false,
             track_id: source,
@@ -5731,6 +5751,8 @@ fn clap_effect_latency_is_compensated_across_tracks() {
         clips: [left, right]
             .into_iter()
             .map(|track_id| ScheduledAudioClip {
+                fade_in_offset_ticks: 0,
+                fade_out_offset_ticks: 0,
                 joins_previous: false,
                 joins_next: false,
                 track_id,
@@ -5822,6 +5844,8 @@ fn impulse_arrivals_with(
         clips: sources
             .iter()
             .map(|&track_id| ScheduledAudioClip {
+                fade_in_offset_ticks: 0,
+                fade_out_offset_ticks: 0,
                 joins_previous: false,
                 joins_next: false,
                 track_id,
@@ -6176,6 +6200,8 @@ fn sidechain_tap_is_not_shifted_by_stage_compensation() {
     ));
     let schedule = AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            fade_in_offset_ticks: 0,
+            fade_out_offset_ticks: 0,
             joins_previous: false,
             joins_next: false,
             track_id: source,
@@ -6275,6 +6301,8 @@ fn instrument_send_stays_aligned_with_dry_when_group_is_latent() {
     ));
     let schedule = AudioClipSchedule {
         clips: vec![ScheduledAudioClip {
+            fade_in_offset_ticks: 0,
+            fade_out_offset_ticks: 0,
             joins_previous: false,
             joins_next: false,
             track_id: dry,
@@ -6912,6 +6940,8 @@ fn hi_res_clip_downsampling_rejects_aliases() {
         project.master_volume = 1.5;
         let schedule = AudioClipSchedule {
             clips: vec![ScheduledAudioClip {
+                fade_in_offset_ticks: 0,
+                fade_out_offset_ticks: 0,
                 joins_previous: false,
                 joins_next: false,
                 track_id,
@@ -7227,6 +7257,8 @@ fn impulse_schedule(sources: &[u64]) -> AudioClipSchedule {
         clips: sources
             .iter()
             .map(|&track_id| ScheduledAudioClip {
+                fade_in_offset_ticks: 0,
+                fade_out_offset_ticks: 0,
                 joins_previous: false,
                 joins_next: false,
                 track_id,

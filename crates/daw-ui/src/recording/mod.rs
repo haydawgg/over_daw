@@ -437,6 +437,8 @@ struct FinalizedTake {
 }
 
 struct RecordingFinalization {
+    /// All WAV destinations handed to the background worker (including extra mics).
+    audio_tracks: Vec<u64>,
     generation: u64,
     midi: StoppedMidi,
     finished: mpsc::Receiver<Vec<FinalizedTake>>,
@@ -552,10 +554,10 @@ impl RecordingState {
         self.session
             .as_ref()
             .is_some_and(|session| session.includes(id))
-            || self
-                .finalization
-                .as_ref()
-                .is_some_and(|job| job.midi.tracks.iter().any(|take| take.track_id == id))
+            || self.finalization.as_ref().is_some_and(|job| {
+                job.audio_tracks.contains(&id)
+                    || job.midi.tracks.iter().any(|take| take.track_id == id)
+            })
     }
 
     pub(crate) fn is_finalizing(&self) -> bool {

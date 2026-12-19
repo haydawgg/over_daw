@@ -95,6 +95,7 @@ pub(crate) struct ClipProcessJob {
     /// Project generation at request time; a result landing after a
     /// project switch is discarded instead of applied to the new project.
     project_generation: u64,
+    stretch_tempo: Option<daw_core::TempoMap>,
     result: mpsc::Receiver<ClipResult>,
 }
 
@@ -297,6 +298,7 @@ impl DawApp {
         });
         self.clip_process = Some(ClipProcessJob {
             project_generation: self.doc.generation,
+            stretch_tempo: None,
             result,
         });
         self.set_status("Consolidating audio…", false, now);
@@ -431,6 +433,7 @@ impl DawApp {
         });
         self.clip_process = Some(ClipProcessJob {
             project_generation: self.doc.generation,
+            stretch_tempo: matches!(process, ClipProcess::Stretch(_)).then_some(tempo),
             result,
         });
         self.set_status("Processing audio…", false, ui_time);
@@ -454,6 +457,17 @@ impl DawApp {
         if job.project_generation != self.doc.generation {
             self.set_status(
                 "A clip changed during processing. Apply the edit again.",
+                true,
+                ui_time,
+            );
+            return;
+        }
+        if job
+            .stretch_tempo
+            .is_some_and(|tempo| tempo != self.project.tempo_map())
+        {
+            self.set_status(
+                "Tempo changed during the stretch. Apply the edit again.",
                 true,
                 ui_time,
             );
@@ -840,6 +854,46 @@ mod tests {
         assert_eq!(clip.length_ticks, 1_440, "960 ticks at 150%");
         assert!(!clip.follow_tempo, "baked stretch no longer follows tempo");
         assert!(clip.warp_markers.is_empty(), "warp pins cleared");
+    }
+
+    #[test]
+    fn stretch_rejects_completed_render_after_tempo_changes() {
+        let mut app = crate::DawApp::new();
+        app.project.transport.bpm = 120.0;
+        let dir = tempfile::tempdir().unwrap();
+        app.doc.path = Some(dir.path().join("song.overdaw.json"));
+        let track = app.project.tracks[0].id;
+        let id = app
+            .project
+            .add_audio_clip(track, "Take", "take.wav", 0, 960)
+            .unwrap();
+        app.audio_cache.insert("take.wav", source(2_000));
+        let original = app.project.audio_clip(track, id).unwrap().clone();
+        let undo = app.edits.undo_len();
+        app.request_clip_process(ClipProcess::Stretch(200), &[(track, id)], 0.0);
+        assert!(app.clip_process.is_some());
+        app.project.transport.bpm = 60.0;
+        for _ in 0..300 {
+            app.poll_clip_process(0.1);
+            if app.clip_process.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.clip_process.is_none());
+        assert_eq!(app.project.audio_clip(track, id), Some(&original));
+        assert_eq!(app.edits.undo_len(), undo);
+        assert!(
+            app.status_messages_for_test()
+                .iter()
+                .any(|s| s.contains("Tempo changed during the stretch"))
+        );
+        let recordings = crate::recording::recordings_dir(app.doc.path.as_deref());
+        assert_eq!(
+            std::fs::read_dir(recordings).unwrap().count(),
+            0,
+            "discard the stale rendered file"
+        );
     }
 
     #[test]
