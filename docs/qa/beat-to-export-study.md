@@ -120,34 +120,4 @@ These tests run on every PR and cover the mechanics, not the human questions abo
 
 ## Scripted walk in the real app
 
-`scripts/walk-beat-to-export.sh` drives a built desktop binary through the same task with real clicks and keys:
-
-1. Add a kick hit in the rack, add a stray one, and take it back with Ctrl+Z.
-2. Open the full step editor, focus the grid with F7, and nudge the closed hat twice with Alt+→.
-3. Place a copy from the playlist.
-4. Back in the rack, pick the copy by its bar (**STEP / Step pattern · bar 5**), add a snare hit, then Undo and Redo it.
-5. Save with Ctrl+S.
-6. Export through the command palette.
-
-Capture frames answer the save and export file pickers (`"pick"`) and hold until the render ends (`"wait"`), so no native dialog opens. The script then checks:
-
-- The saved project:
-  - two pattern clips, with the copy on a bar line
-  - the kick added and the stray hit undone
-  - the hat at 80 ticks late
-  - the snare only on the copy
-- The exported WAV: a real WAV, long enough to cover the copy, and audible overall and under the copy.
-
-It needs a display, so it isn't in CI. Run it before a release:
-
-```bash
-cargo build --release -p daw-ui && scripts/walk-beat-to-export.sh target/release/daw-ui /tmp/overdaw-walk
-```
-
-Then run the per-session check on the walk's files: it should print no `FAIL`.
-
-```bash
-python3 -I scripts/beat-study.py check /tmp/overdaw-walk/walk.overdaw.json /tmp/overdaw-walk/walk.wav
-```
-
-On a headless machine, prefix the script with `xvfb-run -a`. If the run times out on a Wayland desktop, the compositor is probably throttling a window that isn't on screen: rerun with `WAYLAND_DISPLAY=` and a longer `WALK_TIMEOUT`. The output folder also gets `walk.mp4` (when ffmpeg is installed) for a quick look at the run.
+The [native beat-to-recorded-lead gate](recorded-lead-gate.md) drives a built desktop binary with clicks and keys. It checks an independent bar-5 variation, a take on the intended recording track, and real playback and WAV export after quitting and reopening. Its CI videos, projects and audio are synthetic engineering evidence; never enter them in the participant sheet.

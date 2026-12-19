@@ -129,7 +129,6 @@ impl DawApp {
     }
 
     /// Whether a project save is still being written.
-    #[cfg(test)]
     pub(crate) fn save_in_progress(&self) -> bool {
         self.files.saving.is_some()
     }
