@@ -349,6 +349,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "input_trim_db": { "type": "number", "minimum": -24.0, "maximum": 24.0 },
                     "folder": { "type": "string" },
                     "output_bus": { "description": "Group/Return track ID/name, or null for Master." },
+                    "disable_automation": { "type":"boolean","default":false,"description":"Disable only active automation lanes for requested faders, pan or sends; preserve lane points for Undo/re-enable. Without opt-in, conflicting edits are rejected." },
                     "clear_sends": { "type": "boolean", "default": false, "description": "Remove existing sends before applying `sends`." },
                     "sends": {
                         "type": "array",
@@ -384,7 +385,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "required": ["track", "plugin"],
                 "properties": {
                     "track": { "description": "Track ID, track name, or \"master\"." },
-                    "slot": { "type": "string", "enum": ["instrument", "effect"], "default": "instrument" },
+                    "slot": { "type": "string", "enum": ["instrument", "effect"], "description":"Omit to infer the declared role. If the plug-in supports both, choose explicitly; master takes effects only." },
                     "effect_index": { "type": "integer", "minimum": 0, "description": "For slot=\"effect\": replace index, or omit to append." },
                     "plugin": { "type": "string", "description": "Plug-in ID, alias, or scanned name." },
                     "preset": { "type": "string", "description": "Optional built-in factory preset name." },
@@ -633,7 +634,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "search_samples",
-            "description": "Search OverDAW's configured sample library folders (or an explicit folder) for audio one-shots and loops (wav/flac/mp3/ogg).",
+            "description": "Search the cached index, favorites, or sample folders. Inspect source, complete and truncated: a bounded folder scan may report partial results.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -656,6 +657,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "auto_plugin_tail": { "type": "boolean", "default": false },
                     "tail_secs": { "type": "number", "minimum": 0.0, "maximum": 30.0, "default": 0.5, "description": "The renderer caps the configured tail at 10 seconds." },
                     "output_path": { "type": "string", "description": "Optional new .wav file. Existing files cannot be replaced. Defaults to a unique file in the system temp directory." },
+                    "allow_missing_media": { "type":"boolean", "default": false, "description": "Explicitly allow an incomplete mix. Inspect partial, omissions and stem_coverage; by default missing media aborts without publishing a WAV." },
                     "analyze_tracks": { "type": "boolean", "default": true, "description": "Inspect up to 16 source tracks for silence and headroom." }
                 }
             }
@@ -756,7 +758,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
             }
             "set_track_mix" => {
                 tool["description"] = json!(
-                    "Track mix and routing. Master accepts only volume and mono. Return tracks cannot solo."
+                    "Track mix and routing. Active volume, pan or send automation requires explicit disable_automation to override; points are retained. Master accepts volume and mono, return tracks cannot solo."
                 )
             }
             _ => {}

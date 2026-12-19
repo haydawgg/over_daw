@@ -213,3 +213,6 @@ mod discovery_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod test_support;

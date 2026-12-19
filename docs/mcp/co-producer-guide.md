@@ -32,3 +32,19 @@ For drum patterns, `upsert_drum_pattern` takes ASCII grids (e.g. `x...x...`).
 For individual notes use `edit_midi_notes` or `quantize_notes`. If a rendered
 mix is requested, `bounce_and_analyze` writes a new audio file; it isn't needed
 to inspect the song or list its devices.
+
+**Mix and routing.** Check each track’s `output_destination`: a drummer’s click
+sent to hardware outputs 3/4 is not on the Master WAV. If an active automation
+lane controls a requested fader, pan or send, the edit is rejected. To really
+change that control, request `disable_automation: true`; the affected points
+are retained, and Undo restores the old routing and enabled lanes. When
+mounting a device, omit `slot` to infer its role or specify it for dual-role
+devices. A supplied effect index must already exist. Parameter IDs and exact
+names are safest; an ambiguous partial name returns choices instead of guessing.
+
+**Rendering.** A missing take stops the bounce by default; no file is published.
+Only use `allow_missing_media: true` for a knowingly incomplete preview. Read
+`partial`, `omissions`, and `stem_coverage` before treating a measurement as a
+mix verdict. Existing files are never overwritten. Sample searches also
+distinguish complete results from partial folder scans via `complete`,
+`visited_entries`, `truncated` and `unreadable`.

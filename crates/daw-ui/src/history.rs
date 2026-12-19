@@ -13,14 +13,14 @@ impl DawApp {
         }
     }
 
-    pub(crate) fn perform_undo(&mut self, ui_time: f64) {
+    pub(crate) fn perform_undo(&mut self, ui_time: f64) -> bool {
         // Replacing the project under a live recording session would lose
         // the take (its clip insert targets the pre-undo tracks). The
         // same applies while the landed take is still finalizing: undo
         // would replace the project under the finalization completion.
         if self.recording.session.is_some() || self.recording.is_finalizing() {
             self.set_status("Finish the current recording before undoing", true, ui_time);
-            return;
+            return false;
         }
         // A MIDI sweep in flight folds into one undo step first, so Undo
         // pops the whole sweep instead of abandoning it mid-gesture.
@@ -38,7 +38,7 @@ impl DawApp {
         // A drag in progress is recorded first, so Undo takes it back.
         let Some(step) = self.edits.undo(&self.project) else {
             self.update_dirty_state();
-            return;
+            return false;
         };
         self.clip_process = None;
         self.track_render = None;
@@ -49,12 +49,13 @@ impl DawApp {
         self.update_dirty_state();
         self.sync_project_to_engine(false, Some(ui_time));
         self.set_status(format!("Undid: {}", step.label), false, ui_time);
+        true
     }
 
-    pub(crate) fn perform_redo(&mut self, ui_time: f64) {
+    pub(crate) fn perform_redo(&mut self, ui_time: f64) -> bool {
         if self.recording.session.is_some() || self.recording.is_finalizing() {
             self.set_status("Finish the current recording before redoing", true, ui_time);
-            return;
+            return false;
         }
         self.flush_midi_learn_gesture();
         // Committing an open live write is a new edit, which ends redo.
@@ -62,7 +63,7 @@ impl DawApp {
         self.edits.abandon_param_gesture();
         let Some(step) = self.edits.redo(&self.project) else {
             self.update_dirty_state();
-            return;
+            return false;
         };
         self.clip_process = None;
         self.track_render = None;
@@ -73,6 +74,7 @@ impl DawApp {
         self.update_dirty_state();
         self.sync_project_to_engine(false, Some(ui_time));
         self.set_status(format!("Redid: {}", step.label), false, ui_time);
+        true
     }
 
     /// Undoes (`steps < 0`) or redoes (`steps > 0`) several edits at once (Edit > History).

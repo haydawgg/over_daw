@@ -274,7 +274,11 @@ fn bounce_with_stem_renderer(
 
     let options = ExportOptions {
         overwrite: false,
-        allow_missing_media: true,
+        allow_missing_media: args
+            .get("allow_missing_media")
+            .map(|v| v.as_bool().ok_or("allow_missing_media must be a boolean"))
+            .transpose()?
+            .unwrap_or(false),
         project_path,
         cancel: Some(&cancel),
         ..Default::default()
@@ -312,15 +316,23 @@ fn bounce_with_stem_renderer(
                     "track_id": track.id, "name": track.name, "stage": stage, "error": error
                 })
             };
-            let stem_summary =
-                match render_stem(project, &stem_path, stem_cfg, options, &[track.id]) {
-                    Ok(summary) => summary,
-                    Err(ExportError::Cancelled) => return Err(ExportError::Cancelled.to_string()),
-                    Err(err) => {
-                        stem_failures.push(failure("render", err.to_string()));
-                        continue;
-                    }
-                };
+            let stem_summary = match render_stem(
+                project,
+                &stem_path,
+                stem_cfg,
+                ExportOptions {
+                    allow_missing_media: false,
+                    ..options
+                },
+                &[track.id],
+            ) {
+                Ok(summary) => summary,
+                Err(ExportError::Cancelled) => return Err(ExportError::Cancelled.to_string()),
+                Err(err) => {
+                    stem_failures.push(failure("render", err.to_string()));
+                    continue;
+                }
+            };
             check_cancelled()?;
             // The decoder owns the samples. Free the stem's disk space before
             // rendering the next track, even when this one cannot be decoded.
@@ -367,6 +379,9 @@ fn bounce_with_stem_renderer(
     }
 
     let mut diagnostics = Vec::new();
+    if !summary.omissions.is_empty() {
+        diagnostics.push(format!("Incomplete bounce: {} media source(s) omitted. See omissions; level and spectrum describe only the audio that rendered.",summary.omissions.len()));
+    }
     if mix.clipped {
         diagnostics.push(format!(
             "Master clipped (peak {:.2} dBFS). Lower track levels or mount a Limiter on master.",
@@ -452,6 +467,7 @@ fn bounce_with_stem_renderer(
 
     Ok(json!({
         "wav_path": wav_path,
+        "partial": !summary.omissions.is_empty(), "omissions": summary.omissions,
         "range": range.label(),
         "render": {
             "range": range.label(),
@@ -574,34 +590,33 @@ fn compute_spectral_balance(
         if pos >= left.len() && pos > 0 {
             break;
         }
-        for i in 0..FFT_SIZE {
-            let sample = left
-                .get(pos + i)
-                .zip(right.get(pos + i))
-                .map_or(0.0, |(l, r)| 0.5 * (*l + *r));
-            window[i] = sample * hann[i];
-        }
-        fft_magnitudes(&window, &mut mags);
-        for (bin, &mag) in mags.iter().enumerate().skip(1) {
-            let hz = bin as f64 * bin_hz;
-            let energy = f64::from(mag) * f64::from(mag);
-            let band_idx = if (20.0..60.0).contains(&hz) {
-                Some(0)
-            } else if (60.0..250.0).contains(&hz) {
-                Some(1)
-            } else if (250.0..500.0).contains(&hz) {
-                Some(2)
-            } else if (500.0..2000.0).contains(&hz) {
-                Some(3)
-            } else if (2000.0..6000.0).contains(&hz) {
-                Some(4)
-            } else if (6000.0..=20000.0).contains(&hz) {
-                Some(5)
-            } else {
-                None
-            };
-            if let Some(idx) = band_idx {
-                bands[idx] += energy;
+        // Sum the independent channel powers, never a phase-sensitive mono fold-down.
+        for channel in [left, right] {
+            for i in 0..FFT_SIZE {
+                window[i] = channel.get(pos + i).copied().unwrap_or(0.0) * hann[i];
+            }
+            fft_magnitudes(&window, &mut mags);
+            for (bin, &mag) in mags.iter().enumerate().skip(1) {
+                let hz = bin as f64 * bin_hz;
+                let energy = f64::from(mag) * f64::from(mag);
+                let band_idx = if (20.0..60.0).contains(&hz) {
+                    Some(0)
+                } else if (60.0..250.0).contains(&hz) {
+                    Some(1)
+                } else if (250.0..500.0).contains(&hz) {
+                    Some(2)
+                } else if (500.0..2000.0).contains(&hz) {
+                    Some(3)
+                } else if (2000.0..6000.0).contains(&hz) {
+                    Some(4)
+                } else if (6000.0..=20000.0).contains(&hz) {
+                    Some(5)
+                } else {
+                    None
+                };
+                if let Some(idx) = band_idx {
+                    bands[idx] += energy;
+                }
             }
         }
         if pos + FFT_SIZE >= left.len() {
@@ -834,16 +849,26 @@ mod tests {
     #[test]
     fn silence_requires_a_playback_clip_overlapping_the_half_open_loop() {
         let mut project = short_loop();
+        let dir = tempfile::tempdir().unwrap();
+        let silent = dir.path().join("available-silence.wav");
+        let zero = vec![0.; 48000];
+        crate::test_support::write_test_stereo_wav(&silent, 48000, &zero, &zero);
         project.transport.loop_region.start_tick = 240;
         let outside = project.tracks[0].id;
         project.tracks[0].clips.clear();
         project.add_clip(outside, "Before", 0, 240).unwrap();
         project
-            .add_audio_clip(outside, "After", "missing.wav", 480, 120)
+            .add_audio_clip(outside, "After", silent.to_string_lossy(), 480, 120)
             .unwrap();
         let crossing = project.add_track("Crossing").unwrap();
         project
-            .add_audio_clip(crossing, "Crosses start", "missing.wav", 120, 121)
+            .add_audio_clip(
+                crossing,
+                "Crosses start",
+                silent.to_string_lossy(),
+                120,
+                121,
+            )
             .unwrap();
         let inside = project.add_track("Inside").unwrap();
         project.add_clip(inside, "Inside", 300, 120).unwrap();
@@ -851,7 +876,6 @@ mod tests {
         project.add_clip(muted, "Muted", 300, 120).unwrap();
         project.track_mut(muted).unwrap().clips[0].muted = true;
 
-        let dir = tempfile::tempdir().unwrap();
         let args = json!({"output_path": dir.path().join("mix.wav"), "tail_secs": 0.1});
         let report = bounce_and_analyze_project(&project, None, args.as_object().unwrap()).unwrap();
         assert_eq!(report["render"]["start_tick"], 240);
