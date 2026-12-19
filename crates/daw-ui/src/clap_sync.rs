@@ -519,10 +519,7 @@ impl DawApp {
                 let Some(rec) = self.clap.mounted.get_mut(&(track.id, role)) else {
                     continue;
                 };
-                if rec.config.bundle_path != cfg.bundle_path
-                    || rec.config.plugin_id != cfg.plugin_id
-                    || rec.config.state_blob != cfg.state_blob
-                {
+                if !same_device(&rec.config, cfg) || rec.config.state_blob != cfg.state_blob {
                     continue;
                 }
                 let Some(loaded) = self.clap.instances.get_mut(&rec.instance_id) else {
@@ -575,10 +572,7 @@ impl DawApp {
             let Some(rec) = self.clap.mounted.get_mut(&(daw_core::MASTER_BUS_ID, role)) else {
                 continue;
             };
-            if rec.config.bundle_path != cfg.bundle_path
-                || rec.config.plugin_id != cfg.plugin_id
-                || rec.config.state_blob != cfg.state_blob
-            {
+            if !same_device(&rec.config, cfg) || rec.config.state_blob != cfg.state_blob {
                 continue;
             }
             let Some(loaded) = self.clap.instances.get_mut(&rec.instance_id) else {
@@ -766,15 +760,12 @@ impl DawApp {
                     && self.clap.mounted.get(&key).is_some_and(|rec| {
                         rec.instance_id == id
                             && !rec.config.isolated
-                            && rec.config.uid == cfg.uid
-                            && rec.config.plugin_id == cfg.plugin_id
-                            && rec.config.bundle_path == cfg.bundle_path
+                            && same_device(&rec.config, cfg)
                     })
                     && self.clap.instances.contains_key(&id)
             });
             if let Some(rec) = self.clap.mounted.get_mut(&key)
-                && rec.config.bundle_path == cfg.bundle_path
-                && rec.config.plugin_id == cfg.plugin_id
+                && same_device(&rec.config, cfg)
                 && rec.config.isolated == cfg.isolated
             {
                 let state_current = rec.config.state_blob == cfg.state_blob || {
@@ -810,8 +801,6 @@ impl DawApp {
                     }
                 };
                 if state_current {
-                    // Identical plug-ins may have traded slots.
-                    rec.config.uid = cfg.uid;
                     rec.config.state_blob = cfg.state_blob.clone();
                 }
                 if state_current || switching.is_some() {
@@ -1098,6 +1087,15 @@ impl DawApp {
     }
 }
 
+/// Two slots can contain identical copies, even with byte-identical state. A
+/// live native window (and its DSP) belongs to its device, not its position.
+fn same_device(a: &daw_core::ClapPluginConfig, b: &daw_core::ClapPluginConfig) -> bool {
+    a.uid == b.uid && a.plugin_id == b.plugin_id && a.bundle_path == b.bundle_path
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_editor_test;
+
 /// Isolates `node` with `initial_state`, formatting a uniform fail-closed
 /// message on error.
 fn isolate_node_with(
@@ -1364,6 +1362,80 @@ mod tests {
         let slot = (track_id, ClapPluginRole::Effect(0));
         assert_eq!(engine.is_clap_node_isolated(slot.0, slot.1), isolated);
         (app, engine, slot)
+    }
+
+    // A physical editor belongs to a device instance, never to a numbered slot.
+    #[test]
+    fn duplicate_inserts_do_not_retarget_existing_editors_after_a_reorder() {
+        for master in [false, true] {
+            let (mut app, mut engine, (track_id, _)) = setup_delay_app(false);
+            let mut duplicate = app.project.tracks[0].clap_effects[0].clone();
+            duplicate.uid = 0;
+            let owner = if master {
+                daw_core::MASTER_BUS_ID
+            } else {
+                track_id
+            };
+            if master {
+                app.project.master_effects = vec![duplicate.clone(), duplicate];
+            } else {
+                app.project.tracks[0].clap_effects.push(duplicate);
+            }
+            app.project.normalize_plugin_refs();
+            let [first, second] = [0, 1].map(|i| (owner, ClapPluginRole::Effect(i)));
+            let sync = |app: &mut DawApp, engine: &mut daw_engine::AudioEngine| {
+                for _ in 0..4 {
+                    app.sync_clap_plugins_at_rate(48_000, None, false);
+                    pump_engine(engine);
+                    app.drain_clap_garbage();
+                    if !app.clap.mount_backlog {
+                        return;
+                    }
+                }
+                panic!("fixture mounts never completed");
+            };
+            sync(&mut app, &mut engine);
+            let before = [first, second].map(|key| app.clap.mounted[&key].clone());
+            assert_ne!(before[0].config.uid, before[1].config.uid);
+            assert_eq!(before[0].config.state_blob, before[1].config.state_blob);
+            app.clap.editor_slot = Some(first);
+            let editing = app.editing_insert();
+            if master {
+                app.project.master_effects.swap(0, 1);
+            } else {
+                app.project.tracks[0].clap_effects.swap(0, 1);
+            }
+            app.restore_insert_editor(editing);
+            // A UI frame can snapshot while the project reorder is committed
+            // but before the graph has remounted. Do not overwrite a new
+            // device's saved state with the old slot's live parameters.
+            let live = app
+                .clap
+                .instances
+                .get_mut(&before[0].instance_id)
+                .unwrap()
+                .save_state()
+                .unwrap();
+            assert_ne!(live.as_slice(), before[0].config.state_blob.as_ref());
+            assert!(app.snapshot_all_clap_states_into_project().is_empty());
+            let reordered = if master {
+                &app.project.master_effects
+            } else {
+                &app.project.tracks[0].clap_effects
+            };
+            assert_eq!(reordered[0].state_blob, before[1].config.state_blob);
+            assert_eq!(reordered[1].state_blob, before[0].config.state_blob);
+            sync(&mut app, &mut engine);
+            assert_eq!(app.clap.editor_slot, Some(second));
+            for (index, key) in [first, second].iter().enumerate() {
+                let after = &app.clap.mounted[key];
+                assert_eq!(after.config.uid, before[1 - index].config.uid);
+                assert_ne!(
+                    after.instance_id, before[index].instance_id,
+                    "an existing native editor would now control the other insert"
+                );
+            }
+        }
     }
 
     #[test]

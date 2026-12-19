@@ -42,6 +42,13 @@ mounting a device, omit `slot` to infer its role or specify it for dual-role
 devices. A supplied effect index must already exist. Parameter IDs and exact
 names are safest; an ambiguous partial name returns choices instead of guessing.
 
+**Recorded performances.** Read the desktop's actual/configured recording
+targets with `get_recording_status`; it does not open any input. Use
+`list_clip_takes` then `choose_clip_take` to propose an existing audio or MIDI
+take for a whole clip or a particular passage. Review the proposal before
+calling `apply_preview`. See [production parity and a complete take-comp
+example](production-parity.md), including what still needs a person in the DAW.
+
 **Rendering.** A missing take stops the bounce by default; no file is published.
 Only use `allow_missing_media: true` for a knowingly incomplete preview. Read
 `partial`, `omissions`, and `stem_coverage` before treating a measurement as a

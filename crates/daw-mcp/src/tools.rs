@@ -42,6 +42,7 @@ mod orientation;
 mod preview;
 mod production;
 mod sample_search;
+mod takes;
 mod timeline_audio;
 pub use preview::{BatchPreview, ChangeKind, PreviewChange, accept_preview};
 pub use preview::{SessionMemory, discard_preview, select_preview};
@@ -152,6 +153,10 @@ pub trait LiveHostBackend {
     fn session_access(&self) -> Value {
         json!({"read_only":false,"recording":false})
     }
+    /// Read the native recorder without opening any audio or MIDI resources.
+    fn recording_status(&self, _offset: usize, _limit: usize) -> Result<Value, String> {
+        Err("Recording status requires a live desktop session".into())
+    }
     fn edit_blocker(&self) -> Option<String> {
         None
     }
@@ -234,6 +239,17 @@ pub fn call_tool(
         }
         "apply_preview" => accept_preview(host, preview::required_id(args_obj)?),
         "audition_preview" => Err("Audition requires the desktop audio worker".into()),
+        "get_recording_status" => takes::recording_status(host, args_obj),
+        "list_clip_takes" => takes::list(host.project(), args_obj),
+        // A standalone request stages, never publishes. It uses exactly the same
+        // stale-preview / recording / write-access guards as a take in a batch.
+        "choose_clip_take" => handle_batch(
+            host,
+            json!({"dry_run":true,"keep_previous":true,
+            "label":"Choose recorded take","actions":[{"tool":name,"args":args_obj}]})
+            .as_object()
+            .unwrap(),
+        ),
         "get_session_overview" => Ok(build_session_overview(host)),
         "get_clip_detail" => get_clip_detail(host.project(), args_obj),
         "list_plugins" => Ok(list_plugins(host, args_obj)),
@@ -408,6 +424,14 @@ fn handle_batch(
             None => Map::new(),
             _ => return Err(batch_error(idx, tool, "", "Expected an arguments object")),
         };
+        if tool == "choose_clip_take" && !dry_run {
+            return Err(batch_error(
+                idx,
+                tool,
+                "",
+                "Take changes require a dry_run and acceptance of its preview_id.",
+            ));
+        }
         if !supports_batch_action(tool) {
             return Err(batch_error(
                 idx,
@@ -579,6 +603,7 @@ pub(crate) fn supports_batch_action(name: &str) -> bool {
             | "edit_automation"
             | "edit_drum_hits"
             | "apply_groove"
+            | "choose_clip_take"
             | "mix_snapshot"
             | "create_track"
             | "set_track_mix"
@@ -605,6 +630,7 @@ fn sync_for_action(name: &str) -> EditSync {
         }
         "edit_clips" | "edit_drum_hits" | "apply_groove" => EditSync::SEQUENCE,
         "edit_audio_clips" | "place_audio_sample" => EditSync::AUDIO,
+        "choose_clip_take" => EditSync::AUDIO | EditSync::SEQUENCE,
         "set_track_mix" | "edit_automation" | "mix_snapshot" => {
             EditSync::TRACKS | EditSync::SEQUENCE
         }
@@ -637,6 +663,7 @@ fn apply_project_action(
             production::clips(project, args, name == "edit_audio_clips", focus)
         }
         "edit_automation" => production::automation(project, args, focus),
+        "choose_clip_take" => takes::choose(project, args, focus),
         "mix_snapshot" => production::mix(project, args),
         "apply_groove" => production::groove(project, args, focus),
         "edit_drum_hits" => production::drum(project, args, focus),
@@ -770,6 +797,7 @@ fn summarize_track(track: &Track, meter: &daw_core::SignatureMap) -> Value {
                 "start_pos": meter.position(c.start_tick).to_string(),
                 "end_pos": meter.position(c.start_tick.saturating_add(c.length_ticks)).to_string(),
                 "note_count": c.notes.len(),
+                "take_count":c.takes.len(),
                 "has_pattern": c.pattern.is_some(),
                 "looped": c.looped,
                 "loop_length_ticks": c.loop_length_ticks,
@@ -785,6 +813,7 @@ fn summarize_track(track: &Track, meter: &daw_core::SignatureMap) -> Value {
                 "id": c.id,
                 "name": c.name,
                 "file_path": c.file_path,
+                "take_count":c.takes.len(),
                 "start_tick": c.start_tick,
                 "length_ticks": c.length_ticks,
                 "gain": c.gain,

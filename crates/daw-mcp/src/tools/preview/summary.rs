@@ -220,6 +220,12 @@ fn midi_details(a: Option<&Clip>, b: Option<&Clip>) -> Vec<String> {
         delta(&mut out, "Takes", x.takes.len(), y.takes.len());
         delta(
             &mut out,
+            "Active take",
+            x.active_take + 1,
+            y.active_take + 1,
+        );
+        delta(
+            &mut out,
             "Trimmed takes",
             x.trimmed_takes.len(),
             y.trimmed_takes.len(),
@@ -260,6 +266,14 @@ fn midi_details(a: Option<&Clip>, b: Option<&Clip>) -> Vec<String> {
         }
     } else if let Some(clip) = a.or(b) {
         out.push(format!("{} notes", clip.notes.len()));
+        if !clip.takes.is_empty() {
+            out.push(format!(
+                "Take {} · ticks {}..{}",
+                clip.active_take + 1,
+                clip.start_tick,
+                clip.start_tick.saturating_add(clip.length_ticks)
+            ));
+        }
     }
     out
 }
@@ -387,6 +401,12 @@ pub(crate) fn changes(before: &Project, after: &Project) -> Vec<PreviewChange> {
             }
             if let (Some(l), Some(r)) = (x, y) {
                 delta(&mut details, "Start (ticks)", l.start_tick, r.start_tick);
+                delta(
+                    &mut details,
+                    "Active take",
+                    l.active_take + 1,
+                    r.active_take + 1,
+                );
                 delta(&mut details, "Gain", l.gain, r.gain);
                 delta(&mut details, "Fade in", l.fade_in_ticks, r.fade_in_ticks);
                 delta(&mut details, "Fade out", l.fade_out_ticks, r.fade_out_ticks);
@@ -397,6 +417,13 @@ pub(crate) fn changes(before: &Project, after: &Project) -> Vec<PreviewChange> {
                     l.length_ticks,
                     r.length_ticks,
                 );
+            } else if !clip.takes.is_empty() {
+                details.push(format!(
+                    "Take {} · ticks {}..{}",
+                    clip.active_take + 1,
+                    clip.start_tick,
+                    clip.end_tick()
+                ));
             }
             rows.push(PreviewChange {
                 kind,
