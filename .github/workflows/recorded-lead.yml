@@ -1,0 +1,52 @@
+name: Beat to recorded lead
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/recorded-lead.yml'
+      - 'scripts/walk-beat-to-export.sh'
+      - 'scripts/beat_walk/**'
+      - 'crates/daw-ui/src/capture/**'
+      - 'crates/daw-ui/src/capture.rs'
+      - 'crates/daw-ui/src/pattern_desk/**'
+      - 'crates/daw-ui/src/recording/**'
+      - 'crates/daw-ui/src/project_files*'
+      - 'crates/daw-ui/src/project_files/**'
+      - 'crates/daw-ui/src/keyboard_input.rs'
+permissions:
+  contents: read
+jobs:
+  native-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check
+          save-if: false
+      - name: Native dependencies and private virtual device
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libasound2-dev libasound2-plugins libudev-dev libxkbcommon-dev libxkbcommon-x11-dev liblilv-dev xvfb xauth mesa-vulkan-drivers ffmpeg pulseaudio pulseaudio-utils
+      - run: cargo build --locked -p daw-ui --bin daw-ui -p daw-engine --bin overdaw-plugin-host
+      - name: Check the audio verifier fails closed
+        run: python3 -I scripts/beat_walk/test_verify.py
+      - name: Record, Stop, save, relaunch, play and export
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          WGPU_BACKEND: vulkan
+          LP_NUM_THREADS: '2'
+          WALK_TIMEOUT: '240'
+        run: xvfb-run -a -s '-screen 0 1440x960x24' bash scripts/walk-beat-to-export.sh target/debug/daw-ui "$RUNNER_TEMP/beat-lead"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: beat-lead-evidence
+          path: ${{ runner.temp }}/beat-lead/
+          retention-days: 14
+          if-no-files-found: ignore

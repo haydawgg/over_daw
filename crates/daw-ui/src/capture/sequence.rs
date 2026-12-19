@@ -7,7 +7,8 @@
 //!
 //! Frames may also hold `"alt": true`; `"pick": "/abs/out.wav"`, which answers
 //! the next file picker with that path (`""` cancels it); and `"wait": true`,
-//! which holds the frame until a running export finishes. A scripted run never
+//! which waits for an export/save. `advance_ticks` waits for real transport progress;
+//! use it off-loop. `pressed: true/false` with `key` holds/releases a note. A scripted run never
 //! opens a native file dialog: a picker with no queued answer is cancelled.
 //! A picked save path that exists counts as consent to replace it.
 use std::collections::{HashMap, VecDeque};
@@ -33,6 +34,10 @@ struct Frame {
     shift: bool,
     alt: bool,
     key: String,
+    /// Omitted sends a tap; an explicit edge allows a held instrument key.
+    pressed: Option<bool>,
+    /// Advance this many song ticks after entering this frame, without faking time.
+    advance_ticks: Option<u64>,
     text: String,
     /// Answer for the next file picker; an empty string cancels it.
     pick: Option<String>,
@@ -58,6 +63,7 @@ pub(crate) struct Sequence {
     picks: VecDeque<Option<PathBuf>>,
     /// The frame whose `pick` was already queued, so a held frame queues once.
     queued: Option<usize>,
+    entered_at_tick: u64,
 }
 
 impl Sequence {
@@ -84,6 +90,7 @@ impl Sequence {
             completed: Arc::default(),
             picks: VecDeque::new(),
             queued: None,
+            entered_at_tick: 0,
         }
     }
 
@@ -97,12 +104,13 @@ impl Sequence {
         answer
     }
 
-    /// `exporting`: an export is still rendering, which holds a `wait` frame.
+    /// Waits read device-driven transport and background I/O without simulating either.
     pub(crate) fn input(
         &mut self,
         ctx: &egui::Context,
         input: &mut egui::RawInput,
-        exporting: bool,
+        io_busy: bool,
+        playhead: u64,
     ) {
         if input.viewport_id != egui::ViewportId::ROOT {
             return;
@@ -126,12 +134,17 @@ impl Sequence {
         let frame = &self.frames[self.index];
         if self.queued != Some(self.index) {
             self.queued = Some(self.index);
+            self.entered_at_tick = playhead;
             if let Some(pick) = &frame.pick {
                 self.picks
                     .push_back((!pick.is_empty()).then(|| PathBuf::from(pick)));
             }
         }
-        if frame.wait && exporting {
+        if (frame.wait && io_busy)
+            || frame
+                .advance_ticks
+                .is_some_and(|n| playhead.saturating_sub(self.entered_at_tick) < n)
+        {
             // Hold without a screenshot; the frame runs once the render ends.
             self.active = false;
             input.events.push(Event::PointerMoved(self.pointer));
@@ -181,7 +194,10 @@ impl Sequence {
         }
         if !frame.key.is_empty() {
             let key = egui::Key::from_name(&frame.key).expect("capture key");
-            for pressed in [true, false] {
+            for pressed in [true, false]
+                .into_iter()
+                .filter(|edge| frame.pressed.is_none_or(|p| *edge == p))
+            {
                 input.events.push(Event::Key {
                     key,
                     physical_key: None,
@@ -259,7 +275,7 @@ mod tests {
     fn step(seq: &mut Sequence, exporting: bool) -> Vec<Event> {
         let ctx = egui::Context::default();
         let mut raw = egui::RawInput::default();
-        seq.input(&ctx, &mut raw, exporting);
+        seq.input(&ctx, &mut raw, exporting, 0);
         if seq.active {
             seq.index += 1;
             seq.completed.fetch_add(1, Ordering::Release);
@@ -278,7 +294,7 @@ mod tests {
             // by one script frame.
             std::thread::sleep(std::time::Duration::from_millis(5));
             let mut raw = egui::RawInput::default();
-            seq.input(&ctx, &mut raw, false);
+            seq.input(&ctx, &mut raw, false, 0);
             times.push(raw.time.expect("scripted time"));
             seq.index += 1;
             seq.completed.fetch_add(1, Ordering::Release);
@@ -307,6 +323,37 @@ mod tests {
             let m = pressed.expect("key press sent");
             assert!(m.alt && m.shift == shift && !m.command, "{m:?}");
         }
+    }
+
+    #[test]
+    fn held_notes_and_clock_waits_do_not_repeat_an_edge_or_advance_a_stalled_transport() {
+        let mut seq = Sequence::from_json(
+            r#"[{"key":"A","pressed":true},{"advance_ticks":480},{"key":"A","pressed":false}]"#,
+        );
+        let edges = |events: Vec<Event>| {
+            events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Key {
+                        key: egui::Key::A,
+                        pressed,
+                        ..
+                    } => Some(*pressed),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(edges(step(&mut seq, false)), [true]);
+        let ctx = egui::Context::default();
+        for (tick, ready) in [(900, false), (900, false), (1379, false), (1380, true)] {
+            let mut raw = egui::RawInput::default();
+            seq.input(&ctx, &mut raw, false, tick);
+            assert_eq!(seq.active, ready);
+            assert!(edges(raw.events).is_empty());
+        }
+        seq.index += 1;
+        seq.completed.fetch_add(1, Ordering::Release);
+        assert_eq!(edges(step(&mut seq, false)), [false]);
     }
 
     #[test]
