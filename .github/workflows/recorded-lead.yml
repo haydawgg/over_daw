@@ -7,13 +7,13 @@ on:
       - '.github/workflows/recorded-lead.yml'
       - 'scripts/walk-beat-to-export.sh'
       - 'scripts/beat_walk/**'
-      - 'crates/daw-ui/src/capture/**'
-      - 'crates/daw-ui/src/capture.rs'
-      - 'crates/daw-ui/src/pattern_desk/**'
-      - 'crates/daw-ui/src/recording/**'
-      - 'crates/daw-ui/src/project_files*'
-      - 'crates/daw-ui/src/project_files/**'
-      - 'crates/daw-ui/src/keyboard_input.rs'
+      - 'crates/daw-ui/**'
+      - 'crates/daw-core/**'
+      - 'crates/daw-engine/**'
+      - 'crates/daw-save/**'
+      - 'crates/daw-plugins/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
 permissions:
   contents: read
 jobs:

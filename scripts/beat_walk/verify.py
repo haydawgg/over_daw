@@ -34,6 +34,14 @@ def hit(clip, lane, step):
     return clip["pattern"]["variations"][0].get(str(lane * 64 + step))
 
 
+def check_hold_ticks(durations):
+    # Both key-downs in frames.py span at least 600 engine ticks independently
+    # of the contents of the saved file. Allow one 16th-note grid's half-step
+    # (120 ticks) for quantization and device-clock publication jitter.
+    check(all(n >= 600-120 for n in durations),
+          f"recorded holds match the independent 600-tick gesture (minimum 480; got {durations})")
+
+
 def inspect_song(before, project):
     baseline = one((c for c in track(before, "Drums 2")["clips"] if c.get("pattern")),
                    "one original before the copy was placed")
@@ -60,7 +68,8 @@ def inspect_song(before, project):
                     notes.append((tick, n["duration_ticks"], n["pitch"], t["id"], c))
     notes.sort(key=lambda n: n[0])
     check([n[2] for n in notes] == list(PITCHES), "exactly C4 then D5 in the new bar-6 phrase")
-    check(all(tid == lead["id"] and not c.get("muted") and length >= 240 and
+    check_hold_ticks([n[1] for n in notes])
+    check(all(tid == lead["id"] and not c.get("muted") and
               at + length <= c["start_tick"] + c["length_ticks"]
               for at, length, _, tid, c in notes), "both sustained, untrimmed notes are on the lead")
     check(notes[1][0] > notes[0][0] + notes[0][1] + 240, "a rest separates the final D5")

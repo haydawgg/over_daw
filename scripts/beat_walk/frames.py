@@ -88,7 +88,12 @@ advance(600)
 frames.append({"key": "L", "pressed": False})
 advance(100)
 key("Home")  # Stop; record/save use the app, not a fabricated take or file.
-command("save as", pick=str(out / "walk.overdaw.json")); wait_io()
+# The fuzzy query also matches "Save as Track Template". Click the precise
+# project action, not the currently highlighted search result.
+key("K", cmd=True)
+frames.append({"text": "save as"})
+idle()
+click("Save As…", pick=str(out / "walk.overdaw.json")); wait_io()
 key("Q", cmd=True)  # native quit after Stop and save
 write("record")
 

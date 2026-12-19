@@ -28,6 +28,16 @@ class SignalTest(unittest.TestCase):
                 s[i] += .15*math.sin(2*math.pi*f*i/gate.RATE)
         return s
 
+    def test_truncated_midi_and_equally_truncated_audio_do_not_validate_each_other(self):
+        # A round trip that damages the late note in *both* MIDI and waveform
+        # agrees with itself. The independently specified input duration wins.
+        with redirect_stdout(io.StringIO()):
+            trimmed = [self.notes[0], (.70, .90, 74)]
+            gate.phrase_signal(self.make(truncate_final=True), trimmed, "self-consistent damage")
+            gate.check_hold_ticks([608, 594])
+            with self.assertRaises(gate.GateError):
+                gate.check_hold_ticks([608, 300])
+
     def test_good_phrase_and_three_false_green_controls(self):
         with redirect_stdout(io.StringIO()):
             gate.phrase_signal(self.make(), self.notes, "good")

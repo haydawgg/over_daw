@@ -622,7 +622,9 @@ fn palette_score(entry: &PaletteEntry, query: &str) -> Option<u32> {
         PaletteAction::Command(id) => id.aliases(),
         _ => &[],
     };
-    if label == query {
+    // A dialog ellipsis is presentation, not an extra word in the command name.
+    // Otherwise "save as" ties with the earlier "Save as Track Template".
+    if label == query || label.strip_suffix('…') == Some(query) {
         return Some(0);
     }
     // A single letter remains a normal text query, not an accidental
@@ -941,6 +943,24 @@ mod tests {
                 .find(|e| e.enabled)
                 .unwrap();
             assert_eq!(first.action, PaletteAction::Command(id), "{query}");
+        }
+    }
+
+    #[test]
+    fn save_as_prefers_the_project_dialog_without_hiding_track_template_save() {
+        let app = DawApp::new();
+        let entries = app.palette_entries(&egui::Context::default());
+        for (query, command) in [
+            ("save as", CommandId::SaveAs),
+            ("save as…", CommandId::SaveAs),
+            ("save as track template", CommandId::SaveTrackTemplate),
+        ] {
+            let matches = rank_palette_entries(&entries, query);
+            assert_eq!(
+                matches[0].action,
+                PaletteAction::Command(command),
+                "{query}"
+            );
         }
     }
 
