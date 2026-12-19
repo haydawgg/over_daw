@@ -1,5 +1,5 @@
 //! Child-only nodes: plug-ins that run in `overdaw-plugin-host` with no
-//! in-process instance at all (LV2). The DAW side is built from the
+//! in-process instance at all (LV2, Linux VST3, and isolated offline Linux CLAP). The DAW side is built from the
 //! descriptor the child sends at INIT, so the rack, automation, bypass,
 //! crash and latency handling are the same as for isolated CLAP.
 
@@ -95,7 +95,7 @@ impl ChildControl {
         )
     }
 
-    pub(super) fn save(&mut self) -> Result<Vec<u8>, ClapHostError> {
+    pub(super) fn save(&mut self, plugin_id: &str) -> Result<Vec<u8>, ClapHostError> {
         let blob = self.state.save(SAVE_TIMEOUT).ok_or_else(|| {
             ClapHostError::State(if self.state.crashed() {
                 "isolated plug-in exited or stopped responding. Reload the last captured state"
@@ -107,18 +107,22 @@ impl ChildControl {
         // Refresh the generic controls from the authoritative child. A
         // VST3 reply wraps the project state with the values; the project
         // keeps only the state, as the bridge saves it elsewhere.
-        let (values, blob): (Vec<(u32, f64, String)>, Vec<u8>) =
-            if let Some((values, state)) = decode_vst3_state(&blob) {
-                (values, state.to_vec())
-            } else if let Some((values, _)) = decode_lv2_state(&blob) {
-                let values = values
-                    .into_iter()
-                    .map(|(id, value)| (id, f64::from(value), String::new()))
-                    .collect();
-                (values, blob)
-            } else {
-                (Vec::new(), blob)
-            };
+        let (values, blob): (Vec<(u32, f64, String)>, Vec<u8>) = if is_vst3_plugin_id(plugin_id)
+            && let Some((values, state)) = decode_vst3_state(&blob)
+        {
+            (values, state.to_vec())
+        } else if is_lv2_plugin_id(plugin_id)
+            && let Some((values, _)) = decode_lv2_state(&blob)
+        {
+            let values = values
+                .into_iter()
+                .map(|(id, value)| (id, f64::from(value), String::new()))
+                .collect();
+            (values, blob)
+        } else {
+            // CLAP state is opaque, even if its prefix resembles another format.
+            (Vec::new(), blob)
+        };
         for (id, value, text) in values {
             let Some(index) = self.params.iter().position(|p| p.id == id) else {
                 continue;

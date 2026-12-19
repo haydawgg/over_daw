@@ -614,3 +614,114 @@ fn older_delay_projects_restore_free_time_and_disable_duck_on_an_edited_instance
     plugin.load_state(&edited).unwrap();
     assert_eq!(plugin.save_state().unwrap(), canonical);
 }
+
+/// The same track/return/group/master render must produce the same samples
+/// with a local or isolated CLAP, and isolation must actually use helpers.
+/// Launch a child test process so CLAP_PATH never affects parallel tests.
+#[cfg(target_os = "linux")]
+#[test]
+fn isolated_clap_export_runs_the_real_bundle_only_in_helpers() {
+    const NAME: &str = "isolated_clap_export_runs_the_real_bundle_only_in_helpers";
+    let exe = std::env::current_exe().unwrap();
+    if let Some(work) = std::env::var_os("OVERDAW_TEST_CLAP_EXPORT_WORK") {
+        let work = Path::new(&work);
+        let bundle = work.join("test.clap");
+        let trace = work.join("init.log");
+        let mut song = session(work, true);
+        let mut eq = effect("org.overdaw.eq");
+        eq.state_blob =
+            daw_plugins::preset_state(&eq.plugin_id, &[(daw_plugins::host_api::eq::OUTPUT, -6.0)])
+                .unwrap()
+                .into();
+        song.tracks[0].clap_effects.push(eq);
+        let reference = export(&song, &work.join("reference.wav"));
+        assert!(reference.iter().any(|s| s.abs() > 0.05));
+
+        // If the control sounds identical without a key, this would not
+        // catch an auxiliary input lost at the process boundary.
+        let mut unkeyed = song.clone();
+        let ret = unkeyed.tracks.iter_mut().find(|t| t.is_return()).unwrap();
+        ret.clap_effects[0].sidechain_track_id = None;
+        let unkeyed = export(&unkeyed, &work.join("unkeyed.wav"));
+        assert!(
+            reference
+                .iter()
+                .zip(unkeyed)
+                .any(|(a, b)| (a - b).abs() > 1e-5),
+            "the fixture must audibly exercise the sidechain"
+        );
+        // Four slots use the same bundle: the track EQ, a group limiter,
+        // a sidechained return compressor and the master limiter.
+        for fx in song
+            .tracks
+            .iter_mut()
+            .flat_map(|t| &mut t.clap_effects)
+            .chain(&mut song.master_effects)
+        {
+            fx.bundle_path = bundle.to_string_lossy().into_owned();
+            fx.isolated = true;
+        }
+        let isolated = export(&song, &work.join("isolated.wav"));
+        // Avoid printing tens of thousands of samples on a mismatch.
+        let assert_reference = |samples: &[f32]| {
+            assert_eq!(samples.len(), reference.len());
+            if let Some(i) = samples
+                .iter()
+                .zip(&reference)
+                .position(|(a, b)| a.to_bits() != b.to_bits())
+            {
+                panic!(
+                    "stereo sample {i}: got {}, expected {}",
+                    samples[i], reference[i]
+                );
+            }
+        };
+        assert_reference(&isolated);
+        let pid = std::process::id();
+        let read_pids = || {
+            std::fs::read_to_string(&trace)
+                .unwrap()
+                .lines()
+                .map(|s| s.parse::<u32>().unwrap())
+                .collect::<std::collections::HashSet<_>>()
+        };
+        let pids = read_pids();
+        assert!(
+            !pids.contains(&pid),
+            "the export process initialized the isolated CLAP"
+        );
+        assert_eq!(pids.len(), 4, "each mounted slot needs a helper: {pids:?}");
+
+        // The explicitly non-isolated mode stays local.
+        std::fs::write(&trace, "").unwrap();
+        for fx in song
+            .tracks
+            .iter_mut()
+            .flat_map(|t| &mut t.clap_effects)
+            .chain(&mut song.master_effects)
+        {
+            fx.isolated = false;
+        }
+        assert_reference(&export(&song, &work.join("local.wav")));
+        assert_eq!(read_pids(), std::collections::HashSet::from([pid]));
+        return;
+    }
+
+    let library = exe
+        .ancestors()
+        .map(|dir| dir.join("examples/libclap_test_entry.so"))
+        .find(|path| path.is_file())
+        .expect("build the CLAP fixture: cargo build -p daw-engine --example clap_test_entry");
+    let work = tempfile::tempdir().unwrap();
+    std::fs::copy(library, work.path().join("test.clap")).unwrap();
+    let trace = work.path().join("init.log");
+    std::fs::File::create(&trace).unwrap();
+    let status = std::process::Command::new(exe)
+        .args(["--exact", NAME, "--nocapture"])
+        .env("CLAP_PATH", work.path())
+        .env("OVERDAW_TEST_CLAP_INIT_LOG", trace)
+        .env("OVERDAW_TEST_CLAP_EXPORT_WORK", work.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
