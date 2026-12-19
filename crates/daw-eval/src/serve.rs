@@ -23,6 +23,9 @@ pub struct Session {
     pub by_tool: BTreeMap<String, u64>,
     pub failed_by_tool: BTreeMap<String, u64>,
     pub resources_read: Vec<String>,
+    /// Edit revision at the last successful beat_report and bounce.
+    pub report_revision: Option<u64>,
+    pub bounce_revision: Option<u64>,
 }
 
 impl Session {
@@ -37,6 +40,9 @@ impl Session {
             "by_tool": self.by_tool,
             "failed_by_tool": self.failed_by_tool,
             "resources_read": self.resources_read,
+            // Did the model check its final version, or edit after checking?
+            "beat_report_after_last_edit": self.report_revision == Some(host.revision()),
+            "bounced_after_last_edit": self.bounce_revision == Some(host.revision()),
         })
     }
 }
@@ -135,6 +141,10 @@ fn one(
         if error.is_some() {
             session.errors += 1;
             *session.failed_by_tool.entry(name.clone()).or_default() += 1;
+        } else if name == "beat_report" {
+            session.report_revision = Some(host.revision());
+        } else if name == "bounce_and_analyze" {
+            session.bounce_revision = Some(host.revision());
         }
     }
     if let Some(uri) = &resource
@@ -274,6 +284,7 @@ mod tests {
         assert_eq!(session["pending_preview"], true, "{session:#}");
         assert_eq!(session["failed_by_tool"]["no_such_tool"], 1);
         assert_eq!(session["resources_read"], json!(["overdaw://guide/beats"]));
+        assert_eq!(session["beat_report_after_last_edit"], false, "never ran");
         let log = std::fs::read_to_string(dir.path().join("calls.jsonl")).unwrap();
         let entries: Vec<Value> = log
             .lines()
@@ -283,5 +294,43 @@ mod tests {
         assert_eq!(entries[1]["tool"], "create_track");
         assert_eq!(entries[1]["args"]["plugin"], "drums");
         assert_eq!(entries[3]["ok"], false);
+    }
+
+    #[test]
+    fn session_knows_whether_the_final_version_was_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = Outputs {
+            log: None,
+            session: Some(dir.path().join("session.json")),
+        };
+        let call = |id: u32, name: &str, args: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","arguments":{args}}}}}"#
+            )
+        };
+        let run = |lines: Vec<String>| {
+            let mut host = HeadlessHost::new(HeadlessHost::empty_project(), None, Vec::new());
+            serve(
+                &mut host,
+                lines.join("\n").as_bytes(),
+                std::io::sink(),
+                &outputs,
+            )
+            .unwrap();
+            serde_json::from_str::<Value>(
+                &std::fs::read_to_string(dir.path().join("session.json")).unwrap(),
+            )
+            .unwrap()
+        };
+        let edit = call(1, "create_track", r#"{"name":"Drums","plugin":"drums"}"#);
+        let report = call(2, "beat_report", "{}");
+        let s = run(vec![edit.clone(), report.clone()]);
+        assert_eq!(s["beat_report_after_last_edit"], true, "{s:#}");
+        assert_eq!(s["bounced_after_last_edit"], false);
+        let s = run(vec![report.clone(), edit.clone()]);
+        assert_eq!(
+            s["beat_report_after_last_edit"], false,
+            "edited after the check"
+        );
     }
 }

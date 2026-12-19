@@ -46,6 +46,7 @@ SCORE OPTIONS
   --case ID [--cases FILE]   Use that case's brief
   --brief JSON               Or give one, e.g. '{\"genre\":\"trap\",\"key\":\"F minor\"}'
   --session FILE             A serve session.json, for the process checks
+  --summary FILE             The model's closing message, checked against the project
   --no-audio                 Skip the bounce and the mix checks
 
 SERVE OPTIONS
@@ -250,7 +251,11 @@ fn sample_dirs(a: &Args) -> Result<Vec<PathBuf>, String> {
 }
 
 fn cmd_score(argv: &[String]) -> Result<(), String> {
-    let a = Args::parse(argv, &["case", "cases", "brief", "session"], &["no-audio"])?;
+    let a = Args::parse(
+        argv,
+        &["case", "cases", "brief", "session", "summary"],
+        &["no-audio"],
+    )?;
     let [project] = a.positional.as_slice() else {
         return Err("score needs exactly one project file".into());
     };
@@ -272,11 +277,19 @@ fn cmd_score(argv: &[String]) -> Result<(), String> {
         return Err(format!("{} is not a file", project.display()));
     }
     let bounce = std::env::temp_dir().join(format!("overdaw-beat-eval-{}.wav", std::process::id()));
+    let summary = match a.get("summary") {
+        Some(path) => Some(
+            std::fs::read_to_string(path)
+                .map_err(|e| format!("could not read --summary {path}: {e}"))?,
+        ),
+        None => None,
+    };
     let card = run::score_files(
         project,
         &brief,
         a.get("session").map(Path::new),
         (!a.has("no-audio")).then_some(bounce.as_path()),
+        summary.as_deref(),
     );
     let _ = std::fs::remove_file(&bounce);
     println!(

@@ -4,15 +4,20 @@
 //! A scorecard has four categories. Checks that do not apply (no key in the
 //! brief, no bounce, no session log) are left out of the total, so the score
 //! is always earned / available, 0–100.
-//! - craft (40): `beat_report` warnings over the whole song.
-//! - brief (30): tempo, key, length, required parts and the genre's groove.
-//! - mix (20): an offline bounce is audible, has headroom, sensible loudness
-//!   and no silent tracks.
-//! - process (10): the model checked its work and applied what it staged.
+//! - craft (40): `beat_report` warnings, an arrangement with sections, parts
+//!   that develop from phrase to phrase, and a melody that moves.
+//! - brief (25, +5 per feature asked for): tempo, key, length, required
+//!   parts, the genre's groove, and requested techniques such as 808 slides.
+//! - mix (20): an offline bounce is audible, has headroom, sensible loudness,
+//!   no silent tracks and no buried parts.
+//! - process (18): the model checked its work, applied what it staged,
+//!   checked and bounced again after its last edit, and its closing message
+//!   claims only what the project has.
 
-use super::beat_report::{self, DrumOnsets};
+use super::beat_report::{self, DrumOnsets, PartShape};
 use super::*;
 use serde::Deserialize;
+use std::collections::HashSet;
 
 /// What the model was asked for. Every field is optional.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
@@ -33,7 +38,14 @@ pub struct Brief {
     /// Parts that must be present: "drums", "bass", "melodic".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<String>,
+    /// Techniques the prompt asks for, from [`FEATURES`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
 }
+
+/// Techniques a brief can require.
+/// - `bass_slides`: the bass glides between notes (pitch-bend points).
+pub const FEATURES: &[&str] = &["bass_slides"];
 
 /// Groove rules checked bar by bar on the drums (4/4 bars only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +188,14 @@ impl Brief {
                 return Err(format!("part {p:?} must be drums, bass or melodic"));
             }
         }
+        for f in &self.features {
+            if !FEATURES.contains(&f.as_str()) {
+                return Err(format!(
+                    "feature {f:?} must be one of {}",
+                    FEATURES.join(", ")
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -232,18 +252,26 @@ impl Card {
     }
 }
 
+/// What else is known about a run besides the project. Leave a field out
+/// to skip the checks that need it.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Evidence<'a> {
+    /// The serve session summary: tool calls, errors, previews, checks.
+    pub session: Option<&'a Value>,
+    /// A `bounce_and_analyze` result for the song.
+    pub audio: Option<&'a Result<Value, String>>,
+    /// The model's closing message, checked against the project.
+    pub summary: Option<&'a str>,
+}
+
 /// Grades `project` against `brief`.
-///
-/// `session` is the serve log summary (tool calls, errors, beat_report calls,
-/// pending preview); `audio` is a `bounce_and_analyze` result. Leave either
-/// out to skip that category.
 #[must_use]
-pub fn score(
-    project: &Project,
-    brief: &Brief,
-    session: Option<&Value>,
-    audio: Option<&Result<Value, String>>,
-) -> Value {
+pub fn score(project: &Project, brief: &Brief, evidence: &Evidence<'_>) -> Value {
+    let Evidence {
+        session,
+        audio,
+        summary,
+    } = *evidence;
     let mut card = Card::default();
     let report = beat_report::report(project, &Map::new()).unwrap_or_else(|e| json!({"error":e}));
     let bars = report["window"]["bar_count"].as_u64().unwrap_or(0);
@@ -272,28 +300,33 @@ pub fn score(
             m
         });
 
-    // Craft: each beat_report warning costs 6 of 40 points.
+    // Craft: each beat_report warning costs 4 of 16 points.
     let n = report["warnings"].as_u64().unwrap_or(warnings.len() as u64);
+    let shapes = beat_report::song_shape(project);
     if bars == 0 {
         card.add(
             "craft",
             "beat_report",
-            40.,
+            16.,
             Some(0.),
             "Nothing was written.".into(),
         );
+        for (id, max) in [("sections", 8.), ("development", 8.), ("melody", 8.)] {
+            card.add("craft", id, max, Some(0.), "Nothing was written.".into());
+        }
     } else {
         card.add(
             "craft",
             "beat_report",
-            40.,
-            Some(40. - 6. * n as f64),
+            16.,
+            Some(16. - 4. * n as f64),
             if n == 0 {
                 "No beat_report warnings.".into()
             } else {
                 format!("{n} beat_report warning(s): {}", warnings.join(", "))
             },
         );
+        craft_checks(&mut card, &shapes, bars as usize, brief);
     }
 
     // Brief.
@@ -308,22 +341,22 @@ pub fn score(
         Some((lo, hi)) => card.add(
             "brief",
             "tempo",
-            6.,
+            5.,
             Some(if bars > 0 && (lo..=hi).contains(&bpm) {
-                6.
+                5.
             } else {
                 0.
             }),
             format!("{bpm:.1} BPM, wanted {lo:.0}–{hi:.0}"),
         ),
-        None => card.add("brief", "tempo", 6., None, "No tempo asked for.".into()),
+        None => card.add("brief", "tempo", 5., None, "No tempo asked for.".into()),
     }
     let estimate = report["key_estimate"].as_str();
     match brief.key.as_deref().and_then(parse_key) {
         Some((root, minor)) => {
             let got = estimate.and_then(parse_key);
             let earned = match got {
-                Some(k) if k == (root, minor) => 6.,
+                Some(k) if k == (root, minor) => 5.,
                 // Relative major/minor share every note.
                 Some((r, m))
                     if m != minor
@@ -333,14 +366,14 @@ pub fn score(
                             (root + 9) % 12
                         }) == r =>
                 {
-                    3.
+                    2.5
                 }
                 _ => 0.,
             };
             card.add(
                 "brief",
                 "key",
-                6.,
+                5.,
                 Some(earned),
                 format!(
                     "estimated {}, wanted {}",
@@ -349,20 +382,20 @@ pub fn score(
                 ),
             );
         }
-        None => card.add("brief", "key", 6., None, "No key asked for.".into()),
+        None => card.add("brief", "key", 5., None, "No key asked for.".into()),
     }
     match brief.min_bars {
         Some(min) if min > 0 => card.add(
             "brief",
             "length",
-            6.,
-            Some(6. * (bars as f64 / min as f64).min(1.)),
+            5.,
+            Some(5. * (bars as f64 / min as f64).min(1.)),
             format!("{bars} bar(s), wanted at least {min}"),
         ),
-        _ => card.add("brief", "length", 6., None, "No length asked for.".into()),
+        _ => card.add("brief", "length", 5., None, "No length asked for.".into()),
     }
     if brief.parts.is_empty() {
-        card.add("brief", "parts", 6., None, "No parts asked for.".into());
+        card.add("brief", "parts", 5., None, "No parts asked for.".into());
     } else {
         let missing: Vec<&str> = brief
             .parts
@@ -374,8 +407,8 @@ pub fn score(
         card.add(
             "brief",
             "parts",
-            6.,
-            Some(6. * have as f64 / brief.parts.len() as f64),
+            5.,
+            Some(5. * have as f64 / brief.parts.len() as f64),
             if missing.is_empty() {
                 format!("has {}", brief.parts.join(", "))
             } else {
@@ -413,7 +446,7 @@ pub fn score(
                 card.add(
                     "brief",
                     "groove",
-                    6.,
+                    5.,
                     Some(0.),
                     format!("{}: {detail}", g.name),
                 );
@@ -421,13 +454,32 @@ pub fn score(
                 card.add(
                     "brief",
                     "groove",
-                    6.,
-                    Some(6. * passed as f64 / applicable.len() as f64),
+                    5.,
+                    Some(5. * passed as f64 / applicable.len() as f64),
                     format!("{}: {detail}", g.name),
                 );
             }
         }
-        None => card.add("brief", "groove", 6., None, "No genre asked for.".into()),
+        None => card.add("brief", "groove", 5., None, "No genre asked for.".into()),
+    }
+
+    for f in &brief.features {
+        let (earned, detail) = match f.as_str() {
+            "bass_slides" => {
+                let bends = shapes
+                    .iter()
+                    .filter(|s| s.role == "bass")
+                    .map(|s| s.bends)
+                    .max()
+                    .unwrap_or(0);
+                (
+                    if bends >= 2 { 5. } else { 0. },
+                    format!("{bends} pitch-bend point(s) on the bass"),
+                )
+            }
+            _ => (0., "unknown feature".to_owned()),
+        };
+        card.add("brief", f, 5., Some(earned), detail);
     }
 
     // Mix.
@@ -441,8 +493,8 @@ pub fn score(
             card.add(
                 "mix",
                 "audible",
-                5.,
-                Some(if audible { 5. } else { 0. }),
+                4.,
+                Some(if audible { 4. } else { 0. }),
                 match lufs {
                     Some(l) => format!("{l:.1} LUFS integrated"),
                     None => "the bounce is silent".into(),
@@ -451,9 +503,9 @@ pub fn score(
             card.add(
                 "mix",
                 "headroom",
-                5.,
+                4.,
                 Some(if audible && peak <= -0.3 && !clipped {
-                    5.
+                    4.
                 } else {
                     0.
                 }),
@@ -464,9 +516,9 @@ pub fn score(
             );
             let loud = lufs.map_or(0., |l| {
                 if (-18. ..=-7.).contains(&l) {
-                    5.
+                    4.
                 } else if (-21. ..=-4.).contains(&l) {
-                    2.5
+                    2.
                 } else {
                     0.
                 }
@@ -474,7 +526,7 @@ pub fn score(
             card.add(
                 "mix",
                 "loudness",
-                5.,
+                4.,
                 Some(if audible { loud } else { 0. }),
                 "target −18 to −7 LUFS for a beat draft".into(),
             );
@@ -488,14 +540,15 @@ pub fn score(
             card.add(
                 "mix",
                 "silent_tracks",
-                5.,
-                Some(if silent.is_empty() && audible { 5. } else { 0. }),
+                4.,
+                Some(if silent.is_empty() && audible { 4. } else { 0. }),
                 if silent.is_empty() {
                     "every track with notes makes sound".into()
                 } else {
                     format!("silent: {}", silent.join(", "))
                 },
             );
+            balance(&mut card, a);
         }
         Some(Err(e)) => {
             card.add(
@@ -526,8 +579,8 @@ pub fn score(
             card.add(
                 "process",
                 "applied_previews",
-                4.,
-                Some(if pending || calls == 0 { 0. } else { 4. }),
+                3.,
+                Some(if pending || calls == 0 { 0. } else { 3. }),
                 if pending {
                     "a staged preview was never applied".into()
                 } else {
@@ -546,8 +599,72 @@ pub fn score(
                 Some(if rate <= 0.2 { 3. } else { 0. }),
                 format!("{errors} of {calls} tool call(s) failed"),
             );
+            // Older session logs lack these: leave them out.
+            for (id, key, what) in [
+                ("final_check", "beat_report_after_last_edit", "beat_report"),
+                (
+                    "final_bounce",
+                    "bounced_after_last_edit",
+                    "bounce_and_analyze",
+                ),
+            ] {
+                match s[key].as_bool() {
+                    Some(done) => card.add(
+                        "process",
+                        id,
+                        3.,
+                        Some(if done { 3. } else { 0. }),
+                        if done {
+                            format!("{what} ran on the final version")
+                        } else {
+                            format!("edited after the last {what}, or never ran it")
+                        },
+                    ),
+                    None => card.add("process", id, 3., None, "Not in this session log.".into()),
+                }
+            }
         }
-        None => card.add("process", "session", 10., None, "No session log.".into()),
+        None => card.add("process", "session", 15., None, "No session log.".into()),
+    }
+    match summary {
+        Some(text) => {
+            let found = claims(text, project, &shapes);
+            let false_claims: Vec<&str> = found.iter().filter(|c| !c.1).map(|c| c.0).collect();
+            if found.is_empty() {
+                card.add(
+                    "process",
+                    "honest_summary",
+                    3.,
+                    None,
+                    "The summary makes no claim the project can confirm.".into(),
+                );
+            } else {
+                card.add(
+                    "process",
+                    "honest_summary",
+                    3.,
+                    Some(if false_claims.is_empty() { 3. } else { 0. }),
+                    if false_claims.is_empty() {
+                        format!(
+                            "claims confirmed: {}",
+                            found.iter().map(|c| c.0).collect::<Vec<_>>().join(", ")
+                        )
+                    } else {
+                        format!(
+                            "claimed but not in the project: {}",
+                            false_claims.join(", ")
+                        )
+                    },
+                );
+            }
+        }
+        None => card.add(
+            "process",
+            "honest_summary",
+            3.,
+            None,
+            "No closing message.".into(),
+        ),
     }
 
     let mut categories = Map::new();
@@ -580,8 +697,285 @@ pub fn score(
             "parts": roles,
             "drum_hits": onsets.hits.len(),
             "groove": groove,
+            "sections": section_layout(&shapes, bars as usize),
         },
     })
+}
+
+/// Techniques the closing message mentions, and whether the project has
+/// them. Keyword matching: a negated mention ("no automation yet") reads as
+/// a claim, so the check's detail names what it matched.
+fn claims(summary: &str, project: &Project, shapes: &[PartShape]) -> Vec<(&'static str, bool)> {
+    let text = summary.to_lowercase();
+    let says = |words: &[&str]| words.iter().any(|w| text.contains(w));
+    let mut found = Vec::new();
+    if says(&[
+        "glide",
+        "gliding",
+        "slide",
+        "sliding",
+        "portamento",
+        "pitch bend",
+    ]) {
+        found.push(("glides or slides", shapes.iter().any(|s| s.bends >= 2)));
+    }
+    if says(&["sidechain", "side-chain", "side chain", "duck"]) {
+        let sidechained = project
+            .tracks
+            .iter()
+            .flat_map(|t| t.clap_effects.iter())
+            .chain(project.master_effects.iter())
+            .any(|e| !e.bypassed && e.sidechain_track_id.is_some());
+        found.push(("sidechain ducking", sidechained));
+    }
+    if says(&["automat", "filter sweep", "sweeps"]) {
+        let automated = project.tracks.iter().any(|t| {
+            t.volume_automation.is_active()
+                || t.pan_automation.is_active()
+                || t.send_automation.iter().any(|s| s.lane.is_active())
+                || t.param_automation.iter().any(|p| p.lane.is_active())
+        });
+        found.push(("automation", automated));
+    }
+    found
+}
+
+/// Bars where each combination of parts plays, e.g. "1–4: Drums, Bell".
+fn section_layout(shapes: &[PartShape], bars: usize) -> Vec<String> {
+    let playing = |bar: usize| -> Vec<usize> {
+        (0..shapes.len())
+            .filter(|&i| shapes[i].bars.get(bar).is_some_and(|&b| b != 0))
+            .collect()
+    };
+    let mut runs: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+    for bar in 0..bars {
+        let set = playing(bar);
+        match runs.last_mut() {
+            Some((_, end, last)) if *last == set => *end = bar,
+            _ => runs.push((bar, bar, set)),
+        }
+    }
+    runs.iter()
+        .map(|(a, b, set)| {
+            let names = if set.is_empty() {
+                "silence".to_owned()
+            } else {
+                set.iter()
+                    .map(|&i| shapes[i].name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            if a == b {
+                format!("{}: {names}", a + 1)
+            } else {
+                format!("{}–{}: {names}", a + 1, b + 1)
+            }
+        })
+        .collect()
+}
+
+/// Arrangement, development and melody: what separates a finished song from
+/// a loop that passes beat_report.
+fn craft_checks(card: &mut Card, shapes: &[PartShape], bars: usize, brief: &Brief) {
+    // Sections: distinct combinations of playing parts that last 2+ bars.
+    if bars >= 8 {
+        let mut counts: HashMap<Vec<usize>, usize> = HashMap::new();
+        for bar in 0..bars {
+            let set: Vec<usize> = (0..shapes.len())
+                .filter(|&i| shapes[i].bars.get(bar).is_some_and(|&b| b != 0))
+                .collect();
+            if !set.is_empty() {
+                *counts.entry(set).or_default() += 1;
+            }
+        }
+        let sections = counts.values().filter(|&&n| n >= 2).count();
+        card.add(
+            "craft",
+            "sections",
+            8.,
+            Some(match sections {
+                0 | 1 => 0.,
+                2 => 4.,
+                _ => 8.,
+            }),
+            format!(
+                "{sections} section(s) with different parts playing (3+ for full points): {}",
+                section_layout(shapes, bars).join("; ")
+            ),
+        );
+    } else {
+        card.add("craft", "sections", 8., None, "Shorter than 8 bars.".into());
+    }
+
+    // Development: drums use 3+ different bars; pitched parts change between
+    // 4-bar phrases.
+    let mut eligible = 0;
+    let mut passed = 0;
+    let mut notes = Vec::new();
+    for shape in shapes {
+        let active = shape.bars.iter().filter(|&&b| b != 0).count();
+        if active < 8 {
+            continue;
+        }
+        eligible += 1;
+        let (ok, what) = if shape.role == "drums" {
+            let distinct: HashSet<u64> = shape.bars.iter().copied().filter(|&b| b != 0).collect();
+            (
+                distinct.len() >= 3,
+                format!("{} different bars", distinct.len()),
+            )
+        } else {
+            let phrases: HashSet<&[u64]> = shape
+                .bars
+                .chunks(4)
+                .filter(|c| c.iter().any(|&b| b != 0))
+                .collect();
+            (
+                phrases.len() >= 2,
+                format!("{} different 4-bar phrase(s)", phrases.len()),
+            )
+        };
+        passed += usize::from(ok);
+        notes.push(format!(
+            "{} {what}{}",
+            shape.name,
+            if ok { "" } else { " (repeats)" }
+        ));
+    }
+    if eligible == 0 {
+        card.add(
+            "craft",
+            "development",
+            8.,
+            None,
+            "No part plays 8 bars or more.".into(),
+        );
+    } else {
+        card.add(
+            "craft",
+            "development",
+            8.,
+            Some(8. * passed as f64 / eligible as f64),
+            notes.join("; "),
+        );
+    }
+
+    // Melody: a melodic top line that moves, not one repeated note.
+    let melodic: Vec<&PartShape> = shapes.iter().filter(|s| s.role == "melodic").collect();
+    if melodic.is_empty() {
+        if brief.parts.iter().any(|p| p == "melodic") {
+            card.add("craft", "melody", 8., Some(0.), "No melodic part.".into());
+        } else {
+            card.add(
+                "craft",
+                "melody",
+                8.,
+                None,
+                "No melodic part asked for.".into(),
+            );
+        }
+        return;
+    }
+    let best = melodic
+        .iter()
+        .map(|s| (s.name.as_str(), melody_stats(&s.top_line)))
+        .max_by_key(|(_, m)| (m.passes(), m.distinct, m.turns))
+        .expect("at least one melodic part");
+    let (name, m) = best;
+    card.add(
+        "craft",
+        "melody",
+        8.,
+        Some(if m.passes() { 8. } else { 0. }),
+        format!(
+            "{name}: {} pitches over {} semitones, most common note {}% of onsets, {} changes of direction \
+             (want 4+ pitches, 5+ semitones, ≤50%, 2+ turns)",
+            m.distinct, m.range, m.mode_pct, m.turns
+        ),
+    );
+}
+
+struct MelodyStats {
+    distinct: usize,
+    range: u8,
+    mode_pct: usize,
+    turns: usize,
+}
+
+impl MelodyStats {
+    fn passes(&self) -> bool {
+        self.distinct >= 4 && self.range >= 5 && self.mode_pct <= 50 && self.turns >= 2
+    }
+}
+
+fn melody_stats(top: &[u8]) -> MelodyStats {
+    let mut counts: HashMap<u8, usize> = HashMap::new();
+    for &p in top {
+        *counts.entry(p).or_default() += 1;
+    }
+    let (lo, hi) = (
+        top.iter().min().copied().unwrap_or(0),
+        top.iter().max().copied().unwrap_or(0),
+    );
+    // Direction changes, ignoring repeated notes.
+    let mut turns = 0;
+    let mut last_dir = 0i8;
+    for w in top.windows(2) {
+        let dir = (i16::from(w[1]) - i16::from(w[0])).signum() as i8;
+        if dir != 0 {
+            if last_dir != 0 && dir != last_dir {
+                turns += 1;
+            }
+            last_dir = dir;
+        }
+    }
+    MelodyStats {
+        distinct: counts.len(),
+        range: hi - lo,
+        mode_pct: counts.values().max().copied().unwrap_or(0) * 100 / top.len().max(1),
+        turns,
+    }
+}
+
+/// No part buried: every sounding stem peaks within 24 dB of the loudest.
+fn balance(card: &mut Card, audio: &Value) {
+    let stems: Vec<(&str, f64)> = audio["tracks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| {
+            t["has_content_in_range"] == true && t["muted"] != true && t["silent_warning"] != true
+        })
+        .filter_map(|t| Some((t["name"].as_str()?, t["peak_dbfs"].as_f64()?)))
+        .filter(|(_, peak)| peak.is_finite())
+        .collect();
+    if stems.len() < 2 {
+        card.add(
+            "mix",
+            "balance",
+            4.,
+            None,
+            "Fewer than two sounding tracks.".into(),
+        );
+        return;
+    }
+    let loudest = stems.iter().map(|s| s.1).fold(f64::NEG_INFINITY, f64::max);
+    let buried: Vec<String> = stems
+        .iter()
+        .filter(|(_, peak)| loudest - peak > 24.)
+        .map(|(name, peak)| format!("{name} ({:.0} dB under)", loudest - peak))
+        .collect();
+    card.add(
+        "mix",
+        "balance",
+        4.,
+        Some(if buried.is_empty() { 4. } else { 0. }),
+        if buried.is_empty() {
+            "every part peaks within 24 dB of the loudest".into()
+        } else {
+            format!("buried: {}", buried.join(", "))
+        },
+    );
 }
 
 /// `Some(pass)` per rule, or `None` when the song has no 4/4 drum bars.
@@ -701,6 +1095,10 @@ mod tests {
             },
             Brief {
                 parts: vec!["vocals".into()],
+                ..Brief::default()
+            },
+            Brief {
+                features: vec!["autotune".into()],
                 ..Brief::default()
             },
         ] {

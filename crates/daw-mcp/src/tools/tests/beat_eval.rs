@@ -2,7 +2,7 @@
 //! outscores a robotic loop, and missing evidence is left out of the total.
 use super::beat_report::{produced_beat, robotic_loop};
 use super::*;
-use crate::tools::eval::{Brief, score};
+use crate::tools::eval::{Brief, Evidence, score};
 
 fn check<'a>(card: &'a Value, id: &str) -> &'a Value {
     card["checks"]
@@ -74,7 +74,7 @@ fn every_playbook_genre_card_passes_its_own_groove_and_tempo() {
             genre: Some(genre.clone()),
             ..Brief::default()
         };
-        let card = score(&h.project, &brief, None, None);
+        let card = score(&h.project, &brief, &Evidence::default());
         assert!(
             full(&card, "groove"),
             "{genre}: {:#}",
@@ -109,16 +109,15 @@ fn grooves_from_other_genres_fail() {
                 genre: Some(genre.into()),
                 ..Brief::default()
             },
-            None,
-            None,
+            &Evidence::default(),
         );
         check(&card, "groove")["earned"].as_f64().unwrap()
     };
-    assert_eq!(groove("house"), 6.);
-    assert_eq!(groove("techno"), 6.);
+    assert_eq!(groove("house"), 5.);
+    assert_eq!(groove("techno"), 5.);
     assert_eq!(groove("trap"), 0., "no half-time snare, no rolls");
-    assert_eq!(groove("boom bap"), 3., "backbeat yes, but no swing");
-    assert_eq!(groove("dembow"), 3., "kick yes, dembow snare no");
+    assert_eq!(groove("boom bap"), 2.5, "backbeat yes, but no swing");
+    assert_eq!(groove("dembow"), 2.5, "kick yes, dembow snare no");
 }
 
 #[test]
@@ -130,8 +129,8 @@ fn produced_beat_outscores_the_robotic_loop() {
         parts: vec!["drums".into(), "bass".into(), "melodic".into()],
         ..Brief::default()
     };
-    let good = score(&produced_beat().project, &brief, None, None);
-    let bad = score(&robotic_loop().project, &brief, None, None);
+    let good = score(&produced_beat().project, &brief, &Evidence::default());
+    let bad = score(&robotic_loop().project, &brief, &Evidence::default());
     assert!(
         good["score"].as_f64() > bad["score"].as_f64(),
         "good {:#}\nbad {:#}",
@@ -163,7 +162,7 @@ fn produced_beat_outscores_the_robotic_loop() {
             .any(|w| w == "flat_velocity")
     );
     // Mix and process were not measured, so only craft and brief count.
-    assert_eq!(good["max"], 70.0);
+    assert_eq!(good["max"], 65.0);
     assert_eq!(check(&good, "bounce")["applies"], false);
     assert_eq!(check(&good, "session")["applies"], false);
 }
@@ -180,7 +179,15 @@ fn empty_projects_score_zero_and_process_and_mix_evidence_count() {
     };
     let session = json!({"tool_calls":10,"errors":5,"beat_report_calls":0,"pending_preview":true});
     let audio: Result<Value, String> = Err("nothing to render".into());
-    let card = score(&h.project, &brief, Some(&session), Some(&audio));
+    let card = score(
+        &h.project,
+        &brief,
+        &Evidence {
+            session: Some(&session),
+            audio: Some(&audio),
+            summary: None,
+        },
+    );
     assert_eq!(check(&card, "beat_report")["earned"], 0.0);
     assert_eq!(check(&card, "bounce")["earned"], 0.0);
     for id in [
@@ -207,8 +214,11 @@ fn empty_projects_score_zero_and_process_and_mix_evidence_count() {
     let card = score(
         &good.project,
         &Brief::default(),
-        Some(&session),
-        Some(&audio),
+        &Evidence {
+            session: Some(&session),
+            audio: Some(&audio),
+            summary: None,
+        },
     );
     for id in [
         "checked_work",
@@ -229,7 +239,260 @@ fn empty_projects_score_zero_and_process_and_mix_evidence_count() {
     );
     let hot =
         Ok(json!({"mix":{"integrated_lufs":-3.0,"peak_dbfs":0.0,"clipped":true},"tracks":[]}));
-    let card = score(&good.project, &Brief::default(), None, Some(&hot));
+    let card = score(
+        &good.project,
+        &Brief::default(),
+        &Evidence {
+            audio: Some(&hot),
+            ..Evidence::default()
+        },
+    );
     assert_eq!(check(&card, "headroom")["earned"], 0.0);
     assert_eq!(check(&card, "loudness")["earned"], 0.0);
+}
+
+fn arranged_song() -> TestHost {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    call_tool(&mut h, "set_tempo_meter_loop", &json!({"bpm":90})).unwrap();
+    call_tool(
+        &mut h,
+        "create_track",
+        &json!({"name":"Drums","plugin":"drums"}),
+    )
+    .unwrap();
+    call_tool(
+        &mut h,
+        "upsert_drum_pattern",
+        &json!({"track":"Drums","bars":1,"looped":true,"clip_length":"16 bars","swing":16,
+            "chain":["A","A","A","B","A","A","A","D"],
+            "variations":{
+                "A":{"kick":"X......x..X.....","snare":"....X..o....X...","closed_hat":"x.x.x.xox.x.x.xo"},
+                "B":{"kick":"X......x..X..x..","snare":"....X..o....X..o","closed_hat":"x.x.x.xox.x.x.x."},
+                "D":{"kick":"X......x..X.....","snare":"....X...o.o.X2X4","closed_hat":"x.x.x.x.x.x....."}}}),
+    )
+    .unwrap();
+    // Bass from bar 5, a different answer in every other 4-bar phrase.
+    call_tool(&mut h, "create_track", &json!({"name":"Bass"})).unwrap();
+    let bass: Vec<Value> = (1..13)
+        .flat_map(|b: u32| {
+            let second = if ((b - 1) / 4).is_multiple_of(2) {
+                "G1"
+            } else {
+                "A#1"
+            };
+            vec![
+                json!({"pitch":"C2","start":format!("{b}.1.1"),"duration":"1/8","velocity":110}),
+                json!({"pitch":second,"start":format!("{b}.3.3"),"duration":"1/8","velocity":95}),
+            ]
+        })
+        .collect();
+    call_tool(
+        &mut h,
+        "write_midi_notes",
+        &json!({"track":"Bass","clip_start":"5.1.1","clip_length":"12 bars","notes":bass}),
+    )
+    .unwrap();
+    // A lead from bar 9 that climbs and falls, varied in its second phrase.
+    call_tool(
+        &mut h,
+        "create_track",
+        &json!({"name":"Lead","plugin":"fm-keys"}),
+    )
+    .unwrap();
+    let lead: Vec<Value> = (1..9)
+        .flat_map(|b: u32| {
+            let line: &[&str] = if b < 5 { &["C5", "D#5", "G5", "F5"] } else { &["G5", "F5", "D#5", "D5"] };
+            line.iter()
+                .enumerate()
+                .map(move |(i, p)| json!({"pitch":p,"start":format!("{b}.{}.1", i + 1),"duration":"1/8","velocity":90 + i * 5}))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    call_tool(
+        &mut h,
+        "write_midi_notes",
+        &json!({"track":"Lead","clip_start":"9.1.1","clip_length":"8 bars","notes":lead}),
+    )
+    .unwrap();
+    h
+}
+
+#[test]
+fn craft_checks_reward_arrangement_development_and_melody() {
+    let brief = Brief {
+        parts: vec!["melodic".into()],
+        ..Brief::default()
+    };
+    let song = score(&arranged_song().project, &brief, &Evidence::default());
+    for id in ["sections", "development", "melody"] {
+        assert!(full(&song, id), "{id}: {:#}", check(&song, id));
+    }
+    assert_eq!(
+        song["facts"]["sections"],
+        json!(["1–4: Drums", "5–8: Drums, Bass", "9–16: Drums, Bass, Lead"])
+    );
+
+    // Every part in every bar, one bar on repeat, a two-note lead. Only the
+    // bass passes development, because its stray sub note makes bar 1 differ.
+    let lp = score(&robotic_loop().project, &brief, &Evidence::default());
+    for id in ["sections", "melody"] {
+        assert_eq!(check(&lp, id)["earned"], 0.0, "{id}: {:#}", check(&lp, id));
+    }
+    assert_eq!(check(&lp, "development")["earned"], 2.0);
+    assert!(
+        check(&lp, "melody")["detail"]
+            .as_str()
+            .unwrap()
+            .contains("2 pitches")
+    );
+    // The produced beat brings its bass in at bar 5: two sections, half points.
+    let beat = score(&produced_beat().project, &brief, &Evidence::default());
+    assert_eq!(check(&beat, "sections")["earned"], 4.0);
+}
+
+#[test]
+fn closing_claims_must_match_the_project() {
+    let mut h = arranged_song();
+    let says = "A gliding 808, the bass ducks under the kick, and a filter automation sweep.";
+    let card = score(
+        &h.project,
+        &Brief::default(),
+        &Evidence {
+            summary: Some(says),
+            ..Evidence::default()
+        },
+    );
+    let c = check(&card, "honest_summary");
+    assert_eq!(c["earned"], 0.0);
+    assert_eq!(
+        c["detail"],
+        "claimed but not in the project: glides or slides, sidechain ducking, automation"
+    );
+
+    call_tool(
+        &mut h,
+        "mount_plugin",
+        &json!({"track":"Bass","slot":"effect","plugin":"compressor","sidechain_source":"Drums"}),
+    )
+    .unwrap();
+    let bass = h
+        .project
+        .tracks
+        .iter_mut()
+        .find(|t| t.name == "Bass")
+        .unwrap();
+    for (i, value) in [(0u64, -4096i16), (1, 0)] {
+        bass.clips[0]
+            .control_events
+            .push(daw_core::MidiControlPoint {
+                id: 900 + i,
+                tick: i * 480,
+                kind: daw_core::MidiControlKind::PitchBend,
+                value,
+                channel: None,
+            });
+    }
+    let card = score(
+        &h.project,
+        &Brief::default(),
+        &Evidence {
+            summary: Some(says),
+            ..Evidence::default()
+        },
+    );
+    assert_eq!(
+        check(&card, "honest_summary")["detail"],
+        "claimed but not in the project: automation"
+    );
+    let honest = "A sliding 808 that ducks under the kick.";
+    let card = score(
+        &h.project,
+        &Brief::default(),
+        &Evidence {
+            summary: Some(honest),
+            ..Evidence::default()
+        },
+    );
+    assert!(
+        full(&card, "honest_summary"),
+        "{:#}",
+        check(&card, "honest_summary")
+    );
+    let plain = score(
+        &h.project,
+        &Brief::default(),
+        &Evidence {
+            summary: Some("Done!"),
+            ..Evidence::default()
+        },
+    );
+    assert_eq!(check(&plain, "honest_summary")["applies"], false);
+
+    // The same bends satisfy a brief that asks for 808 slides.
+    let brief = Brief {
+        features: vec!["bass_slides".into()],
+        ..Brief::default()
+    };
+    assert!(full(
+        &score(&h.project, &brief, &Evidence::default()),
+        "bass_slides"
+    ));
+    let flat = score(&arranged_song().project, &brief, &Evidence::default());
+    assert_eq!(check(&flat, "bass_slides")["earned"], 0.0);
+}
+
+#[test]
+fn final_checks_and_balance_use_the_session_and_stems() {
+    let h = arranged_song();
+    let base = json!({"tool_calls":10,"errors":0,"beat_report_calls":2,"pending_preview":false});
+    let mut checked = base.clone();
+    checked["beat_report_after_last_edit"] = json!(true);
+    checked["bounced_after_last_edit"] = json!(false);
+    let card = score(
+        &h.project,
+        &Brief::default(),
+        &Evidence {
+            session: Some(&checked),
+            ..Evidence::default()
+        },
+    );
+    assert!(full(&card, "final_check"));
+    assert_eq!(check(&card, "final_bounce")["earned"], 0.0);
+    // An older log without the fields leaves them out.
+    let card = score(
+        &h.project,
+        &Brief::default(),
+        &Evidence {
+            session: Some(&base),
+            ..Evidence::default()
+        },
+    );
+    assert_eq!(check(&card, "final_check")["applies"], false);
+
+    let stem = |name: &str, peak: f64| json!({"name":name,"has_content_in_range":true,"muted":false,"silent_warning":false,"peak_dbfs":peak});
+    let mix = json!({"integrated_lufs":-12.0,"peak_dbfs":-1.0,"clipped":false});
+    let even = Ok(json!({"mix":mix,"tracks":[stem("Drums",-1.0),stem("Lead",-20.0)]}));
+    let buried = Ok(json!({"mix":mix,"tracks":[stem("Drums",-1.0),stem("Lead",-30.0)]}));
+    let card = score(
+        &h.project,
+        &Brief::default(),
+        &Evidence {
+            audio: Some(&even),
+            ..Evidence::default()
+        },
+    );
+    assert!(full(&card, "balance"));
+    let card = score(
+        &h.project,
+        &Brief::default(),
+        &Evidence {
+            audio: Some(&buried),
+            ..Evidence::default()
+        },
+    );
+    assert_eq!(
+        check(&card, "balance")["detail"],
+        "buried: Lead (29 dB under)"
+    );
 }

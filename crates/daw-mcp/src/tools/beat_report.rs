@@ -960,3 +960,50 @@ pub(super) fn drum_onsets(p: &Project) -> DrumOnsets {
         hits,
     }
 }
+
+/// One unmuted part of the song, for arrangement and melody checks.
+pub(super) struct PartShape {
+    pub name: String,
+    /// "drums", "bass" or "melodic".
+    pub role: &'static str,
+    /// Per-bar content fingerprint from bar 1, 0 where the part is silent.
+    pub bars: Vec<u64>,
+    /// Highest pitch at each onset, in time order.
+    pub top_line: Vec<u8>,
+    /// Pitch-bend points in the part's unmuted clips.
+    pub bends: usize,
+}
+
+/// Every unmuted, unfrozen part across the whole song.
+pub(super) fn song_shape(p: &Project) -> Vec<PartShape> {
+    let Ok((grid, _)) = window(p, &Map::new()) else {
+        return Vec::new();
+    };
+    let mut budget = MAX_EVENTS;
+    let mut shapes = Vec::new();
+    for t in p.tracks.iter().filter(|t| !t.muted && !t.is_frozen()) {
+        let part = collect(t, &grid, &mut budget);
+        if part.bars.iter().all(|&b| b == 0) {
+            continue;
+        }
+        let mut onsets: BTreeMap<u64, u8> = BTreeMap::new();
+        for e in &part.events {
+            let top = onsets.entry(e.start).or_insert(e.pitch);
+            *top = (*top).max(e.pitch);
+        }
+        shapes.push(PartShape {
+            name: t.name.clone(),
+            role: part.role.label(),
+            bars: part.bars.clone(),
+            top_line: onsets.into_values().collect(),
+            bends: t
+                .clips
+                .iter()
+                .filter(|c| !c.muted)
+                .flat_map(|c| &c.control_events)
+                .filter(|e| e.kind == daw_core::MidiControlKind::PitchBend)
+                .count(),
+        });
+    }
+    shapes
+}

@@ -31,6 +31,7 @@ For each case and run, a folder `beat-eval/<label>/<case>/run-<n>/` gets:
 | `session.json` | Tool call and error counts, `beat_report` calls, whether a preview was left staged |
 | `project.overdaw.json` | The finished project. Open it in OverDAW to listen |
 | `bounce.wav` | The song rendered offline |
+| `summary.txt` | The model's closing message |
 | `score.json` | The scorecard |
 
 `summary.json` and `summary.md` in `beat-eval/<label>/` hold every result, the
@@ -49,10 +50,37 @@ Examples are a brief with no key, `--no-audio`, or no session log.
 
 | Category | Points | Checks |
 | --- | --- | --- |
-| Craft | 40 | `beat_report` over the whole song: each warning costs 6 |
-| Brief | 30 | Tempo in range (the genre's range ±2 BPM unless the brief gives one), estimated key (half points for the relative key), length, required parts, and the genre's groove |
-| Mix | 20 | The bounce is audible, peaks at −0.3 dBFS or lower without clipping, sits between −18 and −7 LUFS, and has no silent tracks |
-| Process | 10 | The model ran `beat_report`, applied what it staged, and fewer than 20% of its tool calls failed |
+| Craft | 40 | `beat_report` over the whole song (16, each warning costs 4); sections (8); development (8); melody (8) |
+| Brief | 25 | 5 each: tempo in range (the genre's range ±2 BPM unless the brief gives one), estimated key (half for the relative key), length, required parts, the genre's groove. +5 for each requested feature |
+| Mix | 20 | 4 each: audible, peaks at −0.3 dBFS or lower without clipping, between −18 and −7 LUFS, no silent tracks, no buried parts |
+| Process | 18 | 3 each: ran `beat_report`, applied what it staged, under 20% failed tool calls, ran `beat_report` on the final version, bounced the final version, and an honest closing message |
+
+The craft checks look for what separates a finished track from a loop that
+passes `beat_report`:
+
+- **Sections**: combinations of playing parts that last two bars or more.
+  Three or more earns full points, two earns half. An intro with drums and
+  keys, then a section where the bass joins, is two. Songs under 8 bars skip
+  this check.
+- **Development**: every part that plays 8 bars or more changes over time.
+  Drums need at least 3 different bars; bass and melodic parts need at least
+  2 different 4-bar phrases.
+- **Melody**: some melodic part's top line uses 4 or more pitches over at
+  least 5 semitones. No single note may take more than half the notes, and
+  the line must change direction at least twice.
+
+**Balance** flags a part that peaks more than 24 dB below the loudest one.
+
+**Honest closing message**: the closing message is checked against the
+project. If it mentions glides or slides, the project needs pitch bends. If
+it mentions sidechain or ducking, it needs an active sidechained effect. If
+it mentions automation or a filter sweep, it needs an active automation
+lane. Messages that claim none of these skip the check. Matching is by
+keyword, so "no automation yet" still counts as a claim. The check's detail
+names what it matched.
+
+The final-version checks use the edit revision. They fail if the model
+edited after its last `beat_report` or bounce.
 
 An untouched project scores 0, even when its default tempo happens to fit.
 
@@ -80,18 +108,19 @@ than 3 runs per case.
 `--agent claude` (the default) runs Claude Code in print mode:
 
 ```sh
-claude -p <prompt> --mcp-config mcp.json --strict-mcp-config \
-  --allowedTools mcp__overdaw --output-format stream-json --verbose
+claude -p <prompt> --mcp-config mcp.json --strict-mcp-config --restricted \
+  --tools ListMcpResourcesTool,ReadMcpResourceTool --allowedTools mcp__overdaw \
+  --output-format stream-json --verbose
 ```
 
-It only connects to the eval server and is allowed only its tools. Add
-`--model` to pick a model, or `--agent-arg` for any other Claude Code
-argument. The cost and turn count from Claude Code's result line go into the
-summary.
+It connects only to the eval server and has only its tools, plus the two
+MCP resource readers it needs to open the guides. Restricted mode ignores
+your user and project settings, so pin the model with `--model` to compare
+runs fairly. `--agent-arg` passes any other Claude Code argument. The cost
+and turn count from Claude Code's result line go into the summary.
 
-Claude Code runs in the run folder, and it still loads `CLAUDE.md` files from
-that folder's parents and your user settings. Put `--out` outside your
-projects so their instructions don't reach the model.
+Claude Code runs in the run folder. Put `--out` outside your projects so
+their `CLAUDE.md` files can't reach the model.
 
 Any other CLI works through `--agent-cmd`, a shell command with placeholders.
 Each placeholder is replaced by a shell-quoted value:
@@ -126,14 +155,16 @@ server's own instructions and guides teach.
 ```
 
 Every brief field is optional: `genre`, `bpm` (`[low, high]`), `key`,
-`min_bars` and `parts` (`drums`, `bass`, `melodic`). Use your own file with
+`min_bars`, `parts` (`drums`, `bass`, `melodic`) and `features`.
+`bass_slides` is the only feature so far: the bass needs pitch bends. Use your own file with
 `--cases`. `overdaw-beat-eval cases` lists them.
 
 ## Other commands
 
 - `score PROJECT --case ID` or `--brief JSON` scores any saved project,
   including one made in the desktop app. Add `--session` with a
-  `session.json` for the process checks.
+  `session.json` for the process checks, and `--summary` with the model's
+  closing message for the honesty check.
 - `serve --project FILE` runs the headless MCP server on stdio for scripted
   sessions. `--start demo` or `--start FILE` picks the starting project, and
   `--samples DIR` gives `search_samples` a library to search. Only built-in

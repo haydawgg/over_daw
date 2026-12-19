@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use daw_core::Project;
-use daw_mcp::tools::eval::{self, Brief};
+use daw_mcp::tools::eval::{self, Brief, Evidence};
 use serde_json::{Map, Value, json};
 
 use crate::cases::CaseFile;
@@ -19,6 +19,7 @@ pub const PROJECT_FILE: &str = "project.overdaw.json";
 pub const SESSION_FILE: &str = "session.json";
 pub const LOG_FILE: &str = "calls.jsonl";
 pub const BOUNCE_FILE: &str = "bounce.wav";
+pub const SUMMARY_FILE: &str = "summary.txt";
 
 /// Which model CLI drives the session.
 #[derive(Debug, Clone)]
@@ -149,6 +150,12 @@ fn run_one(opts: &RunOptions, prompt: &str, brief: &Brief, dir: &Path) -> Result
                 .arg(&mcp_config)
                 .args([
                     "--strict-mcp-config",
+                    // No user or project settings, no code-running tools:
+                    // only the OverDAW tools and the MCP resource readers
+                    // the guides need.
+                    "--restricted",
+                    "--tools",
+                    "ListMcpResourcesTool,ReadMcpResourceTool",
                     "--allowedTools",
                     "mcp__overdaw",
                     "--output-format",
@@ -214,14 +221,19 @@ fn run_one(opts: &RunOptions, prompt: &str, brief: &Brief, dir: &Path) -> Result
     let seconds = started.elapsed().as_secs_f64();
 
     let session = dir.join(SESSION_FILE);
+    let agent_log = std::fs::read_to_string(dir.join("agent.log")).unwrap_or_default();
+    let summary = closing_message(&agent_log);
+    if let Some(text) = &summary {
+        std::fs::write(dir.join(SUMMARY_FILE), text).map_err(|e| e.to_string())?;
+    }
     let card = score_files(
         &project,
         brief,
         session.exists().then_some(session.as_path()),
         opts.audio.then(|| dir.join(BOUNCE_FILE)).as_deref(),
+        summary.as_deref(),
     );
     write_json(&dir.join("score.json"), &card)?;
-    let agent_log = std::fs::read_to_string(dir.join("agent.log")).unwrap_or_default();
     Ok(json!({
         "score": card["score"],
         "categories": percent_by_category(&card),
@@ -243,6 +255,7 @@ pub fn score_files(
     brief: &Brief,
     session: Option<&Path>,
     bounce: Option<&Path>,
+    summary: Option<&str>,
 ) -> Value {
     let (p, load_error) = match Project::load_from_file(project) {
         Ok(p) => (p, None),
@@ -261,7 +274,12 @@ pub fn score_files(
         args.insert("output_path".into(), json!(wav));
         daw_mcp::analysis::bounce_and_analyze_project(&p, Some(project), &args)
     });
-    let mut card = eval::score(&p, brief, session.as_ref(), audio.as_ref());
+    let evidence = Evidence {
+        session: session.as_ref(),
+        audio: audio.as_ref(),
+        summary,
+    };
+    let mut card = eval::score(&p, brief, &evidence);
     if let Some(err) = load_error {
         card["load_error"] = json!(err);
     }
@@ -281,6 +299,28 @@ fn percent_by_category(card: &Value) -> Value {
         }
     }
     Value::Object(out)
+}
+
+/// The agent's closing message: the text of Claude Code's result line, or,
+/// for other agents, the end of what they printed.
+fn closing_message(log: &str) -> Option<String> {
+    if let Some(r) = log
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["type"] == "result")
+    {
+        return r["result"].as_str().map(str::to_owned);
+    }
+    let text = log.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let start = text.len().saturating_sub(2000);
+    let start = (start..text.len())
+        .find(|&i| text.is_char_boundary(i))
+        .unwrap_or(0);
+    Some(text[start..].to_owned())
 }
 
 /// Cost, turns and time from a Claude Code `stream-json` result line, when
@@ -450,15 +490,28 @@ fn round1(x: f64) -> f64 {
     (x * 10.).round() / 10.
 }
 
+/// The OverDAW source tree this program was built from, with `-dirty` when
+/// it has uncommitted changes. The eval itself runs elsewhere.
 fn git_commit() -> Option<String> {
-    let out = Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-C", env!("CARGO_MANIFEST_DIR")])
+            .args(args)
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    let commit = git(&["rev-parse", "--short", "HEAD"])?;
+    let dirty =
+        git(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
+    Some(if dirty {
+        format!("{commit}-dirty")
+    } else {
+        commit
+    })
 }
 
 /// A readable summary of one eval.

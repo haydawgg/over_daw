@@ -202,7 +202,8 @@ pub(super) fn produced_beat() -> TestHost {
     assert!(kicks > 0);
     // Bass enters at bar 5 and only sounds between kicks.
     run(&mut h, "create_track", json!({"name":"Bass"}));
-    let bass = notes(5..17, |b| {
+    // Note starts are clip-local: bar 1 of the clip is song bar 5.
+    let bass = notes(1..13, |b| {
         let root = if b % 2 == 1 { "C2" } else { "F1" };
         vec![
             json!({"pitch":root,"start":format!("{b}.1.1"),"duration":"1/8","velocity":112}),

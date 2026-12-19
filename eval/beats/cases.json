@@ -24,7 +24,7 @@
     {
       "id": "drill-uk",
       "prompt": "Make a UK drill beat at 142 BPM in G minor. 16 bars with drums, sliding 808s and dark strings or piano.",
-      "brief": {"genre": "drill", "key": "G minor", "min_bars": 16, "parts": ["drums", "bass", "melodic"]}
+      "brief": {"genre": "drill", "key": "G minor", "min_bars": 16, "parts": ["drums", "bass", "melodic"], "features": ["bass_slides"]}
     },
     {
       "id": "techno-drive",
