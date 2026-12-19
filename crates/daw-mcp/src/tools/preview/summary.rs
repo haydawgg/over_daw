@@ -380,8 +380,7 @@ pub(crate) fn changes(before: &Project, after: &Project) -> Vec<PreviewChange> {
             if x.is_none() {
                 details.push(format!("Source: {}", clip.file_path));
                 details.push(format!(
-                    "Track {} · ticks {}–{}",
-                    track_id.unwrap_or_default(),
+                    "Track {id} · ticks {}–{}",
                     clip.start_tick,
                     clip.end_tick()
                 ));
