@@ -119,6 +119,10 @@ impl Sequence {
             ctx.enable_accesskit();
         }
         input.events.clear();
+        // The capture is intentionally not an activated OS window. Maintain
+        // its scripted focus on *every* root pass, including async readback
+        // and clock/I/O waits; a one-frame blur would truncate a held note.
+        input.focused = true;
         input.time = Some(self.index as f64 * FRAME_SECONDS);
         input.predicted_dt = FRAME_SECONDS as f32;
         // Keep just one readback in flight. Native renderers can deliver
@@ -169,7 +173,6 @@ impl Sequence {
             alt: frame.alt,
         };
         input.events.push(Event::ModifiersChanged(modifiers));
-        input.focused = true;
         input.events.push(Event::PointerMoved(pos));
         for (button, pressed, was) in [
             (
@@ -323,6 +326,44 @@ mod tests {
             let m = pressed.expect("key press sent");
             assert!(m.alt && m.shift == shift && !m.command, "{m:?}");
         }
+    }
+
+    #[test]
+    fn inactive_os_window_does_not_release_a_scripted_note_during_readback_or_clock_waits() {
+        let mut seq = Sequence::from_json(
+            r#"[{"key":"A","pressed":true},{"advance_ticks":600},{"key":"A","pressed":false}]"#,
+        );
+        let ctx = egui::Context::default();
+        let pass = |seq: &mut Sequence, tick, held| {
+            // A real non-activated capture window reports this even between
+            // requested frames. The ordinary app rightly releases input on blur.
+            let mut raw = egui::RawInput {
+                focused: false,
+                ..Default::default()
+            };
+            seq.input(&ctx, &mut raw, false, tick);
+            assert!(
+                raw.focused,
+                "a capture wait must not masquerade as focus loss"
+            );
+            let mut out = ctx.run_ui(raw, |ui| {
+                assert_eq!(ui.input(|i| i.key_down(egui::Key::A)), held);
+            });
+            out.textures_delta.clear();
+        };
+        pass(&mut seq, 0, true); // key goes down
+        seq.index = 1;
+        pass(&mut seq, 10, true); // screenshot has not arrived
+        assert!(!seq.active);
+        seq.completed.store(1, Ordering::Release);
+        pass(&mut seq, 20, true); // starts the 600-tick wait
+        pass(&mut seq, 619, true);
+        assert!(!seq.active);
+        pass(&mut seq, 620, true);
+        assert!(seq.active);
+        seq.index = 2;
+        seq.completed.store(2, Ordering::Release);
+        pass(&mut seq, 630, false); // only the script's explicit release ends it
     }
 
     #[test]
