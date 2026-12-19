@@ -94,6 +94,9 @@ pub(super) fn stage(
     }
     result["warnings"] = json!(warnings);
     result["description"] = json!(description);
+    if let Some(check) = super::beat_report::preview_check(&before, &after) {
+        result["beat_check"] = check;
+    }
     let skipped = result["results"]
         .as_array()
         .into_iter()

@@ -118,7 +118,17 @@ sustained bass with no sidechain, notes outside the estimated key or below C1,
 duplicated notes, and an arrangement where every part plays every bar. Each
 finding has a severity (`warn` or `info`), affected bars and a suggested fix
 with tool names. It defaults to the whole song; pass `start`/`bars` for a
-window or `track` for one part's findings.
+window or `track` for one part's findings. Every `batch` dry run that changes
+notes, clips, mutes or sidechains also returns `beat_check`, listing the
+warnings the proposal introduces and resolves.
+
+`search_samples` decodes the first 12 results (up to 24 with `describe_limit`,
+within about two seconds, cached by file and modification time) and adds an
+`audio` object: one-shot/loop/long, duration, attack and body length, a tone
+label with band percentages, a detected pitch with cents for tonal sounds, and
+any BPM or key written in the filename. `describe: false` returns names only.
+`load_drum_rack_pad` with `tune_to: "F"` measures a pitched sample and sets
+`pitch_semitones` to the nearest shift onto F (`"F1"` is exact).
 
 Use `list_plugins` when choosing a device. Its first call starts a background
 scan of installed plug-ins. Filter by name, kind or format and retry while

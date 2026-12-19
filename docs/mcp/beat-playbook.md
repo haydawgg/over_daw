@@ -25,6 +25,9 @@ point**: the user's ears and requests outrank it.
 6. **Run `beat_report`.** It lints the MIDI for flat velocity, robotic timing,
    unchanging bars, missing fills, low-end clashes, out-of-key notes and
    duplicate notes. Fix every `warn` finding, or tell the user why it stays.
+   Every `dry_run` preview that changes notes or clips also returns
+   `beat_check`: the warnings that proposal introduces and resolves. Don't
+   offer a preview whose `introduced` list you haven't addressed.
 7. **Bounce, then let the user listen.** `bounce_and_analyze` for level and
    masking; `audition_preview` so the user hears it before `apply_preview`.
    Prefer offering two contrasting previews (`keep_previous: true`) over
@@ -83,7 +86,7 @@ second copy of every note.
 | Need | Start with |
 |---|---|
 | Drum kit | `create_track` with `plugin: "drums"` and preset `Studio Kit`, `Punchy 808`, `Crisp House` or `Lo-Fi Crunchy` |
-| Custom kit from samples | `drum-rack`, then `search_samples` + `load_drum_rack_pad`. Put closed and open hats in the same `choke_group`. Tune an 808 or kick to the key with `pitch_semitones` |
+| Custom kit from samples | `drum-rack`, then `search_samples` + `load_drum_rack_pad`. Put closed and open hats in the same `choke_group`. Tune an 808, kick or bass hit to the song with `tune_to: "<key root>"` |
 | Bass / sub / 808 tone | `fm-keys` preset `Sub Bass`, or a Sampler with an 808 one-shot |
 | Keys | `fm-keys` presets `Classic EP`, `Warm Tine`, `Glass Bell` |
 | Other instruments | `gm-player` (General MIDI) or an installed plug-in from `list_plugins` |
@@ -91,8 +94,22 @@ second copy of every note.
 | Space | Reverb `Tight Room` (drums), `Ambient Plate` (keys); Delay `Dotted Eighth` |
 
 Search samples with genre words and instrument names together
-(`"808 kick"`, `"dusty snare"`, `"vinyl"`). Prefer short, punchy one-shots for
-drums; anything over ~1 s is usually a loop.
+(`"808 kick"`, `"dusty snare"`, `"vinyl"`), then **choose by the `audio`
+descriptors, not the filename**:
+
+| Want | Look for |
+|---|---|
+| Punchy kick | `one_shot`, `attack_ms` under ~10, `body_ms` 150–400, tone `sub-heavy` or `balanced` |
+| Boomy 808 | `one_shot`, a detected `pitch`, `body_ms` 600+, tone `sub-heavy` |
+| Snare / clap that cuts | no `pitch`, tone `balanced` or `bright`, `body_ms` 100–300 |
+| Hats | tone `bright`, `body_ms` under ~150 (closed) or 300+ (open) |
+| Loop for this song | `kind: loop`, `name_bpm` near the project tempo, `name_key` matching the key, whole `bars_at_name_bpm` |
+| Lo-fi / dusty | tone `dark`, lower `peak_dbfs` |
+
+Load a pitched one-shot with `tune_to` set to the key's root (or the bass
+note it should play) so it sits in key; the result reports the detected note
+and the shift. Only the first 12 results are described by default
+(`describe_limit` up to 24), so narrow the query rather than raising `limit`.
 
 ## Genre cards
 

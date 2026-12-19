@@ -866,3 +866,61 @@ fn lint_missing_parts(r: &mut Report, parts: &[Part]) {
         }
     }
 }
+
+/// Tracks, clips, mutes and sidechains: everything `beat_report` reads.
+fn beat_inputs_changed(before: &Project, after: &Project) -> bool {
+    before.tracks.len() != after.tracks.len()
+        || before.markers != after.markers
+        || before.tracks.iter().zip(&after.tracks).any(|(a, b)| {
+            a.id != b.id
+                || a.muted != b.muted
+                || a.clips != b.clips
+                || a.audio_clips != b.audio_clips
+                || a.clap_effects != b.clap_effects
+                || a.clap_instrument.as_ref().map(|c| &c.plugin_id)
+                    != b.clap_instrument.as_ref().map(|c| &c.plugin_id)
+        })
+}
+
+/// Compact before/after lint delta for a staged preview, so a model sees what
+/// its proposal fixed and broke without a separate call. `None` when the
+/// preview does not touch anything the report reads.
+pub(super) fn preview_check(before: &Project, after: &Project) -> Option<Value> {
+    if !beat_inputs_changed(before, after) {
+        return None;
+    }
+    let args = Map::new();
+    let old = report(before, &args).ok()?;
+    let new = report(after, &args).ok()?;
+    let key = |f: &Value| (f["code"].clone(), f["track_id"].clone());
+    let warns = |r: &Value| {
+        r["findings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|f| f["severity"] == "warn")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let (was, now) = (warns(&old), warns(&new));
+    let old_keys = was.iter().map(key).collect::<HashSet<_>>();
+    let new_keys = now.iter().map(key).collect::<HashSet<_>>();
+    let brief = |f: &Value| json!({"code":f["code"],"track":f["track"],"message":f["message"]});
+    let introduced = now
+        .iter()
+        .filter(|f| !old_keys.contains(&key(f)))
+        .take(5)
+        .map(brief)
+        .collect::<Vec<_>>();
+    let resolved = was
+        .iter()
+        .filter(|f| !new_keys.contains(&key(f)))
+        .take(5)
+        .map(|f| json!({"code":f["code"],"track":f["track"]}))
+        .collect::<Vec<_>>();
+    Some(json!({
+        "warnings_before":was.len(),"warnings_after":now.len(),
+        "introduced":introduced,"resolved":resolved,
+        "next":if now.is_empty() {"No beat_report warnings after this change."} else {"Run beat_report for bars and fixes."},
+    }))
+}

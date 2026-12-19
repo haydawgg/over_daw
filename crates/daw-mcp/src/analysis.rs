@@ -557,7 +557,7 @@ pub fn analyze_decoded_audio(audio: &DecodedAudio, summary_peak: Option<f32>) ->
     }
 }
 
-fn compute_spectral_balance(
+pub(crate) fn compute_spectral_balance(
     sample_rate: u32,
     left: &[f32],
     right: &[f32],

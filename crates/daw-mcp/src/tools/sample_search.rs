@@ -201,7 +201,7 @@ fn search(
     });
 
     let total_matched = matched.len();
-    let samples: Vec<Value> = matched
+    let mut samples: Vec<Value> = matched
         .into_iter()
         .take(limit)
         .map(|(fav, _, p)| {
@@ -220,7 +220,21 @@ fn search(
         })
         .collect();
 
+    let describe_limit = match (args.get("describe"), args.get("describe_limit")) {
+        (Some(Value::Bool(false)), _) => 0,
+        (_, Some(v)) => v
+            .as_u64()
+            .filter(|&n| n <= super::sample_describe::MAX_DESCRIBE as u64)
+            .ok_or("describe_limit must be 0..24")? as usize,
+        _ => super::sample_describe::DEFAULT_DESCRIBE,
+    };
+    let described =
+        super::sample_describe::describe_samples(&mut samples, describe_limit, cancelled);
+    if cancelled() {
+        return Err("Sample search cancelled".into());
+    }
     Ok(json!({
+        "described": described,
         "source":source,"count": samples.len(), "visited_entries":walk.visited,"truncated":walk.truncated,"unreadable":walk.unreadable,
         "complete":!walk.truncated && walk.unreadable==0,
         "total_matched": total_matched,

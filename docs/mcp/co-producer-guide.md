@@ -32,6 +32,10 @@ the app; the song and its devices are **live data**, not part of this guide.
 before writing drums, bass or chords, and run `beat_report` on every draft: it
 lists flat velocities, unchanging loops, missing fills, low-end clashes and
 out-of-key notes with suggested fixes. Fix its warnings before bouncing.
+Previews that change notes or clips include `beat_check` (warnings the
+proposal introduces and resolves). `search_samples` describes the first
+results' sound (length, attack, tone, detected pitch, filename BPM/key), and
+`load_drum_rack_pad` accepts `tune_to` to put a pitched sample in key.
 
 For drum patterns, `upsert_drum_pattern` takes ASCII grids (e.g. `x...x...`).
 For individual notes use `edit_midi_notes` or `quantize_notes`. If a rendered

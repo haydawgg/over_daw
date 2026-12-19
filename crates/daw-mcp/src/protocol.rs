@@ -435,6 +435,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "gain_db": { "type": "number", "minimum": -60.0, "maximum": 24.0 },
                     "pan": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
                     "pitch_semitones": { "type": "number", "minimum": -24.0, "maximum": 24.0 },
+                    "tune_to": { "type": "string", "description": "Tune a pitched sample (808, tuned kick, bass hit) to the song: measure its pitch and set pitch_semitones. A pitch class like \"F\" takes the nearest shift; \"F1\" is exact. Requires sample_path; not with pitch_semitones." },
                     "start_frac": { "type": "number", "minimum": 0.0, "maximum": 0.99 },
                     "end_frac": { "type": "number", "minimum": 0.01, "maximum": 1.0 },
                     "decay_secs": { "type": "number", "minimum": 0.01, "maximum": 30.0 },
@@ -660,14 +661,16 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "search_samples",
-            "description": "Search the cached index, favorites, or sample folders. Inspect source, complete and truncated: a bounded folder scan may report partial results.",
+            "description": "Search the cached index, favorites, or sample folders. Inspect source, complete and truncated: a bounded folder scan may report partial results. The first results include `audio`: kind (one_shot/loop/long), duration, attack and body length in ms, tone (sub-heavy/dark/balanced/bright) with band percentages, detected pitch (note and cents) for tonal sounds such as 808s, kicks and bass, and BPM/key read from the filename. Choose sounds by these, not by name alone.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Space-separated keywords matched against file names and folders (e.g. \"808 kick\")." },
                     "folder": { "type": "string", "description": "Optional directory path to scan." },
                     "favorites_only": { "type": "boolean", "default": false },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 40 }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 40 },
+                    "describe": { "type": "boolean", "default": true, "description": "Decode and describe the first results. False returns names only." },
+                    "describe_limit": { "type": "integer", "minimum": 0, "maximum": 24, "default": 12, "description": "How many of the first results to describe (bounded to about two seconds)." }
                 }
             }
         }),

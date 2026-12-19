@@ -44,6 +44,7 @@ mod expression;
 mod orientation;
 mod preview;
 mod production;
+mod sample_describe;
 mod sample_search;
 mod takes;
 mod timeline_audio;
@@ -3006,6 +3007,17 @@ fn action_load_drum_rack_pad(
     }
 
     let mut meta: DrumPadMeta = pad_metas(&cfg.state_blob)[pad].clone();
+    let tune_to = args.get("tune_to").map(|v| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("tune_to must be a note name such as \"F\" or \"F1\"")
+    });
+    let tune_to = tune_to.transpose()?;
+    if tune_to.is_some() && args.contains_key("pitch_semitones") {
+        return Err("Use either tune_to or pitch_semitones, not both".into());
+    }
+    let mut tuning = Value::Null;
     let sample_path = args
         .get("sample_path")
         .and_then(Value::as_str)
@@ -3045,16 +3057,33 @@ fn action_load_drum_rack_pad(
         meta.sample_rate = decoded.sample_rate;
         meta.frame_count = frames as u32;
         apply_pad_meta_overrides(&mut meta, args);
+        if let Some(target) = tune_to {
+            let detected = sample_describe::detect_audio_pitch(decoded).ok_or_else(|| {
+                format!("No clear pitch found in {path_str:?}; set pitch_semitones by ear instead")
+            })?;
+            let shift = sample_describe::tuning_shift(detected, target)?;
+            if !(-24.0..=24.0).contains(&shift) {
+                return Err(format!(
+                    "Tuning to {target} needs {shift:.1} semitones, outside -24..24"
+                ));
+            }
+            meta.pitch_semitones = ((shift * 100.0).round() / 100.0) as f32;
+            tuning = json!({"detected":format_pitch(detected.round().clamp(0.0, 127.0) as u8),
+                "detected_cents":((detected - detected.round()) * 100.0).round(),"target":target,"semitones":meta.pitch_semitones});
+        }
         cfg.state_blob =
             set_pad_sample_ref(&cfg.state_blob, pad, &meta, SampleRef::whole(path_str)).into();
     } else {
+        if tune_to.is_some() {
+            return Err("tune_to needs sample_path so the sample's pitch can be measured".into());
+        }
         apply_pad_meta_overrides(&mut meta, args);
         cfg.state_blob = update_pad_meta(&cfg.state_blob, pad, &meta).into();
     }
 
     let ref_path = pad_sample_ref(&cfg.state_blob, pad).map(|r| r.path);
     *focus = Some((track_id, None));
-    Ok(json!({
+    let mut result = json!({
         "track_id": track_id,
         "pad": pad,
         "midi_note": RACK_BASE_KEY + pad as u8,
@@ -3068,7 +3097,11 @@ fn action_load_drum_rack_pad(
         "one_shot": meta.one_shot,
         "reverse": meta.reverse,
         "choke_group": meta.choke_group,
-    }))
+    });
+    if !tuning.is_null() {
+        result["tuning"] = tuning;
+    }
+    Ok(result)
 }
 
 fn apply_pad_meta_overrides(meta: &mut DrumPadMeta, args: &Map<String, Value>) {
