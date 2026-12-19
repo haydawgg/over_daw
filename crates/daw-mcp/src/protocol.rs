@@ -777,6 +777,18 @@ fn extend_tools(tools: &mut Vec<Value>) {
     let mut add = |name: &str, description: &str, required: &[&str], properties: Value| {
         tools.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","required":required,"properties":properties}}))
     };
+    add(
+        "place_audio_sample",
+        "Place an audio sample onto an unfrozen source track at an exact timeline tick. First search_samples for the absolute path. No new track is implied; use batch dry_run to preview. Links to the file, does not copy it. Within the first 24 hours, max 4,000,000 decoded frames per request.",
+        &["track_id", "start_tick", "sample_path"],
+        json!({"track_id":{"type":"integer","minimum":1},"start_tick":{"type":"integer","minimum":0},"sample_path":{"type":"string"}}),
+    );
+    add(
+        "get_audio_clip_detail",
+        "Read a specific timeline audio clip's source window, placement, fades, looping, stretch and pitch from the project without opening its audio file.",
+        &["track_id", "clip_id"],
+        json!({"track_id":{"type":"integer","minimum":1},"clip_id":{"type":"integer","minimum":1}}),
+    );
     let bars = json!({"type":"integer","minimum":1,"maximum":64,"default":1});
     add(
         "get_musical_context",
@@ -933,6 +945,8 @@ mod tests {
         let arr = tool_list.as_array().unwrap();
         assert!(!arr.is_empty());
         for required in [
+            "place_audio_sample",
+            "get_audio_clip_detail",
             "load_drum_rack_pad",
             "edit_midi_notes",
             "quantize_notes",

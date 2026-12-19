@@ -42,6 +42,7 @@ mod orientation;
 mod preview;
 mod production;
 mod sample_search;
+mod timeline_audio;
 pub use preview::{BatchPreview, ChangeKind, PreviewChange, accept_preview};
 pub use preview::{SessionMemory, discard_preview, select_preview};
 pub use sample_search::{search_sample_library, search_sample_library_cancellable};
@@ -193,8 +194,12 @@ pub trait LiveHostBackend {
     fn project_path(&self) -> Option<&Path> {
         None
     }
-    fn decode_sample_file(&mut self, path: &Path) -> Result<Arc<DecodedAudio>, String> {
-        daw_engine::decode_audio_file(path)
+    fn decode_sample_file(
+        &mut self,
+        path: &Path,
+        max_frames: usize,
+    ) -> Result<Arc<DecodedAudio>, String> {
+        daw_engine::audio_file::decode_audio_file_limited(path, max_frames)
             .map_err(|err| format!("failed to decode sample {}: {err}", path.display()))
     }
     fn search_samples(&self, args: &Map<String, Value>) -> Result<Value, String> {
@@ -235,7 +240,12 @@ pub fn call_tool(
         "get_live_meters" => serde_json::to_value(host.runtime_status()).map_err(|e| e.to_string()),
         "list_plugin_params" => list_plugin_params(host, args_obj),
         "set_plugin_params" => set_plugin_params(host, args_obj),
-        "search_samples" => host.search_samples(args_obj),
+        "search_samples" => {
+            let result = host.search_samples(args_obj)?;
+            host.memory().remember_sample_search(&result);
+            Ok(result)
+        }
+        "get_audio_clip_detail" => timeline_audio::inspect(host.project(), args_obj),
         "analyze_mix" | "bounce_and_analyze" => host.bounce_and_analyze(args_obj),
         "transport" => handle_transport(host, args_obj),
         "undo" => host.undo(),
@@ -246,8 +256,8 @@ pub fn call_tool(
                 return Err(format!("unknown tool {name:?}"));
             }
             let mut decoded_samples = HashMap::new();
-            if name == "load_drum_rack_pad" {
-                predecode_pad_sample(host, args_obj, &mut decoded_samples)?;
+            if matches!(name, "load_drum_rack_pad" | "place_audio_sample") {
+                predecode_sample(host, name, args_obj, &mut decoded_samples)?;
             }
             let sync = sync_for_action(name);
             let label = format!("Co-Producer: {name}");
@@ -284,8 +294,8 @@ pub fn call_tool_with_discovery(
         "create_track" | "mount_plugin" | "load_drum_rack_pad" => {
             let discovered = host.discovered_plugins().to_vec();
             let mut decoded_samples = HashMap::new();
-            if name == "load_drum_rack_pad" {
-                predecode_pad_sample(host, args_obj, &mut decoded_samples)?;
+            if matches!(name, "load_drum_rack_pad" | "place_audio_sample") {
+                predecode_sample(host, name, args_obj, &mut decoded_samples)?;
             }
             let sync = sync_for_action(name);
             let label = format!("Co-Producer: {name}");
@@ -412,8 +422,8 @@ fn handle_batch(
     let discovered = host.discovered_plugins().to_vec();
     let mut decoded_samples = HashMap::new();
     for (idx, (tool, tool_args)) in parsed_actions.iter().enumerate() {
-        if tool == "load_drum_rack_pad" {
-            predecode_pad_sample(host, tool_args, &mut decoded_samples)
+        if matches!(tool.as_str(), "load_drum_rack_pad" | "place_audio_sample") {
+            predecode_sample(host, tool, tool_args, &mut decoded_samples)
                 .map_err(|e| batch_error(idx, tool, "sample_path", &e))?;
         }
     }
@@ -508,24 +518,54 @@ fn handle_batch(
     host.mutate_project(combined_sync, &label, Box::new(execute))
 }
 
-fn predecode_pad_sample(
+fn predecode_sample(
     host: &mut impl LiveHostBackend,
+    tool: &str,
     args: &Map<String, Value>,
     decoded: &mut HashMap<String, Arc<DecodedAudio>>,
 ) -> Result<(), String> {
-    if args.get("clear").and_then(Value::as_bool) == Some(true) {
+    if let Some(reason) = host.edit_blocker() {
+        return Err(reason);
+    }
+    let timeline = tool == "place_audio_sample";
+    let (path, limit) = if timeline {
+        (
+            host.memory().timeline_sample_path(args)?,
+            MAX_RACK_TOTAL_FRAMES,
+        )
+    } else {
+        if args.get("clear").and_then(Value::as_bool) == Some(true) {
+            return Ok(());
+        }
+        let Some(p) = args
+            .get("sample_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(());
+        };
+        (p, MAX_PAD_FRAMES)
+    };
+    if let Some(audio) = decoded.get(path) {
+        if audio.frame_count() > limit {
+            return Err("Sample exceeds this destination's frame limit".into());
+        }
         return Ok(());
     }
-    if let Some(raw_path) = args
-        .get("sample_path")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && !decoded.contains_key(raw_path)
-    {
-        let audio = host.decode_sample_file(Path::new(raw_path))?;
-        decoded.insert(raw_path.to_owned(), audio);
+    if decoded.len() >= daw_plugins::PAD_COUNT {
+        return Err("Too many distinct samples in one request".into());
     }
+    let used = decoded.values().map(|a| a.frame_count()).sum::<usize>();
+    let allowed = limit.min(MAX_RACK_TOTAL_FRAMES.saturating_sub(used));
+    if allowed == 0 {
+        return Err("Combined sample frame budget exceeded".into());
+    }
+    let audio = host.decode_sample_file(Path::new(path), allowed)?;
+    if audio.frame_count() > allowed {
+        return Err("Combined or per-file sample frame budget exceeded".into());
+    }
+    decoded.insert(path.to_owned(), audio);
     Ok(())
 }
 
@@ -545,6 +585,7 @@ pub(crate) fn supports_batch_action(name: &str) -> bool {
             | "delete_track"
             | "mount_plugin"
             | "load_drum_rack_pad"
+            | "place_audio_sample"
             | "set_plugin_params"
             | "set_sidechain"
             | "set_synth_patch"
@@ -563,7 +604,7 @@ fn sync_for_action(name: &str) -> EditSync {
             EditSync::TEMPO | EditSync::TRACKS | EditSync::SEQUENCE | EditSync::AUDIO
         }
         "edit_clips" | "edit_drum_hits" | "apply_groove" => EditSync::SEQUENCE,
-        "edit_audio_clips" => EditSync::AUDIO,
+        "edit_audio_clips" | "place_audio_sample" => EditSync::AUDIO,
         "set_track_mix" | "edit_automation" | "mix_snapshot" => {
             EditSync::TRACKS | EditSync::SEQUENCE
         }
@@ -603,6 +644,7 @@ fn apply_project_action(
         "set_track_mix" => action_set_track_mix(project, args, focus),
         "delete_track" => action_delete_track(project, args),
         "mount_plugin" => action_mount_plugin(project, args, discovered, focus),
+        "place_audio_sample" => timeline_audio::place(project, args, decoded_samples, focus),
         "load_drum_rack_pad" => action_load_drum_rack_pad(project, args, decoded_samples, focus),
         "set_plugin_params" => action_set_plugin_params_in_project(project, args),
         "set_sidechain" => action_set_sidechain(project, args),
