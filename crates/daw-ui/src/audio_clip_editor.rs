@@ -580,16 +580,25 @@ impl AudioClipEditor {
         } else {
             clip.end_tick()
         };
+        // The right edge is the end of the source interval, not the next
+        // cycle's first sample. Rendering and editing must not wrap there.
+        let source_at_window_tick = |tick: u64| -> f64 {
+            if clip.looped {
+                clip.source_secs_at_cycle_offset(tick.saturating_sub(clip.start_tick), &tempo)
+            } else {
+                clip.source_secs_at_tick(tick, &tempo)
+            }
+        };
         // The warp curve is monotonic in tick: binary-search the first
         // tick whose source position reaches `src` (the curve inverse).
         let tick_of_source = |src: f64| -> u64 {
-            if src <= clip.source_secs_at_tick(clip.start_tick, &tempo) {
+            if src <= source_at_window_tick(clip.start_tick) {
                 return clip.start_tick;
             }
             let (mut lo, mut hi) = (clip.start_tick, window_end_tick);
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
-                if clip.source_secs_at_tick(mid, &tempo) < src {
+                if source_at_window_tick(mid) < src {
                     lo = mid + 1;
                 } else {
                     hi = mid;
@@ -612,13 +621,13 @@ impl AudioClipEditor {
                 as u64
         };
         let x_of_source = |src: f64| -> f32 { x_of_tick(tick_of_source(src)) };
-        let source_at_x = |x: f32| -> f64 { clip.source_secs_at_tick(tick_at_x(x), &tempo) };
+        let source_at_x = |x: f32| -> f64 { source_at_window_tick(tick_at_x(x)) };
 
         if let Some(buf) = &buf {
             // Warped waveform: each pixel column maps tick -> source
             // seconds through the clip's warp curve, so stretched and
             // compressed segments render at their timeline widths.
-            let wave_inner = wave_rect.shrink(6.0);
+            let wave_inner = wave_rect.shrink2(egui::vec2(0.0, 6.0));
             draw_waveform(
                 &wp,
                 wave_inner,
@@ -627,10 +636,7 @@ impl AudioClipEditor {
                 theme::role::WAVEFORM,
                 |u| {
                     let x = wave_inner.left() + u as f32 * wave_inner.width();
-                    let frac = ((x - wave_rect.left()) / wave_rect.width().max(1.0)) as f64;
-                    let tick = vis_tick_start as f64 + frac * vis_tick_span as f64;
-                    let src = clip.source_secs_at_tick(tick.round().max(0.0) as u64, &tempo);
-                    src / full_secs
+                    source_at_x(x) / full_secs
                 },
             );
         } else {
@@ -674,17 +680,15 @@ impl AudioClipEditor {
         }
 
         let length = clip.length_ticks.max(1);
-        let visible_len = window_end_tick.saturating_sub(clip.start_tick).max(1);
-        let fade_in_x = x_of_tick(
-            clip.start_tick
-                .saturating_add(clip.fade_in_ticks.min(visible_len)),
-        );
+        let fade_in_x = x_of_tick(clip.start_tick.saturating_add(clip.fade_in_ticks));
         let fade_out_x = x_of_tick(
             clip.start_tick
-                .saturating_add(length.saturating_sub(clip.fade_out_ticks).min(visible_len)),
+                .saturating_add(length.saturating_sub(clip.fade_out_ticks)),
         );
         let clip_left_x = x_of_tick(clip.start_tick);
-        let clip_right_x = x_of_tick(window_end_tick);
+        let clip_right_x = x_of_tick(clip.end_tick());
+        let fade_out_end_visible = clip.end_tick() <= window_end_tick
+            && (vis_tick_start..=vis_tick_end).contains(&clip.end_tick());
 
         // Fade shading: translucent mask over the faded-away part + curve line.
         let shade_fade =
@@ -709,14 +713,19 @@ impl AudioClipEditor {
                     points.push(egui::pos2(x, y));
                 }
                 // Mask above the curve (the attenuated region) for both fades.
-                let mut poly = points.clone();
-                poly.push(egui::pos2(to_x, top));
-                poly.push(egui::pos2(from_x, top));
-                wp.add(egui::Shape::convex_polygon(
-                    poly,
-                    theme::alpha(theme::palette::SCRIM, 110),
-                    egui::Stroke::NONE,
-                ));
+                // A whole fade mask can be concave. Fill one convex strip per segment.
+                let mut mesh = egui::Mesh::default();
+                let mask = theme::alpha(theme::palette::SCRIM, 110);
+                for pair in points.windows(2) {
+                    let base = mesh.vertices.len() as u32;
+                    mesh.colored_vertex(egui::pos2(pair[0].x, top), mask);
+                    mesh.colored_vertex(egui::pos2(pair[1].x, top), mask);
+                    mesh.colored_vertex(pair[1], mask);
+                    mesh.colored_vertex(pair[0], mask);
+                    mesh.add_triangle(base, base + 1, base + 2);
+                    mesh.add_triangle(base, base + 2, base + 3);
+                }
+                wp.add(egui::Shape::mesh(mesh));
                 for pair in points.windows(2) {
                     wp.line_segment(
                         [pair[0], pair[1]],
@@ -728,7 +737,10 @@ impl AudioClipEditor {
         shade_fade(fade_out_x, clip_right_x, clip.fade_out_curve, false, &wp);
 
         // Fade handles.
-        for x in [fade_in_x, fade_out_x] {
+        for x in [Some(fade_in_x), fade_out_end_visible.then_some(fade_out_x)]
+            .into_iter()
+            .flatten()
+        {
             if x >= wave_rect.left() - 4.0 && x <= wave_rect.right() + 4.0 {
                 wp.circle_filled(
                     egui::pos2(x, wave_rect.center().y),
@@ -789,11 +801,18 @@ impl AudioClipEditor {
 
         // Warp markers: diamonds on the ruler strip + hairlines, drawn at
         // their timeline clip tick so dragging moves the diamond with the pointer.
+        let marker_x = |marker: &daw_core::WarpMarker| {
+            let tick = clip.start_tick.saturating_add(marker.offset_ticks);
+            let x = x_of_tick(tick);
+            (tick > clip.start_tick
+                && tick < window_end_tick
+                && (wave_rect.left()..=wave_rect.right()).contains(&x))
+            .then_some(x)
+        };
         for marker in &clip.warp_markers {
-            let x = x_of_tick(clip.start_tick.saturating_add(marker.offset_ticks));
-            if x < wave_rect.left() || x > wave_rect.right() {
+            let Some(x) = marker_x(marker) else {
                 continue;
-            }
+            };
             let cy = wave_rect.top() + 7.0;
             wp.add(egui::Shape::convex_polygon(
                 vec![
@@ -912,7 +931,21 @@ impl AudioClipEditor {
 
         // Pointer interactions: press picks a mode, drag updates it.
         let near_handle = |x: f32, target: f32| (x - target).abs() <= 8.0;
-        let press_pos = if wave_resp.drag_started()
+        let warp_hit = |pos: egui::Pos2| {
+            if pos.y < wave_rect.top() || pos.y >= ruler_bottom {
+                return None;
+            }
+            clip.warp_markers
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, marker)| {
+                    let x = marker_x(marker)?;
+                    near_handle(pos.x, x).then_some((idx, (pos.x - x).abs()))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(idx, _)| idx)
+        };
+        let press_pos = if wave_resp.drag_started_by(egui::PointerButton::Primary)
             || (wave_resp.clicked() && self.drag == AudioEditorDrag::None)
         {
             wave_resp.interact_pointer_pos()
@@ -924,17 +957,7 @@ impl AudioClipEditor {
             // `drag_started` can fire a frame after the press, so mode picks
             // and the slip anchor use the original press origin when known.
             let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
-            let warp_hit = if origin.y < wave_rect.top() + 16.0 {
-                clip.warp_markers.iter().position(|m| {
-                    near_handle(
-                        origin.x,
-                        x_of_tick(clip.start_tick.saturating_add(m.offset_ticks)),
-                    )
-                })
-            } else {
-                None
-            };
-            self.drag = if let Some(idx) = warp_hit {
+            self.drag = if let Some(idx) = warp_hit(origin) {
                 AudioEditorDrag::Warp(idx)
             } else if near_handle(origin.x, fade_in_x)
                 && origin.x >= wave_rect.left()
@@ -943,7 +966,8 @@ impl AudioClipEditor {
                 // Handles are painted at the vertical center; hit-test the
                 // same y so they stay grabbable on short canvases.
                 AudioEditorDrag::FadeIn
-            } else if near_handle(origin.x, fade_out_x)
+            } else if fade_out_end_visible
+                && near_handle(origin.x, fade_out_x)
                 && origin.x <= wave_rect.right()
                 && near_handle(origin.y, wave_rect.center().y)
             {
@@ -1009,26 +1033,30 @@ impl AudioClipEditor {
                     let dtick = (frac_now - frac_start) * vis_tick_span as f64;
                     let start_tick_at = tick_at_x(start_x);
                     let raw_target = start_tick_at as f64 + dtick;
-                    let dx_secs = if raw_target < 0.0 || raw_target > window_end_tick as f64 {
+                    let dx_secs = if raw_target < clip.start_tick as f64
+                        || raw_target > window_end_tick as f64
+                    {
                         // Past either edge the warp curve is extrapolated
                         // at its local rate so the drag keeps slipping
                         // until the offset clamp below stops it.
-                        let (lo, hi) = if start_tick_at + 120 <= window_end_tick {
-                            (start_tick_at, start_tick_at + 120)
+                        let (lo, hi) = if start_tick_at.saturating_add(120) <= window_end_tick {
+                            (start_tick_at, start_tick_at.saturating_add(120))
                         } else {
-                            (start_tick_at.saturating_sub(120), start_tick_at)
+                            (
+                                start_tick_at.saturating_sub(120).max(clip.start_tick),
+                                start_tick_at,
+                            )
                         };
                         let rate = if hi > lo {
-                            (clip.source_secs_at_tick(hi, &tempo)
-                                - clip.source_secs_at_tick(lo, &tempo))
+                            (source_at_window_tick(hi) - source_at_window_tick(lo))
                                 / (hi - lo) as f64
                         } else {
                             0.0
                         };
                         dtick * rate
                     } else {
-                        clip.source_secs_at_tick(raw_target as u64, &tempo)
-                            - clip.source_secs_at_tick(start_tick_at, &tempo)
+                        source_at_window_tick(raw_target as u64)
+                            - source_at_window_tick(start_tick_at)
                     };
                     let max_offset = (full_secs - window_secs).max(0.0);
                     let new_offset = (start_offset - dx_secs).clamp(0.0, max_offset);
@@ -1052,11 +1080,6 @@ impl AudioClipEditor {
                         meter.floor(raw, GridDivision::Beat)
                     };
                     let lo_tick = clip.start_tick.saturating_add(1);
-                    let window_end_tick = if clip.looped {
-                        clip.start_tick.saturating_add(clip.loop_cycle_ticks())
-                    } else {
-                        clip.end_tick()
-                    };
                     let hi_tick = window_end_tick.saturating_sub(1);
                     if hi_tick >= lo_tick
                         && let Some(ac) = project.audio_clip_mut(track_id, clip_id)
@@ -1101,7 +1124,7 @@ impl AudioClipEditor {
         // marker to remove it.
         if wave_resp.double_clicked()
             && let Some(pos) = wave_resp.interact_pointer_pos()
-            && pos.y < wave_rect.top() + 16.0
+            && pos.y < ruler_bottom
         {
             let alt = ui.input(|i| i.modifiers.alt);
             let raw = tick_at_x(pos.x);
@@ -1111,13 +1134,8 @@ impl AudioClipEditor {
                 meter.floor(raw, GridDivision::Beat)
             };
             let lo_tick = clip.start_tick.saturating_add(1);
-            let window_end_tick = if clip.looped {
-                clip.start_tick.saturating_add(clip.loop_cycle_ticks())
-            } else {
-                clip.end_tick()
-            };
             let hi_tick = window_end_tick.saturating_sub(1);
-            let clip_end_secs = clip.offset_secs + clip.source_duration_secs(&project.tempo_map());
+            let clip_end_secs = source_at_window_tick(window_end_tick);
             if hi_tick >= lo_tick
                 && let Some(ac) = project.audio_clip_mut(track_id, clip_id)
             {
@@ -1128,35 +1146,22 @@ impl AudioClipEditor {
                 // sequence stays strictly monotonic in both axes.
                 let offset = tick - clip.start_tick;
                 if !ac.warp_markers.iter().any(|m| m.offset_ticks == offset) {
-                    let (prev_tick, prev_secs) = ac
+                    let prev_secs = ac
                         .warp_markers
                         .iter()
-                        .filter(|m| m.offset_ticks < offset)
+                        .filter(|m| m.offset_ticks > 0 && m.offset_ticks < offset)
                         .max_by_key(|m| m.offset_ticks)
-                        .map_or((clip.start_tick, clip.offset_secs), |m| {
-                            (
-                                clip.start_tick.saturating_add(m.offset_ticks),
-                                m.source_secs,
-                            )
-                        });
-                    let (next_tick, next_secs) = ac
+                        .map_or(clip.offset_secs, |m| m.source_secs);
+                    let next_secs = ac
                         .warp_markers
                         .iter()
-                        .filter(|m| m.offset_ticks > offset)
+                        .filter(|m| {
+                            m.offset_ticks > offset
+                                && m.offset_ticks < window_end_tick - clip.start_tick
+                        })
                         .min_by_key(|m| m.offset_ticks)
-                        .map_or((window_end_tick, clip_end_secs), |m| {
-                            (
-                                clip.start_tick.saturating_add(m.offset_ticks),
-                                m.source_secs,
-                            )
-                        });
-                    let source_secs = if next_tick > prev_tick {
-                        prev_secs
-                            + (next_secs - prev_secs)
-                                * ((tick - prev_tick) as f64 / (next_tick - prev_tick) as f64)
-                    } else {
-                        prev_secs
-                    };
+                        .map_or(clip_end_secs, |m| m.source_secs);
+                    let source_secs = source_at_window_tick(tick);
                     if source_secs > prev_secs && source_secs < next_secs {
                         ac.warp_markers.push(daw_core::WarpMarker {
                             source_secs,
@@ -1171,12 +1176,7 @@ impl AudioClipEditor {
         }
         if wave_resp.secondary_clicked()
             && let Some(pos) = wave_resp.interact_pointer_pos()
-            && let Some(idx) = clip.warp_markers.iter().position(|m| {
-                near_handle(
-                    pos.x,
-                    x_of_tick(clip.start_tick.saturating_add(m.offset_ticks)),
-                )
-            })
+            && let Some(idx) = warp_hit(pos)
             && let Some(ac) = project.audio_clip_mut(track_id, clip_id)
             && idx < ac.warp_markers.len()
         {
@@ -1787,5 +1787,141 @@ mod tests {
             .unwrap();
         assert_eq!(ac.length_ticks, 1);
         assert_eq!(ac.warp_markers.len(), 1, "no marker added on a 1-tick clip");
+    }
+    #[test]
+    fn secondary_click_removes_a_warp_marker_only_in_the_ruler() {
+        let mut harness = Harness::new();
+        let ac = harness
+            .project
+            .audio_clip_mut(harness.track, harness.clip)
+            .unwrap();
+        ac.looped = true;
+        ac.loop_length_ticks = Some(960);
+        ac.source_window_secs = Some(0.5);
+        ac.warp_markers.push(daw_core::WarpMarker {
+            source_secs: 0.25,
+            offset_ticks: 480,
+        });
+
+        harness.frame(vec![]);
+        let canvas = harness.editor.canvas_rect.unwrap();
+        let mut secondary_click = |pos| {
+            harness.frame(vec![egui::Event::PointerMoved(pos)]);
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Secondary,
+                modifiers: egui::Modifiers::NONE,
+            };
+            harness.frame(vec![button(true)]);
+            harness.frame(vec![button(false)]).audio_clips_dirty
+        };
+
+        assert!(
+            !secondary_click(canvas.center()),
+            "the marker's hairline is not a removal target"
+        );
+        assert!(secondary_click(egui::pos2(
+            canvas.center().x,
+            canvas.top() + 7.0
+        )));
+        assert!(
+            harness
+                .project
+                .audio_clip(harness.track, harness.clip)
+                .unwrap()
+                .warp_markers
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn first_loop_seam_is_not_a_fade_out_handle() {
+        let mut harness = Harness::new();
+        let ac = harness
+            .project
+            .audio_clip_mut(harness.track, harness.clip)
+            .unwrap();
+        ac.looped = true;
+        ac.loop_length_ticks = Some(960);
+        ac.source_window_secs = Some(0.5);
+
+        harness.frame(vec![]);
+        let canvas = harness.editor.canvas_rect.unwrap();
+        let start = egui::pos2(canvas.right() - 3.0, canvas.center().y);
+        let end = start - egui::vec2(canvas.width() / 4.0, 0.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        harness.frame(vec![egui::Event::PointerMoved(start), button(start, true)]);
+        harness.frame(vec![egui::Event::PointerMoved(end)]);
+        assert!(!harness.frame(vec![button(end, false)]).audio_clips_dirty);
+        assert_eq!(
+            harness
+                .project
+                .audio_clip(harness.track, harness.clip)
+                .unwrap()
+                .fade_out_ticks,
+            480
+        );
+    }
+
+    #[test]
+    fn slipping_past_the_first_cycle_seam_does_not_wrap_the_source_delta() {
+        let mut harness = Harness::new();
+        harness.cache.insert(
+            std::path::PathBuf::from("take.wav"),
+            std::sync::Arc::new(daw_core::DecodedAudio::from_channels(
+                48_000,
+                vec![0.0; 144_000],
+                vec![0.0; 144_000],
+                vec![(0.0, 0.5); 200],
+            )),
+        );
+        let ac = harness
+            .project
+            .audio_clip_mut(harness.track, harness.clip)
+            .unwrap();
+        ac.looped = true;
+        ac.loop_length_ticks = Some(960);
+        ac.source_window_secs = Some(0.5);
+        ac.offset_secs = 1.0;
+        ac.fade_in_ticks = 0;
+
+        harness.frame(vec![]);
+        let canvas = harness.editor.canvas_rect.unwrap();
+        let start = egui::pos2(canvas.left() + canvas.width() * 0.875, canvas.center().y);
+        let end = egui::pos2(canvas.left() + canvas.width() * 1.125, start.y);
+        let alt = egui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: alt,
+        };
+        harness.frame(vec![
+            egui::Event::ModifiersChanged(alt),
+            egui::Event::PointerMoved(start),
+            button(start, true),
+        ]);
+        harness.frame(vec![egui::Event::PointerMoved(
+            start + egui::vec2(12.0, 0.0),
+        )]);
+        harness.frame(vec![button(end, false)]);
+        let offset = harness
+            .project
+            .audio_clip(harness.track, harness.clip)
+            .unwrap()
+            .offset_secs;
+        assert!(
+            (offset - 0.875).abs() < 0.002,
+            "expected slip left, got {offset}"
+        );
     }
 }
