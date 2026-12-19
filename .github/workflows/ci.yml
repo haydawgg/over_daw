@@ -42,7 +42,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libudev-dev libxkbcommon-dev libjack-jackd2-dev libpipewire-0.3-dev libspa-0.2-dev liblilv-dev swh-lv2
+          sudo apt-get install -y libasound2-dev libudev-dev libxkbcommon-dev libjack-jackd2-dev libpipewire-0.3-dev libspa-0.2-dev liblilv-dev swh-lv2 xvfb xauth
       - uses: Swatinem/rust-cache@v2
       - name: Verify Windows plug-in installer checksum policy (offline)
         if: runner.os == 'Windows'
@@ -61,6 +61,15 @@ jobs:
         run: cargo test --workspace -- chase_index_cost_is_bounded_by_one_checkpoint_span path_latency_computation_is_cheap_at_the_track_limit --test-threads=1
       - name: Check the CLAP bundle crate
         run: cargo check -p overdaw-clap
+      - name: Keep Linux native editor edits on their own insert across reorder and reopen
+        if: runner.os == 'Linux'
+        env:
+          OVERDAW_TEST_EDITOR_X11: '1'
+          TMPDIR: ${{ runner.temp }}/overdaw-lv2-reorder
+          LV2_PATH: ${{ runner.temp }}/overdaw-lv2-reorder
+        run: |
+          mkdir -p "$TMPDIR"
+          xvfb-run -a cargo test --locked -p daw-ui --lib linux_lv2_editor_reorder_and_reopen -- --ignored
       # The ONNX Runtime audio-to-MIDI backends are feature-gated, so the
       # default build above never compiles them. Check (and lint) them here.
       # Compilation only: transcription models are downloaded on first use
