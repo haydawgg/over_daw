@@ -17,7 +17,16 @@ pub fn collect_media_files(
 ) -> std::io::Result<(Vec<(PathBuf, PathBuf)>, Vec<PathBuf>)> {
     let media_dir = project_dir.join("Media");
     std::fs::create_dir_all(&media_dir)?;
+    // Compare directory identities, not the leaf: a missing Media/kick.wav
+    // still reserves its name under symlinked, mounted or case-folded aliases.
     let media_absolute = std::path::absolute(&media_dir)?;
+    let is_local = |source: &Path| -> std::io::Result<bool> {
+        let absolute = std::path::absolute(source)?;
+        let Some(parent) = absolute.parent() else {
+            return Ok(false);
+        };
+        daw_core::file_io::paths_refer_to_same_file(&media_absolute, parent)
+    };
     let mut mapping: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut missing: Vec<PathBuf> = Vec::new();
     let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -26,7 +35,7 @@ pub fn collect_media_files(
     // with unrelated audio, even before the missing source is inspected.
     for source in sources {
         if let Some(name) = source.file_name()
-            && std::path::absolute(source)?.parent() == Some(media_absolute.as_path())
+            && is_local(source)?
         {
             used_names.insert(name.to_string_lossy().to_lowercase());
         }
@@ -48,7 +57,7 @@ pub fn collect_media_files(
             continue;
         };
         // Already collected: keep the path as-is.
-        if std::path::absolute(source)?.parent() == Some(media_absolute.as_path()) {
+        if is_local(source)? {
             mapping.push((source.clone(), source.clone()));
             continue;
         }

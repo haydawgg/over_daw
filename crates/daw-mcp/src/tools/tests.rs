@@ -1677,3 +1677,54 @@ fn fresh_track_reference_works_even_when_the_name_already_exists() {
     );
     assert_eq!(h.project.tracks[0], original);
 }
+
+#[test]
+fn linked_audio_move_previews_and_moves_both_mics_or_changes_neither() {
+    let mut h = TestHost::default();
+    let a = h.project.add_track("Near").unwrap();
+    let b = h.project.add_track("Far").unwrap();
+    let x = h.project.add_audio_clip(a, "A", "a.wav", 0, 960).unwrap();
+    let y = h.project.add_audio_clip(b, "B", "b.wav", 0, 960).unwrap();
+    h.project.track_mut(a).unwrap().edit_group = 1;
+    h.project.track_mut(b).unwrap().edit_group = 1;
+    let args = json!({"track":a,"clip_id":x,"operation":"move","position":{"ticks":960}});
+    let batch = json!({"dry_run":true,"actions":[{"tool":"edit_audio_clips","args":args}]});
+    let before = h.project.clone();
+    let preview = call_tool(&mut h, "batch", &batch).unwrap();
+    assert_eq!(h.project, before);
+    call_tool(
+        &mut h,
+        "apply_preview",
+        &json!({"preview_id":preview["preview_id"]}),
+    )
+    .unwrap();
+    assert_eq!(h.project.audio_clip(a, x).unwrap().start_tick, 960);
+    assert_eq!(h.project.audio_clip(b, y).unwrap().start_tick, 960);
+    h.undo().unwrap();
+    assert_eq!(h.project, before);
+    // Stacking a clip at the destination would prevent subsequent grouped
+    // edits from identifying the pair. Direct and preview roll back alike.
+    let blocker = h
+        .project
+        .add_audio_clip(b, "Other mic take", "r.wav", 960, 960)
+        .unwrap();
+    let blocked = h.project.clone();
+    assert!(call_tool(&mut h, "edit_audio_clips", &args).is_err());
+    assert!(call_tool(&mut h, "batch", &batch).is_err());
+    assert_eq!(h.project, blocked);
+    h.project
+        .track_mut(b)
+        .unwrap()
+        .audio_clips
+        .retain(|c| c.id != blocker);
+    // Unsupported operations on a linked pair must not edit just one side.
+    let before = h.project.clone();
+    let resize = json!({"track":a,"clip_id":x,"operation":"resize","length":{"ticks":480}});
+    assert!(call_tool(&mut h, "edit_audio_clips", &resize).is_err());
+    assert_eq!(h.project, before);
+    h.project.audio_clip_mut(b, y).unwrap().start_tick = 10;
+    let before = h.project.clone();
+    assert!(call_tool(&mut h, "edit_audio_clips", &args).is_err());
+    assert!(call_tool(&mut h, "batch", &batch).is_err());
+    assert_eq!(h.project, before);
+}

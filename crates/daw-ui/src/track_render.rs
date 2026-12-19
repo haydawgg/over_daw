@@ -43,6 +43,8 @@ struct RenderedTrack {
     audio: Arc<DecodedAudio>,
 }
 
+const PRE_FADER_FREEZE_HINT: &str = "Cannot freeze a track with a pre-fader send. Use Bounce to New Audio Track to preserve the return.";
+
 /// Returns the selected action from the arrangement or mixer track menu.
 pub(crate) fn track_render_menu(
     ui: &mut egui::Ui,
@@ -75,7 +77,14 @@ pub(crate) fn track_render_menu(
     {
         return Some(TrackRenderAction::Render(track.id, TrackRenderMode::BounceInPlace));
     }
-    ui.add_enabled(has_clips, egui::Button::new("Freeze Track"))
+    let can_freeze = !needs_pre_fader_print(track);
+    let freeze = ui.add_enabled(has_clips && can_freeze, egui::Button::new("Freeze Track"));
+    let freeze = if can_freeze {
+        freeze
+    } else {
+        freeze.on_disabled_hover_text(PRE_FADER_FREEZE_HINT)
+    };
+    freeze
         .clicked()
         .then_some(TrackRenderAction::Render(track.id, TrackRenderMode::Freeze))
 }
@@ -115,6 +124,18 @@ impl DawApp {
             return false;
         }
 
+        // Frozen files are post-fader; the frozen strip deliberately bypasses
+        // its live fader. It cannot recover a distinct pre-fader signal from
+        // that stereo file (e.g. fader down, wet return audible).
+        if matches!(mode, TrackRenderMode::Freeze)
+            && self
+                .project
+                .track(track_id)
+                .is_some_and(needs_pre_fader_print)
+        {
+            self.set_status(PRE_FADER_FREEZE_HINT, true, ui_time);
+            return false;
+        }
         self.flush_midi_learn_gesture();
         let ids = daw_engine::export::audible_dependency_ids(&self.project, &[track_id]);
         if !self.capture_track_states(&ids) {
@@ -381,6 +402,10 @@ fn prepare_render_snapshot(project: &mut Project, track_id: u64, mode: TrackRend
     if in_place {
         // In place the utility stage stays on the original track. On a new
         // audio track it is already printed upstream of the send tap.
+        // The replacement plays on the original VCA-controlled strip. Print
+        // this source before the VCA (including its automation/mute); leave
+        // VCA settings on sidechain inputs and the live project untouched.
+        track.vca = None;
         track.input_trim_db = 0.0;
         track.phase_invert = false;
         track.stereo_width = 1.0;
@@ -622,13 +647,52 @@ mod tests {
         });
     }
 
+    #[test]
+    fn freeze_with_wet_pre_fader_send_refuses_without_changing_audio() {
+        let mut app = DawApp::new();
+        app.project = Project::demo_4bar();
+        let id = app.project.tracks[0].id;
+        let ret = app.project.add_return_track("Wet").unwrap();
+        let source = app.project.track_mut(id).unwrap();
+        source.volume = 0.0;
+        source.set_send(ret, 1.0);
+        source.sends[0].pre_fader = true;
+        let before = app.project.clone();
+        assert!(
+            !app.request_track_render(TrackRenderAction::Render(id, TrackRenderMode::Freeze), 0.0)
+        );
+        assert!(app.track_render.is_none());
+        assert_eq!(app.project, before);
+        assert!(
+            app.status_messages_for_test()
+                .iter()
+                .any(|s| s.contains("pre-fader send"))
+        );
+    }
+
+    #[test]
+    fn bounce_in_place_keeps_vca_gain_exactly_once() {
+        check_bounce_mix("vca", TrackRenderMode::BounceInPlace, |source, ret| {
+            source.set_send(ret, 1.0);
+        });
+    }
+
     fn check_bounced_return(case: &str, setup: impl FnOnce(&mut Track, u64)) {
+        check_bounce_mix(case, TrackRenderMode::Bounce, setup);
+    }
+
+    fn check_bounce_mix(case: &str, mode: TrackRenderMode, setup: impl FnOnce(&mut Track, u64)) {
         let dir = tempfile::tempdir().unwrap();
         let mut app = DawApp::new();
         app.project = Project::demo_4bar();
         let id = app.project.tracks[0].id;
         let ret = app.project.add_return_track("Wet").unwrap();
         setup(app.project.track_mut(id).unwrap(), ret);
+        if matches!(mode, TrackRenderMode::BounceInPlace) {
+            let vca = app.project.add_vca_track("Bus fader").unwrap();
+            assert!(app.project.set_track_vca(id, Some(vca)));
+            app.project.track_mut(vca).unwrap().volume = 0.5;
+        }
         let proof =
             std::env::var_os("OVERDAW_BOUNCE_PROOF_DIR").map(|p| PathBuf::from(p).join(case));
         if let Some(proof) = &proof {
@@ -659,7 +723,7 @@ mod tests {
         let before = render_return(&app.project, "return-before.wav");
         let source = app.project.track(id).unwrap().clone();
         let mut snapshot = app.project.clone();
-        prepare_render_snapshot(&mut snapshot, id, TrackRenderMode::Bounce);
+        prepare_render_snapshot(&mut snapshot, id, mode);
         let file = tempfile::NamedTempFile::new_in(dir.path())
             .unwrap()
             .into_temp_path();
@@ -675,7 +739,10 @@ mod tests {
         )
         .unwrap();
         let audio = decode_audio_file(&file).unwrap();
-        let dependencies = render_dependencies(&app.project, &[id]);
+        let dependencies = render_dependencies(
+            &app.project,
+            &daw_engine::export::audible_dependency_ids(&app.project, &[id]),
+        );
         let (sender, result) = mpsc::channel();
         sender.send(Ok(RenderedTrack { file, audio })).ok().unwrap();
         app.track_render = Some(TrackRenderJob {
@@ -684,11 +751,14 @@ mod tests {
             dependencies,
             tempo: app.project.tempo_map(),
             signature: app.project.signature_map(),
-            mode: TrackRenderMode::Bounce,
+            mode,
             result,
         });
         app.poll_track_render(1.0);
-        assert!(app.project.track(id).unwrap().muted);
+        assert_eq!(
+            app.project.track(id).unwrap().muted,
+            matches!(mode, TrackRenderMode::Bounce)
+        );
         let after = render_return(&app.project, "return-after.wav");
         for (a, b) in [
             (before.left_slice(), after.left_slice()),

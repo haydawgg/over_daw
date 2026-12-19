@@ -3,6 +3,40 @@
 use super::*;
 
 impl Project {
+    /// Match an edit group by unique timeline bounds; never guess at a
+    /// stacked, frozen, or missing microphone clip.
+    #[must_use]
+    pub fn linked_audio_members(&self, track: u64, id: u64) -> Option<Vec<(u64, u64)>> {
+        let source = self.track(track)?;
+        let clip = self.audio_clip(track, id)?;
+        let mut result = vec![(track, id)];
+        if source.is_frozen() {
+            return None;
+        }
+        if source.edit_group != 0 {
+            for t in self
+                .tracks
+                .iter()
+                .filter(|t| t.edit_group == source.edit_group)
+            {
+                if t.is_frozen() {
+                    return None;
+                }
+                let mut matches = t.audio_clips.iter().filter(|c| {
+                    (c.start_tick, c.length_ticks) == (clip.start_tick, clip.length_ticks)
+                });
+                let matched = matches.next()?;
+                if matches.next().is_some() {
+                    return None;
+                }
+                if t.id != track {
+                    result.push((t.id, matched.id));
+                }
+            }
+        }
+        Some(result)
+    }
+
     /// Adds a MIDI clip to `track_id` at `[start_tick, start_tick + length_ticks)` and returns its ID.
     pub fn add_clip(
         &mut self,

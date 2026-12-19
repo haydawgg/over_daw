@@ -63,3 +63,27 @@ fn missing_media_reference_keeps_its_name_reserved() {
     );
     assert!(!missing.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinked_project_reserves_missing_leaf_in_either_source_order() {
+    for external_first in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        let alias = root.path().join("alias");
+        std::fs::create_dir_all(real.join("Media")).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let missing = real.join("Media/kick.wav");
+        let external = root.path().join("kick.wav");
+        std::fs::write(&external, b"unrelated").unwrap();
+        let mut sources = vec![missing.clone(), external.clone()];
+        if external_first {
+            sources.reverse();
+        }
+        let (mapping, gone) = collect_media_files(&alias, &sources).unwrap();
+        assert_eq!(gone, vec![missing.clone()]);
+        assert!(!missing.exists());
+        assert_eq!(mapping, vec![(external, alias.join("Media/kick (2).wav"))]);
+        assert_eq!(std::fs::read(&mapping[0].1).unwrap(), b"unrelated");
+    }
+}

@@ -28,11 +28,8 @@ impl DawApp {
         journal_path: Option<&std::path::Path>,
         ui_time: f64,
     ) -> Result<(), TakeCommitError> {
-        // Validate placement before writing any WAV: the target track may
-        // have been deleted/frozen while recording (the delete/freeze
-        // guards only cover the primary session track). Callers park the
-        // samples in memory on failure, so nothing is lost — but a WAV
-        // written here first would be orphaned by every failed retry.
+        // Retry/normal completion only writes when placement is possible.
+        // A picker-confirmed independent rescue copy is handled separately.
         if !self
             .project
             .track(track_id)
@@ -302,8 +299,8 @@ impl DawApp {
         all_ok && self.recording.unsaved_takes.is_empty()
     }
 
-    /// Commits one parked take (one undo step on success), returning it
-    /// for re-parking on failure. A take parked as a finished WAV is read
+    /// Commits one parked take (one undo step on placement), or writes a
+    /// rescue copy with no project edit. Returns the take on failure. A take parked as a finished WAV is read
     /// back here (never kept in RAM while it waits) and its record offset
     /// is applied before placing it.
     pub(super) fn try_commit_parked_take(
@@ -367,6 +364,40 @@ impl DawApp {
                 }
             },
         };
+        // Explicit Save Take As is also a rescue export. If placement is
+        // impossible, keep the parked take and journal for Retry or Discard.
+        // Do not record an undo step or adopt/move the source WAV.
+        if let Some(path) = forced_path
+            && !self
+                .project
+                .track(take.track_id)
+                .is_some_and(|t| t.accepts_clips())
+        {
+            if let Err(err) = daw_engine::write_recording_wav_with_overwrite(
+                path,
+                take.sample_rate,
+                &samples,
+                forced_overwrite,
+            ) {
+                self.set_status(
+                    format!("Could not export the parked recording: {err}"),
+                    true,
+                    ui_time,
+                );
+                return Err(Box::new(take));
+            }
+            self.set_status(
+                format!(
+                    "Saved a WAV copy to {}. The take remains parked; its track is unavailable.",
+                    path.display()
+                ),
+                false,
+                ui_time,
+            );
+            // Let Save Take As reach the other parked recordings next.
+            self.recording.unsaved_takes.push(take);
+            return Ok(());
+        }
         let result = self.commit_audio_take(
             take.track_id,
             take.start_tick,

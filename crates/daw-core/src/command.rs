@@ -384,7 +384,11 @@ pub struct ScheduledAudioClip {
     pub end_tick: u64,
     pub offset_secs: f64,
     pub gain: f32,
-    /// Fade lengths in ticks (equal-power curve).
+    /// Distances from this scheduled slice to the arrangement clip's fade
+    /// anchors. Zero for a slice-local automatic crossfade or an unsliced clip.
+    pub fade_in_offset_ticks: u64,
+    pub fade_out_offset_ticks: u64,
+    /// Total fade durations, not just the portion inside this loop iteration.
     pub fade_in_ticks: u64,
     pub fade_out_ticks: u64,
     pub fade_in_curve: crate::model::FadeCurve,

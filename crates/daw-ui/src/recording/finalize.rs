@@ -111,6 +111,7 @@ impl DawApp {
         }
         // The worker's first action is to receive this batch. Capacity one
         // lets the UI hand it off whether the worker has been scheduled or not.
+        let audio_tracks = stopped.iter().map(|take| take.track_id).collect();
         if let Err(err) = start.try_send(stopped) {
             // A worker that exited before receiving (or an impossible full
             // queue) must not turn into a panic on the UI thread. Keep the
@@ -133,6 +134,7 @@ impl DawApp {
             return Some(midi);
         }
         self.recording.finalization = Some(RecordingFinalization {
+            audio_tracks,
             generation: self.doc.generation,
             finished,
             midi,

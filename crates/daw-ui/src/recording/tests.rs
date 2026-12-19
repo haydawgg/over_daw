@@ -958,7 +958,12 @@ fn journaled_take_with_offset_publishes_via_splice() {
         StoppedMidi::default(),
         0.0,
     );
+    assert!(
+        app.recording.protects_track(track_id),
+        "pending mic-only WAV is protected"
+    );
     wait_for_recording(&mut app);
+    assert!(!app.recording.protects_track(track_id));
     assert!(
         app.recording.unsaved_takes.is_empty(),
         "take landed, not parked: {:?}; statuses: {:?}",
@@ -984,12 +989,46 @@ fn journaled_take_with_offset_publishes_via_splice() {
 }
 
 #[test]
+fn save_take_as_rescues_missing_track_without_discarding_source() {
+    let mut app = DawApp::new();
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("parked.wav");
+    let output = dir.path().join("rescued.wav");
+    daw_engine::write_recording_wav(&input, 48_000, &[0.25; 200]).unwrap();
+    app.recording.unsaved_takes.push(UnsavedTake {
+        max_frames: None,
+        track_id: 999_999,
+        start_tick: 0,
+        source: ParkedSamples::File {
+            path: input.clone(),
+            offset_ms: 0.0,
+        },
+        recovery: None,
+        sample_rate: 48_000,
+        dropped: 0,
+        gaps: vec![],
+        stream_errors: 0,
+        take_offsets: vec![],
+        loop_span: None,
+    });
+    let before = app.project.clone();
+    let undo = app.edits.undo_len();
+    assert!(app.commit_unsaved_take_to(&output, false, 0.0));
+    assert_eq!(
+        read_parked_take(&input).unwrap(),
+        read_parked_take(&output).unwrap()
+    );
+    assert_eq!(app.project, before);
+    assert_eq!(app.edits.undo_len(), undo);
+    assert_eq!(app.recording.unsaved_takes.len(), 1);
+    assert!(!app.commit_unsaved_take_to(&output, false, 0.1));
+    assert_eq!(app.recording.unsaved_takes.len(), 1);
+}
+
+#[test]
 fn commit_take_to_missing_track_writes_no_orphan_wav() {
-    // The recording guards only check the primary session track, so
-    // an extra_audio track can be deleted/frozen mid-take. The commit
-    // must then fail before writing any WAV (the caller parks the
-    // samples in memory for Retry), never orphaning files that each
-    // retry would rewrite.
+    // A regular commit to a now-missing track must not leave an untracked
+    // WAV behind on every Retry. The explicit rescue picker is tested separately.
     let mut app = DawApp::new();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("take.wav");
@@ -2035,6 +2074,7 @@ fn undo_redo_and_history_jump_are_guarded_during_recording() {
     app.recording.session = None;
     let (_tx, finished) = std::sync::mpsc::channel();
     app.recording.finalization = Some(RecordingFinalization {
+        audio_tracks: Vec::new(),
         midi: StoppedMidi::default(),
         generation: app.doc.generation,
         finished,
@@ -2842,6 +2882,7 @@ fn section_edits_preserve_song_and_history_when_count_in_starts_mid_drag() {
             3 => {
                 app.recording.session = None;
                 app.recording.finalization = Some(RecordingFinalization {
+                    audio_tracks: Vec::new(),
                     generation: 0,
                     midi: StoppedMidi::default(),
                     finished,
@@ -2905,6 +2946,7 @@ fn go_to_bar_respects_the_take_from_count_in_through_finalization() {
     app.recording.session = None;
     let (_tx, finished) = mpsc::channel();
     app.recording.finalization = Some(RecordingFinalization {
+        audio_tracks: Vec::new(),
         generation: 0,
         midi: StoppedMidi::default(),
         finished,

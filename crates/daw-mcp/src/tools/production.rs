@@ -104,6 +104,22 @@ pub(super) fn clips(
         let c = p.clip(t, id).ok_or("Unknown MIDI clip on track")?;
         (c.start_tick, c.length_ticks)
     };
+    // The desktop resolves grouped audio clips by unique matching bounds.
+    // Do not let an MCP operation silently break a linked mic performance.
+    let linked_move = if audio && track.edit_group != 0 {
+        let members = p
+            .linked_audio_members(t, id)
+            .ok_or("Linked audio needs one matching, unfrozen clip on every group track")?;
+        if members.len() > 1 && op(a)? != "move" {
+            return Err(
+                "Use the timeline for this linked audio edit; Co-Producer supports linked moves"
+                    .into(),
+            );
+        }
+        Some(members)
+    } else {
+        None
+    };
     let mut out = id;
     let mut pieces = Vec::new();
     match op(a)? {
@@ -124,7 +140,23 @@ pub(super) fn clips(
                 }
             }
             if audio {
-                p.move_audio_clip(t, out, at);
+                if let Some(members) = &linked_move
+                    && op(a)? == "move"
+                {
+                    for &(member_track, member_clip) in members {
+                        p.move_audio_clip(member_track, member_clip, at);
+                    }
+                    // Different follow-tempo modes can yield different new
+                    // lengths, or a move can overlap an existing linked take.
+                    // Both preview and direct calls roll back the full mutation.
+                    if p.linked_audio_members(t, id).as_ref() != Some(members) {
+                        return Err(
+                            "Move would make linked audio ambiguous at the destination".into()
+                        );
+                    }
+                } else {
+                    p.move_audio_clip(t, out, at);
+                }
             } else {
                 p.move_clip(t, out, at);
             }

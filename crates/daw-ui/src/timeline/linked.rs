@@ -3,35 +3,7 @@
 use super::*;
 
 pub(crate) fn members(p: &Project, track: u64, id: u64) -> Option<Vec<(u64, u64)>> {
-    let source = p.track(track)?;
-    let clip = p.audio_clip(track, id)?;
-    let mut result = vec![(track, id)];
-    if source.is_frozen() {
-        return None;
-    }
-    if source.edit_group != 0 {
-        for t in p
-            .tracks
-            .iter()
-            .filter(|t| t.edit_group == source.edit_group)
-        {
-            if t.is_frozen() {
-                return None;
-            }
-            let mut matches = t
-                .audio_clips
-                .iter()
-                .filter(|c| (c.start_tick, c.length_ticks) == (clip.start_tick, clip.length_ticks));
-            let matched = matches.next()?;
-            if matches.next().is_some() {
-                return None;
-            }
-            if t.id != track {
-                result.push((t.id, matched.id));
-            }
-        }
-    }
-    Some(result)
+    p.linked_audio_members(track, id)
 }
 
 pub(super) fn link_selection(p: &Project, group: &mut Vec<ClipRef>) -> bool {

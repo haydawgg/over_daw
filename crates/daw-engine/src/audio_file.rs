@@ -1331,7 +1331,7 @@ impl AudioBufferCache {
                         // window (a tempo point in a later cycle changes
                         // that cycle's length). Cycles whose stretch spans
                         // match the first cycle reuse its cached render.
-                        // Edge fades only apply on first/last iteration.
+                        // User fades are clip-wide envelopes and may span iterations.
                         // An unlooped clip may still carry a stale loop
                         // cycle from when it was looped; its one scheduled
                         // window is the full length, not that cycle.
@@ -1361,7 +1361,6 @@ impl AudioBufferCache {
                             ));
                         }
                         let canonical_iters = canonical_tempo_iters(&requests);
-                        let iteration_count = requests.len();
                         let mut first_error: Option<String> = None;
                         for (iter, request) in requests.into_iter().enumerate() {
                             if clips.len() >= daw_core::MAX_SCHEDULED_AUDIO_CLIPS {
@@ -1430,9 +1429,17 @@ impl AudioBufferCache {
                                 end_tick,
                                 offset_secs,
                                 gain: clip.gain,
-                                fade_in_ticks: if iter == 0 { clip.fade_in_ticks } else { 0 },
-                                fade_out_ticks: if iter + 1 == iteration_count {
-                                    clip.fade_out_ticks
+                                fade_in_offset_ticks: start_tick - clip.start_tick,
+                                fade_out_offset_ticks: clip.end_tick() - end_tick,
+                                fade_in_ticks: if start_tick - clip.start_tick < clip.fade_in_ticks
+                                {
+                                    clip.fade_in_ticks.min(clip.length_ticks)
+                                } else {
+                                    0
+                                },
+                                fade_out_ticks: if clip.end_tick() - end_tick < clip.fade_out_ticks
+                                {
+                                    clip.fade_out_ticks.min(clip.length_ticks)
                                 } else {
                                     0
                                 },
@@ -1507,10 +1514,12 @@ impl AudioBufferCache {
             }
             let overlap = a_end - b_start;
             if overlap > clips[index].fade_out_ticks {
+                clips[index].fade_out_offset_ticks = 0;
                 clips[index].fade_out_ticks = overlap;
                 clips[index].fade_out_curve = daw_core::FadeCurve::EqualPower;
             }
             if overlap > clips[index + 1].fade_in_ticks {
+                clips[index + 1].fade_in_offset_ticks = 0;
                 clips[index + 1].fade_in_ticks = overlap;
                 clips[index + 1].fade_in_curve = daw_core::FadeCurve::EqualPower;
             }
@@ -1873,6 +1882,55 @@ mod tests {
             (entries[1].joins_previous, entries[1].joins_next),
             (true, false)
         );
+    }
+
+    #[test]
+    fn rendered_fades_continue_across_loop_seams_and_partial_final_cycle() {
+        let rate = 8000;
+        let mut p = Project::demo_4bar();
+        p.transport.bpm = 120.0;
+        let track = p.tracks[0].id;
+        let id = p
+            .add_audio_clip(track, "Loop", "constant.wav", 480, 4320)
+            .unwrap();
+        let clip = p.audio_clip_mut(track, id).unwrap();
+        clip.looped = true;
+        clip.loop_length_ticks = Some(960);
+        clip.fade_in_ticks = 1920;
+        clip.fade_out_ticks = 1920;
+        let mut cache = AudioBufferCache::default();
+        cache.insert(
+            "constant.wav",
+            crate::recording_to_decoded(rate, &vec![1.0; 16000]),
+        );
+        let tempo = p.tempo_map();
+        for curve in daw_core::FadeCurve::ALL {
+            let clip = p.audio_clip_mut(track, id).unwrap();
+            clip.fade_in_curve = curve;
+            clip.fade_out_curve = curve;
+            let (schedule, warnings) = cache.build_schedule(&p);
+            assert!(warnings.is_empty());
+            let rendered =
+                crate::graph::render_clip_window(schedule, track, &tempo, 480..4800, rate).unwrap();
+            let audio = rendered.left_slice();
+            // Each cycle is 4000 frames; both 8000-frame fades cross a
+            // seam, with the fade out ending halfway through the last cycle.
+            for idx in [2000, 4000, 6000, 9000, 12000, 14000, 16000, 17000] {
+                let phase = if idx < 8000 {
+                    idx as f32 / 8000.0
+                } else if idx >= 10000 {
+                    (17999 - idx) as f32 / 8000.0
+                } else {
+                    1.0
+                };
+                assert!(
+                    (audio[idx] - curve.eval(phase)).abs() < 1e-5,
+                    "{curve:?} at frame {idx}: {} vs {}",
+                    audio[idx],
+                    curve.eval(phase)
+                );
+            }
+        }
     }
 
     #[test]
