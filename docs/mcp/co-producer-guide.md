@@ -38,6 +38,9 @@ results' sound (length, attack, tone, detected pitch, filename BPM/key), and
 `load_drum_rack_pad` accepts `tune_to` to put a pitched sample in key.
 
 For drum patterns, `upsert_drum_pattern` takes ASCII grids (e.g. `x...x...`).
+Set `grid` per lane (`"1/16t"`, `"1/32"`, `"1/8t"`) for triplet hats and
+written-out rolls; that lane's grid string then has 24, 32 or 12 characters
+per bar, and `edit_drum_hits` steps count on the lane's own grid.
 For individual notes use `edit_midi_notes` or `quantize_notes`. If a rendered
 mix is requested, `bounce_and_analyze` writes a new audio file; it isn't needed
 to inspect the song or list its devices.

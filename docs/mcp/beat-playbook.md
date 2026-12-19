@@ -56,6 +56,16 @@ or use `timing` nudges. Converting MPC-style swing: OverDAW swing =
 (MPC % − 50) × 2, so 54 % → 8, 58 % → 16, 62 % → 24, 66 % (triplet) → 32.
 Swing hats and ghost notes more than kick and snare (per-lane `swing`).
 
+**Use the lane's real grid for triplets and rolls.** `grid` sets a lane's
+step size: `"1/16"` (16 steps per bar), `"1/16t"` (24: triplet hat rolls),
+`"1/32"` (32: fast rolls and stutters), `"1/8t"` (12: triplet flows). That
+lane's grid string then has that many characters per bar, e.g.
+`{"grid":{"closed_hat":"1/16t"},"lanes":{"closed_hat":"x..x..x..x..x..x..x..xxx"}}`
+is 8th-note hats ending in a 16th-triplet roll. Other lanes stay on 1/16.
+Ratchets (`2`–`4`) still split one step; use them for quick flams, and a
+triplet or 32nd lane for written-out rolls. Swing only affects 1/16 and 1/32
+lanes.
+
 **Push and lay back with `timing`.** One step is 240 ticks. Snare/clap
 laid back 10–25 ticks feels relaxed (boom bap, lo-fi, neo-soul); hats pushed
 early 5–10 ticks feel urgent (drill, DnB). Keep the downbeat kick on the grid.
@@ -113,8 +123,10 @@ and the shift. Only the first 12 results are described by default
 
 ## Genre cards
 
-Grids are one bar of 16th steps (`.` rest, `x` hit, `X` accent, `o` ghost,
-`2`–`4` ratchets). Variations and fills are up to you.
+Grids are one bar per lane (`.` rest, `x` hit, `X` accent, `o` ghost,
+`2`–`4` ratchets): 16 steps unless the card's `grid` gives that lane another
+step size. Pass `grid` and the lanes together to `upsert_drum_pattern`.
+Variations and fills are up to you.
 
 ### Boom bap — 84–96 BPM, swing 16–24
 
@@ -133,23 +145,23 @@ sleepy melody with long rests. Snare laid back 20–30 ticks. Low-pass the keys.
 ### Trap — 130–160 BPM (half-time feel), swing 0–8
 
 ```json
-{"kick":"X.....x...x.....","clap":"........X.......","closed_hat":"x.x.x.x.x.x.x2x.","open_hat":"..............x."}
+{"kick":"X.....x...x.....","clap":"........X.......","closed_hat":"x..x..x..x..x..x..x..xxx","open_hat":"..............x.","grid":{"closed_hat":"1/16t"}}
 ```
-Clap/snare on beat 3 only. Hats on 8ths or 16ths with `2`/`3`/`4` rolls on
-the last beat; vary the rolls every bar. 808 long notes that start with the
+Clap/snare on beat 3 only. Hats on 8ths with written-out rolls: on a `1/16t`
+hat lane, `xxx` is a triplet roll across one 8th and `xxxxxx` across a beat;
+on a `1/32` lane, `xxxx` doubles a beat's 16ths. Vary the rolls every bar. 808 long notes that start with the
 kick, root and fifth in a minor key, with an octave jump at phrase ends.
 Dark minor melody: bells, plucks, or a simple 2-note figure.
 
 ### UK drill — 138–145 BPM, swing 0
 
 ```json
-{"kick":"X.........X.....","snare":"........X.....x.","closed_hat":"x..x..x.x..x..x."}
+{"kick":"X.........X.....","snare":"........X.....x.","closed_hat":"x.xx.xx.xx.x","grid":{"closed_hat":"1/8t"}}
 ```
 Snare on beat 3 plus an extra hit late in the bar (move it every bar or two).
-Hats with a triplet feel: for real triplets put them on their own drum track
-and write notes at `{"ticks": N}` positions in 320-tick (8th-triplet) or
-160-tick (16th-triplet) steps with `write_midi_notes`. Sliding 808s (pitch
-bend via `edit_midi_expression`), minor key, ominous strings or piano.
+Hats on a `1/8t` lane (12 steps per bar) give drill's triplet bounce; switch
+the lane to `1/16t` for faster triplet rolls. Sliding 808s (pitch bend via
+`edit_midi_expression`), minor key, ominous strings or piano.
 
 ### House — 120–128 BPM, swing 8–16 on hats
 

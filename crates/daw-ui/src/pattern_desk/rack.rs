@@ -63,7 +63,12 @@ impl DawApp {
         else {
             return false;
         };
-        if cell.lane >= 16 || cell.step >= p.length || cell.bank >= 4 {
+        // Triplet and 32nd lanes are edited in the full step editor.
+        if cell.lane >= 16
+            || cell.step >= p.length
+            || cell.bank >= 4
+            || p.grid(cell.lane) != daw_core::steps::StepGrid::Sixteenth
+        {
             return false;
         }
         let mut draft = p.clone();
@@ -320,6 +325,24 @@ impl DawApp {
                                 if voice.clicked() {
                                     self.desk.lane = lane as u8;
                                 }
+                                let grid = p.grid(lane as u8);
+                                if grid != daw_core::steps::StepGrid::Sixteenth {
+                                    let span = cell_w * f32::from(per_page)
+                                        + gap * f32::from(per_page - 1);
+                                    ui.add_sized(
+                                        [span, 21.],
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "{} grid · edit this lane in the full step editor",
+                                                grid.label()
+                                            ))
+                                            .size(11.)
+                                            .color(SOFT),
+                                        )
+                                        .truncate(),
+                                    );
+                                    return;
+                                }
                                 for col in 0..per_page {
                                     let step = col + offset;
                                     let hit = p.hit(bank, lane as u8, step);
@@ -393,8 +416,14 @@ impl DawApp {
                     cols: &cols,
                     offset,
                 };
-                let (pressed, _plot) =
-                    velocity_lane(ui, &view, lane_h, lane_enabled, &mut self.desk.press);
+                let sixteenths = p.grid(lane) == daw_core::steps::StepGrid::Sixteenth;
+                let (pressed, _plot) = velocity_lane(
+                    ui,
+                    &view,
+                    lane_h,
+                    lane_enabled && sixteenths,
+                    &mut self.desk.press,
+                );
                 #[cfg(test)]
                 {
                     self.desk.lane_plot = Some((_plot, cols.clone()));

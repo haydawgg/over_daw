@@ -2,7 +2,9 @@
 //! MIDI take it produces are committed together through the normal frame undo.
 use super::*;
 use crate::theme::{palette, role};
-use daw_core::steps::{Hit, MAX_CHAIN, MAX_NUDGE, PITCHES, Pattern, TICKS};
+#[cfg(test)]
+use daw_core::steps::MAX_NUDGE;
+use daw_core::steps::{Hit, MAX_CHAIN, PITCHES, Pattern, StepGrid, TICKS};
 use egui::{Key, Rect, Sense, pos2, vec2};
 
 const BANKS: [(u8, &str); 4] = [(0, "A"), (1, "B"), (2, "C"), (3, "D")];
@@ -106,6 +108,18 @@ const POP_RIM_SECONDS: f32 = 0.12;
 const ERASE_SECONDS: f32 = 0.14;
 /// A pad the playhead triggers flashes this long.
 const BEAT_FLASH_SECONDS: f32 = 0.16;
+
+/// Steps of `lane` on one 16-sixteenth page.
+fn per_page(p: &Pattern, lane: u8) -> u8 {
+    p.grid(lane).per_page()
+}
+
+/// The step on `to`'s grid that starts closest before `step` on `from`'s grid.
+fn regrid_step(p: &Pattern, from: u8, to: u8, step: u8) -> u8 {
+    let tick = u64::from(step) * p.grid(from).ticks();
+    let moved = (tick / p.grid(to).ticks()).min(u64::from(p.lane_steps(to).saturating_sub(1)));
+    moved as u8
+}
 
 impl DawApp {
     fn drum_track(&self) -> Option<u64> {
@@ -211,7 +225,7 @@ impl DawApp {
                 .cursor_request
                 .filter(|(clip, ..)| *clip == (tid, cid))
                 .map_or((0, 0), |(_, lane, step)| {
-                    (lane, step.min(source.length - 1))
+                    (lane, step.min(source.lane_steps(lane) - 1))
                 });
             *view = StepEditor {
                 clip: Some((tid, cid)),
@@ -219,7 +233,7 @@ impl DawApp {
                 bank: source.chain.first().copied().unwrap_or(source.solo),
                 lane,
                 step,
-                page: step / 16,
+                page: step / source.grid(lane).per_page(),
                 ..Default::default()
             };
         }
@@ -458,7 +472,8 @@ impl StepEditor {
             theme::Size::Small,
         );
         self.page = self.page.min(p.length / 16 - 1);
-        self.step = self.step.min(p.length - 1);
+        self.step = self.step.min(p.lane_steps(self.lane) - 1);
+        let per = per_page(p, self.lane);
         if p.length > 16 {
             for page in 0..p.length / 16 {
                 if ui
@@ -469,7 +484,7 @@ impl StepEditor {
                     .clicked()
                 {
                     self.page = page;
-                    self.step = page * 16 + self.step % 16;
+                    self.step = page * per + self.step % per;
                 }
             }
         }
@@ -573,13 +588,16 @@ impl StepEditor {
         });
     }
 
-    // Stay on this 16-step page. Starting on step 3 gives 3, 7, 11, 15.
-    fn fill_steps(&self) -> [u8; 4] {
-        [0, 4, 8, 12].map(|offset| self.page * 16 + self.step % 4 + offset)
+    // Stay on this page, one hit per beat. On 1/16 starting on step 3 gives
+    // 3, 7, 11, 15; triplet and 32nd lanes keep the same place in each beat.
+    fn fill_steps(&self, p: &Pattern) -> [u8; 4] {
+        let per = per_page(p, self.lane);
+        let beat = per / 4;
+        [0, 1, 2, 3].map(|n| self.page * per + self.step % beat + n * beat)
     }
 
     fn fill(&mut self, p: &mut Pattern, now: f64) {
-        for step in self.fill_steps() {
+        for step in self.fill_steps(p) {
             self.paint_pad(p, self.lane, step, true, now);
         }
     }
@@ -645,13 +663,14 @@ impl StepEditor {
                 let shift = modifiers.shift;
                 match key {
                     Key::ArrowLeft | Key::ArrowRight => {
-                        let n = if shift { 4 } else { 1 };
+                        let per = per_page(p, self.lane);
+                        let n = if shift { per / 4 } else { 1 };
                         self.step = if *key == Key::ArrowLeft {
                             self.step.saturating_sub(n)
                         } else {
-                            (self.step + n).min(p.length - 1)
+                            (self.step + n).min(p.lane_steps(self.lane) - 1)
                         };
-                        self.page = self.step / 16;
+                        self.page = self.step / per;
                     }
                     Key::ArrowUp | Key::ArrowDown if shift => {
                         if !repeat && let Some(mut h) = p.hit(self.bank, self.lane, self.step) {
@@ -660,8 +679,15 @@ impl StepEditor {
                             p.set(self.bank, self.lane, self.step, Some(h));
                         }
                     }
-                    Key::ArrowUp => self.lane = self.lane.saturating_sub(1),
-                    Key::ArrowDown => self.lane = (self.lane + 1).min(15),
+                    Key::ArrowUp | Key::ArrowDown => {
+                        let to = if *key == Key::ArrowUp {
+                            self.lane.saturating_sub(1)
+                        } else {
+                            (self.lane + 1).min(15)
+                        };
+                        self.step = regrid_step(p, self.lane, to, self.step);
+                        self.lane = to;
+                    }
                     Key::Enter => {
                         if !repeat && !activate {
                             if shift {
@@ -687,7 +713,7 @@ impl StepEditor {
     /// Pocket Bench from the keyboard: moves the selected hit early or late.
     fn nudge(&mut self, p: &mut Pattern, delta: i16) {
         if let Some(mut h) = p.hit(self.bank, self.lane, self.step) {
-            let range = Pattern::nudge_range(self.step);
+            let range = p.lane_nudge_range(self.lane, self.step);
             h.nudge = h
                 .nudge
                 .saturating_add(delta)
@@ -742,7 +768,7 @@ impl StepEditor {
                     ruler = Some(timing_ruler(
                         ui,
                         &mut h.nudge,
-                        Pattern::nudge_range(self.step),
+                        p.lane_nudge_range(self.lane, self.step),
                         ms_per_tick,
                     ));
                     theme::caption(ui, &describe_nudge(h.nudge, ms_per_tick));
@@ -751,17 +777,44 @@ impl StepEditor {
             if hit.is_some() {
                 p.set(self.bank, self.lane, self.step, Some(h));
             }
-            control(
-                ui,
-                "Lane swing",
-                &mut p.swing[self.lane as usize],
-                0..=75,
-                "%",
-            );
+            let mut grid = p.grid(self.lane);
+            let mut regridded = false;
+            ui.weak("Grid");
+            egui::ComboBox::from_id_salt(("lane grid", self.clip, self.lane))
+                .width(64.)
+                .selected_text(grid.label())
+                .show_ui(ui, |ui| {
+                    for g in StepGrid::ALL {
+                        ui.selectable_value(&mut grid, g, g.label());
+                    }
+                })
+                .response
+                .on_hover_text("Step size for this lane: 1/16, 1/16 triplet, 1/32 or 1/8 triplet. Hits move to the nearest new step.");
+            if grid != p.grid(self.lane) {
+                let lane = self.lane;
+                let step = self.step;
+                let tick = u64::from(step) * p.grid(lane).ticks();
+                p.set_grid(lane, grid);
+                // The cursor keeps its place in time on the new grid.
+                self.step = (tick / grid.ticks()).min(u64::from(p.lane_steps(lane) - 1)) as u8;
+                self.page = self.step / grid.per_page();
+                regridded = true;
+            }
+            ui.add_enabled_ui(grid.swings(), |ui| {
+                control(
+                    ui,
+                    "Lane swing",
+                    &mut p.swing[self.lane as usize],
+                    0..=75,
+                    "%",
+                );
+            });
             if let Some(r) = ruler {
                 track_slider_undo(&r, &mut edits.gesture, &mut edits.discrete);
             }
-            let slots = self.fill_steps();
+            // One undo step per grid change.
+            edits.discrete |= regridded;
+            let slots = self.fill_steps(p);
             let vacant = slots.iter().any(|&step| p.hit(self.bank, self.lane, step).is_none());
             let [a, b, c, d] = slots.map(|s| s + 1);
             let room = ui.available_size_before_wrap().x;
@@ -771,7 +824,7 @@ impl StepEditor {
             }
             if ui.add_enabled(vacant, button)
                 .on_hover_text(format!(
-                    "Fill {} steps {a}, {b}, {c}, {d} on this page. Keeps existing hits.\nShift+Enter in the grid",
+                    "Fill {} steps {a}, {b}, {c}, {d} on this page, one per beat. Keeps existing hits.\nShift+Enter in the grid",
                     labels[self.lane as usize]
                 ))
                 .on_disabled_hover_text("Those four steps already have hits")
@@ -803,6 +856,11 @@ impl StepEditor {
         }
         let origin = rect.min + vec2(gutter, 22.);
         let first = self.page * 16;
+        // Each lane divides the same page width into its own steps.
+        let grids: [StepGrid; 16] = std::array::from_fn(|lane| p.grid(lane as u8));
+        let page = self.page;
+        let lane_dx = move |lane: u8| dx * 16. / f32::from(grids[usize::from(lane)].per_page());
+        let lane_first = move |lane: u8| page * grids[usize::from(lane)].per_page();
         let current = play
             .filter(|&n| {
                 p.chain
@@ -820,7 +878,8 @@ impl StepEditor {
                     self.lane = lane;
                 }
                 if local.x >= 0. && local.x < dx * 16. {
-                    let step = first + (local.x / dx) as u8;
+                    let col = ((local.x / lane_dx(lane)) as u8).min(per_page(p, lane) - 1);
+                    let step = lane_first(lane) + col;
                     if r.secondary_clicked() {
                         self.step = step;
                     }
@@ -846,10 +905,18 @@ impl StepEditor {
         }
         edits.gesture |= self.paint.is_some();
         let focused = r.has_focus() && modal_focus::shortcuts_allowed(ui.ctx());
+        let cursor_dx = lane_dx(self.lane);
         let cursor = Rect::from_min_size(
-            origin + vec2((self.step - first) as f32 * dx, self.lane as f32 * dy),
-            vec2(dx, dy),
+            origin
+                + vec2(
+                    f32::from(self.step.saturating_sub(lane_first(self.lane))) * cursor_dx,
+                    self.lane as f32 * dy,
+                ),
+            vec2(cursor_dx, dy),
         );
+        // The 1/16 header column under the cursor, whatever the lane's grid.
+        let cursor_col = first
+            + (f32::from(self.step.saturating_sub(lane_first(self.lane))) * cursor_dx / dx) as u8;
         if (std::mem::take(&mut self.reveal_cursor) || r.gained_focus())
             && focused
             && !r.is_pointer_button_down_on()
@@ -886,10 +953,14 @@ impl StepEditor {
                 r.enabled(),
                 hit.is_some(),
                 format!(
-                    "{}, step {} of {}, {state}, bank {}",
+                    "{}, step {} of {}{}, {state}, bank {}",
                     labels[self.lane as usize],
                     self.step + 1,
-                    p.length,
+                    p.lane_steps(self.lane),
+                    match p.grid(self.lane) {
+                        StepGrid::Sixteenth => String::new(),
+                        g => format!(" ({})", g.label()),
+                    },
                     BANKS[self.bank as usize].1
                 ),
             )
@@ -951,10 +1022,13 @@ impl StepEditor {
         );
         for col in 0..16u8 {
             let step = first + col;
-            let selected = self.step == step && focused;
+            let selected = cursor_col == step && focused;
             if selected {
                 painter.rect_filled(
-                    Rect::from_min_size(pos2(cursor.left() + 2., rect.top()), vec2(dx - 4., 20.)),
+                    Rect::from_min_size(
+                        pos2(origin.x + f32::from(col) * dx + 2., rect.top()),
+                        vec2(dx - 4., 20.),
+                    ),
                     4.,
                     role::FOCUS,
                 );
@@ -1011,11 +1085,18 @@ impl StepEditor {
                         palette::TEXT
                     },
                 );
-            for col in 0..16u8 {
-                let step = first + col;
-                let x = origin.x + col as f32 * dx;
-                let pad = Rect::from_min_size(pos2(x, y), vec2(dx, dy)).shrink2(vec2(2., 3.));
-                let base = if col / 4 % 2 == 0 {
+            let per = per_page(p, lane);
+            let ldx = lane_dx(lane);
+            let beat = per / 4;
+            // The playhead's 1/16 step, as a step on this lane's grid.
+            let current = current.map(|c| (u64::from(c) * TICKS / p.grid(lane).ticks()) as u8);
+            let max_nudge = p.grid(lane).max_nudge();
+            for col in 0..per {
+                let step = lane_first(lane) + col;
+                let x = origin.x + col as f32 * ldx;
+                let gap = if ldx < 14. { 1. } else { 2. };
+                let pad = Rect::from_min_size(pos2(x, y), vec2(ldx, dy)).shrink2(vec2(gap, 3.));
+                let base = if (col / beat).is_multiple_of(2) {
                     palette::BG3
                 } else {
                     palette::BG2
@@ -1093,7 +1174,7 @@ impl StepEditor {
                         // where it plays, at most half the pad's width.
                         let reach = face.width() / 2. - 2.;
                         let y = face.top() + 3.;
-                        let x = face.center().x + reach * f32::from(h.nudge) / f32::from(MAX_NUDGE);
+                        let x = face.center().x + reach * f32::from(h.nudge) / f32::from(max_nudge);
                         painter.line_segment(
                             [pos2(face.center().x, y), pos2(x, y)],
                             egui::Stroke::new(2., theme::palette::HIGHLIGHT),
@@ -1183,12 +1264,18 @@ impl StepEditor {
         {
             self.lane_plot = Some(plot);
         }
-        let first = self.page * 16;
+        // The selected lane's own steps across the page.
+        let per = per_page(p, self.lane);
+        let first = self.page * per;
+        let dx = dx * 16. / f32::from(per);
         if let Some(pos) = r.interact_pointer_pos()
             && ((r.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down()))
                 || (r.clicked() && self.press.is_none()))
         {
-            let step = first + ((pos.x - plot.left()) / dx).floor().clamp(0., 15.) as u8;
+            let col = ((pos.x - plot.left()) / dx)
+                .floor()
+                .clamp(0., f32::from(per - 1));
+            let step = first + col as u8;
             let to = (step, velocity_at(plot, pos.y));
             let from = self.press.unwrap_or(to);
             let now = ui.input(|i| i.time);
@@ -1244,14 +1331,15 @@ impl StepEditor {
             ],
             egui::Stroke::new(1., palette::BG3),
         );
-        for col in 0..16u8 {
+        let gap = if dx < 14. { 1. } else { 2. };
+        for col in 0..per {
             let step = first + col;
             let left = plot.left() + col as f32 * dx;
             let column = Rect::from_min_max(
-                pos2(left + 2., plot.top() + 1.),
-                pos2(left + dx - 2., plot.bottom() - 1.),
+                pos2(left + gap, plot.top() + 1.),
+                pos2(left + dx - gap, plot.bottom() - 1.),
             );
-            if col / 4 % 2 == 1 {
+            if col / (per / 4) % 2 == 1 {
                 painter.rect_filled(column, 2., palette::BG2.gamma_multiply(0.6));
             }
             if let Some(h) = p.hit(self.bank, self.lane, step) {
@@ -1324,7 +1412,7 @@ impl StepEditor {
                     "{} velocity, steps {}–{}",
                     labels[lane],
                     first + 1,
-                    first + 16
+                    first + per
                 ),
             )
         });
@@ -1344,13 +1432,15 @@ fn timing_ruler(
 ) -> egui::Response {
     let (rect, mut r) = ui.allocate_exact_size(vec2(96., 18.), Sense::click_and_drag());
     let half = rect.width() / 2. - 5.;
+    // Half a step of the lane's grid spans the ruler's half width.
+    let max_nudge = f32::from(*range.end()).max(1.);
     let before = *nudge;
     if r.double_clicked() {
         *nudge = 0;
     } else if let Some(pos) = r.interact_pointer_pos()
         && (r.dragged() || r.is_pointer_button_down_on())
     {
-        let value = ((pos.x - rect.center().x) / half * f32::from(MAX_NUDGE)).round();
+        let value = ((pos.x - rect.center().x) / half * max_nudge).round();
         *nudge = (value as i16).clamp(*range.start(), *range.end());
     }
     if *nudge != before {
@@ -1376,7 +1466,7 @@ fn timing_ruler(
             [pos2(cx, rect.top() + 2.), pos2(cx, rect.bottom() - 2.)],
             egui::Stroke::new(1., palette::TEXT_FAINT),
         );
-        let x = cx + half * f32::from(*nudge) / f32::from(MAX_NUDGE);
+        let x = cx + half * f32::from(*nudge) / max_nudge;
         let ink = if !enabled {
             palette::TEXT_FAINT
         } else if *nudge < 0 {
@@ -1918,6 +2008,56 @@ mod tests {
             }
             assert!(p.hit(0, 0, 4).is_none());
         }
+    }
+
+    #[test]
+    fn triplet_and_32nd_lanes_take_clicks_on_their_own_grid() {
+        let ctx = egui::Context::default();
+        let mut view = StepEditor::default();
+        let mut p = Pattern::default();
+        p.set_grid(0, StepGrid::SixteenthTriplet);
+        p.set_grid(1, StepGrid::ThirtySecond);
+        let labels = std::array::from_fn(|_| "Pad".to_owned());
+        let mut click = |p: &mut Pattern, pos: egui::Pos2| {
+            // Hover first so the grid exists under the pointer, then press and release.
+            for pressed in [None, Some(true), Some(false)] {
+                let mut events = vec![egui::Event::PointerMoved(pos)];
+                if let Some(pressed) = pressed {
+                    events.push(egui::Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let raw = egui::RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(766., 520.))),
+                    ..Default::default()
+                };
+                let mut edits = FrameEdits::default();
+                ctx.run_ui(raw, |ui| view.grid(ui, p, &labels, None, &mut edits))
+                    .textures_delta
+                    .clear();
+            }
+            (view.lane, view.step)
+        };
+        // Steps start at x = 134 and a 1/16 column is 39 px wide (see the
+        // drag test above): a triplet step is 26 px, a 32nd 19.5 px.
+        let cursor = click(&mut p, pos2(134. + 26. * 5. + 13., 36.));
+        let on = |p: &Pattern, lane| {
+            (0..p.lane_steps(lane))
+                .filter(|&s| p.hit(0, lane, s).is_some())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(on(&p, 0), vec![5], "sixth triplet step");
+        assert_eq!(cursor, (0, 5));
+        let cursor = click(&mut p, pos2(134. + 19.5 * 20. + 9., 70.));
+        assert_eq!(cursor, (1, 20));
+        assert_eq!(on(&p, 1), vec![20], "21st 32nd step");
+        // Moving between lanes keeps the cursor's place in time.
+        assert_eq!(regrid_step(&p, 0, 2, 5), 3);
+        assert_eq!(regrid_step(&p, 2, 1, 3), 6);
     }
 
     #[test]

@@ -127,6 +127,14 @@ within about two seconds, cached by file and modification time) and adds an
 `audio` object: one-shot/loop/long, duration, attack and body length, a tone
 label with band percentages, a detected pitch with cents for tonal sounds, and
 any BPM or key written in the filename. `describe: false` returns names only.
+Drum pattern lanes each have a step grid: `upsert_drum_pattern` accepts
+`grid: {"closed_hat": "1/16t"}` (also `"1/32"`, `"1/8t"`, default `"1/16"`), so
+triplet hats and written-out rolls sit on their real grid. That lane's grid
+string has 24, 32 or 12 steps per bar; existing hits move to the nearest new
+step. In the step editor, choose a lane's **Grid** in the inspector. Projects
+that use these grids still play in older OverDAW versions, which keep the
+saved notes but cannot edit those patterns in the sequencer.
+
 `load_drum_rack_pad` with `tune_to: "F"` measures a pitched sample and sets
 `pitch_semitones` to the nearest shift onto F (`"F1"` is exact).
 
@@ -148,7 +156,7 @@ or trimmed data requires `discard_clip_data: true` to erase that material.
 | `list_sections`, `edit_arrangement`, `duplicate_section` | Read marker IDs and add, rename, move, copy, duplicate or delete whole sections. Deletion removes music and closes the gap. |
 | `edit_clips`, `edit_audio_clips` | Move, duplicate, trim the start, resize, split or delete by track and clip ID. Audio also supports gain, fades and stretch. Stretch preserves the source duration and requires an unlooped clip without warp pins. |
 | `edit_automation` | Merge timeline points for volume, pan or a plug-in parameter. Parameter values are normalized from 0 to 1. Create third-party lanes in the desktop first. Passing `replace: true` replaces the lane's points. |
-| `edit_drum_hits` | Change individual zero-based steps in a synchronized pattern, retaining unspecified attributes. |
+| `edit_drum_hits` | Change individual zero-based steps in a synchronized pattern, retaining unspecified attributes. Steps count on each lane's own grid. |
 | `apply_groove` | Align target MIDI starts to the nearest source notes. Choose `source_track`, `source_clip`, optional `source_pitch`, `window_ticks` and `strength`. Repetitions share the edited source. |
 | `mix_snapshot` | Capture or recall mixer settings in project slot A or B. Capture overwrites that slot. Preview a recall to compare mixes. |
 

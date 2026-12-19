@@ -529,7 +529,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "upsert_drum_pattern",
-            "description": "Create or update a native OverDAW 16th-note step-sequencer drum pattern with ASCII grids, per-lane swing, per-hit timing (nudge), variations A-D, chains, probability, and hi-hat ratchets.",
+            "description": "Create or update a native OverDAW step-sequencer drum pattern with ASCII grids, per-lane step grids (1/16, 1/16 triplet, 1/32, 1/8 triplet), per-lane swing, per-hit timing (nudge), variations A-D, chains, probability, and hi-hat ratchets.",
             "inputSchema": {
                 "type": "object",
                 "required": ["track"],
@@ -544,7 +544,8 @@ pub fn tool_definitions() -> Vec<Value> {
                     "variation": { "description": "Target variation (\"A\"..\"D\" or 0..3) when passing `lanes`." },
                     "solo_variation": { "type": "integer", "minimum": 0, "maximum": 3 },
                     "chain": { "type": "array", "description": "Sequence of up to 16 variations, e.g. [\"A\", \"A\", \"A\", \"B\"]." },
-                    "swing": { "description": "Global swing 0..75 or object { \"closed_hat\": 30 }." },
+                    "swing": { "description": "Global swing 0..75 or object { \"closed_hat\": 30 }. Applies to 1/16 and 1/32 lanes; triplet lanes ignore it." },
+                    "grid": { "type": "object", "description": "Per-lane step size, e.g. { \"closed_hat\": \"1/16t\" }. \"1/16\" (default, 16 steps per bar), \"1/16t\" (24, triplet hat rolls), \"1/32\" (32, fast rolls), \"1/8t\" (12, triplet flows). Applied before `lanes`, so a lane string for that lane uses the new step count; existing hits move to the nearest new step." },
                     "seed": { "type": "integer", "description": "Deterministic PRNG seed for hit `chance`." },
                     "default_velocity": { "type": "integer", "minimum": 1, "maximum": 127 },
                     "clear": { "type": "boolean", "description": "Clear target variation before writing lanes (defaults to true on a new clip, false when updating an existing pattern clip)." },
@@ -557,7 +558,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "clip_length": { "description": "Optional timeline clip length (e.g. \"4 bars\") when looped." },
                     "lanes": {
                         "type": "object",
-                        "description": "Map of drum lane (kick, snare, closed_hat, open_hat, clap, rim, tom_low, crash, ride, etc.) -> grid string ('.' rest, 'x' hit, 'X' accent, 'o' ghost, '2'-'4' ratchets, spaces/'|' ignored) or step array. Step objects take step, velocity, chance, repeats, accent and nudge (ticks, -120..=120; 0..=120 on step 0)."
+                        "description": "Map of drum lane (kick, snare, closed_hat, open_hat, clap, rim, tom_low, crash, ride, etc.) -> grid string ('.' rest, 'x' hit, 'X' accent, 'o' ghost, '2'-'4' ratchets, spaces/'|' ignored) or step array. A grid string has one character per step of that lane's grid: 16 per bar at 1/16, 24 at 1/16t, 32 at 1/32, 12 at 1/8t. Step objects take step, velocity, chance, repeats, accent and nudge (ticks, up to half a step: 120 at 1/16 and 1/8t, 80 at 1/16t, 60 at 1/32; never negative on step 0)."
                     },
                     "variations": {
                         "type": "object",
@@ -896,7 +897,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
     );
     add(
         "edit_drum_hits",
-        "Insert, patch or delete individual zero-based steps. Omitted attributes of existing hits are preserved.",
+        "Insert, patch or delete individual zero-based steps, counted on each lane's own grid (see get_clip_detail pattern.grid). Omitted attributes of existing hits are preserved.",
         &["track", "clip_id", "hits"],
         json!({"track":target,"clip_id":id,"variation":{"description":"A to D or 0 to 3"},"hits":{"type":"array","minItems":1,"maxItems":1024,"items":{"type":"object","required":["lane","step"],"properties":{"lane":{"description":"Drum alias or index"},"step":id,"velocity":id,"chance":id,"repeats":id,"accent":boolean,"nudge":{"type":"integer"},"delete":boolean}}}}),
     );

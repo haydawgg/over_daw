@@ -284,9 +284,20 @@ fn playbook_genre_grids_are_valid_drum_patterns() {
         .collect::<Vec<_>>();
     assert!(grids.len() >= 7, "expected a grid per genre card");
     for line in grids {
-        let lanes: Map<String, Value> = serde_json::from_str(line).unwrap();
-        for (lane, grid) in &lanes {
-            assert_eq!(grid.as_str().unwrap().len(), 16, "{lane} in {line}");
+        let mut lanes: Map<String, Value> = serde_json::from_str(line).unwrap();
+        let grid = lanes.remove("grid").unwrap_or_else(|| json!({}));
+        for (lane, steps) in &lanes {
+            let per_bar = grid
+                .get(lane)
+                .and_then(Value::as_str)
+                .and_then(daw_core::steps::StepGrid::parse)
+                .unwrap_or_default()
+                .per_page();
+            assert_eq!(
+                steps.as_str().unwrap().len(),
+                usize::from(per_bar),
+                "{lane} in {line}"
+            );
         }
         let mut h = empty();
         run(
@@ -297,7 +308,7 @@ fn playbook_genre_grids_are_valid_drum_patterns() {
         run(
             &mut h,
             "upsert_drum_pattern",
-            json!({"track":"Drums","bars":1,"lanes":lanes}),
+            json!({"track":"Drums","bars":1,"grid":grid,"lanes":lanes}),
         );
     }
 }

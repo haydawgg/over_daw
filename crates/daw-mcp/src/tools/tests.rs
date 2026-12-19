@@ -1712,4 +1712,5 @@ mod musical_integrity;
 mod timeline_audio;
 
 mod beat_report;
+mod drum_grids;
 mod sound_tools;
