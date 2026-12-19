@@ -1,0 +1,356 @@
+//! `beat_report` must flag a robotic loop, stay quiet on a produced beat, and
+//! the beat playbook's genre grids must be valid drum-pattern input.
+use super::*;
+use crate::protocol::{BEATS_URI, JsonRpcRequest, handle_stateless};
+use std::collections::BTreeSet;
+
+fn empty() -> TestHost {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    h
+}
+
+fn run(h: &mut TestHost, tool: &str, args: Value) -> Value {
+    call_tool(h, tool, &args).unwrap_or_else(|e| panic!("{tool}: {e}"))
+}
+
+fn codes(report: &Value, severity: &str) -> BTreeSet<String> {
+    report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["severity"] == severity)
+        .map(|f| f["code"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn notes(bars: std::ops::Range<u32>, per_bar: impl Fn(u32) -> Vec<Value>) -> Value {
+    json!(bars.flat_map(per_bar).collect::<Vec<_>>())
+}
+
+#[test]
+fn robotic_loop_triggers_every_producer_warning_without_editing() {
+    let mut h = empty();
+    run(
+        &mut h,
+        "create_track",
+        json!({"name":"Drums","plugin":"drums"}),
+    );
+    run(
+        &mut h,
+        "upsert_drum_pattern",
+        json!({"track":"Drums","bars":1,"looped":true,"clip_length":"16 bars",
+        "lanes":{"kick":"x...x...x...x...","snare":"....x.......x...","closed_hat":"x.x.x.x.x.x.x.x."}}),
+    );
+    run(&mut h, "create_track", json!({"name":"Bass"}));
+    let mut bass = notes(1..17, |b| {
+        vec![json!({"pitch":"C2","start":format!("{b}.1.1"),"duration":"1 bar"})]
+    });
+    bass.as_array_mut()
+        .unwrap()
+        .push(json!({"pitch":12,"start":"1.1.1","duration":"1/16"}));
+    run(
+        &mut h,
+        "write_midi_notes",
+        json!({"track":"Bass","clip_length":"16 bars","notes":bass}),
+    );
+    run(&mut h, "create_track", json!({"name":"Chords"}));
+    let chords = notes(1..17, |b| {
+        vec![json!({"pitches":["C4","E4","G4"],"start":format!("{b}.1.1"),"duration":"1 bar"})]
+    });
+    run(
+        &mut h,
+        "write_midi_notes",
+        json!({"track":"Chords","clip_length":"16 bars","notes":chords}),
+    );
+    run(&mut h, "create_track", json!({"name":"Lead"}));
+    let lead = notes(1..17, |b| {
+        vec![
+            json!({"pitch":"C5","start":format!("{b}.1.1"),"duration":"1/8"}),
+            json!({"pitch":"C#5","start":format!("{b}.2.1"),"duration":"1/4"}),
+        ]
+    });
+    // Written twice in the default append mode, as a model retrying a part does.
+    run(
+        &mut h,
+        "write_midi_notes",
+        json!({"track":"Lead","clip_length":"16 bars","notes":lead}),
+    );
+    let clip = h.project.tracks.last().unwrap().clips[0].id;
+    run(
+        &mut h,
+        "write_midi_notes",
+        json!({"track":"Lead","clip_id":clip,"notes":lead}),
+    );
+
+    let before = h.project.clone();
+    let undo = h.edits.undo_len();
+    let report = run(&mut h, "beat_report", json!({}));
+    assert_eq!(h.project, before, "beat_report is read-only");
+    assert_eq!(h.edits.undo_len(), undo);
+
+    assert_eq!(report["window"]["bar_count"], 16, "{report}");
+    let warn = codes(&report, "warn");
+    for code in [
+        "flat_velocity",
+        "static_part",
+        "unchanging_loop",
+        "missing_fill",
+        "kick_under_bass",
+        "out_of_key",
+        "duplicate_notes",
+        "inaudible_low_notes",
+        "flat_arrangement",
+    ] {
+        assert!(warn.contains(code), "missing {code} in {report:#}");
+    }
+    assert!(codes(&report, "info").contains("rigid_hats"), "{report:#}");
+    assert_eq!(report["key_estimate"], "C major");
+    let fill = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["code"] == "missing_fill")
+        .unwrap();
+    assert_eq!(fill["bars"], json!([8]));
+    let lup = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["code"] == "unchanging_loop")
+        .unwrap();
+    // Bar 1 also carries the sub-C1 note, so the identical loop starts at bar 2.
+    assert_eq!(lup["range"], json!([2, 16]));
+    assert_eq!(lup["loop_bars"], 1);
+    let roles = report["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                p["track"].as_str().unwrap().to_owned(),
+                p["role"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(roles["Drums"], "drums");
+    assert_eq!(roles["Bass"], "bass");
+    assert_eq!(roles["Lead"], "melodic");
+
+    // A track filter keeps only that track's findings.
+    let lead_only = run(&mut h, "beat_report", json!({"track":"Lead"}));
+    let lead_id = h.project.tracks.last().unwrap().id;
+    assert!(
+        lead_only["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["track_id"] == lead_id)
+    );
+    assert!(codes(&lead_only, "warn").contains("duplicate_notes"));
+    assert_eq!(lead_only["parts"].as_array().unwrap().len(), 1);
+
+    // Sidechaining the bass to the drums resolves the low-end clash.
+    run(
+        &mut h,
+        "mount_plugin",
+        json!({"track":"Bass","slot":"effect","plugin":"compressor"}),
+    );
+    run(
+        &mut h,
+        "set_sidechain",
+        json!({"track":"Bass","effect_index":0,"source_track":"Drums"}),
+    );
+    let ducked = run(&mut h, "beat_report", json!({}));
+    assert!(
+        !codes(&ducked, "warn").contains("kick_under_bass"),
+        "{ducked:#}"
+    );
+}
+
+#[test]
+fn produced_beat_has_no_warnings() {
+    let mut h = empty();
+    run(&mut h, "set_tempo_meter_loop", json!({"bpm":90}));
+    run(
+        &mut h,
+        "create_track",
+        json!({"name":"Drums","plugin":"drums","preset":"Studio Kit"}),
+    );
+    run(
+        &mut h,
+        "upsert_drum_pattern",
+        json!({"track":"Drums","bars":1,"looped":true,"clip_length":"16 bars",
+        "swing":{"closed_hat":16},
+        "chain":["A","A","A","B","A","A","A","D"],
+        "variations":{
+            "A":{"kick":"X......x..X.....","snare":"....X..o....X...","closed_hat":"x.x.x.xox.x.x.xo"},
+            "B":{"kick":"X......x..X..x..","snare":"....X..o....X..o","closed_hat":"x.x.x.xox.x.x.x."},
+            "D":{"kick":"X......x..X.....","snare":"....X...o.o.X2X4","closed_hat":"x.x.x.x.x.x.....","crash":"..............x."}
+        }}),
+    );
+    let kicks = h.project.tracks[0].clips[0]
+        .notes
+        .iter()
+        .filter(|n| n.pitch == 36)
+        .count();
+    assert!(kicks > 0);
+    // Bass enters at bar 5 and only sounds between kicks.
+    run(&mut h, "create_track", json!({"name":"Bass"}));
+    let bass = notes(5..17, |b| {
+        let root = if b % 2 == 1 { "C2" } else { "F1" };
+        vec![
+            json!({"pitch":root,"start":format!("{b}.1.1"),"duration":"1/8","velocity":112}),
+            json!({"pitch":"G1","start":format!("{b}.3.3"),"duration":"1/8","velocity":96}),
+        ]
+    });
+    run(
+        &mut h,
+        "write_midi_notes",
+        json!({"track":"Bass","clip_start":"5.1.1","clip_length":"12 bars","notes":bass}),
+    );
+    run(
+        &mut h,
+        "create_track",
+        json!({"name":"Keys","plugin":"fm-keys","preset":"Classic EP"}),
+    );
+    let keys = notes(1..17, |b| {
+        let (chord, vel) = if b % 2 == 1 {
+            (["C4", "D#4", "G4"], 84)
+        } else {
+            (["F3", "G#3", "C4"], 72)
+        };
+        vec![json!({"pitches":chord,"start":format!("{b}.1.1"),"duration":"1/2","velocity":vel})]
+    });
+    run(
+        &mut h,
+        "write_midi_notes",
+        json!({"track":"Keys","clip_length":"16 bars","notes":keys}),
+    );
+
+    let report = run(&mut h, "beat_report", json!({}));
+    assert_eq!(report["warnings"], 0, "{report:#}");
+    assert!(
+        report["verdict"]
+            .as_str()
+            .unwrap()
+            .starts_with("No warnings")
+    );
+    assert_eq!(report["skipped"], json!([]));
+}
+
+#[test]
+fn window_arguments_are_validated_and_bounded() {
+    let mut h = empty();
+    let r = run(&mut h, "beat_report", json!({}));
+    assert_eq!(r["window"]["bar_count"], 0);
+    assert!(
+        r["verdict"]
+            .as_str()
+            .unwrap()
+            .starts_with("Nothing to analyze")
+    );
+    assert!(call_tool(&mut h, "beat_report", &json!({"bars":0})).is_err());
+    assert!(call_tool(&mut h, "beat_report", &json!({"bars":257})).is_err());
+    assert!(call_tool(&mut h, "beat_report", &json!({"track":"nope"})).is_err());
+    run(
+        &mut h,
+        "create_track",
+        json!({"name":"Drums","plugin":"drums"}),
+    );
+    run(
+        &mut h,
+        "upsert_drum_pattern",
+        json!({"track":"Drums","bars":1,"lanes":{"kick":"x...x...x...x..."}}),
+    );
+    let r = run(&mut h, "beat_report", json!({"start":"3.1.1","bars":2}));
+    assert_eq!(
+        r["window"],
+        json!({"first_bar":3,"last_bar":4,"bar_count":2,"truncated":false})
+    );
+    assert_eq!(r["parts"], json!([]));
+    h.project.tracks[0].muted = true;
+    let r = run(&mut h, "beat_report", json!({"bars":1}));
+    assert_eq!(r["skipped"][0]["reason"], "muted");
+}
+
+/// Every one-bar grid in the playbook must parse as `upsert_drum_pattern` lanes.
+#[test]
+fn playbook_genre_grids_are_valid_drum_patterns() {
+    let playbook = include_str!("../../../../../docs/mcp/beat-playbook.md");
+    let grids = playbook
+        .lines()
+        .filter(|l| l.starts_with("{\"kick\""))
+        .collect::<Vec<_>>();
+    assert!(grids.len() >= 7, "expected a grid per genre card");
+    for line in grids {
+        let lanes: Map<String, Value> = serde_json::from_str(line).unwrap();
+        for (lane, grid) in &lanes {
+            assert_eq!(grid.as_str().unwrap().len(), 16, "{lane} in {line}");
+        }
+        let mut h = empty();
+        run(
+            &mut h,
+            "create_track",
+            json!({"name":"Drums","plugin":"drums"}),
+        );
+        run(
+            &mut h,
+            "upsert_drum_pattern",
+            json!({"track":"Drums","bars":1,"lanes":lanes}),
+        );
+    }
+}
+
+#[test]
+fn beat_playbook_is_listed_and_served_without_a_project() {
+    let req = |method: &str, params: Value| -> JsonRpcRequest {
+        serde_json::from_value(json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+            .unwrap()
+    };
+    let list = handle_stateless(req("resources/list", json!({})))
+        .unwrap()
+        .unwrap();
+    let list = serde_json::to_value(list).unwrap();
+    assert!(
+        list["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["uri"] == BEATS_URI)
+    );
+    let read = handle_stateless(req("resources/read", json!({"uri":BEATS_URI})))
+        .unwrap()
+        .unwrap();
+    let read = serde_json::to_value(read).unwrap();
+    let content = &read["result"]["contents"][0];
+    assert_eq!(content["uri"], BEATS_URI);
+    assert_eq!(content["mimeType"], "text/markdown");
+    assert!(
+        content["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("# OverDAW beat playbook")
+    );
+    let tools = handle_stateless(req("tools/list", json!({})))
+        .unwrap()
+        .unwrap();
+    let tools = serde_json::to_value(tools).unwrap();
+    assert!(
+        tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "beat_report")
+    );
+    let init = handle_stateless(req("initialize", json!({})))
+        .unwrap()
+        .unwrap();
+    let init = serde_json::to_value(init).unwrap();
+    assert!(
+        init["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains(BEATS_URI)
+    );
+}

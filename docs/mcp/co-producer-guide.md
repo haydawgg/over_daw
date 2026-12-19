@@ -28,6 +28,11 @@ the app; the song and its devices are **live data**, not part of this guide.
    ID (one Undo step), or `discard_preview`. Preview again if the ID is stale.
    Access to editing tools is not approval to change the song.
 
+**Making a beat?** Read `overdaw://guide/beats` (the [beat playbook](beat-playbook.md))
+before writing drums, bass or chords, and run `beat_report` on every draft: it
+lists flat velocities, unchanging loops, missing fills, low-end clashes and
+out-of-key notes with suggested fixes. Fix its warnings before bouncing.
+
 For drum patterns, `upsert_drum_pattern` takes ASCII grids (e.g. `x...x...`).
 For individual notes use `edit_midi_notes` or `quantize_notes`. If a rendered
 mix is requested, `bounce_and_analyze` writes a new audio file; it isn't needed

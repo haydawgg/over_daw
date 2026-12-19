@@ -90,7 +90,9 @@ Start with **Read-Only Lock** and call `get_overdaw_context`. It identifies the
 song, selected track and clip, configured plug-in slots, edit blockers and
 catalog scan status without starting a scan. The [Co-Producer guide](docs/mcp/co-producer-guide.md)
 is also bundled as the MCP resource `overdaw://guide/co-producer`; stdio can
-read the guide even when the desktop is closed.
+read the guide even when the desktop is closed. The [beat playbook](docs/mcp/beat-playbook.md)
+(`overdaw://guide/beats`) gives models groove, swing, velocity, fill, low-end and
+arrangement rules plus genre recipes in `upsert_drum_pattern` syntax.
 
 For the music near the selection, call `get_musical_context`. By default it
 reads one bar around the selected clip or playhead. It returns the selection,
@@ -108,6 +110,15 @@ paging. Four recent project baselines are retained in memory. Refresh without
 `pattern.hits` include velocity, chance, repeats, accent and nudge.
 `analyze_harmony` estimates a major or minor key and per-bar triads from
 unmuted non-pattern MIDI. It cannot identify chords in recorded audio.
+
+`beat_report` lints a draft the way a producer would on a first listen, without
+decoding audio: flat velocities, hats locked to the grid, parts or whole bars
+that never change, no fill before a phrase or section change, kicks under
+sustained bass with no sidechain, notes outside the estimated key or below C1,
+duplicated notes, and an arrangement where every part plays every bar. Each
+finding has a severity (`warn` or `info`), affected bars and a suggested fix
+with tool names. It defaults to the whole song; pass `start`/`bars` for a
+window or `track` for one part's findings.
 
 Use `list_plugins` when choosing a device. Its first call starts a background
 scan of installed plug-ins. Filter by name, kind or format and retry while

@@ -37,6 +37,7 @@ use crate::plugins::{
     update_builtin_state_blob,
 };
 
+mod beat_report;
 mod clip_placement;
 mod context;
 mod expression;
@@ -233,6 +234,7 @@ pub fn call_tool(
         "get_musical_context" => context::read(host, args_obj),
         "list_sections" => Ok(context::sections(host.project())),
         "analyze_harmony" => context::harmony(host.project(), args_obj),
+        "beat_report" => beat_report::report(host.project(), args_obj),
         "get_preview_status" => preview::status(host, args_obj),
         "discard_preview" => {
             let id = preview::required_id(args_obj)?;

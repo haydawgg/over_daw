@@ -1,0 +1,180 @@
+# OverDAW beat playbook
+
+Production craft for Co-Producer: how to make a beat that feels finished
+instead of a quantized loop. Read the [Co-Producer guide](co-producer-guide.md)
+for the mechanics (IDs, previews, approval). Everything here is a **starting
+point**: the user's ears and requests outrank it.
+
+## The loop: draft, lint, fix, listen
+
+1. **Decide before writing.** Genre, tempo, key (minor unless asked otherwise
+   for trap, drill, lo-fi; anything for house), and an 8- or 16-bar phrase
+   length. Say them to the user in one line.
+2. **Drums first, in variations.** Write variation A (the main groove), B (a
+   small change: a moved kick, an extra hat, a ghost snare), and D (a fill for
+   the last bar of a phrase). Chain them, e.g. `["A","A","A","B","A","A","A","D"]`
+   with `bars: 1`, so 8 bars never repeat one bar eight times.
+3. **Bass locked to the kick.** Either start bass notes with kick hits
+   (trap, drill, boom bap) or fill the gaps between kicks (house offbeat bass).
+   Only one low-end sound should own each moment.
+4. **Harmony and melody in the key.** Chords first, then a sparse melody that
+   leaves room for a vocal. Call `analyze_harmony` to confirm the key.
+5. **Arrange.** Sections with entries and exits: intro without the full drums,
+   drop the kick for a bar before the hook, add a layer in the second half of
+   each section. Use `edit_arrangement` / `duplicate_section`.
+6. **Run `beat_report`.** It lints the MIDI for flat velocity, robotic timing,
+   unchanging bars, missing fills, low-end clashes, out-of-key notes and
+   duplicate notes. Fix every `warn` finding, or tell the user why it stays.
+7. **Bounce, then let the user listen.** `bounce_and_analyze` for level and
+   masking; `audition_preview` so the user hears it before `apply_preview`.
+   Prefer offering two contrasting previews (`keep_previous: true`) over
+   asking abstract questions.
+
+Stage the whole draft as one `batch` with `dry_run: true` so it is one Undo.
+
+## Rules that separate a beat from a loop
+
+**Velocity is the groove.** Never leave every hit at one velocity.
+
+| Role | Velocity |
+|---|---|
+| Downbeat kick, backbeat snare/clap | 110–127 (`X` accent) |
+| Normal hits | 85–100 (`x`) |
+| Off-beat hats | alternate strong/weak, e.g. 100 / 70 |
+| Ghost notes (snare, kick, hats) | 30–60 (`o`) |
+
+For hats, use step objects to shape a phrase, e.g.
+`[{"step":0,"velocity":100},{"step":2,"velocity":68},{"step":4,"velocity":92}, …]`.
+
+**Swing moves only the off 16ths.** OverDAW `swing` delays odd 16th steps
+(the "e" and "a" of each beat) by a percentage of a 16th. An 8th-note hat
+pattern (steps 0, 2, 4, …) does **not** swing: add 16th hats or ghost notes,
+or use `timing` nudges. Converting MPC-style swing: OverDAW swing =
+(MPC % − 50) × 2, so 54 % → 8, 58 % → 16, 62 % → 24, 66 % (triplet) → 32.
+Swing hats and ghost notes more than kick and snare (per-lane `swing`).
+
+**Push and lay back with `timing`.** One step is 240 ticks. Snare/clap
+laid back 10–25 ticks feels relaxed (boom bap, lo-fi, neo-soul); hats pushed
+early 5–10 ticks feel urgent (drill, DnB). Keep the downbeat kick on the grid.
+
+**Change something every 4 bars, fill every 8.** Small changes: drop a hat,
+move one kick, add an open hat on the last 8th, a snare roll (`'2'`–`'4'`
+ratchets) or tom fill in the last bar. Remove elements before a big moment.
+
+**Leave space.** Fewer, louder, more deliberate notes beat busy grids. Melody
+and chords should not play every 16th; rests are part of the hook.
+
+**Low end has one owner at a time.** If bass or 808 notes sustain under kick
+hits, either shorten them, start them with the kick (and drop the kick there),
+or put a Compressor on the bass keyed from the kick (`set_sidechain`).
+Keep bass/808 between E1 and C3 (MIDI 28–48); sub energy below C1 (24) is
+inaudible on most systems.
+
+**Stay in key.** Pick a scale and use it for bass, chords and melody. Natural
+minor plus the raised 7th (harmonic minor) covers most dark genres; minor
+pentatonic is a safe melody subset.
+
+**Don't duplicate.** `write_midi_notes` defaults to `mode: "append"`. When
+rewriting a part, use `mode: "replace"` or edit by note ID, or the clip gets a
+second copy of every note.
+
+## Built-in sounds
+
+| Need | Start with |
+|---|---|
+| Drum kit | `create_track` with `plugin: "drums"` and preset `Studio Kit`, `Punchy 808`, `Crisp House` or `Lo-Fi Crunchy` |
+| Custom kit from samples | `drum-rack`, then `search_samples` + `load_drum_rack_pad`. Put closed and open hats in the same `choke_group`. Tune an 808 or kick to the key with `pitch_semitones` |
+| Bass / sub / 808 tone | `fm-keys` preset `Sub Bass`, or a Sampler with an 808 one-shot |
+| Keys | `fm-keys` presets `Classic EP`, `Warm Tine`, `Glass Bell` |
+| Other instruments | `gm-player` (General MIDI) or an installed plug-in from `list_plugins` |
+| Drum bus | Compressor `Drum Bus Glue`, Saturator `Warm Tape` |
+| Space | Reverb `Tight Room` (drums), `Ambient Plate` (keys); Delay `Dotted Eighth` |
+
+Search samples with genre words and instrument names together
+(`"808 kick"`, `"dusty snare"`, `"vinyl"`). Prefer short, punchy one-shots for
+drums; anything over ~1 s is usually a loop.
+
+## Genre cards
+
+Grids are one bar of 16th steps (`.` rest, `x` hit, `X` accent, `o` ghost,
+`2`–`4` ratchets). Variations and fills are up to you.
+
+### Boom bap — 84–96 BPM, swing 16–24
+
+```json
+{"kick":"X......x..X..x..","snare":"....X..o....X...","closed_hat":"x.x.x.xox.x.x.xo"}
+```
+Lay the snare back ~15 ticks. Sampled or EP chords, 7ths, a 2- or 4-bar loop.
+Bass doubles the kick rhythm on the root. Vinyl texture or Saturator.
+
+### Lo-fi hip hop — 70–90 BPM, swing 24–32
+
+Boom-bap pattern with lower velocities (kick ~100, hats 50–80) and a
+Lo-Fi Crunchy kit. Jazz chords (maj7, m9, dominant 9), ii–V–I movement, a
+sleepy melody with long rests. Snare laid back 20–30 ticks. Low-pass the keys.
+
+### Trap — 130–160 BPM (half-time feel), swing 0–8
+
+```json
+{"kick":"X.....x...x.....","clap":"........X.......","closed_hat":"x.x.x.x.x.x.x2x.","open_hat":"..............x."}
+```
+Clap/snare on beat 3 only. Hats on 8ths or 16ths with `2`/`3`/`4` rolls on
+the last beat; vary the rolls every bar. 808 long notes that start with the
+kick, root and fifth in a minor key, with an octave jump at phrase ends.
+Dark minor melody: bells, plucks, or a simple 2-note figure.
+
+### UK drill — 138–145 BPM, swing 0
+
+```json
+{"kick":"X.........X.....","snare":"........X.....x.","closed_hat":"x..x..x.x..x..x."}
+```
+Snare on beat 3 plus an extra hit late in the bar (move it every bar or two).
+Hats with a triplet feel: for real triplets put them on their own drum track
+and write notes at `{"ticks": N}` positions in 320-tick (8th-triplet) or
+160-tick (16th-triplet) steps with `write_midi_notes`. Sliding 808s (pitch
+bend via `edit_midi_expression`), minor key, ominous strings or piano.
+
+### House — 120–128 BPM, swing 8–16 on hats
+
+```json
+{"kick":"X...X...X...X...","clap":"....X.......X...","closed_hat":"x.oxx.oxx.oxx.ox","open_hat":"..x...x...x...x."}
+```
+Four-on-the-floor. Offbeat bass (on the "and"), sidechained to the kick.
+Chord stabs or a pad, 8-bar phrases, a new element every 8 or 16 bars,
+filter automation (`edit_automation`) into drops.
+
+### Techno — 126–140 BPM, swing 0
+
+```json
+{"kick":"X...X...X...X...","closed_hat":"..x...x...x...x.","clap":"....x.......x...","ride":"x.x.x.x.x.x.x.x."}
+```
+Hypnotic: one or two short motifs that evolve by automation, not by new
+notes. Changes every 16–32 bars. Rumble/bass sidechained to the kick.
+
+### Drum & bass — 170–176 BPM, swing 0–8
+
+```json
+{"kick":"X.........X.....","snare":"....X.......X...","closed_hat":"x.x.x.x.x.x.x.x."}
+```
+Two-step: kick on 1 and the "and" of 3, snare on 2 and 4. Ghost snares and
+shuffled hats carry the energy; push hats early 5–10 ticks. Reese or sub
+bass with long notes, pads, 16-bar intro before the drop.
+
+### Reggaeton / dembow — 88–100 BPM, swing 0
+
+```json
+{"kick":"X...X...X...X...","snare":"...x..x....x..x.","closed_hat":"x.x.x.x.x.x.x.x."}
+```
+The dembow 3-3-2 snare is the identity; keep it steady and vary hats and
+percussion. Minor-key chord loop (i–VI–III–VII), plucked or synth lead.
+
+## Starting mix
+
+- Kick and snare/clap are the loudest; bass/808 just under the kick; hats
+  10–15 dB below the snare; chords and pads under the drums.
+- Pan hats and percussion slightly off center; keep kick, snare, bass and lead
+  centered.
+- Leave master peaks around −6 to −3 dBFS before any limiter. Streaming
+  masters land near −14 LUFS integrated; club and trap masters run hotter.
+- `bounce_and_analyze` reports LUFS, peak, spectral balance and possible
+  masking between tracks. Read it before claiming the mix is done.
