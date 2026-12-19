@@ -9,6 +9,7 @@ members = [
     "crates/overdaw-clap",
     "crates/daw-mcp",
     "crates/daw-save",
+    "crates/daw-eval",
 ]
 
 [workspace.package]

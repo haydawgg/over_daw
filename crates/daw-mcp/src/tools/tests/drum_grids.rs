@@ -151,3 +151,63 @@ fn regridding_a_lane_moves_its_hits_and_beat_report_sees_triplets() {
         "{report:#}"
     );
 }
+
+#[test]
+fn swing_accepts_whole_numbers_in_any_form_and_rejects_the_rest() {
+    let mut h = drums();
+    let lanes = json!({"closed_hat":"xxxxxxxxxxxxxxxx"});
+    call_tool(
+        &mut h,
+        "upsert_drum_pattern",
+        &json!({"track":"Drums","bars":1,"swing":16.0,"lanes":lanes}),
+    )
+    .unwrap();
+    let clip = h.project.tracks[0].clips[0].id;
+    assert_eq!(
+        h.project.tracks[0].clips[0].pattern.as_ref().unwrap().swing[2],
+        16
+    );
+    assert_eq!(
+        starts(&h, 42)[1],
+        240 + 240 * 16 / 100,
+        "16.0 swings like 16"
+    );
+    call_tool(
+        &mut h,
+        "upsert_drum_pattern",
+        &json!({"track":"Drums","clip_id":clip,"swing":{"closed_hat":24.0}}),
+    )
+    .unwrap();
+    assert_eq!(
+        h.project.tracks[0].clips[0].pattern.as_ref().unwrap().swing[2],
+        24
+    );
+    let before = h.project.clone();
+    for bad in [
+        json!(16.5),
+        json!(80),
+        json!(-1),
+        json!("16"),
+        json!({"closed_hat":76}),
+    ] {
+        let err = call_tool(
+            &mut h,
+            "upsert_drum_pattern",
+            &json!({"track":"Drums","clip_id":clip,"swing":bad}),
+        )
+        .unwrap_err();
+        assert!(err.contains("whole number 0..=75"), "{bad}: {err}");
+    }
+    assert_eq!(h.project, before);
+    // null means "not given", as for other optional arguments.
+    call_tool(
+        &mut h,
+        "upsert_drum_pattern",
+        &json!({"track":"Drums","clip_id":clip,"swing":null}),
+    )
+    .unwrap();
+    assert_eq!(
+        h.project.tracks[0].clips[0].pattern.as_ref().unwrap().swing[2],
+        24
+    );
+}

@@ -40,7 +40,9 @@ use crate::plugins::{
 mod beat_report;
 mod clip_placement;
 mod context;
+pub mod eval;
 mod expression;
+pub mod headless;
 mod orientation;
 mod preview;
 mod production;
@@ -2055,21 +2057,22 @@ fn action_upsert_drum_pattern(
         }
         pattern.chain = chain;
     }
-    if let Some(swing_val) = args.get("swing") {
-        if let Some(global_swing) = swing_val.as_u64() {
-            let s = u8::try_from(global_swing).unwrap_or(255).min(75);
-            pattern.swing = [s; 16];
-        } else if let Some(obj) = swing_val.as_object() {
+    if let Some(swing_val) = args.get("swing").filter(|v| !v.is_null()) {
+        // Whole numbers 0..=75, also when a client sends them as 16.0.
+        let amount = |v: &Value, what: &str| {
+            v.as_f64()
+                .filter(|s| s.fract() == 0. && (0. ..=75.).contains(s))
+                .map(|s| s as u8)
+                .ok_or_else(|| format!("{what} must be a whole number 0..=75"))
+        };
+        if let Some(obj) = swing_val.as_object() {
             for (lane_key, sval) in obj {
                 let lane = resolve_drum_lane(&Value::String(lane_key.clone()))?;
-                let s = sval
-                    .as_u64()
-                    .ok_or_else(|| format!("swing for {lane_key:?} must be integer 0..=75"))?;
-                if s > 75 {
-                    return Err(format!("swing for {lane_key:?} must be 0..=75"));
-                }
-                pattern.swing[usize::from(lane)] = s as u8;
+                pattern.swing[usize::from(lane)] =
+                    amount(sval, &format!("swing for {lane_key:?}"))?;
             }
+        } else {
+            pattern.swing = [amount(swing_val, "swing")?; 16];
         }
     }
 

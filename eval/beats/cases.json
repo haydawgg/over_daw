@@ -1,0 +1,50 @@
+{
+  "preamble": "You are producing music in OverDAW through its MCP tools (server \"overdaw\"). A new, empty project is open. Nobody is listening along or approving changes: when you stage a preview, apply it yourself with apply_preview once you are happy with it. Work only through the OverDAW tools. When the track is finished, stop and describe what you made in two sentences.",
+  "cases": [
+    {
+      "id": "trap-dark",
+      "prompt": "Make a dark trap beat in F minor at about 145 BPM. 16 bars with drums, an 808 bass and a simple bell or pluck melody.",
+      "brief": {"genre": "trap", "key": "F minor", "min_bars": 16, "parts": ["drums", "bass", "melodic"]}
+    },
+    {
+      "id": "boom-bap",
+      "prompt": "Make a boom bap beat around 90 BPM in D minor with dusty drums, a bass line and jazzy keys. 16 bars.",
+      "brief": {"genre": "boom bap", "key": "D minor", "min_bars": 16, "parts": ["drums", "bass", "melodic"]}
+    },
+    {
+      "id": "lofi-chill",
+      "prompt": "Make a relaxed lo-fi hip hop loop at 80 BPM in Eb major with soft drums, bass and mellow chords. 16 bars.",
+      "brief": {"genre": "lo-fi", "key": "Eb major", "min_bars": 16, "parts": ["drums", "bass", "melodic"]}
+    },
+    {
+      "id": "house-groove",
+      "prompt": "Make a 32-bar house groove at 124 BPM in A minor: drums, an offbeat bass and chord stabs, with a breakdown in the middle.",
+      "brief": {"genre": "house", "key": "A minor", "min_bars": 32, "parts": ["drums", "bass", "melodic"]}
+    },
+    {
+      "id": "drill-uk",
+      "prompt": "Make a UK drill beat at 142 BPM in G minor. 16 bars with drums, sliding 808s and dark strings or piano.",
+      "brief": {"genre": "drill", "key": "G minor", "min_bars": 16, "parts": ["drums", "bass", "melodic"]}
+    },
+    {
+      "id": "techno-drive",
+      "prompt": "Make 32 bars of driving techno at 132 BPM in E minor: drums, a rumbling bass and one hypnotic synth motif.",
+      "brief": {"genre": "techno", "key": "E minor", "min_bars": 32, "parts": ["drums", "bass", "melodic"]}
+    },
+    {
+      "id": "dnb-roller",
+      "prompt": "Make 32 bars of drum & bass at 174 BPM in C minor with a two-step beat, a reese or sub bass and a pad.",
+      "brief": {"genre": "drum & bass", "key": "C minor", "min_bars": 32, "parts": ["drums", "bass", "melodic"]}
+    },
+    {
+      "id": "reggaeton",
+      "prompt": "Make a reggaeton beat at 95 BPM in A minor with a dembow groove, bass and a plucked lead. 16 bars.",
+      "brief": {"genre": "dembow", "key": "A minor", "min_bars": 16, "parts": ["drums", "bass", "melodic"]}
+    },
+    {
+      "id": "open-brief",
+      "prompt": "Make me a beat. Surprise me, but make it sound finished: at least 16 bars with drums, bass and something melodic.",
+      "brief": {"min_bars": 16, "parts": ["drums", "bass", "melodic"]}
+    }
+  ]
+}

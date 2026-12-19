@@ -1,0 +1,369 @@
+//! `overdaw-beat-eval`: measure how well models make beats with the OverDAW
+//! co-producer tools. See `docs/mcp/beat-evals.md`.
+
+mod cases;
+mod compare;
+mod run;
+mod serve;
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use daw_core::Project;
+use daw_mcp::tools::eval::Brief;
+use daw_mcp::tools::headless::HeadlessHost;
+
+use cases::CaseFile;
+use run::{Agent, RunOptions};
+
+const HELP: &str = "\
+overdaw-beat-eval: measure how well models make beats with OverDAW's co-producer tools.
+
+USAGE
+  overdaw-beat-eval run [options]        Give each case to a model, then score the result
+  overdaw-beat-eval score PROJECT        Score a saved project (.overdaw.json)
+  overdaw-beat-eval compare A B          Compare two evals (folders or summary.json files)
+  overdaw-beat-eval cases                List the cases
+  overdaw-beat-eval serve --project P    Run the headless MCP server on stdio
+
+RUN OPTIONS
+  --agent claude          Claude Code in print mode (default)
+  --agent-cmd TEMPLATE    Any CLI instead. Placeholders, already shell-quoted:
+                          {prompt} {prompt_file} {mcp_config} {server} {dir} {model}
+  --model NAME            Model for the agent
+  --agent-arg ARG         Extra argument for Claude Code (repeatable)
+  --cases FILE            Case file (default: the bundled eval/beats/cases.json)
+  --case ID               Only this case (repeatable)
+  --runs N                Runs per case (default 1; use 3+ to compare changes)
+  --timeout SECS          Per run (default 900)
+  --out DIR               Results folder (default beat-eval)
+  --label NAME            Subfolder for this eval (default run-<unix time>)
+  --samples DIR           Sample folder for search_samples (repeatable)
+  --no-audio              Skip the bounce and the mix checks
+
+SCORE OPTIONS
+  --case ID [--cases FILE]   Use that case's brief
+  --brief JSON               Or give one, e.g. '{\"genre\":\"trap\",\"key\":\"F minor\"}'
+  --session FILE             A serve session.json, for the process checks
+  --no-audio                 Skip the bounce and the mix checks
+
+SERVE OPTIONS
+  --project FILE          Where the project is saved after every edit
+  --start empty|demo|FILE Starting project (default empty)
+  --samples DIR           Sample folder for search_samples (repeatable)
+  --log FILE              One JSON line per tool call
+  --session FILE          Session summary, rewritten after every call
+";
+
+/// Parsed `--name value` options, switches and positional arguments.
+struct Args {
+    positional: Vec<String>,
+    options: Vec<(String, String)>,
+    switches: Vec<String>,
+}
+
+impl Args {
+    fn parse(argv: &[String], options: &[&str], switches: &[&str]) -> Result<Self, String> {
+        let mut a = Args {
+            positional: Vec::new(),
+            options: Vec::new(),
+            switches: Vec::new(),
+        };
+        let mut it = argv.iter();
+        while let Some(arg) = it.next() {
+            if let Some(name) = arg.strip_prefix("--") {
+                if switches.contains(&name) {
+                    a.switches.push(name.to_owned());
+                } else if options.contains(&name) {
+                    let value = it.next().ok_or_else(|| format!("--{name} needs a value"))?;
+                    a.options.push((name.to_owned(), value.clone()));
+                } else {
+                    return Err(format!("unknown option --{name}"));
+                }
+            } else {
+                a.positional.push(arg.clone());
+            }
+        }
+        Ok(a)
+    }
+
+    fn get(&self, name: &str) -> Option<&str> {
+        self.options
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn all(&self, name: &str) -> Vec<&str> {
+        self.options
+            .iter()
+            .filter(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+            .collect()
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.switches.iter().any(|s| s == name)
+    }
+
+    fn number(
+        &self,
+        name: &str,
+        default: u64,
+        range: std::ops::RangeInclusive<u64>,
+    ) -> Result<u64, String> {
+        match self.get(name) {
+            None => Ok(default),
+            Some(v) => v
+                .parse::<u64>()
+                .ok()
+                .filter(|n| range.contains(n))
+                .ok_or_else(|| {
+                    format!(
+                        "--{name} must be a whole number in {}..={}",
+                        range.start(),
+                        range.end()
+                    )
+                }),
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let result = match argv.first().map(String::as_str) {
+        Some("run") => cmd_run(&argv[1..]),
+        Some("score") => cmd_score(&argv[1..]),
+        Some("compare") => cmd_compare(&argv[1..]),
+        Some("cases") => cmd_cases(&argv[1..]),
+        Some("serve") => cmd_serve(&argv[1..]),
+        None | Some("help" | "--help" | "-h") => {
+            print!("{HELP}");
+            Ok(())
+        }
+        Some(other) => Err(format!(
+            "unknown command {other:?}; see overdaw-beat-eval help"
+        )),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("overdaw-beat-eval: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_run(argv: &[String]) -> Result<(), String> {
+    let a = Args::parse(
+        argv,
+        &[
+            "agent",
+            "agent-cmd",
+            "model",
+            "agent-arg",
+            "cases",
+            "case",
+            "runs",
+            "timeout",
+            "out",
+            "label",
+            "samples",
+        ],
+        &["no-audio"],
+    )?;
+    if let Some(extra) = a.positional.first() {
+        return Err(format!("unexpected argument {extra:?}"));
+    }
+    let model = a.get("model").map(str::to_owned);
+    let agent = match (a.get("agent"), a.get("agent-cmd")) {
+        (Some(_), Some(_)) => return Err("use --agent or --agent-cmd, not both".into()),
+        (_, Some(template)) => Agent::Command {
+            template: template.to_owned(),
+            model,
+        },
+        (None | Some("claude"), None) => Agent::Claude {
+            model,
+            extra: a.all("agent-arg").into_iter().map(str::to_owned).collect(),
+        },
+        (Some(other), None) => {
+            return Err(format!(
+                "unknown agent {other:?}: use --agent claude or --agent-cmd TEMPLATE"
+            ));
+        }
+    };
+    let label = match a.get("label") {
+        Some(l)
+            if !l.is_empty()
+                && l.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+                && l != "."
+                && l != ".." =>
+        {
+            l.to_owned()
+        }
+        Some(l) => {
+            return Err(format!(
+                "--label {l:?} must be letters, digits, '-', '_' or '.'"
+            ));
+        }
+        None => format!(
+            "run-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+        ),
+    };
+    let opts = RunOptions {
+        cases: CaseFile::load(a.get("cases").map(Path::new))?,
+        only: a.all("case").into_iter().map(str::to_owned).collect(),
+        runs: a.number("runs", 1, 1..=100)? as u32,
+        agent,
+        timeout: Duration::from_secs(a.number("timeout", 900, 1..=86_400)?),
+        out: PathBuf::from(a.get("out").unwrap_or("beat-eval")),
+        label,
+        samples: sample_dirs(&a)?,
+        audio: !a.has("no-audio"),
+        server_exe: std::env::current_exe()
+            .map_err(|e| format!("could not find this program: {e}"))?,
+    };
+    let summary = run::run(&opts)?;
+    print!("{}", run::markdown(&summary));
+    eprintln!("\nResults: {}", opts.out.join(&opts.label).display());
+    Ok(())
+}
+
+fn sample_dirs(a: &Args) -> Result<Vec<PathBuf>, String> {
+    a.all("samples")
+        .into_iter()
+        .map(|s| {
+            let p = PathBuf::from(s);
+            if !p.is_dir() {
+                return Err(format!("--samples {s:?} is not a folder"));
+            }
+            p.canonicalize()
+                .map_err(|e| format!("could not resolve {s:?}: {e}"))
+        })
+        .collect()
+}
+
+fn cmd_score(argv: &[String]) -> Result<(), String> {
+    let a = Args::parse(argv, &["case", "cases", "brief", "session"], &["no-audio"])?;
+    let [project] = a.positional.as_slice() else {
+        return Err("score needs exactly one project file".into());
+    };
+    let brief = match (a.get("case"), a.get("brief")) {
+        (Some(_), Some(_)) => return Err("use --case or --brief, not both".into()),
+        (Some(id), None) => CaseFile::load(a.get("cases").map(Path::new))?
+            .case(id)?
+            .brief
+            .clone(),
+        (None, Some(json)) => {
+            let b: Brief = serde_json::from_str(json).map_err(|e| format!("bad --brief: {e}"))?;
+            b.validate()?;
+            b
+        }
+        (None, None) => Brief::default(),
+    };
+    let project = Path::new(project);
+    if !project.is_file() {
+        return Err(format!("{} is not a file", project.display()));
+    }
+    let bounce = std::env::temp_dir().join(format!("overdaw-beat-eval-{}.wav", std::process::id()));
+    let card = run::score_files(
+        project,
+        &brief,
+        a.get("session").map(Path::new),
+        (!a.has("no-audio")).then_some(bounce.as_path()),
+    );
+    let _ = std::fs::remove_file(&bounce);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&card).unwrap_or_default()
+    );
+    Ok(())
+}
+
+fn cmd_compare(argv: &[String]) -> Result<(), String> {
+    let a = Args::parse(argv, &[], &[])?;
+    let [before, after] = a.positional.as_slice() else {
+        return Err("compare needs two evals: compare BEFORE AFTER".into());
+    };
+    let before = run::load_summary(Path::new(before))?;
+    let after = run::load_summary(Path::new(after))?;
+    print!("{}", compare::compare(&before, &after));
+    Ok(())
+}
+
+fn cmd_cases(argv: &[String]) -> Result<(), String> {
+    let a = Args::parse(argv, &["cases"], &[])?;
+    let file = CaseFile::load(a.get("cases").map(Path::new))?;
+    for c in &file.cases {
+        println!("{:<14} {}", c.id, c.prompt);
+    }
+    Ok(())
+}
+
+fn cmd_serve(argv: &[String]) -> Result<(), String> {
+    let a = Args::parse(
+        argv,
+        &["project", "start", "samples", "log", "session"],
+        &[],
+    )?;
+    let path = PathBuf::from(a.get("project").ok_or("serve needs --project FILE")?);
+    let project = match a.get("start").unwrap_or("empty") {
+        "empty" => HeadlessHost::empty_project(),
+        "demo" => Project::demo_4bar(),
+        file => Project::load_from_file(Path::new(file))
+            .map_err(|e| format!("could not load --start {file}: {e}"))?,
+    };
+    let mut host = HeadlessHost::new(project, Some(path), sample_dirs(&a)?);
+    let outputs = serve::Outputs {
+        log: a.get("log").map(PathBuf::from),
+        session: a.get("session").map(PathBuf::from),
+    };
+    let stdin = std::io::stdin();
+    serve::serve(&mut host, stdin.lock(), std::io::stdout().lock(), &outputs)
+        .map_err(|e| format!("stdio failed: {e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(s: &[&str]) -> Vec<String> {
+        s.iter().map(|x| (*x).to_owned()).collect()
+    }
+
+    #[test]
+    fn options_switches_and_positionals_parse() {
+        let a = Args::parse(
+            &argv(&[
+                "p.json",
+                "--case",
+                "a",
+                "--case",
+                "b",
+                "--no-audio",
+                "--runs",
+                "3",
+            ]),
+            &["case", "runs"],
+            &["no-audio"],
+        )
+        .unwrap();
+        assert_eq!(a.positional, ["p.json"]);
+        assert_eq!(a.all("case"), ["a", "b"]);
+        assert_eq!(a.get("case"), Some("b"));
+        assert!(a.has("no-audio"));
+        assert_eq!(a.number("runs", 1, 1..=100), Ok(3));
+        assert!(a.number("missing", 7, 1..=9) == Ok(7));
+        assert!(Args::parse(&argv(&["--bogus"]), &[], &[]).is_err());
+        assert!(Args::parse(&argv(&["--case"]), &["case"], &[]).is_err());
+        let zero = Args::parse(&argv(&["--runs", "0"]), &["runs"], &[]).unwrap();
+        assert!(zero.number("runs", 1, 1..=100).is_err());
+    }
+}

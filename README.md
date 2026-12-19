@@ -22,6 +22,7 @@ For the optional native **Sound Field** stereo mixer and **Cue Desk** section la
 | `daw-plugins` | The built-in instruments and effects, listed in [plugins/README.md](plugins/README.md). |
 | `daw-transcribe` | Audio to MIDI: stem separation, transcription and import. See [docs/AUDIO_TO_MIDI.md](docs/AUDIO_TO_MIDI.md). |
 | `daw-mcp` | Live Co-Producer tools, musical notation, offline analysis and the local MCP bridge. |
+| `daw-eval` | `overdaw-beat-eval`: scores how well models make beats with the co-producer tools. See [docs/mcp/beat-evals.md](docs/mcp/beat-evals.md). |
 | `daw-save` | Saving projects off the UI thread, crash-recovery snapshots, project-relative media paths and Collect All. See [docs/saving-and-recovery.md](docs/saving-and-recovery.md). |
 | `daw-ui` | The egui desktop application. |
 | `overdaw-clap` | Packages the built-in plug-ins as `OverDAW.clap` for other hosts. |
@@ -266,6 +267,14 @@ all eligible tracks count as skipped. Only measured stems appear in `tracks`.
 Check `stem_failures` for render or decode errors. A track silence warning
 requires an unmuted track with an unmuted playback clip overlapping the
 rendered region, excluding the tail.
+
+### Measure the co-producer
+
+`overdaw-beat-eval` gives a set of beat prompts to a model connected to a
+headless OverDAW. It then scores each result for craft (`beat_report`), the
+brief (tempo, key, length, parts and the genre's groove), the mix, and
+process. Run it before and after a change, then `compare` the two. See
+[docs/mcp/beat-evals.md](docs/mcp/beat-evals.md).
 
 ## Start a new song from an existing setup
 

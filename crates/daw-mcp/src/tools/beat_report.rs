@@ -924,3 +924,39 @@ pub(super) fn preview_check(before: &Project, after: &Project) -> Option<Value> 
         "next":if now.is_empty() {"No beat_report warnings after this change."} else {"Run beat_report for bars and fixes."},
     }))
 }
+
+/// Where drum hits land in each bar of the song, for genre checks.
+pub(super) struct DrumOnsets {
+    /// Length in ticks of each bar of the song, from bar 1.
+    pub bar_lengths: Vec<u64>,
+    /// (drum class, bar index, tick inside the bar), in time order per class.
+    pub hits: Vec<(&'static str, usize, u64)>,
+}
+
+/// Drum onsets of unmuted drum parts across the whole song.
+pub(super) fn drum_onsets(p: &Project) -> DrumOnsets {
+    let (grid, _) = window(p, &Map::new()).unwrap_or((
+        Grid {
+            first: 0,
+            starts: vec![0],
+        },
+        false,
+    ));
+    let mut budget = MAX_EVENTS;
+    let mut hits = Vec::new();
+    for t in p.tracks.iter().filter(|t| !t.muted && !t.is_frozen()) {
+        let part = collect(t, &grid, &mut budget);
+        if part.role != Role::Drums {
+            continue;
+        }
+        for e in &part.events {
+            let bar = grid.index(e.start);
+            hits.push((drum_class(e.pitch), bar, e.start - grid.starts[bar]));
+        }
+    }
+    hits.sort_by_key(|&(class, bar, at)| (class, bar, at));
+    DrumOnsets {
+        bar_lengths: grid.starts.windows(2).map(|w| w[1] - w[0]).collect(),
+        hits,
+    }
+}

@@ -28,8 +28,8 @@ fn notes(bars: std::ops::Range<u32>, per_bar: impl Fn(u32) -> Vec<Value>) -> Val
     json!(bars.flat_map(per_bar).collect::<Vec<_>>())
 }
 
-#[test]
-fn robotic_loop_triggers_every_producer_warning_without_editing() {
+/// A 16-bar C major loop with every beginner mistake beat_report knows.
+pub(super) fn robotic_loop() -> TestHost {
     let mut h = empty();
     run(
         &mut h,
@@ -82,7 +82,12 @@ fn robotic_loop_triggers_every_producer_warning_without_editing() {
         "write_midi_notes",
         json!({"track":"Lead","clip_id":clip,"notes":lead}),
     );
+    h
+}
 
+#[test]
+fn robotic_loop_triggers_every_producer_warning_without_editing() {
+    let mut h = robotic_loop();
     let before = h.project.clone();
     let undo = h.edits.undo_len();
     let report = run(&mut h, "beat_report", json!({}));
@@ -168,8 +173,8 @@ fn robotic_loop_triggers_every_producer_warning_without_editing() {
     );
 }
 
-#[test]
-fn produced_beat_has_no_warnings() {
+/// A 16-bar boom bap beat in C minor at 90 BPM with no beat_report warnings.
+pub(super) fn produced_beat() -> TestHost {
     let mut h = empty();
     run(&mut h, "set_tempo_meter_loop", json!({"bpm":90}));
     run(
@@ -227,7 +232,12 @@ fn produced_beat_has_no_warnings() {
         "write_midi_notes",
         json!({"track":"Keys","clip_length":"16 bars","notes":keys}),
     );
+    h
+}
 
+#[test]
+fn produced_beat_has_no_warnings() {
+    let mut h = produced_beat();
     let report = run(&mut h, "beat_report", json!({}));
     assert_eq!(report["warnings"], 0, "{report:#}");
     assert!(
