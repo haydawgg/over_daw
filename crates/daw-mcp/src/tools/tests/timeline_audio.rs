@@ -81,7 +81,9 @@ fn timeline_sample_search_preview_apply_undo_reopen_and_render_across_tempo() {
     assert!(h.project.audio_clip(track, cid).is_none());
     call(&mut h, "redo", json!({})).unwrap();
     assert_eq!(h.project.to_json_pretty().unwrap(), with_clip);
-    h.project = Project::from_json(&with_clip).unwrap();
+    let session = dir.path().join("Voice session.overdaw");
+    h.project.save_to_file(&session).unwrap();
+    h.project = Project::load_from_file(&session).unwrap();
     let out = dir.path().join("reopened.wav");
     call(&mut h,"bounce_and_analyze",json!({"output_path":out,"format":"float32","sample_rate":48000,"range":"song","tail_secs":0,"analyze_tracks":false})).unwrap();
     let rendered = daw_engine::decode_audio_file(&out).unwrap();
