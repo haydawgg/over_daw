@@ -104,19 +104,23 @@ pub fn find_builtin_info(query: &str) -> Option<&'static PluginInfo> {
     })
 }
 
+fn builtin_instrument(id: &str) -> bool {
+    matches!(
+        id,
+        daw_plugins::DRUMS_ID
+            | daw_plugins::DRUM_RACK_ID
+            | "org.overdaw.fm-keys"
+            | daw_plugins::SAMPLER_ID
+            | GM_PLAYER_ID
+    )
+}
+
 /// Builds a combined plug-in catalog covering built-ins (with presets & params) and discovered third-party plug-ins.
 #[must_use]
 pub fn build_plugin_catalog(discovered: &[DiscoveredClapPlugin]) -> Vec<PluginCatalogEntry> {
     let mut entries = Vec::new();
     for info in all_builtin_infos() {
-        let is_instrument = matches!(
-            info.id,
-            daw_plugins::DRUMS_ID
-                | daw_plugins::DRUM_RACK_ID
-                | "org.overdaw.fm-keys"
-                | daw_plugins::SAMPLER_ID
-                | GM_PLAYER_ID
-        );
+        let is_instrument = builtin_instrument(info.id);
         let has_sidechain = info.id == daw_plugins::COMPRESSOR_ID;
         entries.push(PluginCatalogEntry {
             plugin_id: info.id.to_owned(),
@@ -166,52 +170,98 @@ pub fn resolve_plugin_config(
     discovered: &[DiscoveredClapPlugin],
     prefer_instrument: Option<bool>,
 ) -> Result<ClapPluginConfig, String> {
+    resolve_plugin_mount(query, discovered, prefer_instrument).map(|(cfg, _)| cfg)
+}
+
+pub(crate) fn resolve_plugin_mount(
+    query: &str,
+    discovered: &[DiscoveredClapPlugin],
+    requested: Option<bool>,
+) -> Result<(ClapPluginConfig, bool), String> {
+    if query.trim().is_empty() {
+        return Err("plug-in name must not be empty".into());
+    }
+    let role = |instrument: bool, effect: bool| match (requested, instrument, effect) {
+        (Some(true), true, _) | (None, true, false) => Ok(true),
+        (Some(false), _, true) | (None, false, true) => Ok(false),
+        (None, true, true) => Err(format!(
+            "plug-in {query:?} supports both roles; specify slot: instrument or effect"
+        )),
+        _ => Err(format!(
+            "plug-in {query:?} does not support the requested slot"
+        )),
+    };
     if let Some(info) = find_builtin_info(query) {
+        let instrument = role(builtin_instrument(info.id), !builtin_instrument(info.id))?;
         let state_blob = preset_state(info.id, &[]).unwrap_or_default().into();
-        return Ok(ClapPluginConfig {
-            bundle_path: BUILTIN_BUNDLE_PATH.to_owned(),
-            plugin_id: info.id.to_owned(),
-            plugin_name: info.name.to_owned(),
-            bypassed: false,
-            isolated: false,
-            state_blob,
-            sidechain_track_id: None,
-            uid: 0,
-        });
+        return Ok((
+            ClapPluginConfig {
+                bundle_path: BUILTIN_BUNDLE_PATH.to_owned(),
+                plugin_id: info.id.to_owned(),
+                plugin_name: info.name.to_owned(),
+                bypassed: false,
+                isolated: false,
+                state_blob,
+                sidechain_track_id: None,
+                uid: 0,
+            },
+            instrument,
+        ));
     }
     let needle = query.trim().to_ascii_lowercase();
-    let role_matches = |d: &DiscoveredClapPlugin| match prefer_instrument {
-        Some(true) => d.is_instrument,
-        Some(false) => d.is_effect,
-        None => true,
-    };
-    let found = discovered
+    let mut found: Vec<_> = discovered
         .iter()
-        .find(|d| d.id.eq_ignore_ascii_case(query.trim()) && role_matches(d))
-        .or_else(|| {
-            discovered
-                .iter()
-                .find(|d| d.name.eq_ignore_ascii_case(query.trim()) && role_matches(d))
-        })
-        .or_else(|| {
-            discovered
-                .iter()
-                .find(|d| d.name.to_ascii_lowercase().contains(&needle) && role_matches(d))
-        })
-        .ok_or_else(|| {
-            format!("plug-in {query:?} not found (call list_plugins to inspect available plug-ins)")
-        })?;
+        .filter(|d| d.id.eq_ignore_ascii_case(query.trim()))
+        .collect();
+    if found.is_empty() {
+        found = discovered
+            .iter()
+            .filter(|d| d.name.eq_ignore_ascii_case(query.trim()))
+            .collect();
+    }
+    if found.is_empty() {
+        found = discovered
+            .iter()
+            .filter(|d| d.name.to_ascii_lowercase().contains(&needle))
+            .collect();
+    }
+    if found.len() > 1
+        && let Some(inst) = requested
+    {
+        found.retain(|d| if inst { d.is_instrument } else { d.is_effect });
+    }
+    let found = match found.as_slice() {
+        [one] => *one,
+        [] => {
+            return Err(format!(
+                "plug-in {query:?} not found for requested role (call list_plugins)"
+            ));
+        }
+        many => {
+            return Err(format!(
+                "ambiguous plug-in {query:?}: {}",
+                many.iter()
+                    .map(|d| d.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    };
+    let instrument = role(found.is_instrument, found.is_effect)?;
 
-    Ok(ClapPluginConfig {
-        bundle_path: found.path.display().to_string(),
-        plugin_id: found.id.clone(),
-        plugin_name: found.name.clone(),
-        bypassed: false,
-        isolated: found.default_isolation(),
-        state_blob: Vec::new().into(),
-        sidechain_track_id: None,
-        uid: 0,
-    })
+    Ok((
+        ClapPluginConfig {
+            bundle_path: found.path.display().to_string(),
+            plugin_id: found.id.clone(),
+            plugin_name: found.name.clone(),
+            bypassed: false,
+            isolated: found.default_isolation(),
+            state_blob: Vec::new().into(),
+            sidechain_track_id: None,
+            uid: 0,
+        },
+        instrument,
+    ))
 }
 
 /// Applies a built-in factory preset by name (case-insensitive) while preserving any `ODX1` extra payload.
@@ -292,22 +342,48 @@ pub fn resolve_param_updates(
             return Err(format!("parameter {key:?} value must be finite"));
         }
         let norm_key = normalize_param_key(key);
-        let spec = if let Ok(id) = key.trim().parse::<u32>() {
-            params.iter().find(|p| p.id == id)
-        } else {
-            params
-                .iter()
-                .find(|p| normalize_param_key(&p.name) == norm_key)
-                .or_else(|| {
-                    params
-                        .iter()
-                        .find(|p| normalize_param_key(&p.name).contains(&norm_key))
-                })
+        if norm_key.is_empty() {
+            return Err("parameter selector must contain a name or numeric ID".into());
         }
-        .ok_or_else(|| {
-            let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
-            format!("unknown parameter {key:?}; available: {}", names.join(", "))
-        })?;
+        let mut matches: Vec<_> = if let Ok(id) = key.trim().parse::<u32>() {
+            params.iter().filter(|p| p.id == id).collect()
+        } else {
+            let mut matches: Vec<_> = params
+                .iter()
+                .filter(|p| p.name.eq_ignore_ascii_case(key.trim()))
+                .collect();
+            if matches.is_empty() {
+                matches = params
+                    .iter()
+                    .filter(|p| normalize_param_key(&p.name) == norm_key)
+                    .collect();
+            }
+            if matches.is_empty() {
+                matches = params
+                    .iter()
+                    .filter(|p| normalize_param_key(&p.name).contains(&norm_key))
+                    .collect();
+            }
+            matches
+        };
+        let spec = match matches.as_slice() {
+            [one] => *one,
+            many => {
+                let ambiguous = !many.is_empty();
+                if !ambiguous {
+                    matches.extend(params.iter());
+                }
+                let choices = matches
+                    .iter()
+                    .map(|p| format!("{} ({})", p.name, p.id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "{} parameter {key:?}; choices: {choices}",
+                    if ambiguous { "ambiguous" } else { "unknown" }
+                ));
+            }
+        };
         if spec.readonly {
             return Err(format!("parameter {:?} is read-only", spec.name));
         }
@@ -407,6 +483,32 @@ fn param_dto_from_spec(spec: &ParamSpec, value: f64) -> ParamDto {
 mod tests {
     use super::*;
 
+    #[test]
+    fn external_dual_role_requires_explicit_slot_and_wrong_role_is_rejected() {
+        let plugin = |id: &str, name: &str, inst: bool, effect: bool| DiscoveredClapPlugin {
+            path: "/test/plugin.clap".into(),
+            id: id.into(),
+            name: name.into(),
+            vendor: None,
+            version: None,
+            description: None,
+            features: vec![],
+            is_instrument: inst,
+            is_effect: effect,
+            has_sidechain: false,
+        };
+        let list = [
+            plugin("p.dual", "Dual Rack", true, true),
+            plugin("p.echo", "Space Echo", false, true),
+            plugin("p.synth", "Space Synth", true, false),
+        ];
+        assert!(resolve_plugin_mount("p.dual", &list, None).is_err());
+        assert!(resolve_plugin_mount("p.dual", &list, Some(true)).unwrap().1);
+        assert!(!resolve_plugin_mount("Space Echo", &list, None).unwrap().1);
+        assert!(resolve_plugin_mount("Space Echo", &list, Some(true)).is_err());
+        assert!(resolve_plugin_mount("Space", &list, None).is_err());
+        assert!(resolve_plugin_mount("", &list, None).is_err());
+    }
     #[test]
     fn resolves_builtin_aliases_presets_and_param_updates() {
         let cfg = resolve_plugin_config("drums", &[], Some(true)).unwrap();

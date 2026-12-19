@@ -88,20 +88,18 @@ impl PianoRollView {
                 let Some(clip) = project.clip(track_id, clip_id) else {
                     return;
                 };
-                let length = editable_clip_ticks(clip);
-                let looped = clip.looped;
                 let origin = clip.start_tick;
                 let meter = project.signature_map();
-                let targets: Vec<(u64, u64, u8)> = clip
+                let targets: Vec<(u64, u64)> = clip
                     .notes
                     .iter()
                     .filter(|n| {
                         self.selected_notes.is_empty() || self.selected_notes.contains(&n.id)
                     })
-                    .map(|n| (n.id, n.start_tick, n.pitch))
+                    .map(|n| (n.id, n.start_tick))
                     .collect();
                 let mut moved = 0;
-                for (id, start, pitch) in &targets {
+                for (id, start) in &targets {
                     let tick = origin.saturating_add(*start);
                     let raw_snapped = if self.groove_strength > 0.
                         && !self.groove.is_empty()
@@ -123,14 +121,7 @@ impl PianoRollView {
                         meter.snap(tick, self.snap)
                     }
                     .saturating_sub(origin);
-                    // No grid point at the exclusive cycle end: moving there
-                    // silences every repeat, and clamping to its final tick
-                    // would shorten a sustained note to a one-tick click.
-                    if looped && raw_snapped >= length {
-                        continue;
-                    }
-                    let snapped = raw_snapped.min(length.saturating_sub(1));
-                    if project.move_note(track_id, clip_id, *id, snapped, *pitch) {
+                    if project.quantize_note_to(track_id, clip_id, *id, raw_snapped) {
                         moved += 1;
                     }
                 }

@@ -5,7 +5,7 @@
 //! `UndoHistory` step and push targeted engine syncs.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use daw_core::steps::{Hit, MAX_CHAIN, PITCHES, Pattern};
@@ -41,8 +41,10 @@ mod context;
 mod orientation;
 mod preview;
 mod production;
+mod sample_search;
 pub use preview::{BatchPreview, ChangeKind, PreviewChange, accept_preview};
 pub use preview::{SessionMemory, discard_preview, select_preview};
+pub use sample_search::{search_sample_library, search_sample_library_cancellable};
 
 /// Engine subsystems invalidated by a project mutation (the shared flags
 /// every edit host uses).
@@ -562,8 +564,10 @@ fn sync_for_action(name: &str) -> EditSync {
         }
         "edit_clips" | "edit_drum_hits" | "apply_groove" => EditSync::SEQUENCE,
         "edit_audio_clips" => EditSync::AUDIO,
-        "edit_automation" | "mix_snapshot" => EditSync::TRACKS | EditSync::SEQUENCE,
-        "create_track" | "set_track_mix" | "delete_track" | "set_synth_patch" => EditSync::TRACKS,
+        "set_track_mix" | "edit_automation" | "mix_snapshot" => {
+            EditSync::TRACKS | EditSync::SEQUENCE
+        }
+        "create_track" | "delete_track" | "set_synth_patch" => EditSync::TRACKS,
         "mount_plugin" | "set_plugin_params" | "set_sidechain" => EditSync::PLUGINS,
         "load_drum_rack_pad" => EditSync::CLAP | EditSync::SEQUENCE,
         "set_tempo_meter_loop" => EditSync::TEMPO | EditSync::TRACKS,
@@ -654,6 +658,7 @@ fn build_session_overview(host: &impl LiveHostBackend) -> Value {
         },
         "master": {
             "volume": project.master_volume,
+            "volume_automation_active":project.master_volume_automation.is_active(),
             "mono": project.master_mono,
             "effects": project.master_effects.iter().enumerate().map(|(idx, cfg)| json!({
                 "effect_index": idx,
@@ -694,6 +699,20 @@ fn session_warnings(runtime: &HostRuntimeStatus) -> Vec<String> {
         ));
     }
     warnings
+}
+
+fn output_destination(track: &Track) -> String {
+    if track.is_vca() {
+        return "No audio (VCA)".into();
+    }
+    if let Some(bus) = track.output_bus {
+        return format!("track #{bus}");
+    }
+    if let Some(pair) = track.hardware_output {
+        let left = u16::from(pair) * 2 + 1;
+        return format!("Hardware outputs {left}/{}", left + 1);
+    }
+    "Master".into()
 }
 
 fn summarize_track(track: &Track, meter: &daw_core::SignatureMap) -> Value {
@@ -743,6 +762,9 @@ fn summarize_track(track: &Track, meter: &daw_core::SignatureMap) -> Value {
         "solo": track.solo,
         "frozen": track.is_frozen(),
         "output_bus": track.output_bus,
+        "hardware_output": track.hardware_output, "output_destination":output_destination(track),
+        "automation": { "volume": track.volume_automation.is_active(), "pan":track.pan_automation.is_active(),
+            "send_returns":track.send_automation.iter().filter(|s| s.lane.is_active()).map(|s|s.return_id).collect::<Vec<_>>() },
         "sends": track.sends.iter().map(|s| json!({
             "return_id": s.return_id,
             "level": s.level,
@@ -1315,7 +1337,7 @@ fn action_set_track_mix(
         let valid = match key.as_str() {
             "track" | "track_id" | "output_bus" => true,
             "name" | "folder" => value.is_string(),
-            "muted" | "solo" | "mono" | "clear_sends" => value.is_boolean(),
+            "muted" | "solo" | "mono" | "clear_sends" | "disable_automation" => value.is_boolean(),
             "volume" | "pan" | "stereo_width" | "input_trim_db" => value.is_number(),
             "sends" => value.is_array(),
             _ => return Err(format!("Unknown mix setting {key}")),
@@ -1323,6 +1345,25 @@ fn action_set_track_mix(
         if !valid {
             return Err(format!("Invalid value for mix setting {key}"));
         }
+    }
+    let disable_automation = args
+        .get("disable_automation")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    fn guard_lane(
+        lane: &mut daw_core::AutomationLane,
+        name: &str,
+        disable: bool,
+    ) -> Result<(), String> {
+        if lane.is_active() {
+            if !disable {
+                return Err(format!(
+                    "{name} has active automation; no edit applied. To disable that lane while preserving its points, set disable_automation:true."
+                ));
+            }
+            lane.enabled = false;
+        }
+        Ok(())
     }
     let is_master = args
         .get("track")
@@ -1333,15 +1374,22 @@ fn action_set_track_mix(
         return Err("Use only one track selector".into());
     }
     let track_id = if is_master {
-        if let Some(key) = args
-            .keys()
-            .find(|k| !matches!(k.as_str(), "track" | "track_id" | "volume" | "mono"))
-        {
+        if let Some(key) = args.keys().find(|k| {
+            !matches!(
+                k.as_str(),
+                "track" | "track_id" | "volume" | "mono" | "disable_automation"
+            )
+        }) {
             return Err(format!(
                 "Master does not support {key}. Use volume or mono."
             ));
         }
         if let Some(vol) = args.get("volume").and_then(Value::as_f64) {
+            guard_lane(
+                &mut project.master_volume_automation,
+                "master volume",
+                disable_automation,
+            )?;
             project.master_volume = (vol as f32).clamp(0.0, 1.5);
         }
         if let Some(mono) = args.get("mono").and_then(Value::as_bool) {
@@ -1350,6 +1398,7 @@ fn action_set_track_mix(
         return Ok(json!({
             "track_id": "master",
             "volume": project.master_volume,
+            "volume_automation_active":project.master_volume_automation.is_active(),
             "mono": project.master_mono,
         }));
     } else {
@@ -1383,6 +1432,13 @@ fn action_set_track_mix(
         .unwrap_or(false)
         && let Some(track) = project.track_mut(track_id)
     {
+        for send in &mut track.send_automation {
+            guard_lane(
+                &mut send.lane,
+                &format!("send to return {}", send.return_id),
+                disable_automation,
+            )?;
+        }
         track.sends.clear();
     }
     if let Some(sends) = args.get("sends").and_then(Value::as_array) {
@@ -1399,13 +1455,25 @@ fn action_set_track_mix(
                 .get("level")
                 .and_then(Value::as_f64)
                 .ok_or_else(|| "send entry requires numeric `level` (0.0..=1.0)".to_owned())?;
-            if !project.set_send_level(track_id, return_id, level as f32) {
+            let pre = obj
+                .get("pre_fader")
+                .map(|v| v.as_bool().ok_or("pre_fader must be a boolean"))
+                .transpose()?;
+            if let Some(send) = project.track_mut(track_id).and_then(|t| {
+                t.send_automation
+                    .iter_mut()
+                    .find(|s| s.return_id == return_id)
+            }) {
+                guard_lane(
+                    &mut send.lane,
+                    &format!("send to return {return_id}"),
+                    disable_automation,
+                )?;
+            }
+            if !project.set_send_level_and_tap(track_id, return_id, level as f32, pre) {
                 return Err(format!(
                     "could not set send from track {track_id} to return {return_id}"
                 ));
-            }
-            if let Some(pre) = obj.get("pre_fader").and_then(Value::as_bool) {
-                project.set_send_pre_fader(track_id, return_id, pre);
             }
         }
     }
@@ -1413,9 +1481,15 @@ fn action_set_track_mix(
         .track_mut(track_id)
         .ok_or_else(|| format!("track {track_id} not found"))?;
     if let Some(vol) = args.get("volume").and_then(Value::as_f64) {
+        guard_lane(
+            &mut track.volume_automation,
+            "track volume",
+            disable_automation,
+        )?;
         track.volume = (vol as f32).clamp(0.0, 1.5);
     }
     if let Some(pan) = args.get("pan").and_then(Value::as_f64) {
+        guard_lane(&mut track.pan_automation, "track pan", disable_automation)?;
         track.pan = (pan as f32).clamp(-1.0, 1.0);
     }
     if let Some(muted) = args.get("muted").and_then(Value::as_bool) {
@@ -1469,17 +1543,26 @@ fn action_mount_plugin(
         resolve_track_id(project, args, "track")?
     };
 
-    let slot_str = args
-        .get("slot")
+    let requested = match args.get("slot") {
+        None if is_master => Some(false),
+        None => None,
+        Some(v) => match v
+            .as_str()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("instrument" | "inst") => Some(true),
+            Some("effect" | "fx") => Some(false),
+            _ => return Err("slot must be instrument or effect".into()),
+        },
+    };
+    let plugin_query = args
+        .get("plugin")
         .and_then(Value::as_str)
-        .unwrap_or(if is_master { "effect" } else { "instrument" })
-        .trim()
-        .to_ascii_lowercase();
-    let plugin_query = args.get("plugin").and_then(Value::as_str).ok_or_else(|| {
-        "mount_plugin requires `plugin` (ID, alias like \"drums\", or scanned name)".to_owned()
-    })?;
-    let prefer_inst = matches!(slot_str.as_str(), "instrument" | "inst");
-    let mut cfg = resolve_plugin_config(plugin_query, discovered, Some(prefer_inst))?;
+        .ok_or("mount_plugin requires a plugin ID, alias or scanned name")?;
+    let (mut cfg, prefer_inst) =
+        crate::plugins::resolve_plugin_mount(plugin_query, discovered, requested)?;
     if let Some(preset) = args.get("preset").and_then(Value::as_str) {
         cfg.state_blob = apply_builtin_preset(&cfg.plugin_id, preset, &cfg.state_blob)?.into();
     }
@@ -1503,9 +1586,28 @@ fn action_mount_plugin(
 
     let effect_index_arg = args
         .get("effect_index")
-        .and_then(Value::as_u64)
-        .map(|i| i as usize);
-
+        .map(|v| {
+            v.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or("effect_index must be a nonnegative integer")
+        })
+        .transpose()?;
+    if let Some(index) = effect_index_arg {
+        let count = if is_master {
+            project.master_effects.len()
+        } else {
+            project
+                .track(track_id)
+                .ok_or("track not found")?
+                .clap_effects
+                .len()
+        };
+        if prefer_inst || index >= count {
+            return Err(format!(
+                "no existing effect slot {index} to replace; omit effect_index to append an effect"
+            ));
+        }
+    }
     let mounted_slot_name: String;
     if is_master {
         if prefer_inst {
@@ -1709,16 +1811,20 @@ fn action_set_tempo_meter_loop(
     if let Some(enabled) = args.get("loop_enabled").and_then(Value::as_bool) {
         region.enabled = enabled;
     }
-    if let Some(bars) = args.get("loop_bars").and_then(Value::as_u64) {
-        let bars = u32::try_from(bars.max(1)).unwrap_or(64);
-        region = daw_core::LoopRegion::bars(
-            0,
-            bars,
-            project.transport.time_signature,
-            args.get("loop_enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-        );
+    if let Some(count) = args.get("loop_bars") {
+        let bars = count
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or("loop_bars must be a positive whole number")?;
+        if args.contains_key("loop_start") || args.contains_key("loop_end") {
+            return Err("choose loop_bars or explicit loop endpoints, not both".into());
+        }
+        region.start_tick = 0;
+        region.end_tick = meter.bar_tick(bars);
+        region.enabled = args
+            .get("loop_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
     } else {
         if let Some(start) = args.get("loop_start") {
             region.start_tick = parse_position(start, &meter)?;
@@ -2724,47 +2830,38 @@ fn action_quantize_notes(
     let note_ids = note_selection(track, clip_id, args)?;
 
     let meter = project.signature_map();
-    let (clip_start, is_looped, loop_len, notes_snapshot) = {
+    let (clip_start, notes_snapshot) = {
         let clip = project
             .clip(track_id, clip_id)
             .ok_or_else(|| format!("clip {clip_id} not found on track {track_id}"))?;
-        let snap: Vec<(u64, u64, u8)> = clip
+        let snap: Vec<(u64, u64)> = clip
             .notes
             .iter()
             .filter(|n| note_ids.is_empty() || note_ids.binary_search(&n.id).is_ok())
-            .map(|n| (n.id, n.start_tick, n.pitch))
+            .map(|n| (n.id, n.start_tick))
             .collect();
-        (
-            clip.start_tick,
-            clip.looped,
-            clip.loop_cycle_ticks().min(clip.length_ticks.max(1)),
-            snap,
-        )
+        (clip.start_tick, snap)
     };
 
     let mut moved = 0_usize;
-    for (nid, old_start, pitch) in &notes_snapshot {
+    for (nid, old_start) in &notes_snapshot {
         let abs_tick = clip_start.saturating_add(*old_start);
-        let (step, snapped_abs) = match grid {
-            Grid::Fixed(step, _) => (step, snap_tick_with_swing(abs_tick, step, swing)),
+        let snapped_abs = match grid {
+            Grid::Fixed(step, _) => snap_tick_with_swing(abs_tick, step, swing),
             Grid::Musical(division) => {
                 let step = division.ticks(meter.at(abs_tick));
-                let snapped = if !division.is_triplet() && swing > 0.0 {
+                if !division.is_triplet() && swing > 0.0 {
                     snap_tick_with_swing(abs_tick, step, swing)
                 } else {
                     meter.snap(abs_tick, division)
-                };
-                (step, snapped)
+                }
             }
         };
-        let mut target_local = snapped_abs.saturating_sub(clip_start);
-        if is_looped && target_local >= loop_len {
-            target_local = loop_len.saturating_sub(step);
-        }
+        let target_local = snapped_abs.saturating_sub(clip_start);
         let blended = ((*old_start as f64) + ((target_local as f64 - *old_start as f64) * strength))
             .round()
             .max(0.0) as u64;
-        if project.move_note(track_id, clip_id, *nid, blended, *pitch) {
+        if project.quantize_note_to(track_id, clip_id, *nid, blended) {
             moved += 1;
         }
     }
@@ -2925,146 +3022,6 @@ fn apply_pad_meta_overrides(meta: &mut DrumPadMeta, args: &Map<String, Value>) {
     if let Some(c) = args.get("choke_group").and_then(Value::as_u64) {
         meta.choke_group = c.min(16) as u8;
     }
-}
-
-/// Searches `cached_files` or configured sample folders for matching audio files.
-pub fn search_sample_library(
-    configured_folders: &[PathBuf],
-    cached_files: &[PathBuf],
-    favorites: &[PathBuf],
-    args: &Map<String, Value>,
-) -> Result<Value, String> {
-    const AUDIO_EXTS: &[&str] = &["wav", "flac", "mp3", "ogg"];
-    const MAX_WALK_FILES: usize = 10_000;
-    const MAX_WALK_DEPTH: usize = 6;
-
-    fn is_audio_path(p: &Path) -> bool {
-        p.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| AUDIO_EXTS.iter().any(|&ok| ext.eq_ignore_ascii_case(ok)))
-    }
-
-    fn walk_dir(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>, max: usize) {
-        if depth > max_depth || out.len() >= max {
-            return;
-        }
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in rd.flatten() {
-            if out.len() >= max {
-                break;
-            }
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if file_type.is_symlink() {
-                continue;
-            }
-            let path = entry.path();
-            if file_type.is_dir() {
-                walk_dir(&path, depth + 1, max_depth, out, max);
-            } else if file_type.is_file() && is_audio_path(&path) {
-                out.push(path);
-            }
-        }
-    }
-
-    let custom_folder = args
-        .get("folder")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    if let Some(ref dir) = custom_folder
-        && !dir.is_dir()
-    {
-        return Err(format!("sample folder {:?} does not exist", dir.display()));
-    }
-
-    let favorites_only = args
-        .get("favorites_only")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    let mut pool: Vec<PathBuf> = if let Some(ref dir) = custom_folder {
-        let mut walked = Vec::new();
-        walk_dir(dir, 0, MAX_WALK_DEPTH, &mut walked, MAX_WALK_FILES);
-        walked
-    } else if favorites_only {
-        favorites.to_vec()
-    } else if !cached_files.is_empty() {
-        cached_files.to_vec()
-    } else {
-        let mut walked = Vec::new();
-        for dir in configured_folders {
-            walk_dir(dir, 0, MAX_WALK_DEPTH, &mut walked, MAX_WALK_FILES);
-        }
-        walked
-    };
-    pool.sort();
-    pool.dedup();
-
-    let tokens: Vec<String> = args
-        .get("query")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .split_whitespace()
-        .map(|s| s.to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let limit = args
-        .get("limit")
-        .and_then(Value::as_u64)
-        .unwrap_or(40)
-        .clamp(1, 200) as usize;
-
-    let mut matched: Vec<(bool, String, PathBuf)> = pool
-        .into_iter()
-        .filter(|p| !favorites_only || favorites.contains(p))
-        .filter(|p| {
-            if tokens.is_empty() {
-                return true;
-            }
-            let hay = p.to_string_lossy().to_ascii_lowercase();
-            tokens.iter().all(|t| hay.contains(t))
-        })
-        .map(|p| {
-            let fav = favorites.contains(&p);
-            let name = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            (fav, name, p)
-        })
-        .collect();
-    matched.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
-
-    let total_matched = matched.len();
-    let samples: Vec<Value> = matched
-        .into_iter()
-        .take(limit)
-        .map(|(fav, _, p)| {
-            json!({
-                "path": p.display().to_string(),
-                "name": p.file_name().and_then(|n| n.to_str()).unwrap_or(""),
-                "folder": p.parent().map(|d| d.display().to_string()).unwrap_or_default(),
-                "favorite": fav,
-            })
-        })
-        .collect();
-
-    Ok(json!({
-        "count": samples.len(),
-        "total_matched": total_matched,
-        "configured_folders": configured_folders.iter().map(|d| d.display().to_string()).collect::<Vec<_>>(),
-        "samples": samples,
-    }))
 }
 
 fn resolve_track_id(

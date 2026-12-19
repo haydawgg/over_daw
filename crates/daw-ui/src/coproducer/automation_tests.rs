@@ -91,7 +91,7 @@ fn assert_compressor(app: &DawApp, original: &ParamLane, automated: bool, makeup
     );
 }
 
-fn save_and_reopen(app: &mut DawApp, path: &Path) -> DawApp {
+pub(super) fn save_and_reopen(app: &mut DawApp, path: &Path) -> DawApp {
     app.save_project_as(path.to_owned(), false, false, 2.);
     assert!(app.poll_pending_save(true, 2.));
     assert!(!app.edits.is_dirty());

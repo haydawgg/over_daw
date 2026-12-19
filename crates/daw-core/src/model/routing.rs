@@ -177,10 +177,30 @@ impl Project {
     /// Adjusts a send's level without changing its tap. Rejects unknown or
     /// incompatible tracks and audible routes that would close a cycle.
     pub fn set_send_level(&mut self, track_id: u64, return_id: u64, level: f32) -> bool {
+        self.set_send_level_and_tap(track_id, return_id, level, None)
+    }
+
+    /// Atomically validates and sets the send, including an explicit silent pre-fader tap.
+    /// Omitting the tap preserves its existing position.
+    pub fn set_send_level_and_tap(
+        &mut self,
+        track_id: u64,
+        return_id: u64,
+        level: f32,
+        pre_fader: Option<bool>,
+    ) -> bool {
         let Some(track) = self.checked_send_track(track_id, return_id, level) else {
             return false;
         };
-        track.set_send(return_id, level);
+        if let Some(pre_fader) = pre_fader {
+            track.set_send_with_tap(crate::TrackSend {
+                return_id,
+                level,
+                pre_fader,
+            });
+        } else {
+            track.set_send(return_id, level);
+        }
         true
     }
 

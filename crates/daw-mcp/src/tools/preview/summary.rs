@@ -155,10 +155,29 @@ fn track_details(old: Option<&Track>, new: Option<&Track>) -> Vec<String> {
         delta(&mut out, "Solo", a.solo, b.solo);
         delta(&mut out, "Width", a.stereo_width, b.stereo_width);
         delta(&mut out, "Trim (dB)", a.input_trim_db, b.input_trim_db);
-        delta(&mut out, "Output", route(a.output_bus), route(b.output_bus));
+        delta(
+            &mut out,
+            "Output",
+            crate::tools::output_destination(a),
+            crate::tools::output_destination(b),
+        );
         delta(&mut out, "Folder", &a.folder, &b.folder);
         if a.sends != b.sends {
             out.push("Send routing or levels changed".into());
+        }
+        for send in &b.send_automation {
+            if let Some(old) = a
+                .send_automation
+                .iter()
+                .find(|s| s.return_id == send.return_id)
+            {
+                lane_changes(
+                    &mut out,
+                    &format!("Send to return #{}", send.return_id),
+                    &old.lane,
+                    &send.lane,
+                );
+            }
         }
         if a.patch != b.patch || a.filter != b.filter {
             out.push("Synth patch changed".into());

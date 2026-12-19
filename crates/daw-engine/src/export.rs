@@ -336,8 +336,20 @@ impl ExportConfig {
     }
 }
 
+/// Media the renderer actually omitted from an explicitly partial export.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RenderOmission {
+    Audio(crate::MissingMedia),
+    Plugin {
+        track_id: u64,
+        plugin_id: String,
+        reason: String,
+    },
+}
+
 /// Summary returned when an offline WAV export succeeds.
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub struct ExportSummary {
     pub frames_written: u64,
     pub duration_secs: f64,
@@ -346,6 +358,8 @@ pub struct ExportSummary {
     /// render, so that chain played late in the exported file.
     #[serde(default)]
     pub latency_capped: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omissions: Vec<RenderOmission>,
 }
 
 /// Explicit permissions for the destination and any media skipped during a render.
@@ -1227,6 +1241,7 @@ fn render_to_wav_inner(
     if !warnings.is_empty() && !options.allow_missing_media {
         return Err(ExportError::MissingMedia(warnings));
     }
+    let mut omissions: Vec<_> = warnings.into_iter().map(RenderOmission::Audio).collect();
     // The plugin instances outlive the audio nodes, including during error unwinding.
     let mut mounted_claps = Vec::new();
     // Relative sample-reference paths resolve against the project folder.
@@ -1306,15 +1321,20 @@ fn render_to_wav_inner(
                 Ok(result) => result,
                 // Missing media is expected to be tolerated when requested:
                 // mount the plug-in without its sample, like timeline clips.
-                Err(_) if options.allow_missing_media => (
+                Err(err) if options.allow_missing_media => (
                     std::borrow::Cow::Borrowed(cfg.state_blob.as_ref()),
-                    Vec::new(),
+                    vec![err.to_string()],
                 ),
                 Err(err) => return Err(plugin_error(ClapHostError::State(err.to_string()))),
             };
             if !warnings.is_empty() && !options.allow_missing_media {
                 return Err(plugin_error(ClapHostError::State(warnings.join("; "))));
             }
+            omissions.extend(warnings.into_iter().map(|reason| RenderOmission::Plugin {
+                track_id: track.id,
+                plugin_id: cfg.plugin_id.clone(),
+                reason,
+            }));
             let state_opt = (!expanded.is_empty()).then_some(expanded.as_ref());
             let (loaded, mut node) = LoadedClapPlugin::load_configured(
                 cfg,
@@ -1359,15 +1379,20 @@ fn render_to_wav_inner(
                 project_dir,
             ) {
                 Ok(result) => result,
-                Err(_) if options.allow_missing_media => (
+                Err(err) if options.allow_missing_media => (
                     std::borrow::Cow::Borrowed(cfg.state_blob.as_ref()),
-                    Vec::new(),
+                    vec![err.to_string()],
                 ),
                 Err(err) => return Err(plugin_error(ClapHostError::State(err.to_string()))),
             };
             if !warnings.is_empty() && !options.allow_missing_media {
                 return Err(plugin_error(ClapHostError::State(warnings.join("; "))));
             }
+            omissions.extend(warnings.into_iter().map(|reason| RenderOmission::Plugin {
+                track_id: daw_core::MASTER_BUS_ID,
+                plugin_id: cfg.plugin_id.clone(),
+                reason,
+            }));
             let state_opt = (!expanded.is_empty()).then_some(expanded.as_ref());
             let (loaded, node) = LoadedClapPlugin::load_configured(
                 cfg,
@@ -1581,6 +1606,7 @@ fn render_to_wav_inner(
         duration_secs: (frames_written as f64) / f64::from(sample_rate),
         peak_amplitude,
         latency_capped,
+        omissions,
     })
 }
 

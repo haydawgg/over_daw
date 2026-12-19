@@ -266,8 +266,9 @@ pub fn parse_duration(value: &Value, meter: &SignatureMap, at_tick: u64) -> Resu
         if !bars.is_finite() || bars <= 0.0 {
             return Err(format!("bar duration must be positive, got {raw:?}"));
         }
-        let bar_ticks = meter.at(at_tick).ticks_per_bar();
-        return Ok(((bars * bar_ticks as f64).round() as u64).max(1));
+        // Measure span on the same fractional bar ruler as musical positions.
+        let end = bars_to_ticks(meter.bars_at(at_tick) + bars, meter)?;
+        return Ok(end.saturating_sub(at_tick).max(1));
     }
     if let Some(num_str) = lower
         .strip_suffix("beats")
@@ -329,7 +330,7 @@ fn bars_to_ticks(bars: f64, meter: &SignatureMap) -> Result<u64, String> {
     let whole = bars.floor() as u64;
     let frac = bars - whole as f64;
     let base = meter.bar_tick(whole);
-    let bar_ticks = meter.at(base).ticks_per_bar();
+    let bar_ticks = meter.bar_tick(whole.saturating_add(1)).saturating_sub(base);
     Ok(base.saturating_add((frac * bar_ticks as f64).round() as u64))
 }
 
@@ -562,6 +563,32 @@ pub(crate) fn hit_glyph(hit: daw_core::steps::Hit) -> char {
 mod tests {
     use super::*;
     use daw_core::TimeSignature;
+
+    #[test]
+    fn fractional_bar_spans_follow_the_same_ruler_from_mid_bar() {
+        let mut p = daw_core::Project::demo_4bar();
+        p.transport.time_signature = daw_core::TimeSignature::default();
+        p.signature_points = vec![daw_core::SignaturePoint {
+            tick: 3840,
+            signature: daw_core::TimeSignature {
+                numerator: 3,
+                denominator: 4,
+            },
+        }];
+        let meter = p.signature_map();
+        for (start, bars, expected) in [
+            (0, "2 bars", 6720),
+            (1920, "1 bar", 3360),
+            (1920, "0.5 bars", 1920),
+            (3840, "0.5 bars", 1440),
+            (0, "1 bar", 3840),
+        ] {
+            assert_eq!(
+                parse_duration(&Value::String(bars.into()), &meter, start).unwrap(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn parses_pitches_and_formats_standard_octaves() {

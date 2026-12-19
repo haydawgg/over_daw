@@ -837,11 +837,54 @@ pub struct MissingMedia {
     pub path: String,
     /// Why it could not be loaded.
     pub reason: String,
+    /// Only clips actually omitted from the selected render/schedule.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clips: Vec<MissingClip>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MissingClip {
+    pub track_id: u64,
+    pub clip_id: u64,
+    pub name: String,
+}
+
+impl MissingMedia {
+    fn record(
+        warnings: &mut Vec<Self>,
+        track: &daw_core::Track,
+        clip: &daw_core::AudioClip,
+        reason: String,
+        identify_clips: bool,
+    ) {
+        let reference = identify_clips.then(|| MissingClip {
+            track_id: track.id,
+            clip_id: clip.id,
+            name: clip.name.clone(),
+        });
+        if let Some(warning) = warnings.iter_mut().find(|w| w.path == clip.file_path) {
+            warning.clips.extend(reference);
+        } else {
+            warnings.push(Self {
+                path: clip.file_path.clone(),
+                reason,
+                clips: reference.into_iter().collect(),
+            });
+        }
+    }
 }
 
 impl std::fmt::Display for MissingMedia {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.path, self.reason)
+        write!(f, "{}: {}", self.path, self.reason)?;
+        for clip in &self.clips {
+            write!(
+                f,
+                " [track {}, clip {}: {}]",
+                clip.track_id, clip.clip_id, clip.name
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -1251,7 +1294,7 @@ impl AudioBufferCache {
     ///
     /// Paths that already failed previously are served from `failed` without re-opening disk files.
     pub fn build_schedule(&mut self, project: &Project) -> (AudioClipSchedule, Vec<MissingMedia>) {
-        self.build_schedule_for(project, |_, _| true, true)
+        self.build_schedule_for(project, |_, _| true, true, false)
     }
 
     pub fn build_export_schedule(
@@ -1277,6 +1320,7 @@ impl AudioBufferCache {
                     && clip.start_tick.saturating_add(clip.length_ticks) > start_tick
             },
             true,
+            true,
         )
     }
 
@@ -1298,6 +1342,7 @@ impl AudioBufferCache {
                     && clip.start_tick.saturating_add(clip.length_ticks) > start_tick
             },
             true,
+            true,
         )
     }
 
@@ -1306,7 +1351,7 @@ impl AudioBufferCache {
         &mut self,
         project: &Project,
     ) -> (AudioClipSchedule, Vec<MissingMedia>) {
-        self.build_schedule_for(project, |_, _| true, false)
+        self.build_schedule_for(project, |_, _| true, false, false)
     }
 
     fn build_schedule_for(
@@ -1314,6 +1359,7 @@ impl AudioBufferCache {
         project: &Project,
         include: impl Fn(&daw_core::Track, &daw_core::AudioClip) -> bool,
         decode: bool,
+        identify_clips: bool,
     ) -> (AudioClipSchedule, Vec<MissingMedia>) {
         let mut clips = Vec::new();
         let mut warnings = Vec::new();
@@ -1474,28 +1520,17 @@ impl AudioBufferCache {
                         // scheduled fine: silently dropping one loop
                         // repetition would corrupt the arrangement with
                         // no trace in the warnings.
-                        if let Some(error) = first_error
-                            && !warnings
-                                .iter()
-                                .any(|w: &MissingMedia| w.path == clip.file_path)
-                        {
-                            warnings.push(MissingMedia {
-                                path: clip.file_path.clone(),
-                                reason: error,
-                            });
+                        if let Some(error) = first_error {
+                            MissingMedia::record(&mut warnings, track, clip, error, identify_clips);
                         }
                     }
-                    Err(error) => {
-                        if !warnings
-                            .iter()
-                            .any(|w: &MissingMedia| w.path == clip.file_path)
-                        {
-                            warnings.push(MissingMedia {
-                                path: clip.file_path.clone(),
-                                reason: error.to_string(),
-                            });
-                        }
-                    }
+                    Err(error) => MissingMedia::record(
+                        &mut warnings,
+                        track,
+                        clip,
+                        error.to_string(),
+                        identify_clips,
+                    ),
                 }
             }
         }
