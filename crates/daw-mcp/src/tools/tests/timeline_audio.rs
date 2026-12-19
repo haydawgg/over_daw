@@ -198,10 +198,18 @@ fn non_utf8_filename_is_displayable_but_not_a_placement_capability() {
     let p = root
         .path()
         .join(std::ffi::OsString::from_vec(b"Tape-\xff.wav".to_vec()));
-    write_test_stereo_wav(&p, 48000, &[0.1; 24], &[0.1; 24]);
     let mut host = TestHost::default();
     let tid = host.project.tracks[0].id;
-    let hits = call(&mut host, "search_samples", json!({"folder":root.path()})).unwrap();
+    // APFS rejects a non-UTF-8 filename at creation time. An imported
+    // index entry still exercises the lossless-path gate on every Unix.
+    let hits = search_sample_library(&[], std::slice::from_ref(&p), &[], &Map::new()).unwrap();
+    host.memory().remember_sample_search(&hits);
+    #[cfg(target_os = "linux")]
+    {
+        write_test_stereo_wav(&p, 48000, &[0.1; 24], &[0.1; 24]);
+        let scanned = call(&mut host, "search_samples", json!({"folder":root.path()})).unwrap();
+        assert_eq!(scanned["samples"], hits["samples"]);
+    }
     let row = &hits["samples"][0];
     assert_eq!(row["timeline_eligible"], false);
     assert!(
