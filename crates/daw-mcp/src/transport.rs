@@ -23,6 +23,8 @@ const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HTTP_WORKERS: usize = 16;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const DISPATCH_TIMEOUT: Duration = Duration::from_secs(75);
+const DISCOVERY_GUARD_INTERVAL: Duration = Duration::from_millis(500);
+const DISCOVERY_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Live MCP request forwarded from the HTTP worker to the UI main loop.
 pub struct LiveRpcEnvelope {
@@ -58,6 +60,7 @@ pub struct LiveHttpServer {
     discovery_path: Option<PathBuf>,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
+    discovery_guard: Option<JoinHandle<()>>,
 }
 
 impl LiveHttpServer {
@@ -75,30 +78,59 @@ impl LiveHttpServer {
         let listener = TcpListener::bind(bind_addr)?;
         let addr = listener.local_addr()?;
         let token = generate_session_token()?;
+        let own = DiscoveryInfo {
+            pid: std::process::id(),
+            port: addr.port(),
+            token: token.clone(),
+            started_epoch_secs: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+        };
 
         if let Some(path) = &discovery_path {
-            let started_epoch_secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            write_discovery_file(
-                path,
-                &DiscoveryInfo {
-                    pid: std::process::id(),
-                    port: addr.port(),
-                    token: token.clone(),
-                    started_epoch_secs,
-                },
-            )?;
+            write_discovery_file(path, &own)?;
         }
 
         let stop = Arc::new(AtomicBool::new(false));
+        let discovery_guard = match &discovery_path {
+            Some(path) => {
+                let path = path.clone();
+                let guard_stop = Arc::clone(&stop);
+                match thread::Builder::new()
+                    .name("overdaw-mcp-discovery".to_owned())
+                    .spawn(move || discovery_guard_loop(path, own, guard_stop))
+                {
+                    Ok(handle) => Some(handle),
+                    Err(err) => {
+                        if let Some(path) = &discovery_path {
+                            let _ =
+                                remove_discovery_file_if_matches(path, std::process::id(), &token);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            None => None,
+        };
         let stop_flag = Arc::clone(&stop);
         let auth_token = token.clone();
-        let join = thread::Builder::new()
+        let join = match thread::Builder::new()
             .name("overdaw-mcp-http".to_owned())
             .spawn(move || {
                 accept_loop(listener, stop_flag, auth_token, rpc_tx, wake_ui);
-            })?;
+            }) {
+            Ok(join) => join,
+            Err(err) => {
+                stop.store(true, Ordering::Release);
+                if let Some(guard) = discovery_guard {
+                    let _ = guard.join();
+                }
+                if let Some(path) = &discovery_path {
+                    let _ = remove_discovery_file_if_matches(path, std::process::id(), &token);
+                }
+                return Err(err);
+            }
+        };
 
         Ok(Self {
             addr,
@@ -106,6 +138,7 @@ impl LiveHttpServer {
             discovery_path,
             stop,
             join: Some(join),
+            discovery_guard,
         })
     }
 
@@ -128,6 +161,11 @@ impl LiveHttpServer {
 impl Drop for LiveHttpServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        // Stop the discovery guard before removing the file so it cannot
+        // publish again after cleanup.
+        if let Some(guard) = self.discovery_guard.take() {
+            let _ = guard.join();
+        }
         if let Some(path) = &self.discovery_path {
             let _ = remove_discovery_file_if_matches(path, std::process::id(), &self.token);
         }
@@ -141,6 +179,37 @@ impl Drop for LiveHttpServer {
             let _ = join.join();
         }
     }
+}
+
+/// Keeps the published discovery file pointing at this live server unless
+/// another live window replaced it. An instance that publishes and is then
+/// killed abruptly never runs `Drop`, so its entry would otherwise leave every
+/// client pointed at a dead port while a healthy window is still running.
+fn discovery_guard_loop(path: PathBuf, own: DiscoveryInfo, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::Acquire) {
+        heal_discovery_file(&path, &own);
+        let mut waited = Duration::ZERO;
+        while waited < DISCOVERY_GUARD_INTERVAL && !stop.load(Ordering::Acquire) {
+            let slice = Duration::from_millis(50);
+            thread::sleep(slice);
+            waited += slice;
+        }
+    }
+}
+
+fn heal_discovery_file(path: &Path, own: &DiscoveryInfo) {
+    if let Ok(existing) = read_discovery_file(path) {
+        if existing == *own {
+            return;
+        }
+        // A live window owns the file now; the stdio bridge deliberately
+        // refuses edits across that switch until the client reconnects.
+        let addr = SocketAddr::from(([127, 0, 0, 1], existing.port));
+        if TcpStream::connect_timeout(&addr, DISCOVERY_PROBE_TIMEOUT).is_ok() {
+            return;
+        }
+    }
+    let _ = write_discovery_file(path, own);
 }
 
 struct WorkerGuard(Arc<AtomicUsize>);
@@ -679,11 +748,12 @@ fn forward_to_live_gui(
             "Could not locate OverDAW data directory for live-mcp.json.",
         );
     };
+    let was_unbound = matches!(target, StdioTarget::Unbound);
     let info = match target.resolve(path) {
         Ok(info) => info,
         Err(message) => return tool_or_rpc_error(id, method, message),
     };
-    match post_mcp_http(info.port, &info.token, raw_json.as_bytes()) {
+    match post_mcp_http_staged(info.port, &info.token, raw_json.as_bytes()) {
         Ok((status, body)) if (200..300).contains(&status) => {
             match serde_json::from_slice::<JsonRpcResponse>(&body) {
                 Ok(resp) => resp,
@@ -702,15 +772,24 @@ fn forward_to_live_gui(
                 format!("OverDAW live MCP returned HTTP {status}: {msg}"),
             )
         }
-        Err(err) => tool_or_rpc_error(
-            id,
-            method,
-            format!(
-                "Could not connect to running OverDAW live MCP on port {} ({err}). \
-                 Check that OverDAW is open and Co-Producer is enabled.",
-                info.port
-            ),
-        ),
+        Err(failure) => {
+            // Nothing reached a live server. Don't anchor a fresh session to a
+            // dead published endpoint; retry discovery next call so a repaired
+            // file (or a restarted app) is picked up without reconnecting.
+            if was_unbound && !failure.connected {
+                *target = StdioTarget::Unbound;
+            }
+            let err = failure.error;
+            tool_or_rpc_error(
+                id,
+                method,
+                format!(
+                    "Could not connect to running OverDAW live MCP on port {} ({err}). \
+                     Check that OverDAW is open and Co-Producer is enabled.",
+                    info.port
+                ),
+            )
+        }
     }
 }
 
@@ -729,10 +808,40 @@ fn tool_or_rpc_error(id: Value, method: &str, msg: impl Into<String>) -> JsonRpc
     }
 }
 
+struct PostFailure {
+    error: io::Error,
+    /// Whether the TCP connection was established, so bytes may have reached the server.
+    connected: bool,
+}
+
 /// Sends a single JSON-RPC POST over loopback TCP to `127.0.0.1:port/mcp`.
 pub fn post_mcp_http(port: u16, token: &str, body: &[u8]) -> io::Result<(u16, Vec<u8>)> {
+    post_mcp_http_staged(port, token, body).map_err(|failure| failure.error)
+}
+
+fn post_mcp_http_staged(
+    port: u16,
+    token: &str,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), PostFailure> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|error| PostFailure {
+            error,
+            connected: false,
+        })?;
+    post_mcp_http_body(&mut stream, port, token, body).map_err(|error| PostFailure {
+        error,
+        connected: true,
+    })
+}
+
+fn post_mcp_http_body(
+    stream: &mut TcpStream,
+    port: u16,
+    token: &str,
+    body: &[u8],
+) -> io::Result<(u16, Vec<u8>)> {
     stream.set_read_timeout(Some(DISPATCH_TIMEOUT + Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(HTTP_IO_TIMEOUT))?;
 
@@ -846,6 +955,127 @@ mod tests {
         assert!(target.resolve(&path).is_err());
         write_discovery_file(&path, &old).unwrap();
         assert!(target.resolve(&path).is_err());
+    }
+
+    fn dead_loopback_port() -> u16 {
+        TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    #[test]
+    fn discovery_guard_reclaims_file_from_a_dead_publisher() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live-mcp.json");
+        let (tx, _rx) = mpsc::channel();
+        let live = LiveHttpServer::start(None, Some(path.clone()), tx, Arc::new(|| {})).unwrap();
+        // Another instance published and was killed before Drop could clean up.
+        write_discovery_file(
+            &path,
+            &DiscoveryInfo {
+                pid: u32::MAX,
+                port: dead_loopback_port(),
+                token: "stale".to_owned(),
+                started_epoch_secs: 0,
+            },
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(info) = read_discovery_file(&path)
+                && info.port == live.port()
+                && info.token == live.token()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "live window never reclaimed the stale discovery file"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[test]
+    fn discovery_guard_yields_to_a_live_window_and_takes_over_after_it_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live-mcp.json");
+        let (tx, _rx) = mpsc::channel();
+        let first = LiveHttpServer::start(None, Some(path.clone()), tx, Arc::new(|| {})).unwrap();
+        let (second_tx, _second_rx) = mpsc::channel();
+        let second =
+            LiveHttpServer::start(None, Some(path.clone()), second_tx, Arc::new(|| {})).unwrap();
+        thread::sleep(DISCOVERY_GUARD_INTERVAL * 3);
+        assert_eq!(
+            read_discovery_file(&path).unwrap().port,
+            second.port(),
+            "an older window must not steal a live window's publication"
+        );
+        drop(second);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(info) = read_discovery_file(&path)
+                && info.port == first.port()
+                && info.token == first.token()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "surviving window never reclaimed after the newer one exited"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+        drop(first);
+        assert!(read_discovery_file(&path).is_err());
+    }
+
+    #[test]
+    fn bridge_retries_discovery_after_an_unreachable_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live-mcp.json");
+        let (tx, _rx) = mpsc::channel();
+        let server = LiveHttpServer::start(None, None, tx, Arc::new(|| {})).unwrap();
+        write_discovery_file(
+            &path,
+            &DiscoveryInfo {
+                pid: u32::MAX,
+                port: dead_loopback_port(),
+                token: "stale".to_owned(),
+                started_epoch_secs: 0,
+            },
+        )
+        .unwrap();
+        let raw = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let mut target = StdioTarget::Unbound;
+        let failed = forward_to_live_gui(
+            &mut target,
+            Some(&path),
+            raw,
+            serde_json::from_str(raw).unwrap(),
+        );
+        assert!(failed.error.is_some());
+        assert!(matches!(target, StdioTarget::Unbound));
+        write_discovery_file(
+            &path,
+            &DiscoveryInfo {
+                pid: std::process::id(),
+                port: server.port(),
+                token: server.token().to_owned(),
+                started_epoch_secs: 0,
+            },
+        )
+        .unwrap();
+        let ok = forward_to_live_gui(
+            &mut target,
+            Some(&path),
+            raw,
+            serde_json::from_str(raw).unwrap(),
+        );
+        assert!(ok.error.is_none());
+        assert!(ok.result.is_some());
     }
 
     // Use the production HTTP handler with a short deadline to exercise queue races.
