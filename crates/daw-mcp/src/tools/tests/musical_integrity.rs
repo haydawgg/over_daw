@@ -1,0 +1,563 @@
+use super::*;
+fn result(h: &mut TestHost, name: &str, args: Value) -> Value {
+    let req=serde_json::from_value(json!({"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
+    crate::protocol::handle_request(h, req)
+        .unwrap()
+        .result
+        .unwrap()
+}
+fn rpc(h: &mut TestHost, name: &str, args: Value) -> Value {
+    let res = result(h, name, args);
+    assert_eq!(res["isError"], false, "{name}: {res}");
+    serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+fn bounce(h: &mut TestHost, p: &Path, range: &str) -> Value {
+    rpc(
+        h,
+        "bounce_and_analyze",
+        json!({"range":range,"format":"float32","tail_secs":0.0,"sample_rate":48000,"output_path":p,"analyze_tracks":false}),
+    )
+}
+fn reopen(h: &mut TestHost) {
+    let data = h.project.to_json_pretty().unwrap();
+    h.project = Project::from_json(&data).unwrap();
+}
+fn empty() -> TestHost {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    h
+}
+fn sine(freq: f32, n: usize, sr: f32) -> Vec<f32> {
+    (0..n)
+        .map(|i| (i as f32 * freq * std::f32::consts::TAU / sr).sin() * 0.4)
+        .collect()
+}
+fn sample_peak(data: &[f32]) -> f32 {
+    data.iter().fold(0.0, |acc, s| acc.max(s.abs()))
+}
+fn full_bounce(host: &mut TestHost, file: &Path, stems: bool) -> Value {
+    rpc(
+        host,
+        "bounce_and_analyze",
+        json!({"range":"song","format":"float32","tail_secs":0.0,"sample_rate":48000,"output_path":file,"analyze_tracks":stems}),
+    )
+}
+
+fn peak(v: &Value) -> f64 {
+    v["mix"]["peak_amplitude"].as_f64().unwrap()
+}
+#[test]
+fn quantize_keeps_final_fill_in_midi_export_and_undo() {
+    let mut h = empty();
+    let t = h.project.add_track("Fill").unwrap();
+    let c = h.project.add_clip(t, "Bar", 0, 3840).unwrap();
+    h.project.add_note(t, c, 46, 110, 740, 120).unwrap();
+    h.project.add_note(t, c, 42, 110, 3800, 30).unwrap();
+    assert!(!h.project.clip(t, c).unwrap().looped);
+    let notes = |h: &TestHost| {
+        h.project
+            .clip(t, c)
+            .unwrap()
+            .effective_note_occurrences()
+            .iter()
+            .map(|(n, s, _)| (n.pitch, *s))
+            .collect::<Vec<_>>()
+    };
+    let midi_dir = tempfile::tempdir().unwrap();
+    let smf = |h: &TestHost, name: &str| {
+        let dst = midi_dir.path().join(name);
+        daw_core::midi::export_project_to_midi_file(&h.project, &dst).unwrap();
+        let parsed = daw_core::midi::import_midi_file(&dst).unwrap();
+        parsed
+            .tracks
+            .iter()
+            .flat_map(|t| {
+                t.notes
+                    .iter()
+                    .map(|n| (n.pitch, n.start_tick, n.duration_ticks))
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let before = smf(&h, "before.mid");
+    let count = notes(&h).len();
+    let result = rpc(
+        &mut h,
+        "quantize_notes",
+        json!({"track":t,"clip":c,"grid":"1/16"}),
+    );
+    assert_eq!(result["moved"], 1);
+    let after = smf(&h, "after.mid");
+    assert_eq!(after.len(), count);
+    assert!(after.contains(&(42, 3800, 30)));
+    assert!(after.contains(&(46, 720, 120)));
+    rpc(&mut h, "undo", json!({}));
+    assert_eq!(smf(&h, "undo.mid"), before);
+}
+#[test]
+fn mount_and_eq_require_unambiguous_valid_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = empty();
+    let created = rpc(
+        &mut h,
+        "create_track",
+        json!({"name":"Keys","plugin":"fm-keys"}),
+    );
+    let t = created["track_id"].as_u64().unwrap();
+    let c = h.project.add_clip(t, "Notes", 0, 3840).unwrap();
+    h.project.add_note(t, c, 60, 110, 0, 1920).unwrap();
+    let before = full_bounce(&mut h, &dir.path().join("keys.wav"), false);
+    let res = rpc(&mut h, "mount_plugin", json!({"track":t,"plugin":"reverb"}));
+    let after = full_bounce(&mut h, &dir.path().join("reverb.wav"), false);
+
+    assert_eq!(res["slot"], "effect:0");
+    assert!(peak(&before) > 0.01 && peak(&after) > 0.01);
+    assert!(
+        h.project
+            .track(t)
+            .unwrap()
+            .clap_instrument
+            .as_ref()
+            .unwrap()
+            .plugin_id
+            .contains("fm-keys")
+    );
+    rpc(&mut h, "undo", json!({}));
+    assert!(h.project.track(t).unwrap().clap_effects.is_empty());
+    for input in [
+        json!({"track":t,"plugin":"reverb","slot":"instrument"}),
+        json!({"track":t,"plugin":"fm-keys","slot":"effect"}),
+        json!({"track":t,"plugin":"eq","slot":"bad"}),
+        json!({"track":t,"plugin":"eq","effect_index":0}),
+        json!({"track":t,"plugin":"eq","effect_index":-1}),
+        json!({"track":"master","plugin":"eq","effect_index":19}),
+    ] {
+        let pre = h.project.to_json_pretty().unwrap();
+        assert_eq!(result(&mut h, "mount_plugin", input)["isError"], true);
+        assert_eq!(pre, h.project.to_json_pretty().unwrap());
+    }
+    rpc(&mut h, "mount_plugin", json!({"track":t,"plugin":"eq"}));
+    let pre = h.project.to_json_pretty().unwrap();
+    let args = |params: Value| json!({"track":t,"slot":"effect","effect_index":0,"params":params});
+    let error = result(
+        &mut h,
+        "set_plugin_params",
+        args(json!({"High Gain":-2,"gain":-3})),
+    );
+    assert_eq!(error["isError"], true);
+    let text = error.to_string();
+    assert!(
+        text.contains("Low Gain") && text.contains("High Gain"),
+        "{text}"
+    );
+    assert_eq!(pre, h.project.to_json_pretty().unwrap());
+    assert_eq!(
+        result(&mut h, "set_plugin_params", args(json!({" ":3})))["isError"],
+        true
+    );
+    rpc(&mut h, "set_plugin_params", args(json!({"High Gain":-2})));
+}
+#[test]
+fn bounce_only_omits_takes_with_explicit_partial_consent() {
+    let d = tempfile::tempdir().unwrap();
+    let mut h = empty();
+    let t = h.project.add_track("Vox").unwrap();
+    let a = d.path().join("A.wav");
+    let b = d.path().join("B.wav");
+    let tone = sine(440., 24000, 48000.);
+    write_test_stereo_wav(&a, 48000, &tone, &tone);
+    let tone = sine(660., 24000, 48000.);
+    write_test_stereo_wav(&b, 48000, &tone, &tone);
+    h.project
+        .add_audio_clip(t, "Verse A", a.to_string_lossy(), 0, 960)
+        .unwrap();
+    h.project
+        .add_audio_clip(t, "Verse B", b.to_string_lossy(), 960, 960)
+        .unwrap();
+    let healthy = d.path().join("healthy.wav");
+    let pre = full_bounce(&mut h, &healthy, true);
+    std::fs::rename(&b, d.path().join("renamed.wav")).unwrap();
+    let partial = d.path().join("partial.wav");
+    assert_eq!(pre["partial"], false);
+    let mut args = json!({"output_path":partial,"range":"song","tail_secs":0,"format":"float32","analyze_tracks":true});
+    let strict = result(&mut h, "bounce_and_analyze", args.clone());
+    assert_eq!(strict["isError"], true);
+    let msg = strict.to_string();
+    assert!(msg.contains("B.wav") && msg.contains("Verse B"));
+    assert!(!partial.exists());
+    args["allow_missing_media"] = json!(true);
+    let report = rpc(&mut h, "bounce_and_analyze", args);
+    assert_eq!(report["partial"], true);
+    assert_eq!(report["omissions"].as_array().unwrap().len(), 1);
+    assert_eq!(report["omissions"][0]["clips"][0]["name"], "Verse B");
+    assert_eq!(
+        (
+            report["stem_coverage"]["measured"].as_u64(),
+            report["stem_coverage"]["failed"].as_u64()
+        ),
+        (Some(0), Some(1))
+    );
+    assert!(
+        report["diagnostics"]
+            .to_string()
+            .contains("Incomplete bounce")
+    );
+    let good = daw_engine::decode_audio_file(&healthy).unwrap();
+    let bad = daw_engine::decode_audio_file(&partial).unwrap();
+    let second = h.project.tempo_map().tick_to_sample(960, 48000) as usize;
+    let amplitude = |audio: &daw_core::DecodedAudio, base: usize| {
+        sample_peak(&audio.left_slice()[base + 1000..base + 4000])
+    };
+    assert!(amplitude(&good, second) > 0.02 && amplitude(&bad, 0) > 0.02);
+    assert_eq!(amplitude(&bad, second), 0.0);
+}
+#[test]
+fn every_stereo_image_reports_audible_mid_band_for_master_and_stem() {
+    let d = tempfile::tempdir().unwrap();
+    let signal = sine(1000., 24000, 48000.);
+    for (n, right) in [
+        signal.clone(),
+        signal.iter().map(|v| -v).collect(),
+        vec![0.; signal.len()],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut h = empty();
+        let t = h.project.add_track("Stereo pad").unwrap();
+        let src = d.path().join(format!("src{n}.wav"));
+        write_test_stereo_wav(&src, 48000, &signal, &right);
+        h.project
+            .add_audio_clip(t, "Pad", src.to_string_lossy(), 0, 960)
+            .unwrap();
+        let report = full_bounce(&mut h, &d.path().join(format!("mix{n}.wav")), true);
+        for spectrum in [
+            &report["mix"]["spectral_balance"],
+            &report["tracks"][0]["spectral_balance"],
+        ] {
+            assert!(
+                spectrum["mid_500_2k_hz_pct"].as_f64().unwrap() > 99.,
+                "{spectrum}"
+            );
+        }
+    }
+}
+#[test]
+fn raising_silent_prefader_tap_keeps_independent_cue() {
+    let mut h = empty();
+    let t = h.project.add_track("Lead").unwrap();
+    let r = h.project.add_return_track("Cue").unwrap();
+    let zero = rpc(
+        &mut h,
+        "set_track_mix",
+        json!({"track":t,"sends":[{"return":r,"level":0.0,"pre_fader":true}]}),
+    );
+    let n = h.project.track(t).unwrap().sends.len();
+    rpc(
+        &mut h,
+        "set_track_mix",
+        json!({"track":t,"sends":[{"return":r,"level":0.8}]}),
+    );
+    let feed = h.project.track(t).unwrap().sends[0];
+    assert_eq!(zero["sends"][0]["pre_fader"], true);
+    assert_eq!(n, 1);
+    assert!(feed.pre_fader);
+    let d = tempfile::tempdir().unwrap();
+    let c = h.project.add_clip(t, "Notes", 0, 3840).unwrap();
+    h.project.add_note(t, c, 60, 100, 0, 1920).unwrap();
+    rpc(&mut h, "set_track_mix", json!({"track":t,"volume":0.0}));
+    let post = full_bounce(&mut h, &d.path().join("post.wav"), false);
+    rpc(
+        &mut h,
+        "set_track_mix",
+        json!({"track":t,"sends":[{"return":r,"level":0.8,"pre_fader":true}]}),
+    );
+    let pre = full_bounce(&mut h, &d.path().join("pre.wav"), false);
+    assert_eq!(post["mix"]["peak_amplitude"], pre["mix"]["peak_amplitude"]);
+    assert!(pre["mix"]["peak_amplitude"].as_f64().unwrap() > 0.01);
+}
+#[test]
+fn clear_sends_with_active_automation() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    let t = h.project.add_track("Dry to headphones").unwrap();
+    let r = h.project.add_return_track("Wet to master").unwrap();
+    let c = h.project.add_clip(t, "Test phrase", 0, 3840).unwrap();
+    h.project.add_note(t, c, 60, 100, 0, 1920).unwrap();
+    assert!(h.project.set_hardware_output(t, Some(1))); // no dry signal on master
+    rpc(
+        &mut h,
+        "set_track_mix",
+        json!({"track":t,"sends":[{"return":r,"level":0.6}]}),
+    );
+    let mut lane = daw_core::AutomationLane {
+        enabled: true,
+        ..Default::default()
+    };
+    lane.insert_point(0, 0.8);
+    h.project
+        .track_mut(t)
+        .unwrap()
+        .send_automation
+        .push(daw_core::SendLane { return_id: r, lane });
+    let tmp = tempfile::tempdir().unwrap();
+    let before = bounce(&mut h, &tmp.path().join("before.wav"), "song")["mix"]["peak_amplitude"]
+        .as_f64()
+        .unwrap();
+
+    let state = h.project.to_json_pretty().unwrap();
+    assert_eq!(
+        result(
+            &mut h,
+            "set_track_mix",
+            json!({"track":t,"clear_sends":true})
+        )["isError"],
+        true
+    );
+    assert_eq!(state, h.project.to_json_pretty().unwrap());
+    let rep = rpc(
+        &mut h,
+        "set_track_mix",
+        json!({"track":t,"clear_sends":true,"disable_automation":true}),
+    );
+    assert_eq!(rep["sends"], json!([]));
+    assert!(!h.project.track(t).unwrap().send_automation[0].lane.enabled);
+    assert_eq!(
+        peak(&bounce(&mut h, &tmp.path().join("off.wav"), "song")),
+        0.
+    );
+    reopen(&mut h);
+    assert_eq!(
+        peak(&bounce(&mut h, &tmp.path().join("reopen.wav"), "song")),
+        0.
+    );
+    rpc(&mut h, "undo", json!({}));
+    assert!(
+        h.project.track(t).unwrap().send_automation[0]
+            .lane
+            .is_active()
+    );
+    assert_eq!(
+        peak(&bounce(&mut h, &tmp.path().join("undo.wav"), "song")),
+        before
+    );
+}
+#[test]
+fn mixed_meter_loop_length_and_audio() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    h.project.transport.bpm = 120.0;
+    h.project.tempo_points.clear();
+    h.project.transport.time_signature = daw_core::TimeSignature::default();
+    h.project.signature_points = vec![daw_core::SignaturePoint {
+        tick: 3840,
+        signature: daw_core::TimeSignature {
+            numerator: 3,
+            denominator: 4,
+        },
+    }];
+    let t = h.project.add_track("Bar 3 only").unwrap();
+    let c = h.project.add_clip(t, "Downbeat cue", 0, 10080).unwrap();
+    h.project.add_note(t, c, 60, 110, 6900, 480).unwrap();
+    let intended = h.project.signature_map().bar_tick(2);
+    rpc(
+        &mut h,
+        "set_tempo_meter_loop",
+        json!({"loop_bars":2,"loop_enabled":true}),
+    );
+    let a_end = h.project.transport.loop_region.end_tick;
+    let tmp = tempfile::tempdir().unwrap();
+    let a = bounce(&mut h, &tmp.path().join("count.wav"), "loop");
+    reopen(&mut h);
+    assert_eq!(h.project.transport.loop_region.end_tick, a_end);
+    rpc(
+        &mut h,
+        "set_tempo_meter_loop",
+        json!({"loop_start":"1.1.1","loop_end":"3.1.1","loop_enabled":true}),
+    );
+    let b_end = h.project.transport.loop_region.end_tick;
+    let b = bounce(&mut h, &tmp.path().join("position.wav"), "loop");
+
+    assert_eq!((intended, a_end, b_end), (6720, 6720, 6720));
+    assert_eq!(a["mix"]["duration_secs"], 3.5);
+    assert_eq!(a["mix"], b["mix"]);
+    assert_eq!(peak(&a), 0.);
+}
+#[test]
+fn automated_fader_requires_consent_to_override() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    let t = h.project.add_track("Vocals").unwrap();
+    let c = h.project.add_clip(t, "Phrase", 0, 3840).unwrap();
+    h.project.add_note(t, c, 62, 110, 0, 2400).unwrap();
+    let lane = &mut h.project.track_mut(t).unwrap().volume_automation;
+    lane.enabled = true;
+    lane.insert_point(0, 0.8);
+    let tmp = tempfile::tempdir().unwrap();
+    let peak = |h: &mut TestHost, filename: &str| {
+        bounce(h, &tmp.path().join(filename), "song")["mix"]["peak_amplitude"]
+            .as_f64()
+            .unwrap()
+    };
+
+    let before = peak(&mut h, "before.wav");
+    assert!(before > 0.01);
+    let res = result(&mut h, "set_track_mix", json!({"track":t,"volume":0.0}));
+    assert_eq!(res["isError"], true);
+    assert_eq!(peak(&mut h, "unchanged.wav"), before);
+    rpc(
+        &mut h,
+        "set_track_mix",
+        json!({"track":t,"volume":0.0,"disable_automation":true}),
+    );
+    assert_eq!(peak(&mut h, "zero.wav"), 0.);
+    reopen(&mut h);
+    assert_eq!(peak(&mut h, "reopen.wav"), 0.);
+    rpc(&mut h, "undo", json!({}));
+    assert_eq!(peak(&mut h, "restored.wav"), before);
+}
+#[test]
+fn mixed_meter_clip_and_note_duration_against_explicit_coordinates() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    h.project.transport.time_signature = daw_core::TimeSignature::default();
+    h.project.signature_points = vec![daw_core::SignaturePoint {
+        tick: 3840,
+        signature: daw_core::TimeSignature {
+            numerator: 3,
+            denominator: 4,
+        },
+    }];
+    let t = h.project.add_track("Held viola").unwrap();
+    let wrote = rpc(
+        &mut h,
+        "write_midi_notes",
+        json!({"track":t,"clip_name":"Two bars","clip_length":"2 bars","notes":[{"pitch":64,"duration":"2 bars"}]}),
+    );
+    let c = wrote["clip_id"].as_u64().unwrap();
+    let clip = h.project.clip(t, c).unwrap();
+    let duration = clip.notes[0].duration_ticks;
+    let length = clip.length_ticks;
+    let explicit = h.project.signature_map().bar_tick(2);
+    assert_eq!((length, duration, explicit), (6720, 6720, 6720));
+}
+#[test]
+fn hardware_to_master_preview_shows_audible_routing_change() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    let t = h.project.add_track("Drummer click").unwrap();
+    let c = h
+        .project
+        .add_clip(t, "Click only in phones", 0, 3840)
+        .unwrap();
+    h.project.add_note(t, c, 79, 115, 0, 1600).unwrap();
+    h.project.set_hardware_output(t, Some(1));
+    let tmp = tempfile::tempdir().unwrap();
+    let old = rpc(&mut h, "get_session_overview", json!({}));
+    let first = old["tracks"][0].clone();
+    assert_eq!(first["output_bus"], Value::Null);
+    assert_eq!(first["hardware_output"], 1);
+    assert_eq!(first["output_destination"], "Hardware outputs 3/4");
+    let dry = bounce(&mut h, &tmp.path().join("phones.wav"), "song");
+    let proposal = rpc(
+        &mut h,
+        "batch",
+        json!({"dry_run":true,"actions":[{"tool":"set_track_mix","args":{"track":t,"output_bus":null}}]}),
+    );
+    let details = serde_json::to_value(h.preview.as_ref().unwrap().changes()).unwrap();
+    assert!(
+        details[0]["details"]
+            .to_string()
+            .contains("Hardware outputs 3/4 → Master"),
+        "{details}"
+    );
+    rpc(
+        &mut h,
+        "apply_preview",
+        json!({"preview_id":proposal["preview_id"]}),
+    );
+    let new = rpc(&mut h, "get_session_overview", json!({}));
+    assert_eq!(new["tracks"][0]["output_destination"], "Master");
+    let wet = bounce(&mut h, &tmp.path().join("master.wav"), "song");
+    assert_eq!(dry["mix"]["peak_amplitude"], 0.0);
+    assert!(wet["mix"]["peak_amplitude"].as_f64().unwrap() > 0.01);
+    assert!(h.project.track(t).unwrap().hardware_output.is_none());
+    rpc(&mut h, "undo", json!({}));
+    assert_eq!(h.project.track(t).unwrap().hardware_output, Some(1));
+}
+
+#[test]
+fn missing_drum_rack_sample_is_not_reported_as_a_complete_bounce() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("Hat.wav");
+    let wave = sine(1000., 4800, 48000.);
+    write_test_stereo_wav(&sample, 48000, &wave, &wave);
+    let mut h = empty();
+    let t = rpc(
+        &mut h,
+        "create_track",
+        json!({"name":"Hats","plugin":"drum-rack"}),
+    )["track_id"]
+        .as_u64()
+        .unwrap();
+    rpc(
+        &mut h,
+        "load_drum_rack_pad",
+        json!({"track":t,"pad":"snare","sample_path":sample}),
+    );
+    rpc(
+        &mut h,
+        "upsert_drum_pattern",
+        json!({"track":t,"lanes":{"snare":"x..."}}),
+    );
+    std::fs::rename(&sample, dir.path().join("moved.wav")).unwrap();
+    let output = dir.path().join("render.wav");
+    let mut args = json!({"output_path":output,"range":"song","tail_secs":0,"analyze_tracks":true});
+    let missing = result(&mut h, "bounce_and_analyze", args.clone());
+    assert_eq!(missing["isError"], true);
+    assert!(!output.exists());
+    args["allow_missing_media"] = json!(true);
+    let report = rpc(&mut h, "bounce_and_analyze", args);
+    assert_eq!(report["partial"], true);
+    let omitted = &report["omissions"][0];
+    assert_eq!(omitted["kind"], "plugin");
+    assert_eq!(omitted["track_id"], t);
+    assert!(
+        omitted["reason"].as_str().unwrap().contains("Hat.wav"),
+        "{omitted}"
+    );
+    assert_eq!(report["stem_coverage"]["failed"], 1);
+}
+
+#[test]
+fn loop_quantize_keeps_audible_hits_in_the_partial_final_repeat_after_a_time_scale() {
+    let mut h = empty();
+    let t = h.project.add_track("Swung toms").unwrap();
+    let c = h.project.add_clip(t, "Partial loop", 0, 3840).unwrap();
+    let late = h.project.add_note(t, c, 48, 90, 900, 36).unwrap();
+    assert!(h.project.set_clip_looped(t, c, true));
+    assert_eq!(h.project.scale_notes_time(t, c, &[late], 2, 1), 1);
+    {
+        let clip = h.project.clip_mut(t, c).unwrap();
+        clip.looped = true;
+        clip.loop_length_ticks = Some(3840);
+        clip.length_ticks = 5720;
+    }
+    let heard = |h: &TestHost| {
+        h.project
+            .clip(t, c)
+            .unwrap()
+            .effective_note_occurrences()
+            .into_iter()
+            .map(|(_, a, b)| (a, b))
+            .collect::<Vec<_>>()
+    };
+    let before = heard(&h);
+    assert_eq!(before, [(1800, 1872), (5640, 5712)]);
+    rpc(
+        &mut h,
+        "quantize_notes",
+        json!({"track":t,"clip":c,"grid":"1/4"}),
+    );
+    assert_eq!(heard(&h), before);
+}

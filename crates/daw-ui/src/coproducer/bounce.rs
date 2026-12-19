@@ -19,7 +19,11 @@ pub(super) struct PendingBounce {
 }
 
 fn comparison(previous: &Value, current: &Value) -> Option<Value> {
-    if !current["render"].is_object() || current["render"] != previous["render"] {
+    if current["partial"] == true
+        || previous["partial"] == true
+        || !current["render"].is_object()
+        || current["render"] != previous["render"]
+    {
         return None;
     }
     let before = &previous["mix"];
@@ -136,7 +140,27 @@ impl DawApp {
 /// Previous and latest refer to completed renders, never live meter values.
 pub(super) fn draw_report(ui: &mut egui::Ui, report: &Value) {
     let range = report["range"].as_str().unwrap_or("Mix");
-    ui.collapsing(format!("Latest bounce · {range}"), |ui| {
+    let label = if report["partial"] == true {
+        format!("Incomplete bounce · {range}")
+    } else {
+        format!("Latest bounce · {range}")
+    };
+    ui.collapsing(label, |ui| {
+        if let Some(omissions) = report["omissions"].as_array() {
+            for omission in omissions {
+                if let Some(clips) = omission["clips"].as_array() {
+                    for clip in clips {
+                        ui.label(format!(
+                            "Omitted: {} ({})",
+                            clip["name"].as_str().unwrap_or("Clip"),
+                            omission["path"].as_str().unwrap_or("unknown file")
+                        ));
+                    }
+                } else if let Some(reason) = omission["reason"].as_str() {
+                    ui.label(format!("Omitted: {reason}"));
+                }
+            }
+        }
         let comparison = &report["comparison"];
         let paired = comparison.is_object();
         let measurement = |v: &Value| {

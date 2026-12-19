@@ -809,8 +809,12 @@ impl DawApp {
                     });
                 }
             }),
-            Undo => self.perform_undo(time),
-            Redo => self.perform_redo(time),
+            Undo => {
+                self.perform_undo(time);
+            }
+            Redo => {
+                self.perform_redo(time);
+            }
             Mixer => self.bottom_tab = BottomTab::Mixer,
             Arrangement => {
                 if self.bottom_tab == BottomTab::Mixer {

@@ -2327,3 +2327,35 @@ fn insert_chord_menu_follows_the_selected_channel() {
     assert_eq!(notes.len(), 4);
     assert!(notes.iter().all(|note| note.channel == Some(6)));
 }
+
+#[test]
+fn nonloop_final_note_gui_q() {
+    let mut editor = Editor::new();
+    let t = editor.track;
+    let c = editor.clip;
+    assert!(!editor.project.clip(t, c).unwrap().looped);
+    editor.project.add_note(t, c, 46, 110, 740, 120).unwrap();
+    editor.project.add_note(t, c, 42, 110, 3800, 30).unwrap();
+    let heard = |e: &Editor| {
+        e.project
+            .clip(t, c)
+            .unwrap()
+            .effective_note_occurrences()
+            .into_iter()
+            .map(|(n, s, end)| (n.pitch, s, end))
+            .collect::<Vec<_>>()
+    };
+    let before = heard(&editor);
+    editor.frame(vec![]);
+    let (out, _) = editor.frame(vec![egui::Event::Key {
+        key: egui::Key::Q,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    let after = heard(&editor);
+    assert_eq!(before.len(), after.len());
+    assert!(out.sequence_dirty);
+    assert!(after.contains(&(42, 3800, 3830)));
+}

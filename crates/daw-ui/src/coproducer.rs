@@ -13,6 +13,7 @@ use std::sync::mpsc;
 mod audition;
 mod bounce;
 mod samples;
+mod search;
 
 use bounce::PendingBounce;
 use daw_core::{DecodedAudio, MASTER_BUS_ID, Project};
@@ -23,7 +24,7 @@ use daw_mcp::plugins::{ParamDto, inspect_builtin_params};
 use daw_mcp::protocol::{handle_request, tool_call_response};
 use daw_mcp::tools::{
     EditSync, HostRuntimeStatus, LiveHostBackend, PluginParamEdit, PluginScanStatus,
-    ProjectMutation, TrackPeakDto, TransportCommand, search_sample_library,
+    ProjectMutation, TrackPeakDto, TransportCommand,
 };
 use daw_mcp::transport::{LiveHttpServer, LiveRpcEnvelope};
 use eframe::egui;
@@ -50,6 +51,7 @@ pub(crate) struct CoProducerState {
     server: Option<LiveHttpServer>,
     generation: u64,
     samples: Option<PendingSamples>,
+    search: Option<search::PendingSearch>,
     bounce: Option<PendingBounce>,
     latest_bounce: Option<(u64, Arc<Value>)>,
     rpc_rx: Option<mpsc::Receiver<LiveRpcEnvelope>>,
@@ -71,6 +73,7 @@ impl CoProducerState {
             server: None,
             generation: 0,
             samples: None,
+            search: None,
             bounce: None,
             latest_bounce: None,
             rpc_rx: None,
@@ -177,6 +180,7 @@ impl DawApp {
         self.coproducer.server = None;
         self.coproducer.rpc_rx = None;
         self.coproducer.samples = None;
+        self.coproducer.search = None;
     }
 
     pub(crate) fn poll_coproducer(&mut self, ctx: &egui::Context, ui_time: f64) {
@@ -187,6 +191,7 @@ impl DawApp {
             return;
         }
 
+        self.poll_sample_search();
         // Keep requests ordered while the sampler works. A single request per
         // frame bounds dispatch and lets the DAW service input and recording.
         if let Some(pending) = self.coproducer.samples.take() {
@@ -226,6 +231,10 @@ impl DawApp {
         let tool = (env.request.method == "tools/call")
             .then(|| env.request.params["name"].as_str())
             .flatten();
+        if tool == Some("search_samples") {
+            self.start_sample_search(env, ctx);
+            return;
+        }
         if let Some(name @ ("load_drum_rack_pad" | "batch")) = tool {
             if !env.is_pending() {
                 return;
@@ -798,20 +807,18 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
 
     fn undo(&mut self) -> Result<Value, String> {
         self.app.coproducer_mutation_guard()?;
-        if !self.app.edits.can_undo() {
+        if !self.app.perform_undo(self.ui_time) {
             return Err("nothing to undo".to_owned());
         }
-        self.app.perform_undo(self.ui_time);
         self.app.coproducer.record_activity("Co-Producer: undo");
         Ok(json!({ "undone": true }))
     }
 
     fn redo(&mut self) -> Result<Value, String> {
         self.app.coproducer_mutation_guard()?;
-        if !self.app.edits.can_redo() {
+        if !self.app.perform_redo(self.ui_time) {
             return Err("nothing to redo".to_owned());
         }
-        self.app.perform_redo(self.ui_time);
         self.app.coproducer.record_activity("Co-Producer: redo");
         Ok(json!({ "redone": true }))
     }
@@ -833,13 +840,8 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
         Err("Desktop bounces require the supervised render worker".into())
     }
 
-    fn search_samples(&self, args: &Map<String, Value>) -> Result<Value, String> {
-        search_sample_library(
-            &self.app.samples.folders,
-            &self.app.samples.files,
-            &self.app.samples.favorites,
-            args,
-        )
+    fn search_samples(&self, _: &Map<String, Value>) -> Result<Value, String> {
+        Err("Desktop sample searches require the background worker".into())
     }
 }
 
@@ -1131,6 +1133,36 @@ mod tests {
     }
 
     #[test]
+    fn custom_sample_search_yields_to_ui_and_discards_old_document_result() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..512 {
+            std::fs::write(dir.path().join(format!("notes-{n}.txt")), []).unwrap();
+        }
+        write_wav(&dir.path().join("Snare.wav"), 48000, &[0.; 128]);
+        let mut app = DawApp::new();
+        app.coproducer.enabled = true;
+        app.coproducer.read_only = true;
+        app.ensure_coproducer_at(&ctx, || None);
+        let args = json!({"folder":dir.path()});
+        let client = submit(&app, "search_samples", args.clone());
+        pump_until(&mut app, &ctx, |a| a.coproducer.search.is_some());
+        // The old caller is still pending, but ordinary native work can run now.
+        app.doc.generation += 1;
+        app.ensure_coproducer_at(&ctx, || None);
+        assert!(app.coproducer.search.is_none());
+        assert_eq!(client.join().unwrap().0, 503);
+        let client = submit(&app, "search_samples", args);
+        let reply = finish(&mut app, &ctx, client);
+        assert_eq!(reply["isError"], false, "{reply}");
+        let data: Value =
+            serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(data["count"], 1);
+        assert_eq!(data["visited_entries"], 513);
+        assert_eq!(data["complete"], true);
+    }
+
+    #[test]
     fn locked_restart_rejects_bounce_before_launch_and_keeps_overview_available() {
         let mut app = DawApp::new();
         assert!(!app.coproducer.enabled);
@@ -1259,3 +1291,6 @@ mod tests {
 
 #[cfg(test)]
 mod automation_tests;
+
+#[cfg(test)]
+mod history_rpc_tests;
