@@ -21,6 +21,7 @@ use crate::{DawApp, SelectedClip, app_settings};
 
 mod finalize;
 mod live_input;
+mod mcp_status;
 mod poll;
 mod retro;
 mod session;

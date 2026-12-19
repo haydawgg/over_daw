@@ -1397,7 +1397,7 @@ fn clean_project_action_is_guarded_by_a_parked_take() {
     ));
 }
 
-fn midi_recording_session(track_id: u64) -> RecordSession {
+pub(crate) fn midi_recording_session(track_id: u64) -> RecordSession {
     RecordSession {
         track_id,
         extra_audio: Vec::new(),
