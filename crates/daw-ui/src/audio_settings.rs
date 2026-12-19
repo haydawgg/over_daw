@@ -1479,13 +1479,15 @@ mod tests {
             gain
         };
         let frame = |app: &mut DawApp, events| {
-            ctx.run_ui(
+            let mut output = ctx.run_ui(
                 egui::RawInput {
                     events,
                     ..Default::default()
                 },
                 |ui| app.midi_mapping_editor(ui),
-            )
+            );
+            output.textures_delta.clear();
+            output
         };
         let label = |output: egui::FullOutput, prefix: &str| {
             output
