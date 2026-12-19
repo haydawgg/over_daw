@@ -235,7 +235,7 @@ impl DawApp {
             self.start_sample_search(env, ctx);
             return;
         }
-        if let Some(name @ ("load_drum_rack_pad" | "batch")) = tool {
+        if let Some(name @ ("load_drum_rack_pad" | "place_audio_sample" | "batch")) = tool {
             if !env.is_pending() {
                 return;
             }
@@ -830,7 +830,11 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
         self.app.doc.path.as_deref()
     }
 
-    fn decode_sample_file(&mut self, path: &Path) -> Result<Arc<DecodedAudio>, String> {
+    fn decode_sample_file(
+        &mut self,
+        path: &Path,
+        _max_frames: usize,
+    ) -> Result<Arc<DecodedAudio>, String> {
         self.app.coproducer_mutation_guard()?;
         self.app
             .audio_cache
@@ -875,6 +879,7 @@ fn slot_cfg(
 
 #[cfg(test)]
 mod tests {
+    mod timeline_audio;
     use super::*;
     use daw_mcp::tools::call_tool_with_discovery;
 

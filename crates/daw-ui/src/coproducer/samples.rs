@@ -1,7 +1,7 @@
-//! Resolve pad media off the UI thread, before the single undoable mutation.
+//! Resolve sample media off the UI thread, before the single undoable mutation.
 //! A batch has one worker and one shared decoded-frame budget.
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 type Samples = Vec<(PathBuf, Arc<DecodedAudio>)>;
@@ -11,44 +11,61 @@ pub(super) struct PendingSamples {
     pub result: mpsc::Receiver<Result<Samples, String>>,
 }
 
-fn sample_paths(name: &str, args: &Value) -> BTreeSet<PathBuf> {
-    let mut paths = BTreeSet::new();
-    let mut collect = |name: &str, args: &Value| {
-        if name == "load_drum_rack_pad"
-            && args.get("clear").and_then(Value::as_bool) != Some(true)
-            && let Some(path) = args.get("sample_path").and_then(Value::as_str)
-            && !path.trim().is_empty()
-        {
-            paths.insert(PathBuf::from(path.trim()));
-        }
+fn sample_paths(
+    name: &str,
+    args: &Value,
+    memory: &daw_mcp::tools::SessionMemory,
+) -> Result<BTreeMap<PathBuf, usize>, String> {
+    let mut paths = BTreeMap::<PathBuf, usize>::new();
+    let mut collect = |name: &str, args: &Value| -> Result<(), String> {
+        let (path, limit) = match name {
+            "place_audio_sample" => (
+                memory
+                    .timeline_sample_path(args.as_object().ok_or("Expected sample arguments")?)?,
+                daw_plugins::MAX_RACK_TOTAL_FRAMES,
+            ),
+            "load_drum_rack_pad" if args.get("clear").and_then(Value::as_bool) != Some(true) => {
+                let Some(p) = args
+                    .get("sample_path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Ok(());
+                };
+                (p, daw_plugins::MAX_PAD_FRAMES)
+            }
+            _ => return Ok(()),
+        };
+        paths
+            .entry(PathBuf::from(path))
+            .and_modify(|n| *n = (*n).min(limit))
+            .or_insert(limit);
+        Ok(())
     };
     if name == "batch" {
         if let Some(actions) = args.get("actions").and_then(Value::as_array) {
             for action in actions {
                 if let Some(tool) = action.get("tool").and_then(Value::as_str) {
-                    collect(tool, &action["args"]);
+                    collect(tool, &action["args"])?;
                 }
             }
         }
     } else {
-        collect(name, args);
+        collect(name, args)?;
     }
-    paths
+    Ok(paths)
 }
 
-fn decode(paths: BTreeSet<PathBuf>) -> Result<Samples, String> {
-    let mut remaining = daw_plugins::MAX_RACK_TOTAL_FRAMES;
+fn decode(paths: BTreeMap<PathBuf, usize>, mut remaining: usize) -> Result<Samples, String> {
     let mut samples = Vec::new();
-    for path in paths {
+    for (path, limit) in paths {
         if !path.is_file() {
             return Err(format!("Sample is not a regular file: {}", path.display()));
         }
-        let audio = daw_engine::audio_file::decode_audio_file_limited(
-            &path,
-            remaining.min(daw_plugins::MAX_PAD_FRAMES),
-        )
-        .map_err(|err| format!("Could not decode {}: {err}", path.display()))?;
-        remaining -= audio.left_slice().len();
+        let audio = daw_engine::audio_file::decode_audio_file_limited(&path, remaining.min(limit))
+            .map_err(|err| format!("Could not decode {}: {err}", path.display()))?;
+        remaining -= audio.frame_count();
         samples.push((path, audio));
     }
     Ok(samples)
@@ -81,23 +98,40 @@ impl DawApp {
         if name == "batch" && args.get("preview_id").is_some() {
             return Ok(None);
         }
-        let mut paths = sample_paths(name, args);
-        paths.retain(|p| self.audio_cache.get_cached(p).is_none());
-        if paths.is_empty() {
-            return Ok(None);
-        }
+        let paths = sample_paths(name, args, &self.coproducer.memory)?;
         if paths.len() > daw_plugins::PAD_COUNT {
             return Err(format!(
-                "Load at most {} new samples per request",
+                "Load at most {} distinct samples per request",
                 daw_plugins::PAD_COUNT
             ));
+        }
+        // Cached inputs are subject to the same per-file and per-request
+        // bounds as a fresh decode, even when a batch mixes pads and clips.
+        let mut budget = daw_plugins::MAX_RACK_TOTAL_FRAMES;
+        let mut uncached = BTreeMap::new();
+        for (path, cap) in paths {
+            if let Some(audio) = self.audio_cache.get_cached(&path) {
+                let n = audio.frame_count();
+                if n > cap.min(budget) {
+                    return Err("Combined or per-file sample frame budget exceeded".into());
+                }
+                budget -= n;
+            } else {
+                uncached.insert(path, cap);
+            }
+        }
+        if uncached.is_empty() {
+            return Ok(None);
+        }
+        if budget == 0 {
+            return Err("Combined sample frame budget exceeded".into());
         }
         let (tx, rx) = mpsc::channel();
         let wake = ctx.clone();
         std::thread::Builder::new()
             .name("overdaw-mcp-samples".into())
             .spawn(move || {
-                let _ = tx.send(decode(paths));
+                let _ = tx.send(decode(uncached, budget));
                 wake.request_repaint();
             })
             .map_err(|err| format!("Could not start sample worker: {err}"))?;

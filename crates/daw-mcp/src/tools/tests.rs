@@ -1707,3 +1707,5 @@ fn linked_audio_move_previews_and_moves_both_mics_or_changes_neither() {
 }
 
 mod musical_integrity;
+
+mod timeline_audio;

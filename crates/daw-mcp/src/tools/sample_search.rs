@@ -205,7 +205,13 @@ fn search(
         .into_iter()
         .take(limit)
         .map(|(fav, _, p)| {
+            // A path selected from a relative folder must still identify the
+            // same file after a project is reopened. Preserve display of
+            // legacy non-UTF-8 names, but don't use that lossy string to
+            // authorize a different file with the same display name.
+            let p = std::path::absolute(&p).unwrap_or(p);
             json!({
+                "timeline_eligible": p.is_absolute() && p.to_str().is_some(),
                 "path": p.display().to_string(),
                 "name": p.file_name().and_then(|n| n.to_str()).unwrap_or(""),
                 "folder": p.parent().map(|d| d.display().to_string()).unwrap_or_default(),

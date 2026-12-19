@@ -391,6 +391,14 @@ pub(crate) fn changes(before: &Project, after: &Project) -> Vec<PreviewChange> {
         ) {
             let clip: &AudioClip = y.or(x).unwrap();
             let mut details = Vec::new();
+            if x.is_none() {
+                details.push(format!("Source: {}", clip.file_path));
+                details.push(format!(
+                    "Track {id} · ticks {}–{}",
+                    clip.start_tick,
+                    clip.end_tick()
+                ));
+            }
             if let (Some(l), Some(r)) = (x, y) {
                 delta(&mut details, "Start (ticks)", l.start_tick, r.start_tick);
                 delta(

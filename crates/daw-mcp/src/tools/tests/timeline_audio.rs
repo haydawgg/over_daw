@@ -1,0 +1,258 @@
+use super::*;
+
+fn call(h: &mut TestHost, name: &str, args: Value) -> Result<Value, String> {
+    let request = serde_json::from_value(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
+    let reply = crate::protocol::handle_request(h, request)
+        .unwrap()
+        .result
+        .unwrap();
+    let body = reply["content"][0]["text"].as_str().unwrap();
+    if reply["isError"] == true {
+        Err(body.into())
+    } else {
+        Ok(serde_json::from_str(body).unwrap())
+    }
+}
+
+#[test]
+fn timeline_sample_search_preview_apply_undo_reopen_and_render_across_tempo() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Voice 440.wav");
+    let tone: Vec<_> = (0..48000)
+        .map(|f| 0.4 * (f as f32 * std::f32::consts::TAU * 440.0 / 48000.0).sin())
+        .collect();
+    write_test_stereo_wav(&path, 48000, &tone, &tone);
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    h.project.transport.bpm = 120.;
+    h.project.tempo_points = vec![daw_core::TempoPoint {
+        tick: 960,
+        bpm: 60.,
+    }];
+    let track = h.project.add_track("Vocal").unwrap();
+    let other = h.project.add_track("Also Vocal").unwrap();
+    let baseline = h.project.to_json_pretty().unwrap();
+    let search = call(
+        &mut h,
+        "search_samples",
+        json!({"folder":dir.path(),"query":"Voice 440"}),
+    )
+    .unwrap();
+    let actions = json!([{"tool":"place_audio_sample","args":{"sample_path":search["samples"][0]["path"],"track_id":track,"start_tick":480}}]);
+    let dry = call(&mut h, "batch", json!({"dry_run":true,"actions":actions})).unwrap();
+    let receipt = &dry["results"][0]["result"];
+    assert_eq!(receipt["source_frames"], 48000);
+    assert_eq!(receipt["start_tick"], 480);
+    assert_eq!(receipt["end_tick"], 1680);
+    assert_eq!(receipt["source_window_secs"], 1.0);
+    assert!(dry["changes"].to_string().contains("Voice 440.wav"));
+    assert_eq!(h.project.to_json_pretty().unwrap(), baseline);
+    assert_eq!(h.edits.history().undo_len(), 0);
+
+    call(
+        &mut h,
+        "apply_preview",
+        json!({"preview_id":dry["preview_id"]}),
+    )
+    .unwrap();
+    assert_eq!(h.edits.history().undo_len(), 1);
+    let cid = receipt["clip_id"].as_u64().unwrap();
+    let detail = call(
+        &mut h,
+        "get_audio_clip_detail",
+        json!({"track_id":track,"clip_id":cid}),
+    )
+    .unwrap();
+    assert_eq!(detail["source_offset_secs"], 0.);
+    assert_eq!(detail["length_ticks"], 1200);
+    assert_eq!(detail["name"], "Voice 440");
+    assert_eq!(detail["start_secs"], 0.25);
+    assert_eq!(detail["end_secs"], 1.25);
+    assert!(
+        call(
+            &mut h,
+            "get_audio_clip_detail",
+            json!({"track_id":other,"clip_id":cid})
+        )
+        .is_err()
+    );
+    let with_clip = h.project.to_json_pretty().unwrap();
+    call(&mut h, "undo", json!({})).unwrap();
+    assert!(h.project.audio_clip(track, cid).is_none());
+    call(&mut h, "redo", json!({})).unwrap();
+    assert_eq!(h.project.to_json_pretty().unwrap(), with_clip);
+    let session = dir.path().join("Voice session.overdaw");
+    h.project.save_to_file(&session).unwrap();
+    h.project = Project::load_from_file(&session).unwrap();
+    let out = dir.path().join("reopened.wav");
+    call(&mut h,"bounce_and_analyze",json!({"output_path":out,"format":"float32","sample_rate":48000,"range":"song","tail_secs":0,"analyze_tracks":false})).unwrap();
+    let rendered = daw_engine::decode_audio_file(&out).unwrap();
+    let pcm = rendered.left_slice();
+    assert!(pcm[..11999].iter().all(|a| a.abs() < 1e-5));
+    assert!(pcm[12000..60000].iter().any(|a| a.abs() > 0.05));
+    assert!(pcm[59000..59995].iter().any(|a| a.abs() > 0.05));
+    // Count positive zero crossings over a central 0.5 s: the file made
+    // it through the actual engine, not merely into the .overdaw JSON.
+    let cycles = pcm[14400..38400]
+        .windows(2)
+        .filter(|p| p[0] <= 0. && p[1] > 0.)
+        .count();
+    assert!((219..=221).contains(&cycles), "{cycles} cycles");
+    assert_eq!(
+        pcm.len(),
+        60000,
+        "export ends exactly at the linked source end"
+    );
+}
+
+#[test]
+fn bad_sample_target_position_or_late_batch_member_cannot_change_song() {
+    let d = tempfile::tempdir().unwrap();
+    let good = d.path().join("Loop.wav");
+    let bad = d.path().join("Broken.wav");
+    write_test_stereo_wav(&good, 48000, &[0.1; 96], &[0.1; 96]);
+    std::fs::write(&bad, b"not audio").unwrap();
+    let mut h = TestHost::default();
+    let track = h.project.tracks[0].id;
+    let bus = h.project.add_group_track("Group").unwrap();
+    let before = h.project.to_json_pretty().unwrap();
+    let args = json!({"track_id":track,"start_tick":0,"sample_path":good});
+    assert!(
+        call(&mut h, "place_audio_sample", args.clone())
+            .unwrap_err()
+            .contains("search_samples")
+    );
+    call(&mut h, "search_samples", json!({"folder":d.path()})).unwrap();
+    for (k, v) in [
+        ("sample_path", json!(bad)),
+        ("sample_path", json!("Loop.wav")),
+        ("track_id", json!(bus)),
+        ("track_id", json!("Vocal")),
+        ("track_id", json!(u64::MAX)),
+        ("start_tick", json!(-1)),
+        ("start_tick", json!(u64::MAX)),
+    ] {
+        let mut invalid = args.clone();
+        invalid[k] = v;
+        assert!(call(&mut h,"batch",json!({"dry_run":true,"actions":[{"tool":"place_audio_sample","args":args},{"tool":"place_audio_sample","args":invalid}]})).is_err());
+        assert_eq!(h.project.to_json_pretty().unwrap(), before);
+        assert_eq!(h.edits.history().undo_len(), 0);
+    }
+    let dry = call(
+        &mut h,
+        "batch",
+        json!({"dry_run":true,"actions":[{"tool":"place_audio_sample","args":args}]}),
+    )
+    .unwrap();
+    call(&mut h, "create_track", json!({"name":"Human edit"})).unwrap();
+    assert!(
+        call(
+            &mut h,
+            "apply_preview",
+            json!({"preview_id":dry["preview_id"]})
+        )
+        .is_err()
+    );
+    assert!(h.project.track(track).unwrap().audio_clips.is_empty());
+}
+
+#[test]
+fn search_capability_is_bounded_exact_and_not_persisted() {
+    let mut memory = SessionMemory::default();
+    let root = tempfile::tempdir().unwrap();
+    let path = |n| root.path().join(format!("sample-{n}.wav"));
+    let token = |n| json!({"sample_path":path(n)});
+    for n in 0..520 {
+        memory.remember_sample_search(
+            &json!({"samples":[{"timeline_eligible":true,"path":path(n)}]}),
+        );
+    }
+    assert!(
+        memory
+            .timeline_sample_path(token(0).as_object().unwrap())
+            .is_err()
+    );
+    assert!(
+        memory
+            .timeline_sample_path(token(519).as_object().unwrap())
+            .is_ok()
+    );
+    let relative = json!({"sample_path":"sample-519.wav"});
+    assert!(
+        memory
+            .timeline_sample_path(relative.as_object().unwrap())
+            .is_err()
+    );
+    assert!(
+        SessionMemory::default()
+            .timeline_sample_path(token(519).as_object().unwrap())
+            .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_filename_is_displayable_but_not_a_placement_capability() {
+    use std::os::unix::ffi::OsStringExt;
+    let root = tempfile::tempdir().unwrap();
+    let p = root
+        .path()
+        .join(std::ffi::OsString::from_vec(b"Tape-\xff.wav".to_vec()));
+    let mut host = TestHost::default();
+    let tid = host.project.tracks[0].id;
+    // APFS rejects a non-UTF-8 filename at creation time. An imported
+    // index entry still exercises the lossless-path gate on every Unix.
+    let hits = search_sample_library(&[], std::slice::from_ref(&p), &[], &Map::new()).unwrap();
+    host.memory().remember_sample_search(&hits);
+    #[cfg(target_os = "linux")]
+    {
+        write_test_stereo_wav(&p, 48000, &[0.1; 24], &[0.1; 24]);
+        let scanned = call(&mut host, "search_samples", json!({"folder":root.path()})).unwrap();
+        assert_eq!(scanned["samples"], hits["samples"]);
+    }
+    let row = &hits["samples"][0];
+    assert_eq!(row["timeline_eligible"], false);
+    assert!(
+        call(
+            &mut host,
+            "place_audio_sample",
+            json!({"start_tick":0,"track_id":tid,"sample_path":row["path"]})
+        )
+        .unwrap_err()
+        .contains("search_samples")
+    );
+}
+
+#[test]
+fn one_preview_can_create_a_track_and_place_its_sample_twice() {
+    let root = tempfile::tempdir().unwrap();
+    let p = root.path().join("Shaker.wav");
+    write_test_stereo_wav(&p, 48000, &[0.1; 64], &[0.1; 64]);
+    let mut host = TestHost::default();
+    call(&mut host, "search_samples", json!({"folder":root.path()})).unwrap();
+    let before = host.project.tracks.len();
+    let actions = json!([{"tool":"create_track","args":{"name":"Shakers"}},{"tool":"place_audio_sample","args":{"track_id":{"from_action":"1/track_id"},"sample_path":p,"start_tick":0}},{"tool":"place_audio_sample","args":{"track_id":{"from_action":"1/track_id"},"sample_path":p,"start_tick":960}}]);
+    let dry = call(
+        &mut host,
+        "batch",
+        json!({"actions":actions,"dry_run":true}),
+    )
+    .unwrap();
+    assert_eq!(host.project.tracks.len(), before);
+    let tid = dry["results"][0]["result"]["track_id"].as_u64().unwrap();
+    call(
+        &mut host,
+        "apply_preview",
+        json!({"preview_id":dry["preview_id"]}),
+    )
+    .unwrap();
+    let clips = &host.project.track(tid).unwrap().audio_clips;
+    assert_eq!(
+        (clips.len(), clips[0].start_tick, clips[1].start_tick),
+        (2, 0, 960)
+    );
+    assert_ne!(clips[0].id, clips[1].id);
+    assert_eq!(host.edits.history().undo_len(), 1);
+    call(&mut host, "undo", json!({})).unwrap();
+    assert!(host.project.track(tid).is_none());
+}

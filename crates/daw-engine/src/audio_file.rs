@@ -63,7 +63,7 @@ pub fn decode_audio_file(path: &Path) -> Result<Arc<DecodedAudio>, AudioDecodeEr
 }
 
 /// Enforce a caller's decoded frame budget even for streams with a missing or
-/// inaccurate frame count. Used for short sampler inputs, not timeline clips.
+/// inaccurate frame count. Used for bounded sample imports; ordinary desktop timeline imports may be longer.
 pub fn decode_audio_file_limited(
     path: &Path,
     max_frames: usize,

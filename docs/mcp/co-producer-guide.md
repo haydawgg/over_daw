@@ -55,3 +55,15 @@ Only use `allow_missing_media: true` for a knowingly incomplete preview. Read
 mix verdict. Existing files are never overwritten. Sample searches also
 distinguish complete results from partial folder scans via `complete`,
 `visited_entries`, `truncated` and `unreadable`.
+
+**Place a found sample on the timeline.** Call `search_samples`, then use
+`place_audio_sample` with an exact returned `sample_path` (`timeline_eligible`),
+a numeric `track_id` from the project, and an absolute `start_tick` (zero
+means the start of the song). There is no implicit track creation or selection.
+Use `batch(dry_run: true)` to inspect the source, track and occupied ticks;
+apply its `preview_id` and inspect the resulting `track_id`/`clip_id` with
+`get_audio_clip_detail`. Undo removes the placement, not the source file.
+Like a desktop import, the project **links** to media; a preview pins the
+edit, not the external file's contents. Keep the source available after saving.
+The [creation parity map](creation-parity.md) distinguishes supported musical
+operations from workflows that still require the desktop.

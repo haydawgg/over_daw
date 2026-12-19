@@ -28,6 +28,9 @@ impl DawApp {
         }
         match pending.result.try_recv() {
             Ok((env, reply)) if env.try_start() => {
+                if let Ok(ref value) = reply {
+                    self.coproducer.memory.remember_sample_search(value);
+                }
                 let _ = env.reply_tx.send(Some(tool_call_response(
                     env.request.id.unwrap_or(Value::Null),
                     reply,

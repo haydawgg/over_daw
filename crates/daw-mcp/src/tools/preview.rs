@@ -193,6 +193,7 @@ pub fn accept_preview(host: &mut impl LiveHostBackend, id: &str) -> Result<Value
 
 #[derive(Default)]
 pub struct SessionMemory {
+    pub(super) sample_paths: std::collections::VecDeque<String>,
     pub(super) context: std::collections::VecDeque<(String, Project)>,
     others: Vec<BatchPreview>,
     history: std::collections::VecDeque<(String, String, &'static str)>,
