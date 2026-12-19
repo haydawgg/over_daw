@@ -860,6 +860,25 @@ fn extend_tools(tools: &mut Vec<Value>) {
         json!({"track":target,"clip_id":id,"source_track":target,"source_clip":id,"source_pitch":{},"strength":{"type":"number","minimum":0,"maximum":1},"window_ticks":{"type":"integer","default":120,"maximum":3840},"note_ids":{"type":"array","items":id,"minItems":1}}),
     );
     add(
+        "get_recording_status",
+        "Read live capture phase, intended or actual target tracks, parked take count and punch/overdub settings. Never arms or opens an input. Hardware readiness is not checked.",
+        &[],
+        json!({"offset":id,"limit":{"type":"integer","minimum":1,"maximum":64,"default":16}}),
+    );
+    let clip_kind = json!({"type":"string","enum":["audio","midi"]});
+    add(
+        "list_clip_takes",
+        "Read one clip’s recorded passes by stable IDs from get_session_overview. Take numbers start at 1. No recording, playback, or file access.",
+        &["track_id", "clip_id", "kind"],
+        json!({"track_id":id,"clip_id":id,"kind":clip_kind,"offset":id,"limit":{"type":"integer","minimum":1,"maximum":64,"default":16}}),
+    );
+    add(
+        "choose_clip_take",
+        "Propose an existing MIDI or audio pass on the whole clip, or only the half-open absolute tick range [start_tick,end_tick). Linked audio microphones stay together. Returns a preview; review or audition it, then apply_preview after approval. Never starts recording.",
+        &["track_id", "clip_id", "kind", "take"],
+        json!({"track_id":id,"clip_id":id,"kind":clip_kind,"take":{"type":"integer","minimum":1},"start_tick":id,"end_tick":id}),
+    );
+    add(
         "mix_snapshot",
         "Capture (overwrite) or recall one of the two project mixer snapshots. Stage recall with batch dry_run for comparison.",
         &["operation", "slot"],
@@ -889,6 +908,17 @@ fn extend_tools(tools: &mut Vec<Value>) {
         &["preview_id", "action"],
         json!({"preview_id":string,"action":{"type":"string","enum":["prepare","status","original","proposed","stop"]},"start":position,"bars":{"type":"integer","minimum":1,"maximum":8},"matched":{"type":"boolean","default":true}}),
     );
+    for t in tools.iter_mut().filter(|t| {
+        matches!(
+            t["name"].as_str(),
+            Some("list_clip_takes" | "get_recording_status" | "choose_clip_take")
+        )
+    }) {
+        t["inputSchema"]["additionalProperties"] = json!(false);
+        if t["name"] != "choose_clip_take" {
+            t["annotations"] = json!({"readOnlyHint":true});
+        }
+    }
     let names = tools
         .iter()
         .filter(|t| crate::tools::supports_batch_action(t["name"].as_str().unwrap()))

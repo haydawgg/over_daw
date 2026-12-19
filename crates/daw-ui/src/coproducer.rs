@@ -449,6 +449,9 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
     fn session_access(&self) -> Value {
         json!({"read_only":self.app.coproducer.read_only,"recording":self.app.recording.session.is_some(),"finalizing":self.app.recording.is_finalizing(),"follow_ai":self.app.coproducer.follow_ai})
     }
+    fn recording_status(&self, offset: usize, limit: usize) -> Result<Value, String> {
+        Ok(self.app.mcp_recording_status(offset, limit))
+    }
     fn edit_blocker(&self) -> Option<String> {
         self.app.coproducer_mutation_guard().err()
     }
@@ -1294,3 +1297,5 @@ mod automation_tests;
 
 #[cfg(test)]
 mod history_rpc_tests;
+#[cfg(test)]
+mod recorded_take_tests;
