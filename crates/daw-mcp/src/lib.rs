@@ -67,10 +67,14 @@ pub fn generate_session_token() -> std::io::Result<String> {
 
 const MAX_DISCOVERY_BYTES: u64 = 64 * 1024;
 
-/// Publishes the live server's port and bearer token atomically with
-/// owner-only permissions on Unix.
-pub fn write_discovery_file(path: &Path, info: &DiscoveryInfo) -> std::io::Result<()> {
-    use std::io::Write;
+/// All discovery mutations (start, heal, and stop) use the same OS lock across
+/// windows/processes. Lock a stable sibling, not the JSON file: publication
+/// replaces that inode. Leave the empty lock file in place; the OS releases the
+/// lock when the handle closes, including when a window crashes.
+fn with_discovery_write_lock<T>(
+    path: &Path,
+    action: impl FnOnce(&Path) -> std::io::Result<T>,
+) -> std::io::Result<T> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -85,6 +89,28 @@ pub fn write_discovery_file(path: &Path, info: &DiscoveryInfo) -> std::io::Resul
     }
     #[cfg(not(unix))]
     std::fs::create_dir_all(parent)?;
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options.open(lock_path)?;
+    lock.lock()?;
+    action(parent)
+}
+
+/// Publishes the live server's port and bearer token atomically with
+/// owner-only permissions on Unix.
+pub fn write_discovery_file(path: &Path, info: &DiscoveryInfo) -> std::io::Result<()> {
+    with_discovery_write_lock(path, |parent| publish_locked(path, parent, info))
+}
+
+fn publish_locked(path: &Path, parent: &Path, info: &DiscoveryInfo) -> std::io::Result<()> {
+    use std::io::Write;
     let json = serde_json::to_string_pretty(info)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
@@ -108,24 +134,53 @@ pub fn read_discovery_file(path: &Path) -> std::io::Result<DiscoveryInfo> {
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
+// A missing or malformed publication can be healed; a transient I/O error
+// is not evidence that another running window gave up its publication.
+fn discovery_snapshot(path: &Path) -> std::io::Result<Option<DiscoveryInfo>> {
+    match read_discovery_file(path) {
+        Ok(info) => Ok(Some(info)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+// A potentially slow liveness probe runs outside the lock. Only replace the
+// exact publication it inspected (or a still-missing/invalid publication).
+fn heal_discovery_if_unchanged(
+    path: &Path,
+    observed: Option<&DiscoveryInfo>,
+    own: &DiscoveryInfo,
+) -> std::io::Result<()> {
+    with_discovery_write_lock(path, |parent| {
+        if discovery_snapshot(path)?.as_ref() == observed {
+            publish_locked(path, parent, own)?;
+        }
+        Ok(())
+    })
+}
+
 /// Removes the discovery file only if it still belongs to `expected_pid` and `expected_token`.
 pub fn remove_discovery_file_if_matches(
     path: &Path,
     expected_pid: u32,
     expected_token: &str,
 ) -> std::io::Result<()> {
-    let Ok(existing) = read_discovery_file(path) else {
-        return Ok(());
-    };
-    if existing.pid == expected_pid && existing.token == expected_token {
-        match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err),
+    with_discovery_write_lock(path, |_| {
+        if let Some(existing) = discovery_snapshot(path)?
+            && existing.pid == expected_pid
+            && existing.token == expected_token
+        {
+            std::fs::remove_file(path)?;
         }
-    } else {
         Ok(())
-    }
+    })
 }
 
 #[cfg(test)]

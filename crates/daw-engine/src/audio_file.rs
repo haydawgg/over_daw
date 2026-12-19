@@ -269,6 +269,14 @@ mod residency {
     /// Touches every page of every live mapping once and forgets dropped
     /// ones. Returns how many mappings are still alive.
     pub(super) fn warm_once() -> usize {
+        // Production has exactly one sweeping thread. Tests also invoke
+        // sweeps directly; join any in-flight background sweep before taking
+        // another snapshot, so the caller can observe its temporary Arcs drop.
+        #[cfg(test)]
+        let _sweep = {
+            static SWEEP: Mutex<()> = Mutex::new(());
+            SWEEP.lock().unwrap_or_else(PoisonError::into_inner)
+        };
         // Take strong handles under the lock and touch outside it, so a
         // decode finishing elsewhere never waits for a warm pass.
         let live: Vec<Arc<MappedFileChannels>> = {
@@ -285,15 +293,28 @@ mod residency {
         live.len()
     }
 
-    /// Whether a live, registered mapping starts at `left_ptr`.
+    // Capture allocation identity while the caller still owns the mapping.
+    // A virtual address captured before drop can later belong to another test.
     #[cfg(test)]
-    pub(super) fn tracks(left_ptr: usize) -> bool {
+    pub(super) fn registered_mapping(left: &[f32]) -> Option<Weak<MappedFileChannels>> {
         registry()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .filter_map(Weak::upgrade)
-            .any(|channels| channels.left().as_ptr() as usize == left_ptr)
+            .find(|weak| {
+                weak.upgrade()
+                    .is_some_and(|channels| std::ptr::eq(channels.left(), left))
+            })
+            .cloned()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_registration(mapping: &Weak<MappedFileChannels>) -> bool {
+        registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|weak| Weak::ptr_eq(weak, mapping))
     }
 
     fn touch(samples: &[f32]) {
@@ -1997,15 +2018,21 @@ mod tests {
             (got - expected).abs() < 0.01,
             "surviving handle corrupted after the other dropped: got {got}, expected ~{expected}"
         );
-        let mapped_left = again.left_slice().as_ptr() as usize;
+        let mapped = residency::registered_mapping(again.left_slice())
+            .expect("this live decode must be registered with the warmer");
         drop(again);
         let _ = std::fs::remove_file(&path);
-        // The warmer forgets dropped decodes (other tests may hold their
-        // own mapped decodes, so only check that this one is gone).
+        // After a complete sweep, this exact mapping must have no live
+        // owners and even its weak registration must have been pruned.
         residency::warm_once();
-        assert!(
-            !residency::tracks(mapped_left),
+        assert_eq!(
+            mapped.strong_count(),
+            0,
             "a dropped decode is no longer kept resident"
+        );
+        assert!(
+            !residency::has_registration(&mapped),
+            "the expired registration must be removed"
         );
 
         // Small files stay heap-owned.

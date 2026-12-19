@@ -14,8 +14,9 @@ use serde_json::{Value, json};
 
 use crate::protocol::{JsonRpcRequest, JsonRpcResponse, handle_stateless};
 use crate::{
-    DiscoveryInfo, default_discovery_path, generate_session_token, read_discovery_file,
-    remove_discovery_file_if_matches, write_discovery_file,
+    DiscoveryInfo, default_discovery_path, discovery_snapshot, generate_session_token,
+    heal_discovery_if_unchanged, read_discovery_file, remove_discovery_file_if_matches,
+    write_discovery_file,
 };
 
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
@@ -24,6 +25,11 @@ const MAX_HTTP_WORKERS: usize = 16;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const DISPATCH_TIMEOUT: Duration = Duration::from_secs(75);
 const DISCOVERY_GUARD_INTERVAL: Duration = Duration::from_millis(500);
+// Windows may wait for loopback SYN retries before surfacing a refusal.
+// Probe outside the write lock; a slow probe never holds up another publisher.
+#[cfg(windows)]
+const DISCOVERY_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(not(windows))]
 const DISCOVERY_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Live MCP request forwarded from the HTTP worker to the UI main loop.
@@ -198,18 +204,30 @@ fn discovery_guard_loop(path: PathBuf, own: DiscoveryInfo, stop: Arc<AtomicBool>
 }
 
 fn heal_discovery_file(path: &Path, own: &DiscoveryInfo) {
-    if let Ok(existing) = read_discovery_file(path) {
-        if existing == *own {
-            return;
+    let _ = heal_discovery_with_probe(path, own, |port| {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        TcpStream::connect_timeout(&addr, DISCOVERY_PROBE_TIMEOUT).map(drop)
+    });
+}
+
+fn heal_discovery_with_probe(
+    path: &Path,
+    own: &DiscoveryInfo,
+    probe: impl FnOnce(u16) -> io::Result<()>,
+) -> io::Result<()> {
+    let observed = discovery_snapshot(path)?;
+    if let Some(existing) = &observed {
+        if existing == own {
+            return Ok(());
         }
-        // A live window owns the file now; the stdio bridge deliberately
-        // refuses edits across that switch until the client reconnects.
-        let addr = SocketAddr::from(([127, 0, 0, 1], existing.port));
-        if TcpStream::connect_timeout(&addr, DISCOVERY_PROBE_TIMEOUT).is_ok() {
-            return;
+        // A timeout or other ambiguous probe failure isn't proof that a live
+        // window is gone. Try again next interval instead of switching clients.
+        match probe(existing.port) {
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {}
+            _ => return Ok(()),
         }
     }
-    let _ = write_discovery_file(path, own);
+    heal_discovery_if_unchanged(path, observed.as_ref(), own)
 }
 
 struct WorkerGuard(Arc<AtomicUsize>);
@@ -966,6 +984,53 @@ mod tests {
     }
 
     #[test]
+    fn guard_cannot_overwrite_a_window_published_during_its_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live-mcp.json");
+        let (tx, _rx) = mpsc::channel();
+        let older = LiveHttpServer::start(None, None, tx, Arc::new(|| {})).unwrap();
+        let own = DiscoveryInfo {
+            pid: std::process::id(),
+            port: older.port(),
+            token: older.token().to_owned(),
+            started_epoch_secs: 0,
+        };
+        let stale = DiscoveryInfo {
+            port: dead_loopback_port(),
+            token: "previous".to_owned(),
+            ..own.clone()
+        };
+        write_discovery_file(&path, &stale).unwrap();
+        let mut newer = None;
+        heal_discovery_with_probe(&path, &own, |port| {
+            assert_eq!(port, stale.port);
+            let (tx, _rx) = mpsc::channel();
+            newer = Some(LiveHttpServer::start(
+                None,
+                Some(path.clone()),
+                tx,
+                Arc::new(|| {}),
+            )?);
+            Err(io::ErrorKind::ConnectionRefused.into())
+        })
+        .unwrap();
+        let newer = newer.unwrap();
+        let published = read_discovery_file(&path).unwrap();
+        assert_eq!(
+            (published.port, published.token.as_str()),
+            (newer.port(), newer.token())
+        );
+        assert_eq!(StdioTarget::Unbound.resolve(&path).unwrap(), published);
+
+        // A guard that previously saw a missing file, a timeout probing a
+        // live window, and a late shutdown must also leave that window intact.
+        heal_discovery_if_unchanged(&path, None, &own).unwrap();
+        heal_discovery_with_probe(&path, &own, |_| Err(io::ErrorKind::TimedOut.into())).unwrap();
+        remove_discovery_file_if_matches(&path, own.pid, &own.token).unwrap();
+        assert_eq!(read_discovery_file(&path).unwrap(), published);
+    }
+
+    #[test]
     fn discovery_guard_reclaims_file_from_a_dead_publisher() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("live-mcp.json");
@@ -982,7 +1047,7 @@ mod tests {
             },
         )
         .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + DISCOVERY_PROBE_TIMEOUT + Duration::from_secs(3);
         loop {
             if let Ok(info) = read_discovery_file(&path)
                 && info.port == live.port()
@@ -1014,7 +1079,7 @@ mod tests {
             "an older window must not steal a live window's publication"
         );
         drop(second);
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + DISCOVERY_PROBE_TIMEOUT + Duration::from_secs(3);
         loop {
             if let Ok(info) = read_discovery_file(&path)
                 && info.port == first.port()
