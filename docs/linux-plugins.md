@@ -230,7 +230,8 @@ bridge keeps using them through `plughost`.
   Offline exports and health probes honor the saved isolation setting:
   external isolated CLAP runs only in the helper, with no shadow or added
   transport latency; opting out still uses the local host. LV2 and VST3
-  always use the helper.
+  always use the helper. Install the DAW and its `overdaw-plugin-host`
+  from the same build: an old helper did not report CLAP sidechains.
 
 ## Build dependencies
 

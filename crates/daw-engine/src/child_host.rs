@@ -48,9 +48,10 @@ use crate::clap_host::{ClapAudioNode, ClapPluginRole, LoadedClapPlugin};
 use crate::plugin_isolation::{HostProcessor, IsolatedClient, IsolationEvent};
 
 /// Wire-format version exchanged in the INIT handshake. Bump it whenever
-/// the parent/child byte layout changes so a stale `overdaw-plugin-host`
-/// binary is rejected at startup instead of silently misparsing events.
-const CHILD_PROTOCOL_VERSION: u32 = 7;
+/// layouts or required descriptor meanings change. V8 requires a CLAP
+/// helper to report its actual sidechain, not V7's unconditional zero:
+/// mixing these versions could silently remove a compressor's key.
+const CHILD_PROTOCOL_VERSION: u32 = 8;
 
 const MSG_INIT: u8 = 1;
 const MSG_BLOCK: u8 = 6; // Includes two sidechain planes, even for a silent key.
@@ -1666,7 +1667,7 @@ fn run_protocol(main: MainLink) -> i32 {
                         Some(version) => {
                             return Err(format!(
                                 "plug-in host protocol mismatch: parent speaks \
-                                 {CHILD_PROTOCOL_VERSION}, helper speaks {version}; \
+                                 {version}, helper speaks {CHILD_PROTOCOL_VERSION}; \
                                  rebuild overdaw-plugin-host"
                             ));
                         }
