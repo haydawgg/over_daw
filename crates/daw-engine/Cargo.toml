@@ -48,6 +48,13 @@ name = "vst3_test_gain"
 crate-type = ["cdylib"]
 path = "tests/fixtures/vst3/gain.rs"
 
+# Exercises the real Linux export host using the normal bundled DSP as an
+# external CLAP. The fixture reports only initialization PIDs, never audio data.
+[[example]]
+name = "clap_test_entry"
+crate-type = ["cdylib"]
+path = "tests/fixtures/clap/entry.rs"
+
 [target.'cfg(any(all(target_os = "windows", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
 plughost = "=0.4.2"
 plughost-helper = "=0.4.2"

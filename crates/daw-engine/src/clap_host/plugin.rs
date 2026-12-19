@@ -2,6 +2,24 @@
 
 use super::*;
 
+/// Resolve a configured external CLAP once; both the local and helper paths
+/// use the same bundle checks before initializing it.
+fn checked_clap_bundle(path: &Path) -> Result<PathBuf, ClapHostError> {
+    let path = lexically_normalized(path)
+        .filter(|path| path.exists())
+        .ok_or_else(|| ClapHostError::EntryLoad(format!("{} not found", path.display())))?;
+    let trusted = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("clap"))
+        && is_inside_search_paths(&path, &default_clap_search_paths());
+    if !trusted {
+        return Err(ClapHostError::InvalidInput(
+            "Install the plugin in a configured CLAP directory before loading this project".into(),
+        ));
+    }
+    Ok(path)
+}
+
 impl LoadedClapPlugin {
     /// Use the same format and isolation policy on tracks, buses and the master.
     /// Only an offline worker may use the synchronous endpoint.
@@ -39,6 +57,23 @@ impl LoadedClapPlugin {
                 max_frames,
                 state,
                 live_buffer.is_some(),
+            );
+        }
+        // Live Linux CLAP still uses a local shadow for its parameter list.
+        // An export or probe has no such UI and must process synchronously
+        // in the helper, never by opening a local shadow or falling back.
+        #[cfg(target_os = "linux")]
+        if cfg.isolated && live_buffer.is_none() && !is_builtin_bundle(path) {
+            let bundle = checked_clap_bundle(path)?;
+            return child_node::spawn_child_node(
+                &bundle.to_string_lossy(),
+                &cfg.plugin_id,
+                &cfg.plugin_name,
+                role,
+                sample_rate,
+                max_frames,
+                state,
+                false,
             );
         }
         #[cfg(plugin_bridge)]
@@ -127,20 +162,8 @@ impl LoadedClapPlugin {
                 initial_state,
             );
         }
-        // SAFETY: Loading external `.clap` bundles invokes OS dynamic library entrypoints per CLAP spec.
-        let path = lexically_normalized(path)
-            .filter(|path| path.exists())
-            .ok_or_else(|| ClapHostError::EntryLoad(format!("{} not found", path.display())))?;
-        let trusted = path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("clap"))
-            && is_inside_search_paths(&path, &default_clap_search_paths());
-        if !trusted {
-            return Err(ClapHostError::InvalidInput(
-                "Install the plugin in a configured CLAP directory before loading this project"
-                    .into(),
-            ));
-        }
+        let path = checked_clap_bundle(path)?;
+        // SAFETY: the checked external bundle is loaded through the CLAP entrypoint.
         let entry = unsafe { PluginEntry::load(&path) }
             .map_err(|err| ClapHostError::EntryLoad(err.to_string()))?;
 
@@ -299,7 +322,7 @@ impl LoadedClapPlugin {
     pub fn save_state(&mut self) -> Result<Vec<u8>, ClapHostError> {
         let local = match &mut self.instance {
             MainInstance::Local(local) => local,
-            MainInstance::Child(child) => return child.save(),
+            MainInstance::Child(child) => return child.save(&self.plugin_id),
             #[cfg(plugin_bridge)]
             MainInstance::Remote(remote) => return remote.save(),
         };

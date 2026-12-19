@@ -251,9 +251,9 @@ impl ClapAudioNode {
         Ok(())
     }
 
-    /// `(audio input channels, audio output channels, takes notes)` as the
+    /// `(audio input channels, audio output channels, takes notes, sidechain channels)` as the
     /// child host reports them in its INIT descriptor.
-    pub(crate) fn child_io(&self) -> (u8, u8, bool) {
+    pub(crate) fn child_io(&self) -> (u8, u8, bool, u8) {
         let channels = |map: PortMap, bufs: &[Vec<Vec<f32>>]| match map.main {
             None => 0,
             Some(_) if map.right.is_some() => 2,
@@ -263,6 +263,9 @@ impl ClapAudioNode {
             channels(self.in_map, &self.in_bufs),
             channels(self.out_map, &self.out_bufs),
             self.supports_clap_notes || self.supports_midi_notes,
+            self.in_map
+                .sidechain
+                .map_or(0, |port| self.in_bufs[port].len().min(2) as u8),
         )
     }
 

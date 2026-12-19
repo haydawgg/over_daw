@@ -1430,13 +1430,12 @@ pub(crate) fn clap_descriptor(
     loaded: &mut LoadedClapPlugin,
     node: &ClapAudioNode,
 ) -> ChildDescriptor {
-    let (audio_inputs, audio_outputs, midi_input) = node.child_io();
+    let (audio_inputs, audio_outputs, midi_input, sidechain_inputs) = node.child_io();
     ChildDescriptor {
         audio_inputs,
         audio_outputs,
         midi_input,
-        // A CLAP child's parent keeps its own instance and ports.
-        sidechain_inputs: 0,
+        sidechain_inputs,
         params: loaded
             .list_params()
             .into_iter()

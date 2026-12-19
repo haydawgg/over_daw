@@ -225,8 +225,12 @@ bridge keeps using them through `plughost`.
 - A change to the total latency of the longest signal path during an offline
   export stops the export with a latency
   error, as for CLAP, rather than rendering misaligned audio.
-- An isolated CLAP plug-in still loads an inactive copy in the DAW process
-  for its parameter list (the "shadow" instance). LV2 and VST3 do not.
+- During **live** Linux playback, an isolated CLAP plug-in still has an
+  inactive copy in the DAW for its parameter list (the "shadow" instance).
+  Offline exports and health probes honor the saved isolation setting:
+  external isolated CLAP runs only in the helper, with no shadow or added
+  transport latency; opting out still uses the local host. LV2 and VST3
+  always use the helper.
 
 ## Build dependencies
 

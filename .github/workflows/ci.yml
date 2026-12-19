@@ -54,6 +54,9 @@ jobs:
       # when it is missing, so build it explicitly before the suite.
       - name: Build the out-of-process plug-in host (CLAP, LV2 on Linux)
         run: cargo build -p daw-engine --bin overdaw-plugin-host
+      - name: Build the native CLAP fixture for the export-host test
+        if: runner.os == 'Linux'
+        run: cargo build -p daw-engine --example clap_test_entry
       # Avoid competing with parallel renders during the two wall-clock checks.
       - name: Run workspace tests
         run: cargo test --workspace -- --skip chase_index_cost_is_bounded_by_one_checkpoint_span --skip path_latency_computation_is_cheap_at_the_track_limit
