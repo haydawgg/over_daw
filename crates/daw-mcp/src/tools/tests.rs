@@ -822,6 +822,71 @@ fn installed(count: usize) -> Vec<DiscoveredClapPlugin> {
 }
 
 #[test]
+fn first_context_is_bounded_and_never_starts_a_scan_or_edits() {
+    let mut host = TestHost {
+        scan: PluginScanStatus::NotRun,
+        discovered: installed(150),
+        ..Default::default()
+    };
+    let synth = ClapPluginConfig {
+        plugin_name: "Keys".into(),
+        bundle_path: "/private/synth".into(),
+        plugin_id: "file:///private/plug".into(),
+        state_blob: std::sync::Arc::from(*b"secret-state"),
+        ..Default::default()
+    };
+    let fx = ClapPluginConfig {
+        plugin_name: "Tape".into(),
+        bypassed: true,
+        ..Default::default()
+    };
+    host.project.tracks[0].clap_instrument = Some(synth);
+    host.project.tracks[0].clap_effects = vec![fx.clone(); 10];
+    host.project.master_effects = vec![ClapPluginConfig {
+        plugin_name: "/private/master".into(),
+        ..fx
+    }];
+    let before = host.project.clone();
+    let undo = host.edits.undo_len();
+    for (scan, expected) in [
+        (PluginScanStatus::NotRun, "not_run"),
+        (PluginScanStatus::Running, "running"),
+        (PluginScanStatus::Done, "done"),
+    ] {
+        host.scan = scan;
+        let ctx = call_tool(&mut host, "get_overdaw_context", &json!({})).unwrap();
+        assert_eq!(ctx["app"]["version"], crate::SERVER_VERSION);
+        assert_eq!(ctx["installed_catalog"]["scan"], expected);
+        assert_eq!(ctx["song_plugin_slots"]["count"], 12);
+        let slots = ctx["song_plugin_slots"]["items"].as_array().unwrap();
+        assert_eq!(slots.len(), 8);
+        assert_eq!(ctx["song_plugin_slots"]["truncated"], true);
+        assert_eq!(slots[0]["role"], "master_effect");
+        assert!(slots[0]["name"].is_null());
+        assert!(slots[0]["track_id"].is_null());
+        assert_eq!(slots[1]["name"], "Keys");
+        assert_eq!(slots[2]["bypassed"], true);
+        assert_eq!(slots[2]["effect_index"], 0);
+        assert_eq!(host.scans_started, 0);
+        let text = ctx.to_string();
+        for omitted in [
+            "/private",
+            "secret-state",
+            "state_blob",
+            "bundle_path",
+            "Plug 0",
+        ] {
+            assert!(!text.contains(omitted));
+        }
+        assert!(text.len() < 4096);
+    }
+    assert!(call_tool(&mut host, "get_overdaw_context", &json!({"rescan":true})).is_err());
+    assert!(host.memory.context.is_empty());
+    assert_eq!(host.project, before);
+    assert_eq!(host.edits.undo_len(), undo);
+}
+
+#[test]
 fn list_plugins_starts_one_scan_pages_and_filters_by_format() {
     let mut host = TestHost {
         discovered: installed(150),
