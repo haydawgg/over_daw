@@ -1301,6 +1301,8 @@ mod tests {
 mod automation_tests;
 
 #[cfg(test)]
+mod expression_placement_tests;
+#[cfg(test)]
 mod history_rpc_tests;
 #[cfg(test)]
 mod recorded_take_tests;

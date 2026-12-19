@@ -724,8 +724,9 @@ impl PianoRollView {
                     | ControllerLane::Slide
                     | ControllerLane::KeyPressure
             );
-            for pair in points.windows(2) {
-                let (a, b) = (pair[0], pair[1]);
+            // Interleaved controller messages are independent streams. Drawing
+            // one ramp from channel 2's bend into channel 7's bend is misleading.
+            for (a, b) in controller_segments(points.iter().copied()) {
                 let (ax, bx, ay) = (x_of(a.tick), x_of(b.tick), y_of(a.value));
                 if bx < lane_rect.left() - 8.0 || ax > lane_rect.right() + 8.0 {
                     continue;
@@ -741,6 +742,35 @@ impl PianoRollView {
                         [egui::pos2(ax, ay), egui::pos2(bx.max(ax), ay)],
                         egui::Stroke::new(1.5, accent.gamma_multiply(0.55)),
                     );
+                }
+            }
+            if let Some(pos) = lane_resp.hover_pos() {
+                let hits = points
+                    .iter()
+                    .copied()
+                    .filter(|p| egui::pos2(x_of(p.tick), y_of(p.value)).distance_sq(pos) <= 49.0)
+                    .take(5)
+                    .collect::<Vec<_>>();
+                if !hits.is_empty() {
+                    lane_resp.clone().on_hover_ui(|ui| {
+                        for p in hits.iter().take(4) {
+                            let ch = p.channel.map_or_else(
+                                || "track channel".to_string(),
+                                |n| format!("channel {}", n + 1),
+                            );
+                            ui.label(format!(
+                                "{} · {} · {} · tick {} · #{}",
+                                lane.short(),
+                                ch,
+                                p.value,
+                                p.tick,
+                                p.id
+                            ));
+                        }
+                        if hits.len() > 4 {
+                            ui.weak("More points at this position");
+                        }
+                    });
                 }
             }
             let baseline = if lane == ControllerLane::PitchBend {
@@ -809,4 +839,49 @@ pub(super) fn velocity_ramp(
             (note.id, (norm * 126.0).round() as u8 + 1)
         })
         .collect()
+}
+
+/// Connect a drawn curve only within the same persisted channel (None follows the track).
+fn controller_segments<'a>(
+    points: impl IntoIterator<Item = &'a daw_core::MidiControlPoint>,
+) -> impl Iterator<
+    Item = (
+        &'a daw_core::MidiControlPoint,
+        &'a daw_core::MidiControlPoint,
+    ),
+> {
+    let mut previous = [None; 17];
+    points.into_iter().filter_map(move |p| {
+        let key = p.channel.map_or(16, |n| usize::from(n.min(15)));
+        previous[key].replace(p).map(|last| (last, p))
+    })
+}
+
+#[cfg(test)]
+mod expression_lane_tests {
+    use super::*;
+    #[test]
+    fn expression_segments_can_never_cross_channels_in_the_piano_roll() {
+        let points = [Some(0), Some(6), None, Some(6), Some(0), None].map(|channel| {
+            daw_core::MidiControlPoint {
+                id: 0,
+                tick: 0,
+                kind: MidiControlKind::PitchBend,
+                value: 0,
+                channel,
+            }
+        });
+        let pts = points
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut p)| {
+                p.id = i as u64;
+                p
+            })
+            .collect::<Vec<_>>();
+        let segments = controller_segments(&pts)
+            .map(|(a, b)| (a.id, b.id))
+            .collect::<Vec<_>>();
+        assert_eq!(segments, [(1, 3), (0, 4), (2, 5)]);
+    }
 }

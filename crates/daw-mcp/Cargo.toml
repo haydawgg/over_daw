@@ -14,3 +14,6 @@ getrandom = "0.4"
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+
+[dev-dependencies]
+midly.workspace = true
