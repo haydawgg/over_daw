@@ -634,8 +634,8 @@ struct FrameEdits {
 
 impl eframe::App for DawApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        let io_busy = self.files.export.rendering() || self.save_in_progress();
         if let Some(sequence) = self.capture.as_mut().and_then(|c| c.sequence.as_mut()) {
-            let io_busy = self.files.export.rendering() || self.files.saving.is_some();
             sequence.input(ctx, input, io_busy, self.transport.playhead_tick);
         }
     }
