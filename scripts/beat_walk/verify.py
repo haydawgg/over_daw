@@ -153,7 +153,21 @@ def verify(out):
         level = rms(drums[int(start*sec*RATE):int((start+BAR)*sec*RATE)])
         check(level > .002, f"edited drum channel audible at bar {1+start//BAR} ({level:.4f} RMS)")
     phrase_signal(lead, notes, "isolated lead")
-    phrase_signal(mix, notes, "reopened master WAV")
+    # At bar 6 the four-bar copy is still playing. A kick can bury the
+    # fundamental in the master even when the lead stem is healthy. Measure
+    # drum-to-master gain immediately *before* the new phrase, then null that
+    # exact, time-aligned stem. A master containing only drums has no residual
+    # pitched lead and fails. The rendered master itself stays untouched.
+    start, stop = (int(t*sec*RATE) for t in (5*BAR-720, 5*BAR-120))
+    x, y = mix[start:stop], drums[start:stop]
+    power = sum(n*n for n in y)
+    check(len(x) == len(y) == stop-start and power > .01, "drum-only master reference present")
+    gain = sum(a*b for a, b in zip(x, y)) / power
+    residual = [a-gain*b for a, b in zip(x, y)]
+    check(.05 < gain < 2 and rms(residual) < .15*rms(x),
+          f"isolated drum stem matches the master before the lead (gain {gain:.3f})")
+    master_lead = [a-gain*b for a, b in zip(mix, drums)]
+    phrase_signal(master_lead, notes, "master after subtracting matched drum backing")
     heard_live((out/"playback.s16le").read_bytes())
 
 

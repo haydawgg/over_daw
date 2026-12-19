@@ -74,7 +74,7 @@ click("Switch to Lead Synth"); idle()
 click("Arm and monitor this instrument"); idle()
 frames.append({"target": "RECORDING TO Lead Synth"})
 click("● Record into timeline"); idle(7)
-key("Slash")  # The four-bar starter loop is on. The new take goes after the copy.
+key("Slash")  # The four-bar starter loop is on. Record over the second drum phrase.
 seek_six()
 click("Computer Keys"); idle()
 key("R")
@@ -88,12 +88,13 @@ advance(600)
 frames.append({"key": "L", "pressed": False})
 advance(100)
 key("Home")  # Stop; record/save use the app, not a fabricated take or file.
-# The fuzzy query also matches "Save as Track Template". Click the precise
-# project action, not the currently highlighted search result.
+# The query also matches "Save as Track Template". Assert the selected
+# project action, then press Enter as a musician would.
 key("K", cmd=True)
 frames.append({"text": "save as"})
 idle()
-click("Save As…", pick=str(out / "walk.overdaw.json")); wait_io()
+frames.append({"target": "Run Save As…"})  # the selected command, not a similarly named row
+key("Enter", pick=str(out / "walk.overdaw.json")); wait_io()
 key("Q", cmd=True)  # native quit after Stop and save
 write("record")
 
