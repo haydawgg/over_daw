@@ -1,6 +1,11 @@
 // Real desktop HTTP dispatch; synthetic stored takes, no microphone or MIDI hardware.
 use super::*;
-fn rpc(app: &mut DawApp, ctx: &egui::Context, tool: &str, args: Value) -> Result<Value, String> {
+pub(super) fn rpc(
+    app: &mut DawApp,
+    ctx: &egui::Context,
+    tool: &str,
+    args: Value,
+) -> Result<Value, String> {
     let req = super::tests::submit(app, tool, args);
     let res = super::tests::finish(app, ctx, req);
     let text = res["content"][0]["text"].as_str().unwrap();

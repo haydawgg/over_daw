@@ -24,43 +24,14 @@ impl SelectedClip {
         target: u64,
         tick: u64,
     ) -> bool {
-        if source == target {
-            return match self {
-                Self::Midi(id) => project.move_clip(source, id, tick),
-                Self::Audio(id) => project.move_audio_clip(source, id, tick),
-            };
-        }
-        // Return tracks take no clips (they play their sends).
-        let Some(destination) = project
-            .tracks
-            .iter()
-            .position(|track| track.id == target && track.accepts_clips())
-        else {
-            return false;
+        use daw_core::model::{ClipPlacement, TimelineClip};
+        let clip = match self {
+            Self::Midi(id) => TimelineClip::Midi(id),
+            Self::Audio(id) => TimelineClip::Audio(id),
         };
-        let tempo = project.tempo_map();
-        let Some(origin) = project.track_mut(source).filter(|t| t.accepts_clips()) else {
-            return false;
-        };
-        match self {
-            Self::Midi(id) => {
-                let Some(index) = origin.clips.iter().position(|clip| clip.id == id) else {
-                    return false;
-                };
-                let mut clip = origin.clips.remove(index);
-                clip.start_tick = tick;
-                project.tracks[destination].clips.push(clip);
-            }
-            Self::Audio(id) => {
-                let Some(index) = origin.audio_clips.iter().position(|clip| clip.id == id) else {
-                    return false;
-                };
-                let mut clip = origin.audio_clips.remove(index);
-                clip.retime(&tempo, &tempo, tick);
-                project.tracks[destination].audio_clips.push(clip);
-            }
-        }
-        true
+        project
+            .place_timeline_clip(source, clip, target, tick, ClipPlacement::Move)
+            .is_some()
     }
 
     pub(crate) fn split(self, project: &mut Project, track: u64, tick: u64) -> Option<Self> {

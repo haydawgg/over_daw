@@ -75,6 +75,6 @@ pub(super) fn read(host: &impl LiveHostBackend) -> Value {
         "installed_catalog":{"scan":host.plugin_scan_status().label(),"lookup":"list_plugins"},
         "guide_uri": crate::protocol::GUIDE_URI,
         "next":{"near_selection":"get_musical_context","all_tracks_and_routing":"get_session_overview","plugin_parameters":"list_plugin_params",
-            "edit_workflow":"Preview with batch dry_run:true; apply_preview only after approval."}
+            "midi_expression":"list_midi_expression","arrangement_placement":"get_clip_edit_scope","edit_workflow":"Preview with batch dry_run:true; apply_preview only after approval."}
     })
 }

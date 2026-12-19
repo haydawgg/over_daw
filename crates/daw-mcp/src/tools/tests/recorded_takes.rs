@@ -2,7 +2,7 @@
 use super::*;
 use daw_core::{AudioTake, MidiNote, MidiTake};
 
-fn call(h: &mut TestHost, name: &str, args: Value) -> Result<Value, String> {
+pub(super) fn call(h: &mut TestHost, name: &str, args: Value) -> Result<Value, String> {
     let req=serde_json::from_value(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
     let reply = crate::protocol::handle_request(h, req)
         .unwrap()

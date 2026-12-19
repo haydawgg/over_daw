@@ -67,3 +67,32 @@ Like a desktop import, the project **links** to media; a preview pins the
 edit, not the external file's contents. Keep the source available after saving.
 The [creation parity map](creation-parity.md) distinguishes supported musical
 operations from workflows that still require the desktop.
+
+**Shape a MIDI phrase.** Call `list_midi_expression` with exact numeric
+`track_id` and `clip_id`; use `next_offset` for another page. The active take
+owns these points. Ticks are local to its audible source (end excluded).
+For example, propose sustain down/up on channel 2 with `edit_midi_expression`:
+
+```json
+{"track_id":12,"clip_id":30,"edits":[
+  {"op":"add","lane":{"cc":64},"channel":2,"tick":0,"value":127},
+  {"op":"add","lane":{"cc":64},"channel":2,"tick":720,"value":0}
+]}
+```
+
+CC values, pressure and programs use 0–127; `"pitch_bend"` uses −8192…8191
+(center 0). Use `"channel_pressure"` or `{"poly_pressure":60}` for pressure.
+Channels are 1–16, or `"track"` to inherit routing. To correct a point, supply
+`{"op":"update","point_id":51,"tick":480,"value":0}`; to remove just that point,
+use `{"op":"remove","point_id":51}`. There is no implicit lane replacement.
+Changing a loop source that actually repeats requires `edit_all_repeats:true`.
+The preview includes before/after IDs and values. Review, optionally audition,
+then `apply_preview` with the accepted ID. Undo restores the entire request.
+
+**Move/copy with an explicit destination.** Read `get_clip_edit_scope` for every
+source member. Propose `place_arrangement_clips` with `kind`, `operation`,
+absolute `start_tick`, `automation:"leave_on_tracks"`, and a `members` array
+of `{track_id,clip_id,to_track_id}`. The preview maps every original to its
+destination; instrument, inserts and automation remain on their tracks. Approve
+only after checking the destination mix. These two edit tools always stage,
+including when used together in a dry-run batch for one review and Undo.

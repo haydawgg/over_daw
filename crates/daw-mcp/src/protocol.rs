@@ -890,6 +890,39 @@ fn extend_tools(tools: &mut Vec<Value>) {
         &["track_id", "clip_id", "kind", "take"],
         json!({"track_id":id,"clip_id":id,"kind":clip_kind,"take":{"type":"integer","minimum":1},"start_tick":id,"end_tick":id}),
     );
+    let page = json!({"type":"integer","minimum":1,"maximum":128,"default":32});
+    add(
+        "list_midi_expression",
+        "Page active-take MIDI controller points by exact track_id and clip_id. Ticks are source-local. Channels 1–16 or track; read the loop scope before editing.",
+        &["track_id", "clip_id"],
+        json!({"track_id":id,"clip_id":id,"offset":id,"limit":page}),
+    );
+    let lane = json!({"oneOf":[{"enum":["pitch_bend","channel_pressure","program_change"]},{"type":"object","required":["cc"],"additionalProperties":false,"properties":{"cc":{"type":"integer","minimum":0,"maximum":119}}},{"type":"object","required":["poly_pressure"],"additionalProperties":false,"properties":{"poly_pressure":{"type":"integer","minimum":0,"maximum":127}}}]});
+    let channel = json!({"oneOf":[{"const":"track"},{"type":"integer","minimum":1,"maximum":16}]});
+    let value = json!({"type":"integer","minimum":-8192,"maximum":8191,"description":"Signed pitch bend -8192..8191; all other lanes 0..127."});
+    let operations = json!({"oneOf":[
+        {"type":"object","additionalProperties":false,"required":["op","tick","lane","channel","value"],"properties":{"op":{"const":"add"},"tick":id,"lane":lane,"channel":channel,"value":value}},
+        {"type":"object","additionalProperties":false,"required":["op","point_id"],"anyOf":[{"required":["tick"]},{"required":["value"]}],"properties":{"op":{"const":"update"},"point_id":id,"tick":id,"value":value}},
+        {"type":"object","additionalProperties":false,"required":["op","point_id"],"properties":{"op":{"const":"remove"},"point_id":id}}
+    ]});
+    add(
+        "edit_midi_expression",
+        "Propose exact MIDI expression changes. CC64=sustain, CC1=mod wheel, CC11=expression. Update/remove address displayed point IDs. No lane replacement. Looped sources require edit_all_repeats:true. Audition/review then apply_preview after approval.",
+        &["track_id", "clip_id", "edits"],
+        json!({"track_id":id,"clip_id":id,"edit_all_repeats":boolean,"edits":{"type":"array","minItems":1,"maxItems":64,"items":operations}}),
+    );
+    add(
+        "get_clip_edit_scope",
+        "Read the exact source IDs and aligned audio microphone group for a proposed arrangement move/copy. MIDI clips are independent.",
+        &["kind", "track_id", "clip_id"],
+        json!({"kind":clip_kind,"track_id":id,"clip_id":id}),
+    );
+    add(
+        "place_arrangement_clips",
+        "Propose moving or copying one MIDI/audio clip or every microphone in a linked audio take; supply all source/destination pairs. Use empty destination spans, one complete group to another or the original rows. Mix, plug-ins and automation stay on the tracks. Review the mapping, then apply_preview after approval.",
+        &["kind", "operation", "members", "start_tick", "automation"],
+        json!({"kind":clip_kind,"operation":{"enum":["move","copy"]},"start_tick":id,"automation":{"const":"leave_on_tracks"},"members":{"type":"array","minItems":1,"maxItems":daw_core::MAX_TRACKS,"items":{"type":"object","additionalProperties":false,"required":["track_id","clip_id","to_track_id"],"properties":{"track_id":id,"clip_id":id,"to_track_id":id}}}}),
+    );
     add(
         "mix_snapshot",
         "Capture (overwrite) or recall one of the two project mixer snapshots. Stage recall with batch dry_run for comparison.",
@@ -923,11 +956,19 @@ fn extend_tools(tools: &mut Vec<Value>) {
     for t in tools.iter_mut().filter(|t| {
         matches!(
             t["name"].as_str(),
-            Some("list_clip_takes" | "get_recording_status" | "choose_clip_take")
+            Some(
+                "list_clip_takes"
+                    | "get_recording_status"
+                    | "choose_clip_take"
+                    | "list_midi_expression"
+                    | "edit_midi_expression"
+                    | "get_clip_edit_scope"
+                    | "place_arrangement_clips"
+            )
         )
     }) {
         t["inputSchema"]["additionalProperties"] = json!(false);
-        if t["name"] != "choose_clip_take" {
+        if !crate::tools::supports_batch_action(t["name"].as_str().unwrap()) {
             t["annotations"] = json!({"readOnlyHint":true});
         }
     }

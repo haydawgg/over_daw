@@ -3,6 +3,7 @@ use crate::test_support::write_test_stereo_wav;
 use daw_core::{CommitKind, CommitOutcome, EditLog};
 use std::path::PathBuf;
 
+mod expression_placement;
 mod recorded_takes;
 
 pub(crate) struct TestHost {

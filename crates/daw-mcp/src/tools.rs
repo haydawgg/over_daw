@@ -37,7 +37,9 @@ use crate::plugins::{
     update_builtin_state_blob,
 };
 
+mod clip_placement;
 mod context;
+mod expression;
 mod orientation;
 mod preview;
 mod production;
@@ -241,12 +243,14 @@ pub fn call_tool(
         "audition_preview" => Err("Audition requires the desktop audio worker".into()),
         "get_recording_status" => takes::recording_status(host, args_obj),
         "list_clip_takes" => takes::list(host.project(), args_obj),
+        "list_midi_expression" => expression::list(host.project(), args_obj),
+        "get_clip_edit_scope" => clip_placement::scope(host.project(), args_obj),
         // A standalone request stages, never publishes. It uses exactly the same
         // stale-preview / recording / write-access guards as a take in a batch.
-        "choose_clip_take" => handle_batch(
+        "choose_clip_take" | "edit_midi_expression" | "place_arrangement_clips" => handle_batch(
             host,
             json!({"dry_run":true,"keep_previous":true,
-            "label":"Choose recorded take","actions":[{"tool":name,"args":args_obj}]})
+            "label":match name {"choose_clip_take"=>"Choose recorded take","edit_midi_expression"=>"Edit MIDI expression",_=>"Place arrangement clips"},"actions":[{"tool":name,"args":args_obj}]})
             .as_object()
             .unwrap(),
         ),
@@ -424,12 +428,16 @@ fn handle_batch(
             None => Map::new(),
             _ => return Err(batch_error(idx, tool, "", "Expected an arguments object")),
         };
-        if tool == "choose_clip_take" && !dry_run {
+        if matches!(
+            tool,
+            "choose_clip_take" | "edit_midi_expression" | "place_arrangement_clips"
+        ) && !dry_run
+        {
             return Err(batch_error(
                 idx,
                 tool,
                 "",
-                "Take changes require a dry_run and acceptance of its preview_id.",
+                "This change requires a dry_run and acceptance of its preview_id.",
             ));
         }
         if !supports_batch_action(tool) {
@@ -604,6 +612,8 @@ pub(crate) fn supports_batch_action(name: &str) -> bool {
             | "edit_drum_hits"
             | "apply_groove"
             | "choose_clip_take"
+            | "edit_midi_expression"
+            | "place_arrangement_clips"
             | "mix_snapshot"
             | "create_track"
             | "set_track_mix"
@@ -630,7 +640,8 @@ fn sync_for_action(name: &str) -> EditSync {
         }
         "edit_clips" | "edit_drum_hits" | "apply_groove" => EditSync::SEQUENCE,
         "edit_audio_clips" | "place_audio_sample" => EditSync::AUDIO,
-        "choose_clip_take" => EditSync::AUDIO | EditSync::SEQUENCE,
+        "edit_midi_expression" => EditSync::SEQUENCE,
+        "choose_clip_take" | "place_arrangement_clips" => EditSync::AUDIO | EditSync::SEQUENCE,
         "set_track_mix" | "edit_automation" | "mix_snapshot" => {
             EditSync::TRACKS | EditSync::SEQUENCE
         }
@@ -663,6 +674,8 @@ fn apply_project_action(
             production::clips(project, args, name == "edit_audio_clips", focus)
         }
         "edit_automation" => production::automation(project, args, focus),
+        "edit_midi_expression" => expression::edit(project, args, focus),
+        "place_arrangement_clips" => clip_placement::place(project, args, focus),
         "choose_clip_take" => takes::choose(project, args, focus),
         "mix_snapshot" => production::mix(project, args),
         "apply_groove" => production::groove(project, args, focus),

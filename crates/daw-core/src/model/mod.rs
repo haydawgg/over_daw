@@ -20,6 +20,8 @@ mod compile;
 mod instrument;
 mod note_edit;
 mod persistence;
+mod placement;
+pub use placement::{ClipPlacement, TimelineClip};
 mod production;
 pub use production::*;
 mod routing;

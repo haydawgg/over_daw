@@ -217,6 +217,22 @@ fn midi_details(a: Option<&Clip>, b: Option<&Clip>) -> Vec<String> {
             x.control_events.len(),
             y.control_events.len(),
         );
+        if x.control_events != y.control_events {
+            let mut counts = [0; 3];
+            for (_, kind, _, _) in
+                differences(x.control_events.iter(), y.control_events.iter(), |p| p.id)
+            {
+                counts[match kind {
+                    ChangeKind::Add => 0,
+                    ChangeKind::Edit => 1,
+                    ChangeKind::Remove => 2,
+                }] += 1;
+            }
+            out.push(format!(
+                "MIDI expression: {} added, {} edited, {} removed",
+                counts[0], counts[1], counts[2]
+            ));
+        }
         delta(&mut out, "Takes", x.takes.len(), y.takes.len());
         delta(
             &mut out,
