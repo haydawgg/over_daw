@@ -30,6 +30,10 @@ impl Drop for Parts {
 }
 
 impl Parts {
+    pub(super) fn is_rendering(&self) -> bool {
+        self.result.is_none()
+    }
+
     pub fn poll(&mut self) {
         if self.result.is_none() {
             self.result = match self.rx.try_recv() {

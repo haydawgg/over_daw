@@ -817,6 +817,7 @@ impl eframe::App for DawApp {
         let mut edits = FrameEdits::default();
         let total_display_bars = project_total_bars(&self.project);
         self.draw_top_panel(ui, ui_time, compact, total_display_bars, &mut edits);
+        self.draw_coproducer_presence(ui, ui_time);
         self.draw_status_bar(ui, ui_time);
         if !self.on_desk_board() {
             self.show_track_inspector(
