@@ -1,6 +1,7 @@
 //! Offline audio rendering, BS.1770-4 loudness measurement, FFT spectral
 //! balance, and per-track sanity diagnostics for `bounce_and_analyze`.
 
+mod review;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -340,6 +341,14 @@ fn bounce_with_stem_renderer(
         .iter()
         .filter(|t| !t.is_group() && !t.is_return() && !t.is_vca());
     let eligible_count = eligible.clone().count();
+    let musical_review = args
+        .get("musical_review")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut review_stems = Vec::new();
+    let review_frames = tempo
+        .tick_to_sample(end_tick, sample_rate)
+        .saturating_sub(tempo.tick_to_sample(start_tick, sample_rate));
     let mut track_reports = Vec::new();
     let mut stem_failures = Vec::new();
     if analyze_tracks {
@@ -400,6 +409,13 @@ fn bounce_with_stem_renderer(
                     .playback_audio_clips()
                     .iter()
                     .any(|clip| !clip.muted && overlaps(clip.start_tick, clip.length_ticks));
+            if musical_review {
+                review_stems.push(review::Stem::measure(
+                    track.id,
+                    &stem_audio,
+                    usize::try_from(review_frames).unwrap_or(usize::MAX),
+                ));
+            }
             let (peak_amp, rms_amp) = peak_and_rms(&stem_audio);
             let peak = stem_summary.peak_amplitude.max(peak_amp);
             track_reports.push(TrackAnalysisDto {
@@ -451,7 +467,17 @@ fn bounce_with_stem_renderer(
     if let Some(note) = loudness.get("fix").and_then(Value::as_str) {
         diagnostics.push(note.to_owned());
     }
-    let beat_report = crate::tools::beat_report_for_bounce(project);
+    let mut beat_report = crate::tools::beat_report_for_bounce(project);
+    // Legacy MIDI lints have whole-project scope even when audio is loop-only.
+    // Never present an unrendered bar as a problem heard in this comparison.
+    if matches!(range, ExportRange::LoopRegion) {
+        beat_report["scope"] = json!("whole_project_not_loop");
+        if musical_review {
+            beat_report["verdict"] = json!(
+                "Whole-project MIDI observations, not loop-audio findings. Use musical_review for this exact render range."
+            );
+        }
+    }
     if (beat_report["partial"] == true || beat_report["warnings"].as_u64().is_some_and(|n| n > 0))
         && let Some(v) = beat_report["verdict"].as_str()
     {
@@ -526,6 +552,15 @@ fn bounce_with_stem_renderer(
             }
         }
     }
+    let review = musical_review.then(|| {
+        review::report(
+            project,
+            (start_tick, end_tick),
+            &review_stems,
+            eligible_count,
+            !summary.omissions.is_empty(),
+        )
+    });
     // A racing writer can still claim the name after preflight. Never
     // replace it or remove anything at the caller's destination on error.
     check_cancelled()?;
@@ -534,7 +569,7 @@ fn bounce_with_stem_renderer(
         .map_err(|err| format!("failed to publish bounce: {err}"))?;
     daw_core::file_io::sync_parent_dir(Path::new(wav_path));
 
-    Ok(json!({
+    let mut out = json!({
         "wav_path": wav_path,
         "partial": !summary.omissions.is_empty(), "omissions": summary.omissions,
         "range": range.label(),
@@ -566,7 +601,11 @@ fn bounce_with_stem_renderer(
         "tracks": track_reports,
         "stem_failures": stem_failures,
         "diagnostics": diagnostics,"spectral_overlap":overlap,
-    }))
+    });
+    if let Some(review) = review {
+        out["musical_review"] = review;
+    }
+    Ok(out)
 }
 
 /// Integrated loudness a finished beat draft should land in, in LUFS.

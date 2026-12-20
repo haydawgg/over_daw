@@ -40,6 +40,7 @@ use crate::plugins::{
 mod arrangement;
 mod beat_report;
 pub(crate) use beat_report::for_bounce as beat_report_for_bounce;
+pub(crate) use beat_report::review::score_cues;
 mod clip_placement;
 mod context;
 pub mod eval;

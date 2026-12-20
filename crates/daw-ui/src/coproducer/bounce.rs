@@ -181,6 +181,32 @@ impl DawApp {
 }
 
 /// Previous and latest refer to completed renders, never live meter values.
+/// Present a record of the last render, never claim it describes unrendered edits.
+pub(super) fn review_panel(
+    ui: &mut egui::Ui,
+    report: &Value,
+    preview: Option<(&str, bool)>,
+) -> Option<Value> {
+    let review = &report["musical_review"];
+    let cues = review["cues"].as_array()?;
+    let mut listen = None;
+    ui.collapsing(format!("Listening notes · last render ({})",cues.len()),|ui|{
+        ui.weak("Listening questions, not a grade. Stage a revision to A/B it against the original.");
+        if cues.is_empty(){ui.label("No cues in the measured range. That is not a quality verdict.");}
+        for (i,c) in cues.iter().enumerate(){
+            let label=match c["code"].as_str(){Some("kick_bass_pocket")=>"Kick / bass pocket",Some("short_hat_choke")=>"Short hat accent",Some("return_phrase")=>"Returning phrase",Some("mono_translation")=>"Small-speaker balance",Some("possible_low_masking")=>"Low-end overlap",_=>"Listening cue"};
+            ui.push_id(i,|ui|{
+                ui.strong(format!("{:.1}s · {label}",c["song_seconds"][0].as_f64().unwrap_or_default()));
+                ui.label(c["listen_for"].as_str().unwrap_or(""));
+                if let Some((id,locked))=preview && ui.small_button(if locked {"Prepare A/B in locked range"}else{"Prepare A/B here"}).clicked(){
+                    let mut request=if locked {json!({"action":"prepare","matched":true})}else{c["audition"].clone()};
+                    request["preview_id"]=json!(id);listen=Some(request);
+                }
+            });
+        }
+    });
+    listen
+}
 pub(super) fn draw_report(ui: &mut egui::Ui, report: &Value) {
     let range = report["range"].as_str().unwrap_or("Mix");
     let label = if report["partial"] == true {

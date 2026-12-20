@@ -1,6 +1,7 @@
 //! Musical lints over project MIDI, drum patterns and clip layout: the things
 //! a producer flags on a first listen, computed without decoding audio.
 use super::*;
+pub(crate) mod review;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -33,6 +34,8 @@ impl Role {
 }
 
 struct Ev {
+    choke: u8,
+    open_hat: bool,
     rack_drum: Option<&'static str>,
     pitch: u8,
     velocity: u8,
@@ -217,6 +220,8 @@ fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut EventBudget) -> Vec<Part<
     // Mixed racks retain a separate percussion part for unlabeled drum pads.
     let mut mapped = [None; daw_plugins::PAD_COUNT];
     let mut classes = [None; daw_plugins::PAD_COUNT];
+    let mut chokes = [0; daw_plugins::PAD_COUNT];
+    let mut open_hats = [false; daw_plugins::PAD_COUNT];
     let mut muted = [false; daw_plugins::PAD_COUNT];
     if let Some(cfg) = t
         .clap_instrument
@@ -225,7 +230,17 @@ fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut EventBudget) -> Vec<Part<
     {
         let metas = daw_engine::sample_refs::pad_metas(&cfg.state_blob);
         let solo = metas.iter().any(|m| m.solo);
+        let hat_track = t
+            .name
+            .to_ascii_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| matches!(w, "hat" | "hats" | "hihat" | "hihats"));
         for (i, m) in metas.iter().enumerate() {
+            chokes[i] = m.choke_group;
+            let n = m.name.to_ascii_lowercase();
+            open_hats[i] = (n.contains("open") && (n.contains("hat") || hat_track))
+                || ((n.is_empty() || hat_track && !n.contains("closed"))
+                    && i + usize::from(daw_plugins::RACK_BASE_KEY) == 46);
             muted[i] = m.muted || solo && !m.solo;
             if m.name.is_empty() {
                 continue;
@@ -313,6 +328,8 @@ fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut EventBudget) -> Vec<Part<
                 &mut events
             };
             dest.push(Ev {
+                choke: pad.map_or(0, |i| chokes[i]),
+                open_hat: pad.is_some_and(|i| open_hats[i]),
                 rack_drum: pad.and_then(|i| classes[i]),
                 pitch: note.unwrap_or(n.pitch),
                 velocity: n.velocity,
