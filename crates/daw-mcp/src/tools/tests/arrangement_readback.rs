@@ -212,3 +212,71 @@ fn first_plain_return_does_not_hide_a_later_octave_lift_of_the_same_cell() {
     assert_eq!(later[0]["target_tick"], 11520);
     assert_eq!(later[0]["transpose_semitones"], 12);
 }
+
+#[test]
+fn returning_chromatic_hook_is_evidence_not_an_error() {
+    let (mut h, t, a, b) = setup();
+    let c = h.project.add_clip(t, "Hook", 0, 7680).unwrap();
+    for at in [0, 3840] {
+        for i in 0..4 {
+            h.project
+                .add_note(t, c, 60 + i, 88, at + u64::from(i) * 480, 240)
+                .unwrap();
+        }
+    }
+    let x = call_tool(
+        &mut h,
+        "list_sections",
+        &json!({"marker_id":b,"compare_to":a,"intent":"repeat"}),
+    )
+    .unwrap();
+    assert_eq!(x["tracks"][0]["contrast"], "same_attacks_and_pitches");
+    assert_eq!(x["tracks"][0]["target"]["last_gate_end"]["tick"], 5520);
+    assert!(
+        x["listening_cues"][0]["listen_for"]
+            .as_str()
+            .unwrap()
+            .contains("Keep the motif")
+    );
+}
+
+#[test]
+fn sketches_use_local_ticks_and_stage_without_mutation() {
+    let (mut h, t, _, _) = setup();
+    let before = h.project.clone();
+    let tones = call_tool(
+        &mut h,
+        "get_scale_tones",
+        &json!({"key":"Eb","mode":"dorian","low":60,"high":"C5"}),
+    )
+    .unwrap();
+    assert_eq!(tones["chord_tones"], json!(["Eb", "F#", "Bb", "C#"]));
+    for role in ["hook", "bass", "counter_melody"] {
+        let args = json!({"track":t,"role":role,"key":"F#","mode":"minor","density":3,"bars":2,"start":"2.1.1","seed":88,"low":43,"high":65,"pocket":"swing","chromatic":true});
+        let result = call_tool(&mut h, "suggest_phrase_contour", &args).unwrap();
+        assert_eq!(
+            result,
+            call_tool(&mut h, "suggest_phrase_contour", &args).unwrap()
+        );
+        let candidates = result["candidates"].as_array().unwrap();
+        assert_ne!(candidates[0]["notes"], candidates[1]["notes"]);
+        for idea in candidates {
+            let notes = idea["notes"].as_array().unwrap();
+            assert_eq!(notes.len(), 6);
+            for n in notes {
+                assert!((43..=65).contains(&n["pitch"].as_u64().unwrap()));
+                assert!(
+                    n["start"]["ticks"].as_u64().unwrap()
+                        + n["duration"]["ticks"].as_u64().unwrap()
+                        <= 7680
+                );
+            }
+            let staged = call_tool(&mut h, "batch", &idea["batch"]).unwrap();
+            assert_eq!(
+                staged["listen_tick"],
+                3840 + notes[0]["start"]["ticks"].as_u64().unwrap()
+            );
+        }
+    }
+    assert_eq!(h.project, before);
+}

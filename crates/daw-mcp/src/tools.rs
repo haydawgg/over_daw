@@ -47,6 +47,7 @@ pub mod eval;
 mod expression;
 pub mod headless;
 mod orientation;
+mod phrases;
 mod preview;
 mod production;
 mod sample_describe;
@@ -271,6 +272,7 @@ pub fn call_tool(
         "get_overdaw_context" if args_obj.is_empty() => Ok(orientation::read(host)),
         "get_overdaw_context" => Err("get_overdaw_context takes no arguments".into()),
         "get_musical_context" => context::read(host, args_obj),
+        "get_scale_tones"|"suggest_phrase_contour"=>phrases::suggest(host.project(),args_obj, name=="suggest_phrase_contour"),
         "list_sections" => arrangement::read(host.project(), args_obj),
         "analyze_harmony" => context::harmony(host.project(), args_obj),
         "beat_report" => beat_report::report(host.project(), args_obj),

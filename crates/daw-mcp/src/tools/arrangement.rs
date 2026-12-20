@@ -21,6 +21,7 @@ struct Window {
     attacks: Vec<Attack>,
     before: Option<u64>,
     held: usize,
+    release: Option<u64>,
     audio: usize,
     audio_across: usize,
     clipped: bool,
@@ -79,6 +80,9 @@ fn inspect(
             for (n, a, b) in c.note_occurrences_in(from, to) {
                 let at = c.start_tick.saturating_add(a);
                 let stop = c.start_tick.saturating_add(b);
+                if stop > boundary {
+                    w.release = Some(w.release.unwrap_or_default().max(stop));
+                }
                 if at < boundary {
                     if at >= start {
                         w.before = Some(w.before.map_or(at, |v| v.max(at)));
@@ -117,7 +121,10 @@ fn inspect(
 fn facts(w: &Window, start: u64, end: u64, meter: &SignatureMap) -> Value {
     let at = |tick: u64| json!({"tick":tick,"position":meter.position(tick).to_string()});
     let quarters = end.saturating_sub(start) as f64 / f64::from(daw_core::PPQ);
-    json!({"work_limited":w.clipped,"note_attacks":w.attacks.len(),"attacks_per_quarter":(!w.clipped && quarters>0.).then(|| (100.*w.attacks.len() as f64/quarters).round()/100.),
+    json!({"last_attack":w.attacks.last().filter(|_|!w.clipped).map(|n|at(n.tick)),
+        "last_gate_end":w.release.filter(|_|!w.clipped).map(at),
+        "trailing_rest_ticks":w.release.filter(|_|!w.clipped).map(|t|end.saturating_sub(t)),
+        "gate_crosses_end":w.release.filter(|_|!w.clipped).map(|t|t>end),"work_limited":w.clipped,"note_attacks":w.attacks.len(),"attacks_per_quarter":(!w.clipped && quarters>0.).then(|| (100.*w.attacks.len() as f64/quarters).round()/100.),
         "last_attack_preceding_bar":w.before.filter(|_|!w.clipped).map(at),"notes_held_across_entry":w.held,
         "first_attack":w.attacks.first().filter(|_|!w.clipped).map(|n|at(n.tick)),"audio_clip_spans":w.audio,"audio_spans_across_entry":w.audio_across})
 }
@@ -253,21 +260,109 @@ pub(super) fn read(p: &Project, args: &Map<String, Value>) -> Result<Value, Stri
     let meter = p.signature_map();
     let limit = |s: &SongSection| s.end_tick.min(meter.shift_bars(s.start_tick, BARS));
     let mut tracks = Vec::new();
+    let mut cues = vec![];
+    let tempo = p.tempo_map();
+    let intent = args.get("intent").and_then(Value::as_str).unwrap_or("open");
+    let solo = p.tracks.iter().any(|t| t.solo && !t.is_return());
+
     let mut request_budget = WORK_PER_REQUEST;
     for t in source_tracks().skip(offset).take(TRACKS) {
         let drums = crate::plugins::is_drum_track(t);
         let w = inspect(t, target, &meter, drums, &mut request_budget);
         let mut row = json!({"track_id":t.id,"name":t.name,"muted":t.muted,"solo":t.solo,
             "target":facts(&w,target.start_tick,limit(target),&meter)});
+        row["instrument"] = json!(
+            t.clap_instrument
+                .as_ref()
+                .map(|plugin| plugin.plugin_id.as_str())
+                .unwrap_or("internal")
+        );
+        let active =
+            |window: &Window| !window.attacks.is_empty() || window.held > 0 || window.audio > 0;
+        row["present"] = json!(active(&w));
+        let mut question = "Does the last release leave the next entrance room? Compare shortening the last gate with keeping the overlap.";
         if let Some(s) = reference {
             let r = inspect(t, s, &meter, drums, &mut request_budget);
             row["reference"] = facts(&r, s.start_tick, limit(s), &meter);
             row["returning_phrase"] = json!(motif(&r, &w, &meter));
+            if !w.clipped
+                && !r.clipped
+                && limit(s) == s.end_tick
+                && limit(target) == target.end_tick
+            {
+                let same_rhythm = w
+                    .attacks
+                    .iter()
+                    .map(|a| a.tick - target.start_tick)
+                    .eq(r.attacks.iter().map(|a| a.tick - s.start_tick));
+                let same_pitch = w
+                    .attacks
+                    .iter()
+                    .map(|a| a.pitch)
+                    .eq(r.attacks.iter().map(|a| a.pitch));
+                let contrast = match (active(&r), active(&w)) {
+                    (true, false) => "drops_out",
+                    (false, true) => "enters",
+                    (false, false) => "absent",
+                    _ if w.attacks.is_empty() && r.attacks.is_empty() => "held_or_audio",
+                    _ if !same_rhythm => "rhythm_changed",
+                    _ if !same_pitch => "pitch_changed",
+                    _ => "same_attacks_and_pitches",
+                };
+                row["contrast"] = json!(contrast);
+                question = match contrast {
+                    "enters" => {
+                        "Does this entrance mark the change clearly? Try delaying it by a beat and compare."
+                    }
+                    "drops_out" => {
+                        "Does the space carry the transition? Compare with a short pickup from the previous section."
+                    }
+                    "same_attacks_and_pitches" if intent == "repeat" => {
+                        "Does the repeated anchor still sit well under the other parts? Keep the motif and compare only the accompaniment."
+                    }
+                    "same_attacks_and_pitches" if intent == "develop" => {
+                        "Does the return need an answer? Compare a changed final note or rest with the unchanged hook."
+                    }
+                    "same_attacks_and_pitches" => {
+                        "Is the repetition the point? Keep the original as a reference and try a rest on the last attack only if contrast is wanted."
+                    }
+                    "rhythm_changed" => {
+                        "Does the new placement answer the earlier rhythm? Try restoring only the final entrance."
+                    }
+                    "pitch_changed" => {
+                        "Can you hear the earlier pulse through the pitch change? Compare holding its final pitch."
+                    }
+                    _ => {
+                        "Does the sustain carry through? Compare a short fade with the uninterrupted tail."
+                    }
+                };
+            }
+        }
+        if !t.muted
+            && (!solo || Track::solo_audible(t, &p.tracks))
+            && !w.clipped
+            && limit(target) == target.end_tick
+            && (active(&w) || row["contrast"] == "drops_out")
+            && target.end_tick > target.start_tick
+        {
+            let at = if matches!(row["contrast"].as_str(), Some("enters" | "drops_out")) {
+                target.start_tick
+            } else {
+                meter
+                    .bar_tick(meter.bar_index(target.end_tick - 1))
+                    .max(target.start_tick)
+            };
+            let until = target.end_tick.min(meter.shift_bars(at, 1));
+            if w.attacks.is_empty() && row.get("contrast").is_none() {
+                question = "Does the tail bridge the change? Compare a shorter release with the continuous texture.";
+            }
+            cues.push(json!({"code":"section_return","source":"project_events","range_ticks":[at,until],"song_seconds":[tempo.tick_to_seconds(at),tempo.tick_to_seconds(until)],"track_ids":[t.id],"listen_for":question,
+            "audition_preview":{"action":"prepare","start":{"ticks":at},"bars":1,"matched":true}}));
         }
         tracks.push(row);
     }
     Ok(
-        json!({"section":section_info(target,&meter),"reference":reference.map(|s|section_info(s,&meter)),"tracks":tracks,
+        json!({"listening_cues":cues,"intent":intent,"section":section_info(target,&meter),"reference":reference.map(|s|section_info(s,&meter)),"tracks":tracks,
         "next_offset":(offset.saturating_add(TRACKS)<total).then(||offset+TRACKS),
         "scope":"Arrangement data, not rendered sound: includes muted tracks (flagged), skips muted clips, and reports only audio placement on frozen tracks. Held notes are note lengths, not sustain pedal. A returning phrase is four consecutive single-pitch entrances with proportional spacing and identical pitch intervals on one track; null is not proof of no motif. Counts are lower bounds when work_limited; narrow to a track to give it the full request budget."}),
     )
