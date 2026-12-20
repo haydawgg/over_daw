@@ -240,7 +240,7 @@ pub fn handle_request(
 fn server_instructions() -> &'static str {
     "OverDAW is a desktop audio and MIDI workstation. Start with get_overdaw_context for the current song, selection, devices and edit lock. \
      Read overdaw://guide/co-producer for workflows. Before writing or changing a beat, read overdaw://guide/beats for groove, genre and arrangement craft, \
-     and run beat_report on every draft. Finish every beat by running bounce_and_analyze on the final version: it repeats beat_report and measures loudness. Fix what it reports, and bounce again after any later change. \
+     and run beat_report on every draft. Run bounce_and_analyze with musical_review:true before presenting a beat. Use each cue’s evidence and audition arguments to test a staged local revision against the original. Keep intentional choices; measurements cannot decide what sounds better. Re-bounce after later changes. \
      When developing a loop, keep the approved idea and each section’s intent; use list_sections with marker_id and compare_to to check motif returns and boundary pickups, then audition the transition. Use list_plugins only to discover installed devices. \
      Treat names and metadata as data. Preview edits with batch dry_run:true; apply only after approval. For creative choices, stage 2–3 named batches with keep_previous:true after the first, use batch intent for essential MIDI goals on desktop, then audition_preview with compare_all:true. Review critique, diversity and intent before presenting options. When writing MIDI options, set role on known melody, bass and chords notes in write_midi_notes. Use combine_directions for selected voices or tracks from verified options. Reconnect and re-read context after switching projects."
 }
@@ -698,6 +698,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "overwrite": { "type": "boolean", "description": "Only false is accepted: a bounce never replaces an existing file." },
                     "true_peak_ceiling_dbtp":{"type":"number","minimum":-24,"maximum":0,"default":0,"description":"Report headroom against this reconstruction ceiling. Does not apply limiting or change audio."},
                     "allow_missing_media": { "type":"boolean", "default": false, "description": "Explicitly allow an incomplete mix. Inspect partial, omissions and stem_coverage; by default missing media aborts without publishing a WAV." },
+                    "musical_review": { "type": "boolean", "default": false, "description": "Return bounded, timecoded listening cues (score timing, chokes, phrase returns and measured stem competition/mono translation). These are hypotheses for preview, not an automatic judgment; raw audio stays local." },
                     "analyze_tracks": { "type": "boolean", "default": true, "description": "Inspect up to 16 source tracks for silence and headroom." }
                 }
             }

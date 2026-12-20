@@ -226,6 +226,9 @@ impl DawApp {
             return;
         }
 
+        if let Some(reference) = self.coproducer.reference.as_mut() {
+            reference.poll();
+        }
         self.poll_reviewed_reloads();
         self.poll_sample_search();
         if self.poll_media_check(ctx, ui_time) {
@@ -411,6 +414,10 @@ impl DawApp {
 
                 if let Some(report) = self.latest_coproducer_bounce() {
                     bounce::draw_report(ui, &report);
+                    let chosen=self.coproducer.preview.as_ref().map(|p|(p.id(),p.combined_range().is_some()));
+                    if let Some(args)=bounce::review_panel(ui,&report,chosen) && let Err(reason)=self.audition(ctx,&args){
+                        self.coproducer.last_error=Some(reason);
+                    }
                 }
                 if let Some(err) = &self.coproducer.last_error {
                     ui.colored_label(theme::role::DANGER, err);

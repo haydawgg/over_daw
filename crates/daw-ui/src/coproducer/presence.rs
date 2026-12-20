@@ -19,6 +19,9 @@ pub(super) fn request_label(req: &JsonRpcRequest) -> Option<&'static str> {
             | "get_clip_edit_scope"
             | "list_midi_expression" => "Inspect clip",
             "analyze_harmony" | "beat_report" => "Analyze music",
+            "compare_reference" => "Compare reference audio",
+            "load_sampler_instrument" => "Load sampler instrument",
+            "write_pitch_glide" => "Edit pitch glide",
             "get_live_meters" => "Read meters",
             "list_plugins" | "list_plugin_params" => "Inspect plug-ins",
             "get_recording_status" | "list_clip_takes" => "Inspect recording",
@@ -101,6 +104,15 @@ impl CoProducerState {
         }
         if bouncing {
             return Some(Presence::Working("Rendering and analyzing audio"));
+        }
+        if self.media_check.is_some() {
+            return Some(Presence::Working("Verifying preview media"));
+        }
+        if self.refresh_in_flight {
+            return Some(Presence::Working("Refreshing reviewed samples"));
+        }
+        if self.reference.as_ref().is_some_and(|r| r.preparing()) {
+            return Some(Presence::Working("Preparing reference audio"));
         }
         if self.samples.is_some() {
             return Some(Presence::Working("Preparing audio samples"));
@@ -330,6 +342,12 @@ mod tests {
         app.ensure_coproducer_at(&ctx, || None);
         app.coproducer.read_only = false;
         let gen_id = app.doc.generation;
+        app.coproducer.refresh_in_flight = true;
+        assert_eq!(
+            app.coproducer.presence(1., gen_id),
+            Some(Presence::Working("Refreshing reviewed samples"))
+        );
+        app.coproducer.refresh_in_flight = false;
         let client = submit(&app, "bounce_and_analyze", json!({}));
         let env = app
             .coproducer

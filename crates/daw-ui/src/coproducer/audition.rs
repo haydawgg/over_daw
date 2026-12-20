@@ -780,12 +780,17 @@ impl DawApp {
             .and_then(Value::as_bool)
             .unwrap_or(a.matched);
         let solo = action == "solo";
-        let switching = self.playing_direction() == Some(selected)
-            && (solo
-                || action == "proposed"
-                    && a.parts
-                        .as_ref()
-                        .is_some_and(|p| p.playing(&self.audio.preview_voice).is_some()));
+        // Every version of one prepared comparison has the same start and end.
+        // Don't restart the phrase when switching original <-> proposal; a second
+        // click on the same mix still replays it from the beginning.
+        let playing = self.playing_direction();
+        let switching = playing.is_some_and(|from| from != index)
+            || playing == Some(selected)
+                && (solo
+                    || action == "proposed"
+                        && a.parts
+                            .as_ref()
+                            .is_some_and(|p| p.playing(&self.audio.preview_voice).is_some()));
         let voice = if solo {
             let parts = a
                 .parts

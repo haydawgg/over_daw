@@ -19,6 +19,22 @@ pub(super) struct Reference {
     rx: mpsc::Receiver<Result<Pair, String>>,
     result: Option<Result<Pair, String>>,
 }
+impl Reference {
+    pub(super) fn preparing(&self) -> bool {
+        self.result.is_none()
+    }
+    pub(super) fn poll(&mut self) {
+        if self.result.is_none() {
+            match self.rx.try_recv() {
+                Ok(v) => self.result = Some(v),
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.result = Some(Err("Reference worker stopped".into()))
+                }
+            }
+        }
+    }
+}
 impl Drop for Reference {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed)
@@ -236,15 +252,7 @@ impl DawApp {
                 json!({"status":"stale","reason":"The song changed. Prepare a fresh comparison."}),
             );
         }
-        if r.result.is_none() {
-            match r.rx.try_recv() {
-                Ok(v) => r.result = Some(v),
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    r.result = Some(Err("Reference worker stopped".into()))
-                }
-            }
-        }
+        r.poll();
         let Some(result) = &r.result else {
             return Ok(json!({"status":"preparing","range_ticks":r.range}));
         };
@@ -283,6 +291,28 @@ impl DawApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn idle_frame_collects_finished_reference_without_a_status_request() {
+        let ctx = egui::Context::default();
+        let mut app = DawApp::new();
+        app.coproducer.enabled = true;
+        app.ensure_coproducer_at(&ctx, || None);
+        app.coproducer.read_only = false;
+        let (tx, rx) = mpsc::channel();
+        app.coproducer.reference = Some(Reference {
+            revision: (0, 0),
+            range: [0, 100],
+            cancel: Arc::new(AtomicBool::new(false)),
+            rx,
+            result: None,
+        });
+        assert!(app.coproducer.reference.as_ref().unwrap().preparing());
+        tx.send(Err("test result".into())).unwrap();
+        app.poll_coproducer(&ctx, 10.);
+        let r = app.coproducer.reference.as_ref().unwrap();
+        assert!(!r.preparing());
+        assert!(matches!(r.result.as_ref(),Some(Err(e)) if e=="test result"));
+    }
     #[test]
     fn aligned_reference_levels_match_without_amplification_or_edits() {
         let tone = |a: f32| {

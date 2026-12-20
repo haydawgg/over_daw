@@ -540,3 +540,68 @@ fn event_budget_only_marks_a_scan_partial_when_music_was_skipped() {
     assert_eq!(result["partial"], true);
     assert!(result["verdict"].as_str().unwrap().contains("Event limit"));
 }
+
+#[test]
+fn musical_review_counts_the_requested_window_and_skips_muted_kicks() {
+    let mut h = robotic_loop();
+    let (c, partial) = crate::tools::score_cues(&h.project, 0, 16 * 3840);
+    assert!(!partial);
+    assert!(c.iter().any(|v| v["code"] == "kick_bass_pocket"));
+    let (short, _) = crate::tools::score_cues(&h.project, 3840 + 64, 7 * 3840);
+    assert!(
+        short.iter().all(|v| v["code"] != "kick_bass_pocket"),
+        "Notes outside the loop must not complete a repeated pattern"
+    );
+    h.project
+        .tracks
+        .iter_mut()
+        .find(|t| t.name == "Drums")
+        .unwrap()
+        .muted = true;
+    assert!(
+        crate::tools::score_cues(&h.project, 0, 16 * 3840)
+            .0
+            .iter()
+            .all(|v| v["code"] != "kick_bass_pocket")
+    );
+}
+
+#[test]
+fn a_fast_neighbor_only_chokes_a_hat_if_the_rack_really_groups_both_pads() {
+    let mut h = empty();
+    run(
+        &mut h,
+        "create_track",
+        json!({"name":"Hats","plugin":"drum-rack"}),
+    );
+    run(
+        &mut h,
+        "write_midi_notes",
+        json!({"track":"Hats","notes":[{"pitch":46,"start":"1920t","duration":"1/8"},{"pitch":42,"start":"1938t","duration":"1/8"}]}),
+    );
+    let grouped = |h: &mut TestHost, other: u8| {
+        let track = &mut h.project.tracks[0];
+        let cfg = track.clap_instrument.as_mut().unwrap();
+        let mut state = vec![];
+        for (pad, name, group) in [(10, "Open hat", 1), (6, "Closed hat", other)] {
+            let m = daw_plugins::DrumPadMeta {
+                name: name.into(),
+                choke_group: group,
+                ..Default::default()
+            };
+            state = daw_plugins::update_pad_in_state(&state, pad, &m, None);
+        }
+        cfg.state_blob = state.into();
+    };
+    grouped(&mut h, 2);
+    assert!(
+        crate::tools::score_cues(&h.project, 0, 3840)
+            .0
+            .iter()
+            .all(|c| c["code"] != "short_hat_choke")
+    );
+    grouped(&mut h, 1);
+    let c = crate::tools::score_cues(&h.project, 0, 3840).0;
+    let hats = c.iter().find(|c| c["code"] == "short_hat_choke").unwrap();
+    assert_eq!(hats["range_ticks"], json!([1920, 1938]));
+}
