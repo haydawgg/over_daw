@@ -141,7 +141,7 @@ pub(in crate::tools) fn harmony(p: &Project, a: &Map<String, Value>) -> Result<V
     }
     let mut notes = Vec::new();
     let mut partial = false;
-    let mut remaining = 50_000;
+    let mut remaining = 50_000_u64;
     'tracks: for t in p
         .tracks
         .iter()
@@ -152,15 +152,29 @@ pub(in crate::tools) fn harmony(p: &Project, a: &Map<String, Value>) -> Result<V
         for c in t.clips.iter().filter(|c| {
             !c.muted && c.start_tick < end && c.start_tick.saturating_add(c.length_ticks) > start
         }) {
+            // Bound scans even for loop cycles with no playable attacks.
+            if c.notes.is_empty() {
+                continue;
+            }
+            let cycle = c.loop_cycle_ticks().max(1);
+            let repeats = if c.looped {
+                (end - c.start_tick)
+                    .min(c.length_ticks)
+                    .div_ceil(cycle)
+                    .saturating_sub(start.saturating_sub(c.start_tick) / cycle)
+            } else {
+                1
+            };
+            let cost = repeats.saturating_mul(c.notes.len() as u64);
+            if cost > remaining {
+                partial = true;
+                break 'tracks;
+            }
+            remaining -= cost;
             let first = notes.len();
             for (n, x, y) in
                 c.note_occurrences_in(start.saturating_sub(c.start_tick), end - c.start_tick)
             {
-                if remaining == 0 {
-                    partial = true;
-                    break 'tracks;
-                }
-                remaining -= 1;
                 let pitch = if drums || c.pattern.is_some() {
                     let Some(i) = n
                         .pitch

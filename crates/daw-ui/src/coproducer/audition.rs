@@ -731,6 +731,8 @@ impl DawApp {
                             json!({
                                 "direction":direction,"preview_id":id,
                                 "available_tracks":choices.iter().find(|p|p.id()==id).map(|p|p.part_tracks()),
+                                "beat_check":choices.iter().find(|p|p.id()==id).and_then(|p|p.beat_check()),
+                                "requires_override":choices.iter().find(|p|p.id()==id).map(|p|p.required_overrides()),
                                 "outside_range_checked":audio.protected,
                                 "replaces_preview_id":audio.versions[i+1].replaced_id,
                                 "repair":audio.versions[i+1].replaced_id.as_ref().and_then(|_|choices.iter().find(|p|p.id()==id).map(|p|p.description())),

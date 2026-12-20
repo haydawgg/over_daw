@@ -315,3 +315,63 @@ fn warning_override_bound_to_staged_preview() {
     assert_eq!(h.project, before);
     assert!(call_tool(&mut h, "apply_preview", &accepted).is_err());
 }
+
+#[test]
+fn named_rack_tones_and_passing_motion_are_evidence() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    call(
+        &mut h,
+        "create_track",
+        json!({"name":"Pads","plugin":"drum-rack"}),
+    );
+    call(
+        &mut h,
+        "write_midi_notes",
+        json!({"track":"Pads","notes":[{"start":0,"pitches":[36,37,38,39,40],"duration":"1/1"}]}),
+    );
+    let cfg = h.project.tracks[0].clap_instrument.as_mut().unwrap();
+    let mut state = vec![];
+    for (i, name) in ["C3", "E3", "G3", "B3", "Kick"].into_iter().enumerate() {
+        let meta = daw_plugins::DrumPadMeta {
+            name: name.into(),
+            muted: i == 3,
+            ..Default::default()
+        };
+        state = daw_plugins::update_pad_in_state(&state, i, &meta, None);
+    }
+    cfg.state_blob = state.into();
+    let t = h.project.add_track("Line").unwrap();
+    let c = h.project.add_clip(t, "Ornament", 0, 3840).unwrap();
+    for (pitch, at, len) in [
+        (72, 0, 240),
+        (74, 240, 240),
+        (76, 480, 240),
+        (73, 960, 1920),
+    ] {
+        h.project.add_note(t, c, pitch, 95, at, len).unwrap();
+    }
+    let x = call(&mut h, "analyze_harmony", json!({}));
+    assert_eq!(x["segments"][1]["chord"], "C major");
+    assert_eq!(x["segments"][1]["notes_total"], 4);
+    assert_eq!(x["segments"][1]["notes"][3]["role"], "passing_candidate");
+    assert!(x.to_string().contains("sustained_tension"));
+}
+
+#[test]
+fn partial_checks_are_labelled_and_policy_requires_review() {
+    let mut h = TestHost::default();
+    let t = h.project.tracks[0].id;
+    let x = call(
+        &mut h,
+        "batch",
+        json!({"dry_run":true,"block_new_codes":["flat_velocity"],"actions":[{"tool":"write_midi_notes","args":{"track":t,"clip_start":"270.1.1","notes":[{"start":0,"pitch":54,"duration":1}]}}]}),
+    );
+    assert_eq!(x["beat_check"]["coverage"], "partial");
+    assert!(
+        x["musical_review_policy"]["requires_override"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("partial_coverage"))
+    );
+}
