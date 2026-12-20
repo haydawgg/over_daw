@@ -81,6 +81,7 @@ impl TrackMixer {
             ]
             .into_boxed_slice(),
             pending_mods_count: 0,
+            hardware_gate_dirty: false,
             midi_out_tx,
             control_frames_left: 0,
             telemetry,
@@ -329,21 +330,8 @@ impl TrackMixer {
         self.reference.delay.reset();
     }
 
-    /// Queues one hardware MIDI message for a track's configured output.
-    /// Frozen tracks emit nothing (their internal playback is suppressed,
-    /// and external gear must not hear notes the DAW is not playing).
-    pub(super) fn queue_midi_out(
-        &mut self,
-        track_id: u64,
-        channel: Option<u8>,
-        kind: u8,
-        data1: u8,
-        data2: u8,
-    ) {
-        self.queue_source_midi_out(track_id, channel, kind, data1, data2, NoteSource::Live);
-    }
-
-    /// [`Self::queue_midi_out`], tracking the live and sequenced sources separately.
+    /// Queue only to the configured hardware route, tracking the live
+    /// and sequenced sources independently.
     pub(super) fn queue_source_midi_out(
         &mut self,
         track_id: u64,
@@ -356,6 +344,38 @@ impl TrackMixer {
         self.queue_tracked_midi_out(track_id, channel, [kind, data1, data2], source, None);
     }
 
+    /// Reconcile only after audibility/routing changes, not for every
+    /// MIDI note. The member fader (including zero) isn't a mute button.
+    pub(super) fn refresh_hardware_gates(&mut self) {
+        if !std::mem::take(&mut self.hardware_gate_dirty)
+            || !self
+                .channels
+                .iter()
+                .any(|s| s.in_use && s.midi_out_port.is_some())
+        {
+            return;
+        }
+        let solo = self.solo_mask();
+        for index in 0..self.channels.len() {
+            let slot = &self.channels[index];
+            if !slot.in_use || slot.midi_out_port.is_none() {
+                continue;
+            }
+            let vca_muted = slot.vca != 0
+                && self
+                    .channels
+                    .iter()
+                    .any(|v| v.in_use && v.is_vca && v.track_id == slot.vca && v.muted);
+            let suppressed = slot.muted
+                || vca_muted
+                || (!slot.is_return && !solo.is_empty() && !solo.contains(index));
+            if suppressed && !slot.hardware_sequence_suppressed {
+                self.release_hardware_source(index, NoteSource::Sequencer);
+            }
+            self.channels[index].hardware_sequence_suppressed = suppressed;
+        }
+    }
+
     pub(super) fn queue_tracked_midi_out(
         &mut self,
         track_id: u64,
@@ -364,6 +384,7 @@ impl TrackMixer {
         source: NoteSource,
         direct_on_id: Option<u64>,
     ) {
+        self.refresh_hardware_gates();
         let Some(slot) = self
             .channels
             .iter_mut()
@@ -376,7 +397,13 @@ impl TrackMixer {
         };
         let channel = channel.unwrap_or(slot.midi_out_channel).min(15);
         let bytes = [kind | channel, data1.min(127), data2.min(127)];
-        if source == NoteSource::Live && slot.hardware_live.unmatched_release(bytes) {
+        if match source {
+            NoteSource::Live => slot.hardware_live.unmatched_release(bytes),
+            NoteSource::Sequencer => {
+                slot.hardware_sequence_suppressed
+                    || (kind == 0x80 && slot.hardware_sequenced.sent.unmatched_release(bytes))
+            }
+        } {
             return;
         }
         let packet = MidiOutPacket {
@@ -404,6 +431,7 @@ impl TrackMixer {
     /// All Notes Off, bend centred on all 16 channels), like a stop button
     /// on hardware. Loop wraps and seeks use the narrower release below.
     pub(super) fn reset_hardware_outputs(&mut self) {
+        let mut reset_ports = 0_u8;
         for index in 0..self.channels.len() {
             let slot = &mut self.channels[index];
             slot.hardware_live = HardwareMidiState::default();
@@ -414,6 +442,12 @@ impl TrackMixer {
             let Some(port_index) = slot.midi_out_port else {
                 continue;
             };
+            // Multiple tracks can address one device. Keep the panic
+            // bounded by the number of physical ports, not track count.
+            if reset_ports & (1 << port_index) != 0 {
+                continue;
+            }
+            reset_ports |= 1 << port_index;
             for channel in 0..16_u8 {
                 for bytes in [
                     [0xB0 | channel, 64, 0],
@@ -458,17 +492,33 @@ impl TrackMixer {
             NoteSource::Live => std::mem::take(&mut slot.hardware_live),
             NoteSource::Sequencer => std::mem::take(&mut slot.hardware_sequenced).sent,
         };
+        // Another track (or the player's keyboard) may own the same
+        // hardware key/pedal. Releasing this source must not cut it.
+        let mut others = HardwareMidiState::default();
+        for peer in self
+            .channels
+            .iter()
+            .filter(|s| s.in_use && s.midi_out_port == Some(port_index))
+        {
+            for remain in [&peer.hardware_live, &peer.hardware_sequenced.sent] {
+                others.damper |= remain.damper;
+                others.bent |= remain.bent;
+                for (acc, bits) in others.notes.iter_mut().zip(&remain.notes) {
+                    *acc |= *bits;
+                }
+            }
+        }
         for channel in 0..16_u8 {
             let status = |kind: u8| kind | channel;
             let bit = 1_u16 << channel;
             let mut packets = [None; 2];
-            if state.damper & bit != 0 {
+            if (state.damper & !others.damper) & bit != 0 {
                 packets[0] = Some([status(0xB0), 64, 0]);
             }
-            if state.bent & bit != 0 {
+            if (state.bent & !others.bent) & bit != 0 {
                 packets[1] = Some([status(0xE0), 0x00, 0x40]);
             }
-            let mut notes = state.notes[usize::from(channel)];
+            let mut notes = state.notes[usize::from(channel)] & !others.notes[usize::from(channel)];
             while notes != 0 {
                 let pitch = notes.trailing_zeros() as u8;
                 notes &= notes - 1;
@@ -671,15 +721,9 @@ impl TrackMixer {
     }
 
     pub(super) fn all_notes_off(&mut self) {
-        for index in 0..self.channels.len() {
-            if self.channels[index].in_use && self.channels[index].midi_out_port.is_some() {
-                let track_id = self.channels[index].track_id;
-                // Explicit per-note channels may have sounded anywhere.
-                for channel in 0..16_u8 {
-                    self.queue_midi_out(track_id, Some(channel), 0xB0, 123, 0);
-                }
-            }
-        }
+        // This is an explicit global panic, not a per-track mute. MIDI
+        // All Notes Off alone may leave notes sounding under a held damper.
+        self.reset_hardware_outputs();
         for index in 0..self.channels.len() {
             if !self.channels[index].in_use {
                 continue;

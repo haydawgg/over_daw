@@ -374,7 +374,7 @@ pub(crate) fn lv2_midi_bytes(
 ) -> Option<([u8; 3], usize)> {
     use crate::plugin_isolation::{
         EVENT_CC, EVENT_CHANNEL_PRESSURE, EVENT_NOTE_OFF, EVENT_NOTE_ON, EVENT_PITCH_BEND,
-        EVENT_POLY_PRESSURE,
+        EVENT_POLY_PRESSURE, EVENT_PROGRAM_CHANGE,
     };
     let channel = event.channel.unwrap_or(default_channel) & 0x0F;
     let data = |value: u32| value.min(127) as u8;
@@ -387,6 +387,7 @@ pub(crate) fn lv2_midi_bytes(
             let bend = (event.a as i32).clamp(-8192, 8191) + 8192;
             ([0xE0 | channel, (bend & 0x7F) as u8, (bend >> 7) as u8], 3)
         }
+        EVENT_PROGRAM_CHANGE => ([0xC0 | channel, data(event.a), 0], 2),
         EVENT_CHANNEL_PRESSURE => ([0xD0 | channel, data(event.b), 0], 2),
         EVENT_POLY_PRESSURE => ([0xA0 | channel, data(event.a), data(event.b)], 3),
         _ => return None,

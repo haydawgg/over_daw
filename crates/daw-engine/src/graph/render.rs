@@ -223,7 +223,7 @@ impl NoteSink for TrackMixer {
         if let Some(slot) = self.find_slot_mut(track_id) {
             slot.synth.pressure(source, channel, None, value);
         }
-        self.queue_midi_out(track_id, channel, 0xD0, value.min(127), 0);
+        self.queue_source_midi_out(track_id, channel, 0xD0, value.min(127), 0, source);
         self.clap_rack
             .queue_channel_pressure(track_id, channel, value);
     }
@@ -239,7 +239,14 @@ impl NoteSink for TrackMixer {
         if let Some(slot) = self.find_slot_mut(track_id) {
             slot.synth.pressure(source, channel, Some(pitch), value);
         }
-        self.queue_midi_out(track_id, channel, 0xA0, pitch.min(127), value.min(127));
+        self.queue_source_midi_out(
+            track_id,
+            channel,
+            0xA0,
+            pitch.min(127),
+            value.min(127),
+            source,
+        );
         self.clap_rack
             .queue_poly_pressure(track_id, channel, pitch, value);
     }
