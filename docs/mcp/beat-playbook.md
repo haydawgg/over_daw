@@ -30,10 +30,16 @@ point**: the user's ears and requests outrank it.
    Every `dry_run` preview that changes notes or clips also returns
    `beat_check`: the warnings that proposal introduces and resolves. Don't
    offer a preview whose `introduced` list you haven't addressed.
-7. **Bounce, then let the user listen.** `bounce_and_analyze` for level and
-   masking; `audition_preview` so the user hears it before `apply_preview`.
-   Prefer offering two contrasting previews (`keep_previous: true`) over
-   asking abstract questions.
+7. **Finish with a bounce of the final version.** A beat isn't done until
+   `bounce_and_analyze` (range `"song"`) has run on the version you hand
+   over. Read its `loudness` verdict and `diagnostics`: a draft should land
+   around −14 to −9 LUFS integrated with peaks at or below −1 dBFS (see
+   "Starting mix"). If you change anything after the bounce, even a volume,
+   bounce again. `beat_report` checks the notes; only the bounce checks the
+   sound.
+8. **Let the user listen.** `audition_preview` so the user hears it before
+   `apply_preview`. Prefer offering two contrasting previews
+   (`keep_previous: true`) over asking abstract questions.
 
 Stage the whole draft as one `batch` with `dry_run: true` so it is one Undo.
 
@@ -224,7 +230,12 @@ percussion. Minor-key chord loop (i–VI–III–VII), plucked or synth lead.
   10–15 dB below the snare; chords and pads under the drums.
 - Pan hats and percussion slightly off center; keep kick, snare, bass and lead
   centered.
-- Leave master peaks around −6 to −3 dBFS before any limiter. Streaming
-  masters land near −14 LUFS integrated; club and trap masters run hotter.
-- `bounce_and_analyze` reports LUFS, peak, spectral balance and possible
-  masking between tracks. Read it before claiming the mix is done.
+- Balance the tracks first, with master peaks around −6 dBFS. Then set the
+  loudness on the master: `mount_plugin` with `plugin: "limiter"`,
+  `track: "master"`, `slot: "effect"`, set its `Ceiling` to −1 dB, and raise
+  `Input Drive` until the bounce reads about −14 to −9 LUFS integrated. Built-in
+  instruments at default levels usually render near −20 LUFS, which sounds
+  weak next to any reference track, so most beats need 6–10 dB of drive.
+- `bounce_and_analyze` reports LUFS, peak, spectral balance, possible masking
+  between tracks, and a `loudness` verdict with the fix when the mix is too
+  quiet or too loud. Read it before claiming the mix is done.

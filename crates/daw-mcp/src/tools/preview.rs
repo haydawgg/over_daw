@@ -162,6 +162,9 @@ pub fn apply_batch_preview(
 }
 
 /// Desktop approval is tied to the ID that was visible when clicked.
+/// Added to every applied preview's result.
+pub const APPLIED_NEXT: &str = "Applied. Before you finish: run beat_report on this version, then bounce_and_analyze it and fix its loudness verdict. Bounce again after any later change.";
+
 pub fn accept_preview(host: &mut impl LiveHostBackend, id: &str) -> Result<Value, String> {
     host.prepare_preview()?;
     select_preview(host, id)?;
@@ -183,6 +186,13 @@ pub fn accept_preview(host: &mut impl LiveHostBackend, id: &str) -> Result<Value
             Ok(preview.result)
         }),
     );
+    // The edit changed the song: any earlier bounce no longer describes it.
+    let result = result.map(|mut v| {
+        if let Value::Object(map) = &mut v {
+            map.insert("next".into(), json!(APPLIED_NEXT));
+        }
+        v
+    });
     let state = if result.is_ok() { "applied" } else { "failed" };
     let m = host.memory();
     m.record(receipt.0, receipt.1, state);

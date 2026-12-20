@@ -41,9 +41,11 @@ For drum patterns, `upsert_drum_pattern` takes ASCII grids (e.g. `x...x...`).
 Set `grid` per lane (`"1/16t"`, `"1/32"`, `"1/8t"`) for triplet hats and
 written-out rolls; that lane's grid string then has 24, 32 or 12 characters
 per bar, and `edit_drum_hits` steps count on the lane's own grid.
-For individual notes use `edit_midi_notes` or `quantize_notes`. If a rendered
-mix is requested, `bounce_and_analyze` writes a new audio file; it isn't needed
-to inspect the song or list its devices.
+For individual notes use `edit_midi_notes` or `quantize_notes`.
+`bounce_and_analyze` writes a new audio file and measures it. It isn't needed
+to inspect the song or list its devices, but run it on every finished beat:
+its `loudness` verdict says whether the mix is too quiet or too loud, and how
+to fix it (see the beat playbook).
 
 **Mix and routing.** Check each track’s `output_destination`: a drummer’s click
 sent to hardware outputs 3/4 is not on the Master WAV. If an active automation

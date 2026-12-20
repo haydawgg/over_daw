@@ -412,3 +412,31 @@ fn beat_playbook_is_listed_and_served_without_a_project() {
             .contains(BEATS_URI)
     );
 }
+
+/// Applying a preview reminds the model that the song changed and needs a
+/// fresh beat_report and bounce before it finishes.
+#[test]
+fn applied_previews_point_to_the_final_bounce() {
+    let mut h = empty();
+    let staged = run(
+        &mut h,
+        "batch",
+        json!({"dry_run":true,"actions":[{"tool":"create_track","args":{"name":"Drums","plugin":"drums"}}]}),
+    );
+    let applied = run(
+        &mut h,
+        "apply_preview",
+        json!({"preview_id":staged["preview_id"]}),
+    );
+    assert_eq!(
+        applied["next"],
+        crate::tools::preview::APPLIED_NEXT,
+        "{applied:#}"
+    );
+    assert!(
+        applied["next"]
+            .as_str()
+            .unwrap()
+            .contains("bounce_and_analyze")
+    );
+}

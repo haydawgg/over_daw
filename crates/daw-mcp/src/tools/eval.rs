@@ -664,7 +664,14 @@ pub fn score(project: &Project, brief: &Brief, evidence: &Evidence<'_>) -> Value
                 "loudness",
                 4.,
                 Some(if audible { loud } else { 0. }),
-                "target −18 to −7 LUFS for a beat draft".into(),
+                match lufs {
+                    Some(l) => {
+                        format!("{l:.1} LUFS integrated (target −18 to −7 for a beat draft)")
+                    }
+                    None => {
+                        "no integrated loudness (target −18 to −7 LUFS for a beat draft)".into()
+                    }
+                },
             );
             let silent: Vec<&str> = a["tracks"]
                 .as_array()

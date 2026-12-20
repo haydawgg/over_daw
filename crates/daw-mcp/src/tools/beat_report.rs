@@ -423,7 +423,7 @@ pub(super) fn report(p: &Project, a: &Map<String, Value>) -> Result<Value, Strin
     let verdict = match (count, warnings) {
         (0, _) => "Nothing to analyze: the window has no MIDI or audio.".to_owned(),
         (_, 0) => {
-            "No warnings. Bounce with bounce_and_analyze, then let the user listen.".to_owned()
+            "No warnings. Now bounce_and_analyze the final version and fix its loudness verdict before you finish, then let the user listen.".to_owned()
         }
         (_, n) => format!(
             "{n} warning(s). Fix them (or tell the user why they stay), then run beat_report again."
