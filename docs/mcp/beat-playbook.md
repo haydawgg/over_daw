@@ -19,9 +19,11 @@ point**: the user's ears and requests outrank it.
    Only one low-end sound should own each moment.
 4. **Harmony and melody in the key.** Chords first, then a sparse melody that
    leaves room for a vocal. Call `analyze_harmony` to confirm the key.
-5. **Arrange.** Sections with entries and exits: intro without the full drums,
-   drop the kick for a bar before the hook, add a layer in the second half of
-   each section. Use `edit_arrangement` / `duplicate_section`.
+5. **Arrange in three or more sections.** Plan which tracks play in each
+   section before writing clips (see "Three sections, not two" below). An
+   intro followed by everything to the end is only two. Drop the kick for a
+   bar before the hook, and add a layer in the second half of each section.
+   Use `edit_arrangement` / `duplicate_section`.
 6. **Run `beat_report`.** It lints the MIDI for flat velocity, robotic timing,
    unchanging bars, missing fills, low-end clashes, out-of-key notes and
    duplicate notes. Fix every `warn` finding, or tell the user why it stays.
@@ -73,6 +75,25 @@ early 5–10 ticks feel urgent (drill, DnB). Keep the downbeat kick on the grid.
 **Change something every 4 bars, fill every 8.** Small changes: drop a hat,
 move one kick, add an open hat on the last 8th, a snare roll (`'2'`–`'4'`
 ratchets) or tom fill in the last bar. Remove elements before a big moment.
+
+**Three sections, not two.** A beat needs at least three sections, each
+lasting 2 bars or more and each with a different set of tracks playing.
+Variations inside the drum pattern don't count: change which tracks play.
+The usual shortcut, an intro and then every track until the last bar, is
+only two sections and still sounds like a loop. Plans that work:
+
+| Length | Sections |
+|---|---|
+| 8 bars | 2-bar intro (drums or melody alone), 4-bar main, 2-bar break (drums out) |
+| 16 bars | 4-bar intro (melody and hats), 8-bar hook (everything), 4-bar break or outro (drop the drums, the bass or the melody) |
+| 32 bars | 4–8 intro, 8 verse (thinner: no melody or no counter-line), 8 hook (everything plus a layer), 4 breakdown (drums out), 4–8 final hook |
+
+The last section matters most: a breakdown, a verse with the melody out,
+or an outro that strips back to one or two parts. To build one, give each
+part's clip only the bars it plays (`clip_start` and `clip_length`), or
+`split` a clip at the section start with `edit_clips` and `delete` the piece
+that should go quiet. Name the sections with `edit_arrangement` markers
+(Intro, Hook, Break) so the user can see them.
 
 **Leave space.** Fewer, louder, more deliberate notes beat busy grids. Melody
 and chords should not play every 16th; rests are part of the hook.
