@@ -53,7 +53,7 @@ parts of the song in every version.
    `action:"proposed"` with the desired ID. Each plays from the same start.
    Loudness matching is on by default. The desktop play buttons also select
    the corresponding direction for review. The radio buttons select silently.
-   **Stop** keeps the audio ready. **Stop & clear** releases the renders
+   **Stop** (`action:"stop_playback"`) keeps the audio ready to combine or replay without rendering again. **Stop & clear** (`action:"stop"`) releases the renders
    and leaves the edits staged. Discarding a direction after rendering keeps
    the other letters, audio and listening levels intact.
 4. Wait for the user to choose. They can apply the selected letter directly,

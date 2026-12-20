@@ -607,6 +607,12 @@ impl DawApp {
                     .position(|v| v.replaced_id.as_deref() == Some(id))
             })
             .ok_or("Prepare this preview first")?;
+        if action == "stop_playback" {
+            if self.playing_direction().is_some() {
+                self.send_command(Command::PreviewAudio(None));
+            }
+            return Ok(json!({"status":"playback_stopped","comparison_retained":true}));
+        }
         if action == "stop" {
             self.cancel_audition();
             return Ok(json!({"status":"stopped"}));
@@ -873,7 +879,7 @@ impl DawApp {
                                 .on_hover_text("Keep all versions ready to replay")
                                 .clicked()
                         {
-                            action = Some(("silence", id));
+                            action = Some(("stop_playback", id));
                         }
                         ready = Some((a.ids.as_slice(), audio));
                         review = a.parts.as_ref();
@@ -1039,10 +1045,6 @@ impl DawApp {
         }
         let Some((name, target)) = action else { return };
         let target = target.to_owned();
-        if name == "silence" {
-            self.send_command(Command::PreviewAudio(None));
-            return;
-        }
         if name == "review" {
             if self
                 .coproducer

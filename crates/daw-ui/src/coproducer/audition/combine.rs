@@ -349,6 +349,20 @@ mod tests {
         assert_eq!(app.audition(&ctx, &solo).unwrap()["aligned_switch"], false);
         let mix = json!({"action":"proposed","preview_id":ids[0]});
         assert_eq!(app.audition(&ctx, &mix).unwrap()["aligned_switch"], true);
+        let stop = json!({"action":"stop_playback","preview_id":ids[0]});
+        daw_mcp::validate::validate_tool_args("audition_preview", stop.as_object().unwrap())
+            .unwrap();
+        assert_eq!(
+            app.audition(&ctx, &stop).unwrap()["comparison_retained"],
+            true
+        );
+        assert!(app.playing_direction().is_none());
+        let again = app
+            .audition(&ctx, &json!({"action":"status","preview_id":ids[0]}))
+            .unwrap();
+        assert_eq!(again["status"], "ready");
+        assert_eq!(again["parts"]["status"], "ready");
+        assert_eq!(app.audition(&ctx, &mix).unwrap()["aligned_switch"], false);
         let inspect = |app: &mut DawApp, id: &Value| {
             call(
                 app,
