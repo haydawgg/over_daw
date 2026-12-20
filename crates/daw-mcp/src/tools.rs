@@ -147,6 +147,17 @@ pub enum TransportCommand {
 pub type ProjectMutation<'a> =
     Box<dyn FnOnce(&mut Project, &mut Option<(u64, Option<u64>)>) -> Result<Value, String> + 'a>;
 
+/// Every undo step the Co-Producer records starts with this, so the
+/// host can tell the Co-Producer's own steps from the user's when MCP asks
+/// to undo or redo.
+pub const EDIT_LABEL_PREFIX: &str = "Co-Producer: ";
+
+/// Whether an undo-history label names a step the Co-Producer made.
+#[must_use]
+pub fn is_coproducer_label(label: &str) -> bool {
+    label.starts_with(EDIT_LABEL_PREFIX)
+}
+
 /// Host abstraction implemented by `DawApp` (live GUI) and in-memory test harnesses.
 pub trait LiveHostBackend {
     fn project(&self) -> &Project;
@@ -216,6 +227,14 @@ pub trait LiveHostBackend {
         let path = self.project_path().map(Path::to_path_buf);
         bounce_and_analyze_project(self.project(), path.as_deref(), args)
     }
+    /// The latest bounce of the open song. Hosts that bounce on the request
+    /// itself hand the report straight back, so they keep none.
+    fn last_bounce(&mut self) -> Result<Value, String> {
+        Err(
+            "This host returns each bounce report directly; there is no background bounce to read"
+                .into(),
+        )
+    }
 }
 
 /// Executes an MCP tool call against `host`.
@@ -227,6 +246,7 @@ pub fn call_tool(
     let args_obj = args
         .as_object()
         .ok_or_else(|| "tool arguments must be a JSON object".to_owned())?;
+    crate::validate::validate_tool_args(name, args_obj)?;
     match name {
         "get_overdaw_context" if args_obj.is_empty() => Ok(orientation::read(host)),
         "get_overdaw_context" => Err("get_overdaw_context takes no arguments".into()),
@@ -267,6 +287,7 @@ pub fn call_tool(
         }
         "get_audio_clip_detail" => timeline_audio::inspect(host.project(), args_obj),
         "analyze_mix" | "bounce_and_analyze" => host.bounce_and_analyze(args_obj),
+        "get_last_bounce" => host.last_bounce(),
         "transport" => handle_transport(host, args_obj),
         "undo" => host.undo(),
         "redo" => host.redo(),
@@ -280,7 +301,7 @@ pub fn call_tool(
                 predecode_sample(host, name, args_obj, &mut decoded_samples)?;
             }
             let sync = sync_for_action(name);
-            let label = format!("Co-Producer: {name}");
+            let label = format!("{EDIT_LABEL_PREFIX}{name}");
             let name_owned = name.to_owned();
             let args_cloned = args_obj.clone();
             host.mutate_project(
@@ -312,13 +333,14 @@ pub fn call_tool_with_discovery(
         .ok_or_else(|| "tool arguments must be a JSON object".to_owned())?;
     match name {
         "create_track" | "mount_plugin" | "load_drum_rack_pad" => {
+            crate::validate::validate_tool_args(name, args_obj)?;
             let discovered = host.discovered_plugins().to_vec();
             let mut decoded_samples = HashMap::new();
             if matches!(name, "load_drum_rack_pad" | "place_audio_sample") {
                 predecode_sample(host, name, args_obj, &mut decoded_samples)?;
             }
             let sync = sync_for_action(name);
-            let label = format!("Co-Producer: {name}");
+            let label = format!("{EDIT_LABEL_PREFIX}{name}");
             let name_owned = name.to_owned();
             let args_cloned = args_obj.clone();
             host.mutate_project(
@@ -448,6 +470,8 @@ fn handle_batch(
                 "This tool cannot run inside batch",
             ));
         }
+        crate::validate::validate_batch_action_args(tool, &tool_args)
+            .map_err(|e| batch_error(idx, tool, "", &e))?;
         combined_sync.merge(sync_for_action(tool));
         parsed_actions.push((tool.to_owned(), tool_args));
     }
@@ -464,8 +488,13 @@ fn handle_batch(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| format!("Co-Producer: {s}"))
-        .unwrap_or_else(|| format!("Co-Producer: batch ({} actions)", parsed_actions.len()));
+        .map(|s| format!("{EDIT_LABEL_PREFIX}{s}"))
+        .unwrap_or_else(|| {
+            format!(
+                "{EDIT_LABEL_PREFIX}batch ({} actions)",
+                parsed_actions.len()
+            )
+        });
 
     let alternative = args
         .get("keep_previous")
@@ -731,6 +760,18 @@ fn build_session_overview(host: &impl LiveHostBackend) -> Value {
             project.transport.time_signature.denominator
         ),
         "ppq": daw_core::PPQ,
+        // `bpm` and `time_signature` hold only at bar 1. Without these lists a
+        // song with tempo or meter changes read as one constant tempo.
+        "tempo_changes": project.tempo_points.iter().map(|p| json!({
+            "tick": p.tick,
+            "pos": meter.position(p.tick).to_string(),
+            "bpm": p.bpm,
+        })).collect::<Vec<_>>(),
+        "time_signature_changes": project.signature_points.iter().map(|p| json!({
+            "tick": p.tick,
+            "pos": meter.position(p.tick).to_string(),
+            "time_signature": format!("{}/{}", p.signature.numerator, p.signature.denominator),
+        })).collect::<Vec<_>>(),
         "loop_region": {
             "enabled": project.transport.loop_region.enabled,
             "start_tick": project.transport.loop_region.start_tick,
@@ -2636,10 +2677,11 @@ fn action_transform_notes(
                 .get("timing_ticks")
                 .and_then(Value::as_u64)
                 .unwrap_or(16);
+            // `as u8` used to wrap 300 to 44; the schema caps it at 127 too.
             let vel = args
                 .get("velocity_range")
                 .and_then(Value::as_u64)
-                .unwrap_or(10) as u8;
+                .map_or(10, |v| u8::try_from(v.min(127)).unwrap_or(127));
             let seed = args.get("seed").and_then(Value::as_u64).unwrap_or(1);
             project.humanize_notes(track_id, clip_id, &note_ids, timing, vel, seed)
         }

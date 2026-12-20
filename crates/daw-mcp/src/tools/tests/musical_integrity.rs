@@ -432,7 +432,7 @@ fn mixed_meter_clip_and_note_duration_against_explicit_coordinates() {
     let wrote = rpc(
         &mut h,
         "write_midi_notes",
-        json!({"track":t,"clip_name":"Two bars","clip_length":"2 bars","notes":[{"pitch":64,"duration":"2 bars"}]}),
+        json!({"track":t,"clip_name":"Two bars","clip_length":"2 bars","notes":[{"pitch":64,"start":0,"duration":"2 bars"}]}),
     );
     let c = wrote["clip_id"].as_u64().unwrap();
     let clip = h.project.clip(t, c).unwrap();

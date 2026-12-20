@@ -100,6 +100,9 @@ pub(super) fn read(
         let mut total = 0;
         let note_offset = a.get("note_offset").and_then(Value::as_u64).unwrap_or(0) as usize;
         for tr in p.tracks.iter().filter(|t| Some(t.id) == tid) {
+            // Drum note numbers name sounds, not pitches; counting a kick on 36
+            // as a C used to pull the key estimate toward C.
+            let drums = crate::plugins::is_drum_track(tr);
             for c in tr.clips.iter().filter(|c| {
                 c.start_tick < end && c.start_tick.saturating_add(c.length_ticks) > start
             }) {
@@ -112,7 +115,7 @@ pub(super) fn read(
                     if x >= end || y <= start {
                         continue;
                     }
-                    if c.pattern.is_none() {
+                    if c.pattern.is_none() && !drums && !crate::plugins::is_drum_note(n) {
                         pitches[usize::from(n.pitch % 12)] += (y.min(end) - x.max(start)) as f64;
                     }
                     if total >= note_offset && notes.len() < 16 {
@@ -215,11 +218,12 @@ pub(super) fn harmony(p: &Project, a: &Map<String, Value>) -> Result<Value, Stri
     let meter = p.signature_map();
     let mut weights = [0.; 12];
     let mut bars = BTreeMap::new();
-    for t in p
-        .tracks
-        .iter()
-        .filter(|t| tid.is_none_or(|id| id == t.id) && !t.muted && !t.is_frozen())
-    {
+    for t in p.tracks.iter().filter(|t| {
+        tid.is_none_or(|id| id == t.id)
+            && !t.muted
+            && !t.is_frozen()
+            && !crate::plugins::is_drum_track(t)
+    }) {
         for c in t.clips.iter().filter(|c| {
             !c.muted
                 && c.pattern.is_none()
@@ -230,6 +234,9 @@ pub(super) fn harmony(p: &Project, a: &Map<String, Value>) -> Result<Value, Stri
                 start.saturating_sub(c.start_tick),
                 end.saturating_sub(c.start_tick),
             ) {
+                if crate::plugins::is_drum_note(n) {
+                    continue;
+                }
                 let mut from = c.start_tick.saturating_add(x).max(start);
                 let to = c.start_tick.saturating_add(y).min(end);
                 let pitch = usize::from(n.pitch % 12);
@@ -248,6 +255,6 @@ pub(super) fn harmony(p: &Project, a: &Map<String, Value>) -> Result<Value, Stri
         }
     }
     Ok(
-        json!({"key_estimate":estimate(&weights,false),"bars":bars.iter().map(|(bar,w)|json!({"bar":bar,"triad":estimate(w,true)})).collect::<Vec<_>>(),"basis":"Unmuted non-pattern MIDI, weighted by duration. Estimates only."}),
+        json!({"key_estimate":estimate(&weights,false),"bars":bars.iter().map(|(bar,w)|json!({"bar":bar,"triad":estimate(w,true)})).collect::<Vec<_>>(),"basis":"Unmuted pitched MIDI (drum tracks and GM channel 10 notes excluded), weighted by duration. Estimates only."}),
     )
 }

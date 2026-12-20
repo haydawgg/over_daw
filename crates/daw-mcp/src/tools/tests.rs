@@ -1166,7 +1166,7 @@ fn batch_preview_validates_dependent_actions_without_committing() {
 
     batch["dry_run"] = json!("false");
     let error = call_tool_with_discovery(&mut host, "batch", &batch).unwrap_err();
-    assert!(error.contains("must be a boolean"));
+    assert!(error.contains("`dry_run` must be boolean"), "{error}");
     assert_eq!(host.project.tracks.len(), initial_tracks);
     assert_eq!(host.edits.undo_len(), 0);
     assert_eq!(host.last_sync, EditSync::NONE);
@@ -1201,7 +1201,7 @@ fn preview_and_commit_reject_the_same_project_wide_note_budget() {
     assert!(host.project.validate_loop_budgets().is_ok());
     let before = host.project.clone();
     let mut batch = json!({"actions": [
-        {"tool":"write_midi_notes","args":{"track":t,"clip_id":c,"notes":[{"pitch":"D4"}]}}
+        {"tool":"write_midi_notes","args":{"track":t,"clip_id":c,"notes":[{"pitch":"D4","start":0}]}}
     ]});
     let real_error = call_tool_with_discovery(&mut host, "batch", &batch).unwrap_err();
     assert!(real_error.contains("compiled note events"), "{real_error}");
@@ -1707,6 +1707,7 @@ fn linked_audio_move_previews_and_moves_both_mics_or_changes_neither() {
     assert_eq!(h.project, before);
 }
 
+mod coproducer_fixes;
 mod musical_integrity;
 
 mod timeline_audio;
