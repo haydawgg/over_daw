@@ -1212,7 +1212,7 @@ fn repair_wav_header_from_file_len(path: &Path) -> std::io::Result<u64> {
 /// and returns the recovered files. A journal whose `.lock` sidecar is
 /// held by a live process is left alone; an unlocked journal is repaired
 /// (torn headers included) and moved, or deleted when it holds no audio.
-/// Production startup uses [`recover_orphans_with_persisted`]; this plain
+/// Production startup uses [`recover_orphans_report`]; this plain
 /// form remains for tests.
 #[cfg(test)]
 pub(crate) fn recover_orphans(journal: &Path, recovered: &Path) -> Vec<PathBuf> {
@@ -1226,12 +1226,31 @@ pub(crate) fn recover_orphans(journal: &Path, recovered: &Path) -> Vec<PathBuf> 
 /// journal parts are cleaned up (the same release a landed take performs
 /// after its snapshot persists). Moving it would strand the clip the
 /// snapshot restores.
+#[cfg(test)]
 pub(crate) fn recover_orphans_with_persisted(
     journal: &Path,
     recovered: &Path,
     persisted: &[PathBuf],
 ) -> Vec<PathBuf> {
-    recover_orphans_inner(journal, recovered, persisted, stage_recovered_manifest)
+    recover_orphans_report(journal, recovered, persisted).0
+}
+
+/// Retained transactions are surfaced separately: an offline project drive
+/// cannot be recovered as a finished take from its unverified raw audio.
+pub(crate) fn recover_orphans_report(
+    journal: &Path,
+    recovered: &Path,
+    persisted: &[PathBuf],
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut offline = Vec::new();
+    let moved = recover_orphans_scan(
+        journal,
+        recovered,
+        persisted,
+        stage_recovered_manifest,
+        |path| offline.push(path.to_owned()),
+    );
+    (moved, offline)
 }
 
 fn stage_recovered_manifest(
@@ -1342,11 +1361,22 @@ fn has_recovery_manifest(path: &Path) -> bool {
     )
 }
 
+#[cfg(test)]
 fn recover_orphans_inner(
     journal: &Path,
     recovered: &Path,
     persisted: &[PathBuf],
     stage_manifest: impl Fn(&Path, &[u8]) -> io::Result<daw_core::file_io::AtomicFile>,
+) -> Vec<PathBuf> {
+    recover_orphans_scan(journal, recovered, persisted, stage_manifest, |_| {})
+}
+
+fn recover_orphans_scan(
+    journal: &Path,
+    recovered: &Path,
+    persisted: &[PathBuf],
+    stage_manifest: impl Fn(&Path, &[u8]) -> io::Result<daw_core::file_io::AtomicFile>,
+    mut offline: impl FnMut(&Path),
 ) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(journal) else {
         return Vec::new();
@@ -1372,10 +1402,12 @@ fn recover_orphans_inner(
         };
         match manifest.published_path.try_exists() {
             Ok(true) => {}
+            // A published take can live on a removable drive. Its local
+            // journal may be untrimmed or split into parts; it isn't proof
+            // the raw WAV can stand in for the published one. Keep the
+            // placement and its leased parts together until the next scan.
             Ok(false) => {
-                // Nothing left to recover; the journal (if any) is handled
-                // by the loop below.
-                let _ = std::fs::remove_file(manifest_path);
+                offline(&manifest.published_path);
                 continue;
             }
             // An inaccessible path isn't evidence that the WAV is gone.
