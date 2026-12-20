@@ -33,12 +33,18 @@ impl Role {
 }
 
 struct Ev {
+    rack_drum: Option<&'static str>,
     pitch: u8,
     velocity: u8,
     start: u64,
     end: u64,
 }
 
+impl Ev {
+    fn drum(&self) -> &'static str {
+        self.rack_drum.unwrap_or_else(|| drum_class(self.pitch))
+    }
+}
 struct Part<'a> {
     track: &'a Track,
     role: Role,
@@ -174,12 +180,12 @@ fn window(p: &Project, a: &Map<String, Value>) -> Result<(Grid, bool), String> {
     Ok((Grid { first, starts }, truncated))
 }
 
-fn role_of(t: &Track, events: &[Ev]) -> Role {
+fn role_of(t: &Track, events: &[Ev], pitched_rack: bool) -> Role {
     let drum_plugin = t
         .clap_instrument
         .as_ref()
         .is_some_and(|c| c.plugin_id == daw_plugins::DRUMS_ID || c.plugin_id == DRUM_RACK_ID);
-    if drum_plugin || t.clips.iter().any(|c| c.pattern.is_some()) {
+    if !pitched_rack && (drum_plugin || t.clips.iter().any(|c| c.pattern.is_some())) {
         return Role::Drums;
     }
     let name = t.name.to_ascii_lowercase();
@@ -205,7 +211,78 @@ struct EventBudget {
 }
 
 /// Reads a track's notes and audio placements inside the window.
-fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut EventBudget) -> Part<'a> {
+fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut EventBudget) -> Vec<Part<'a>> {
+    // Sampler addresses are not sounding notes. Respect an explicitly named
+    // pitch ("Ab1", "G1 to G2 lift"); don't read model numbers like "808" as keys.
+    // Mixed racks retain a separate percussion part for unlabeled drum pads.
+    let mut mapped = [None; daw_plugins::PAD_COUNT];
+    let mut classes = [None; daw_plugins::PAD_COUNT];
+    let mut muted = [false; daw_plugins::PAD_COUNT];
+    if let Some(cfg) = t
+        .clap_instrument
+        .as_ref()
+        .filter(|c| c.plugin_id == DRUM_RACK_ID)
+    {
+        let metas = daw_engine::sample_refs::pad_metas(&cfg.state_blob);
+        let solo = metas.iter().any(|m| m.solo);
+        for (i, m) in metas.iter().enumerate() {
+            muted[i] = m.muted || solo && !m.solo;
+            if m.name.is_empty() {
+                continue;
+            } // unlabelled pads retain the kit's GM fallback
+            let mut words = m
+                .name
+                .split(|c: char| c.is_whitespace() || matches!(c, '_' | '.' | '(' | ')'));
+            let pitch = |s: &str| {
+                (s.len() <= 7
+                    && matches!(
+                        s.as_bytes().first().map(u8::to_ascii_uppercase),
+                        Some(b'A'..=b'G')
+                    ))
+                .then(|| parse_pitch(&json!(s)).ok())
+                .flatten()
+            };
+            let label = m.name.to_ascii_lowercase();
+            let track = t.name.to_ascii_lowercase();
+            let drum = |text: &str| {
+                [
+                    "kick", "snare", "clap", "rim", "hat", "cymbal", "crash", "ride", "tom",
+                ]
+                .into_iter()
+                .find_map(|word| {
+                    text.split(|c: char| !c.is_alphanumeric())
+                        .any(|t| t == word || t.strip_suffix('s') == Some(word))
+                        .then_some(match word {
+                            "rim" | "snare" => "snare",
+                            "hat" => "hats",
+                            "ride" | "crash" | "cymbal" => "cymbals",
+                            "tom" => "toms",
+                            "kick" => "kick",
+                            _ => "clap",
+                        })
+                })
+            };
+            // A leading note is an explicit *sounding* pitch. File-stem root hints
+            // elsewhere (e.g. "Iron motor G1") use the pad's playback transpose.
+            mapped[i] = words.next().and_then(pitch).or_else(|| {
+                if drum(&label).is_some() {
+                    return None;
+                }
+                let root = words.find_map(pitch)?;
+                Some(
+                    (f32::from(root) + m.pitch_semitones)
+                        .round()
+                        .clamp(0., 127.) as u8,
+                )
+            });
+            classes[i] = Some(
+                drum(&label)
+                    .or_else(|| drum(&track))
+                    .unwrap_or("percussion"),
+            );
+        }
+    }
+    let mut pitched = Vec::new();
     let (ws, we) = (grid.begin(), grid.end());
     let mut events = Vec::new();
     for c in t.clips.iter().filter(|c| {
@@ -221,14 +298,41 @@ fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut EventBudget) -> Part<'a> 
                 break;
             }
             budget.used += 1;
-            events.push(Ev {
-                pitch: n.pitch,
+            let pad = n
+                .pitch
+                .checked_sub(daw_plugins::RACK_BASE_KEY)
+                .map(usize::from)
+                .filter(|i| *i < mapped.len());
+            if pad.is_some_and(|i| muted[i]) {
+                continue;
+            }
+            let note = pad.and_then(|i| mapped[i]);
+            let dest = if note.is_some() {
+                &mut pitched
+            } else {
+                &mut events
+            };
+            dest.push(Ev {
+                rack_drum: pad.and_then(|i| classes[i]),
+                pitch: note.unwrap_or(n.pitch),
                 velocity: n.velocity,
                 start,
                 end: c.start_tick.saturating_add(y),
             });
         }
     }
+    let mut parts = Vec::with_capacity(2);
+    if !pitched.is_empty() {
+        parts.push(make_part(t, grid, pitched, true));
+    }
+    if !events.is_empty() || !t.audio_clips.is_empty() {
+        parts.push(make_part(t, grid, events, false));
+    }
+    parts
+}
+
+fn make_part<'a>(t: &'a Track, grid: &Grid, mut events: Vec<Ev>, pitched_rack: bool) -> Part<'a> {
+    let (ws, we) = (grid.begin(), grid.end());
     events.sort_unstable_by_key(|e| (e.start, e.pitch));
     let mut midi = vec![Vec::new(); grid.count()];
     for e in &events {
@@ -236,7 +340,7 @@ fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut EventBudget) -> Part<'a> 
         midi[bar].push((e.pitch, e.start - grid.starts[bar], e.velocity));
     }
     let mut audio = vec![Vec::new(); grid.count()];
-    for c in t.audio_clips.iter().filter(|c| !c.muted) {
+    for c in t.audio_clips.iter().filter(|c| !c.muted && !pitched_rack) {
         let (s, e) = (c.start_tick, c.start_tick.saturating_add(c.length_ticks));
         if s >= we || e <= ws {
             continue;
@@ -277,7 +381,7 @@ fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut EventBudget) -> Part<'a> 
             hash_of(&(&*m, &*a))
         })
         .collect();
-    let role = role_of(t, &events);
+    let role = role_of(t, &events, pitched_rack);
     Part {
         track: t,
         role,
@@ -368,10 +472,11 @@ pub(super) fn full_report(p: &Project, a: &Map<String, Value>) -> Result<Value, 
                 skipped.push(json!({"track_id":t.id,"track":t.name,"reason":"frozen; its rendered audio is not analyzed"}));
                 continue;
             }
-            let part = collect(t, &grid, &mut budget);
-            if part.bars.iter().any(|&b| b != 0) {
-                parts.push(part);
-            }
+            parts.extend(
+                collect(t, &grid, &mut budget)
+                    .into_iter()
+                    .filter(|part| part.bars.iter().any(|&b| b != 0)),
+            );
         }
     }
     let mut r = Report::default();
@@ -524,10 +629,7 @@ fn part_stats(p: &Part) -> Value {
             json!(ev.iter().map(|e| e.velocity).collect::<HashSet<_>>().len());
     }
     if p.role == Role::Drums && !ev.is_empty() {
-        let lanes = ev
-            .iter()
-            .map(|e| drum_class(e.pitch))
-            .collect::<BTreeSet<_>>();
+        let lanes = ev.iter().map(|e| e.drum()).collect::<BTreeSet<_>>();
         let off = ev.iter().filter(|e| e.start % STEP != 0).count();
         s["lanes"] = json!(lanes);
         s["off_grid_pct"] = json!((off * 100 / ev.len()) as u64);
@@ -565,7 +667,7 @@ fn lint_velocity(r: &mut Report, part: &Part) {
     let mut groups: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
     for e in &part.events {
         let class = if part.role == Role::Drums {
-            drum_class(e.pitch)
+            e.drum()
         } else {
             "notes"
         };
@@ -604,7 +706,7 @@ fn lint_grid(r: &mut Report, part: &Part) {
     let hats = part
         .events
         .iter()
-        .filter(|e| drum_class(e.pitch) == "hats")
+        .filter(|e| e.drum() == "hats")
         .collect::<Vec<_>>();
     if hats.len() < 16 || hats.iter().any(|e| e.start % STEP != 0) {
         return;
@@ -630,7 +732,7 @@ fn lint_low_end(r: &mut Report, grid: &Grid, parts: &[Part], drum_ids: &HashSet<
         .iter()
         .filter(|p| p.role == Role::Drums)
         .flat_map(|p| p.events.iter())
-        .filter(|e| drum_class(e.pitch) == "kick")
+        .filter(|e| e.drum() == "kick")
         .map(|e| e.start)
         .collect::<Vec<_>>();
     kicks.sort_unstable();
@@ -1109,13 +1211,14 @@ pub(super) fn drum_onsets(p: &Project) -> DrumOnsets {
     let mut budget = EventBudget::default();
     let mut hits = Vec::new();
     for t in p.tracks.iter().filter(|t| !t.muted && !t.is_frozen()) {
-        let part = collect(t, &grid, &mut budget);
-        if part.role != Role::Drums {
-            continue;
-        }
-        for e in &part.events {
-            let bar = grid.index(e.start);
-            hits.push((drum_class(e.pitch), bar, e.start - grid.starts[bar]));
+        for part in collect(t, &grid, &mut budget) {
+            if part.role != Role::Drums {
+                continue;
+            }
+            for e in &part.events {
+                let bar = grid.index(e.start);
+                hits.push((e.drum(), bar, e.start - grid.starts[bar]));
+            }
         }
     }
     hits.sort_by_key(|&(class, bar, at)| (class, bar, at));
@@ -1152,49 +1255,50 @@ pub(super) fn song_shape(p: &Project) -> Vec<PartShape> {
     let mut budget = EventBudget::default();
     let mut shapes = Vec::new();
     for t in p.tracks.iter().filter(|t| !t.muted && !t.is_frozen()) {
-        let part = collect(t, &grid, &mut budget);
-        if part.bars.iter().all(|&b| b == 0) {
-            continue;
-        }
-        let mut onsets: BTreeMap<u64, u8> = BTreeMap::new();
-        let mut pitch_time = [0u64; 12];
-        let mut first: Option<(u64, u8)> = None;
-        let mut bar_first: Vec<Option<(u64, u8)>> = vec![None; grid.count()];
-        for e in &part.events {
-            let top = onsets.entry(e.start).or_insert(e.pitch);
-            *top = (*top).max(e.pitch);
-            pitch_time[usize::from(e.pitch % 12)] += e.end.saturating_sub(e.start).max(1);
-            let earlier = |f: Option<(u64, u8)>| {
-                f.is_none_or(|(at, low)| e.start < at || (e.start == at && e.pitch < low))
-            };
-            if earlier(first) {
-                first = Some((e.start, e.pitch));
+        for part in collect(t, &grid, &mut budget) {
+            if part.bars.iter().all(|&b| b == 0) {
+                continue;
             }
-            if let Some(slot) = bar_first.get_mut(grid.index(e.start))
-                && earlier(*slot)
-            {
-                *slot = Some((e.start, e.pitch));
+            let mut onsets: BTreeMap<u64, u8> = BTreeMap::new();
+            let mut pitch_time = [0u64; 12];
+            let mut first: Option<(u64, u8)> = None;
+            let mut bar_first: Vec<Option<(u64, u8)>> = vec![None; grid.count()];
+            for e in &part.events {
+                let top = onsets.entry(e.start).or_insert(e.pitch);
+                *top = (*top).max(e.pitch);
+                pitch_time[usize::from(e.pitch % 12)] += e.end.saturating_sub(e.start).max(1);
+                let earlier = |f: Option<(u64, u8)>| {
+                    f.is_none_or(|(at, low)| e.start < at || (e.start == at && e.pitch < low))
+                };
+                if earlier(first) {
+                    first = Some((e.start, e.pitch));
+                }
+                if let Some(slot) = bar_first.get_mut(grid.index(e.start))
+                    && earlier(*slot)
+                {
+                    *slot = Some((e.start, e.pitch));
+                }
             }
+            shapes.push(PartShape {
+                name: t.name.clone(),
+                role: part.role.label(),
+                bars: part.bars.clone(),
+                top_line: onsets.into_values().collect(),
+                bends: t
+                    .clips
+                    .iter()
+                    .filter(|c| !c.muted)
+                    .flat_map(|c| &c.control_events)
+                    .filter(|e| e.kind == daw_core::MidiControlKind::PitchBend)
+                    .count(),
+                pitch_time,
+                first_low: first.map(|(_, pitch)| pitch),
+                bar_low: bar_first
+                    .iter()
+                    .map(|f| f.map(|(_, pitch)| pitch))
+                    .collect(),
+            });
         }
-        shapes.push(PartShape {
-            name: t.name.clone(),
-            role: part.role.label(),
-            bars: part.bars.clone(),
-            top_line: onsets.into_values().collect(),
-            bends: t
-                .clips
-                .iter()
-                .filter(|c| !c.muted)
-                .flat_map(|c| &c.control_events)
-                .filter(|e| e.kind == daw_core::MidiControlKind::PitchBend)
-                .count(),
-            pitch_time,
-            first_low: first.map(|(_, pitch)| pitch),
-            bar_low: bar_first
-                .iter()
-                .map(|f| f.map(|(_, pitch)| pitch))
-                .collect(),
-        });
     }
     shapes
 }

@@ -36,6 +36,7 @@ fn comparison(previous: &Value, current: &Value) -> Option<Value> {
         "before": before, "after": after,
         "delta": {
             "peak_dbfs": delta("peak_dbfs"),
+            "true_peak_dbtp":delta("true_peak_dbtp"),
             "rms_dbfs": delta("rms_dbfs"),
             "integrated_lufs": delta("integrated_lufs"),
             "crest_factor_db": delta("crest_factor_db"),
@@ -222,7 +223,8 @@ pub(super) fn draw_report(ui: &mut egui::Ui, report: &Value) {
                 }
                 ui.end_row();
                 for (label, key) in [
-                    ("Peak (dBFS)", "peak_dbfs"),
+                    ("Sample peak (dBFS)", "peak_dbfs"),
+                    ("True peak (dBTP)", "true_peak_dbtp"),
                     ("RMS (dBFS)", "rms_dbfs"),
                     ("Loudness (LUFS)", "integrated_lufs"),
                     ("Crest (dB)", "crest_factor_db"),

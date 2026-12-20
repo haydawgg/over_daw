@@ -281,17 +281,17 @@ pub fn call_tool(
         }
         "apply_preview" => accept_preview(host, preview::required_id(args_obj)?),
         "combine_directions" => Err("Combining directions requires the desktop comparison.".into()),
-        "audition_preview" => Err("Audition requires the desktop audio worker".into()),
+        "audition_preview" | "compare_reference" => Err("Audition requires the desktop audio worker".into()),
         "get_recording_status" => takes::recording_status(host, args_obj),
         "list_clip_takes" => takes::list(host.project(), args_obj),
         "list_midi_expression" => expression::list(host.project(), args_obj),
         "get_clip_edit_scope" => clip_placement::scope(host.project(), args_obj),
         // A standalone request stages, never publishes. It uses exactly the same
         // stale-preview / recording / write-access guards as a take in a batch.
-        "choose_clip_take" | "edit_midi_expression" | "place_arrangement_clips" => handle_batch(
+        "choose_clip_take" | "edit_midi_expression" | "write_pitch_glide" | "load_sampler_instrument" | "place_arrangement_clips" => handle_batch(
             host,
             json!({"dry_run":true,"keep_previous":true,
-            "label":match name {"choose_clip_take"=>"Choose recorded take","edit_midi_expression"=>"Edit MIDI expression",_=>"Place arrangement clips"},"actions":[{"tool":name,"args":args_obj}]})
+            "label":match name {"choose_clip_take"=>"Choose recorded take","edit_midi_expression"=>"Edit MIDI expression","write_pitch_glide"=>"Write pitch glide","load_sampler_instrument"=>"Load chromatic sample",_=>"Place arrangement clips"},"actions":[{"tool":name,"args":args_obj}]})
             .as_object()
             .unwrap(),
         ),
@@ -488,7 +488,11 @@ fn handle_batch(
         };
         if matches!(
             tool,
-            "choose_clip_take" | "edit_midi_expression" | "place_arrangement_clips"
+            "choose_clip_take"
+                | "edit_midi_expression"
+                | "write_pitch_glide"
+                | "load_sampler_instrument"
+                | "place_arrangement_clips"
         ) && !dry_run
         {
             return Err(batch_error(
@@ -514,7 +518,10 @@ fn handle_batch(
     let discovered = host.discovered_plugins().to_vec();
     let mut decoded_samples = HashMap::new();
     for (idx, (tool, tool_args)) in parsed_actions.iter().enumerate() {
-        if matches!(tool.as_str(), "load_drum_rack_pad" | "place_audio_sample") {
+        if matches!(
+            tool.as_str(),
+            "load_drum_rack_pad" | "place_audio_sample" | "load_sampler_instrument"
+        ) {
             predecode_sample(host, tool, tool_args, &mut decoded_samples)
                 .map_err(|e| batch_error(idx, tool, "sample_path", &e))?;
         }
@@ -624,11 +631,15 @@ fn predecode_sample(
     if let Some(reason) = host.edit_blocker() {
         return Err(reason);
     }
-    let timeline = tool == "place_audio_sample";
+    let timeline = matches!(tool, "place_audio_sample" | "load_sampler_instrument");
     let (path, limit) = if timeline {
         (
             host.memory().timeline_sample_path(args)?,
-            MAX_RACK_TOTAL_FRAMES,
+            if tool == "load_sampler_instrument" {
+                daw_plugins::sampler::MAX_SAMPLE_FRAMES
+            } else {
+                MAX_RACK_TOTAL_FRAMES
+            },
         )
     } else {
         if args.get("clear").and_then(Value::as_bool) == Some(true) {
@@ -728,6 +739,8 @@ pub(crate) fn supports_batch_action(name: &str) -> bool {
             | "apply_groove"
             | "choose_clip_take"
             | "edit_midi_expression"
+            | "write_pitch_glide"
+            | "load_sampler_instrument"
             | "place_arrangement_clips"
             | "mix_snapshot"
             | "create_track"
@@ -755,14 +768,14 @@ fn sync_for_action(name: &str) -> EditSync {
         }
         "edit_clips" | "edit_drum_hits" | "apply_groove" => EditSync::SEQUENCE,
         "edit_audio_clips" | "place_audio_sample" => EditSync::AUDIO,
-        "edit_midi_expression" => EditSync::SEQUENCE,
+        "edit_midi_expression" | "write_pitch_glide" => EditSync::SEQUENCE,
         "choose_clip_take" | "place_arrangement_clips" => EditSync::AUDIO | EditSync::SEQUENCE,
         "set_track_mix" | "edit_automation" | "mix_snapshot" => {
             EditSync::TRACKS | EditSync::SEQUENCE
         }
         "create_track" | "delete_track" | "set_synth_patch" => EditSync::TRACKS,
         "mount_plugin" | "set_plugin_params" | "set_sidechain" => EditSync::PLUGINS,
-        "load_drum_rack_pad" => EditSync::CLAP | EditSync::SEQUENCE,
+        "load_drum_rack_pad" | "load_sampler_instrument" => EditSync::CLAP | EditSync::SEQUENCE,
         "set_tempo_meter_loop" => EditSync::TEMPO | EditSync::TRACKS,
         "upsert_drum_pattern"
         | "write_midi_notes"
@@ -791,6 +804,10 @@ fn apply_project_action(
         }
         "edit_automation" => production::automation(project, args, focus),
         "edit_midi_expression" => expression::edit(project, args, focus),
+        "write_pitch_glide" => expression::glide(project, args, focus),
+        "load_sampler_instrument" => {
+            timeline_audio::load_sampler(project, args, decoded_samples, focus)
+        }
         "place_arrangement_clips" => clip_placement::place(project, args, focus),
         "choose_clip_take" => takes::choose(project, args, focus),
         "mix_snapshot" => production::mix(project, args),
@@ -3068,18 +3085,33 @@ fn action_edit_midi_notes(
         .get("velocity")
         .and_then(Value::as_u64)
         .map(|v| v.clamp(1, 127) as u8);
+    let tick_alias = |alias: &str, musical: &str, minimum: u64| -> Result<Option<u64>, String> {
+        let Some(v) = args.get(alias) else {
+            return Ok(None);
+        };
+        if args.contains_key(musical) {
+            return Err(format!("Use {alias} or {musical}, not both"));
+        }
+        v.as_u64()
+            .filter(|n| *n >= minimum)
+            .map(Some)
+            .ok_or_else(|| format!("{alias} must be an integer >= {minimum} (PPQ ticks)"))
+    };
+    let start_ticks = tick_alias("start_tick", "start", 0)?;
+    let duration_ticks = tick_alias("duration_ticks", "duration", 1)?;
     let new_start = args
         .get("start")
-        .or_else(|| args.get("start_tick"))
         .map(|v| parse_position(v, &meter))
-        .transpose()?;
+        .transpose()?
+        .or(start_ticks);
     let start_delta_ticks = args.get("start_delta_ticks").and_then(Value::as_i64);
-    let new_duration = args.get("duration").or_else(|| args.get("duration_ticks"));
+    let new_duration = args.get("duration");
 
     if new_pitch.is_none()
         && new_velocity.is_none()
         && new_start.is_none()
         && start_delta_ticks.is_none()
+        && duration_ticks.is_none()
         && new_duration.is_none()
     {
         return Err(
@@ -3114,8 +3146,11 @@ fn action_edit_midi_notes(
         if let Some(vel) = new_velocity {
             changed |= project.set_note_velocity(track_id, clip_id, *nid, vel);
         }
-        if let Some(value) = new_duration {
-            let dur = parse_duration(value, &meter, target_start)?;
+        if let Some(dur) = new_duration
+            .map(|value| parse_duration(value, &meter, target_start))
+            .transpose()?
+            .or(duration_ticks)
+        {
             changed |= project.resize_note(track_id, clip_id, *nid, dur);
         }
         if changed {

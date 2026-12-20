@@ -1178,6 +1178,13 @@ impl AudioBufferCache {
         self.failed.get(path).map(String::as_str)
     }
 
+    /// Forget a file whose *contents* changed at the same path. Replacing the
+    /// source Arc also makes all tempo-render requests for it obsolete.
+    pub fn invalidate_source(&mut self, path: &Path) {
+        self.entries.remove(path);
+        self.failed.remove(path);
+    }
+
     /// Inserts an already-decoded buffer under `path`, clearing any prior cached failure.
     pub fn insert(&mut self, path: impl Into<PathBuf>, buffer: Arc<DecodedAudio>) {
         let path = path.into();

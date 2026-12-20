@@ -1,5 +1,6 @@
 //! Render the original and up to four staged directions offline. Never swap the live project.
 mod cache;
+pub(super) mod media;
 pub(super) use cache::Cache;
 mod combine;
 mod critique;
@@ -26,6 +27,7 @@ struct RenderedVersion {
 }
 
 struct Comparison {
+    media: Arc<media::Media>,
     render_stats: Value,
     // Index zero is always the original. Directions follow in letter order.
     versions: Vec<RenderedVersion>,
@@ -50,7 +52,7 @@ impl Drop for Audition {
     }
 }
 
-fn attenuate(audio: &Arc<DecodedAudio>, db: f64) -> Arc<DecodedAudio> {
+pub(super) fn attenuate(audio: &Arc<DecodedAudio>, db: f64) -> Arc<DecodedAudio> {
     if db >= 0. {
         return Arc::clone(audio);
     }
@@ -119,6 +121,16 @@ fn render_comparison(
     let run = cache::Run::new(cache);
     let render = |job, cancel: &AtomicBool| run.bounce(job, cancel, &worker);
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let media = Arc::new(media::Media::capture(
+        projects.iter().chain(
+            briefs
+                .iter()
+                .flatten()
+                .filter_map(|b| b.locked_parent.as_ref().map(|(p, _)| p)),
+        ),
+        origin.as_deref(),
+        cancel,
+    )?);
     let protected = briefs.is_some();
     let mut blocked = if let Some(briefs) = &briefs {
         protection::verify(
@@ -231,7 +243,9 @@ fn render_comparison(
     if let Some(briefs) = briefs {
         critique::review(&mut versions, &phrases, &briefs, &projects, range);
     }
+    media.recheck(cancel)?;
     Ok(Comparison {
+        media,
         render_stats: run.stats(start),
         versions,
         metric,
@@ -256,6 +270,25 @@ impl Audition {
 }
 
 impl DawApp {
+    pub(super) fn poll_reviewed_reloads(&mut self) {
+        if self.media_loader.is_loading() {
+            return;
+        }
+        self.coproducer.refresh_in_flight = false;
+        if self.coproducer.refresh_paths.is_empty()
+            || self.coproducer_mutation_guard().is_err()
+            || self.transport.playing_target(&self.project.transport)
+        {
+            return;
+        }
+        if let Some(path) = self.coproducer.refresh_paths.pop_first() {
+            self.audio_cache.invalidate_source(&path);
+            // Existing restore-in-place path refreshes decoded clips, stretched
+            // audio and mounted sampler/SoundFont state. It adds no edit step.
+            self.relink_audio(path.clone(), path);
+            self.coproducer.refresh_in_flight = true;
+        }
+    }
     pub(super) fn check_direction(&self, id: &str) -> Result<(), String> {
         let state = &self.coproducer;
         let preview = state
@@ -266,6 +299,12 @@ impl DawApp {
             .ok_or("Preview unavailable")?;
         if preview.outdated_parts() {
             return Err(parts::OUTDATED.into());
+        }
+        if state.reviewed_media.get(id).is_some_and(|m| m.stale()) {
+            return Err(media::STALE.into());
+        }
+        if !state.refresh_paths.is_empty() || state.refresh_in_flight {
+            return Err("Wait for the updated source audio to finish loading.".into());
         }
         if !preview.grouped() {
             return Ok(());
@@ -401,6 +440,36 @@ impl DawApp {
             parts.poll();
         }
         if let Some(Ok(audio)) = &mut a.result {
+            // Keep receipts on ordinary (non-grouped) previews too. Stopping
+            // playback or closing the comparison must not bypass Apply checks.
+            self.coproducer.reviewed_media.retain(|id, _| {
+                self.coproducer
+                    .preview
+                    .iter()
+                    .chain(self.coproducer.memory.alternatives())
+                    .any(|p| p.id() == id)
+            });
+            if !audio.media.is_empty() {
+                for id in &a.ids {
+                    if self
+                        .coproducer
+                        .reviewed_media
+                        .get(id)
+                        .is_some_and(|m| Arc::ptr_eq(m, &audio.media))
+                    {
+                        continue;
+                    }
+                    if let Some(previous) = self
+                        .coproducer
+                        .reviewed_media
+                        .insert(id.clone(), audio.media.clone())
+                    {
+                        self.coproducer
+                            .refresh_paths
+                            .extend(audio.media.changed_since(&previous).cloned());
+                    }
+                }
+            }
             for p in self
                 .coproducer
                 .preview
@@ -618,6 +687,11 @@ impl DawApp {
             return Ok(json!({"status":"stopped"}));
         }
         if action == "status" {
+            if !self.coproducer.refresh_paths.is_empty() || self.coproducer.refresh_in_flight {
+                return Ok(
+                    json!({"status":"rendering","reason":"Reloading changed source audio","range":a.range,"preview_ids":a.ids}),
+                );
+            }
             if a.refine.pending.is_some() && a.refine.report["parent_id"] == id {
                 return Ok(
                     json!({"status":"rendering","refinement":a.refine.report,"range":a.range,"preview_ids":a.ids}),
@@ -1080,7 +1154,11 @@ fn show_peak(ui: &mut egui::Ui, mix: &Value) {
     if mix["peak_amplitude"].as_f64().is_some_and(|x| x < 1e-5) {
         ui.weak("Silent in this range");
     } else if let Some(peak) = mix["peak_dbfs"].as_f64() {
-        ui.small(format!("Peak {peak:.1} dBFS"));
+        if let Some(tp) = mix["true_peak_dbtp"].as_f64() {
+            ui.small(format!("Sample {peak:.1} dBFS · True {tp:.2} dBTP"));
+        } else {
+            ui.small(format!("Sample peak {peak:.1} dBFS"));
+        }
     }
 }
 

@@ -427,6 +427,12 @@ pub(super) fn review(
                 "Clipping detected. Reduce overlapping accents or lower their velocities.".into(),
             );
         }
+        if v.mix["true_peak_over"] == true {
+            r.notes.push(
+                "Inter-sample peak exceeds 0 dBTP. Lower the output and verify a fresh bounce."
+                    .into(),
+            );
+        }
         let brief = &briefs[i - 1];
         r.combination = brief.combination;
         r.combined_peers = briefs
