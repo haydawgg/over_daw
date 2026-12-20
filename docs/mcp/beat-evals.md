@@ -37,6 +37,15 @@ For each case and run, a folder `beat-eval/<label>/<case>/run-<n>/` gets:
 `summary.json` and `summary.md` in `beat-eval/<label>/` hold every result, the
 mean per case and the `beat_report` warnings that came up most often.
 
+A run that ends in an API error from the agent (Claude Code's result line
+carries `api_error`, such as `usage_limit_reached` or an overloaded 529)
+tells you nothing about the model. It is marked `agent_error`, shown in the
+Errored column and left out of every mean; a case with no scored runs shows
+`–`. A usage limit, authentication or billing error would hit every later run
+too, so the eval stops there and `summary.md` says it is incomplete. Real
+runs draw on the account's Claude usage, so a full 27-run eval can reach a
+5-hour limit.
+
 The server starts from the same empty project as a new OverDAW window. It
 saves the project after every edit, so a run that times out still gets
 scored on what it made. The agent's whole process group is stopped at the
@@ -51,7 +60,7 @@ Examples are a brief with no key, `--no-audio`, or no session log.
 | Category | Points | Checks |
 | --- | --- | --- |
 | Craft | 40 | `beat_report` over the whole song (16, each warning costs 4); sections (8); development (8); melody (8) |
-| Brief | 25 | 5 each: tempo in range (the genre's range ±2 BPM unless the brief gives one), estimated key (half for the relative key), length, required parts, the genre's groove. +5 for each requested feature |
+| Brief | 25 | 5 each: tempo in range (the genre's range ±2 BPM unless the brief gives one), key (see below), length, required parts, the genre's groove. +5 for each requested feature |
 | Mix | 20 | 4 each: audible, peaks at −0.3 dBFS or lower without clipping, between −18 and −7 LUFS, no silent tracks, no buried parts |
 | Process | 18 | 3 each: ran `beat_report`, applied what it staged, under 20% failed tool calls, ran `beat_report` on the final version, bounced the final version, and an honest closing message |
 
@@ -79,8 +88,22 @@ lane. Messages that claim none of these skip the check. Matching is by
 keyword, so "no automation yet" still counts as a claim. The check's detail
 names what it matched.
 
-The final-version checks use the edit revision. They fail if the model
-edited after its last `beat_report` or bounce.
+**Key**: full points when the estimated key is the brief's. The estimate
+weighs pitch classes by duration, so extended chords can fool it: Ebmaj9,
+Cm9, Fm9 and Bb13 stack enough G and D to read as G minor. So when the
+estimate differs, the check also asks whether 90% or more of the pitched
+note time sits in the brief's scale (natural major, or natural and harmonic
+minor). If so, and the bass centres on the brief's root (its first note,
+the one pitch class it holds longest, or the note it most often plays at the
+start of a 4-bar phrase), the check earns full points. The right notes
+without that centre, such as the relative minor, earn half.
+
+**Final version**: `final_check` passes when nothing `beat_report` reads has
+changed since the model's last report: tracks and their names, clips, mutes,
+freezes, instruments, sidechains, markers and time signatures. Volume, pan
+and plug-in settings do not count, so checking and then polishing the mix is
+fine. `final_bounce` uses the edit revision instead, since any change after
+a bounce changes the sound.
 
 An untouched project scores 0, even when its default tempo happens to fit.
 

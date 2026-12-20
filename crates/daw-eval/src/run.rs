@@ -88,30 +88,50 @@ pub fn run(opts: &RunOptions) -> Result<Value, String> {
         .canonicalize()
         .map_err(|e| format!("could not resolve {}: {e}", root.display()))?;
     let mut results = Vec::new();
+    let mut stopped = None;
     let total = cases.len() * opts.runs as usize;
-    for case in &cases {
+    'cases: for case in &cases {
         for n in 1..=opts.runs {
             let dir = root.join(&case.id).join(format!("run-{n}"));
             eprintln!("[{}/{total}] {} run {n} …", results.len() + 1, case.id);
             let row = run_one(opts, &opts.cases.prompt(case), &case.brief, &dir)
                 .map_err(|e| format!("{} run {n}: {e}", case.id))?;
-            eprintln!(
-                "        score {}{}",
-                row["score"],
-                if row["timed_out"] == true {
-                    " (timed out)"
-                } else {
-                    ""
-                }
-            );
+            match row["agent_error"].as_str() {
+                Some(err) => eprintln!("        agent error: {err} (left out of the scores)"),
+                None => eprintln!(
+                    "        score {}{}",
+                    row["score"],
+                    if row["timed_out"] == true {
+                        " (timed out)"
+                    } else {
+                        ""
+                    }
+                ),
+            }
             let mut row = row;
             row["case"] = json!(case.id);
             row["run"] = json!(n);
             row["dir"] = json!(dir.strip_prefix(&root).unwrap_or(&dir));
+            let fatal = row["agent_error"].as_str().is_some_and(stops_the_eval);
             results.push(row);
+            if fatal {
+                let reason = format!(
+                    "stopped after {} of {total} runs: {}",
+                    results.len(),
+                    results
+                        .last()
+                        .map_or("", |r| r["agent_error"].as_str().unwrap_or(""))
+                );
+                eprintln!("{reason}");
+                stopped = Some(reason);
+                break 'cases;
+            }
         }
     }
-    let summary = summarize(opts, &results);
+    let mut summary = summarize(opts, &results);
+    if let Some(reason) = stopped {
+        summary["stopped"] = json!(reason);
+    }
     write_json(&root.join("summary.json"), &summary)?;
     std::fs::write(root.join("summary.md"), markdown(&summary))
         .map_err(|e| format!("could not write summary.md: {e}"))?;
@@ -223,6 +243,7 @@ fn run_one(opts: &RunOptions, prompt: &str, brief: &Brief, dir: &Path) -> Result
     let session = dir.join(SESSION_FILE);
     let agent_log = std::fs::read_to_string(dir.join("agent.log")).unwrap_or_default();
     let summary = closing_message(&agent_log);
+    let agent_error = agent_error(&agent_log);
     if let Some(text) = &summary {
         std::fs::write(dir.join(SUMMARY_FILE), text).map_err(|e| e.to_string())?;
     }
@@ -240,6 +261,7 @@ fn run_one(opts: &RunOptions, prompt: &str, brief: &Brief, dir: &Path) -> Result
         "warnings": card["warnings"],
         "facts": card["facts"],
         "timed_out": timed_out,
+        "agent_error": agent_error,
         "exit_code": status.and_then(|s| s.code()),
         "seconds": (seconds * 10.).round() / 10.,
         "agent": agent_stats(&agent_log),
@@ -340,6 +362,31 @@ fn agent_stats(log: &str) -> Value {
         })
 }
 
+/// The API error that ended a Claude Code session early, from its result
+/// line (`usage_limit_reached`, `overloaded_error`, …). Such a run says
+/// nothing about the model, so it is left out of the scores.
+fn agent_error(log: &str) -> Option<String> {
+    let r = log
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["type"] == "result")?;
+    if let Some(e) = r["api_error"].as_str() {
+        return Some(e.to_owned());
+    }
+    r["api_error_status"]
+        .as_u64()
+        .map(|status| format!("API error {status}"))
+}
+
+/// Errors that every later run would hit too.
+fn stops_the_eval(err: &str) -> bool {
+    matches!(
+        err,
+        "usage_limit_reached" | "authentication_error" | "billing_error" | "permission_error"
+    ) || err == "API error 401"
+}
+
 fn stop(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
@@ -420,12 +467,26 @@ fn summarize(opts: &RunOptions, results: &[Value]) -> Value {
     }
     let mut cases = Map::new();
     let mut means = Vec::new();
-    for (id, rows) in &per_case {
+    for (id, all) in &per_case {
+        let rows: Vec<&Value> = all
+            .iter()
+            .copied()
+            .filter(|r| r["agent_error"].is_null())
+            .collect();
+        let errored = all.len() - rows.len();
         let scores: Vec<f64> = rows.iter().filter_map(|r| r["score"].as_f64()).collect();
+        if scores.is_empty() {
+            cases.insert(
+                id.clone(),
+                json!({"runs": 0, "errored": errored, "mean": null, "min": null, "max": null,
+                       "categories": {}, "timed_out": 0}),
+            );
+            continue;
+        }
         let mean = mean(&scores);
         means.push(mean);
         let mut cats: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-        for r in rows {
+        for r in &rows {
             for (k, v) in r["categories"].as_object().into_iter().flatten() {
                 if let Some(v) = v.as_f64() {
                     cats.entry(k.clone()).or_default().push(v);
@@ -436,6 +497,7 @@ fn summarize(opts: &RunOptions, results: &[Value]) -> Value {
             id.clone(),
             json!({
                 "runs": rows.len(),
+                "errored": errored,
                 "mean": round1(mean),
                 "min": scores.iter().copied().fold(f64::INFINITY, f64::min),
                 "max": scores.iter().copied().fold(f64::NEG_INFINITY, f64::max),
@@ -445,7 +507,7 @@ fn summarize(opts: &RunOptions, results: &[Value]) -> Value {
         );
     }
     let mut warnings: BTreeMap<String, u64> = BTreeMap::new();
-    for r in results {
+    for r in results.iter().filter(|r| r["agent_error"].is_null()) {
         let mut seen: Vec<&str> = r["warnings"]
             .as_array()
             .into_iter()
@@ -470,7 +532,9 @@ fn summarize(opts: &RunOptions, results: &[Value]) -> Value {
         "runs_per_case": opts.runs,
         "timeout_secs": opts.timeout.as_secs(),
         "audio": opts.audio,
-        "overall": round1(mean(&means)),
+        "overall": (!means.is_empty()).then(|| round1(mean(&means))),
+        "scored_runs": results.iter().filter(|r| r["agent_error"].is_null()).count(),
+        "errored_runs": results.iter().filter(|r| !r["agent_error"].is_null()).count(),
         "cost_usd": (cost > 0.).then_some((cost * 100.).round() / 100.),
         "cases": cases,
         "warning_runs": warnings,
@@ -538,32 +602,48 @@ pub fn markdown(s: &Value) -> String {
         md,
         "**Overall: {}/100** (mean of case means)\n",
         s["overall"]
+            .as_f64()
+            .map_or("–".to_owned(), |v| v.to_string())
     );
+    if let Some(reason) = s["stopped"].as_str() {
+        let _ = writeln!(md, "**Incomplete:** {reason}.\n");
+    }
+    let errored = s["errored_runs"].as_u64().unwrap_or(0);
+    if errored > 0 {
+        let _ = writeln!(
+            md,
+            "{errored} run(s) ended in an agent API error and are left out of the scores.\n"
+        );
+    }
     let _ = writeln!(
         md,
-        "| Case | Score | Range | Craft | Brief | Mix | Process | Timed out |"
+        "| Case | Score | Range | Craft | Brief | Mix | Process | Timed out | Errored |"
     );
-    let _ = writeln!(md, "|---|---:|---:|---:|---:|---:|---:|---:|");
+    let _ = writeln!(md, "|---|---:|---:|---:|---:|---:|---:|---:|---:|");
     for (id, c) in s["cases"].as_object().into_iter().flatten() {
         let cat = |k: &str| {
             c["categories"][k]
                 .as_f64()
                 .map_or("–".to_owned(), |v| format!("{v:.0}%"))
         };
+        let show = |v: &Value| v.as_f64().map_or("–".to_owned(), |v| v.to_string());
         let _ = writeln!(
             md,
-            "| {id} | {} | {}–{} | {} | {} | {} | {} | {} |",
-            c["mean"],
-            c["min"],
-            c["max"],
+            "| {id} | {} | {}–{} | {} | {} | {} | {} | {} | {} |",
+            show(&c["mean"]),
+            show(&c["min"]),
+            show(&c["max"]),
             cat("craft"),
             cat("brief"),
             cat("mix"),
             cat("process"),
             c["timed_out"],
+            c["errored"].as_u64().unwrap_or(0),
         );
     }
-    let total = s["results"].as_array().map_or(0, Vec::len);
+    let total = s["scored_runs"]
+        .as_u64()
+        .unwrap_or_else(|| s["results"].as_array().map_or(0, Vec::len) as u64);
     let mut warnings: Vec<(&String, u64)> = s["warning_runs"]
         .as_object()
         .into_iter()
@@ -640,5 +720,58 @@ mod tests {
         assert_eq!(stats["cost_usd"], 0.42);
         assert_eq!(stats["turns"], 17);
         assert_eq!(agent_stats("plain output"), Value::Null);
+    }
+
+    #[test]
+    fn api_errors_are_recognised_and_usage_limits_stop_the_eval() {
+        let limit = "{\"type\":\"result\",\"is_error\":true,\"api_error_status\":429,\"api_error\":\"usage_limit_reached\",\"result\":\"You've hit your limit\"}";
+        assert_eq!(agent_error(limit).as_deref(), Some("usage_limit_reached"));
+        assert!(stops_the_eval("usage_limit_reached"));
+        let overloaded = "{\"type\":\"result\",\"is_error\":true,\"api_error_status\":529}";
+        assert_eq!(agent_error(overloaded).as_deref(), Some("API error 529"));
+        assert!(!stops_the_eval("API error 529"));
+        let fine = "{\"type\":\"result\",\"is_error\":false,\"result\":\"done\"}";
+        assert_eq!(agent_error(fine), None);
+        assert_eq!(agent_error("plain output"), None);
+    }
+
+    #[test]
+    fn errored_runs_are_left_out_of_case_and_overall_scores() {
+        let opts = RunOptions {
+            cases: CaseFile::load(None).unwrap(),
+            only: vec![],
+            runs: 2,
+            agent: Agent::Claude {
+                model: None,
+                extra: vec![],
+            },
+            timeout: Duration::from_secs(1),
+            out: PathBuf::new(),
+            label: "t".into(),
+            samples: vec![],
+            audio: false,
+            server_exe: PathBuf::new(),
+        };
+        let row = |case: &str, score: f64, err: Option<&str>| {
+            json!({"case": case, "score": score, "agent_error": err,
+                   "categories": {"craft": score}, "warnings": ["missing_fill"]})
+        };
+        let s = summarize(
+            &opts,
+            &[
+                row("a", 80., None),
+                row("a", 0., Some("API error 529")),
+                row("b", 0., Some("usage_limit_reached")),
+            ],
+        );
+        assert_eq!(s["cases"]["a"]["mean"], 80.0);
+        assert_eq!(s["cases"]["a"]["errored"], 1);
+        assert_eq!(s["cases"]["b"]["mean"], Value::Null);
+        assert_eq!(s["overall"], 80.0);
+        assert_eq!(s["errored_runs"], 2);
+        assert_eq!(s["warning_runs"]["missing_fill"], 1);
+        let md = markdown(&s);
+        assert!(md.contains("| b | – | –––"), "{md}");
+        assert!(md.contains("2 run(s) ended in an agent API error"), "{md}");
     }
 }

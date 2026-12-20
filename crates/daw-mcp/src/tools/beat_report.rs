@@ -867,16 +867,29 @@ fn lint_missing_parts(r: &mut Report, parts: &[Part]) {
     }
 }
 
-/// Tracks, clips, mutes and sidechains: everything `beat_report` reads.
-fn beat_inputs_changed(before: &Project, after: &Project) -> bool {
+/// Everything `beat_report` reads: bar layout, section markers, and each
+/// track's name, clips, mute and freeze state, instrument, and which effects
+/// sidechain from where. Volume, pan and plug-in settings are not among them.
+pub(super) fn beat_inputs_changed(before: &Project, after: &Project) -> bool {
+    let sidechains = |t: &Track| {
+        t.clap_effects
+            .iter()
+            .filter(|fx| !fx.bypassed)
+            .filter_map(|fx| fx.sidechain_track_id)
+            .collect::<Vec<_>>()
+    };
     before.tracks.len() != after.tracks.len()
         || before.markers != after.markers
+        || before.transport.time_signature != after.transport.time_signature
+        || before.signature_points != after.signature_points
         || before.tracks.iter().zip(&after.tracks).any(|(a, b)| {
             a.id != b.id
+                || a.name != b.name
                 || a.muted != b.muted
+                || a.is_frozen() != b.is_frozen()
                 || a.clips != b.clips
                 || a.audio_clips != b.audio_clips
-                || a.clap_effects != b.clap_effects
+                || sidechains(a) != sidechains(b)
                 || a.clap_instrument.as_ref().map(|c| &c.plugin_id)
                     != b.clap_instrument.as_ref().map(|c| &c.plugin_id)
         })
@@ -972,6 +985,12 @@ pub(super) struct PartShape {
     pub top_line: Vec<u8>,
     /// Pitch-bend points in the part's unmuted clips.
     pub bends: usize,
+    /// Note time per pitch class (C = 0), in ticks.
+    pub pitch_time: [u64; 12],
+    /// Lowest pitch at the part's first onset.
+    pub first_low: Option<u8>,
+    /// Lowest pitch at the first onset of each bar from bar 1.
+    pub bar_low: Vec<Option<u8>>,
 }
 
 /// Every unmuted, unfrozen part across the whole song.
@@ -987,9 +1006,24 @@ pub(super) fn song_shape(p: &Project) -> Vec<PartShape> {
             continue;
         }
         let mut onsets: BTreeMap<u64, u8> = BTreeMap::new();
+        let mut pitch_time = [0u64; 12];
+        let mut first: Option<(u64, u8)> = None;
+        let mut bar_first: Vec<Option<(u64, u8)>> = vec![None; grid.count()];
         for e in &part.events {
             let top = onsets.entry(e.start).or_insert(e.pitch);
             *top = (*top).max(e.pitch);
+            pitch_time[usize::from(e.pitch % 12)] += e.end.saturating_sub(e.start).max(1);
+            let earlier = |f: Option<(u64, u8)>| {
+                f.is_none_or(|(at, low)| e.start < at || (e.start == at && e.pitch < low))
+            };
+            if earlier(first) {
+                first = Some((e.start, e.pitch));
+            }
+            if let Some(slot) = bar_first.get_mut(grid.index(e.start))
+                && earlier(*slot)
+            {
+                *slot = Some((e.start, e.pitch));
+            }
         }
         shapes.push(PartShape {
             name: t.name.clone(),
@@ -1003,6 +1037,12 @@ pub(super) fn song_shape(p: &Project) -> Vec<PartShape> {
                 .flat_map(|c| &c.control_events)
                 .filter(|e| e.kind == daw_core::MidiControlKind::PitchBend)
                 .count(),
+            pitch_time,
+            first_low: first.map(|(_, pitch)| pitch),
+            bar_low: bar_first
+                .iter()
+                .map(|f| f.map(|(_, pitch)| pitch))
+                .collect(),
         });
     }
     shapes

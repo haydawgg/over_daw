@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use daw_mcp::protocol::{JsonRpcRequest, JsonRpcResponse, handle_request};
+use daw_mcp::tools::eval::beat_inputs_changed;
 use daw_mcp::tools::headless::HeadlessHost;
 use serde_json::{Value, json};
 
@@ -23,8 +24,9 @@ pub struct Session {
     pub by_tool: BTreeMap<String, u64>,
     pub failed_by_tool: BTreeMap<String, u64>,
     pub resources_read: Vec<String>,
-    /// Edit revision at the last successful beat_report and bounce.
-    pub report_revision: Option<u64>,
+    /// The project as the last successful beat_report saw it.
+    pub reported: Option<daw_core::Project>,
+    /// Edit revision at the last successful bounce.
     pub bounce_revision: Option<u64>,
 }
 
@@ -41,7 +43,12 @@ impl Session {
             "failed_by_tool": self.failed_by_tool,
             "resources_read": self.resources_read,
             // Did the model check its final version, or edit after checking?
-            "beat_report_after_last_edit": self.report_revision == Some(host.revision()),
+            // Mix moves after a beat_report leave it current: it does not
+            // read them. Any edit after a bounce changes the sound.
+            "beat_report_after_last_edit": self
+                .reported
+                .as_ref()
+                .is_some_and(|p| !beat_inputs_changed(p, host.project())),
             "bounced_after_last_edit": self.bounce_revision == Some(host.revision()),
         })
     }
@@ -142,7 +149,7 @@ fn one(
             session.errors += 1;
             *session.failed_by_tool.entry(name.clone()).or_default() += 1;
         } else if name == "beat_report" {
-            session.report_revision = Some(host.revision());
+            session.reported = Some(host.project().clone());
         } else if name == "bounce_and_analyze" {
             session.bounce_revision = Some(host.revision());
         }
@@ -332,5 +339,21 @@ mod tests {
             s["beat_report_after_last_edit"], false,
             "edited after the check"
         );
+        // Mix moves after the check leave it current, but not the bounce.
+        let mix = call(3, "set_track_mix", r#"{"track":1,"volume":0.5,"pan":-0.2}"#);
+        let bounce = call(4, "bounce_and_analyze", r#"{"range":"song"}"#);
+        let s = run(vec![
+            edit.clone(),
+            report.clone(),
+            bounce.clone(),
+            mix.clone(),
+        ]);
+        assert_eq!(s["errors"], 0, "{s:#}");
+        assert_eq!(s["beat_report_after_last_edit"], true, "{s:#}");
+        assert_eq!(s["bounced_after_last_edit"], false, "{s:#}");
+        // Renaming a track can change its role, so it does count.
+        let rename = call(5, "set_track_mix", r#"{"track":1,"name":"808"}"#);
+        let s = run(vec![edit.clone(), report.clone(), rename]);
+        assert_eq!(s["beat_report_after_last_edit"], false, "{s:#}");
     }
 }

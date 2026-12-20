@@ -15,6 +15,14 @@
 //!   claims only what the project has.
 
 use super::beat_report::{self, DrumOnsets, PartShape};
+
+/// True when `after` differs from `before` in anything `beat_report` reads,
+/// so a report on `before` no longer describes `after`. Mix moves (volume,
+/// pan, plug-in settings) do not count.
+#[must_use]
+pub fn beat_inputs_changed(before: &Project, after: &Project) -> bool {
+    beat_report::beat_inputs_changed(before, after)
+}
 use super::*;
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -201,6 +209,100 @@ impl Brief {
 }
 
 /// Parses "F minor", "Fm", "F# min", "Ab major", "A♭ maj" into (pitch class, minor).
+/// Share of pitched note time inside the scale of `root` (natural major, or
+/// natural plus harmonic minor).
+fn scale_fit(shapes: &[PartShape], root: u8, minor: bool) -> f64 {
+    let degrees: &[u8] = if minor {
+        &[0, 2, 3, 5, 7, 8, 10, 11]
+    } else {
+        &[0, 2, 4, 5, 7, 9, 11]
+    };
+    let (mut inside, mut total) = (0u64, 0u64);
+    for s in shapes.iter().filter(|s| s.role != "drums") {
+        for (pc, &t) in s.pitch_time.iter().enumerate() {
+            total += t;
+            if degrees.contains(&((pc as u8 + 12 - root) % 12)) {
+                inside += t;
+            }
+        }
+    }
+    if total == 0 {
+        0.
+    } else {
+        inside as f64 / total as f64
+    }
+}
+
+/// Whether the bass (or, without one, the lowest part) centres on `root`:
+/// its first note, the pitch class it holds longest, or the note it most
+/// often plays at the start of a 4-bar phrase.
+fn bass_centres_on(shapes: &[PartShape], root: u8) -> bool {
+    let bass: Vec<&PartShape> = shapes.iter().filter(|s| s.role == "bass").collect();
+    let parts = if bass.is_empty() {
+        shapes.iter().filter(|s| s.role != "drums").collect()
+    } else {
+        bass
+    };
+    let Some(first) = parts.iter().filter_map(|s| s.first_low).min() else {
+        return false;
+    };
+    let mut time = [0u64; 12];
+    for s in &parts {
+        for (pc, t) in s.pitch_time.iter().enumerate() {
+            time[pc] += t;
+        }
+    }
+    let most = time.iter().copied().max().unwrap_or(0);
+    let mut phrase_starts = [0u32; 12];
+    for s in &parts {
+        for low in s.bar_low.iter().step_by(4).flatten() {
+            phrase_starts[usize::from(low % 12)] += 1;
+        }
+    }
+    let top = phrase_starts.iter().copied().max().unwrap_or(0);
+    let phrase_root = top > 0
+        && phrase_starts[usize::from(root)] == top
+        && phrase_starts.iter().filter(|&&n| n == top).count() == 1;
+    let held_root = most > 0
+        && time[usize::from(root)] == most
+        && time.iter().filter(|&&t| t == most).count() == 1;
+    first % 12 == root || held_root || phrase_root
+}
+
+/// Key points: full for the estimated key, or for notes that fit the
+/// asked-for scale with a bass centred on its root (a key estimate from
+/// pitch weights alone mistakes Ebmaj9–Cm9 for G minor). Half for the
+/// right notes without that centre, such as the relative major or minor.
+fn key_points(
+    got: Option<(u8, bool)>,
+    root: u8,
+    minor: bool,
+    shapes: &[PartShape],
+) -> (f64, String) {
+    if got == Some((root, minor)) {
+        return (5., String::new());
+    }
+    let fit = scale_fit(shapes, root, minor);
+    let pct = (fit * 100.).round();
+    if fit < 0.9 {
+        return (
+            0.,
+            format!("; {pct}% of note time in its scale (90% needed)"),
+        );
+    }
+    if bass_centres_on(shapes, root) {
+        (
+            5.,
+            format!("; {pct}% of note time in its scale and the bass centres on its root"),
+        )
+    } else {
+        (
+            2.5,
+            format!("; {pct}% of note time in its scale, but the bass does not centre on its root"),
+        )
+    }
+}
+
 fn parse_key(key: &str) -> Option<(u8, bool)> {
     let key = key.trim().replace('♭', "b").replace('♯', "#");
     let mut chars = key.chars();
@@ -354,29 +456,14 @@ pub fn score(project: &Project, brief: &Brief, evidence: &Evidence<'_>) -> Value
     let estimate = report["key_estimate"].as_str();
     match brief.key.as_deref().and_then(parse_key) {
         Some((root, minor)) => {
-            let got = estimate.and_then(parse_key);
-            let earned = match got {
-                Some(k) if k == (root, minor) => 5.,
-                // Relative major/minor share every note.
-                Some((r, m))
-                    if m != minor
-                        && (if minor {
-                            (root + 3) % 12
-                        } else {
-                            (root + 9) % 12
-                        }) == r =>
-                {
-                    2.5
-                }
-                _ => 0.,
-            };
+            let (earned, why) = key_points(estimate.and_then(parse_key), root, minor, &shapes);
             card.add(
                 "brief",
                 "key",
                 5.,
                 Some(earned),
                 format!(
-                    "estimated {}, wanted {}",
+                    "estimated {}, wanted {}{why}",
                     estimate.unwrap_or("no key"),
                     brief.key.as_deref().unwrap_or_default()
                 ),

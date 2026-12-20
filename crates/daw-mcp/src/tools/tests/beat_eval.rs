@@ -496,3 +496,62 @@ fn final_checks_and_balance_use_the_session_and_stems() {
         "buried: Lead (29 dB under)"
     );
 }
+
+/// Eight bars of Ebmaj9–Cm9–Fm9–Bb13 in rootless voicings over root-note
+/// bass, entering on `bass_from` (a bar of the 4-bar cycle).
+fn extended_eb_major(bass_from: u32) -> TestHost {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    let chords: [(&str, [&str; 4]); 4] = [
+        ("D#2", ["G3", "A#3", "D4", "F4"]),
+        ("C2", ["D#3", "G3", "A#3", "D4"]),
+        ("F2", ["G#3", "C4", "D#4", "G4"]),
+        ("A#1", ["G#3", "D4", "G4", "C5"]),
+    ];
+    let mut keys = Vec::new();
+    let mut bass = Vec::new();
+    for bar in 1..=8u32 {
+        let (root, voicing) = chords[((bar - 1) % 4) as usize];
+        for pitch in voicing {
+            keys.push(
+                json!({"pitch":pitch,"start":format!("{bar}.1.1"),"duration":"1/1","velocity":70}),
+            );
+        }
+        if bar >= bass_from {
+            bass.push(json!({"pitch":root,"start":format!("{}.1.1", bar - bass_from + 1),"duration":"1/2","velocity":100}));
+        }
+    }
+    for (name, notes, start) in [("Keys", keys, 1), ("Bass", bass, bass_from)] {
+        call_tool(&mut h, "create_track", &json!({"name":name})).unwrap();
+        call_tool(
+            &mut h,
+            "write_midi_notes",
+            &json!({"track":name,"clip_start":format!("{start}.1.1"),"clip_length":format!("{} bars", 9 - start),"notes":notes}),
+        )
+        .unwrap();
+    }
+    h
+}
+
+#[test]
+fn key_check_reads_scale_and_bass_not_just_the_pitch_weight_estimate() {
+    let key = |h: &TestHost, key: &str| {
+        let brief = Brief {
+            key: Some(key.into()),
+            ..Brief::default()
+        };
+        check(&score(&h.project, &brief, &Evidence::default()), "key").clone()
+    };
+    // The bass starts on the tonic, or plays it at every phrase start.
+    for from in [1, 3] {
+        let h = extended_eb_major(from);
+        let k = key(&h, "Eb major");
+        assert_eq!(k["earned"], 5.0, "bass from bar {from}: {k:#}");
+        // A key whose scale the notes leave earns nothing.
+        assert_eq!(key(&h, "E major")["earned"], 0.0);
+        assert_eq!(key(&h, "D minor")["earned"], 0.0);
+    }
+    // The relative minor shares every note, but the bass does not centre on C.
+    let k = key(&extended_eb_major(1), "C minor");
+    assert!(k["earned"].as_f64().unwrap() <= 2.5, "{k:#}");
+}
