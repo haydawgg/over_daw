@@ -298,6 +298,28 @@ fn scale_of(key: &str) -> Option<[bool; 12]> {
     Some(allowed)
 }
 
+/// The whole-song beat_report a bounce carries, so the final bounce also
+/// checks the notes of the version it rendered. Per-part stats are left out.
+pub(crate) fn for_bounce(p: &Project) -> Value {
+    let mut r = match report(p, &Map::new()) {
+        Ok(r) => r,
+        Err(e) => return json!({"error": e}),
+    };
+    let warnings = r["warnings"].as_u64().unwrap_or(0);
+    let nothing = r["window"]["bar_count"] == 0;
+    r["verdict"] = json!(match (nothing, warnings) {
+        (true, _) => "Nothing to analyze: the song has no MIDI or audio.".to_owned(),
+        (_, 0) => "No beat_report warnings on the bounced version.".to_owned(),
+        (_, n) => format!(
+            "{n} beat_report warning(s) on the bounced version. Fix them (or tell the user why they stay), then bounce again."
+        ),
+    });
+    if let Value::Object(m) = &mut r {
+        m.remove("parts");
+    }
+    r
+}
+
 pub(super) fn report(p: &Project, a: &Map<String, Value>) -> Result<Value, String> {
     let only = a
         .get("track")
@@ -423,7 +445,7 @@ pub(super) fn report(p: &Project, a: &Map<String, Value>) -> Result<Value, Strin
     let verdict = match (count, warnings) {
         (0, _) => "Nothing to analyze: the window has no MIDI or audio.".to_owned(),
         (_, 0) => {
-            "No warnings. Now bounce_and_analyze the final version and fix its loudness verdict before you finish, then let the user listen.".to_owned()
+            "No warnings. Before you finish, bounce_and_analyze the final version: it repeats this check and measures loudness. Then let the user listen.".to_owned()
         }
         (_, n) => format!(
             "{n} warning(s). Fix them (or tell the user why they stay), then run beat_report again."

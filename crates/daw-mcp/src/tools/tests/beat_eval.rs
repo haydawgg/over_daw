@@ -489,6 +489,27 @@ fn final_checks_and_balance_use_the_session_and_stems() {
         },
     );
     assert_eq!(check(&card, "final_check")["applies"], false);
+    // A bounce-only session counts its bounces through lint_runs.
+    let bounced_only = json!({"tool_calls":10,"errors":0,"beat_report_calls":0,"lint_runs":1,"pending_preview":false});
+    let card = score(
+        &h.project,
+        &Brief::default(),
+        &Evidence {
+            session: Some(&bounced_only),
+            ..Evidence::default()
+        },
+    );
+    assert!(full(&card, "checked_work"));
+    let none = json!({"tool_calls":10,"errors":0,"beat_report_calls":0,"lint_runs":0,"pending_preview":false});
+    let card = score(
+        &h.project,
+        &Brief::default(),
+        &Evidence {
+            session: Some(&none),
+            ..Evidence::default()
+        },
+    );
+    assert_eq!(check(&card, "checked_work")["earned"], 0.0);
 
     let stem = |name: &str, peak: f64| json!({"name":name,"has_content_in_range":true,"muted":false,"silent_warning":false,"peak_dbfs":peak});
     let mix = json!({"integrated_lufs":-12.0,"peak_dbfs":-1.0,"clipped":false});

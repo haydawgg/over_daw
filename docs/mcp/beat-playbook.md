@@ -32,11 +32,13 @@ point**: the user's ears and requests outrank it.
    offer a preview whose `introduced` list you haven't addressed.
 7. **Finish with a bounce of the final version.** A beat isn't done until
    `bounce_and_analyze` (range `"song"`) has run on the version you hand
-   over. Read its `loudness` verdict and `diagnostics`: a draft should land
-   around −14 to −9 LUFS integrated with peaks at or below −1 dBFS (see
-   "Starting mix"). If you change anything after the bounce, even a volume,
-   bounce again. `beat_report` checks the notes; only the bounce checks the
-   sound.
+   over. It checks both the notes and the sound: its `beat_report` field is
+   the whole-song beat_report of the bounced version, and its `loudness`
+   verdict says whether the level is right. A draft should land around −14
+   to −9 LUFS integrated with peaks at or below −1 dBFS (see "Starting
+   mix"). Fix every warning in `beat_report` and `diagnostics` (or tell the
+   user why one stays), and bounce again after any change, even a volume.
+   Only describe the beat as clean if the last bounce says so.
 8. **Let the user listen.** `audition_preview` so the user hears it before
    `apply_preview`. Prefer offering two contrasting previews
    (`keep_previous: true`) over asking abstract questions.

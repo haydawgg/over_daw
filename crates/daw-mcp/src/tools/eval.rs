@@ -710,14 +710,18 @@ pub fn score(project: &Project, brief: &Brief, evidence: &Evidence<'_>) -> Value
         Some(s) => {
             let calls = s["tool_calls"].as_u64().unwrap_or(0);
             let errors = s["errors"].as_u64().unwrap_or(0);
-            let checked = s["beat_report_calls"].as_u64().unwrap_or(0);
+            // Sessions before bounces carried a beat_report lack lint_runs.
+            let checked = s["lint_runs"]
+                .as_u64()
+                .or_else(|| s["beat_report_calls"].as_u64())
+                .unwrap_or(0);
             let pending = s["pending_preview"].as_bool().unwrap_or(false);
             card.add(
                 "process",
                 "checked_work",
                 3.,
                 Some(if checked > 0 { 3. } else { 0. }),
-                format!("beat_report called {checked} time(s)"),
+                format!("beat_report ran {checked} time(s), alone or in a bounce"),
             );
             card.add(
                 "process",
@@ -744,7 +748,11 @@ pub fn score(project: &Project, brief: &Brief, evidence: &Evidence<'_>) -> Value
             );
             // Older session logs lack these: leave them out.
             for (id, key, what) in [
-                ("final_check", "beat_report_after_last_edit", "beat_report"),
+                (
+                    "final_check",
+                    "beat_report_after_last_edit",
+                    "beat_report (alone or in a bounce)",
+                ),
                 (
                     "final_bounce",
                     "bounced_after_last_edit",

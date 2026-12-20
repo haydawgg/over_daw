@@ -392,6 +392,12 @@ fn bounce_with_stem_renderer(
     if let Some(note) = loudness.get("fix").and_then(Value::as_str) {
         diagnostics.push(note.to_owned());
     }
+    let beat_report = crate::tools::beat_report_for_bounce(project);
+    if beat_report["warnings"].as_u64().is_some_and(|n| n > 0)
+        && let Some(v) = beat_report["verdict"].as_str()
+    {
+        diagnostics.push(v.to_owned());
+    }
     if mix.peak_amplitude < SILENCE_PEAK_THRESHOLD {
         diagnostics.push(
             "Master output is silent. Verify clips fall inside the rendered range and instruments are producing audio."
@@ -495,6 +501,7 @@ fn bounce_with_stem_renderer(
         },
         "mix": mix,
         "loudness": loudness,
+        "beat_report": beat_report,
         "tracks": track_reports,
         "stem_failures": stem_failures,
         "diagnostics": diagnostics,"spectral_overlap":overlap,
@@ -1050,6 +1057,15 @@ mod tests {
             "{report:#}"
         );
         assert_eq!(report["loudness"]["target_lufs"], json!([-14.0, -9.0]));
+
+        // The bounce carries the beat_report of the version it rendered.
+        let br = &report["beat_report"];
+        assert_eq!(br["warnings"], 0, "{br:#}");
+        assert_eq!(
+            br["verdict"],
+            "No beat_report warnings on the bounced version."
+        );
+        assert!(br.get("parts").is_none(), "per-part stats are left out");
     }
 
     #[test]
@@ -1072,6 +1088,28 @@ mod tests {
             bounce_and_analyze_project(&host.project, None, args.as_object().unwrap()).unwrap()
         };
         let quiet = render(0.05, None);
+        // Flat 16th hats at one velocity: the carried beat_report warns, and
+        // its verdict, also in the diagnostics, says to fix and bounce again.
+        let br = &quiet["beat_report"];
+        let n = br["warnings"].as_u64().unwrap();
+        assert!(n > 0, "{br:#}");
+        let findings = br["findings"].as_array().unwrap();
+        assert_eq!(
+            findings.iter().filter(|f| f["severity"] == "warn").count() as u64,
+            n
+        );
+        let verdict = br["verdict"].as_str().unwrap();
+        assert!(
+            verdict.contains("bounced version") && verdict.contains("bounce again"),
+            "{verdict}"
+        );
+        assert!(
+            quiet["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d == verdict)
+        );
         assert_eq!(
             quiet["loudness"]["verdict"], "quiet",
             "{:#}",

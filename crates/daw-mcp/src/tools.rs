@@ -38,6 +38,7 @@ use crate::plugins::{
 };
 
 mod beat_report;
+pub(crate) use beat_report::for_bounce as beat_report_for_bounce;
 mod clip_placement;
 mod context;
 pub mod eval;

@@ -44,8 +44,9 @@ per bar, and `edit_drum_hits` steps count on the lane's own grid.
 For individual notes use `edit_midi_notes` or `quantize_notes`.
 `bounce_and_analyze` writes a new audio file and measures it. It isn't needed
 to inspect the song or list its devices, but run it on every finished beat:
-its `loudness` verdict says whether the mix is too quiet or too loud, and how
-to fix it (see the beat playbook).
+it carries the `beat_report` of the version it rendered, and its `loudness`
+verdict says whether the mix is too quiet or too loud, and how to fix it (see
+the beat playbook).
 
 **Mix and routing.** Check each track’s `output_destination`: a drummer’s click
 sent to hardware outputs 3/4 is not on the Master WAV. If an active automation

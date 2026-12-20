@@ -98,8 +98,11 @@ the one pitch class it holds longest, or the note it most often plays at the
 start of a 4-bar phrase), the check earns full points. The right notes
 without that centre, such as the relative minor, earn half.
 
-**Final version**: `final_check` passes when the model's last `beat_report`
-still covers the final project. The music must be unchanged since that
+**Final version**: a `bounce_and_analyze` result carries a whole-song
+`beat_report`, so the process checks count a successful bounce as a
+`beat_report` run (`lint_runs` in `session.json`). `final_check` passes when
+the model's last `beat_report`, alone or inside a bounce, still covers the
+final project. The music must be unchanged since that
 report: tracks and their names, clips, mutes, freezes, instruments and time
 signatures. Sidechains and section markers, which the report also reads, may
 change if the final project raises no warning the report lacked; adding a

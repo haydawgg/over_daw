@@ -25,8 +25,11 @@ pub struct Session {
     pub failed_by_tool: BTreeMap<String, u64>,
     pub resources_read: Vec<String>,
     /// The project as the last successful beat_report saw it, and its
-    /// whole-song warnings.
+    /// whole-song warnings. A bounce carries a whole-song beat_report, so
+    /// it counts too.
     pub reported: Option<(daw_core::Project, HashSet<String>)>,
+    /// Successful beat_report runs, alone or inside a bounce.
+    pub lint_runs: u64,
     /// Edit revision at the last successful bounce.
     pub bounce_revision: Option<u64>,
 }
@@ -37,6 +40,7 @@ impl Session {
             "tool_calls": self.tool_calls,
             "errors": self.errors,
             "beat_report_calls": self.by_tool.get("beat_report").copied().unwrap_or(0),
+            "lint_runs": self.lint_runs,
             "previews_applied": self.by_tool.get("apply_preview").copied().unwrap_or(0),
             "pending_preview": host.has_pending_preview(),
             "undo_depth": host.undo_depth(),
@@ -149,12 +153,14 @@ fn one(
         if error.is_some() {
             session.errors += 1;
             *session.failed_by_tool.entry(name.clone()).or_default() += 1;
-        } else if name == "beat_report" {
+        } else if matches!(name.as_str(), "beat_report" | "bounce_and_analyze") {
             let p = host.project().clone();
             let warnings = beat_report_warnings(&p);
             session.reported = Some((p, warnings));
-        } else if name == "bounce_and_analyze" {
-            session.bounce_revision = Some(host.revision());
+            session.lint_runs += 1;
+            if name == "bounce_and_analyze" {
+                session.bounce_revision = Some(host.revision());
+            }
         }
     }
     if let Some(uri) = &resource
@@ -387,6 +393,15 @@ mod tests {
         // Renaming a track can change its role, so it does count.
         let rename = call(5, "set_track_mix", r#"{"track":1,"name":"808"}"#);
         let s = run(vec![edit.clone(), report.clone(), rename]);
+        assert_eq!(s["beat_report_after_last_edit"], false, "{s:#}");
+        // A bounce carries a beat_report, so ending on one checks both.
+        let s = run(vec![edit.clone(), bounce.clone()]);
+        assert_eq!(s["errors"], 0, "{s:#}");
+        assert_eq!(s["beat_report_calls"], 0, "{s:#}");
+        assert_eq!(s["lint_runs"], 1, "{s:#}");
+        assert_eq!(s["beat_report_after_last_edit"], true, "{s:#}");
+        assert_eq!(s["bounced_after_last_edit"], true, "{s:#}");
+        let s = run(vec![bounce.clone(), edit.clone()]);
         assert_eq!(s["beat_report_after_last_edit"], false, "{s:#}");
     }
 }
