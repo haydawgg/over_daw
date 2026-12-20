@@ -209,52 +209,5 @@ pub(super) fn estimate(weights: &[f64; 12], chord: bool) -> Option<String> {
     best
 }
 
-pub(super) fn harmony(p: &Project, a: &Map<String, Value>) -> Result<Value, String> {
-    let tid = a
-        .get("track")
-        .map(|_| resolve_track_id(p, a, "track"))
-        .transpose()?;
-    let (start, end) = window(p, a, 0)?;
-    let meter = p.signature_map();
-    let mut weights = [0.; 12];
-    let mut bars = BTreeMap::new();
-    for t in p.tracks.iter().filter(|t| {
-        tid.is_none_or(|id| id == t.id)
-            && !t.muted
-            && !t.is_frozen()
-            && !crate::plugins::is_drum_track(t)
-    }) {
-        for c in t.clips.iter().filter(|c| {
-            !c.muted
-                && c.pattern.is_none()
-                && c.start_tick < end
-                && c.start_tick.saturating_add(c.length_ticks) > start
-        }) {
-            for (n, x, y) in c.note_occurrences_in(
-                start.saturating_sub(c.start_tick),
-                end.saturating_sub(c.start_tick),
-            ) {
-                if crate::plugins::is_drum_note(n) {
-                    continue;
-                }
-                let mut from = c.start_tick.saturating_add(x).max(start);
-                let to = c.start_tick.saturating_add(y).min(end);
-                let pitch = usize::from(n.pitch % 12);
-                while from < to {
-                    let bar = meter.bar_index(from);
-                    let next = meter.bar_tick(bar + 1).min(to);
-                    if next <= from {
-                        break;
-                    }
-                    let duration = (next - from) as f64;
-                    bars.entry(bar + 1).or_insert([0.; 12])[pitch] += duration;
-                    weights[pitch] += duration;
-                    from = next;
-                }
-            }
-        }
-    }
-    Ok(
-        json!({"key_estimate":estimate(&weights,false),"bars":bars.iter().map(|(bar,w)|json!({"bar":bar,"triad":estimate(w,true)})).collect::<Vec<_>>(),"basis":"Unmuted pitched MIDI (drum tracks and GM channel 10 notes excluded), weighted by duration. Estimates only."}),
-    )
-}
+mod chords;
+pub(super) use chords::harmony;

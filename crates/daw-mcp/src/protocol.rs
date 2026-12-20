@@ -806,6 +806,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
                     "description":"Desktop dry runs only. Set required musical changes relative to the original selected bars on specific MIDI tracks. Rhythm changes onsets, melody changes the pitch sequence, stronger/softer refer to mean velocity. Use for essential requests, including drum rhythm. Missing goals block Apply even after repair.",
                     "items":{"type":"object","required":["track","goal"],"additionalProperties":false,
                     "properties":{"track":id.clone(),"goal":{"type":"string","enum":["rhythm","melody","denser","sparser","higher","lower","stronger","softer"]}}}});
+                props["block_new_codes"] = json!({"type":"array","items":{"type":"string"},"description":"Dry run only. Require review of these newly introduced warnings and any partial coverage. Advisory by default."});
                 props["keep_previous"] = json!({"type":"boolean","description":"Keep up to four alternative proposals, including this one."});
             }
             "set_track_mix" => {
@@ -856,13 +857,13 @@ fn extend_tools(tools: &mut Vec<Value>) {
     );
     add(
         "analyze_harmony",
-        "Estimate a key and per-bar major or minor triads from MIDI. Defaults to bar 1.",
+        "Inspect MIDI harmony, changes, bass, alternate readings and tones from start for 1–64 bars. Optional exclusive end inside the window. Tension is descriptive.",
         &[],
-        json!({"track":target,"start":position,"bars":bars}),
+        json!({"track":target,"start":position,"end":position,"bars":bars}),
     );
     add(
         "beat_report",
-        "Lint the beat like a producer would on first listen: flat velocities, quantized hats, identical repeated bars, missing fills before phrase changes, kicks under sustained bass, out-of-key notes, notes below C1, duplicated notes and an arrangement that never changes. Read-only; reads MIDI and clip layout, not audio. Run after every draft and fix warnings. Checks up to 256 bars and 200,000 events. If partial, follow the verdict to check further windows.",
+        "Lint the beat like a producer would on first listen: flat velocities, quantized hats, identical repeated bars, missing fills before phrase changes, kicks under sustained bass, out-of-key notes, notes below C1, duplicated notes and an arrangement that never changes. Read-only; reads MIDI and clip layout, not audio. Treat musical warnings as suggestions, including repetition and borrowed tones. Checks up to 256 bars and 200,000 events. If partial, follow the verdict to check further windows.",
         &[],
         json!({"track":{"description":"Only report findings for this track ID or name."},"start":position,"bars":{"type":"integer","minimum":1,"maximum":256,"description":"Bars to analyze from start, default through the end of the song up to 256 bars."}}),
     );
@@ -1019,9 +1020,9 @@ fn extend_tools(tools: &mut Vec<Value>) {
     );
     add(
         "apply_preview",
-        "Apply the exact reviewed proposal once. Desktop directions require a completed audition with no apply_blocker. Invalidates alternatives.",
+        "Apply the exact reviewed proposal once. Desktop directions require a completed audition with no apply_blocker. Invalidates alternatives. Supply exact requires_override list only after explicit user review.",
         &["preview_id"],
-        json!({"preview_id":string}),
+        json!({"preview_id":string,"override_codes":{"type":"array","items":string}}),
     );
     add(
         "discard_preview",

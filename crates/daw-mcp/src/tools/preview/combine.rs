@@ -536,10 +536,12 @@ pub fn stage_combination(
     let mut intent = Vec::new();
     let mut labels = Vec::new();
     let mut provenance = Vec::new();
+    let mut policy = Policy::new();
     for part in parts {
         let track = part.track;
         host.check_preview_apply(&part.preview_id)?;
         let p = find(host, &part.preview_id).ok_or(STALE)?;
+        policy.extend(p.policy.iter().cloned());
         if !p.grouped() || !p.is_current(revision, &current) {
             return Err(STALE.into());
         }
@@ -706,6 +708,7 @@ pub fn stage_combination(
         }
     }
     let brief = Brief {
+        policy,
         description: labels.join(", "),
         intent,
     };

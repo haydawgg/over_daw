@@ -215,88 +215,13 @@ struct EventBudget {
 
 /// Reads a track's notes and audio placements inside the window.
 fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut EventBudget) -> Vec<Part<'a>> {
-    // Sampler addresses are not sounding notes. Respect an explicitly named
-    // pitch ("Ab1", "G1 to G2 lift"); don't read model numbers like "808" as keys.
-    // Mixed racks retain a separate percussion part for unlabeled drum pads.
-    let mut mapped = [None; daw_plugins::PAD_COUNT];
-    let mut classes = [None; daw_plugins::PAD_COUNT];
-    let mut chokes = [0; daw_plugins::PAD_COUNT];
-    let mut open_hats = [false; daw_plugins::PAD_COUNT];
-    let mut muted = [false; daw_plugins::PAD_COUNT];
-    if let Some(cfg) = t
-        .clap_instrument
-        .as_ref()
-        .filter(|c| c.plugin_id == DRUM_RACK_ID)
-    {
-        let metas = daw_engine::sample_refs::pad_metas(&cfg.state_blob);
-        let solo = metas.iter().any(|m| m.solo);
-        let hat_track = t
-            .name
-            .to_ascii_lowercase()
-            .split(|c: char| !c.is_alphanumeric())
-            .any(|w| matches!(w, "hat" | "hats" | "hihat" | "hihats"));
-        for (i, m) in metas.iter().enumerate() {
-            chokes[i] = m.choke_group;
-            let n = m.name.to_ascii_lowercase();
-            open_hats[i] = (n.contains("open") && (n.contains("hat") || hat_track))
-                || ((n.is_empty() || hat_track && !n.contains("closed"))
-                    && i + usize::from(daw_plugins::RACK_BASE_KEY) == 46);
-            muted[i] = m.muted || solo && !m.solo;
-            if m.name.is_empty() {
-                continue;
-            } // unlabelled pads retain the kit's GM fallback
-            let mut words = m
-                .name
-                .split(|c: char| c.is_whitespace() || matches!(c, '_' | '.' | '(' | ')'));
-            let pitch = |s: &str| {
-                (s.len() <= 7
-                    && matches!(
-                        s.as_bytes().first().map(u8::to_ascii_uppercase),
-                        Some(b'A'..=b'G')
-                    ))
-                .then(|| parse_pitch(&json!(s)).ok())
-                .flatten()
-            };
-            let label = m.name.to_ascii_lowercase();
-            let track = t.name.to_ascii_lowercase();
-            let drum = |text: &str| {
-                [
-                    "kick", "snare", "clap", "rim", "hat", "cymbal", "crash", "ride", "tom",
-                ]
-                .into_iter()
-                .find_map(|word| {
-                    text.split(|c: char| !c.is_alphanumeric())
-                        .any(|t| t == word || t.strip_suffix('s') == Some(word))
-                        .then_some(match word {
-                            "rim" | "snare" => "snare",
-                            "hat" => "hats",
-                            "ride" | "crash" | "cymbal" => "cymbals",
-                            "tom" => "toms",
-                            "kick" => "kick",
-                            _ => "clap",
-                        })
-                })
-            };
-            // A leading note is an explicit *sounding* pitch. File-stem root hints
-            // elsewhere (e.g. "Iron motor G1") use the pad's playback transpose.
-            mapped[i] = words.next().and_then(pitch).or_else(|| {
-                if drum(&label).is_some() {
-                    return None;
-                }
-                let root = words.find_map(pitch)?;
-                Some(
-                    (f32::from(root) + m.pitch_semitones)
-                        .round()
-                        .clamp(0., 127.) as u8,
-                )
-            });
-            classes[i] = Some(
-                drum(&label)
-                    .or_else(|| drum(&track))
-                    .unwrap_or("percussion"),
-            );
-        }
-    }
+    let RackPitches {
+        mapped,
+        chokes,
+        open_hats,
+        classes,
+        muted,
+    } = rack_pitches(t);
     let mut pitched = Vec::new();
     let (ws, we) = (grid.begin(), grid.end());
     let mut events = Vec::new();
@@ -1124,6 +1049,14 @@ pub(super) fn music_changed(before: &Project, after: &Project) -> bool {
             a.id != b.id
                 || a.name != b.name
                 || a.muted != b.muted
+                || a.clap_instrument
+                    .as_ref()
+                    .filter(|i| i.plugin_id == DRUM_RACK_ID)
+                    .map(|i| &i.state_blob)
+                    != b.clap_instrument
+                        .as_ref()
+                        .filter(|i| i.plugin_id == DRUM_RACK_ID)
+                        .map(|i| &i.state_blob)
                 || a.is_frozen() != b.is_frozen()
                 || a.clips != b.clips
                 || a.audio_clips != b.audio_clips
@@ -1142,8 +1075,8 @@ pub(super) fn preview_check(before: &Project, after: &Project) -> Option<Value> 
     let args = Map::new();
     let old = full_report(before, &args).ok()?;
     let new = full_report(after, &args).ok()?;
-    let (introduced, added) = warning_diff(&new, &old);
-    let (resolved, removed) = warning_diff(&old, &new);
+    let (introduced, added, introduced_codes) = warning_diff(&new, &old);
+    let (resolved, removed, resolved_codes) = warning_diff(&old, &new);
     let next = if new["partial"] == true {
         new["verdict"].as_str()?
     } else if old["partial"] == true {
@@ -1154,6 +1087,9 @@ pub(super) fn preview_check(before: &Project, after: &Project) -> Option<Value> 
         "Run beat_report for bars and fixes."
     };
     Some(json!({
+        "coverage":if old["partial"]==true || new["partial"]==true {"partial"}else{"complete"},
+        "window_before":old["window"],"window_after":new["window"],
+        "introduced_codes":introduced_codes,"resolved_codes":resolved_codes,
         "warnings_before":old["warnings"],"warnings_after":new["warnings"],
         "partial_before":old["partial"],"partial_after":new["partial"],
         "introduced":introduced,"resolved":resolved,
@@ -1163,7 +1099,10 @@ pub(super) fn preview_check(before: &Project, after: &Project) -> Option<Value> 
 
 // A loop is identified by its span. For aggregate findings, only show the
 // bars that changed, even when both versions have the same warning count.
-fn warning_diff(report: &Value, other: &Value) -> (Vec<Value>, usize) {
+fn warning_diff(
+    report: &Value,
+    other: &Value,
+) -> (Vec<Value>, usize, std::collections::BTreeSet<String>) {
     fn warnings(r: &Value) -> impl Iterator<Item = &Value> {
         r["findings"]
             .as_array()
@@ -1183,6 +1122,7 @@ fn warning_diff(report: &Value, other: &Value) -> (Vec<Value>, usize) {
     let existing: HashMap<_, _> = warnings(other).map(|f| (key(f), f)).collect();
     let mut rows = Vec::new();
     let mut count = 0;
+    let mut codes = std::collections::BTreeSet::new();
     for f in warnings(report) {
         let mut row = f.clone();
         if let Some(previous) = existing.get(&key(f)) {
@@ -1196,6 +1136,9 @@ fn warning_diff(report: &Value, other: &Value) -> (Vec<Value>, usize) {
             }
         }
         count += 1;
+        if let Some(code) = f["code"].as_str() {
+            codes.insert(code.to_owned());
+        }
         if rows.len() < 5 {
             limit_bars(&mut row);
             if let Some(fields) = row.as_object_mut() {
@@ -1205,7 +1148,7 @@ fn warning_diff(report: &Value, other: &Value) -> (Vec<Value>, usize) {
             rows.push(row);
         }
     }
-    (rows, count)
+    (rows, count, codes)
 }
 
 /// Where drum hits land in each bar of the song, for genre checks.
@@ -1318,4 +1261,103 @@ pub(super) fn song_shape(p: &Project) -> Vec<PartShape> {
         }
     }
     shapes
+}
+
+pub(super) struct RackPitches {
+    chokes: [u8; daw_plugins::PAD_COUNT],
+    open_hats: [bool; daw_plugins::PAD_COUNT],
+    pub mapped: [Option<u8>; daw_plugins::PAD_COUNT],
+    classes: [Option<&'static str>; daw_plugins::PAD_COUNT],
+    pub muted: [bool; daw_plugins::PAD_COUNT],
+}
+pub(super) fn rack_pitches(t: &Track) -> RackPitches {
+    // Sampler addresses are not sounding notes. Respect an explicitly named
+    // pitch ("Ab1", "G1 to G2 lift"); don't read model numbers like "808" as keys.
+    // Mixed racks retain a separate percussion part for unlabeled drum pads.
+    let mut mapped = [None; daw_plugins::PAD_COUNT];
+    let mut classes = [None; daw_plugins::PAD_COUNT];
+    let mut chokes = [0; daw_plugins::PAD_COUNT];
+    let mut open_hats = [false; daw_plugins::PAD_COUNT];
+    let mut muted = [false; daw_plugins::PAD_COUNT];
+    if let Some(cfg) = t
+        .clap_instrument
+        .as_ref()
+        .filter(|c| c.plugin_id == DRUM_RACK_ID)
+    {
+        let metas = daw_engine::sample_refs::pad_metas(&cfg.state_blob);
+        let solo = metas.iter().any(|m| m.solo);
+        let hat_track = t
+            .name
+            .to_ascii_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| matches!(w, "hat" | "hats" | "hihat" | "hihats"));
+        for (i, m) in metas.iter().enumerate() {
+            chokes[i] = m.choke_group;
+            let n = m.name.to_ascii_lowercase();
+            open_hats[i] = (n.contains("open") && (n.contains("hat") || hat_track))
+                || ((n.is_empty() || hat_track && !n.contains("closed"))
+                    && i + usize::from(daw_plugins::RACK_BASE_KEY) == 46);
+            muted[i] = m.muted || solo && !m.solo;
+            if m.name.is_empty() {
+                continue;
+            } // unlabelled pads retain the kit's GM fallback
+            let mut words = m
+                .name
+                .split(|c: char| c.is_whitespace() || matches!(c, '_' | '.' | '(' | ')'));
+            let pitch = |s: &str| {
+                (s.len() <= 7
+                    && matches!(
+                        s.as_bytes().first().map(u8::to_ascii_uppercase),
+                        Some(b'A'..=b'G')
+                    ))
+                .then(|| parse_pitch(&json!(s)).ok())
+                .flatten()
+            };
+            let label = m.name.to_ascii_lowercase();
+            let track = t.name.to_ascii_lowercase();
+            let drum = |text: &str| {
+                [
+                    "kick", "snare", "clap", "rim", "hat", "cymbal", "crash", "ride", "tom",
+                ]
+                .into_iter()
+                .find_map(|word| {
+                    text.split(|c: char| !c.is_alphanumeric())
+                        .any(|t| t == word || t.strip_suffix('s') == Some(word))
+                        .then_some(match word {
+                            "rim" | "snare" => "snare",
+                            "hat" => "hats",
+                            "ride" | "crash" | "cymbal" => "cymbals",
+                            "tom" => "toms",
+                            "kick" => "kick",
+                            _ => "clap",
+                        })
+                })
+            };
+            // A leading note is an explicit *sounding* pitch. File-stem root hints
+            // elsewhere (e.g. "Iron motor G1") use the pad's playback transpose.
+            mapped[i] = words.next().and_then(pitch).or_else(|| {
+                if drum(&label).is_some() {
+                    return None;
+                }
+                let root = words.find_map(pitch)?;
+                Some(
+                    (f32::from(root) + m.pitch_semitones)
+                        .round()
+                        .clamp(0., 127.) as u8,
+                )
+            });
+            classes[i] = Some(
+                drum(&label)
+                    .or_else(|| drum(&track))
+                    .unwrap_or("percussion"),
+            );
+        }
+    }
+    RackPitches {
+        mapped,
+        chokes,
+        open_hats,
+        classes,
+        muted,
+    }
 }

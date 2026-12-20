@@ -279,6 +279,7 @@ impl SessionMemory {
         p.result["beat_check"] = json!(super::super::beat_report::preview_check(
             &p.before, &p.after
         ));
+        classify(&mut p.result, &p.policy);
         self.record(r.parent, label, "replaced");
         Ok(r.id)
     }

@@ -211,3 +211,107 @@ fn batch_actions_are_checked_against_their_own_schema() {
     );
     assert!(h.project.tracks.iter().any(|tr| tr.name == "Pad"));
 }
+
+#[test]
+fn harmony_changes_with_bass_and_range_across_meters() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    let t = h.project.add_track("Changes").unwrap();
+    h.project.signature_points = vec![daw_core::SignaturePoint {
+        tick: 3840,
+        signature: TimeSignature {
+            numerator: 7,
+            denominator: 8,
+        },
+    }];
+    let c = h.project.add_clip(t, "Changes", 0, 7200).unwrap();
+    for (i, pitches) in [
+        vec![52, 55, 60, 71],
+        vec![60, 63, 66],
+        vec![60, 64, 68],
+        vec![60, 65, 67],
+        vec![60, 63, 67, 70],
+        vec![60, 64, 67, 70, 74],
+        vec![60, 67],
+    ]
+    .iter()
+    .enumerate()
+    {
+        for &pitch in pitches {
+            h.project
+                .add_note(t, c, pitch, 100, i as u64 * 960, 960)
+                .unwrap();
+        }
+    }
+    let analysis = call(
+        &mut h,
+        "analyze_harmony",
+        json!({"bars":2,"start":{"ticks":50},"end":{"ticks":6600}}),
+    );
+    let slices = &analysis["segments"];
+    assert_eq!(slices[0]["start_tick"], 50);
+    assert_eq!(slices[0]["bass_pitch"], 52);
+    assert_eq!(slices[0]["inversion"], 1);
+    assert_eq!(slices[2]["confidence"], "ambiguous");
+    assert_eq!(slices[6]["confidence"], "low");
+    assert_eq!(slices[6]["end_tick"], 6600);
+    for (i, expected) in [
+        "C major 7",
+        "C diminished",
+        "C augmented",
+        "C sus4",
+        "C minor 7",
+        "C 9",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(&slices[i]["chord"], expected);
+    }
+    assert_eq!(analysis["bars"][1]["bar"], 2);
+    let other = h.project.add_track("Solo").unwrap();
+    h.project.track_mut(other).unwrap().solo = true;
+    assert_eq!(
+        call(&mut h, "analyze_harmony", json!({}))["segments"],
+        json!([])
+    );
+}
+
+#[test]
+fn warning_override_bound_to_staged_preview() {
+    let mut h = TestHost::default();
+    call(
+        &mut h,
+        "create_track",
+        json!({"name":"Kit","plugin":"drums"}),
+    );
+    let actions = json!([{"tool":"upsert_drum_pattern","args":{"track":"Kit","bars":1,"lanes":{"kick":"x...x...x...x...","closed_hat":"x.x.x.x.x.x.x.x."}}}]);
+    let before = h.project.clone();
+    let p = call(
+        &mut h,
+        "batch",
+        json!({"actions":actions,"dry_run":true,"block_new_codes":["flat_velocity"]}),
+    );
+    let id = json!({"preview_id":p["preview_id"]});
+    let status = call(&mut h, "get_preview_status", id.clone());
+    assert_eq!(
+        status["musical_review_policy"]["requires_override"],
+        json!(["flat_velocity"])
+    );
+    assert_eq!(status["beat_check"], p["beat_check"]);
+    assert!(call_tool(&mut h, "apply_preview", &id).is_err());
+    assert!(
+        call_tool(
+            &mut h,
+            "batch",
+            &json!({"actions":actions,"preview_id":p["preview_id"]})
+        )
+        .is_err()
+    );
+    assert_eq!(h.project, before);
+    let accepted = json!({"preview_id":p["preview_id"],"override_codes":["flat_velocity"]});
+    call(&mut h, "apply_preview", accepted.clone());
+    h.undo().unwrap();
+    assert_eq!(h.project, before);
+    assert!(call_tool(&mut h, "apply_preview", &accepted).is_err());
+}
