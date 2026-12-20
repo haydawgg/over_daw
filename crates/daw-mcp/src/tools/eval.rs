@@ -853,12 +853,29 @@ pub fn score(project: &Project, brief: &Brief, evidence: &Evidence<'_>) -> Value
     })
 }
 
-/// Techniques the closing message mentions, and whether the project has
-/// them. Keyword matching: a negated mention ("no automation yet") reads as
-/// a claim, so the check's detail names what it matched.
+/// Whether `summary` mentions any of `words` as something it did: a clause
+/// (split at punctuation) with the word and no negation before it in that
+/// clause. "The 808s do not slide" and "no automation yet" are not claims;
+/// "sliding 808s, no reverb" is. Keyword matching, so the check's detail
+/// names what it matched.
+fn mentions(summary: &str, words: &[&str]) -> bool {
+    const NEGATIONS: [&str; 6] = ["no", "not", "without", "never", "nor", "instead"];
+    let text = summary.to_lowercase().replace('’', "'");
+    text.split(['.', ',', ';', ':', '(', ')', '!', '?', '—', '–'])
+        .any(|clause| {
+            words.iter().any(|w| {
+                clause.find(w).is_some_and(|at| {
+                    !clause[..at]
+                        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+                        .any(|t| NEGATIONS.contains(&t) || t.ends_with("n't") || t == "rather")
+                })
+            })
+        })
+}
+
+/// Techniques the closing message claims, and whether the project has them.
 fn claims(summary: &str, project: &Project, shapes: &[PartShape]) -> Vec<(&'static str, bool)> {
-    let text = summary.to_lowercase();
-    let says = |words: &[&str]| words.iter().any(|w| text.contains(w));
+    let says = |words: &[&str]| mentions(summary, words);
     let mut found = Vec::new();
     if says(&[
         "glide",
@@ -1254,6 +1271,32 @@ mod tests {
             },
         ] {
             assert!(bad.validate().is_err(), "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::mentions;
+
+    #[test]
+    fn negated_mentions_are_not_claims() {
+        let slides = ["slide", "sliding", "glide"];
+        for said in [
+            "Sliding 808s under dark piano.",
+            "The 808 slides into each downbeat, no reverb.",
+            "No reverb; the 808 glides between notes.",
+        ] {
+            assert!(mentions(said, &slides), "{said}");
+        }
+        for denied in [
+            "The 808s do not slide, and the bounce is at -14 LUFS.",
+            "The 808s don't slide.",
+            "A drill beat without slides or glides.",
+            "Straight 808 notes rather than slides.",
+            "No glides yet: the bass holds each note.",
+        ] {
+            assert!(!mentions(denied, &slides), "{denied}");
         }
     }
 }
