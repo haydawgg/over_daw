@@ -311,3 +311,182 @@ fn recorded_takes_invalid_inputs_stale_state_and_already_active_are_non_destruct
     );
     assert_eq!(h.project, before);
 }
+
+#[test]
+fn phrase_comp_preserves_and_restores_performers_pitch_bend() {
+    use daw_core::{MidiControlKind::PitchBend, MidiControlPoint};
+    let (mut h, t, c) = fixture();
+    let id0 = h.project.allocate_id();
+    let id1 = h.project.allocate_id();
+    let id2 = h.project.allocate_id();
+    let point = |id, tick, value| MidiControlPoint {
+        id,
+        tick,
+        kind: PitchBend,
+        value,
+        channel: Some(2),
+    };
+    let clip = h.project.clip_mut(t, c).unwrap();
+    for n in &mut clip.notes {
+        n.channel = Some(2)
+    }
+    for take in &mut clip.takes {
+        for n in &mut take.notes {
+            n.channel = Some(2)
+        }
+    }
+    clip.control_events = vec![point(id0, 0, 512)];
+    clip.takes[0].control_events = clip.control_events.clone();
+    clip.takes[1].control_events = vec![point(id1, 100, 3072), point(id2, 830, -2048)];
+    h.project.normalize_derived_state();
+    let sel =
+        json!({"kind":"midi","track_id":t,"clip_id":c,"take":2,"start_tick":480,"end_tick":1440});
+    let initial = h.project.to_json_pretty().unwrap();
+    let p = select(&mut h, sel);
+    assert_eq!(h.project.to_json_pretty().unwrap(), initial);
+    apply(&mut h, &p);
+    h.project = Project::from_json(&h.project.to_json_pretty().unwrap()).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("comped.mid");
+    daw_core::midi::export_project_to_midi_file(&h.project, &path).unwrap();
+    let bytes = std::fs::read(path).unwrap();
+    let smf = midly::Smf::parse(&bytes).unwrap();
+    let events = smf
+        .tracks
+        .iter()
+        .flat_map(|track| {
+            let mut at = 0u64;
+            track.iter().filter_map(move |e| {
+                at += u64::from(e.delta.as_int());
+                if let midly::TrackEventKind::Midi {
+                    channel,
+                    message: midly::MidiMessage::PitchBend { bend },
+                } = e.kind
+                {
+                    (channel.as_int() == 2).then_some((at, bend.as_int()))
+                } else {
+                    None
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    let now = |t| {
+        events
+            .iter()
+            .rfind(|(at, _)| *at <= t)
+            .map(|(_, v)| *v)
+            .unwrap_or(0)
+    };
+    let readings = [120, 600, 1080, 1560].map(now);
+    assert_eq!(
+        readings,
+        [512, 3072, -2048, 512],
+        "chosen take occupies [480,1440), so both boundary states must match the original performances"
+    );
+}
+
+#[test]
+fn comp_exact_and_default_controls() {
+    use daw_core::{MidiControlKind::PitchBend, MidiControlPoint};
+    let mut observed = Vec::new();
+    for case in ["no_prior", "exact"] {
+        let (mut h, t, c) = fixture();
+        let mut pt = |tick, value| MidiControlPoint {
+            id: h.project.allocate_id(),
+            tick,
+            kind: PitchBend,
+            value,
+            channel: Some(2),
+        };
+        let take1 = if case == "no_prior" {
+            vec![]
+        } else {
+            vec![pt(0, 512), pt(1440, 1300)]
+        };
+        let take2 = if case == "no_prior" {
+            vec![pt(480, 1742)]
+        } else {
+            vec![pt(50, 740), pt(480, -1460)]
+        };
+        let clip = h.project.clip_mut(t, c).unwrap();
+        for n in &mut clip.notes {
+            n.channel = Some(2)
+        }
+        for take in &mut clip.takes {
+            for n in &mut take.notes {
+                n.channel = Some(2)
+            }
+        }
+        clip.control_events = take1.clone();
+        clip.takes[0].control_events = take1;
+        clip.takes[1].control_events = take2;
+        h.project.normalize_derived_state();
+        let p = select(
+            &mut h,
+            json!({"kind":"midi","track_id":t,"clip_id":c,"take":2,"start_tick":480,"end_tick":1440}),
+        );
+        apply(&mut h, &p);
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("bounds.mid");
+        daw_core::midi::export_project_to_midi_file(&h.project, &path).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let smf = midly::Smf::parse(&bytes).unwrap();
+        let mut bends = Vec::new();
+        for tr in smf.tracks {
+            let mut tick = 0;
+            for event in tr {
+                tick += u64::from(event.delta.as_int());
+                if let midly::TrackEventKind::Midi {
+                    channel,
+                    message: midly::MidiMessage::PitchBend { bend },
+                } = event.kind
+                    && channel.as_int() == 2
+                {
+                    bends.push((tick, bend.as_int()));
+                }
+            }
+        }
+        observed.push(bends);
+    }
+    assert_eq!(
+        observed[1],
+        vec![(0, 512), (480, -1460), (1440, 1300)],
+        "already-authored exact boundary values must be kept, not doubled"
+    );
+    assert_eq!(
+        observed[0],
+        vec![(480, 1742), (1440, 0)],
+        "the underlying song had no pitch bend, so a lifted middle cannot detune the original outro"
+    );
+}
+
+#[test]
+fn fixed_length_note_write_refuses_a_wholly_inaudible_note_atomically() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    let t = h.project.add_track("Bass").unwrap();
+    let c = h.project.add_clip(t, "One bar", 0, 3840).unwrap();
+    let args = json!({"track":t,"clip_id":c,"auto_extend":false,"notes":[{"start":{"ticks":0},"pitch":60},{"start":{"ticks":3840},"pitch":48}]});
+    let original = h.project.clone();
+    let error = call(&mut h, "write_midi_notes", args).unwrap_err();
+    assert!(error.contains("auto_extend"), "{error}");
+    assert_eq!(h.project, original);
+    assert_eq!(h.edits.undo_len(), 0);
+}
+
+#[test]
+fn punch_returns_to_expression_inherited_from_an_earlier_clip() {
+    use daw_core::{MidiControlKind, MidiControlPoint};
+    let (mut h,t,c)=fixture();
+    assert!(h.project.move_clip(t,c,3840));
+    let before=h.project.add_clip(t,"Intro",0,1920).unwrap();
+    h.project.add_control_point_with_channel(t,before,MidiControlKind::ControlChange(11),0,40,Some(2)).unwrap();
+    let id=h.project.allocate_id();
+    let clip=h.project.clip_mut(t,c).unwrap();
+    clip.takes[1].control_events.push(MidiControlPoint {id,kind:MidiControlKind::ControlChange(11),tick:90,value:89,channel:Some(2)});
+    let proposal=select(&mut h,json!({"kind":"midi","track_id":t,"clip_id":c,"take":2,"start_tick":4320,"end_tick":5280}));
+    apply(&mut h,&proposal);
+    let real:Vec<_>=h.project.track(t).unwrap().clips.iter().flat_map(|c| c.control_events.iter().filter_map(move |p| (p.kind==MidiControlKind::ControlChange(11)).then_some((c.start_tick+p.tick,p.value)))).collect();
+    assert!(real.contains(&(4320,89)), "{real:?}");
+    assert!(real.contains(&(5280,40)), "restore the intro's expression, not a reset: {real:?}");
+}

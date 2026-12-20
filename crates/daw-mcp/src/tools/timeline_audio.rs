@@ -66,6 +66,9 @@ pub(super) fn place(
                 .into(),
         );
     }
+    if track.edit_group != 0 {
+        return Err("This track belongs to an edit group. Place individual samples on a separate ungrouped track.".into());
+    }
     let start = args
         .get("start_tick")
         .and_then(Value::as_u64)

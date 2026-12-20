@@ -2565,6 +2565,11 @@ fn action_write_midi_notes(
                 "note #{idx} start_tick ({start_tick}) exceeds looped clip length ({clip_editable_len} ticks); pass clip_length or disable clip looping first"
             ));
         }
+        if !auto_extend && start_tick >= clip_editable_len {
+            return Err(format!(
+                "note #{idx} starts outside this fixed-length clip ({clip_editable_len} ticks); enable auto_extend or move its start inside the clip"
+            ));
+        }
         let note_end = start_tick.saturating_add(duration_ticks);
         max_end = max_end.max(note_end);
 
