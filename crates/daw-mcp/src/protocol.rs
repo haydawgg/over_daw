@@ -595,6 +595,7 @@ pub fn tool_definitions() -> Vec<Value> {
                                 "pitch": { "description": "MIDI 0..127 or note name like \"C4\", \"F#2\"." },
                                 "pitches": { "type": "array", "description": "Chord pitches sharing start/duration/velocity." },
                                 "role": {"type":"string","enum":["melody","bass","chords"],"description":"Optional preview-only role for pitch or every pitch in pitches. Omit to infer."},
+                                "channel": {"type":["integer","null"],"minimum":0,"maximum":15,"description":"Recorded MIDI channel (zero-based). Omit or use null to follow the track. Applies to every pitch in this note entry."},
                                 "start": { "description": "Clip-local bar.beat.sixteenth with optional +0t to +239t, or beats. Triplet starts within beat 1 are 1.1.1, 1.1.2+80t, 1.1.3+160t." },
                                 "duration": { "description": "Fixed note value (\"1/4\", \"1/8\", \"1/16\", \"1/8t\") or beats in the meter at note start (default \"1/8\")." },
                                 "velocity": { "type": "integer", "minimum": 1, "maximum": 127, "default": 96 }

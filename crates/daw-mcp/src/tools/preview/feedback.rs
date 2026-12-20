@@ -1,7 +1,7 @@
 //! Musical evidence only. Nothing here can authorize or veto a preview.
 use super::*;
 use crate::music::{format_bar_beat_sixteenth, format_pitch};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PhraseNote {
@@ -100,6 +100,50 @@ fn crowding(project: &Project, track: u64, end: u64, changes: &[PhraseNote]) -> 
     None
 }
 
+/// Isolate a voicing change from a rhythm change: a newly stacked or
+/// removed pitch at an existing entrance isn't a new beat. Pitch sets are
+/// intentional here: a doubled unison alone isn't a new harmony.
+fn voicing_cue(
+    old: &[PhraseNote],
+    new: &[PhraseNote],
+    pos: impl Fn(u64) -> String,
+) -> Option<String> {
+    let pitches = |events: &[PhraseNote]| {
+        let mut by_attack = BTreeMap::<u64, BTreeSet<u8>>::new();
+        for event in events {
+            by_attack.entry(event.at).or_default().insert(event.pitch);
+        }
+        by_attack
+    };
+    let (before, after) = (pitches(old), pitches(new));
+    if before.is_empty() || before.keys().ne(after.keys()) {
+        return None;
+    }
+    for (tick, a) in &before {
+        let b = &after[tick];
+        let anchor = a.intersection(b).next().copied();
+        if let Some(anchor) = anchor {
+            let extra = if a.is_subset(b) {
+                b.difference(a).next().map(|p| (*p, true))
+            } else if b.is_subset(a) {
+                a.difference(b).next().map(|p| (*p, false))
+            } else {
+                None
+            };
+            if let Some((pitch, added)) = extra {
+                let verb = if added { "joins" } else { "drops out beside" };
+                return Some(format!(
+                    "Same entrances. At {}, {} {verb} {}: compare the voicing, not the beat.",
+                    pos(*tick),
+                    format_pitch(pitch),
+                    format_pitch(anchor)
+                ));
+            }
+        }
+    }
+    None
+}
+
 /// Sorted, absolute MIDI events. The reference for a refinement is the
 /// previous combination, restricted to the editable voice and interval.
 pub fn phrase_feedback(
@@ -150,6 +194,18 @@ pub fn phrase_feedback(
         }
     };
     let mut cues = Vec::new();
+    let is_drum = project.track(track).is_some_and(drum_triggers);
+    if !is_drum && !old.is_empty() && new.is_empty() {
+        cues.push(format!(
+            "This part rests throughout {bars}. Compare the space left for the other parts."
+        ));
+    } else if !is_drum
+        && lost.is_empty()
+        && gained.is_empty()
+        && let Some(cue) = voicing_cue(old, new, pos)
+    {
+        cues.push(cue);
+    }
     let shifts = removed.len() == added.len()
         && !removed.is_empty()
         && removed
@@ -222,6 +278,28 @@ pub fn phrase_feedback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listening_cue_calls_out_the_voicing_without_inventing_a_beat() {
+        let n = |at, pitch| PhraseNote {
+            at,
+            pitch,
+            length: 240,
+            velocity: 80,
+            channel: Some(0),
+        };
+        let prev = [n(0, 62), n(960, 65)];
+        let now = [n(0, 62), n(0, 71), n(960, 65)];
+        let pos = |at| format!("tick {at}");
+        let cue = voicing_cue(&prev, &now, pos).unwrap();
+        assert!(
+            cue.contains("B4 joins D4") && cue.contains("tick 0"),
+            "{cue}"
+        );
+        assert!(voicing_cue(&prev, &[n(0, 62), n(480, 71), n(960, 65)], pos).is_none());
+        assert!(voicing_cue(&prev, &[n(0, 62), n(0, 62), n(960, 65)], pos).is_none());
+        assert!(voicing_cue(&prev, &[n(0, 63), n(960, 65)], pos).is_none());
+    }
 
     #[test]
     fn voice_change_counts_unisons_once_per_attack_and_uses_song_time() {

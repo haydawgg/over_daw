@@ -29,6 +29,7 @@ impl Phrase {
                 continue;
             }
             let mut hits = Vec::new();
+            let mut has_active_clip = false;
             for c in &t.clips {
                 if c.muted
                     || c.start_tick >= end
@@ -36,6 +37,7 @@ impl Phrase {
                 {
                     continue;
                 }
+                has_active_clip = true;
                 for (n, at, until) in
                     c.note_occurrences_in(start.saturating_sub(c.start_tick), end - c.start_tick)
                 {
@@ -49,7 +51,9 @@ impl Phrase {
                     });
                 }
             }
-            if !hits.is_empty() {
+            // A rest in an enabled MIDI part is a real arrangement choice.
+            // Keep it distinct from a missing, muted, frozen or solo-excluded track.
+            if has_active_clip {
                 hits.sort_unstable();
                 phrase.0.insert(t.id, hits);
             }
@@ -59,6 +63,12 @@ impl Phrase {
 
     fn hits(&self, id: u64) -> &[Hit] {
         self.0.get(&id).map_or(&[], Vec::as_slice)
+    }
+    fn meets_goal(&self, base: &Self, goal: &MusicalIntent) -> bool {
+        let Some(hits) = self.0.get(&goal.track) else {
+            return false;
+        };
+        goal_met(base.hits(goal.track), hits, goal.goal)
     }
     fn changed(&self, base: &Self) -> BTreeSet<u64> {
         self.0
@@ -95,13 +105,10 @@ fn mean(hits: &[Hit], f: impl Fn(&Hit) -> u8) -> f64 {
 fn goal_met(a: &[Hit], b: &[Hit], goal: MusicalGoal) -> bool {
     use MusicalGoal::*;
     if b.is_empty() {
-        return false;
+        return matches!(goal, Sparser) && !a.is_empty();
     }
     match goal {
-        Rhythm => a
-            .iter()
-            .map(|n| slot(n.at))
-            .ne(b.iter().map(|n| slot(n.at))),
+        Rhythm => onset_slots(a) != onset_slots(b),
         Melody => a.iter().map(|n| n.pitch).ne(b.iter().map(|n| n.pitch)),
         Denser => b.len() > a.len(),
         Sparser => b.len() < a.len(),
@@ -161,7 +168,7 @@ impl Intent {
     }
     pub fn check(&self, base: &Phrase, actual: &Phrase) -> Result<(), String> {
         for g in &self.goals {
-            if !goal_met(base.hits(g.track), actual.hits(g.track), g.goal) {
+            if !actual.meets_goal(base, g) {
                 return Err(format!(
                     "Track {} needs {:?} in the selected bars. Revise this direction.",
                     g.track, g.goal
@@ -182,7 +189,11 @@ impl Intent {
     }
     pub fn report(&self, base: &Phrase, actual: &Phrase) -> Value {
         let tracks = self.reference.changed(base);
-        let checks:Vec<_>=self.goals.iter().map(|g|json!({"track":g.track,"goal":g.goal,"met":goal_met(base.hits(g.track),actual.hits(g.track),g.goal)})).collect();
+        let checks: Vec<_> = self
+            .goals
+            .iter()
+            .map(|g| json!({"track":g.track,"goal":g.goal,"met":actual.meets_goal(base,g)}))
+            .collect();
         let retention:Vec<_>=tracks.iter().take(16).map(|&id|json!({"track":id,"retained_percent":retained(base.hits(id),self.reference.hits(id),actual.hits(id))})).collect();
         json!({"preserved":self.check(base,actual).is_ok(),"goals":checks,"midi_edits":retention,"changed_track_count":tracks.len()})
     }
@@ -193,6 +204,15 @@ impl Intent {
 fn slot(tick: u64) -> u64 {
     let grid = u64::from(daw_core::PPQ) / 12;
     (tick + grid / 2) / grid
+}
+// A four-note chord has one entrance. Compare distinct attack slots, not
+// their number of sounding voices, both for intent and for peer contrast.
+fn onset_slots(hits: &[Hit]) -> BTreeSet<u64> {
+    hits.iter().map(|hit| slot(hit.at)).collect()
+}
+fn rhythm_distance(a: &[Hit], b: &[Hit]) -> f64 {
+    let (a, b) = (onset_slots(a), onset_slots(b));
+    a.symmetric_difference(&b).count() as f64 / (a.len() + b.len()).max(1) as f64
 }
 fn distance(a: &[Hit], b: &[Hit], key: impl Fn(&Hit) -> (u64, u8)) -> f64 {
     1. - 2. * overlap(a, b, key) as f64 / (a.len() + b.len()).max(1) as f64
@@ -258,7 +278,7 @@ pub(super) fn contrast(base: &Phrase, a: &Phrase, b: &Phrase, x: &[f64], y: &[f6
         if a == b {
             continue;
         }
-        rhythm += distance(a, b, |h| (slot(h.at), 0)) / n;
+        rhythm += rhythm_distance(a, b) / n;
         melody += distance(a, b, |h| (slot(h.at), h.pitch)) / n;
         articulation += distance(a, b, |h| (slot(h.length), h.velocity / 16)) / n;
     }
@@ -503,6 +523,51 @@ mod tests {
     fn phrase(notes: Vec<Hit>) -> Phrase {
         Phrase(BTreeMap::from([(1, notes)]))
     }
+    #[test]
+    fn a_voicing_at_the_same_entrances_is_not_a_new_rhythm() {
+        let plain = phrase(vec![hit(0, 62), hit(960, 65)]);
+        let chord = phrase(vec![hit(0, 62), hit(0, 71), hit(960, 65), hit(960, 74)]);
+        let shifted = phrase(vec![hit(0, 62), hit(1200, 65)]);
+        let rhythm = MusicalIntent {
+            track: 1,
+            goal: MusicalGoal::Rhythm,
+        };
+        assert!(!chord.meets_goal(&plain, &rhythm));
+        assert_eq!(
+            contrast(&Phrase::default(), &plain, &chord, &[], &[]).rhythm,
+            Some(0)
+        );
+        assert!(shifted.meets_goal(&plain, &rhythm));
+        assert_eq!(rhythm_distance(plain.hits(1), shifted.hits(1)), 0.5);
+    }
+
+    #[test]
+    fn isolated_part_rest_is_sparser_but_disabling_the_track_is_not() {
+        let mut song = Project::default();
+        let track = song.add_track("Bass").unwrap();
+        let clip = song.add_clip(track, "Break", 0, 3840).unwrap();
+        song.add_note(track, clip, 38, 92, 0, 420).unwrap();
+        let base = Phrase::read(&song, [0, 3840]);
+        let goal = MusicalIntent {
+            track,
+            goal: MusicalGoal::Sparser,
+        };
+        song.track_mut(track).unwrap().clips[0].notes.clear();
+        let rest = Phrase::read(&song, [0, 3840]);
+        assert!(rest.meets_goal(&base, &goal));
+        assert!(!rest.meets_goal(&rest, &goal));
+        let melody = MusicalIntent {
+            track,
+            goal: MusicalGoal::Melody,
+        };
+        assert!(!rest.meets_goal(&base, &melody));
+        song.track_mut(track).unwrap().muted = true;
+        assert!(!Phrase::read(&song, [0, 3840]).meets_goal(&base, &goal));
+        song.track_mut(track).unwrap().muted = false;
+        song.track_mut(track).unwrap().clips[0].muted = true;
+        assert!(!Phrase::read(&song, [0, 3840]).meets_goal(&base, &goal));
+    }
+
     #[test]
     fn comparison_cue_skips_shared_notes_and_uses_absolute_bar_time() {
         let mut p = Project::default();

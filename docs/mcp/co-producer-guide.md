@@ -97,7 +97,10 @@ combination** and listen to D before applying it.
 
 **Musical role memory.** In a dry-run batch, give each known part a
 `role` in the `notes` array of `write_midi_notes`. The same role applies
-to every pitch in a chord. For example, these two attacks at C4 belong to
+to every pitch in a chord. When rewriting played or imported notes, read each
+zero-based `channel` with `get_clip_detail` and carry it into the write. A
+missing or null channel follows the track; it may not reach the recorded part
+on a multitimbral instrument. For example, these two attacks at C4 belong to
 different parts.
 
 ```json
@@ -259,10 +262,10 @@ genre names are not parsed as constraints.
 
 The comparison checks the selected bars against the original on each track.
 `denser` and `sparser` compare MIDI note counts. `rhythm` compares attack
-times rounded to twelfths of a quarter note, and `melody` compares ordered
+times rounded to twelfths of a quarter note (a chord has one entrance, regardless of its voicing), and `melody` compares ordered
 pitches. `higher` and `lower` require a change of at least one semitone in
 mean pitch, and `stronger` and `softer` compare mean velocity. The result
-must contain notes. Muted, frozen and solo-excluded parts do not count.
+normally must contain notes. For an explicit `sparser` goal, removing every note from an active part can make a deliberate break while the band continues. Muting, freezing, deleting or solo-excluding the entire track does not fulfill it. An entirely silent comparison passage is still blocked.
 A stated goal requires verification even for a single desktop preview.
 A missing goal blocks Apply. Revise the proposal and compare again.
 
@@ -274,7 +277,7 @@ These describe MIDI decisions. Listen for effects, masking and timbre.
 
 **Listening cues.** Read `critique` for the track, bars and musical positions
 to compare. For example, “G4 moved from 3.1.4 to 3.2.1” means the attack
-moved from the last sixteenth of beat one to beat two. Close or doubled
+moved from the last sixteenth of beat one to beat two. A harmony added or removed at the same entrance is identified by pitch and position, not described as a new beat. Close or doubled
 pitches can trigger a suggestion to listen for masking. This is a MIDI
 overlap check. It cannot establish what the instruments sound like together.
 Listening suggestions never block Apply.

@@ -192,6 +192,50 @@ impl LiveHostBackend for TestHost {
 }
 
 #[test]
+fn note_write_and_read_preserve_each_recorded_channel_including_chords() {
+    let mut host = TestHost::default();
+    let track = host.project.add_track("Harmony").unwrap();
+    let args = json!({"track":track,"clip_start":"1.1.1","notes":[
+        {"pitches":[62,71],"start":"0t","channel":2},
+        {"pitch":65,"start":"960t","channel":15},
+        {"pitch":69,"start":"1440t","channel":0},
+        {"pitch":67,"start":"1920t","channel":null},
+        {"pitch":60,"start":"2400t"}
+    ]});
+    let result = call_tool_with_discovery(&mut host, "write_midi_notes", &args).unwrap();
+    let clip = result["clip_id"].as_u64().unwrap();
+    let detail = call_tool_with_discovery(
+        &mut host,
+        "get_clip_detail",
+        &json!({
+            "track":track,"clip_id":clip,"include_notes":true
+        }),
+    )
+    .unwrap();
+    let channels: Vec<_> = detail["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["channel"].clone())
+        .collect();
+    assert_eq!(
+        channels,
+        vec![
+            json!(2),
+            json!(2),
+            json!(15),
+            json!(0),
+            Value::Null,
+            Value::Null
+        ]
+    );
+    let before = host.project.clone();
+    let bad = json!({"track":track,"clip_id":clip,"mode":"replace","notes":[{"pitch":62,"start":"0t","channel":16}]});
+    assert!(call_tool_with_discovery(&mut host, "write_midi_notes", &bad).is_err());
+    assert_eq!(host.project, before);
+}
+
+#[test]
 fn drum_replacement_requires_opt_in_and_undo_restores_manual_midi() {
     let schema = crate::protocol::tool_definitions()
         .into_iter()

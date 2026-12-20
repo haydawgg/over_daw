@@ -1128,6 +1128,7 @@ fn get_clip_detail(project: &Project, args: &Map<String, Value>) -> Result<Value
                 "velocity": n.velocity,
                 "start_tick": n.start_tick,
                 "duration_ticks": n.duration_ticks,
+                "channel": n.channel,
                 "local_pos": meter.position(n.start_tick).to_string(),
                 "local_bar_beat": format_bar_beat_sixteenth(n.start_tick, &meter),
             })
@@ -2823,14 +2824,25 @@ fn action_write_midi_notes(
                     .map_err(|_| format!("note #{idx} role must be melody, bass or chords"))
             })
             .transpose()?;
+        let channel = obj
+            .get("channel")
+            .filter(|v| !v.is_null())
+            .map(|v| {
+                v.as_u64()
+                    .filter(|n| *n < 16)
+                    .map(|n| n as u8)
+                    .ok_or_else(|| format!("note #{idx} channel must be 0..15 or null"))
+            })
+            .transpose()?;
         for pitch in pitches {
-            if let Some(nid) = project.add_note(
+            if let Some(nid) = project.add_note_with_channel(
                 track_id,
                 clip_id,
                 pitch,
                 velocity,
                 start_tick,
                 duration_ticks,
+                channel,
             ) {
                 if let Some(role) = role {
                     roles.written(track_id, clip_id, nid, role);
