@@ -53,6 +53,23 @@ impl DawApp {
             .map(|(_, report)| Arc::clone(report))
     }
 
+    /// What `get_last_bounce` reports. The HTTP request behind a long
+    /// bounce gives up after 75 seconds while the render carries on, so the
+    /// finished report has to stay readable here.
+    pub(super) fn coproducer_bounce_status(&mut self) -> Value {
+        self.poll_coproducer_bounce();
+        if let Some(pending) = &self.coproducer.bounce {
+            return json!({
+                "status": "running",
+                "elapsed_secs": pending.started.elapsed().as_secs(),
+            });
+        }
+        match self.latest_coproducer_bounce() {
+            Some(report) => json!({"status": "done", "report": report.as_ref()}),
+            None => json!({"status": "none"}),
+        }
+    }
+
     pub(super) fn poll_coproducer_bounce(&mut self) {
         let Some(pending) = &self.coproducer.bounce else {
             return;
@@ -83,7 +100,10 @@ impl DawApp {
             let elapsed = pending.started.elapsed().as_secs();
             return reject(
                 env,
-                format!("A Co-Producer bounce is already running ({elapsed}s elapsed)"),
+                format!(
+                    "A Co-Producer bounce is already running ({elapsed}s elapsed); \
+                     call get_last_bounce for its report when it finishes"
+                ),
             );
         }
         let args = match env.request.params.get("arguments") {
@@ -347,5 +367,45 @@ mod tests {
         assert_eq!(compared["comparison"]["before"], new["mix"]);
         assert_eq!(compared["comparison"]["delta"]["peak_dbfs"], -2.0);
         assert_eq!(*app.latest_coproducer_bounce().unwrap(), compared);
+    }
+
+    #[test]
+    fn get_last_bounce_reports_a_render_that_outlived_its_request() {
+        let ctx = egui::Context::default();
+        let mut app = DawApp::new();
+        app.coproducer.enabled = true;
+        app.ensure_coproducer_at(&ctx, || None);
+        let status = |app: &mut DawApp| {
+            let client = submit(app, "get_last_bounce", json!({}));
+            let result = finish(app, &ctx, client);
+            assert_eq!(result["isError"], false, "{result}");
+            serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        assert_eq!(status(&mut app)["status"], "none");
+
+        let client = submit(&app, "bounce_and_analyze", json!({}));
+        let env = app
+            .coproducer
+            .rpc_rx
+            .as_ref()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(env.try_start());
+        let (release, wait) = mpsc::channel();
+        app.spawn_coproducer_bounce(&ctx, env, move |_| wait.recv().unwrap());
+        // The caller gives up, as the HTTP worker does after 75 seconds.
+        drop(client);
+        assert_eq!(status(&mut app)["status"], "running");
+
+        release.send(Ok(report(-4.0))).unwrap();
+        let done = (0..200)
+            .map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                status(&mut app)
+            })
+            .find(|s| s["status"] == "done")
+            .expect("bounce report");
+        assert_eq!(done["report"]["mix"], report(-4.0)["mix"]);
     }
 }

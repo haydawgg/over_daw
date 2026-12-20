@@ -341,6 +341,10 @@ pub(super) fn automation(p: &mut Project, a: &Args, focus: &mut Focus) -> Result
         }
         _ => return Err("Unknown automation lane".into()),
     };
+    // A lane that already holds points keeps its on/off state unless
+    // `enabled` says otherwise. Adding points used to switch a lane the user
+    // (or `set_track_mix` with disable_automation) had turned off back on.
+    let new_lane = lane.points.is_empty();
     if let Some(points) = a.get("points") {
         let points = points
             .as_array()
@@ -370,7 +374,7 @@ pub(super) fn automation(p: &mut Project, a: &Args, focus: &mut Focus) -> Result
         .get("enabled")
         .map(|v| v.as_bool().ok_or("enabled must be boolean"))
         .transpose()?
-        .unwrap_or(true);
+        .unwrap_or(lane.enabled || new_lane);
     if id != MASTER_BUS_ID {
         *focus = Some((id, None))
     }

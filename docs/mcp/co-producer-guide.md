@@ -33,6 +33,12 @@ For individual notes use `edit_midi_notes` or `quantize_notes`. If a rendered
 mix is requested, `bounce_and_analyze` writes a new audio file; it isn't needed
 to inspect the song or list its devices.
 
+**Arguments and Undo.** Arguments are checked against each tool's schema
+before anything runs: an unknown or misspelled key, a missing required value
+(such as a note's `start`) or a value of the wrong type is an error, never a
+silent default. `undo` and `redo` only move the Co-Producer's own steps; if the
+next step is the user's, it is left alone and they can undo it in OverDAW.
+
 **Mix and routing.** Check each track’s `output_destination`: a drummer’s click
 sent to hardware outputs 3/4 is not on the Master WAV. If an active automation
 lane controls a requested fader, pan or send, the edit is rejected. To really
@@ -52,7 +58,9 @@ example](production-parity.md), including what still needs a person in the DAW.
 **Rendering.** A missing take stops the bounce by default; no file is published.
 Only use `allow_missing_media: true` for a knowingly incomplete preview. Read
 `partial`, `omissions`, and `stem_coverage` before treating a measurement as a
-mix verdict. Existing files are never overwritten. Sample searches also
+mix verdict. Existing files are never overwritten. A long bounce keeps rendering
+if its request times out: call `get_last_bounce` for its status and report
+instead of starting another one. Sample searches also
 distinguish complete results from partial folder scans via `complete`,
 `visited_entries`, `truncated` and `unreadable`.
 

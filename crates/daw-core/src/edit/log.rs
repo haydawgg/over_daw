@@ -217,6 +217,19 @@ impl EditLog {
         self.history.redo_labels(current)
     }
 
+    /// The stored name of the step Undo would take back (see
+    /// [`UndoHistory::next_undo_label`]).
+    #[must_use]
+    pub fn next_undo_label(&self) -> Option<&str> {
+        self.history.next_undo_label()
+    }
+
+    /// The stored name of the step Redo would restore.
+    #[must_use]
+    pub fn next_redo_label(&self) -> Option<&str> {
+        self.history.next_redo_label()
+    }
+
     /// Whether the last commit was rolled back for size.
     #[must_use]
     pub fn last_edit_rejected(&self) -> bool {

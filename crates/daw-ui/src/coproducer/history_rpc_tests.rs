@@ -30,7 +30,7 @@ fn write_latch(app: &mut DawApp, track: u64) {
     );
 }
 #[test]
-fn undo_of_only_live_latch_and_redo_during_new_automation() {
+fn mcp_undo_leaves_a_live_latch_write_running() {
     let (mut app, ctx) = session();
     let track = app.project.tracks[0].id;
     assert_eq!(app.edits.undo_len(), 0);
@@ -41,53 +41,66 @@ fn undo_of_only_live_latch_and_redo_during_new_automation() {
         .unwrap()
         .pan_automation
         .points
-        .len();
-    let undone = rpc(&mut app, &ctx, "undo", json!({}));
-    assert_eq!(undone["isError"], false, "{undone}");
+        .clone();
+    let refused = rpc(&mut app, &ctx, "undo", json!({}));
+    assert_eq!(refused["isError"], true, "{refused}");
     assert!(
-        app.project
-            .track(track)
-            .unwrap()
-            .pan_automation
-            .points
-            .is_empty()
+        refused.to_string().contains("writing automation"),
+        "{refused}"
     );
-    let ok = rpc(&mut app, &ctx, "redo", json!({}));
-    assert_eq!(ok["isError"], false);
+    // The write was neither committed nor taken back.
+    assert!(app.edits.batch_open());
+    assert_eq!(app.edits.undo_len(), 0);
     assert_eq!(
-        pending,
-        app.project
-            .track(track)
-            .unwrap()
-            .pan_automation
-            .points
-            .len()
+        app.project.track(track).unwrap().pan_automation.points,
+        pending
     );
-    let dir = tempfile::tempdir().unwrap();
-    let reopened = super::automation_tests::save_and_reopen(
-        &mut app,
-        &dir.path().join("automation.overdaw.json"),
-    );
-    assert_eq!(
-        reopened.project.track(track).unwrap().pan_automation.points,
-        app.project.track(track).unwrap().pan_automation.points
-    );
+    let refused = rpc(&mut app, &ctx, "redo", json!({}));
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(app.edits.batch_open());
+}
+#[test]
+fn mcp_undo_and_redo_never_move_the_users_own_steps() {
     let (mut app, ctx) = session();
     let track = app.project.tracks[0].id;
     let ok = rpc(&mut app, &ctx, "create_track", json!({"name":"Vocal comp"}));
     assert_eq!(ok["isError"], false, "{ok}");
+    // The user then records a latch write of their own.
+    write_latch(&mut app, track);
+    app.finish_auto_write(0.0);
+    assert!(!app.edits.batch_open());
+    let written = app.project.track(track).unwrap().pan_automation.clone();
+    assert!(!written.points.is_empty());
+    let undo = app.edits.undo_len();
+    let refused = rpc(&mut app, &ctx, "undo", json!({}));
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(refused.to_string().contains("user's own edit"), "{refused}");
+    assert_eq!(app.edits.undo_len(), undo);
+    assert_eq!(app.project.track(track).unwrap().pan_automation, written);
+    assert!(app.project.tracks.iter().any(|t| t.name == "Vocal comp"));
+
+    // Once the user undoes their write, the Co-Producer step is next again,
+    // but the user's write waiting in redo is still theirs alone.
+    assert!(app.perform_undo(0.0));
+    let refused = rpc(&mut app, &ctx, "redo", json!({}));
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(refused.to_string().contains("user's own edit"), "{refused}");
     let ok = rpc(&mut app, &ctx, "undo", json!({}));
     assert_eq!(ok["isError"], false, "{ok}");
-    assert!(app.edits.can_redo());
-    write_latch(&mut app, track);
+    assert!(!app.project.tracks.iter().any(|t| t.name == "Vocal comp"));
     let ok = rpc(&mut app, &ctx, "redo", json!({}));
-    let restored = app.project.tracks.iter().any(|t| t.name == "Vocal comp");
-    let still_can_redo = app.edits.can_redo();
-    assert_eq!(ok["isError"], true);
-    assert!(ok.to_string().contains("nothing to redo"));
-    assert!(!restored && !still_can_redo);
-    let song = daw_core::Project::from_json(&app.project.to_json_pretty().unwrap()).unwrap();
-    assert!(!song.tracks.iter().any(|t| t.name == "Vocal comp"));
+    assert_eq!(ok["isError"], false, "{ok}");
+    assert!(app.project.tracks.iter().any(|t| t.name == "Vocal comp"));
+
+    // A new user edit ends redo, exactly as before.
+    let ok = rpc(&mut app, &ctx, "undo", json!({}));
+    assert_eq!(ok["isError"], false, "{ok}");
+    write_latch(&mut app, track);
+    app.finish_auto_write(0.0);
+    let refused = rpc(&mut app, &ctx, "redo", json!({}));
+    assert_eq!(refused["isError"], true);
+    assert!(refused.to_string().contains("nothing to redo"), "{refused}");
+    assert!(!app.project.tracks.iter().any(|t| t.name == "Vocal comp"));
 }
 #[test]
 fn batch_rollback_then_preview_commit_and_undo_through_loopback() {

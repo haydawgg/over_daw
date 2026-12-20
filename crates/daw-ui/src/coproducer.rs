@@ -231,6 +231,15 @@ impl DawApp {
         let tool = (env.request.method == "tools/call")
             .then(|| env.request.params["name"].as_str())
             .flatten();
+        // Requests routed to background workers below never reach
+        // `call_tool`, so check their arguments against the schema here too.
+        if let Some(name) = tool
+            && let Some(args) = env.request.params["arguments"].as_object()
+            && let Err(err) = daw_mcp::validate::validate_tool_args(name, args)
+        {
+            reject(env, err);
+            return;
+        }
         if tool == Some("search_samples") {
             self.start_sample_search(env, ctx);
             return;
@@ -423,6 +432,41 @@ impl DawApp {
             ));
         }
         Ok(())
+    }
+
+    /// MCP Undo and Redo only move the Co-Producer's own steps. The history
+    /// is shared with the user, so taking back whatever step is newest
+    /// used to revert the user's own edits. An automation write in
+    /// progress is the user's newest edit too, and it is left running.
+    fn coproducer_history_guard(&self, undo: bool) -> Result<(), String> {
+        let verb = if undo { "undo" } else { "redo" };
+        if self.edits.batch_open() || !self.auto_write.sessions.is_empty() {
+            return Err(format!(
+                "The user is writing automation right now, so their edit is the newest step; \
+                 the Co-Producer can't {verb} until they stop"
+            ));
+        }
+        let (available, label) = if undo {
+            (self.edits.can_undo(), self.edits.next_undo_label())
+        } else {
+            (self.edits.can_redo(), self.edits.next_redo_label())
+        };
+        if !available {
+            return Err(format!("nothing to {verb}"));
+        }
+        if label.is_some_and(daw_mcp::tools::is_coproducer_label) {
+            return Ok(());
+        }
+        let step = if undo {
+            self.edits.undo_labels(&self.project).pop()
+        } else {
+            self.edits.redo_labels(&self.project).into_iter().next()
+        }
+        .unwrap_or_default();
+        Err(format!(
+            "The next step to {verb} is the user's own edit (\"{step}\"), not a Co-Producer edit, \
+             so it was left alone. Ask the user to {verb} it in OverDAW if they want to."
+        ))
     }
 }
 
@@ -788,10 +832,15 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
                     .issue_seek_tick(tick, &mut self.app.project.transport, tx);
             }
             TransportCommand::SetLoopEnabled(enabled) => {
-                self.app.edit(edit::Sync::NONE, |app| {
-                    app.project.transport.loop_region.enabled = enabled;
-                    app.send_command(daw_core::Command::SetLoopEnabled(enabled));
-                });
+                // Named like every other Co-Producer step, so MCP Undo can take it back.
+                self.app.snapshot_clap_states_into_project();
+                let before = self.app.project.clone();
+                self.app.project.transport.loop_region.enabled = enabled;
+                self.app
+                    .send_command(daw_core::Command::SetLoopEnabled(enabled));
+                let label = format!("{}transport", daw_mcp::tools::EDIT_LABEL_PREFIX);
+                self.app
+                    .commit_labeled_edit(&before, edit::Sync::NONE, Some(&label));
             }
             TransportCommand::SetMetronome { enabled, gain } => {
                 if let Some(en) = enabled {
@@ -810,6 +859,7 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
 
     fn undo(&mut self) -> Result<Value, String> {
         self.app.coproducer_mutation_guard()?;
+        self.app.coproducer_history_guard(true)?;
         if !self.app.perform_undo(self.ui_time) {
             return Err("nothing to undo".to_owned());
         }
@@ -819,6 +869,7 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
 
     fn redo(&mut self) -> Result<Value, String> {
         self.app.coproducer_mutation_guard()?;
+        self.app.coproducer_history_guard(false)?;
         if !self.app.perform_redo(self.ui_time) {
             return Err("nothing to redo".to_owned());
         }
@@ -845,6 +896,10 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
 
     fn bounce_and_analyze(&mut self, _: &Map<String, Value>) -> Result<Value, String> {
         Err("Desktop bounces require the supervised render worker".into())
+    }
+
+    fn last_bounce(&mut self) -> Result<Value, String> {
+        Ok(self.app.coproducer_bounce_status())
     }
 
     fn search_samples(&self, _: &Map<String, Value>) -> Result<Value, String> {

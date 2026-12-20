@@ -328,6 +328,37 @@ pub fn inspect_builtin_params(plugin_id: &str, state_blob: &[u8]) -> Option<Vec<
     )
 }
 
+/// GM channel 10 (zero-based 9) carries percussion, not pitches.
+const GM_PERCUSSION_CHANNEL: u8 = 9;
+/// The GM Player's "Drum Kit" switch.
+const GM_DRUM_KIT_PARAM: u32 = 1;
+
+/// Whether `track`'s instrument plays drums, so its note numbers name drum
+/// sounds rather than pitches: OverDAW Drums, Drum Rack, the GM Player in
+/// drum-kit mode, or a track that sends on GM percussion channel 10.
+#[must_use]
+pub fn is_drum_track(track: &daw_core::Track) -> bool {
+    if track.midi_output_channel == GM_PERCUSSION_CHANNEL {
+        return true;
+    }
+    let Some(cfg) = &track.clap_instrument else {
+        return false;
+    };
+    match cfg.plugin_id.as_str() {
+        daw_plugins::DRUMS_ID | daw_plugins::DRUM_RACK_ID => true,
+        GM_PLAYER_ID => inspect_builtin_params(&cfg.plugin_id, &cfg.state_blob)
+            .and_then(|params| params.into_iter().find(|p| p.id == GM_DRUM_KIT_PARAM))
+            .is_some_and(|p| p.value >= 0.5),
+        _ => false,
+    }
+}
+
+/// Whether a note on a pitched track was recorded on GM percussion channel 10.
+#[must_use]
+pub fn is_drum_note(note: &daw_core::MidiNote) -> bool {
+    note.channel == Some(GM_PERCUSSION_CHANNEL)
+}
+
 /// Resolves a map of `{ "param_name_or_id": f64 }` against a list of parameter descriptors.
 pub fn resolve_param_updates(
     params: &[ParamDto],
