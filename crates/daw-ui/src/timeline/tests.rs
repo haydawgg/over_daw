@@ -3026,3 +3026,56 @@ fn a_range_on_a_linked_take_covers_its_partner_and_cut_keeps_both() {
     }
     assert_eq!(project.track(t3).unwrap().clips[0].length_ticks, beat * 8);
 }
+
+#[test]
+fn arrangement_duplicate_preserves_existing_destination_automation() {
+    let ctx = egui::Context::default();
+    let mut view = TimelineView::default();
+    let mut p = crate::empty_project();
+    let t = p.tracks[0].id;
+    let c = p.add_clip(t, "verse", 0, 3840).unwrap();
+    p.add_note(t, c, 60, 96, 0, 480).unwrap();
+    let lane = &mut p.tracks[0].volume_automation;
+    lane.enabled = true;
+    lane.insert_point(480, 0.2);
+    lane.insert_point(4320, 1.3);
+    let (mut track, mut clip, mut focus) =
+        (Some(t), Some(SelectedClip::Midi(c)), EditorFocus::Timeline);
+    run_timeline_frame(
+        &ctx,
+        &mut view,
+        &mut p,
+        &mut track,
+        &mut clip,
+        &mut focus,
+        vec![],
+    );
+    let (out, _) = run_timeline_frame(
+        &ctx,
+        &mut view,
+        &mut p,
+        &mut track,
+        &mut clip,
+        &mut focus,
+        vec![egui::Event::Key {
+            key: egui::Key::D,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }],
+    );
+    let v = p.tracks[0]
+        .volume_automation
+        .points
+        .iter()
+        .map(|x| (x.tick, x.value))
+        .collect::<Vec<_>>();
+    assert_eq!(p.tracks[0].clips.len(), 1);
+    assert!(out.status.unwrap().contains("overwrite automation"));
+    assert_eq!(
+        v,
+        [(480, 0.2), (4320, 1.3)],
+        "duplicating a clip should not silently overwrite an existing volume envelope at the destination"
+    );
+}

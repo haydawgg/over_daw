@@ -174,7 +174,13 @@ impl TimelineView {
                 }
             }
             ClipAction::Duplicate => {
-                let copies = clipboard::duplicate_clips(project, &group, self.auto_follow);
+                let copies = match clipboard::duplicate_clips(project, &group, self.auto_follow) {
+                    Ok(copies) => copies,
+                    Err(reason) => {
+                        out.status = Some(reason.into());
+                        return;
+                    }
+                };
                 out.sequence_dirty |= self.auto_follow && !copies.is_empty();
                 out.status.get_or_insert(format!(
                     "Duplicated {}",

@@ -702,7 +702,8 @@ pub(crate) mod tests {
                 &mut app.project,
                 &[(track, crate::SelectedClip::Midi(clip))],
                 false,
-            );
+            )
+            .unwrap();
             app.selected_clip = dup.first().map(|(_, c)| *c);
         });
         assert_rolled_back(&app, &mut engine, &before);
