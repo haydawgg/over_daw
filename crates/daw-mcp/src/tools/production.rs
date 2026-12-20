@@ -475,6 +475,16 @@ pub(super) fn groove(p: &mut Project, a: &Args, focus: &mut Focus) -> Result<Val
         .transpose()?
         .unwrap_or(120);
     let target = p.clip(t, id).unwrap();
+    // Moving a step pattern's notes by hand detaches them from its grid, and
+    // every later grid edit is then refused. Say so instead of doing it quietly.
+    let detach = a
+        .get("detach_pattern")
+        .map(|v| v.as_bool().ok_or("detach_pattern must be boolean"))
+        .transpose()?
+        .unwrap_or(false);
+    if target.pattern_in_sync() && !detach {
+        return Err("This clip is a step pattern. Grooving its notes would turn it into plain MIDI and stop grid edits; nudge hits with edit_drum_hits, or pass detach_pattern: true".into());
+    }
     let from_tick = target
         .start_tick
         .saturating_sub(radius)
@@ -496,6 +506,7 @@ pub(super) fn groove(p: &mut Project, a: &Args, focus: &mut Focus) -> Result<Val
     let c = p.clip_mut(t, id).unwrap();
     let end = c.editable_midi_ticks();
     let mut moved = 0;
+    let mut held_at_clip_end = 0;
     for n in &mut c.notes {
         if !sel.is_empty() && sel.binary_search(&n.id).is_err() {
             continue;
@@ -511,14 +522,19 @@ pub(super) fn groove(p: &mut Project, a: &Args, focus: &mut Focus) -> Result<Val
         }
         let shift = ((nearest as i128 - at as i128) as f64 * strength).round() as i64;
         let next = n.start_tick.saturating_add_signed(shift);
-        if next != n.start_tick && next.saturating_add(n.duration_ticks) <= end {
+        if next == n.start_tick {
+            continue;
+        }
+        if next.saturating_add(n.duration_ticks) <= end {
             n.start_tick = next;
             moved += 1;
+        } else {
+            held_at_clip_end += 1;
         }
     }
     if moved > 0 {
         c.notes.sort_by_key(|n| (n.start_tick, n.pitch));
     }
     *focus = Some((t, Some(id)));
-    Ok(json!({"track_id":t,"clip_id":id,"moved":moved}))
+    Ok(json!({"track_id":t,"clip_id":id,"moved":moved,"held_at_clip_end":held_at_clip_end}))
 }

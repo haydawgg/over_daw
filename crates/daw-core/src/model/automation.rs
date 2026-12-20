@@ -114,16 +114,24 @@ impl AutomationLane {
             if self.points.get(index).is_some_and(|p| p.tick == tick) {
                 continue;
             }
-            let curve = match (index.checked_sub(1), self.points.get(index)) {
-                (Some(prev), Some(next)) => {
-                    let a = self.points[prev];
-                    let t = (tick - a.tick) as f32 / next.tick.saturating_sub(a.tick).max(1) as f32;
-                    split_curve_tail(a.curve, t)
-                }
-                _ => 0.0,
-            };
+            let curve = self.split_curve_at(tick);
             self.points
                 .insert(index, AutomationPoint { tick, value, curve });
+        }
+    }
+
+    /// The bend a breakpoint added at `tick` needs so the rest of the
+    /// segment it splits keeps its shape (`0.0` outside any segment).
+    #[must_use]
+    pub fn split_curve_at(&self, tick: u64) -> f32 {
+        let index = self.points.partition_point(|p| p.tick < tick);
+        match (index.checked_sub(1), self.points.get(index)) {
+            (Some(prev), Some(next)) => {
+                let a = self.points[prev];
+                let t = (tick - a.tick) as f32 / next.tick.saturating_sub(a.tick).max(1) as f32;
+                split_curve_tail(a.curve, t)
+            }
+            _ => 0.0,
         }
     }
 

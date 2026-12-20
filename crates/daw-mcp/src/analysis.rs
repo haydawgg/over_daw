@@ -21,6 +21,16 @@ const FFT_SIZE: usize = 4096;
 const FFT_HOP: usize = 2048;
 const MAX_STEM_ANALYSIS_TRACKS: usize = 16;
 const BOUNCE_TIMEOUT_SECS: u64 = 45;
+/// The offline exporter renders at most this much tail.
+const MAX_TAIL_SECS: f32 = 10.0;
+
+/// The watchdog cancelled the render; say so rather than a bare "cancelled".
+fn timed_out() -> String {
+    format!(
+        "bounce cancelled: it ran past the {BOUNCE_TIMEOUT_SECS} s limit. Bounce the loop \
+         instead of the whole song, or set analyze_tracks to false"
+    )
+}
 const SILENCE_PEAK_THRESHOLD: f32 = 1e-5;
 
 /// Six-band spectral energy breakdown over an offline bounce.
@@ -189,20 +199,31 @@ fn bounce_with_stem_renderer(
         }
     };
 
-    let sample_rate = args
-        .get("sample_rate")
-        .and_then(Value::as_u64)
-        .and_then(|r| u32::try_from(r).ok())
-        .filter(|r| daw_engine::STANDARD_SAMPLE_RATES.contains(r))
-        .unwrap_or(48_000);
-    let tail_secs = args
-        .get("tail_secs")
-        .and_then(Value::as_f64)
-        .map(|v| v as f32)
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .unwrap_or(0.5)
-        // Match the offline exporter's effective tail limit.
-        .min(10.0);
+    // An unsupported rate or tail used to fall back silently, so the report
+    // described a render other than the one asked for.
+    let sample_rate = match args.get("sample_rate") {
+        None => 48_000,
+        Some(value) => value
+            .as_u64()
+            .and_then(|r| u32::try_from(r).ok())
+            .filter(|r| daw_engine::STANDARD_SAMPLE_RATES.contains(r))
+            .ok_or_else(|| {
+                format!(
+                    "unsupported sample_rate {value}; use one of {:?}",
+                    daw_engine::STANDARD_SAMPLE_RATES
+                )
+            })?,
+    };
+    let requested_tail = match args.get("tail_secs") {
+        None => 0.5,
+        Some(value) => value
+            .as_f64()
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .ok_or("tail_secs must be a non-negative number")?,
+    };
+    // Match the offline exporter's effective tail limit; the report says so.
+    let tail_secs = requested_tail.min(MAX_TAIL_SECS);
     let analyze_tracks = args
         .get("analyze_tracks")
         .and_then(Value::as_bool)
@@ -266,7 +287,7 @@ fn bounce_with_stem_renderer(
     });
     let check_cancelled = || {
         if cancel.load(Ordering::Acquire) {
-            Err(ExportError::Cancelled.to_string())
+            Err(timed_out())
         } else {
             Ok(())
         }
@@ -284,7 +305,13 @@ fn bounce_with_stem_renderer(
         ..Default::default()
     };
     let summary = export_project_to_wav_with_options(project, &staged_mix, config, options)
-        .map_err(|err| format!("bounce failed: {err}"))?;
+        .map_err(|err| {
+            if cancel.load(Ordering::Acquire) {
+                timed_out()
+            } else {
+                format!("bounce failed: {err}")
+            }
+        })?;
     check_cancelled()?;
     let decoded = decode_audio_file(&staged_mix)
         .map_err(|err| format!("failed to decode bounced WAV: {err}"))?;
@@ -327,7 +354,13 @@ fn bounce_with_stem_renderer(
                 &[track.id],
             ) {
                 Ok(summary) => summary,
-                Err(ExportError::Cancelled) => return Err(ExportError::Cancelled.to_string()),
+                Err(ExportError::Cancelled) => {
+                    return Err(if cancel.load(Ordering::Acquire) {
+                        timed_out()
+                    } else {
+                        ExportError::Cancelled.to_string()
+                    });
+                }
                 Err(err) => {
                     stem_failures.push(failure("render", err.to_string()));
                     continue;
@@ -481,6 +514,7 @@ fn bounce_with_stem_renderer(
                 WavFormat::Float32 => "float32",
             },
             "tail_secs": tail_secs, "auto_plugin_tail": config.auto_plugin_tail,
+            "tail_secs_requested": (requested_tail != tail_secs).then_some(requested_tail),
         },
         "latency_capped": summary.latency_capped,
         "stem_coverage": {

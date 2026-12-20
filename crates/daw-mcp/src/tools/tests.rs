@@ -377,10 +377,14 @@ fn identical_drum_retry_is_a_no_op_but_allows_loop_edits() {
     let mut args = json!({"track":track, "lanes":{"kick":"x...x..."}});
     let first = call_tool(&mut host, "upsert_drum_pattern", &args).unwrap();
     let before = host.project.clone();
+    let mut retry = call_tool(&mut host, "upsert_drum_pattern", &args).unwrap();
+    // A direct call that changes nothing now says so, as batch rows do.
     assert_eq!(
-        call_tool(&mut host, "upsert_drum_pattern", &args).unwrap(),
-        first
+        retry.as_object_mut().unwrap().remove("skipped").unwrap(),
+        "No change to the current settings or content"
     );
+    assert_eq!(retry, first);
+    assert!(first.get("skipped").is_none());
     assert_eq!(host.project, before);
     assert_eq!(host.edits.undo_len(), 1);
     args["looped"] = json!(true);
@@ -1735,6 +1739,7 @@ fn linked_audio_move_previews_and_moves_both_mics_or_changes_neither() {
     assert_eq!(h.project, before);
 }
 
+mod audit_fixes;
 mod coproducer_fixes;
 mod musical_integrity;
 

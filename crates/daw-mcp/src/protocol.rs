@@ -462,7 +462,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "required": ["track"],
                 "properties": {
                     "track": { "description": "Target track ID or name hosting the effect." },
-                    "effect_index": { "type": "integer", "minimum": 0, "default": 0 },
+                    "effect_index": { "type": "integer", "minimum": 0, "description": "Insert to route into. Omit to use the only insert that accepts a sidechain (or, when disconnecting, the only one that has one)." },
                     "source_track": { "description": "Sidechain source track ID/name, or null to disconnect." },
                     "source_track_id": { "description": "Alias for source_track." }
                 }
@@ -881,7 +881,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
         "apply_groove",
         "Pull target note starts toward nearest source onsets in timeline ticks, optionally filtering source pitch (e.g. kick 36). Target edits affect all repeats.",
         &["track", "clip_id", "source_track", "source_clip"],
-        json!({"track":target,"clip_id":id,"source_track":target,"source_clip":id,"source_pitch":{},"strength":{"type":"number","minimum":0,"maximum":1},"window_ticks":{"type":"integer","default":120,"maximum":3840},"note_ids":{"type":"array","items":id,"minItems":1}}),
+        json!({"track":target,"clip_id":id,"source_track":target,"source_clip":id,"source_pitch":{},"strength":{"type":"number","minimum":0,"maximum":1},"window_ticks":{"type":"integer","default":120,"maximum":3840},"note_ids":{"type":"array","items":id,"minItems":1},"detach_pattern":{"type":"boolean","default":false,"description":"Required to groove a step-pattern clip: its notes become plain MIDI and grid edits stop. Notes that would run past the clip end stay put and are counted in held_at_clip_end."}}),
     );
     add(
         "get_recording_status",

@@ -83,7 +83,9 @@ impl Project {
             points.push(AutomationPoint {
                 tick: dest_start,
                 value,
-                curve: 0.0,
+                // Keep the bend of the segment this anchor splits; a linear
+                // anchor flattened a curved ramp that crossed the span start.
+                curve: lane.split_curve_at(span_start),
             });
         }
         if let Some(end_value) = lane.value_at(span_end) {

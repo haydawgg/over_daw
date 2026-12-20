@@ -6342,3 +6342,40 @@ fn floats_survive_save_and_reload_bit_for_bit() {
         once.to_json_pretty().unwrap()
     );
 }
+
+#[test]
+fn duplicated_automation_keeps_a_curved_ramp_that_crosses_the_span_start() {
+    let mut project = Project::demo_4bar();
+    let from = project.tracks[0].id;
+    let to = project.add_track("Dest").unwrap();
+    let source = AutomationLane {
+        enabled: true,
+        points: vec![
+            AutomationPoint {
+                tick: 0,
+                value: 0.0,
+                curve: 0.8,
+            },
+            AutomationPoint {
+                tick: 3_840,
+                value: 1.0,
+                curve: 0.0,
+            },
+        ],
+    };
+    project.track_mut(from).unwrap().volume_automation = source.clone();
+    // Copy [960, 3840) to the other track, two bars later.
+    project.duplicate_automation_in_span(from, to, 960, 3_840, 7_680);
+    let copy = &project.track(to).unwrap().volume_automation;
+    assert_eq!(copy.points[0].tick, 960 + 7_680);
+    assert!(copy.points[0].curve.abs() > 0.1, "{:?}", copy.points);
+    // The copied ramp follows the original bend rather than a straight line.
+    for tick in [1_440, 1_920, 2_880, 3_360] {
+        let original = source.value_at(tick).unwrap();
+        let copied = copy.value_at(tick + 7_680).unwrap();
+        assert!(
+            (original - copied).abs() < 0.03,
+            "{tick}: {original} vs {copied}"
+        );
+    }
+}
