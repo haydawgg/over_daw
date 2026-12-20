@@ -1,0 +1,274 @@
+//! Read-only arrangement evidence. Do not infer a section's purpose from its
+//! title, mistake a clip placement for audible sound, or grade repetition.
+use super::*;
+use daw_core::{SignatureMap, SongSection};
+
+const TRACKS: usize = 8;
+const BARS: i64 = 32;
+const WORK_PER_TRACK: u64 = 75_000;
+const WORK_PER_REQUEST: u64 = 200_000;
+
+#[derive(Clone, Copy)]
+struct Attack {
+    tick: u64,
+    pitch: u8,
+    channel: u8,
+    pitched: bool,
+}
+
+#[derive(Default)]
+struct Window {
+    attacks: Vec<Attack>,
+    before: Option<u64>,
+    held: usize,
+    audio: usize,
+    audio_across: usize,
+    clipped: bool,
+}
+
+fn section_info(s: &SongSection, meter: &SignatureMap) -> Value {
+    let until = s.end_tick.min(meter.shift_bars(s.start_tick, BARS));
+    json!({"marker_id":s.marker_id,"name":s.name,"start_tick":s.start_tick,"end_tick":s.end_tick,
+        "position":meter.position(s.start_tick).to_string(),"inspected_until_tick":until,
+        "complete_span":until == s.end_tick})
+}
+
+fn inspect(
+    t: &Track,
+    s: &SongSection,
+    meter: &SignatureMap,
+    drums: bool,
+    request_budget: &mut u64,
+) -> Window {
+    let boundary = s.start_tick;
+    let start = meter.shift_bars(boundary, -1);
+    let end = s.end_tick.min(meter.shift_bars(boundary, BARS));
+    let mut w = Window::default();
+    let allowance = (*request_budget).min(WORK_PER_TRACK);
+    let mut budget = allowance;
+    if !t.is_frozen() {
+        for c in &t.clips {
+            if budget == 0 {
+                w.clipped = true;
+                break;
+            }
+            budget -= 1;
+            if c.muted
+                || c.notes.is_empty()
+                || c.start_tick >= end
+                || c.start_tick.saturating_add(c.length_ticks) <= start
+            {
+                continue;
+            }
+            let from = start.saturating_sub(c.start_tick);
+            let to = (end - c.start_tick).min(c.length_ticks);
+            let repeats = if c.looped {
+                let cycle = c.loop_cycle_ticks().max(1);
+                to.div_ceil(cycle).saturating_sub(from / cycle)
+            } else {
+                1
+            };
+            // Bound source-note scans as well as returned events: a loop with
+            // notes outside its playable cycle can consume work without output.
+            let cost = repeats.saturating_mul(c.notes.len() as u64);
+            if cost > budget {
+                w.clipped = true;
+                break;
+            }
+            budget -= cost;
+            for (n, a, b) in c.note_occurrences_in(from, to) {
+                let at = c.start_tick.saturating_add(a);
+                let stop = c.start_tick.saturating_add(b);
+                if at < boundary {
+                    if at >= start {
+                        w.before = Some(w.before.map_or(at, |v| v.max(at)));
+                    }
+                    if stop > boundary {
+                        w.held += 1;
+                    }
+                } else {
+                    w.attacks.push(Attack {
+                        tick: at,
+                        pitch: n.pitch,
+                        channel: n.channel.unwrap_or(t.midi_output_channel),
+                        pitched: !drums && c.pattern.is_none() && !crate::plugins::is_drum_note(n),
+                    });
+                }
+            }
+        }
+    }
+    for c in t.playback_audio_clips() {
+        if budget == 0 {
+            w.clipped = true;
+            break;
+        }
+        budget -= 1;
+        if !c.muted && c.start_tick < end && c.end_tick() > boundary {
+            w.audio += 1;
+            w.audio_across += usize::from(c.start_tick < boundary);
+        }
+    }
+    *request_budget -= allowance - budget;
+    w.attacks
+        .sort_unstable_by_key(|n| (n.tick, n.pitch, n.channel));
+    w
+}
+
+fn facts(w: &Window, start: u64, end: u64, meter: &SignatureMap) -> Value {
+    let at = |tick: u64| json!({"tick":tick,"position":meter.position(tick).to_string()});
+    let quarters = end.saturating_sub(start) as f64 / f64::from(daw_core::PPQ);
+    json!({"work_limited":w.clipped,"note_attacks":w.attacks.len(),"attacks_per_quarter":(!w.clipped && quarters>0.).then(|| (100.*w.attacks.len() as f64/quarters).round()/100.),
+        "last_attack_preceding_bar":w.before.filter(|_|!w.clipped).map(at),"notes_held_across_entry":w.held,
+        "first_attack":w.attacks.first().filter(|_|!w.clipped).map(|n|at(n.tick)),"audio_clip_spans":w.audio,"audio_spans_across_entry":w.audio_across})
+}
+
+type Shape = [(u64, i16); 3];
+
+/// Consecutive single-pitch *entrances*, not voice extraction from chords.
+/// A tied/held note is not a new attack. Ignore constant-note ostinatos;
+/// changing velocity/length is allowed because they aren't part of the claim.
+fn shapes(notes: &[Attack]) -> impl Iterator<Item = (Shape, Attack)> + '_ {
+    notes.windows(4).enumerate().filter_map(move |(index, w)| {
+        let first = w[0];
+        let last = w[3];
+        if !w.iter().all(|n| n.pitched && n.channel == first.channel)
+            || index > 0 && notes[index - 1].tick == first.tick
+            || notes.get(index + 4).is_some_and(|n| n.tick == last.tick)
+            || w.windows(2).any(|p| p[0].tick == p[1].tick)
+            || w.iter().all(|n| n.pitch == first.pitch)
+        {
+            return None;
+        }
+        Some((
+            std::array::from_fn(|i| {
+                (
+                    w[i + 1].tick - w[i].tick,
+                    i16::from(w[i + 1].pitch) - i16::from(w[i].pitch),
+                )
+            }),
+            first,
+        ))
+    })
+}
+
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// Separate the rhythmic proportions from their absolute tick scale. This
+/// recognizes a held-back / double-time answer without float tolerances.
+fn proportions(key: Shape) -> (Shape, u64) {
+    let unit = gcd(gcd(key[0].0, key[1].0), key[2].0);
+    (key.map(|(gap, interval)| (gap / unit, interval)), unit)
+}
+
+fn motif(source: &Window, target: &Window, meter: &SignatureMap) -> Option<Value> {
+    if source.clipped || target.clipped {
+        return None;
+    }
+    let mut index = HashMap::new();
+    for (key, at) in shapes(&source.attacks) {
+        let (shape, unit) = proportions(key);
+        index.entry(shape).or_insert((at, unit));
+    }
+    let mut phrases = shapes(&target.attacks);
+    let (shape, source_at, source_unit, first, first_unit) = phrases.find_map(|(key, at)| {
+        let (shape, unit) = proportions(key);
+        let &(from, source_unit) = index.get(&shape)?;
+        Some((shape, from, source_unit, at, unit))
+    })?;
+    let example = |at: Attack, unit: u64| {
+        let divisor = gcd(unit, source_unit);
+        json!({
+            "target_tick":at.tick,"target_position":meter.position(at.tick).to_string(),
+            "transpose_semitones":i16::from(at.pitch)-i16::from(source_at.pitch),
+            "target_gaps_ticks":shape.map(|x|x.0*unit),
+            "target_to_source_timing":{"numerator":unit/divisor,"denominator":source_unit/divisor}
+        })
+    };
+    let mut result = example(first, first_unit);
+    result["source_tick"] = json!(source_at.tick);
+    result["source_position"] = json!(meter.position(source_at.tick).to_string());
+    result["first_source_pitch"] = json!(source_at.pitch);
+    result["intervals_semitones"] = json!(shape.map(|x| x.1));
+    result["source_gaps_ticks"] = json!(shape.map(|x| x.0 * source_unit));
+    // One early literal repeat should not hide a later octave lift or rhythmic
+    // expansion in the same section. Only report variants of this very cell.
+    let mut seen = vec![(first.pitch, first_unit)];
+    result["later_variations"] = json!(
+        phrases
+            .filter_map(|(key, at)| {
+                let (next, unit) = proportions(key);
+                if next != shape || seen.contains(&(at.pitch, unit)) {
+                    return None;
+                }
+                seen.push((at.pitch, unit));
+                Some(example(at, unit))
+            })
+            .take(3)
+            .collect::<Vec<_>>()
+    );
+    Some(result)
+}
+
+pub(super) fn read(p: &Project, args: &Map<String, Value>) -> Result<Value, String> {
+    if args.is_empty() {
+        return Ok(context::sections(p));
+    }
+    let id = args
+        .get("marker_id")
+        .and_then(Value::as_u64)
+        .ok_or("Pass marker_id from list_sections to inspect an entry.")?;
+    let sections = p.sections();
+    let find = |id| {
+        sections
+            .iter()
+            .find(|s| s.marker_id == id)
+            .ok_or_else(|| format!("Unknown section marker {id}"))
+    };
+    let target = find(id)?;
+    let reference = args
+        .get("compare_to")
+        .and_then(Value::as_u64)
+        .map(find)
+        .transpose()?;
+    if reference.is_some_and(|s| s.marker_id == id) {
+        return Err("Compare two different section markers.".into());
+    }
+    let focus = args
+        .get("track")
+        .map(|_| resolve_track_id(p, args, "track"))
+        .transpose()?;
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
+    let source_tracks = || {
+        p.tracks
+            .iter()
+            .filter(|t| (t.accepts_clips() || t.is_frozen()) && focus.is_none_or(|id| id == t.id))
+    };
+    let total = source_tracks().count();
+    let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+    let meter = p.signature_map();
+    let limit = |s: &SongSection| s.end_tick.min(meter.shift_bars(s.start_tick, BARS));
+    let mut tracks = Vec::new();
+    let mut request_budget = WORK_PER_REQUEST;
+    for t in source_tracks().skip(offset).take(TRACKS) {
+        let drums = crate::plugins::is_drum_track(t);
+        let w = inspect(t, target, &meter, drums, &mut request_budget);
+        let mut row = json!({"track_id":t.id,"name":t.name,"muted":t.muted,"solo":t.solo,
+            "target":facts(&w,target.start_tick,limit(target),&meter)});
+        if let Some(s) = reference {
+            let r = inspect(t, s, &meter, drums, &mut request_budget);
+            row["reference"] = facts(&r, s.start_tick, limit(s), &meter);
+            row["returning_phrase"] = json!(motif(&r, &w, &meter));
+        }
+        tracks.push(row);
+    }
+    Ok(
+        json!({"section":section_info(target,&meter),"reference":reference.map(|s|section_info(s,&meter)),"tracks":tracks,
+        "next_offset":(offset.saturating_add(TRACKS)<total).then(||offset+TRACKS),
+        "scope":"Arrangement data, not rendered sound: includes muted tracks (flagged), skips muted clips, and reports only audio placement on frozen tracks. Held notes are note lengths, not sustain pedal. A returning phrase is four consecutive single-pitch entrances with proportional spacing and identical pitch intervals on one track; null is not proof of no motif. Counts are lower bounds when work_limited; narrow to a track to give it the full request budget."}),
+    )
+}

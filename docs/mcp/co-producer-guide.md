@@ -253,6 +253,38 @@ read `refinement.reason`. The old combination remains available. If it is
 `combined_from` records the source picks. The revision's counts and tick
 range are in `refinement`. You can refine again using the new ID.
 
+### Develop an eight-bar idea into a song
+
+Agree on what must remain recognizable first: for example, the timing of the
+lead hook, the bass answer, or the space before the downbeat. Describe the job
+of each section in the musician’s words. A marker named “Verse” is not evidence
+that the music builds, and an intentional repeated chorus is not a defect.
+
+1. Use `list_sections {}` for the marker IDs. With
+   `{"marker_id":52,"compare_to":18,"track":"Lead"}`, the same tool inspects the
+   destination against the chosen reference without changing the song. Omit
+   `compare_to` for just the entry, or `track` for the instrument rows; follow
+   `next_offset` for further tracks.
+2. Check where the lead returns. `returning_phrase` identifies one example
+   with its **actual source and destination positions**, pitch shift, and both
+   lists of onset gaps. Timing 2:1 means the arrival stretches that cell to
+   twice its length; 1:1 keeps the timing. `later_variations` shows up to three
+   different pitch or timing returns of that same cell in the destination,
+   without repeating every copy. Only consecutive single-pitch
+   attacks with matching pitch intervals and proportional spacing count. This
+   is not a melody recognizer: chords, drum triggers, a rephrased fragment or
+   a line passed to another track may legitimately give no match.
+3. At an entry, distinguish a fresh attack from a pickup that **holds across**
+   the marker, a late first note, or an overlapping audio clip. Compare attacks
+   per quarter across unequal spans; it measures note density, **not loudness**.
+   Inspect up to 32 bars per marker. Check per-track work flags, muted flags and
+   audio-only placement before drawing conclusions. No files are decoded.
+4. Stage deliberate differences using existing dry-run batches: e.g. keep
+   the hook, thin the verse, then bring the full rhythm section back. Use
+   **Lock and refine** on only the part and bars the musician wants revised.
+   Listen across the transition, verify the locked idea, and get fresh approval.
+   A finished song and a simpler two-section form can both be good outcomes.
+
 **Musical goals.** On desktop, translate essential requests into the optional
 `intent` array on each dry-run batch. For a sparser hook on track 1 and a new
 drum rhythm on track 86, include
