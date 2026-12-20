@@ -1972,6 +1972,24 @@ pub enum Unit {
 /// Width of every parameter value box, so rows line up.
 pub const VALUE_WIDTH: f32 = 64.0;
 
+/// Wraps a value box's text parser so that text still reading exactly as the
+/// box showed it keeps the precise value. A `DragValue` commits its text when
+/// focus leaves; without this, clicking into a box and out again would round
+/// the value to the displayed precision (a phantom edit).
+pub(crate) fn keep_unedited<'a>(
+    original: f64,
+    shown: String,
+    parse: impl Fn(&str) -> Option<f64> + 'a,
+) -> impl Fn(&str) -> Option<f64> + 'a {
+    move |text| {
+        if text.trim() == shown.trim() {
+            Some(original)
+        } else {
+            parse(text)
+        }
+    }
+}
+
 pub fn format_unit(value: f64, unit: Unit) -> String {
     match unit {
         Unit::Percent => format!("{:.0} %", value * 100.0),
@@ -2033,6 +2051,8 @@ pub fn param_with_reset(
             s = s.reset(default);
         }
         let slider = ui.add(s);
+        let original = f64::from(*value);
+        let shown = format_unit(original, unit);
         let field = value_box_sized(
             ui,
             vec2(VALUE_WIDTH, ui.spacing().interact_size.y),
@@ -2040,7 +2060,7 @@ pub fn param_with_reset(
                 .range(range)
                 .speed(f64::from(hi - lo) / 300.0)
                 .custom_formatter(move |v, _| format_unit(v, unit))
-                .custom_parser(move |t| parse_unit(t, unit)),
+                .custom_parser(keep_unedited(original, shown, move |t| parse_unit(t, unit))),
         );
         slider.union(field)
     })

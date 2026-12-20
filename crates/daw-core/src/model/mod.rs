@@ -51,6 +51,8 @@ pub const MAX_NOTE_FX: usize = 4;
 
 /// Maximum number of pre-allocated tracks (including buses) supported by the audio mixer.
 pub const MAX_TRACKS: usize = 128;
+/// Longest track folder name kept, in characters (longer names are cut on load).
+pub const MAX_FOLDER_CHARS: usize = 96;
 /// Smallest arrangement row a track can be resized to, in UI points.
 pub const MIN_LANE_HEIGHT: f32 = 32.0;
 /// Largest arrangement row a track can be resized to, in UI points.

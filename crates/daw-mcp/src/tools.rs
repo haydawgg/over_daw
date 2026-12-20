@@ -1162,8 +1162,8 @@ fn list_plugins(host: &mut impl LiveHostBackend, args: &Map<String, Value>) -> V
         "plugins": plugins,
         "scan": status.label(),
     });
-    if offset + limit < total {
-        out["next_offset"] = json!(offset + limit);
+    if offset.saturating_add(limit) < total {
+        out["next_offset"] = json!(offset.saturating_add(limit));
     }
     if status != PluginScanStatus::Done {
         out["note"] = json!(
@@ -1204,8 +1204,8 @@ fn list_plugin_params(
         "returned": params.len(),
         "params": params,
     });
-    if offset + limit < total {
-        out["next_offset"] = json!(offset + limit);
+    if offset.saturating_add(limit) < total {
+        out["next_offset"] = json!(offset.saturating_add(limit));
     }
     Ok(out)
 }
@@ -1432,7 +1432,11 @@ fn action_create_track(
     };
 
     if let Some(folder) = args.get("folder").and_then(Value::as_str) {
-        project.track_mut(track_id).unwrap().folder = folder.trim().to_owned();
+        project.track_mut(track_id).unwrap().folder = folder
+            .trim()
+            .chars()
+            .take(daw_core::MAX_FOLDER_CHARS)
+            .collect();
     }
     if let Some(vol) = args.get("volume").and_then(Value::as_f64) {
         project.track_mut(track_id).unwrap().volume = (vol as f32).clamp(0.0, 1.5);
@@ -1664,7 +1668,11 @@ fn action_set_track_mix(
         track.input_trim_db = (trim as f32).clamp(-24.0, 24.0);
     }
     if let Some(folder) = args.get("folder").and_then(Value::as_str) {
-        track.folder = folder.trim().to_owned();
+        track.folder = folder
+            .trim()
+            .chars()
+            .take(daw_core::MAX_FOLDER_CHARS)
+            .collect();
     }
     *focus = Some((track_id, None));
     let t = project.track(track_id).unwrap();

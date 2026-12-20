@@ -6321,6 +6321,29 @@ fn lane_heights_survive_save_and_are_clamped_on_load() {
 }
 
 #[test]
+fn floats_survive_save_and_reload_bit_for_bit() {
+    // Without serde_json's exact float parsing, 120.71428571428571 reloaded as
+    // ...72, so every save and reopen could nudge stored values.
+    let mut project = Project::demo_4bar();
+    project.transport.bpm = 845.0 / 7.0;
+    project.tracks[0].volume = 0.803_526_1;
+    let once = Project::from_json(&project.to_json_pretty().unwrap()).unwrap();
+    assert_eq!(
+        once.transport.bpm.to_bits(),
+        project.transport.bpm.to_bits()
+    );
+    assert_eq!(
+        once.tracks[0].volume.to_bits(),
+        project.tracks[0].volume.to_bits()
+    );
+    let twice = Project::from_json(&once.to_json_pretty().unwrap()).unwrap();
+    assert_eq!(
+        twice.to_json_pretty().unwrap(),
+        once.to_json_pretty().unwrap()
+    );
+}
+
+#[test]
 fn duplicated_automation_keeps_a_curved_ramp_that_crosses_the_span_start() {
     let mut project = Project::demo_4bar();
     let from = project.tracks[0].id;

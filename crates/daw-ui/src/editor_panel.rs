@@ -488,12 +488,13 @@ impl DawApp {
                     edits.gesture |= t_out.gesture_active;
                     edits.discrete |= t_out.discrete_edited;
                 });
-                if let Some(height) = arrange_divider(
-                    ui,
-                    timeline_h,
-                    min_timeline_h + cue_bar_h,
-                    (max_timeline_h + cue_bar_h).min(cue_max_h.max(max_timeline_h)),
-                ) {
+                let divider_min = min_timeline_h + cue_bar_h;
+                // In a short pane the Cue Desk's cap can fall below the
+                // minimum; never hand the divider an inverted range.
+                let divider_max = (max_timeline_h + cue_bar_h)
+                    .min(cue_max_h.max(max_timeline_h))
+                    .max(divider_min);
+                if let Some(height) = arrange_divider(ui, timeline_h, divider_min, divider_max) {
                     self.layout.arrange_height = height.map(|h| (h - cue_bar_h).max(min_timeline_h));
                 }
             }

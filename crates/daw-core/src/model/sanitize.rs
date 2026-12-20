@@ -985,7 +985,7 @@ fn repair_track_mix(track: &mut Track) {
     if track.edit_group > 16 {
         track.edit_group = 0;
     }
-    track.folder = track.folder.chars().take(96).collect();
+    track.folder = track.folder.chars().take(MAX_FOLDER_CHARS).collect();
     track.volume = if track.volume.is_finite() {
         track.volume.clamp(0.0, 1.5)
     } else {

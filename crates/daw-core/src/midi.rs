@@ -97,6 +97,14 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
     }
     // Iterate raw events instead of constructing a second, unbounded SMF
     // tree. Count unmatched NoteOns too: they close at the end of the track.
+    // midly 0.5.3 negates the SMPTE frame byte as an i8, which overflows (and
+    // panics in debug builds) for 0x80. That value is no valid frame rate, so
+    // refuse it here the way any other timecode file is refused.
+    if let Some(at) = bytes.windows(4).position(|tag| tag == b"MThd")
+        && bytes.get(at + 12) == Some(&0x80)
+    {
+        return Err(MidiFileError::UnsupportedTimecodeTiming);
+    }
     let (header, raw_tracks) = midly::parse(bytes)?;
     if header.format == Format::Sequential {
         return Err(MidiFileError::UnsupportedSequential);
@@ -651,6 +659,17 @@ mod tests {
                 message,
             },
         }
+    }
+
+    #[test]
+    fn a_timecode_header_with_frame_byte_0x80_is_refused_not_a_panic() {
+        let mut bytes = test_midi(Format::SingleTrack, vec![vec![]]);
+        bytes[12] = 0x80;
+        bytes[13] = 0x00;
+        assert!(matches!(
+            import_midi_bytes(&bytes),
+            Err(MidiFileError::UnsupportedTimecodeTiming)
+        ));
     }
 
     #[test]

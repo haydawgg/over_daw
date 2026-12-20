@@ -1000,6 +1000,63 @@ fn clip_drag_released_below_the_lanes_lands_on_the_nearest_lane() {
 }
 
 #[test]
+fn clip_drag_over_the_ruler_with_lanes_scrolled_out_of_view_follows_a_visible_lane() {
+    // Lanes past the bottom of the view have an empty visible rect; picking
+    // the nearest lane used to clamp into it and panic.
+    let ctx = egui::Context::default();
+    let mut view = TimelineView::default();
+    let mut project = crate::empty_project();
+    let t1 = project.tracks[0].id;
+    for i in 0..12 {
+        project.add_track(format!("Extra {i}")).unwrap();
+    }
+    let clip = project.add_clip(t1, "A", 0, 1_920).unwrap();
+    let mut selected_track = Some(t1);
+    let mut selected_clip = None;
+    let mut focus = EditorFocus::Timeline;
+    let lane_x = |tick: u64| 190.0 + tick as f32 * (48.0 / 960.0) + 20.0;
+    run_timeline_frame(
+        &ctx,
+        &mut view,
+        &mut project,
+        &mut selected_track,
+        &mut selected_clip,
+        &mut focus,
+        vec![],
+    );
+    let rows = view.last_lane_rects.clone();
+    let start = egui::pos2(lane_x(0), rows[0].1.center().y);
+    let above = egui::pos2(start.x, rows[0].1.top() - 30.0);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for events in [
+        vec![egui::Event::PointerMoved(start)],
+        vec![button(start, true)],
+        vec![egui::Event::PointerMoved(start + egui::vec2(0.0, 12.0))],
+        vec![egui::Event::PointerMoved(above)],
+        vec![button(above, false)],
+    ] {
+        run_timeline_frame(
+            &ctx,
+            &mut view,
+            &mut project,
+            &mut selected_track,
+            &mut selected_clip,
+            &mut focus,
+            events,
+        );
+    }
+    assert!(
+        project.clip(t1, clip).is_some(),
+        "the clip stays on the top lane, the nearest visible one"
+    );
+}
+
+#[test]
 fn double_click_track_header_renames_inline() {
     let ctx = egui::Context::default();
     let mut view = TimelineView::default();

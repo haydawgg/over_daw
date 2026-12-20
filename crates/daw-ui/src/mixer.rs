@@ -2703,11 +2703,15 @@ where
                     theme::value_box_sized(
                         ui,
                         egui::vec2(theme::VALUE_WIDTH, ui.spacing().interact_size.y),
-                        egui::DragValue::new(value)
-                            .range(range.clone())
-                            .speed(speed)
-                            .custom_formatter(format)
-                            .custom_parser(parser),
+                        {
+                            let original = f64::from(*value);
+                            let shown = format(original, 0..=0);
+                            egui::DragValue::new(value)
+                                .range(range.clone())
+                                .speed(speed)
+                                .custom_formatter(format)
+                                .custom_parser(theme::keep_unedited(original, shown, parser))
+                        },
                     )
                 })
             })
@@ -3085,18 +3089,22 @@ pub(crate) fn format_db(gain: f32) -> String {
     }
 }
 
+fn format_db_value(value: f64) -> String {
+    if value <= f64::from(MIN_DB) {
+        "-inf dB".to_owned()
+    } else {
+        format!("{value:+.1} dB")
+    }
+}
+
 pub(crate) fn db_drag_value(db: &mut f32) -> egui::DragValue<'_> {
+    let original = f64::from(*db);
+    let shown = format_db_value(original);
     egui::DragValue::new(db)
         .range(MIN_DB..=MAX_DB)
         .speed(0.1)
-        .custom_formatter(|value, _| {
-            if value <= f64::from(MIN_DB) {
-                "-inf dB".to_owned()
-            } else {
-                format!("{value:+.1} dB")
-            }
-        })
-        .custom_parser(parse_db)
+        .custom_formatter(|value, _| format_db_value(value))
+        .custom_parser(theme::keep_unedited(original, shown, parse_db))
 }
 
 pub(crate) fn parse_db(text: &str) -> Option<f64> {
@@ -3113,11 +3121,13 @@ pub(crate) fn parse_db(text: &str) -> Option<f64> {
 
 /// Pan as a percentage (`-100..=100`) shown as L / C / R.
 pub(crate) fn pan_drag_value(percent: &mut f32) -> egui::DragValue<'_> {
+    let original = f64::from(*percent);
+    let shown = format_pan(*percent / 100.0);
     egui::DragValue::new(percent)
         .range(-100.0..=100.0)
         .speed(0.5)
         .custom_formatter(|value, _| format_pan(value as f32 / 100.0))
-        .custom_parser(parse_pan)
+        .custom_parser(theme::keep_unedited(original, shown, parse_pan))
 }
 
 fn parse_pan(text: &str) -> Option<f64> {

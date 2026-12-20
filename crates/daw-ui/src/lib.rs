@@ -274,6 +274,10 @@ struct DawApp {
     shortcuts: shortcuts::Editor,
     palette: command_palette::Palette,
     go_to_bar: Option<go_to_bar::Prompt>,
+    /// A text box had keyboard focus at the start of the previous frame. Text
+    /// boxes commit when focus leaves, which can land on a frame with no
+    /// input of its own; that frame still needs an undo snapshot.
+    text_focus_last_frame: bool,
     submix_prompt: Option<submix::Prompt>,
     status_bar: StatusBar,
     reliability: reliability::Dashboard,
@@ -439,6 +443,7 @@ impl DawApp {
             shortcuts: shortcuts::Editor::new(settings.shortcuts.clone()),
             palette: Default::default(),
             go_to_bar: None,
+            text_focus_last_frame: false,
             submix_prompt: None,
             status_bar: StatusBar::default(),
             reliability: Default::default(),
@@ -773,7 +778,11 @@ impl eframe::App for DawApp {
         // Undo needs the pre-edit project, but cloning it every frame is costly for big
         // sessions. Edits only come from input, so skip the copy on hover-only frames
         // (idle, playback) and while an already-started drag is just moving.
+        let text_focus = ctx.text_edit_focused();
+        let had_text_focus = std::mem::replace(&mut self.text_focus_last_frame, text_focus);
         let may_edit = self.palette.edit.is_some()
+            || text_focus
+            || had_text_focus
             || frame_may_edit(&ctx, self.edits.dragging())
             || self.timeline.is_renaming()
             || self.mixer.is_renaming()

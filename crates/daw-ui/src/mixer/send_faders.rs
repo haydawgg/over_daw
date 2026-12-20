@@ -258,6 +258,8 @@ impl MixerView {
                 ui.close();
             }
         });
+        // What the box shows this frame (the slider above may have moved it).
+        let box_level = level;
         let value = theme::value_box_sized(
             ui,
             egui::vec2(76.0, ui.spacing().interact_size.y),
@@ -265,9 +267,11 @@ impl MixerView {
                 .range(0.0..=1.0)
                 .speed(0.002)
                 .custom_formatter(|v, _| theme::format_unit(v, theme::Unit::Percent))
-                .custom_parser(|t| {
-                    theme::parse_unit(t, theme::Unit::Percent).filter(|v| v.is_finite())
-                }),
+                .custom_parser(theme::keep_unedited(
+                    f64::from(box_level),
+                    theme::format_unit(f64::from(box_level), theme::Unit::Percent),
+                    |t| theme::parse_unit(t, theme::Unit::Percent).filter(|v| v.is_finite()),
+                )),
         );
         let toggle = ui
             .add(
