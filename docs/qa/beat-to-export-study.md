@@ -44,7 +44,7 @@ Read this aloud. Don't name buttons or menus.
 > 5. Undo your last change to the copy, then redo it.
 > 6. Export the song to a WAV file on the desktop.
 
-**Recording-first variant** (Pattern Desk condition only, at the end): "Now record a short idea on the Lead Synth into the song." This checks that **● Record into timeline** and the **RECORDING TO** chip lead people out of the desk correctly.
+**Recording-first variant** (Pattern Desk condition only, at the end): "Now record a short idea on the Lead Synth into the song." This checks that **● Record into timeline** and the **ARMED** chip lead people out of the desk correctly.
 
 ## Moderator rules
 
