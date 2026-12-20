@@ -199,11 +199,13 @@ impl Project {
         }
     }
 
-    /// The lowest project format that can represent this project: VCAs and
-    /// the Write/Trim automation modes need format 6, so projects without
-    /// them stay readable by builds that only know format 5.
+    /// Use the oldest format that preserves all saved data. Older readers
+    /// silently lose an enabled journal's link to its decisions on re-save.
     #[must_use]
     pub fn required_format_version(&self) -> u32 {
+        if self.journal_id.is_some() {
+            return 7;
+        }
         let new_mode = |mode: Option<AutomationMode>| {
             matches!(mode, Some(AutomationMode::Write | AutomationMode::Trim))
         };
@@ -212,11 +214,7 @@ impl Project {
                 .tracks
                 .iter()
                 .any(|t| t.is_vca() || t.vca.is_some() || new_mode(t.automation_mode));
-        if needs_six {
-            CURRENT_FORMAT_VERSION
-        } else {
-            CURRENT_FORMAT_VERSION.min(5)
-        }
+        if needs_six { 6 } else { 5 }
     }
 
     /// The least-used palette slot (lowest first), so new tracks step through the palette

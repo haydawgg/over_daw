@@ -39,6 +39,7 @@ impl DawApp {
             return;
         };
         let Some(identity) = self.project.journal_id.clone() else {
+            ui.small("Enabling the journal saves this song in format 7. For older OverDAW builds, export a portable copy without the journal.");
             if ui.button("Enable journal and save project").clicked() {
                 match daw_mcp::generate_session_token() {
                     Ok(id) => {
