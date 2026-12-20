@@ -404,8 +404,8 @@ pub(super) fn drum(p: &mut Project, a: &Args, focus: &mut Focus) -> Result<Value
         let lane = resolve_drum_lane(&item["lane"])?;
         let step = item["step"]
             .as_u64()
-            .filter(|&v| v < u64::from(pattern.length))
-            .ok_or("step outside pattern")? as u8;
+            .filter(|&v| v < u64::from(pattern.lane_steps(lane)))
+            .ok_or("step outside the lane's grid")? as u8;
         if item.get("delete").is_some_and(|v| !v.is_boolean()) {
             return Err("delete must be boolean".into());
         }
@@ -430,7 +430,7 @@ pub(super) fn drum(p: &mut Project, a: &Args, focus: &mut Focus) -> Result<Value
             h.accent = v.as_bool().ok_or("Invalid accent")?;
         }
         if let Some(v) = item.get("nudge") {
-            h.nudge = parse_nudge(v, step)?;
+            h.nudge = parse_nudge(&pattern, lane, v, step)?;
         }
         pattern.set(bank, lane, step, Some(h));
     }

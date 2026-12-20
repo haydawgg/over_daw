@@ -39,6 +39,81 @@ impl Default for Hit {
     }
 }
 
+/// A lane's step size. Triplet and 32nd lanes let hi-hat rolls and triplet
+/// flows sit on their real grid instead of being faked with nudges.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepGrid {
+    #[default]
+    Sixteenth,
+    SixteenthTriplet,
+    ThirtySecond,
+    EighthTriplet,
+}
+
+impl StepGrid {
+    pub const ALL: [Self; 4] = [
+        Self::Sixteenth,
+        Self::SixteenthTriplet,
+        Self::ThirtySecond,
+        Self::EighthTriplet,
+    ];
+    /// Ticks per step at 960 PPQ.
+    pub fn ticks(self) -> u64 {
+        match self {
+            Self::Sixteenth => TICKS,
+            Self::SixteenthTriplet => TICKS * 2 / 3,
+            Self::ThirtySecond => TICKS / 2,
+            Self::EighthTriplet => TICKS * 4 / 3,
+        }
+    }
+    /// Steps in one 16-sixteenth page.
+    pub fn per_page(self) -> u8 {
+        match self {
+            Self::Sixteenth => 16,
+            Self::SixteenthTriplet => 24,
+            Self::ThirtySecond => 32,
+            Self::EighthTriplet => 12,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sixteenth => "1/16",
+            Self::SixteenthTriplet => "1/16t",
+            Self::ThirtySecond => "1/32",
+            Self::EighthTriplet => "1/8t",
+        }
+    }
+    /// Accepts the label (`"1/16t"`) or the serialized name (`"sixteenth_triplet"`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        Some(match raw.trim().to_ascii_lowercase().as_str() {
+            "1/16" | "16th" | "sixteenth" => Self::Sixteenth,
+            "1/16t" | "16t" | "sixteenth_triplet" => Self::SixteenthTriplet,
+            "1/32" | "32nd" | "thirty_second" => Self::ThirtySecond,
+            "1/8t" | "8t" | "eighth_triplet" => Self::EighthTriplet,
+            _ => return None,
+        })
+    }
+    /// Half a step, never more than [`MAX_NUDGE`].
+    pub fn max_nudge(self) -> i16 {
+        ((self.ticks() / 2) as i16).min(MAX_NUDGE)
+    }
+    /// Swing delays the off step of each pair; triplets have no pairs.
+    pub fn swings(self) -> bool {
+        matches!(self, Self::Sixteenth | Self::ThirtySecond)
+    }
+}
+
+fn all_sixteenth(grids: &[StepGrid; 16]) -> bool {
+    grids.iter().all(|g| *g == StepGrid::Sixteenth)
+}
+
+/// Hits on 1/16 lanes keep the original `lane * 64 + step` keys. Other grids
+/// use `DIVIDED_BASE + lane * 128 + step`, which older readers reject as
+/// invalid, so they keep playing the stored MIDI instead of misreading it.
+const DIVIDED_BASE: u16 = 1024;
+const DIVIDED_LANE: u16 = 128;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pattern {
     pub length: u8,
@@ -47,7 +122,10 @@ pub struct Pattern {
     pub solo: u8,
     pub chain: Vec<u8>,
     pub seed: u32,
-    // Lane * 64 + step. Shortening a pattern preserves the hidden steps.
+    /// Step size per lane; see [`Pattern::set_grid`].
+    #[serde(default, skip_serializing_if = "all_sixteenth")]
+    grids: [StepGrid; 16],
+    // See `DIVIDED_BASE`. Shortening a pattern preserves the hidden steps.
     variations: [BTreeMap<u16, Hit>; 4],
 }
 
@@ -59,8 +137,31 @@ impl Default for Pattern {
             solo: 0,
             chain: Vec::new(),
             seed: 0,
+            grids: [StepGrid::Sixteenth; 16],
             variations: Default::default(),
         }
+    }
+}
+
+fn key_of(grid: StepGrid, lane: u8, step: u8) -> Option<u16> {
+    if lane >= 16 {
+        return None;
+    }
+    if grid == StepGrid::Sixteenth {
+        (step < 64).then(|| u16::from(lane) * 64 + u16::from(step))
+    } else {
+        (u16::from(step) < DIVIDED_LANE)
+            .then(|| DIVIDED_BASE + u16::from(lane) * DIVIDED_LANE + u16::from(step))
+    }
+}
+
+/// `(lane, step, divided)` of a stored key.
+fn split_key(key: u16) -> (u8, u8, bool) {
+    if key < DIVIDED_BASE {
+        ((key / 64) as u8, (key % 64) as u8, false)
+    } else {
+        let k = key - DIVIDED_BASE;
+        ((k / DIVIDED_LANE) as u8, (k % DIVIDED_LANE) as u8, true)
     }
 }
 
@@ -80,31 +181,77 @@ impl Pattern {
             && self.swing.iter().all(|&s| s <= 75)
             && self.variations.iter().all(|v| {
                 v.iter().all(|(&k, h)| {
-                    k < 1024
+                    let (lane, _, divided) = split_key(k);
+                    let grid = self.grids.get(usize::from(lane)).copied();
+                    k < DIVIDED_BASE + 16 * DIVIDED_LANE
+                        && grid.is_some_and(|g| divided == (g != StepGrid::Sixteenth))
                         && (1..=127).contains(&h.velocity)
                         && (1..=4).contains(&h.repeats)
                         && h.chance <= 100
-                        && h.nudge.abs() <= MAX_NUDGE
+                        && h.nudge.abs() <= grid.map_or(MAX_NUDGE, StepGrid::max_nudge)
                 })
             })
     }
-    pub fn hit(&self, v: u8, lane: u8, step: u8) -> Option<Hit> {
-        if lane >= 16 || step >= 64 {
-            return None;
-        }
-        self.variations
-            .get(v as usize)?
-            .get(&(lane as u16 * 64 + step as u16))
+    /// The step size of `lane` (1/16 when out of range).
+    pub fn grid(&self, lane: u8) -> StepGrid {
+        self.grids
+            .get(usize::from(lane))
             .copied()
+            .unwrap_or_default()
+    }
+    /// Steps `lane` has across the whole pattern length.
+    pub fn lane_steps(&self, lane: u8) -> u8 {
+        self.length / 16 * self.grid(lane).per_page()
+    }
+    /// Change `lane`'s step size in every variation, moving each hit to the
+    /// nearest new step in time. A hit whose new step is already taken is
+    /// dropped; returns how many were.
+    pub fn set_grid(&mut self, lane: u8, grid: StepGrid) -> usize {
+        let old = self.grid(lane);
+        if lane >= 16 || old == grid {
+            return 0;
+        }
+        self.grids[usize::from(lane)] = grid;
+        let mut dropped = 0;
+        for bank in &mut self.variations {
+            let moved = bank
+                .iter()
+                .filter(|(k, _)| split_key(**k).0 == lane)
+                .map(|(k, h)| (*k, *h))
+                .collect::<Vec<_>>();
+            for (key, _) in &moved {
+                bank.remove(key);
+            }
+            for (key, mut hit) in moved {
+                let tick = u64::from(split_key(key).1) * old.ticks();
+                let step = (tick + grid.ticks() / 2) / grid.ticks();
+                let limit = 4 * u64::from(grid.per_page());
+                match u8::try_from(step)
+                    .ok()
+                    .filter(|&s| u64::from(s) < limit)
+                    .and_then(|s| key_of(grid, lane, s))
+                {
+                    Some(k) if !bank.contains_key(&k) => {
+                        hit.nudge = hit.nudge.clamp(-grid.max_nudge(), grid.max_nudge());
+                        bank.insert(k, hit);
+                    }
+                    _ => dropped += 1,
+                }
+            }
+        }
+        dropped
+    }
+    pub fn hit(&self, v: u8, lane: u8, step: u8) -> Option<Hit> {
+        let key = key_of(self.grid(lane), lane, step)?;
+        self.variations.get(v as usize)?.get(&key).copied()
     }
     pub fn set(&mut self, v: u8, lane: u8, step: u8, hit: Option<Hit>) {
-        if lane >= 16 || step >= 64 {
+        let Some(key) = key_of(self.grid(lane), lane, step) else {
             return;
-        }
+        };
         let Some(bank) = self.variations.get_mut(v as usize) else {
             return;
         };
-        let key = lane as u16 * 64 + step as u16;
         if let Some(hit) = hit {
             bank.insert(key, hit);
         } else {
@@ -116,7 +263,7 @@ impl Pattern {
     /// gains one; an existing hit keeps everything but its velocity. Returns
     /// the steps that gained a hit.
     pub fn press_velocity(&mut self, v: u8, lane: u8, from: (u8, u8), to: (u8, u8)) -> Vec<u8> {
-        let last = self.length.saturating_sub(1);
+        let last = self.lane_steps(lane).saturating_sub(1);
         let (a, b) = (from.0.min(last), to.0.min(last));
         let span = i32::from(a.abs_diff(b));
         let mut added = Vec::new();
@@ -149,6 +296,11 @@ impl Pattern {
     pub fn nudge_range(step: u8) -> std::ops::RangeInclusive<i16> {
         (if step == 0 { 0 } else { -MAX_NUDGE })..=MAX_NUDGE
     }
+    /// [`Self::nudge_range`] for a step on `lane`'s own grid.
+    pub fn lane_nudge_range(&self, lane: u8, step: u8) -> std::ops::RangeInclusive<i16> {
+        let max = self.grid(lane).max_nudge();
+        (if step == 0 { 0 } else { -max })..=max
+    }
     pub fn copy_variation(&mut self, src: u8, dest: u8) {
         if src < 4 && dest < 4 {
             self.variations[dest as usize] = self.variations[src as usize].clone();
@@ -168,11 +320,12 @@ impl Pattern {
         for slot in 0..self.chain.len().max(1) {
             let bank = self.chain.get(slot).copied().unwrap_or(self.solo);
             for (&key, hit) in &self.variations[bank as usize] {
-                let lane = (key / 64) as usize;
-                let step = (key % 64) as u64;
-                if step >= self.length as u64 {
+                let (lane, step, _) = split_key(key);
+                if step >= self.lane_steps(lane) {
                     continue;
                 }
+                let grid = self.grid(lane);
+                let (lane, step, st) = (usize::from(lane), u64::from(step), grid.ticks());
                 // Independent rolls keep unrelated hits stable during edits.
                 let mut roll =
                     self.seed ^ ((slot as u32) << 16) ^ ((bank as u32) << 12) ^ key as u32;
@@ -182,9 +335,13 @@ impl Pattern {
                 if (roll ^ (roll >> 16)) % 100 >= hit.chance as u32 {
                     continue;
                 }
-                let delay = (step % 2) * TICKS * self.swing[lane] as u64 / 100;
-                let start = (slot as u64 * self.length as u64 + step) * TICKS + delay;
-                let interval = (TICKS - delay) / hit.repeats as u64;
+                let delay = if grid.swings() {
+                    (step % 2) * st * self.swing[lane] as u64 / 100
+                } else {
+                    0
+                };
+                let start = slot as u64 * self.length as u64 * TICKS + step * st + delay;
+                let interval = (st - delay) / hit.repeats as u64;
                 let duration = interval * 3 / 4;
                 let repeats = u64::from(hit.repeats);
                 let start = start.saturating_add_signed(i64::from(hit.nudge));
@@ -310,6 +467,130 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn starts(p: &Pattern, pitch: u8) -> Vec<u64> {
+        p.render()
+            .iter()
+            .filter(|n| n.pitch == pitch)
+            .map(|n| n.start_tick)
+            .collect()
+    }
+
+    #[test]
+    fn triplet_and_32nd_lanes_render_on_their_own_grid() {
+        let mut p = Pattern::default();
+        let hat = 2;
+        assert_eq!(p.set_grid(hat, StepGrid::SixteenthTriplet), 0);
+        assert_eq!(p.lane_steps(hat), 24);
+        p.swing[usize::from(hat)] = 50; // Triplets have no off step to swing.
+        for step in [0, 1, 2, 3, 23] {
+            p.set(0, hat, step, Some(Hit::default()));
+        }
+        assert_eq!(starts(&p, PITCHES[2]), vec![0, 160, 320, 480, 3680]);
+        // A ratchet subdivides its own triplet step.
+        p.set(
+            0,
+            hat,
+            4,
+            Some(Hit {
+                repeats: 2,
+                ..Hit::default()
+            }),
+        );
+        assert!(starts(&p, PITCHES[2]).windows(2).any(|w| w == [640, 720]));
+
+        let snare = 1;
+        p.set_grid(snare, StepGrid::ThirtySecond);
+        p.swing[usize::from(snare)] = 50;
+        p.set(0, snare, 30, Some(Hit::default()));
+        p.set(0, snare, 31, Some(Hit::default()));
+        // 32nds swing in pairs: the odd one moves half of a 32nd late.
+        assert_eq!(starts(&p, PITCHES[1]), vec![3600, 3720 + 60]);
+
+        let kick = 0;
+        p.set_grid(kick, StepGrid::EighthTriplet);
+        p.set(0, kick, 11, Some(Hit::default()));
+        assert_eq!(starts(&p, PITCHES[0]), vec![3520]);
+        assert!(p.valid());
+
+        // Longer patterns extend every lane by whole pages.
+        p.length = 32;
+        assert_eq!(
+            (p.lane_steps(hat), p.lane_steps(snare), p.lane_steps(kick)),
+            (48, 64, 24)
+        );
+    }
+
+    #[test]
+    fn changing_a_lane_grid_moves_hits_to_the_nearest_step() {
+        let mut p = Pattern {
+            length: 64,
+            ..Default::default()
+        };
+        for step in [0, 2, 4, 63] {
+            p.set(
+                1,
+                3,
+                step,
+                Some(Hit {
+                    velocity: 70 + step.min(50),
+                    nudge: 100,
+                    ..Hit::default()
+                }),
+            );
+        }
+        p.set(1, 0, 4, Some(Hit::default()));
+        assert_eq!(p.set_grid(3, StepGrid::SixteenthTriplet), 0);
+        let on = |p: &Pattern, lane| {
+            (0..p.lane_steps(lane))
+                .filter(|&s| p.hit(1, lane, s).is_some())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(on(&p, 3), vec![0, 3, 6, 95]);
+        let moved = p.hit(1, 3, 3).unwrap();
+        assert_eq!(
+            (moved.velocity, moved.nudge),
+            (72, 80),
+            "nudge clamps to half a triplet step"
+        );
+        assert_eq!(on(&p, 0), vec![4], "other lanes keep their hits");
+        assert!(p.valid());
+        // 0 and 120 ticks both round onto the first 8th-triplet step.
+        let mut q = Pattern::default();
+        q.set_grid(5, StepGrid::ThirtySecond);
+        q.set(0, 5, 0, Some(Hit::default()));
+        q.set(0, 5, 1, Some(Hit::default()));
+        assert_eq!(q.set_grid(5, StepGrid::EighthTriplet), 1);
+        assert_eq!(q.set_grid(5, StepGrid::Sixteenth), 0);
+        assert!(q.hit(0, 5, 0).is_some() && q.valid());
+    }
+
+    #[test]
+    fn plain_patterns_serialize_as_before_and_divided_keys_need_their_grid() {
+        let mut p = Pattern::default();
+        p.set(0, 0, 0, Some(Hit::default()));
+        let plain = serde_json::to_value(&p).unwrap();
+        assert!(plain.get("grids").is_none());
+        p.set_grid(2, StepGrid::SixteenthTriplet);
+        p.set(0, 2, 5, Some(Hit::default()));
+        let json = serde_json::to_value(&p).unwrap();
+        assert_eq!(json["grids"][2], "sixteenth_triplet");
+        // Older readers drop `grids`; they must reject the divided keys
+        // rather than play them as sixteenths.
+        let mut legacy = json.clone();
+        legacy.as_object_mut().unwrap().remove("grids");
+        let legacy: Pattern = serde_json::from_value(legacy).unwrap();
+        assert!(!legacy.valid());
+        let back: Pattern = serde_json::from_value(json).unwrap();
+        assert_eq!(back, p);
+        assert!(back.valid());
+        assert_eq!(StepGrid::parse("1/16T"), Some(StepGrid::SixteenthTriplet));
+        assert_eq!(
+            StepGrid::parse("thirty_second"),
+            Some(StepGrid::ThirtySecond)
+        );
+        assert_eq!(StepGrid::parse("1/12"), None);
+    }
 
     #[test]
     fn chains_render_swung_ratchets_inside_their_steps() {

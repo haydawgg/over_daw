@@ -149,7 +149,7 @@ pub(super) fn read(
 }
 
 // Weighted pitch-class profiles for keys, triad coverage for individual bars.
-fn estimate(weights: &[f64; 12], chord: bool) -> Option<String> {
+pub(super) fn estimate(weights: &[f64; 12], chord: bool) -> Option<String> {
     if weights.iter().filter(|&&v| v > 0.).count() < 3 {
         return None;
     }

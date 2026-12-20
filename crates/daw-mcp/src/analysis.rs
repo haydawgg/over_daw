@@ -421,6 +421,16 @@ fn bounce_with_stem_renderer(
             mix.peak_dbfs
         ));
     }
+    let loudness = loudness_verdict(mix.integrated_lufs, mix.peak_amplitude);
+    if let Some(note) = loudness.get("fix").and_then(Value::as_str) {
+        diagnostics.push(note.to_owned());
+    }
+    let beat_report = crate::tools::beat_report_for_bounce(project);
+    if beat_report["warnings"].as_u64().is_some_and(|n| n > 0)
+        && let Some(v) = beat_report["verdict"].as_str()
+    {
+        diagnostics.push(v.to_owned());
+    }
     if mix.peak_amplitude < SILENCE_PEAK_THRESHOLD {
         diagnostics.push(
             "Master output is silent. Verify clips fall inside the rendered range and instruments are producing audio."
@@ -524,10 +534,60 @@ fn bounce_with_stem_renderer(
             "skipped": eligible_count - track_reports.len() - stem_failures.len(),
         },
         "mix": mix,
+        "loudness": loudness,
+        "beat_report": beat_report,
         "tracks": track_reports,
         "stem_failures": stem_failures,
         "diagnostics": diagnostics,"spectral_overlap":overlap,
     }))
+}
+
+/// Integrated loudness a finished beat draft should land in, in LUFS.
+pub const DRAFT_LUFS: (f32, f32) = (-14.0, -9.0);
+/// Quieter than this, or louder than [`LOUD_LUFS`], gets a fix in the report.
+const QUIET_LUFS: f32 = -16.0;
+const LOUD_LUFS: f32 = -7.0;
+
+/// Whether the bounce is too quiet or too loud for a beat draft, and how to
+/// fix it. Silent bounces get no verdict: the silence diagnostic covers them.
+fn loudness_verdict(integrated_lufs: Option<f32>, peak_amplitude: f32) -> Value {
+    let Some(lufs) = integrated_lufs.filter(|_| peak_amplitude >= SILENCE_PEAK_THRESHOLD) else {
+        return json!({"verdict": "unmeasured", "target_lufs": [DRAFT_LUFS.0, DRAFT_LUFS.1]});
+    };
+    let (verdict, fix) = if lufs < QUIET_LUFS {
+        (
+            "quiet",
+            Some(format!(
+                "Mix is quiet: {lufs:.1} LUFS integrated, where a finished beat draft sits around {:.0} to {:.0} LUFS. \
+                 Mount a Limiter on the master (mount_plugin plugin \"limiter\", track \"master\", slot \"effect\"), \
+                 keep its Ceiling at -1 dB and raise its Input Drive by about {:.0} dB, or raise the track volumes; \
+                 then bounce again to confirm.",
+                DRAFT_LUFS.0,
+                DRAFT_LUFS.1,
+                (-12.0 - lufs).clamp(1.0, 24.0),
+            )),
+        )
+    } else if lufs > LOUD_LUFS {
+        (
+            "loud",
+            Some(format!(
+                "Mix is very loud: {lufs:.1} LUFS integrated. Heavy limiting flattens the drums; lower the master \
+                 Limiter's Input Drive or the track volumes toward {:.0} to {:.0} LUFS, then bounce again.",
+                DRAFT_LUFS.0, DRAFT_LUFS.1,
+            )),
+        )
+    } else {
+        ("ok", None)
+    };
+    let mut v = json!({
+        "integrated_lufs": (f64::from(lufs) * 10.).round() / 10.,
+        "target_lufs": [DRAFT_LUFS.0, DRAFT_LUFS.1],
+        "verdict": verdict,
+    });
+    if let Some(fix) = fix {
+        v["fix"] = json!(fix);
+    }
+    v
 }
 
 /// Computes loudness, dynamics, and spectral balance from a stereo [`DecodedAudio`].
@@ -591,7 +651,7 @@ pub fn analyze_decoded_audio(audio: &DecodedAudio, summary_peak: Option<f32>) ->
     }
 }
 
-fn compute_spectral_balance(
+pub(crate) fn compute_spectral_balance(
     sample_rate: u32,
     left: &[f32],
     right: &[f32],
@@ -1026,5 +1086,97 @@ mod tests {
             .as_f64()
             .unwrap();
         assert!(sub + bass > 10.0, "808 kick should register low-end energy");
+        assert!(
+            report["loudness"]["integrated_lufs"].is_number(),
+            "{report:#}"
+        );
+        assert_eq!(report["loudness"]["target_lufs"], json!([-14.0, -9.0]));
+
+        // The bounce carries the beat_report of the version it rendered.
+        let br = &report["beat_report"];
+        assert_eq!(br["warnings"], 0, "{br:#}");
+        assert_eq!(
+            br["verdict"],
+            "No beat_report warnings on the bounced version."
+        );
+        assert!(br.get("parts").is_none(), "per-part stats are left out");
+    }
+
+    #[test]
+    fn quiet_and_loud_mixes_get_a_loudness_fix() {
+        let render = |volume: f64, drive: Option<f64>| {
+            let mut host = TestHost::default();
+            let mut actions = vec![
+                json!({"tool":"set_tempo_meter_loop","args":{"bpm":100.0,"loop_bars":2,"loop_enabled":true}}),
+                json!({"tool":"create_track","args":{"name":"Kit","plugin":"drums","preset":"Punchy 808","volume":volume}}),
+                json!({"tool":"upsert_drum_pattern","args":{"track":"Kit","lanes":{"kick":"x.x.x.x.x.x.x.x.","snare":"....x.......x...","closed_hat":"xxxxxxxxxxxxxxxx"}}}),
+            ];
+            if let Some(d) = drive {
+                actions.push(json!({"tool":"mount_plugin","args":{"plugin":"limiter","track":"master","slot":"effect"}}));
+                actions.push(json!({"tool":"set_plugin_params","args":{"track":"master","slot":"effect:0","params":{"Input Drive":d,"Ceiling":-0.3}}}));
+            }
+            call_tool_with_discovery(&mut host, "batch", &json!({"actions":actions})).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let args = json!({"range":"loop","tail_secs":0,"analyze_tracks":false,
+                "output_path":dir.path().join("mix.wav").display().to_string()});
+            bounce_and_analyze_project(&host.project, None, args.as_object().unwrap()).unwrap()
+        };
+        let quiet = render(0.05, None);
+        // Flat 16th hats at one velocity: the carried beat_report warns, and
+        // its verdict, also in the diagnostics, says to fix and bounce again.
+        let br = &quiet["beat_report"];
+        let n = br["warnings"].as_u64().unwrap();
+        assert!(n > 0, "{br:#}");
+        let findings = br["findings"].as_array().unwrap();
+        assert_eq!(
+            findings.iter().filter(|f| f["severity"] == "warn").count() as u64,
+            n
+        );
+        let verdict = br["verdict"].as_str().unwrap();
+        assert!(
+            verdict.contains("bounced version") && verdict.contains("bounce again"),
+            "{verdict}"
+        );
+        assert!(
+            quiet["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d == verdict)
+        );
+        assert_eq!(
+            quiet["loudness"]["verdict"], "quiet",
+            "{:#}",
+            quiet["loudness"]
+        );
+        let fix = quiet["loudness"]["fix"].as_str().unwrap();
+        assert!(
+            fix.contains("Limiter") && fix.contains("Input Drive"),
+            "{fix}"
+        );
+        assert!(
+            quiet["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d == fix),
+            "{quiet:#}"
+        );
+        // A limiter pushed hard lands in range rather than past it.
+        let driven = render(1.0, Some(24.0));
+        assert_ne!(
+            driven["loudness"]["verdict"], "quiet",
+            "{:#}",
+            driven["loudness"]
+        );
+
+        let loud = loudness_verdict(Some(-5.0), 0.9);
+        assert_eq!(loud["verdict"], "loud");
+        assert!(loud["fix"].as_str().unwrap().contains("very loud"));
+        assert_eq!(
+            loudness_verdict(Some(-11.5), 0.9),
+            json!({"integrated_lufs":-11.5,"target_lufs":[-14.0,-9.0],"verdict":"ok"})
+        );
+        assert_eq!(loudness_verdict(Some(-40.0), 0.0)["verdict"], "unmeasured");
     }
 }

@@ -537,8 +537,10 @@ pub fn parse_step_grid(
 #[must_use]
 pub fn format_step_grid(pattern: &Pattern, bank: u8, lane: u8) -> String {
     let mut out = String::new();
-    for step in 0..pattern.length {
-        if step > 0 && step % 4 == 0 {
+    // One group per beat: 4 sixteenths, 6 sixteenth-triplets, 8 32nds, 3 eighth-triplets.
+    let beat = pattern.grid(lane).per_page() / 4;
+    for step in 0..pattern.lane_steps(lane) {
+        if step > 0 && step % beat == 0 {
             out.push(' ');
         }
         let ch = pattern.hit(bank, lane, step).map_or('.', hit_glyph);

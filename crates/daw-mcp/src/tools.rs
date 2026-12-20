@@ -37,12 +37,17 @@ use crate::plugins::{
     update_builtin_state_blob,
 };
 
+mod beat_report;
+pub(crate) use beat_report::for_bounce as beat_report_for_bounce;
 mod clip_placement;
 mod context;
+pub mod eval;
 mod expression;
+pub mod headless;
 mod orientation;
 mod preview;
 mod production;
+mod sample_describe;
 mod sample_search;
 mod takes;
 mod timeline_audio;
@@ -253,6 +258,7 @@ pub fn call_tool(
         "get_musical_context" => context::read(host, args_obj),
         "list_sections" => Ok(context::sections(host.project())),
         "analyze_harmony" => context::harmony(host.project(), args_obj),
+        "beat_report" => beat_report::report(host.project(), args_obj),
         "get_preview_status" => preview::status(host, args_obj),
         "discard_preview" => {
             let id = preview::required_id(args_obj)?;
@@ -972,14 +978,15 @@ fn get_clip_detail(project: &Project, args: &Map<String, Value>) -> Result<Value
             let mut lanes = serde_json::Map::new();
             for lane in 0..16_u8 {
                 if lane_filter.is_some_and(|l|l!=lane){continue}
+                let steps = pat.lane_steps(lane);
                 if full{
-                    let details=(0..pat.length).filter_map(|step|{
+                    let details=(0..steps).filter_map(|step|{
                         let h=pat.hit(bank,lane,step)?;
                         Some(json!({"step":step,"velocity":h.velocity,"chance":h.chance,"repeats":h.repeats,"accent":h.accent,"nudge":h.nudge}))
                     }).collect::<Vec<_>>();
                     if !details.is_empty(){hits[["A","B","C","D"][usize::from(bank)]][drum_lane_name(usize::from(lane))]=json!(details);}
                 }
-                let has_any = (0..pat.length).any(|step| pat.hit(bank, lane, step).is_some());
+                let has_any = (0..steps).any(|step| pat.hit(bank, lane, step).is_some());
                 if has_any {
                     lanes.insert(
                         drum_lane_name(usize::from(lane)).to_owned(),
@@ -1001,7 +1008,7 @@ fn get_clip_detail(project: &Project, args: &Map<String, Value>) -> Result<Value
             let mut lanes = serde_json::Map::new();
             for lane in 0..16_u8 {
                 if lane_filter.is_some_and(|l|l!=lane){continue}
-                let moved: serde_json::Map<String, Value> = (0..pat.length)
+                let moved: serde_json::Map<String, Value> = (0..pat.lane_steps(lane))
                     .filter_map(|step| {
                         let nudge = pat.hit(bank, lane, step)?.nudge;
                         (nudge != 0).then(|| (step.to_string(), Value::from(nudge)))
@@ -1025,6 +1032,7 @@ fn get_clip_detail(project: &Project, args: &Map<String, Value>) -> Result<Value
             "length": pat.length,
             "ticks_per_step": daw_core::steps::TICKS,
             "max_nudge_ticks": daw_core::steps::MAX_NUDGE,
+            "grid": lane_grids_json(pat),
             "timing": timing,
             "solo_variation": pat.solo,
             "chain": pat.chain,
@@ -2188,24 +2196,43 @@ fn action_upsert_drum_pattern(
         }
         pattern.chain = chain;
     }
-    if let Some(swing_val) = args.get("swing") {
-        if let Some(global_swing) = swing_val.as_u64() {
-            let s = u8::try_from(global_swing).unwrap_or(255).min(75);
-            pattern.swing = [s; 16];
-        } else if let Some(obj) = swing_val.as_object() {
+    if let Some(swing_val) = args.get("swing").filter(|v| !v.is_null()) {
+        // Whole numbers 0..=75, also when a client sends them as 16.0.
+        let amount = |v: &Value, what: &str| {
+            v.as_f64()
+                .filter(|s| s.fract() == 0. && (0. ..=75.).contains(s))
+                .map(|s| s as u8)
+                .ok_or_else(|| format!("{what} must be a whole number 0..=75"))
+        };
+        if let Some(obj) = swing_val.as_object() {
             for (lane_key, sval) in obj {
                 let lane = resolve_drum_lane(&Value::String(lane_key.clone()))?;
-                let s = sval
-                    .as_u64()
-                    .ok_or_else(|| format!("swing for {lane_key:?} must be integer 0..=75"))?;
-                if s > 75 {
-                    return Err(format!("swing for {lane_key:?} must be 0..=75"));
-                }
-                pattern.swing[usize::from(lane)] = s as u8;
+                pattern.swing[usize::from(lane)] =
+                    amount(sval, &format!("swing for {lane_key:?}"))?;
             }
+        } else {
+            pattern.swing = [amount(swing_val, "swing")?; 16];
         }
     }
 
+    let mut regridded = 0;
+    if let Some(grids) = args.get("grid") {
+        let grids = grids.as_object().ok_or(
+            "`grid` must map drum lane -> \"1/16\", \"1/16t\", \"1/32\" or \"1/8t\", e.g. {\"closed_hat\": \"1/16t\"}",
+        )?;
+        for (lane_key, value) in grids {
+            let lane = resolve_drum_lane(&Value::String(lane_key.clone()))?;
+            let grid = value
+                .as_str()
+                .and_then(daw_core::steps::StepGrid::parse)
+                .ok_or_else(|| {
+                    format!(
+                        "grid for {lane_key:?} must be \"1/16\", \"1/16t\", \"1/32\" or \"1/8t\""
+                    )
+                })?;
+            regridded += pattern.set_grid(lane, grid);
+        }
+    }
     let default_vel = args
         .get("default_velocity")
         .and_then(Value::as_u64)
@@ -2310,7 +2337,7 @@ fn action_upsert_drum_pattern(
 
     *focus = Some((track_id, Some(clip_id)));
     let clip = project.clip(track_id, clip_id).unwrap();
-    Ok(json!({
+    let mut result = json!({
         "track_id": track_id,
         "clip_id": clip_id,
         "clip_name": clip.name,
@@ -2318,7 +2345,31 @@ fn action_upsert_drum_pattern(
         "note_count": clip.notes.len(),
         "looped": clip.looped,
         "length_ticks": clip.length_ticks,
-    }))
+    });
+    if let Some(p) = clip.pattern.as_deref() {
+        let grids = lane_grids_json(p);
+        if !grids.is_empty() {
+            result["grid"] = Value::Object(grids);
+        }
+    }
+    if regridded > 0 {
+        result["regrid_dropped_hits"] = json!(regridded);
+    }
+    Ok(result)
+}
+
+/// Lanes not on the default 1/16 grid, with their step size and count.
+fn lane_grids_json(p: &Pattern) -> Map<String, Value> {
+    (0..16u8)
+        .filter(|&lane| p.grid(lane) != daw_core::steps::StepGrid::Sixteenth)
+        .map(|lane| {
+            let g = p.grid(lane);
+            (
+                drum_lane_name(usize::from(lane)).to_owned(),
+                json!({"grid":g.label(),"steps":p.lane_steps(lane),"ticks_per_step":g.ticks(),"max_nudge_ticks":g.max_nudge()}),
+            )
+        })
+        .collect()
 }
 
 fn parse_variation_index(val: &Value) -> Result<u8, String> {
@@ -2358,22 +2409,30 @@ fn apply_lanes_to_variation(
             prior.hit(bank, lane, step).map_or(0, |hit| hit.nudge)
         }
     };
+    // Every lane's whole key space, hidden steps included.
     if clear_existing {
         for lane in 0..16_u8 {
-            for step in 0..64_u8 {
+            for step in 0..128_u8 {
                 pattern.set(bank, lane, step, None);
             }
         }
     }
     for (lane_key, val) in lanes_obj {
         let lane = resolve_drum_lane(&Value::String(lane_key.clone()))?;
+        let lane_steps = pattern.lane_steps(lane);
         if !clear_existing {
-            for step in 0..64_u8 {
+            for step in 0..128_u8 {
                 pattern.set(bank, lane, step, None);
             }
         }
         if let Some(grid) = val.as_str() {
-            for (step, hit) in parse_step_grid(grid, pattern.length, default_vel)? {
+            for (step, hit) in parse_step_grid(grid, lane_steps, default_vel).map_err(|e| {
+                format!(
+                    "{lane_key}: {e} ({} grid: {} steps per bar)",
+                    pattern.grid(lane).label(),
+                    pattern.grid(lane).per_page()
+                )
+            })? {
                 let nudge = kept_nudge(lane, step);
                 // ASCII cannot encode probability or exact dynamics. Keep surviving
                 // hits when their glyph is unchanged, including accented ratchets.
@@ -2399,10 +2458,8 @@ fn apply_lanes_to_variation(
                 if let Some(step_idx) = item.as_u64() {
                     let s = u8::try_from(step_idx)
                         .ok()
-                        .filter(|&x| x < pattern.length)
-                        .ok_or_else(|| {
-                            format!("step {step_idx} out of range 0..{}", pattern.length)
-                        })?;
+                        .filter(|&x| x < lane_steps)
+                        .ok_or_else(|| format!("step {step_idx} out of range 0..{lane_steps}"))?;
                     pattern.set(
                         bank,
                         lane,
@@ -2420,10 +2477,8 @@ fn apply_lanes_to_variation(
                         .ok_or_else(|| "step object requires integer `step`".to_owned())?;
                     let s = u8::try_from(s_num)
                         .ok()
-                        .filter(|&x| x < pattern.length)
-                        .ok_or_else(|| {
-                            format!("step {s_num} out of range 0..{}", pattern.length)
-                        })?;
+                        .filter(|&x| x < lane_steps)
+                        .ok_or_else(|| format!("step {s_num} out of range 0..{lane_steps}"))?;
                     let velocity = obj
                         .get("velocity")
                         .and_then(Value::as_u64)
@@ -2441,7 +2496,7 @@ fn apply_lanes_to_variation(
                         .clamp(1, 4) as u8;
                     let accent = obj.get("accent").and_then(Value::as_bool).unwrap_or(false);
                     let nudge = match obj.get("nudge") {
-                        Some(value) => parse_nudge(value, s)?,
+                        Some(value) => parse_nudge(pattern, lane, value, s)?,
                         None => kept_nudge(lane, s),
                     };
                     pattern.set(
@@ -2470,9 +2525,14 @@ fn apply_lanes_to_variation(
 }
 
 /// Reads a per-hit timing offset in ticks and checks it against the step:
-/// half a step either way, and never before the pattern starts.
-fn parse_nudge(value: &Value, step: u8) -> Result<i16, String> {
-    let range = Pattern::nudge_range(step);
+/// half a step of the lane's grid either way, and never before the pattern starts.
+pub(crate) fn parse_nudge(
+    pattern: &Pattern,
+    lane: u8,
+    value: &Value,
+    step: u8,
+) -> Result<i16, String> {
+    let range = pattern.lane_nudge_range(lane, step);
     value
         .as_i64()
         .and_then(|ticks| i16::try_from(ticks).ok())
@@ -2499,18 +2559,14 @@ fn apply_timing_to_variation(
             format!("timing for {lane_key:?} must map step numbers to ticks, e.g. {{\"4\": 30}}")
         })?;
         for (step_key, ticks) in steps {
+            let lane_steps = pattern.lane_steps(lane);
             let step = step_key
                 .trim()
                 .parse::<u8>()
                 .ok()
-                .filter(|&step| step < pattern.length)
-                .ok_or_else(|| {
-                    format!(
-                        "timing step {step_key:?} out of range 0..{}",
-                        pattern.length
-                    )
-                })?;
-            let nudge = parse_nudge(ticks, step)?;
+                .filter(|&step| step < lane_steps)
+                .ok_or_else(|| format!("timing step {step_key:?} out of range 0..{lane_steps}"))?;
+            let nudge = parse_nudge(pattern, lane, ticks, step)?;
             let hit = pattern.hit(bank, lane, step).ok_or_else(|| {
                 format!("timing for {lane_key:?} step {step}: no hit on that step to move")
             })?;
@@ -3148,6 +3204,17 @@ fn action_load_drum_rack_pad(
     }
 
     let mut meta: DrumPadMeta = pad_metas(&cfg.state_blob)[pad].clone();
+    let tune_to = args.get("tune_to").map(|v| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("tune_to must be a note name such as \"F\" or \"F1\"")
+    });
+    let tune_to = tune_to.transpose()?;
+    if tune_to.is_some() && args.contains_key("pitch_semitones") {
+        return Err("Use either tune_to or pitch_semitones, not both".into());
+    }
+    let mut tuning = Value::Null;
     let sample_path = args
         .get("sample_path")
         .and_then(Value::as_str)
@@ -3187,16 +3254,33 @@ fn action_load_drum_rack_pad(
         meta.sample_rate = decoded.sample_rate;
         meta.frame_count = frames as u32;
         apply_pad_meta_overrides(&mut meta, args);
+        if let Some(target) = tune_to {
+            let detected = sample_describe::detect_audio_pitch(decoded).ok_or_else(|| {
+                format!("No clear pitch found in {path_str:?}; set pitch_semitones by ear instead")
+            })?;
+            let shift = sample_describe::tuning_shift(detected, target)?;
+            if !(-24.0..=24.0).contains(&shift) {
+                return Err(format!(
+                    "Tuning to {target} needs {shift:.1} semitones, outside -24..24"
+                ));
+            }
+            meta.pitch_semitones = ((shift * 100.0).round() / 100.0) as f32;
+            tuning = json!({"detected":format_pitch(detected.round().clamp(0.0, 127.0) as u8),
+                "detected_cents":((detected - detected.round()) * 100.0).round(),"target":target,"semitones":meta.pitch_semitones});
+        }
         cfg.state_blob =
             set_pad_sample_ref(&cfg.state_blob, pad, &meta, SampleRef::whole(path_str)).into();
     } else {
+        if tune_to.is_some() {
+            return Err("tune_to needs sample_path so the sample's pitch can be measured".into());
+        }
         apply_pad_meta_overrides(&mut meta, args);
         cfg.state_blob = update_pad_meta(&cfg.state_blob, pad, &meta).into();
     }
 
     let ref_path = pad_sample_ref(&cfg.state_blob, pad).map(|r| r.path);
     *focus = Some((track_id, None));
-    Ok(json!({
+    let mut result = json!({
         "track_id": track_id,
         "pad": pad,
         "midi_note": RACK_BASE_KEY + pad as u8,
@@ -3210,7 +3294,11 @@ fn action_load_drum_rack_pad(
         "one_shot": meta.one_shot,
         "reverse": meta.reverse,
         "choke_group": meta.choke_group,
-    }))
+    });
+    if !tuning.is_null() {
+        result["tuning"] = tuning;
+    }
+    Ok(result)
 }
 
 fn apply_pad_meta_overrides(meta: &mut DrumPadMeta, args: &Map<String, Value>) {

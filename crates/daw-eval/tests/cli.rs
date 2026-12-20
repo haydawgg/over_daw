@@ -1,0 +1,231 @@
+//! The real binary end to end, with a scripted stand-in for the model: it
+//! pipes tool calls into the server command the runner hands it.
+use std::process::Command;
+#[cfg(unix)]
+use std::{path::Path, time::Instant};
+
+#[cfg(unix)]
+use serde_json::{Value, json};
+
+const BIN: &str = env!("CARGO_BIN_EXE_overdaw-beat-eval");
+
+fn eval(args: &[&str]) -> (bool, String, String) {
+    let out = Command::new(BIN).args(args).output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+// The end-to-end run drives a shell pipeline, so it and its helpers are
+// Unix-only.
+#[cfg(unix)]
+fn read(path: &Path) -> Value {
+    serde_json::from_str(
+        &std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display())),
+    )
+    .unwrap()
+}
+
+#[cfg(unix)]
+fn cases(dir: &Path) -> String {
+    let path = dir.join("cases.json");
+    std::fs::write(
+        &path,
+        json!({"preamble":"Empty project.","cases":[{"id":"house","prompt":"Make 8 bars of house.",
+            "brief":{"genre":"house","min_bars":8,"parts":["drums"]}}]})
+        .to_string(),
+    )
+    .unwrap();
+    path.display().to_string()
+}
+
+/// A shell command that plays the part of a model making a house beat.
+#[cfg(unix)]
+fn scripted_agent() -> String {
+    let calls = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"set_tempo_meter_loop","arguments":{"bpm":124}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_track","arguments":{"name":"Drums","plugin":"drums"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"upsert_drum_pattern","arguments":{
+            "track":"Drums","bars":1,"looped":true,"clip_length":"8 bars",
+            "lanes":{"kick":"X...X...X...X...","clap":"....X.......X...","closed_hat":"x.oxx.oxx.oxx.ox"}}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"beat_report","arguments":{}}}),
+    ];
+    let lines: Vec<String> = calls.iter().map(|c| format!("'{c}'")).collect();
+    format!(
+        "printf '%s\\n' {} | {{server}} > replies.jsonl",
+        lines.join(" ")
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn run_scores_a_scripted_session_and_compare_and_score_read_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("results");
+    let cases = cases(dir.path());
+    let agent = scripted_agent();
+    let (ok, stdout, stderr) = eval(&[
+        "run",
+        "--cases",
+        &cases,
+        "--agent-cmd",
+        &agent,
+        "--out",
+        out.to_str().unwrap(),
+        "--label",
+        "a",
+    ]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("# Beat eval: a"), "{stdout}");
+
+    let run = out.join("a/house/run-1");
+    for file in [
+        "prompt.txt",
+        "mcp.json",
+        "agent.log",
+        "replies.jsonl",
+        "calls.jsonl",
+        "session.json",
+        "score.json",
+        "project.overdaw.json",
+        "bounce.wav",
+    ] {
+        assert!(run.join(file).is_file(), "missing {file}; {stderr}");
+    }
+    let replies = std::fs::read_to_string(run.join("replies.jsonl")).unwrap();
+    assert_eq!(replies.lines().count(), 5);
+    assert!(!replies.contains("\"isError\":true"), "{replies}");
+    let mcp = read(&run.join("mcp.json"));
+    assert_eq!(mcp["mcpServers"]["overdaw"]["args"][0], "serve");
+
+    let card = read(&run.join("score.json"));
+    let check = |id: &str| {
+        card["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    for id in [
+        "tempo",
+        "length",
+        "parts",
+        "groove",
+        "checked_work",
+        "applied_previews",
+        "tool_errors",
+        "audible",
+    ] {
+        let c = check(id);
+        assert_eq!(c["earned"], c["max"], "{id}: {c:#}");
+    }
+    assert_eq!(card["facts"]["bars"], 8);
+
+    let summary = read(&out.join("a/summary.json"));
+    assert_eq!(summary["results"][0]["tool_calls"], 4);
+    assert_eq!(summary["results"][0]["timed_out"], false);
+    assert_eq!(summary["agent"]["kind"], "command");
+    let score_a = summary["overall"].as_f64().unwrap();
+    assert!(score_a > 50., "{summary:#}");
+    assert!(out.join("a/summary.md").is_file());
+
+    // The same label is never overwritten.
+    let (ok, _, stderr) = eval(&[
+        "run",
+        "--cases",
+        &cases,
+        "--agent-cmd",
+        &agent,
+        "--out",
+        out.to_str().unwrap(),
+        "--label",
+        "a",
+    ]);
+    assert!(!ok && stderr.contains("already holds"), "{stderr}");
+
+    // A model that never finishes is stopped and scores what it left.
+    let started = Instant::now();
+    let (ok, _, stderr) = eval(&[
+        "run",
+        "--cases",
+        &cases,
+        "--agent-cmd",
+        "sleep 30",
+        "--timeout",
+        "1",
+        "--no-audio",
+        "--out",
+        out.to_str().unwrap(),
+        "--label",
+        "b",
+    ]);
+    assert!(ok, "{stderr}");
+    assert!(started.elapsed().as_secs() < 15);
+    let b = read(&out.join("b/summary.json"));
+    assert_eq!(b["results"][0]["timed_out"], true);
+    assert_eq!(b["results"][0]["score"], 0.0, "{b:#}");
+
+    let (ok, md, stderr) = eval(&[
+        "compare",
+        out.join("a").to_str().unwrap(),
+        out.join("b/summary.json").to_str().unwrap(),
+    ]);
+    assert!(ok, "{stderr}");
+    assert!(
+        md.contains("# Beat eval comparison") && md.contains("| house |"),
+        "{md}"
+    );
+
+    let (ok, json, stderr) = eval(&[
+        "score",
+        run.join("project.overdaw.json").to_str().unwrap(),
+        "--brief",
+        r#"{"genre":"dnb"}"#,
+        "--no-audio",
+    ]);
+    assert!(ok, "{stderr}");
+    let card: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(card["brief"]["genre"], "dnb");
+    assert_eq!(card["facts"]["bpm"], 124.0);
+    assert_eq!(
+        card["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "tempo")
+            .unwrap()["earned"],
+        0.0,
+        "124 BPM is far below drum & bass"
+    );
+}
+
+#[test]
+fn cases_help_and_mistakes() {
+    let (ok, list, _) = eval(&["cases"]);
+    assert!(
+        ok && list.contains("trap-dark") && list.contains("open-brief"),
+        "{list}"
+    );
+    let (ok, help, _) = eval(&["help"]);
+    assert!(ok && help.contains("--agent-cmd"));
+    for bad in [
+        vec!["dance"],
+        vec!["run", "--runs", "0"],
+        vec!["run", "--agent", "gpt"],
+        vec!["run", "--case", "nope"],
+        vec!["run", "--label", "../x"],
+        vec!["score"],
+        vec!["score", "missing.json"],
+        vec!["score", "x.json", "--brief", "{\"genre\":\"polka\"}"],
+        vec!["compare", "only-one"],
+        vec!["serve"],
+    ] {
+        let (ok, _, stderr) = eval(&bad);
+        assert!(!ok && !stderr.is_empty(), "{bad:?}");
+    }
+}

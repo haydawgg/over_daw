@@ -1223,6 +1223,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "daw-eval"
+version = "1.1.2"
+dependencies = [
+ "daw-core",
+ "daw-mcp",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "daw-mcp"
 version = "1.1.2"
 dependencies = [

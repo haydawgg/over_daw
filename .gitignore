@@ -137,6 +137,9 @@ desktop.ini
 !crates/*/tests/**/*.mid
 !crates/*/tests/**/*.midi
 
+# --- Beat eval results (overdaw-beat-eval run) ---
+/beat-eval/
+
 # --- Installer packaging (scripts/package.py) ---
 /packaging/.packager-*.json
 /dist/

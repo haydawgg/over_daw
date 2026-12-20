@@ -1,0 +1,209 @@
+//! Sample descriptors, key-aware pad tuning and the beat check on previews,
+//! exercised through the public tools.
+use super::*;
+
+fn decaying_tone(hz: f32, secs: f32, sr: u32) -> Vec<f32> {
+    (0..(secs * sr as f32) as usize)
+        .map(|i| {
+            let t = i as f32 / sr as f32;
+            (2.0 * std::f32::consts::PI * hz * t).sin() * 0.8 * (-t * 2.5).exp()
+        })
+        .collect()
+}
+
+fn noise_burst(n: usize) -> Vec<f32> {
+    let mut seed = 7u32;
+    (0..n)
+        .map(|i| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * (-(i as f32) / 2000.0).exp()
+        })
+        .collect()
+}
+
+fn sample_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let g1 = decaying_tone(49.0, 1.5, 48_000);
+    write_test_stereo_wav(&dir.path().join("808 G1.wav"), 48_000, &g1, &g1);
+    let hat = noise_burst(6000);
+    write_test_stereo_wav(&dir.path().join("808 hat.wav"), 48_000, &hat, &hat);
+    let pad = decaying_tone(220.0, 6.0, 22_050);
+    write_test_stereo_wav(
+        &dir.path().join("808 pad loop 90bpm Am.wav"),
+        22_050,
+        &pad,
+        &pad,
+    );
+    dir
+}
+
+#[test]
+fn search_describes_pitch_shape_tone_and_filename_hints() {
+    let dir = sample_dir();
+    let mut h = TestHost::default();
+    let r = call_tool(
+        &mut h,
+        "search_samples",
+        &json!({"folder":dir.path(),"query":"808"}),
+    )
+    .unwrap();
+    assert_eq!(r["count"], 3);
+    assert_eq!(r["described"], 3);
+    let by_name = |name: &str| {
+        r["samples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap()["audio"]
+            .clone()
+    };
+    let sub = by_name("808 G1.wav");
+    assert_eq!(sub["kind"], "one_shot");
+    assert_eq!(sub["pitch"]["note"], "G1", "{sub}");
+    assert_eq!(sub["tone"], "sub-heavy");
+    assert!(sub["body_ms"].as_u64().unwrap() > 500, "{sub}");
+    let hat = by_name("808 hat.wav");
+    assert!(hat.get("pitch").is_none(), "{hat}");
+    assert_eq!(hat["tone"], "bright");
+    assert!(hat["body_ms"].as_u64().unwrap() < 200, "{hat}");
+    let pad = by_name("808 pad loop 90bpm Am.wav");
+    assert_eq!(pad["kind"], "loop");
+    assert_eq!(pad["name_bpm"], 90.0);
+    assert_eq!(pad["name_key"], "A minor");
+    assert_eq!(pad["bars_at_name_bpm"], 2.25);
+
+    let names_only = call_tool(
+        &mut h,
+        "search_samples",
+        &json!({"folder":dir.path(),"describe":false}),
+    )
+    .unwrap();
+    assert_eq!(names_only["described"], 0);
+    assert!(names_only["samples"][0].get("audio").is_none());
+    let one = call_tool(
+        &mut h,
+        "search_samples",
+        &json!({"folder":dir.path(),"describe_limit":1}),
+    )
+    .unwrap();
+    assert_eq!(one["described"], 1);
+    assert!(
+        call_tool(
+            &mut h,
+            "search_samples",
+            &json!({"folder":dir.path(),"describe_limit":25})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn drum_pad_tunes_a_pitched_sample_to_the_key() {
+    let dir = sample_dir();
+    let g1 = dir.path().join("808 G1.wav").display().to_string();
+    let hat = dir.path().join("808 hat.wav").display().to_string();
+    let mut h = TestHost::default();
+    call_tool(
+        &mut h,
+        "create_track",
+        &json!({"name":"Rack","plugin":"drum-rack"}),
+    )
+    .unwrap();
+    let pad = |key: &str, extra: Value| {
+        let mut args = json!({"track":"Rack","pad":key,"sample_path":g1});
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        args
+    };
+    let r = call_tool(
+        &mut h,
+        "load_drum_rack_pad",
+        &pad("kick", json!({"tune_to":"F"})),
+    )
+    .unwrap();
+    assert_eq!(r["tuning"]["detected"], "G1", "{r}");
+    assert!(
+        (r["pitch_semitones"].as_f64().unwrap() + 2.0).abs() < 0.2,
+        "{r}"
+    );
+    let r = call_tool(
+        &mut h,
+        "load_drum_rack_pad",
+        &pad("kick", json!({"tune_to":"A#1"})),
+    )
+    .unwrap();
+    assert!(
+        (r["pitch_semitones"].as_f64().unwrap() - 3.0).abs() < 0.2,
+        "{r}"
+    );
+
+    let before = h.project.clone();
+    for bad in [
+        pad("kick", json!({"tune_to":"F","pitch_semitones":1.0})),
+        json!({"track":"Rack","pad":"kick","tune_to":"F"}),
+        json!({"track":"Rack","pad":"closed_hat","sample_path":hat,"tune_to":"F"}),
+        pad("kick", json!({"tune_to":"G9"})),
+        pad("kick", json!({"tune_to":""})),
+    ] {
+        assert!(
+            call_tool(&mut h, "load_drum_rack_pad", &bad).is_err(),
+            "{bad}"
+        );
+    }
+    assert_eq!(h.project, before);
+}
+
+#[test]
+fn previews_report_which_beat_warnings_they_add_and_fix() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    call_tool(
+        &mut h,
+        "create_track",
+        &json!({"name":"Drums","plugin":"drums"}),
+    )
+    .unwrap();
+    let flat = json!({"dry_run":true,"actions":[{"tool":"upsert_drum_pattern","args":{"track":"Drums","bars":1,
+        "lanes":{"kick":"x...x...x...x...","closed_hat":"x.x.x.x.x.x.x.x."}}}]});
+    let staged = call_tool(&mut h, "batch", &flat).unwrap();
+    let check = &staged["beat_check"];
+    assert_eq!(check["warnings_before"], 0, "{staged:#}");
+    let introduced = check["introduced"].as_array().unwrap();
+    assert!(
+        introduced
+            .iter()
+            .any(|f| f["code"] == "flat_velocity" && f["track"] == "Drums"),
+        "{check}"
+    );
+    let id = staged["preview_id"].as_str().unwrap().to_owned();
+    call_tool(&mut h, "apply_preview", &json!({"preview_id":id})).unwrap();
+
+    let clip = h.project.tracks[0].clips[0].id;
+    let fixed = json!({"dry_run":true,"actions":[{"tool":"upsert_drum_pattern","args":{"track":"Drums","clip_id":clip,"clear":true,
+        "lanes":{"kick":"X...x...X...x...","closed_hat":"X.x.x.o.X.x.x.o."}}}]});
+    let staged = call_tool(&mut h, "batch", &fixed).unwrap();
+    let check = &staged["beat_check"];
+    assert!(
+        check["resolved"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "flat_velocity"),
+        "{check}"
+    );
+    assert_eq!(check["warnings_after"], 0, "{check}");
+    assert_eq!(check["next"], "No beat_report warnings after this change.");
+    call_tool(
+        &mut h,
+        "discard_preview",
+        &json!({"preview_id":staged["preview_id"]}),
+    )
+    .unwrap();
+
+    // A mix-only change does not re-lint the beat.
+    let mix = json!({"dry_run":true,"actions":[{"tool":"set_track_mix","args":{"track":"Drums","volume":0.5}}]});
+    let staged = call_tool(&mut h, "batch", &mix).unwrap();
+    assert!(staged.get("beat_check").is_none(), "{staged:#}");
+}

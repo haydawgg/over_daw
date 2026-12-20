@@ -1,0 +1,21 @@
+[package]
+name = "daw-eval"
+description = "Beat evals for the OverDAW co-producer: a headless MCP server, a scorer and a runner."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "overdaw-beat-eval"
+path = "src/main.rs"
+
+[dependencies]
+daw-core.workspace = true
+daw-mcp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -22,6 +22,7 @@ For the optional native **Sound Field** stereo mixer and **Cue Desk** section la
 | `daw-plugins` | The built-in instruments and effects, listed in [plugins/README.md](plugins/README.md). |
 | `daw-transcribe` | Audio to MIDI: stem separation, transcription and import. See [docs/AUDIO_TO_MIDI.md](docs/AUDIO_TO_MIDI.md). |
 | `daw-mcp` | Live Co-Producer tools, musical notation, offline analysis and the local MCP bridge. |
+| `daw-eval` | `overdaw-beat-eval`: scores how well models make beats with the co-producer tools. See [docs/mcp/beat-evals.md](docs/mcp/beat-evals.md). |
 | `daw-save` | Saving projects off the UI thread, crash-recovery snapshots, project-relative media paths and Collect All. See [docs/saving-and-recovery.md](docs/saving-and-recovery.md). |
 | `daw-ui` | The egui desktop application. |
 | `overdaw-clap` | Packages the built-in plug-ins as `OverDAW.clap` for other hosts. |
@@ -90,7 +91,9 @@ Start with **Read-Only Lock** and call `get_overdaw_context`. It identifies the
 song, selected track and clip, configured plug-in slots, edit blockers and
 catalog scan status without starting a scan. The [Co-Producer guide](docs/mcp/co-producer-guide.md)
 is also bundled as the MCP resource `overdaw://guide/co-producer`; stdio can
-read the guide even when the desktop is closed.
+read the guide even when the desktop is closed. The [beat playbook](docs/mcp/beat-playbook.md)
+(`overdaw://guide/beats`) gives models groove, swing, velocity, fill, low-end and
+arrangement rules plus genre recipes in `upsert_drum_pattern` syntax.
 
 For the music near the selection, call `get_musical_context`. By default it
 reads one bar around the selected clip or playhead. It returns the selection,
@@ -108,6 +111,33 @@ paging. Four recent project baselines are retained in memory. Refresh without
 `pattern.hits` include velocity, chance, repeats, accent and nudge.
 `analyze_harmony` estimates a major or minor key and per-bar triads from
 unmuted non-pattern MIDI. It cannot identify chords in recorded audio.
+
+`beat_report` lints a draft the way a producer would on a first listen, without
+decoding audio: flat velocities, hats locked to the grid, parts or whole bars
+that never change, no fill before a phrase or section change, kicks under
+sustained bass with no sidechain, notes outside the estimated key or below C1,
+duplicated notes, and an arrangement where every part plays every bar. Each
+finding has a severity (`warn` or `info`), affected bars and a suggested fix
+with tool names. It defaults to the whole song; pass `start`/`bars` for a
+window or `track` for one part's findings. Every `batch` dry run that changes
+notes, clips, mutes or sidechains also returns `beat_check`, listing the
+warnings the proposal introduces and resolves.
+
+`search_samples` decodes the first 12 results (up to 24 with `describe_limit`,
+within about two seconds, cached by file and modification time) and adds an
+`audio` object: one-shot/loop/long, duration, attack and body length, a tone
+label with band percentages, a detected pitch with cents for tonal sounds, and
+any BPM or key written in the filename. `describe: false` returns names only.
+Drum pattern lanes each have a step grid: `upsert_drum_pattern` accepts
+`grid: {"closed_hat": "1/16t"}` (also `"1/32"`, `"1/8t"`, default `"1/16"`), so
+triplet hats and written-out rolls sit on their real grid. That lane's grid
+string has 24, 32 or 12 steps per bar; existing hits move to the nearest new
+step. In the step editor, choose a lane's **Grid** in the inspector. Projects
+that use these grids still play in older OverDAW versions, which keep the
+saved notes but cannot edit those patterns in the sequencer.
+
+`load_drum_rack_pad` with `tune_to: "F"` measures a pitched sample and sets
+`pitch_semitones` to the nearest shift onto F (`"F1"` is exact).
 
 Use `list_plugins` when choosing a device. Its first call starts a background
 scan of installed plug-ins. Filter by name, kind or format and retry while
@@ -127,7 +157,7 @@ or trimmed data requires `discard_clip_data: true` to erase that material.
 | `list_sections`, `edit_arrangement`, `duplicate_section` | Read marker IDs and add, rename, move, copy, duplicate or delete whole sections. Deletion removes music and closes the gap. |
 | `edit_clips`, `edit_audio_clips` | Move, duplicate, trim the start, resize, split or delete by track and clip ID. Audio also supports gain, fades and stretch. Stretch preserves the source duration and requires an unlooped clip without warp pins. |
 | `edit_automation` | Merge timeline points for volume, pan or a plug-in parameter. Parameter values are normalized from 0 to 1. Create third-party lanes in the desktop first. Passing `replace: true` replaces the lane's points. |
-| `edit_drum_hits` | Change individual zero-based steps in a synchronized pattern, retaining unspecified attributes. |
+| `edit_drum_hits` | Change individual zero-based steps in a synchronized pattern, retaining unspecified attributes. Steps count on each lane's own grid. |
 | `apply_groove` | Align target MIDI starts to the nearest source notes. Choose `source_track`, `source_clip`, optional `source_pitch`, `window_ticks` and `strength`. Repetitions share the edited source. |
 | `mix_snapshot` | Capture or recall mixer settings in project slot A or B. Capture overwrites that slot. Preview a recall to compare mixes. |
 
@@ -237,6 +267,14 @@ all eligible tracks count as skipped. Only measured stems appear in `tracks`.
 Check `stem_failures` for render or decode errors. A track silence warning
 requires an unmuted track with an unmuted playback clip overlapping the
 rendered region, excluding the tail.
+
+### Measure the co-producer
+
+`overdaw-beat-eval` gives a set of beat prompts to a model connected to a
+headless OverDAW. It then scores each result for craft (`beat_report`), the
+brief (tempo, key, length, parts and the genre's groove), the mix, and
+process. Run it before and after a change, then `compare` the two. See
+[docs/mcp/beat-evals.md](docs/mcp/beat-evals.md).
 
 ## Start a new song from an existing setup
 
