@@ -200,7 +200,11 @@ pub(crate) fn readout(ui: &mut eframe::egui::Ui, reading: Option<TunerReading>) 
                     .font(egui::FontId::new(20.0, theme::semibold())),
             ),
         );
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(150.0, 28.0), egui::Sense::hover());
+        // Leave room for the "+12¢  130.8 Hz" readout so the tuner never makes
+        // the inspector wider than the user set it.
+        let readout_w = 96.0;
+        let meter_w = (ui.available_width() - readout_w).clamp(60.0, 150.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(meter_w, 28.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
         let mid = rect.center().x;
         let half = rect.width() / 2.0 - 4.0;

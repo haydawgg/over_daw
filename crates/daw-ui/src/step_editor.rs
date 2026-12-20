@@ -7,6 +7,12 @@ use daw_core::steps::MAX_NUDGE;
 use daw_core::steps::{Hit, MAX_CHAIN, PITCHES, Pattern, StepGrid, TICKS};
 use egui::{Key, Rect, Sense, pos2, vec2};
 
+/// The hit colour for a drum lane, shared by this editor and Pattern Desk's
+/// rack so one pattern looks the same in both.
+pub(crate) fn lane_tint(lane: usize) -> egui::Color32 {
+    [role::ACCENT, role::AUTO_PARAM, role::PLAY, role::SOLO][lane % 4]
+}
+
 const BANKS: [(u8, &str); 4] = [(0, "A"), (1, "B"), (2, "C"), (3, "D")];
 const GRID_KEYS: &str = "Arrows move · Enter toggles · Shift+Enter fills every fourth step on this page\nShift+Left/Right jumps four steps · Shift+Up/Down adjusts velocity\nAlt+Left/Right moves the hit early or late (add Shift for one tick) · Tab leaves the grid";
 /// Alt+Left/Right moves a hit this many ticks; Alt+Shift moves it one.
@@ -1056,7 +1062,7 @@ impl StepEditor {
             if !ui.is_rect_visible(row) {
                 continue;
             }
-            let tint = [role::ACCENT, role::AUTO_PARAM, role::PLAY, role::SOLO][lane as usize % 4];
+            let tint = lane_tint(lane as usize);
             if self.lane == lane {
                 painter.rect_filled(
                     row,
@@ -1304,7 +1310,7 @@ impl StepEditor {
         edits.gesture |= self.press.is_some();
 
         let lane = self.lane as usize;
-        let tint = [role::ACCENT, role::AUTO_PARAM, role::PLAY, role::SOLO][lane % 4];
+        let tint = lane_tint(lane);
         let painter = ui.painter();
         let label = Rect::from_min_max(rect.min, pos2(rect.left() + gutter - 3., rect.bottom()));
         let names = painter.with_clip_rect(label.intersect(ui.clip_rect()));

@@ -273,7 +273,7 @@ impl CommandId {
             Delete => "Delete",
             Rename => "Rename Clip",
             Split => "Split at Playhead",
-            LoopSelection => "Loop",
+            SampleBrowser => "Sample Browser",
             DuplicateTrack => "Duplicate Track",
             _ => self.spec().label,
         }

@@ -287,7 +287,7 @@ fn starred_and_recent_plugins_lead_the_library() {
     let replace = w
         .nodes
         .iter()
-        .filter(|(text, role, _)| *role == Role::Button && text == "Replace on Lead Synth")
+        .filter(|(text, role, _)| *role == Role::Button && text == "Replace")
         .map(|n| n.2)
         .min_by(|a, b| a.top().total_cmp(&b.top()))
         .expect("Replace button");

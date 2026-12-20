@@ -531,30 +531,37 @@ impl DawApp {
                 preset: preset(index),
             });
         });
-        if !presets.is_empty() {
-            egui::ComboBox::from_id_salt("preset_choice")
-                .selected_text(index.checked_sub(1).map_or("Default", |i| presets[i].name))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut index, 0, "Default");
-                    for (i, p) in presets.iter().enumerate() {
-                        ui.selectable_value(&mut index, i + 1, p.name);
-                    }
-                });
-            ui.data_mut(|d| d.insert_temp(key, index));
-        }
-        let payload = PluginDragPayload {
-            plugin: plugin.clone(),
-            instrument: true,
-            preset: preset(index),
-        };
-        let params = payload.preset.map(|(_, params)| params);
+        // One row per instrument (preset, preview, replace, new track) so a
+        // short library still lists several instruments, not two.
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if !presets.is_empty() {
+                egui::ComboBox::from_id_salt("preset_choice")
+                    .width(84.0)
+                    .selected_text(index.checked_sub(1).map_or("Default", |i| presets[i].name))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut index, 0, "Default");
+                        for (i, p) in presets.iter().enumerate() {
+                            ui.selectable_value(&mut index, i + 1, p.name);
+                        }
+                    });
+                ui.data_mut(|d| d.insert_temp(key, index));
+            }
+            let payload = PluginDragPayload {
+                plugin: plugin.clone(),
+                instrument: true,
+                preset: preset(index),
+            };
+            let params = payload.preset.map(|(_, params)| params);
             if is_builtin
                 && matches!(
                     plugin.id.as_str(),
                     "org.overdaw.fm-keys" | daw_plugins::DRUMS_ID
                 )
-                && ui.small_button("Preview").clicked()
+                && ui
+                    .small_button("Preview")
+                    .on_hover_text("Hear this instrument and preset")
+                    .clicked()
             {
                 let audio = if plugin.id == daw_plugins::DRUMS_ID {
                     patch_preview::<daw_plugins::Drums>(36, params.unwrap_or_default())
@@ -566,11 +573,18 @@ impl DawApp {
             }
             if let Some(t) = self.active_track_id().and_then(|id| self.project.track(id))
                 && t.accepts_clips()
-                && ui.small_button(format!("Replace on {}", t.name)).clicked()
+                && ui
+                    .small_button("Replace")
+                    .on_hover_text(format!("Replace the instrument on {}", t.name))
+                    .clicked()
             {
                 action = Some(PluginRowAction::Load(payload.clone()));
             }
-            if ui.small_button("New track").clicked() {
+            if ui
+                .small_button("+ Track")
+                .on_hover_text("Add a new track playing this instrument")
+                .clicked()
+            {
                 action = Some(PluginRowAction::NewTrack(payload.clone()));
             }
         });

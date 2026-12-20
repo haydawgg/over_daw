@@ -175,13 +175,22 @@ impl DawApp {
                 .show_collapsible(ui, &mut open, |ui| {
                     self.draw_track_inspector(ui, ui_time, gesture_active, discrete_edited);
                 });
-            // Remember the width the user drags to (not the open/close animation).
+            // Remember the width the user drags to: not the open/close animation,
+            // and not a width that contents (a tuner, a long name) pushed out on
+            // their own. Only a press held on the panel's right edge counts.
             if open
                 && *self.inspector_open_mut(false)
                 && let Some(shown) = shown
             {
-                let width = shown.response.rect.width().round();
-                if (240.0..=420.0).contains(&width) {
+                let rect = shown.response.rect;
+                let width = rect.width().round();
+                let dragging_edge = ctx.input(|i| {
+                    i.pointer.primary_down()
+                        && i.pointer
+                            .press_origin()
+                            .is_some_and(|p| (p.x - rect.right()).abs() <= 8.0)
+                });
+                if dragging_edge && (240.0..=420.0).contains(&width) {
                     self.layout.inspector_width = width;
                 }
             }
@@ -432,6 +441,8 @@ impl DawApp {
                 });
                 let mut inspector_tab = self.layout.inspector_tab;
                 let mut show_in_devices = false;
+                let devices_showing = self.devices_strip_visible()
+                    || self.bottom_tab == crate::BottomTab::Devices;
                 let generation = self.doc.generation;
                 if let Some(track) = self.active_track_mut() {
                     let tid = track.id;
@@ -460,6 +471,12 @@ impl DawApp {
                                 theme::badge(ui, "RET", theme::role::MONITOR);
                             } else if track.is_group() {
                                 theme::badge(ui, "GRP", theme::role::ACCENT);
+                            } else if track.clips.is_empty()
+                                && (!track.audio_clips.is_empty()
+                                    || !matches!(track.input_source, daw_core::TrackInputSource::Midi))
+                            {
+                                // A recorded vocal or guitar take: say what it holds.
+                                theme::badge(ui, "AUDIO", theme::role::ACCENT);
                             } else {
                                 theme::badge(ui, "INST", theme::role::ACCENT);
                             }
@@ -1210,6 +1227,10 @@ impl DawApp {
                             }
 
                         });
+                    } else if devices_showing {
+                        // The Devices strip already shows this synth's full card;
+                        // a second set of the same sliders only competes for room.
+                        ui.weak("Its controls are in Devices, below the clip editor.");
                     } else {
                     ui.horizontal(|ui| {
                         theme::caption_fixed(ui, "Wave");

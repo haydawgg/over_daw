@@ -555,7 +555,7 @@ fn browse_for_setup_is_available_even_without_recent_projects() {
     window.app.doc.recent.clear();
     window.app.layout.show_start = true;
     window.settle();
-    let browse = window.find("Browse for setup…");
+    let browse = window.find("Use another project’s setup…");
     assert!(window.screen.contains_rect(browse));
 }
 

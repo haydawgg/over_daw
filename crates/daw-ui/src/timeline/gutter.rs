@@ -89,7 +89,15 @@ impl TimelineView {
                 self.renaming = Some((track_id, track_name.clone(), false));
             }
             row_resp.context_menu(|ui| {
-                if ui.add(Id::RenameTrack.button(ui.ctx())).clicked() {
+                // F2 renames the selected *clip* when one is selected, so name the
+                // gesture that always renames the track.
+                if ui
+                    .add(
+                        egui::Button::new(Id::RenameTrack.menu_label())
+                            .shortcut_text("Double-click"),
+                    )
+                    .clicked()
+                {
                     self.renaming = Some((track_id, track_name.clone(), false));
                     ui.close();
                 }
