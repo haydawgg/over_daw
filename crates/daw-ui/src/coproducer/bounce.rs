@@ -15,7 +15,7 @@ use crate::plugin_worker::McpBounce;
 pub(super) struct PendingBounce {
     started: Instant,
     generation: u64,
-    result: mpsc::Receiver<Arc<Value>>,
+    result: mpsc::Receiver<Result<Arc<Value>, String>>,
 }
 
 fn comparison(previous: &Value, current: &Value) -> Option<Value> {
@@ -53,19 +53,50 @@ impl DawApp {
             .map(|(_, report)| Arc::clone(report))
     }
 
+    /// What `get_last_bounce` reports. The HTTP request behind a long
+    /// bounce gives up after 75 seconds while the render carries on, so the
+    /// finished report has to stay readable here.
+    pub(super) fn coproducer_bounce_status(&mut self) -> Value {
+        self.poll_coproducer_bounce();
+        if let Some(pending) = &self.coproducer.bounce
+            && pending.generation == self.doc.generation
+        {
+            return json!({
+                "status": "running",
+                "elapsed_secs": pending.started.elapsed().as_secs(),
+            });
+        }
+        if let Some((generation, error)) = &self.coproducer.latest_bounce_error
+            && *generation == self.doc.generation
+        {
+            return json!({"status": "error", "error": error});
+        }
+        match self.latest_coproducer_bounce() {
+            Some(report) => json!({"status": "done", "report": report.as_ref()}),
+            None => json!({"status": "none"}),
+        }
+    }
+
     pub(super) fn poll_coproducer_bounce(&mut self) {
         let Some(pending) = &self.coproducer.bounce else {
             return;
         };
-        match pending.result.try_recv() {
-            Ok(report) if pending.generation == self.doc.generation => {
-                self.coproducer.latest_bounce = Some((pending.generation, report));
-            }
+        let generation = pending.generation;
+        let outcome = match pending.result.try_recv() {
+            Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return,
-            // A failed worker or an old document must never replace the baseline.
-            Ok(_) | Err(mpsc::TryRecvError::Disconnected) => {}
-        }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("Bounce worker stopped before reporting a result".to_owned())
+            }
+        };
         self.coproducer.bounce = None;
+        if generation == self.doc.generation {
+            match outcome {
+                Ok(report) => self.coproducer.latest_bounce = Some((generation, report)),
+                // Keep the last successful baseline for the next comparison.
+                Err(error) => self.coproducer.latest_bounce_error = Some((generation, error)),
+            }
+        }
     }
 
     pub(super) fn spawn_coproducer_bounce(
@@ -80,10 +111,20 @@ impl DawApp {
         // A previous worker may have replied since the start of this frame.
         self.poll_coproducer_bounce();
         if let Some(pending) = &self.coproducer.bounce {
+            if pending.generation != self.doc.generation {
+                return reject(
+                    env,
+                    "A bounce from the previous project is still finishing; try again shortly"
+                        .into(),
+                );
+            }
             let elapsed = pending.started.elapsed().as_secs();
             return reject(
                 env,
-                format!("A Co-Producer bounce is already running ({elapsed}s elapsed)"),
+                format!(
+                    "A Co-Producer bounce is already running ({elapsed}s elapsed); \
+                     call get_last_bounce for its report when it finishes"
+                ),
             );
         }
         let args = match env.request.params.get("arguments") {
@@ -117,15 +158,16 @@ impl DawApp {
                         .as_ref()
                         .and_then(|before| comparison(before, &report));
                     report["comparison"] = diff.unwrap_or(Value::Null);
-                    let _ = tx.send(Arc::new(report.clone()));
                     report
                 });
-                drop(tx);
+                // Publish either outcome to the UI even when the HTTP caller timed out.
+                let _ = tx.send(result.clone().map(Arc::new));
                 // Reply directly to the original caller even if the UI changed songs.
                 let _ = reply_tx.send(Some(tool_call_response(id, result)));
                 wake_ctx.request_repaint();
             }) {
             Ok(_) => {
+                self.coproducer.latest_bounce_error = None;
                 self.coproducer.bounce = Some(PendingBounce {
                     started: Instant::now(),
                     generation,
@@ -347,5 +389,105 @@ mod tests {
         assert_eq!(compared["comparison"]["before"], new["mix"]);
         assert_eq!(compared["comparison"]["delta"]["peak_dbfs"], -2.0);
         assert_eq!(*app.latest_coproducer_bounce().unwrap(), compared);
+    }
+
+    #[test]
+    fn get_last_bounce_reports_a_render_that_outlived_its_request() {
+        let ctx = egui::Context::default();
+        let mut app = DawApp::new();
+        app.coproducer.enabled = true;
+        app.ensure_coproducer_at(&ctx, || None);
+        let status = |app: &mut DawApp| {
+            let client = submit(app, "get_last_bounce", json!({}));
+            let result = finish(app, &ctx, client);
+            assert_eq!(result["isError"], false, "{result}");
+            serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        assert_eq!(status(&mut app)["status"], "none");
+
+        let start = |app: &mut DawApp| {
+            let client = submit(app, "bounce_and_analyze", json!({}));
+            let mut env = app
+                .coproducer
+                .rpc_rx
+                .as_ref()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            assert!(env.try_start());
+            // Exercise an actual abandoned reply channel, not just a detached
+            // JoinHandle (which leaves the original HTTP worker listening).
+            let (reply, abandoned) = mpsc::channel();
+            env.reply_tx = reply;
+            let (release, wait) = mpsc::channel();
+            app.spawn_coproducer_bounce(&ctx, env, move |_| wait.recv().unwrap());
+            drop(abandoned);
+            let (code, bytes) = client.join().unwrap();
+            assert_eq!(code, 200);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap()["error"]["code"],
+                -32003
+            );
+            release
+        };
+        let completed = |app: &mut DawApp| {
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let state = status(app);
+                if state["status"] != "running" {
+                    break state;
+                }
+                assert!(Instant::now() < deadline, "worker did not finish");
+            }
+        };
+
+        let release = start(&mut app);
+        assert_eq!(status(&mut app)["status"], "running");
+        release.send(Ok(report(-4.0))).unwrap();
+        let done = completed(&mut app);
+        assert_eq!(done["status"], "done");
+        assert_eq!(done["report"]["mix"], report(-4.0)["mix"]);
+
+        let release = start(&mut app);
+        assert_eq!(status(&mut app)["status"], "running");
+        release.send(Err("boom".to_owned())).unwrap();
+        assert_eq!(
+            completed(&mut app),
+            json!({"status":"error","error":"boom"})
+        );
+
+        let release = start(&mut app);
+        assert_eq!(status(&mut app)["status"], "running");
+        release.send(Ok(report(-2.0))).unwrap();
+        let recovered = completed(&mut app);
+        assert_eq!(recovered["status"], "done");
+        assert_eq!(
+            recovered["report"]["comparison"]["before"],
+            done["report"]["mix"]
+        );
+    }
+
+    #[test]
+    fn lost_worker_reports_an_error_only_to_the_document_that_started_it() {
+        let mut app = DawApp::new();
+        let start = |app: &mut DawApp| {
+            let (tx, result) = mpsc::channel();
+            app.coproducer.bounce = Some(PendingBounce {
+                started: Instant::now(),
+                generation: app.doc.generation,
+                result,
+            });
+            tx
+        };
+        let tx = start(&mut app);
+        drop(tx);
+        let status = app.coproducer_bounce_status();
+        assert_eq!(status["status"], "error");
+        assert!(status["error"].as_str().is_some_and(|s| !s.is_empty()));
+        let tx = start(&mut app);
+        app.request_project_action(ProjectAction::New, 1.0);
+        assert_eq!(app.coproducer_bounce_status(), json!({"status":"none"}));
+        drop(tx);
+        assert_eq!(app.coproducer_bounce_status(), json!({"status":"none"}));
     }
 }

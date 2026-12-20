@@ -14,6 +14,7 @@ pub mod plugins;
 pub mod protocol;
 pub mod tools;
 pub mod transport;
+pub mod validate;
 
 use std::path::{Path, PathBuf};
 

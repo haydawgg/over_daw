@@ -154,7 +154,7 @@ fn bounce_rejects_unsupported_rates_and_reports_a_capped_tail() {
         &json!({"range":"loop","sample_rate":12345}),
     )
     .unwrap_err();
-    assert!(err.contains("unsupported sample_rate 12345"), "{err}");
+    assert!(err.contains("sample_rate"), "{err}");
     let err = call_tool(&mut h, "bounce_and_analyze", &json!({"tail_secs":-1})).unwrap_err();
     assert!(err.contains("tail_secs"), "{err}");
 
