@@ -154,3 +154,34 @@ fn batch_rollback_then_preview_commit_and_undo_through_loopback() {
     assert_eq!(ok["isError"], false);
     assert_eq!(app.project.to_json_pretty().unwrap(), after);
 }
+
+#[test]
+fn transport_loop_only_sends_a_command_for_a_committed_edit() {
+    let (mut app, ctx) = session();
+    let _engine = crate::edit::tests::attach_engine(&mut app);
+    let (tx, mut commands) = rtrb::RingBuffer::new(32);
+    app.audio.engine.as_mut().unwrap().cmd_tx = crate::engine_commands::EngineCommands::new(tx);
+    let enabled = !app.project.transport.loop_region.enabled;
+    let toggle = |app: &mut DawApp| {
+        let result = rpc(app, &ctx, "transport", json!({"loop_enabled":enabled}));
+        assert_eq!(result["isError"], false, "{result}");
+    };
+
+    toggle(&mut app);
+    assert_eq!(app.edits.undo_len(), 1);
+    assert_eq!(app.edits.next_undo_label(), Some("Co-Producer: transport"));
+    assert_eq!(app.project.transport.loop_region.enabled, enabled);
+    assert!(
+        matches!(commands.pop(), Ok(daw_core::Command::SetLoopEnabled(value)) if value == enabled)
+    );
+    assert!(commands.is_empty());
+
+    // An unchanged edit makes commit_labeled_edit return false. It must
+    // neither add an undo step nor write a redundant command to the engine.
+    toggle(&mut app);
+    assert_eq!(app.edits.undo_len(), 1);
+    assert!(
+        commands.is_empty(),
+        "no loop command for an uncommitted edit"
+    );
+}

@@ -683,7 +683,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "get_last_bounce",
-            "description": "Read the most recent bounce_and_analyze or analyze_mix of this song in the desktop: status \"running\" with elapsed seconds, \"done\" with the full report (wav_path, levels, diagnostics), or \"none\". Use it when a long bounce outlived its request and no report came back.",
+            "description": "Read the most recent bounce_and_analyze or analyze_mix of this song in the desktop: status \"running\" with elapsed seconds, \"done\" with the full report (wav_path, levels, diagnostics), \"error\" with the failure reason, or \"none\". Use it when a long bounce outlived its request and no report came back.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
             "annotations": {"readOnlyHint": true},
         }),

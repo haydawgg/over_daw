@@ -59,8 +59,9 @@ example](production-parity.md), including what still needs a person in the DAW.
 Only use `allow_missing_media: true` for a knowingly incomplete preview. Read
 `partial`, `omissions`, and `stem_coverage` before treating a measurement as a
 mix verdict. Existing files are never overwritten. A long bounce keeps rendering
-if its request times out: call `get_last_bounce` for its status and report
-instead of starting another one. Sample searches also
+if its request times out: call `get_last_bounce` instead of starting another
+one. It returns `running` while rendering, `done` with the report, `error` with
+the failure reason, or `none` if this song has no bounce. Sample searches also
 distinguish complete results from partial folder scans via `complete`,
 `visited_entries`, `truncated` and `unreadable`.
 

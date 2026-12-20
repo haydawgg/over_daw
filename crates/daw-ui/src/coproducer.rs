@@ -54,6 +54,7 @@ pub(crate) struct CoProducerState {
     search: Option<search::PendingSearch>,
     bounce: Option<PendingBounce>,
     latest_bounce: Option<(u64, Arc<Value>)>,
+    latest_bounce_error: Option<(u64, String)>,
     rpc_rx: Option<mpsc::Receiver<LiveRpcEnvelope>>,
 }
 
@@ -76,6 +77,7 @@ impl CoProducerState {
             search: None,
             bounce: None,
             latest_bounce: None,
+            latest_bounce_error: None,
             rpc_rx: None,
         }
     }
@@ -836,11 +838,14 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
                 self.app.snapshot_clap_states_into_project();
                 let before = self.app.project.clone();
                 self.app.project.transport.loop_region.enabled = enabled;
-                self.app
-                    .send_command(daw_core::Command::SetLoopEnabled(enabled));
                 let label = format!("{}transport", daw_mcp::tools::EDIT_LABEL_PREFIX);
-                self.app
-                    .commit_labeled_edit(&before, edit::Sync::NONE, Some(&label));
+                if self
+                    .app
+                    .commit_labeled_edit(&before, edit::Sync::NONE, Some(&label))
+                {
+                    self.app
+                        .send_command(daw_core::Command::SetLoopEnabled(enabled));
+                }
             }
             TransportCommand::SetMetronome { enabled, gain } => {
                 if let Some(en) = enabled {

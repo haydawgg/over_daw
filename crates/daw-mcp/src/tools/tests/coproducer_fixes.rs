@@ -184,6 +184,22 @@ fn batch_actions_are_checked_against_their_own_schema() {
         "{err}"
     );
     assert_eq!(h.project, before);
+    // A reference under a misspelling must not disappear even when the
+    // real, required argument is also present. No action should be applied.
+    let err = call_tool(&mut h, "batch", &json!({"actions":[
+        {"tool":"create_track","args":{"name":"Pad"}},
+        {"tool":"write_midi_notes","args":{"track":t,"trck":{"from_action":"1/track_id"},"notes":[{"pitch":60,"start":0}]}}
+    ]})).unwrap_err();
+    let err: Value = serde_json::from_str(&err).unwrap();
+    assert_eq!(err["action"], 2);
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown argument `trck`"),
+        "{err}"
+    );
+    assert_eq!(h.project, before);
     // References to earlier results still pass the check.
     call(
         &mut h,
@@ -194,5 +210,4 @@ fn batch_actions_are_checked_against_their_own_schema() {
         ]}),
     );
     assert!(h.project.tracks.iter().any(|tr| tr.name == "Pad"));
-    let _ = t;
 }

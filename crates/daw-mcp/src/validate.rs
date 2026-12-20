@@ -60,18 +60,8 @@ fn validate(name: &str, args: &Map<String, Value>, allow_refs: bool) -> Result<(
     let Some(schema) = schemas().get(name) else {
         return Ok(());
     };
-    if allow_refs && args.values().any(is_reference) {
-        let mut resolved = args.clone();
-        let mut schema = schema.clone();
-        for (key, _) in args.iter().filter(|(_, v)| is_reference(v)) {
-            resolved.remove(key);
-            if let Some(Value::Array(required)) = schema.get_mut("required") {
-                required.retain(|r| r != key);
-            }
-        }
-        return check_object(&schema, &resolved, "").map_err(|err| format!("{name}: {err}"));
-    }
-    check_object(schema, args, "").map_err(|err| format!("{name}: {err}"))
+    check(schema, &Value::Object(args.clone()), "", allow_refs)
+        .map_err(|err| format!("{name}: {err}"))
 }
 
 fn is_reference(value: &Value) -> bool {
@@ -131,10 +121,10 @@ fn enum_matches(allowed: &Value, value: &Value) -> bool {
     }
 }
 
-fn check(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
-    let Some(schema) = schema.as_object() else {
+fn check(schema: &Value, value: &Value, path: &str, allow_refs: bool) -> Result<(), String> {
+    if !schema.is_object() {
         return Ok(());
-    };
+    }
     match schema.get("type") {
         Some(Value::String(kind)) if !type_matches(kind, value) => {
             return Err(format!(
@@ -195,12 +185,17 @@ fn check(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
         }
         if let Some(item_schema) = schema.get("items") {
             for (idx, item) in items.iter().enumerate() {
-                check(item_schema, item, &format!("{}[{idx}]", path_or(path)))?;
+                check(
+                    item_schema,
+                    item,
+                    &format!("{}[{idx}]", path_or(path)),
+                    false,
+                )?;
             }
         }
     }
     if let Some(obj) = value.as_object() {
-        check_object(&Value::Object(schema.clone()), obj, path)?;
+        check_object(schema, obj, path, allow_refs)?;
     }
     for keyword in ["oneOf", "anyOf"] {
         let Some(Value::Array(branches)) = schema.get(keyword) else {
@@ -209,7 +204,7 @@ fn check(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
         let mut first_error = None;
         let matched = branches
             .iter()
-            .any(|branch| match check(branch, value, path) {
+            .any(|branch| match check(branch, value, path, allow_refs) {
                 Ok(()) => true,
                 Err(err) => {
                     first_error.get_or_insert(err);
@@ -230,27 +225,30 @@ fn path_or(path: &str) -> &str {
     if path.is_empty() { "arguments" } else { path }
 }
 
-fn check_object(schema: &Value, obj: &Map<String, Value>, path: &str) -> Result<(), String> {
-    if let Some(Value::Array(required)) = schema.get("required") {
-        for key in required.iter().filter_map(Value::as_str) {
-            if !obj.contains_key(key) {
-                return Err(format!("{} is required", at(&join(path, key))));
-            }
-        }
-    }
-    let Some(Value::Object(properties)) = schema.get("properties") else {
-        return Ok(());
-    };
+fn check_object(
+    schema: &Value,
+    obj: &Map<String, Value>,
+    path: &str,
+    allow_refs: bool,
+) -> Result<(), String> {
+    let properties = schema.get("properties").and_then(Value::as_object);
     let closed = match schema.get("additionalProperties") {
         Some(Value::Bool(open)) => !open,
         Some(_) => false,
-        None => !properties.is_empty() || path.is_empty(),
+        None => properties.is_some_and(|p| !p.is_empty() || path.is_empty()),
     };
     for (key, value) in obj {
-        match properties.get(key) {
-            Some(prop) => check(prop, value, &join(path, key))?,
+        match properties.and_then(|p| p.get(key)) {
+            // Only the value is deferred. Its key must exist in a closed
+            // schema and remains visible to required/anyOf/oneOf checks.
+            Some(_) if allow_refs && is_reference(value) => {}
+            Some(prop) => check(prop, value, &join(path, key), false)?,
             None if closed => {
-                let mut known: Vec<&str> = properties.keys().map(String::as_str).collect();
+                let mut known: Vec<&str> = properties
+                    .into_iter()
+                    .flat_map(|p| p.keys())
+                    .map(String::as_str)
+                    .collect();
                 known.sort_unstable();
                 return Err(if known.is_empty() {
                     format!("{} takes no arguments, got `{key}`", at(path))
@@ -263,6 +261,13 @@ fn check_object(schema: &Value, obj: &Map<String, Value>, path: &str) -> Result<
                 });
             }
             None => {}
+        }
+    }
+    if let Some(Value::Array(required)) = schema.get("required") {
+        for key in required.iter().filter_map(Value::as_str) {
+            if !obj.contains_key(key) {
+                return Err(format!("{} is required", at(&join(path, key))));
+            }
         }
     }
     Ok(())
@@ -319,6 +324,28 @@ mod tests {
         assert!(err.contains("at most 1.5"), "{err}");
         let err = validate_tool_args("get_overdaw_context", &args(json!({"x": 1}))).unwrap_err();
         assert!(err.contains("takes no arguments"), "{err}");
+    }
+
+    #[test]
+    fn batch_references_must_name_an_accepted_argument() {
+        let reference = json!({"from_action":"1/track_id"});
+        let err = validate_batch_action_args("write_midi_notes", &args(json!({"trck":reference})))
+            .unwrap_err();
+        assert!(err.contains("unknown argument `trck`"), "{err}");
+        validate_batch_action_args("write_midi_notes", &args(json!({"track":reference}))).unwrap();
+        // Even a tool with an empty property table is closed at the root.
+        assert!(
+            validate_batch_action_args("get_session_overview", &args(json!({"x":reference})))
+                .is_err()
+        );
+        // A legitimate deferred field does not close an unrelated free-form map.
+        validate_batch_action_args(
+            "create_track",
+            &args(json!({
+                "output_bus":reference, "params":{"Cutoff":0.4}
+            })),
+        )
+        .unwrap();
     }
 
     #[test]
