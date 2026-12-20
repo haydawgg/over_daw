@@ -346,9 +346,29 @@ fn craft_checks_reward_arrangement_development_and_melody() {
             .unwrap()
             .contains("2 pitches")
     );
-    // The produced beat brings its bass in at bar 5: two sections, half points.
+    // The produced beat: intro, bass in at bar 5, keys out for bars 13–16.
     let beat = score(&produced_beat().project, &brief, &Evidence::default());
-    assert_eq!(check(&beat, "sections")["earned"], 4.0);
+    assert_eq!(check(&beat, "sections")["earned"], 8.0);
+
+    // Keys back in for the last 4 bars leaves two sections: half the section
+    // points, and the matching beat_report warning is not charged again.
+    let mut two = produced_beat();
+    call_tool(
+        &mut two,
+        "write_midi_notes",
+        &json!({"track":"Keys","clip_start":"13.1.1","clip_length":"4 bars",
+            "notes":(1..5).map(|b| json!({"pitches":["C4","D#4","G4"],"start":format!("{b}.1.1"),"duration":"1/2","velocity":80})).collect::<Vec<_>>()}),
+    )
+    .unwrap();
+    let card = score(&two.project, &brief, &Evidence::default());
+    assert_eq!(check(&card, "sections")["earned"], 4.0, "{card:#}");
+    assert!(
+        card["warnings"]
+            .to_string()
+            .contains("two_section_arrangement"),
+        "{card:#}"
+    );
+    assert_eq!(check(&card, "beat_report")["earned"], 16.0, "{card:#}");
 }
 
 #[test]

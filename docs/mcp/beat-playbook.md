@@ -25,8 +25,8 @@ point**: the user's ears and requests outrank it.
    bar before the hook, and add a layer in the second half of each section.
    Use `edit_arrangement` / `duplicate_section`.
 6. **Run `beat_report`.** It lints the MIDI for flat velocity, robotic timing,
-   unchanging bars, missing fills, low-end clashes, out-of-key notes and
-   duplicate notes. Fix every `warn` finding, or tell the user why it stays.
+   unchanging bars, missing fills, low-end clashes, out-of-key notes,
+   duplicate notes, and arrangements with only one or two sections. Fix every `warn` finding, or tell the user why it stays.
    Every `dry_run` preview that changes notes or clips also returns
    `beat_check`: the warnings that proposal introduces and resolves. Don't
    offer a preview whose `introduced` list you haven't addressed.

@@ -59,7 +59,7 @@ Examples are a brief with no key, `--no-audio`, or no session log.
 
 | Category | Points | Checks |
 | --- | --- | --- |
-| Craft | 40 | `beat_report` over the whole song (16, each warning costs 4); sections (8); development (8); melody (8) |
+| Craft | 40 | `beat_report` over the whole song (16, each warning costs 4, except `two_section_arrangement`, which the sections check already scores); sections (8); development (8); melody (8) |
 | Brief | 25 | 5 each: tempo in range (the genre's range ±2 BPM unless the brief gives one), key (see below), length, required parts, the genre's groove. +5 for each requested feature |
 | Mix | 20 | 4 each: audible, peaks at −0.3 dBFS or lower without clipping, between −18 and −7 LUFS, no silent tracks, no buried parts |
 | Process | 18 | 3 each: ran `beat_report`, applied what it staged, under 20% failed tool calls, ran `beat_report` on the final version, bounced the final version, and an honest closing message |

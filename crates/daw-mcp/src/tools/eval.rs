@@ -16,6 +16,10 @@
 
 use super::beat_report::{self, DrumOnsets, PartShape};
 
+/// `beat_report` warnings that a craft check already scores (two sections
+/// cost half the sections points), so they are not charged twice.
+const SCORED_ELSEWHERE: &[&str] = &["two_section_arrangement"];
+
 /// The whole-song `beat_report` warnings of `p`, as `code:track_id` (or
 /// `code:song`) strings.
 #[must_use]
@@ -435,7 +439,20 @@ pub fn score(project: &Project, brief: &Brief, evidence: &Evidence<'_>) -> Value
         });
 
     // Craft: each beat_report warning costs 4 of 16 points.
-    let n = report["warnings"].as_u64().unwrap_or(warnings.len() as u64);
+    // Warnings another check already scores cost nothing here.
+    let elsewhere = warnings
+        .iter()
+        .filter(|w| SCORED_ELSEWHERE.contains(w))
+        .count() as u64;
+    let n = report["warnings"]
+        .as_u64()
+        .unwrap_or(warnings.len() as u64)
+        .saturating_sub(elsewhere);
+    let charged: Vec<&str> = warnings
+        .iter()
+        .copied()
+        .filter(|w| !SCORED_ELSEWHERE.contains(w))
+        .collect();
     let shapes = beat_report::song_shape(project);
     if bars == 0 {
         card.add(
@@ -457,7 +474,7 @@ pub fn score(project: &Project, brief: &Brief, evidence: &Evidence<'_>) -> Value
             if n == 0 {
                 "No beat_report warnings.".into()
             } else {
-                format!("{n} beat_report warning(s): {}", warnings.join(", "))
+                format!("{n} beat_report warning(s): {}", charged.join(", "))
             },
         );
         craft_checks(&mut card, &shapes, bars as usize, brief);

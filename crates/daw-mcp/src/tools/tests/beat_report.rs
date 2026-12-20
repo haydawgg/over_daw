@@ -220,7 +220,8 @@ pub(super) fn produced_beat() -> TestHost {
         "create_track",
         json!({"name":"Keys","plugin":"fm-keys","preset":"Classic EP"}),
     );
-    let keys = notes(1..17, |b| {
+    // Keys sit out bars 13–16: a third section with drums and bass alone.
+    let keys = notes(1..13, |b| {
         let (chord, vel) = if b % 2 == 1 {
             (["C4", "D#4", "G4"], 84)
         } else {
@@ -231,7 +232,7 @@ pub(super) fn produced_beat() -> TestHost {
     run(
         &mut h,
         "write_midi_notes",
-        json!({"track":"Keys","clip_length":"16 bars","notes":keys}),
+        json!({"track":"Keys","clip_length":"12 bars","notes":keys}),
     );
     h
 }
@@ -248,6 +249,41 @@ fn produced_beat_has_no_warnings() {
             .starts_with("No warnings")
     );
     assert_eq!(report["skipped"], json!([]));
+}
+
+#[test]
+fn two_section_arrangements_warn() {
+    // Keys back in for bars 13–16: only "Drums, Keys" and "Drums, Bass, Keys".
+    let mut h = produced_beat();
+    let keys = notes(1..5, |b| {
+        vec![
+            json!({"pitches":["C4","D#4","G4"],"start":format!("{b}.1.1"),"duration":"1/2","velocity":80}),
+        ]
+    });
+    run(
+        &mut h,
+        "write_midi_notes",
+        json!({"track":"Keys","clip_start":"13.1.1","clip_length":"4 bars","notes":keys}),
+    );
+    let report = run(&mut h, "beat_report", json!({}));
+    let f = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["code"] == "two_section_arrangement")
+        .unwrap_or_else(|| panic!("{report:#}"));
+    assert_eq!(f["severity"], "warn");
+    assert!(
+        f["message"]
+            .as_str()
+            .unwrap()
+            .contains("bars 1–4: Drums, Keys; bars 5–16: Drums, Bass, Keys"),
+        "{f:#}"
+    );
+    // A flat loop gets flat_arrangement, not this.
+    let mut lp = robotic_loop();
+    let report = run(&mut lp, "beat_report", json!({}));
+    assert!(!codes(&report, "warn").contains("two_section_arrangement"));
 }
 
 #[test]

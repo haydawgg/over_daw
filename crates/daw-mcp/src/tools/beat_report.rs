@@ -1,7 +1,7 @@
 //! Musical lints over project MIDI, drum patterns and clip layout: the things
 //! a producer flags on a first listen, computed without decoding audio.
 use super::*;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 const STEP: u64 = daw_core::steps::TICKS;
@@ -800,6 +800,52 @@ fn lint_arrangement(r: &mut Report, grid: &Grid, parts: &[Part], mix: &[u64]) {
             format!("The same {} parts play in every bar: no intro, breakdown or build.", filled.iter().next().map_or(0, |s| s.len())),
             "Start with fewer parts, drop the drums or bass for a breakdown, and bring a layer in for the hook; edit_clips or edit_arrangement can split and remove parts per section.",
             Value::Null,
+        );
+    }
+    // Sections: distinct sets of playing parts that last 2+ bars in all.
+    let mut bars_per_set: HashMap<&Vec<u64>, usize> = HashMap::new();
+    for s in sets.iter().filter(|s| !s.is_empty()) {
+        *bars_per_set.entry(s).or_default() += 1;
+    }
+    let sections = bars_per_set.values().filter(|&&n| n >= 2).count();
+    if count >= 8 && sections == 2 {
+        let name = |id: &u64| {
+            parts
+                .iter()
+                .find(|p| p.track.id == *id)
+                .map_or("?", |p| p.track.name.as_str())
+        };
+        let mut runs: Vec<(usize, usize, &Vec<u64>)> = Vec::new();
+        for (i, s) in sets.iter().enumerate() {
+            match runs.last_mut() {
+                Some((_, end, last)) if *last == s => *end = i,
+                _ => runs.push((i, i, s)),
+            }
+        }
+        let layout = runs
+            .iter()
+            .map(|&(a, b, s)| {
+                let names = if s.is_empty() {
+                    "silence".to_owned()
+                } else {
+                    s.iter().map(name).collect::<Vec<_>>().join(", ")
+                };
+                if a == b {
+                    format!("bar {}: {names}", grid.number(a))
+                } else {
+                    format!("bars {}–{}: {names}", grid.number(a), grid.number(b))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        r.add(
+            "warn",
+            "two_section_arrangement",
+            None,
+            &[],
+            format!("Only two sections ({layout}). An intro and then every part to the end still sounds like a loop."),
+            "Add a third section with a different set of parts, e.g. a breakdown with the drums out, a verse without the melody, or an outro stripped to one or two parts. Shorten clips with edit_clips (split, then delete) so each part plays only its sections.",
+            json!({"sections":2}),
         );
     }
     let first = mix.iter().position(|&m| m != 0);
