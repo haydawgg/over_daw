@@ -12,6 +12,7 @@ use std::sync::mpsc;
 
 mod audition;
 mod bounce;
+mod presence;
 mod samples;
 mod search;
 
@@ -51,6 +52,8 @@ pub(crate) struct CoProducerState {
     preview: Option<daw_mcp::tools::BatchPreview>,
     server: Option<LiveHttpServer>,
     generation: u64,
+    // Fixed display-safe request category and UI time, never arguments or credentials.
+    recent_request: Option<(&'static str, f64)>,
     samples: Option<PendingSamples>,
     search: Option<search::PendingSearch>,
     bounce: Option<PendingBounce>,
@@ -75,6 +78,7 @@ impl CoProducerState {
             preview: None,
             server: None,
             generation: 0,
+            recent_request: None,
             samples: None,
             search: None,
             bounce: None,
@@ -178,6 +182,7 @@ impl DawApp {
     pub(crate) fn stop_coproducer_server(&mut self) {
         self.cancel_audition();
         self.coproducer.highlight = None;
+        self.coproducer.recent_request = None;
         self.coproducer.memory = Default::default();
         self.coproducer.render_cache = Default::default();
         self.coproducer.preview = None;
@@ -232,6 +237,11 @@ impl DawApp {
             return;
         };
         ctx.request_repaint();
+        if env.is_pending()
+            && let Some(label) = presence::request_label(&env.request)
+        {
+            self.coproducer.recent_request = Some((label, ui_time));
+        }
         let tool = (env.request.method == "tools/call")
             .then(|| env.request.params["name"].as_str())
             .flatten();
@@ -329,7 +339,7 @@ impl DawApp {
                     } else if self.coproducer.read_only {
                         ("Read-Only", theme::role::SOLO)
                     } else {
-                        ("Live", theme::role::ONLINE)
+                        ("Available", theme::role::ONLINE)
                     };
                     ui.colored_label(status.1, format!("● {}", status.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

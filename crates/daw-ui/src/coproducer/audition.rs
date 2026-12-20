@@ -250,6 +250,19 @@ fn musical_range(project: &Project, [start, end]: [u64; 2]) -> Value {
 }
 
 impl Audition {
+    /// Real pending render work, not time elapsed since the last client request.
+    pub(super) fn background_task(&self) -> Option<&'static str> {
+        if self.refine.pending.is_some() {
+            Some("Verifying a revision")
+        } else if self.result.is_none() {
+            Some("Rendering an audio comparison")
+        } else if self.parts.as_ref().is_some_and(parts::Parts::is_rendering) {
+            Some("Rendering isolated parts")
+        } else {
+            None
+        }
+    }
+
     fn index(&self, id: &str) -> Option<usize> {
         self.ids.iter().position(|v| v == id).map(|i| i + 1)
     }

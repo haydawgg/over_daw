@@ -5,6 +5,16 @@ arranging songs, hosting instruments and effects, and bouncing a mix. Co-Produce
 operates on the song in a particular desktop window. This guide is built into
 the app; the song and its devices are **live data**, not part of this guide.
 
+With **Allow AI clients** on, a narrow **Co-Producer** strip appears beneath the
+transport in that window. **Recent request** names the kind of tool or project
+read received in the last four seconds, not a guarantee an edit succeeded.
+**Working** means OverDAW actually has a job in progress, such as rendering or
+searching. **Preview staged** means a proposal is still available for review;
+**Idle** means no recent request or outstanding work. **Details** opens the
+Co-Producer panel. The strip never locks the controls. The endpoint is
+stateless: merely enabling it doesn't mean a client is connected, and OverDAW
+can't see what an agent is doing outside the app.
+
 1. **Orient without changing anything.** Call `get_overdaw_context` with `{}`.
    Check the project, track/clip selection and edit lock. If the desktop is
    disconnected, enable **View → Co-Producer MCP → Enable Server** in the intended

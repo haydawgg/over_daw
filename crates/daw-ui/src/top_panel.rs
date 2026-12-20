@@ -498,15 +498,7 @@ impl DawApp {
                             .add(
                                 Button::new(if full_ai { "Co-Producer" } else { "AI" })
                                     .pill()
-                                    .leading_dot(if !self.coproducer.enabled {
-                                        theme::palette::TEXT_FAINT
-                                    } else if self.coproducer.read_only {
-                                        role::SOLO
-                                    } else if self.coproducer.is_running() {
-                                        role::ONLINE
-                                    } else {
-                                        role::DANGER
-                                    })
+                                    .leading_dot(self.coproducer.activity_color(ui_time, self.doc.generation))
                                     .toggled(self.coproducer.panel_open, role::ACCENT, OnStyle::Tint)
                                     .tooltip("Co-Producer: let an AI client work in this project, and see what it did"),
                             )

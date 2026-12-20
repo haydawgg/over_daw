@@ -14,7 +14,7 @@ use crate::plugin_worker::McpBounce;
 
 pub(super) struct PendingBounce {
     started: Instant,
-    generation: u64,
+    pub(super) generation: u64,
     result: mpsc::Receiver<Result<Arc<Value>, String>>,
 }
 
