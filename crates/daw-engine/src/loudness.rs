@@ -276,6 +276,17 @@ impl LoudnessMeter {
         Self::window_lufs(self.sum_short_term, self.frames, self.short_term_len)
     }
 
+    /// Momentary (400 ms) and short-term (3 s) readings for completed windows.
+    /// Unlike the responsive live-meter getters, these cannot turn a startup
+    /// transient into a reported maximum for a window that did not yet exist.
+    #[must_use]
+    pub fn complete_window_lufs(&self) -> (Option<f32>, Option<f32>) {
+        (
+            (self.frames >= self.momentary_len as u64).then(|| self.momentary_lufs()),
+            (self.frames >= self.short_term_len as u64).then(|| self.short_term_lufs()),
+        )
+    }
+
     /// Gated integrated loudness in LUFS (−∞ until a block passes the gate).
     #[must_use]
     pub fn integrated_lufs(&self) -> f32 {

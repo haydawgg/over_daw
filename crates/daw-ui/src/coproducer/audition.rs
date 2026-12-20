@@ -228,9 +228,7 @@ fn render_comparison(
             }
         })
         .collect();
-    if let Some(briefs) = briefs {
-        critique::review(&mut versions, &phrases, &briefs, &projects, range);
-    }
+    critique::review(&mut versions, &phrases, briefs.as_deref(), &projects, range);
     Ok(Comparison {
         render_stats: run.stats(start),
         versions,
@@ -1110,6 +1108,9 @@ mod tests {
             },
         )
         .unwrap();
+        // A level-only edit has no in-range MIDI note changes.
+        assert!(audio.versions[1].review.changes.is_empty());
+        assert!(!audio.protected);
         let files = files.into_inner().unwrap();
         assert_eq!(files.len(), 2);
         assert!(files.iter().all(|path| !path.exists()));
@@ -1215,6 +1216,66 @@ mod tests {
             assert_eq!(result["musical_range"]["last_bar"], expected + 2);
             app.cancel_audition();
         }
+    }
+
+    #[test]
+    fn single_audition_reports_the_note_move_in_the_selected_bar_without_protecting_it() {
+        let mut app = DawApp::new();
+        app.coproducer.read_only = false;
+        let track = app.project.add_track("Answering bell").unwrap();
+        let clip = app.project.add_clip(track, "Response", 3840, 7680).unwrap();
+        // The same note also moves in bar 3; only audition bar 2.
+        let heard = app.project.add_note(track, clip, 67, 80, 960, 240).unwrap();
+        let outside = app
+            .project
+            .add_note(track, clip, 67, 80, 4800, 240)
+            .unwrap();
+        let before = app.project.clone();
+        let r = call_tool_with_discovery(&mut DawAppMcpAdapter { app: &mut app, ui_time: 1. }, "batch",
+            &json!({"dry_run":true,"actions":[{"tool":"edit_midi_notes","args":{"track":track,"clip_id":clip,"note_ids":[heard,outside],"start_delta_ticks":480}}]})).unwrap();
+        let id = &r["preview_id"];
+        let ctx = egui::Context::default();
+        app.audition_with(
+            &ctx,
+            &json!({"action":"prepare","preview_id":id,"start":"2.1.1","bars":1}),
+            |job, _| daw_mcp::analysis::bounce_and_analyze_project(&job.project, None, &job.args),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let status = app
+                .audition(&ctx, &json!({"action":"status","preview_id":id}))
+                .unwrap();
+            if status["status"] != "rendering" {
+                assert_eq!(status["status"], "ready", "{status}");
+                let d = &status["comparison"]["directions"][0];
+                assert_eq!(d["outside_range_checked"], false);
+                assert!(d["apply_blocker"].is_null());
+                let changes = d["musical_changes"].as_array().unwrap();
+                assert_eq!(changes.len(), 1, "{d}");
+                let row = &changes[0];
+                assert_eq!(row["track"], track);
+                assert_eq!(row["reference"], "original");
+                assert_eq!(row["range"], json!([3840, 7680]));
+                assert_eq!(row["removed_attacks"], json!(["2.2.1"]));
+                assert_eq!(row["added_attacks"], json!(["2.2.3"]));
+                let notes = d["critique"].as_array().unwrap();
+                assert_eq!(
+                    notes
+                        .iter()
+                        .filter(|n| n
+                            .as_str()
+                            .is_some_and(|t| t.contains("G4 moved from 2.2.1 to 2.2.3")))
+                        .count(),
+                    1
+                );
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(app.project, before);
+        assert_eq!(app.edits.undo_len(), 0);
     }
 
     #[test]

@@ -412,37 +412,23 @@ fn peer_cue(
 pub(super) fn review(
     versions: &mut [RenderedVersion],
     phrases: &[Phrase],
-    briefs: &[Brief],
+    briefs: Option<&[Brief]>,
     projects: &[Project],
     range: [u64; 2],
 ) {
-    let env: Vec<_> = versions.iter().map(|v| envelope(&v.raw)).collect();
     let base = &phrases[0];
+    // MIDI evidence is scoped to the chosen bars. Neither a second proposal
+    // nor a full-song lock check is needed to describe what changed here.
     for i in 1..versions.len() {
-        let v = &mut versions[i];
-        let r = &mut v.review;
-        r.letter = briefs[i - 1].letter;
-        if v.mix["clipped"] == true {
-            r.notes.push(
-                "Clipping detected. Reduce overlapping accents or lower their velocities.".into(),
-            );
-        }
-        let brief = &briefs[i - 1];
-        r.combination = brief.combination;
-        r.combined_peers = briefs
-            .iter()
-            .filter(|b| b.combination)
-            .map(|b| b.letter)
-            .collect();
-        if let Some(focus) = &brief.focus {
+        let r = &mut versions[i].review;
+        let brief = briefs.map(|group| &group[i - 1]);
+        if let Some(focus) = brief.and_then(|b| b.focus.as_ref()) {
             r.changes.push(focus.clone());
         } else {
             let mut parts: Vec<_> = phrases[i].changed(base).into_iter().collect();
             parts.sort_by_key(|&id| {
                 brief
-                    .goals
-                    .iter()
-                    .position(|g| g.track == id)
+                    .and_then(|b| b.goals.iter().position(|g| g.track == id))
                     .unwrap_or(usize::MAX)
             });
             for id in parts.into_iter().take(3) {
@@ -466,6 +452,28 @@ pub(super) fn review(
                 ));
             }
         }
+    }
+
+    // Group critique, intent, repair and outside-range verification retain
+    // their own semantics; an ordinary A/B does not claim lock protection.
+    let Some(briefs) = briefs else { return };
+    let env: Vec<_> = versions.iter().map(|v| envelope(&v.raw)).collect();
+    for i in 1..versions.len() {
+        let v = &mut versions[i];
+        let r = &mut v.review;
+        r.letter = briefs[i - 1].letter;
+        if v.mix["clipped"] == true {
+            r.notes.push(
+                "Clipping detected. Reduce overlapping accents or lower their velocities.".into(),
+            );
+        }
+        let brief = &briefs[i - 1];
+        r.combination = brief.combination;
+        r.combined_peers = briefs
+            .iter()
+            .filter(|b| b.combination)
+            .map(|b| b.letter)
+            .collect();
         let quiet = env[i]
             .iter()
             .filter(|&&v| v * (env[i].len() as f64) < 0.05)
