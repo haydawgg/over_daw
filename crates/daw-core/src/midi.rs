@@ -399,6 +399,40 @@ fn decode(
     ))
 }
 
+/// The single-port SMF channel this track's untagged events use when the whole
+/// song is exported. Resolve it before removing the rest of the arrangement.
+pub fn export_channel(project: &Project, track_id: u64) -> Option<u8> {
+    project
+        .tracks
+        .iter()
+        .zip(channels::plan(project))
+        .find_map(|(track, channel)| (track.id == track_id).then_some(channel.as_int()))
+}
+
+/// Coincident state values in a lane keep the final value, but RPN/NRPN
+/// selects, Data Entry and Data Increment/Decrement are ordered MIDI commands.
+/// Two adjacent Data Increments change the receiver twice.
+pub fn prepare_imported_controls(points: &mut Vec<MidiControlPoint>) -> usize {
+    let before = points.len();
+    points.sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
+    points.dedup_by(|later, kept| {
+        if later.tick == kept.tick
+            && later.kind == kept.kind
+            && later.channel == kept.channel
+            && !matches!(
+                later.kind,
+                MidiControlKind::ControlChange(6 | 38 | 96..=101)
+            )
+        {
+            kept.value = later.value;
+            true
+        } else {
+            false
+        }
+    });
+    before - points.len()
+}
+
 /// Reads and parses a `.mid` file from disk.
 pub fn import_midi_file(path: &Path) -> Result<ImportedMidi, MidiFileError> {
     let bytes = crate::file_io::read_limited(path, MAX_MIDI_BYTES, "MIDI")?;

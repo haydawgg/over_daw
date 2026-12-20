@@ -3,13 +3,28 @@ use super::*;
 use daw_mcp::journal::{self, CATEGORIES, Change, Journal};
 use std::path::PathBuf;
 
+#[derive(Clone, Copy)]
+struct Editing {
+    id: u64,
+    revision: u64,
+}
+impl Editing {
+    fn change<'a>(self, journal: &Journal, draft: &'a str) -> Result<Change<'a>, String> {
+        if self.revision != journal.revision {
+            Err("The journal changed while you were editing. Keep your draft or cancel and review the new entry.".into())
+        } else {
+            Ok(Change::Edit(self.id, draft))
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct View {
     key: Option<(u64, PathBuf, String)>,
     pub(super) loaded: Option<Result<Journal, String>>,
     draft: String,
     category: usize,
-    editing: Option<u64>,
+    editing: Option<Editing>,
     error: Option<String>,
     include: bool,
     export: Option<mpsc::Receiver<String>>,
@@ -84,7 +99,10 @@ impl DawApp {
                                     change = Some(Change::Approve(entry.id));
                                 }
                                 if ui.small_button("Edit").clicked() {
-                                    v.editing = Some(entry.id);
+                                    v.editing = Some(Editing {
+                                        id: entry.id,
+                                        revision: j.revision,
+                                    });
                                     v.draft.clone_from(&entry.text);
                                 }
                                 if ui.small_button("Remove").clicked() {
@@ -111,9 +129,12 @@ impl DawApp {
                         .hint_text("Musical decision or open question")
                         .desired_width(f32::INFINITY),
                 );
-                if let Some(id) = v.editing {
+                if let Some(editing) = v.editing {
                     if ui.button("Save entry").clicked() {
-                        change = Some(Change::Edit(id, &v.draft));
+                        match editing.change(j, &v.draft) {
+                            Ok(edit) => change = Some(edit),
+                            Err(e) => v.error = Some(e),
+                        }
                     }
                     if ui.small_button("Cancel edit").clicked() {
                         v.editing = None;
@@ -179,7 +200,15 @@ fn portable(source: &Path, identity: &str, include: Option<&Journal>) -> Result<
         dir,
         &format!("{} - Portable", file.to_string_lossy()),
     );
-    std::fs::create_dir(&folder).map_err(|e| e.to_string())?;
+    // Exclusively create our destination. On any normal error, discard only
+    // this operation's folder, never a pre-existing bundle. Write the project
+    // last: its presence signals that all its media and optional journal exist.
+    let reservation = tempfile::Builder::new()
+        .prefix(folder.file_name().ok_or("No portable folder name")?)
+        .rand_bytes(0)
+        .tempdir_in(dir)
+        .map_err(|e| e.to_string())?;
+    let folder = reservation.path();
     let path = folder.join(file);
     let mut sources = project
         .tracks
@@ -193,12 +222,11 @@ fn portable(source: &Path, identity: &str, include: Option<&Journal>) -> Result<
             .map(PathBuf::from),
     );
     let (mapping, missing) =
-        daw_save::collect_media_files(&folder, &sources).map_err(|e| e.to_string())?;
+        daw_save::collect_media_files(folder, &sources).map_err(|e| e.to_string())?;
     if !missing.is_empty() {
         return Err(format!(
-            "{} missing media files. Incomplete folder at {}",
-            missing.len(),
-            folder.display()
+            "{} missing media files; no portable project was saved.",
+            missing.len()
         ));
     }
     let remap = |s: &str| {
@@ -234,12 +262,80 @@ fn portable(source: &Path, identity: &str, include: Option<&Journal>) -> Result<
     daw_save::paths::prepare_for_save(&project, &path)
         .save_to_file_with_overwrite(&path, false)
         .map_err(|e| e.to_string())?;
+    let _ = reservation.keep();
     Ok(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refreshing_a_journal_does_not_approve_a_stale_desktop_draft() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("Draft.overdaw.json");
+        let id = daw_mcp::generate_session_token().unwrap();
+        Project {
+            journal_id: Some(id.clone()),
+            ..Project::default()
+        }
+        .save_to_file(&source)
+        .unwrap();
+        let empty = journal::read(&source, &id).unwrap();
+        let original = journal::update(
+            &source,
+            &empty,
+            Change::Add("intent", "Original suggestion"),
+            false,
+        )
+        .unwrap();
+        let draft = Editing {
+            id: original.entries[0].id,
+            revision: original.revision,
+        };
+        assert!(draft.change(&original, "Desktop draft").is_ok());
+        let refreshed = journal::update(
+            &source,
+            &original,
+            Change::Edit(draft.id, "Updated suggestion"),
+            false,
+        )
+        .unwrap();
+        assert!(draft.change(&refreshed, "Desktop draft").is_err());
+        assert_eq!(
+            journal::read(&source, &id).unwrap().entries[0].text,
+            "Updated suggestion"
+        );
+    }
+
+    #[test]
+    fn failed_portable_export_leaves_no_partial_bundle_and_preserves_existing() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("Original.overdaw.json");
+        let id = daw_mcp::generate_session_token().unwrap();
+        let mut p = Project {
+            journal_id: Some(id.clone()),
+            ..Project::default()
+        };
+        let t = p.tracks[0].id;
+        p.add_audio_clip(
+            t,
+            "Missing",
+            temp.path().join("gone.wav").to_string_lossy(),
+            0,
+            960,
+        )
+        .unwrap();
+        p.save_to_file(&source).unwrap();
+        let original = std::fs::read(&source).unwrap();
+        let existing = temp.path().join("Original.overdaw.json - Portable");
+        std::fs::create_dir(&existing).unwrap();
+        std::fs::write(existing.join("keep.txt"), "keep").unwrap();
+        assert!(portable(&source, &id, None).is_err());
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 2);
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        assert_eq!(std::fs::read(existing.join("keep.txt")).unwrap(), b"keep");
+    }
 
     #[test]
     fn portable_export_only_includes_decisions_when_requested() {

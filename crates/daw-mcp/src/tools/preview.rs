@@ -311,6 +311,7 @@ pub fn accept_preview(host: &mut impl LiveHostBackend, id: &str) -> Result<Value
 #[derive(Default)]
 pub struct SessionMemory {
     pub(super) midi_export: Option<super::interchange::Export>,
+    pub(crate) journal_scope: Option<crate::journal::Scope>,
     pub(super) sample_paths: std::collections::VecDeque<String>,
     pub(super) context: std::collections::VecDeque<(String, Project)>,
     next_order: u64,

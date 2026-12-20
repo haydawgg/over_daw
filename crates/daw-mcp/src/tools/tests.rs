@@ -4,12 +4,14 @@ use daw_core::{CommitKind, CommitOutcome, EditLog};
 use std::path::PathBuf;
 
 mod expression_placement;
+mod interchange_review;
 mod recorded_takes;
 mod song_session;
 
 pub(crate) struct TestHost {
     memory: SessionMemory,
     pub project: Project,
+    pub project_path: Option<PathBuf>,
     pub edits: EditLog,
     pub preview: Option<BatchPreview>,
     pub discovered: Vec<DiscoveredClapPlugin>,
@@ -27,6 +29,7 @@ impl Default for TestHost {
         Self {
             memory: Default::default(),
             project: Project::demo_4bar(),
+            project_path: None,
             edits: EditLog::default(),
             preview: None,
             discovered: Vec::new(),
@@ -44,6 +47,10 @@ impl Default for TestHost {
 impl LiveHostBackend for TestHost {
     fn project(&self) -> &Project {
         &self.project
+    }
+
+    fn project_path(&self) -> Option<&Path> {
+        self.project_path.as_deref()
     }
 
     fn memory(&mut self) -> &mut SessionMemory {

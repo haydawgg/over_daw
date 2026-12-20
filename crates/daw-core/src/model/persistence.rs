@@ -207,8 +207,8 @@ impl Project {
                 // Bulk-insert control points: `add_control_point` per
                 // point re-sorts the whole lane every time (O(N^2 log N)
                 // on CC-dense files). Collect persistable points, sort
-                // once, and dedup by (kind, tick) keeping the last value
-                // (matching add_control_point's replace semantics).
+                // once, and dedup state values without collapsing ordered
+                // RPN/NRPN commands or Data Increments/Decrements.
                 let mut pending: Vec<MidiControlPoint> = Vec::new();
                 for point in imp_track.control_events {
                     if !point.kind.is_persistable() {
@@ -222,18 +222,7 @@ impl Project {
                         channel: point.channel,
                     });
                 }
-                pending.sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
-                pending.dedup_by(|later, kept| {
-                    if later.kind == kept.kind
-                        && later.tick == kept.tick
-                        && later.channel == kept.channel
-                    {
-                        kept.value = later.value;
-                        true
-                    } else {
-                        false
-                    }
-                });
+                crate::midi::prepare_imported_controls(&mut pending);
                 if let Some(clip) = self.clip_mut(tid, cid) {
                     clip.control_events.extend(pending);
                     clip.control_events

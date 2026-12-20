@@ -49,6 +49,7 @@ fn export(
     if !parent.is_dir() {
         return Err("Select an existing destination directory".into());
     }
+    let fallback = daw_core::midi::export_channel(p, track).ok_or("Unknown track")?;
     let mut single = p.clone();
     single.tracks.retain(|t| t.id == track);
     single.tempo_points.clear();
@@ -60,6 +61,14 @@ fn export(
     t.clips.retain(|c| c.id == clip && !c.muted);
     let c = t.clips.first_mut().ok_or("Choose an unmuted MIDI clip")?;
     c.start_tick = 0;
+    // With the other tracks removed the exporter would choose a different
+    // default channel. Pin only the events that followed this track.
+    for note in &mut c.notes {
+        note.channel.get_or_insert(fallback);
+    }
+    for point in &mut c.control_events {
+        point.channel.get_or_insert(fallback);
+    }
     if c.notes.is_empty() && c.control_events.is_empty() {
         return Err("Empty MIDI clip".into());
     }
@@ -142,20 +151,7 @@ pub(super) fn run(
     if part.notes.len() + part.control_events.len() > 50_000 {
         return Err("Choose a smaller part (50,000 events maximum)".into());
     }
-    // In the project a lane has one value per kind, channel and tick.
-    // Keep the last point after PPQ rounding, as desktop import does.
-    let count = part.control_events.len();
-    part.control_events
-        .sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
-    part.control_events.dedup_by(|later, kept| {
-        if later.tick == kept.tick && later.kind == kept.kind && later.channel == kept.channel {
-            kept.value = later.value;
-            true
-        } else {
-            false
-        }
-    });
-    let collapsed = count - part.control_events.len();
+    let collapsed = daw_core::midi::prepare_imported_controls(&mut part.control_events);
     let label = format!(
         "MIDI track {index} · {} notes · {} expression points · {collapsed} coincident points collapsed",
         part.notes.len(),
