@@ -13,6 +13,8 @@ pub(super) use roles::Roles;
 pub(super) mod summary;
 pub use summary::{ChangeKind, PreviewChange};
 
+pub(super) type Policy = std::collections::BTreeSet<String>;
+
 const STALE: &str = "Batch preview is stale or unavailable. Request a new dry_run.";
 
 #[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
@@ -35,7 +37,6 @@ pub struct MusicalIntent {
     pub goal: MusicalGoal,
 }
 
-pub(super) type Policy = std::collections::BTreeSet<String>;
 pub(super) struct Brief {
     pub policy: Policy,
     pub description: String,
