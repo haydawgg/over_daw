@@ -211,6 +211,9 @@ impl TimelineView {
                     let pos = pointer?;
                     lane_rects
                         .iter()
+                        // A lane scrolled out of view has an inverted (empty)
+                        // visible rect: clamping into it would panic.
+                        .filter(|(_, _, visible)| visible.is_positive())
                         .min_by(|a, b| {
                             let d =
                                 |r: &egui::Rect| (pos.y.clamp(r.top(), r.bottom()) - pos.y).abs();

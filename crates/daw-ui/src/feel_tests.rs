@@ -5,9 +5,11 @@
 mod browser_drop;
 mod devices_under;
 mod keyboard_focus;
+mod level_box;
 mod live_views;
 mod pattern_desk;
 mod section_move;
+mod short_window;
 mod submix;
 mod take_compare;
 mod vca_mixer;
