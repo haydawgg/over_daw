@@ -203,6 +203,20 @@ impl UndoHistory {
         Some((restored, label))
     }
 
+    /// The name the host gave the step [`Self::undo`] would take back, if
+    /// it gave one. Unlike [`Self::undo_labels`] this never guesses a label
+    /// from the change, so hosts can tell their own named steps apart.
+    #[must_use]
+    pub fn next_undo_label(&self) -> Option<&str> {
+        self.undo_stack.back()?.label.as_deref()
+    }
+
+    /// The name the host gave the step [`Self::redo`] would restore, if any.
+    #[must_use]
+    pub fn next_redo_label(&self) -> Option<&str> {
+        self.redo_stack.last()?.label.as_deref()
+    }
+
     /// Labels for the stored undo steps, oldest first: what each step changed on the way
     /// to the next stored state (the last one leads to `current`).
     #[must_use]
@@ -611,6 +625,41 @@ mod tests {
         current.master_volume = 0.5;
         history.record_snapshot(&before3);
         assert!(!history.can_redo());
+    }
+
+    #[test]
+    fn next_labels_report_only_stored_names() {
+        let mut history = UndoHistory::default();
+        let mut project = Project::demo_4bar();
+        assert_eq!(history.next_undo_label(), None);
+
+        let before = project.clone();
+        project.transport.bpm = 132.0;
+        history.record_labeled_snapshot(&before, Some("Co-Producer: set_tempo_meter_loop"));
+        assert_eq!(
+            history.next_undo_label(),
+            Some("Co-Producer: set_tempo_meter_loop")
+        );
+
+        // An unnamed step is never given a guessed name here.
+        let before = project.clone();
+        project.tracks[0].volume = 0.3;
+        history.record_snapshot(&before);
+        assert_eq!(history.next_undo_label(), None);
+
+        let project = history.undo(&project).unwrap();
+        assert_eq!(history.next_redo_label(), None);
+        assert_eq!(
+            history.next_undo_label(),
+            Some("Co-Producer: set_tempo_meter_loop")
+        );
+        let project = history.undo(&project).unwrap();
+        assert_eq!(
+            history.next_redo_label(),
+            Some("Co-Producer: set_tempo_meter_loop")
+        );
+        history.redo(&project).unwrap();
+        assert_eq!(history.next_redo_label(), None);
     }
 
     #[test]

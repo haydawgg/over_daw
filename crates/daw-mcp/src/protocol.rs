@@ -278,7 +278,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "get_session_overview",
-            "description": "Inspect the live OverDAW project: tempo, time signature, loop region, markers, tracks, routing, mounted plug-ins, clip spans, and current transport/meters.",
+            "description": "Inspect the live OverDAW project: starting tempo and time signature plus every later tempo and meter change, loop region, markers, tracks, routing, mounted plug-ins, clip spans, and current transport/meters.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -319,7 +319,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["instrument", "group", "return"], "default": "instrument" },
+                    "kind": { "type": "string", "enum": ["instrument", "group", "return", "bus", "send"], "default": "instrument" },
                     "plugin": { "type": "string", "description": "Plug-in ID, alias (drums, drum-rack, fm-keys, sampler, gm-player, eq, compressor, reverb, delay, chorus, limiter, saturator), or scanned name." },
                     "preset": { "type": "string", "description": "Optional built-in factory preset name (e.g. \"Punchy 808\", \"Warm Tine\")." },
                     "params": { "type": "object", "description": "Optional parameter overrides for built-in plug-ins." },
@@ -355,9 +355,11 @@ pub fn tool_definitions() -> Vec<Value> {
                         "type": "array",
                         "items": {
                             "type": "object",
-                            "required": ["return", "level"],
+                            "required": ["level"],
+                            "anyOf": [{ "required": ["return"] }, { "required": ["return_id"] }],
                             "properties": {
                                 "return": { "description": "Return track ID or name." },
+                                "return_id": { "description": "Alias for return." },
                                 "level": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                                 "pre_fader": { "type": "boolean" }
                             }
@@ -385,7 +387,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "required": ["track", "plugin"],
                 "properties": {
                     "track": { "description": "Track ID, track name, or \"master\"." },
-                    "slot": { "type": "string", "enum": ["instrument", "effect"], "description":"Omit to infer the declared role. If the plug-in supports both, choose explicitly; master takes effects only." },
+                    "slot": { "type": "string", "enum": ["instrument", "effect", "inst", "fx"], "description":"Omit to infer the declared role. If the plug-in supports both, choose explicitly; master takes effects only." },
                     "effect_index": { "type": "integer", "minimum": 0, "description": "For slot=\"effect\": replace index, or omit to append." },
                     "plugin": { "type": "string", "description": "Plug-in ID, alias, or scanned name." },
                     "preset": { "type": "string", "description": "Optional built-in factory preset name." },
@@ -461,7 +463,8 @@ pub fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "track": { "description": "Target track ID or name hosting the effect." },
                     "effect_index": { "type": "integer", "minimum": 0, "default": 0 },
-                    "source_track": { "description": "Sidechain source track ID/name, or null to disconnect." }
+                    "source_track": { "description": "Sidechain source track ID/name, or null to disconnect." },
+                    "source_track_id": { "description": "Alias for source_track." }
                 }
             }
         }),
@@ -473,7 +476,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "required": ["track"],
                 "properties": {
                     "track": { "description": "Track ID or name." },
-                    "waveform": { "type": "string", "enum": ["sine", "saw", "square"] },
+                    "waveform": { "type": "string", "enum": ["sine", "saw", "square", "sawtooth"] },
                     "gain": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                     "attack_secs": { "type": "number" },
                     "decay_secs": { "type": "number" },
@@ -582,9 +585,9 @@ pub fn tool_definitions() -> Vec<Value> {
                     "clip": { "description": "Optional clip ID or name." },
                     "operation": { "type": "string", "enum": ["humanize", "chop", "strum", "transpose", "scale_time", "legato", "reverse", "invert"] },
                     "note_ids": { "type": "array", "minItems":1, "items": { "type": "integer" } },
-                    "timing_ticks": { "type": "integer", "description": "For humanize (default 16)." },
-                    "velocity_range": { "type": "integer", "description": "For humanize (default 10)." },
-                    "seed": { "type": "integer", "description": "For humanize." },
+                    "timing_ticks": { "type": "integer", "minimum": 0, "maximum": 3840, "description": "For humanize (default 16)." },
+                    "velocity_range": { "type": "integer", "minimum": 0, "maximum": 127, "description": "For humanize (default 10)." },
+                    "seed": { "type": "integer", "minimum": 0, "description": "For humanize." },
                     "step": { "description": "For chop (e.g. \"1/16\", \"1/32\")." },
                     "spread_ticks": { "type": "integer", "description": "For strum (positive=up, negative=down)." },
                     "semitones": { "type": "integer", "description": "For transpose." },
@@ -612,7 +615,8 @@ pub fn tool_definitions() -> Vec<Value> {
                     "velocity": { "type": "integer", "minimum": 1, "maximum": 127 },
                     "start": { "description": "New clip-local start position." },
                     "start_delta_ticks": { "type": "integer", "description": "Signed PPQ tick offset applied to start." },
-                    "duration": { "description": "New note duration (e.g. \"1/16\", \"1/4\", or beats)." }
+                    "duration": { "description": "New note duration (e.g. \"1/16\", \"1/4\", or beats)." },
+                    "duration_ticks": { "description": "Alias for duration in ticks." }
                 }
             }
         }),
@@ -625,7 +629,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "track": { "description": "Track ID or name." },
                     "clip": { "description": "Optional clip ID or name." },
-                    "grid": { "type": "string", "enum": ["bar", "beat", "1/1", "1/4", "1/8", "1/8t", "1/16", "1/16t", "1/32"], "default": "1/16", "description": "Bar and beat follow the meter. Fractions are fixed note values." },
+                    "grid": { "type": "string", "enum": ["bar", "beat", "1/1", "1/4", "1/8", "1/8t", "1/16", "1/16t", "1/32", "eighth", "eighth_triplet", "sixteenth", "sixteenth_triplet", "thirtysecond"], "default": "1/16", "description": "Bar and beat follow the meter. Fractions are fixed note values." },
                     "strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 1.0 },
                     "swing": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0 },
                     "note_ids": { "type": "array", "minItems":1, "items": { "type": "integer" } }
@@ -651,12 +655,13 @@ pub fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "range": { "type": "string", "enum": ["loop", "song"], "description": "Defaults to the enabled loop if valid, otherwise the full song." },
+                    "range": { "type": "string", "enum": ["loop", "song", "full"], "description": "Defaults to the enabled loop if valid, otherwise the full song." },
                     "sample_rate": { "type": "integer", "enum": daw_engine::STANDARD_SAMPLE_RATES, "default": 48000 },
                     "format": { "type": "string", "enum": ["float32", "pcm24", "pcm16"], "description": "Defaults to pcm24 with output_path and float32 otherwise." },
                     "auto_plugin_tail": { "type": "boolean", "default": false },
                     "tail_secs": { "type": "number", "minimum": 0.0, "maximum": 30.0, "default": 0.5, "description": "The renderer caps the configured tail at 10 seconds." },
                     "output_path": { "type": "string", "description": "Optional new .wav file. Existing files cannot be replaced. Defaults to a unique file in the system temp directory." },
+                    "overwrite": { "type": "boolean", "description": "Only false is accepted: a bounce never replaces an existing file." },
                     "allow_missing_media": { "type":"boolean", "default": false, "description": "Explicitly allow an incomplete mix. Inspect partial, omissions and stem_coverage; by default missing media aborts without publishing a WAV." },
                     "analyze_tracks": { "type": "boolean", "default": true, "description": "Inspect up to 16 source tracks for silence and headroom." }
                 }
@@ -668,13 +673,19 @@ pub fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["play", "stop", "pause", "toggle", "seek"] },
+                    "action": { "type": "string", "enum": ["play", "stop", "pause", "toggle", "seek", "toggle_play"] },
                     "position": { "description": "Seek position (e.g. \"1.1.1\" or \"3 bars\")." },
                     "loop_enabled": { "type": "boolean" },
                     "metronome_enabled": { "type": "boolean" },
                     "metronome_gain": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
                 }
             }
+        }),
+        json!({
+            "name": "get_last_bounce",
+            "description": "Read the most recent bounce_and_analyze or analyze_mix of this song in the desktop: status \"running\" with elapsed seconds, \"done\" with the full report (wav_path, levels, diagnostics), \"error\" with the failure reason, or \"none\". Use it when a long bounce outlived its request and no report came back.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "annotations": {"readOnlyHint": true},
         }),
         json!({
             "name": "get_live_meters",
@@ -743,6 +754,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
                 props["lane"] = json!({"description":"Drum lane name or index"});
                 props["include_hits"] = json!({"type":"boolean","description":"Return exact pattern.hits per variation and lane, suitable for upsert_drum_pattern variations."});
                 props["include_notes"] = json!({"type":"boolean","default":true});
+                props["clip_id"] = id.clone();
             }
             "write_midi_notes" => {
                 props["discard_clip_data"] = json!({"type":"boolean","default":false,"description":"Allow replace/clear to erase controllers, takes and trimmed material."});
@@ -855,7 +867,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
     }
     add(
         "edit_automation",
-        "Merge points by timeline position. Volume 0..1.5, pan -1..1, plug-in parameter normalized 0..1. Use param_id from list_plugin_params. Built-in and existing third-party lanes. replace clears the entire lane.",
+        "Merge points by timeline position. Volume 0..1.5, pan -1..1, plug-in parameter normalized 0..1. Use param_id from list_plugin_params. Built-in and existing third-party lanes. replace clears the entire lane. A new lane turns on; a lane that already has points keeps its on/off state unless enabled is given.",
         &["track", "lane"],
         json!({"track":target,"lane":{"type":"string","enum":["volume","pan","parameter"]},"slot":string,"effect_index":id,"param_id":id,"replace":boolean,"enabled":boolean,"points":{"type":"array","minItems":1,"maxItems":2048,"items":{"type":"object","required":["position","value"],"properties":{"position":position,"value":{"type":"number"},"curve":{"type":"number","minimum":-1,"maximum":1}}}}}),
     );

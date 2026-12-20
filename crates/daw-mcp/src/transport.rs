@@ -422,6 +422,11 @@ fn handle_http_connection(
             };
 
             let req_id = rpc.id.clone().unwrap_or(Value::Null);
+            let bouncing = rpc.method == "tools/call"
+                && matches!(
+                    rpc.params["name"].as_str(),
+                    Some("bounce_and_analyze" | "analyze_mix")
+                );
             let (reply_tx, reply_rx) = mpsc::channel();
             let deadline = Instant::now() + dispatch_timeout;
             let claimed = Arc::new(AtomicBool::new(false));
@@ -458,13 +463,16 @@ fn handle_http_connection(
                     // Exactly one of cancellation and try_start can claim the request.
                     // A started edit may finish even if its reply never arrives.
                     let (status, reason, code, message) = if claimed.swap(true, Ordering::AcqRel) {
-                        (
-                            200,
-                            "OK",
-                            -32003,
+                        // A long bounce keeps rendering after this reply; without a
+                        // way back to it, its wav_path and report were lost.
+                        let message = if bouncing {
+                            "The bounce is still rendering in OverDAW. Call get_last_bounce \
+                             for its wav_path and report; do not start another bounce."
+                        } else {
                             "OverDAW request already started and may still be in progress. \
-                             Outcome unknown. Check the project before retrying.",
-                        )
+                             Outcome unknown. Check the project before retrying."
+                        };
+                        (200, "OK", -32003, message)
                     } else if err == mpsc::RecvTimeoutError::Timeout || Instant::now() >= deadline {
                         (
                             504,
