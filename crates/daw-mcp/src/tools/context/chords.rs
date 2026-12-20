@@ -1,5 +1,6 @@
 //! Half-open sounding intervals. Chord labels describe pitch sets, never correctness.
 use super::*;
+use std::collections::HashSet;
 
 const SHAPES: &[(&str, &[u8])] = &[
     ("major", &[0, 4, 7]),
@@ -51,13 +52,8 @@ impl Reading {
     }
 }
 
-fn segment(notes: &[&Note], from: u64, to: u64) -> Value {
+fn segment(notes: &[&Note], notes_total: usize, weight: &[f64; 12], from: u64, to: u64) -> Value {
     let bass = notes[0].pitch;
-    let mut weight = [0f64; 12];
-    for n in notes {
-        let w = &mut weight[usize::from(n.pitch % 12)];
-        *w = w.max(if n.passing { 0.2 } else { 1. });
-    }
     let total = weight.iter().sum::<f64>();
     let mut matches = Vec::new();
     for root in 0..12u8 {
@@ -103,25 +99,51 @@ fn segment(notes: &[&Note], from: u64, to: u64) -> Value {
         "confidence":confidence,"bass":format_pitch(bass),"bass_pitch":bass,
         "inversion":best.and_then(|b|b.degree(bass)),
         "alternates":matches.iter().skip(1).take(3).map(Reading::label).collect::<Vec<_>>(),
-        "notes":evidence,"notes_total":notes.len()})
+        "notes":evidence,"notes_total":notes_total})
 }
 
-fn visible<'a>(p: &'a Project, mut t: &'a Track) -> bool {
-    if t.is_frozen()
-        || (p.tracks.iter().any(|v| v.solo && !v.is_return()) && !Track::solo_audible(t, &p.tracks))
-    {
-        return false;
-    }
-    for _ in 0..=p.tracks.len() {
-        if t.muted || t.volume == 0. {
-            return false;
+/// Find tracks with a path to a static audible destination. Walk backwards so
+/// shared group/return paths are visited once, even with many parallel sends.
+fn audible_tracks(p: &Project) -> HashSet<u64> {
+    let any_solo = p.tracks.iter().any(|t| t.solo && !t.is_return());
+    let mut sources = HashMap::<u64, Vec<u64>>::new();
+    let mut sinks = Vec::new();
+    let mut external_midi = Vec::new();
+    for t in &p.tracks {
+        let vca = t.vca.and_then(|id| p.track(id)).filter(|bus| bus.is_vca());
+        if t.muted
+            || t.is_vca()
+            || vca.is_some_and(|v| v.muted)
+            || (!t.is_return() && any_solo && !Track::solo_audible(t, &p.tracks))
+        {
+            continue;
         }
-        let Some(bus) = t.output_bus.and_then(|id| p.track(id)) else {
-            return true;
-        };
-        t = bus;
+        // Hardware MIDI uses mute/VCA-mute/solo gates, not the audio fader.
+        if t.midi_output_port.is_some() {
+            external_midi.push(t.id);
+        }
+        let post = t.volume > 0. && vca.is_none_or(|v| v.volume > 0.);
+        if post {
+            if let Some(bus) = t.output_bus {
+                sources.entry(bus).or_default().push(t.id);
+            } else if t.hardware_output.is_some() || p.master_volume > 0. {
+                sinks.push(t.id);
+            }
+        }
+        for send in &t.sends {
+            if send.level > 0. && (post || send.pre_fader) {
+                sources.entry(send.return_id).or_default().push(t.id);
+            }
+        }
     }
-    false
+    let mut audible = HashSet::new();
+    while let Some(id) = sinks.pop() {
+        if audible.insert(id) {
+            sinks.extend(sources.remove(&id).unwrap_or_default());
+        }
+    }
+    audible.extend(external_midi);
+    audible
 }
 
 pub(in crate::tools) fn harmony(p: &Project, a: &Map<String, Value>) -> Result<Value, String> {
@@ -142,10 +164,11 @@ pub(in crate::tools) fn harmony(p: &Project, a: &Map<String, Value>) -> Result<V
     let mut notes = Vec::new();
     let mut partial = false;
     let mut remaining = 50_000_u64;
+    let audible = audible_tracks(p);
     'tracks: for t in p
         .tracks
         .iter()
-        .filter(|t| tid.is_none_or(|id| id == t.id) && visible(p, t))
+        .filter(|t| !t.is_frozen() && tid.is_none_or(|id| id == t.id) && audible.contains(&t.id))
     {
         let rack = beat_report::rack_pitches(t);
         let drums = crate::plugins::is_drum_track(t);
@@ -240,6 +263,9 @@ pub(in crate::tools) fn harmony(p: &Project, a: &Map<String, Value>) -> Result<V
         }
     }
     let mut active = BTreeMap::new();
+    // Maintain pitch-class support across the sweep. Presentation may show
+    // only 32 note records; harmony and total voices must still use all notes.
+    let mut counts = [[0usize; 2]; 12]; // [structural, passing]
     let mut last = start;
     let mut segments = vec![];
     let mut budget = 1024usize;
@@ -249,16 +275,29 @@ pub(in crate::tools) fn harmony(p: &Project, a: &Map<String, Value>) -> Result<V
                 partial = true;
                 break;
             }
-            let sounding = active.values().copied().take(128).collect::<Vec<_>>();
+            let sounding = active.values().copied().take(32).collect::<Vec<_>>();
             partial |= active.len() > 32;
             budget -= active.len().min(32);
-            segments.push(segment(&sounding, last, at));
+            let weights = counts.map(|[structural, passing]| {
+                if structural > 0 {
+                    1.
+                } else if passing > 0 {
+                    0.2
+                } else {
+                    0.
+                }
+            });
+            segments.push(segment(&sounding, active.len(), &weights, last, at));
         }
         for (on, i) in changes {
             let key = (notes[i].pitch, i);
+            let count =
+                &mut counts[usize::from(notes[i].pitch % 12)][usize::from(notes[i].passing)];
             if on {
+                *count += 1;
                 active.insert(key, &notes[i]);
             } else {
+                *count -= 1;
                 active.remove(&key);
             }
         }
@@ -267,6 +306,6 @@ pub(in crate::tools) fn harmony(p: &Project, a: &Map<String, Value>) -> Result<V
     Ok(
         json!({"key_estimate":estimate(&weights,false),"bars":bars.iter().map(|(bar,w)|json!({"bar":bar,"triad":estimate(w,true)})).collect::<Vec<_>>(),
     "segments":segments,"partial":partial,"start_tick":start,"end_tick":end,
-    "basis":"MIDI gates and named rack pitches. Static mute, volume, bus and solo state. No audio, pedal, tuning or automation analysis. Inversion 0 means root, null means unknown or non-chord bass. Tension and passing motion are possibilities, not errors."}),
+    "basis":"MIDI gates and named rack pitches. Static mute, VCA, faders, solo, buses, sends and MIDI output routing; hardware availability is not measured. No audio, pedal, tuning or automation analysis. Inversion 0 means root, null means unknown or non-chord bass. Tension and passing motion are possibilities, not errors."}),
     )
 }

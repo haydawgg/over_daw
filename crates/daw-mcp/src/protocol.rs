@@ -806,7 +806,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
                     "description":"Desktop dry runs only. Set required musical changes relative to the original selected bars on specific MIDI tracks. Rhythm changes onsets, melody changes the pitch sequence, stronger/softer refer to mean velocity. Use for essential requests, including drum rhythm. Missing goals block Apply even after repair.",
                     "items":{"type":"object","required":["track","goal"],"additionalProperties":false,
                     "properties":{"track":id.clone(),"goal":{"type":"string","enum":["rhythm","melody","denser","sparser","higher","lower","stronger","softer"]}}}});
-                props["block_new_codes"] = json!({"type":"array","items":{"type":"string"},"description":"Dry run only. Require review of these newly introduced warnings and any partial coverage. Advisory by default."});
+                props["block_new_codes"] = json!({"type":"array","items":{"type":"string","enum":crate::tools::WARNING_CODES},"description":"Dry run only. Require review of these newly introduced warnings and any partial coverage. Advisory by default."});
                 props["keep_previous"] = json!({"type":"boolean","description":"Keep up to four alternative proposals, including this one."});
             }
             "set_track_mix" => {

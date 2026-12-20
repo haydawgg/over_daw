@@ -375,3 +375,123 @@ fn partial_checks_are_labelled_and_policy_requires_review() {
             .contains(&json!("partial_coverage"))
     );
 }
+
+#[test]
+fn harmony_follows_vca_and_all_static_signal_paths() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    let t = h.project.add_track("Chord").unwrap();
+    let c = h.project.add_clip(t, "Notes", 0, 3840).unwrap();
+    for pitch in [60, 64, 67] {
+        h.project.add_note(t, c, pitch, 90, 0, 960).unwrap();
+    }
+    let group = h.project.add_group_track("Group").unwrap();
+    let cue = h.project.add_return_track("Cue").unwrap();
+    let vca = h.project.add_vca_track("Control").unwrap();
+    assert!(h.project.set_output_bus(t, Some(group)));
+    assert!(h.project.set_track_vca(t, Some(vca)));
+    let heard = |h: &mut TestHost| {
+        call(h, "analyze_harmony", json!({"track":"Chord"}))["segments"][0]["chord"] == "C major"
+    };
+    assert!(heard(&mut h));
+    h.project.track_mut(vca).unwrap().muted = true;
+    assert!(!heard(&mut h), "muted VCA must silence its member");
+    h.project.track_mut(vca).unwrap().muted = false;
+    h.project.track_mut(group).unwrap().muted = true;
+    assert!(!heard(&mut h));
+    assert!(h.project.set_send_level_and_tap(t, cue, 0.5, Some(false)));
+    assert!(
+        heard(&mut h),
+        "the parallel return bypasses the muted group"
+    );
+    h.project.track_mut(t).unwrap().volume = 0.0;
+    assert!(!heard(&mut h));
+    assert!(h.project.set_send_pre_fader(t, cue, true));
+    assert!(heard(&mut h), "a pre-fader send survives the source fader");
+    h.project.track_mut(vca).unwrap().muted = true;
+    assert!(!heard(&mut h), "VCA mute gates even the pre-fader tap");
+    h.project.track_mut(vca).unwrap().muted = false;
+    h.project.track_mut(cue).unwrap().muted = true;
+    assert!(!heard(&mut h));
+    h.project.track_mut(t).unwrap().midi_output_port = Some("Stage synth".into());
+    assert!(
+        heard(&mut h),
+        "hardware MIDI gates do not follow the audio fader or bus"
+    );
+}
+
+#[test]
+fn misnamed_warning_policy_must_not_silently_disable_review() {
+    let mut h = TestHost::default();
+    let before = h.project.clone();
+    let args = json!({"dry_run":true,"block_new_codes":["flat_velocty"],"actions":[{"tool":"create_track","args":{"name":"New"}}]});
+    let e = call_tool(&mut h, "batch", &args)
+        .expect_err("unknown warning code must not stage a preview");
+    assert!(
+        e.contains("block_new_codes") && e.contains("flat_velocity"),
+        "{e}"
+    );
+    assert_eq!(h.project, before);
+    assert!(h.batch_preview().is_none());
+}
+
+#[test]
+fn gm_percussion_mode_changes_are_checked_before_apply() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    call(
+        &mut h,
+        "create_track",
+        json!({"name":"GM","plugin":"gm-player"}),
+    );
+    let notes = (0..8)
+        .map(|i| json!({"start":i as f64/2.,"pitch":42,"velocity":88,"duration":"1/16"}))
+        .collect::<Vec<_>>();
+    call(
+        &mut h,
+        "write_midi_notes",
+        json!({"track":"GM","notes":notes}),
+    );
+    let actions = json!([{"tool":"set_plugin_params","args":{"track":"GM","slot":"instrument","params":{"Drum Kit":1.0}}}]);
+    let x = call(
+        &mut h,
+        "batch",
+        json!({"dry_run":true,"actions":actions,"block_new_codes":["flat_velocity"]}),
+    );
+    assert_eq!(x["beat_check"]["coverage"], "complete");
+    assert_eq!(
+        x["musical_review_policy"]["requires_override"],
+        json!(["flat_velocity"])
+    );
+    assert!(
+        call_tool(
+            &mut h,
+            "apply_preview",
+            &json!({"preview_id":x["preview_id"]})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn dense_harmony_counts_and_classifies_every_active_voice() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    // Realistic layered unisons: only note evidence is capped. A pitch above
+    // 128 simultaneous lower notes must still count toward the chord reading.
+    let t = h.project.add_track("Pads").unwrap();
+    let c = h.project.add_clip(t, "Layers", 0, 3840).unwrap();
+    for i in 0..128 {
+        h.project
+            .add_note(t, c, if i % 2 == 0 { 48 } else { 52 }, 90, 0, 960)
+            .unwrap();
+    }
+    h.project.add_note(t, c, 67, 90, 0, 960).unwrap();
+    let x = call(&mut h, "analyze_harmony", json!({}));
+    let seg = &x["segments"][0];
+    assert_eq!(seg["notes_total"], 129);
+    assert_eq!(seg["chord"], "C major");
+    assert_eq!(seg["confidence"], "high");
+    assert_eq!(seg["notes"].as_array().unwrap().len(), 32);
+    assert_eq!(x["partial"], true);
+}

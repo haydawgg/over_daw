@@ -8,6 +8,21 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 const STEP: u64 = daw_core::steps::TICKS;
 const MAX_BARS: u64 = 256;
 const MAX_EVENTS: usize = 200_000;
+// Codes that can be warnings (some are advisory-only for particular roles).
+// Used in both the tool schema and runtime validation: a misspelled musical
+// policy must not silently let a musician apply a preview without review.
+pub(crate) const WARNING_CODES: &[&str] = &[
+    "static_part",
+    "inaudible_low_notes",
+    "duplicate_notes",
+    "flat_velocity",
+    "kick_under_bass",
+    "out_of_key",
+    "unchanging_loop",
+    "missing_fill",
+    "flat_arrangement",
+    "two_section_arrangement",
+];
 const MAX_FINDINGS: usize = 48;
 const MAX_LISTED_BARS: usize = 16;
 /// Starts closer than this (an eighth of a beat at 960 PPQ) count as together.
@@ -104,6 +119,7 @@ impl Report {
         fix: &str,
         extra: Value,
     ) {
+        debug_assert!(severity != "warn" || WARNING_CODES.contains(&code));
         let mut f = json!({"severity":severity,"code":code,"message":message,"fix":fix});
         if let Some(t) = track {
             f["track_id"] = json!(t.id);
@@ -184,11 +200,9 @@ fn window(p: &Project, a: &Map<String, Value>) -> Result<(Grid, bool), String> {
 }
 
 fn role_of(t: &Track, events: &[Ev], pitched_rack: bool) -> Role {
-    let drum_plugin = t
-        .clap_instrument
-        .as_ref()
-        .is_some_and(|c| c.plugin_id == daw_plugins::DRUMS_ID || c.plugin_id == DRUM_RACK_ID);
-    if !pitched_rack && (drum_plugin || t.clips.iter().any(|c| c.pattern.is_some())) {
+    if !pitched_rack
+        && (crate::plugins::is_drum_track(t) || t.clips.iter().any(|c| c.pattern.is_some()))
+    {
         return Role::Drums;
     }
     let name = t.name.to_ascii_lowercase();
@@ -1057,6 +1071,16 @@ pub(super) fn music_changed(before: &Project, after: &Project) -> bool {
                         .as_ref()
                         .filter(|i| i.plugin_id == DRUM_RACK_ID)
                         .map(|i| &i.state_blob)
+                || ((a.midi_output_channel != b.midi_output_channel
+                    || a.clap_instrument
+                        .as_ref()
+                        .filter(|i| i.plugin_id == daw_plugins::GM_PLAYER_ID)
+                        .map(|i| &i.state_blob)
+                        != b.clap_instrument
+                            .as_ref()
+                            .filter(|i| i.plugin_id == daw_plugins::GM_PLAYER_ID)
+                            .map(|i| &i.state_blob))
+                    && crate::plugins::is_drum_track(a) != crate::plugins::is_drum_track(b))
                 || a.is_frozen() != b.is_frozen()
                 || a.clips != b.clips
                 || a.audio_clips != b.audio_clips

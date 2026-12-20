@@ -39,8 +39,8 @@ use crate::plugins::{
 
 mod arrangement;
 mod beat_report;
-pub(crate) use beat_report::for_bounce as beat_report_for_bounce;
 pub(crate) use beat_report::review::score_cues;
+pub(crate) use beat_report::{WARNING_CODES, for_bounce as beat_report_for_bounce};
 mod clip_placement;
 mod context;
 pub mod eval;
@@ -453,16 +453,14 @@ fn handle_batch(
         }
         let codes: preview::Policy = serde_json::from_value(codes.clone())
             .map_err(|_| "Expected a list of warning codes")?;
-        if codes.len() > 64
-            || codes.iter().any(|s| {
-                s.is_empty()
-                    || s.len() > 80
-                    || !s
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b == b'_' || b.is_ascii_digit())
-            })
+        if let Some(unknown) = codes
+            .iter()
+            .find(|code| !WARNING_CODES.contains(&code.as_str()))
         {
-            return Err("Invalid warning codes".into());
+            return Err(format!(
+                "Unknown block_new_codes warning {unknown:?}; supported codes: {}",
+                WARNING_CODES.join(", ")
+            ));
         }
         codes
     } else {
