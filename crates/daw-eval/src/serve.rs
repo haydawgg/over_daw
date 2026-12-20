@@ -1,13 +1,13 @@
 //! `serve`: the OverDAW MCP tools over stdio with no window, saving the
 //! project after every edit and keeping a log of the session.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
 use daw_mcp::protocol::{JsonRpcRequest, JsonRpcResponse, handle_request};
-use daw_mcp::tools::eval::beat_inputs_changed;
+use daw_mcp::tools::eval::{beat_report_warnings, report_still_current};
 use daw_mcp::tools::headless::HeadlessHost;
 use serde_json::{Value, json};
 
@@ -24,8 +24,9 @@ pub struct Session {
     pub by_tool: BTreeMap<String, u64>,
     pub failed_by_tool: BTreeMap<String, u64>,
     pub resources_read: Vec<String>,
-    /// The project as the last successful beat_report saw it.
-    pub reported: Option<daw_core::Project>,
+    /// The project as the last successful beat_report saw it, and its
+    /// whole-song warnings.
+    pub reported: Option<(daw_core::Project, HashSet<String>)>,
     /// Edit revision at the last successful bounce.
     pub bounce_revision: Option<u64>,
 }
@@ -43,12 +44,12 @@ impl Session {
             "failed_by_tool": self.failed_by_tool,
             "resources_read": self.resources_read,
             // Did the model check its final version, or edit after checking?
-            // Mix moves after a beat_report leave it current: it does not
-            // read them. Any edit after a bounce changes the sound.
+            // Mix moves after a beat_report leave it current (see
+            // report_still_current). Any edit after a bounce changes the sound.
             "beat_report_after_last_edit": self
                 .reported
                 .as_ref()
-                .is_some_and(|p| !beat_inputs_changed(p, host.project())),
+                .is_some_and(|(p, w)| report_still_current(p, w, host.project())),
             "bounced_after_last_edit": self.bounce_revision == Some(host.revision()),
         })
     }
@@ -149,7 +150,9 @@ fn one(
             session.errors += 1;
             *session.failed_by_tool.entry(name.clone()).or_default() += 1;
         } else if name == "beat_report" {
-            session.reported = Some(host.project().clone());
+            let p = host.project().clone();
+            let warnings = beat_report_warnings(&p);
+            session.reported = Some((p, warnings));
         } else if name == "bounce_and_analyze" {
             session.bounce_revision = Some(host.revision());
         }
@@ -351,6 +354,36 @@ mod tests {
         assert_eq!(s["errors"], 0, "{s:#}");
         assert_eq!(s["beat_report_after_last_edit"], true, "{s:#}");
         assert_eq!(s["bounced_after_last_edit"], false, "{s:#}");
+        // A sidechain or section markers added after the check are fine
+        // when they raise no new warning; a new note is not.
+        let bass = call(6, "create_track", r#"{"name":"Bass"}"#);
+        let duck = call(
+            7,
+            "mount_plugin",
+            r#"{"plugin":"compressor","slot":"effect","track":"Bass","sidechain_source":"Drums"}"#,
+        );
+        let marker = call(
+            8,
+            "edit_arrangement",
+            r#"{"operation":"add","name":"Intro","position":"1.1.1"}"#,
+        );
+        let note = call(
+            9,
+            "write_midi_notes",
+            r#"{"track":"Bass","clip_start":"1.1.1","clip_length":"1 bars","notes":[{"pitch":"C2","start":"1.1.1","duration":"1/4"}]}"#,
+        );
+        let s = run(vec![
+            edit.clone(),
+            bass.clone(),
+            report.clone(),
+            duck,
+            marker,
+        ]);
+        assert_eq!(s["errors"], 0, "{s:#}");
+        assert_eq!(s["beat_report_after_last_edit"], true, "{s:#}");
+        let s = run(vec![edit.clone(), bass, report.clone(), note]);
+        assert_eq!(s["errors"], 0, "{s:#}");
+        assert_eq!(s["beat_report_after_last_edit"], false, "{s:#}");
         // Renaming a track can change its role, so it does count.
         let rename = call(5, "set_track_mix", r#"{"track":1,"name":"808"}"#);
         let s = run(vec![edit.clone(), report.clone(), rename]);

@@ -867,9 +867,9 @@ fn lint_missing_parts(r: &mut Report, parts: &[Part]) {
     }
 }
 
-/// Everything `beat_report` reads: bar layout, section markers, and each
-/// track's name, clips, mute and freeze state, instrument, and which effects
-/// sidechain from where. Volume, pan and plug-in settings are not among them.
+/// Everything `beat_report` reads: the music (see [`music_changed`]), section
+/// markers, and which effects sidechain from where. Volume, pan and plug-in
+/// settings are not among them.
 pub(super) fn beat_inputs_changed(before: &Project, after: &Project) -> bool {
     let sidechains = |t: &Track| {
         t.clap_effects
@@ -878,8 +878,19 @@ pub(super) fn beat_inputs_changed(before: &Project, after: &Project) -> bool {
             .filter_map(|fx| fx.sidechain_track_id)
             .collect::<Vec<_>>()
     };
-    before.tracks.len() != after.tracks.len()
+    music_changed(before, after)
         || before.markers != after.markers
+        || before
+            .tracks
+            .iter()
+            .zip(&after.tracks)
+            .any(|(a, b)| sidechains(a) != sidechains(b))
+}
+
+/// The music itself: bar layout, and each track's name, clips, mute and
+/// freeze state and instrument.
+pub(super) fn music_changed(before: &Project, after: &Project) -> bool {
+    before.tracks.len() != after.tracks.len()
         || before.transport.time_signature != after.transport.time_signature
         || before.signature_points != after.signature_points
         || before.tracks.iter().zip(&after.tracks).any(|(a, b)| {
@@ -889,7 +900,6 @@ pub(super) fn beat_inputs_changed(before: &Project, after: &Project) -> bool {
                 || a.is_frozen() != b.is_frozen()
                 || a.clips != b.clips
                 || a.audio_clips != b.audio_clips
-                || sidechains(a) != sidechains(b)
                 || a.clap_instrument.as_ref().map(|c| &c.plugin_id)
                     != b.clap_instrument.as_ref().map(|c| &c.plugin_id)
         })

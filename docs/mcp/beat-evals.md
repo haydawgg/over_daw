@@ -98,11 +98,13 @@ the one pitch class it holds longest, or the note it most often plays at the
 start of a 4-bar phrase), the check earns full points. The right notes
 without that centre, such as the relative minor, earn half.
 
-**Final version**: `final_check` passes when nothing `beat_report` reads has
-changed since the model's last report: tracks and their names, clips, mutes,
-freezes, instruments, sidechains, markers and time signatures. Volume, pan
-and plug-in settings do not count, so checking and then polishing the mix is
-fine. `final_bounce` uses the edit revision instead, since any change after
+**Final version**: `final_check` passes when the model's last `beat_report`
+still covers the final project. The music must be unchanged since that
+report: tracks and their names, clips, mutes, freezes, instruments and time
+signatures. Sidechains and section markers, which the report also reads, may
+change if the final project raises no warning the report lacked; adding a
+sidechain compressor can only clear one. Volume, pan and plug-in settings
+never count, so checking and then polishing the mix is fine. `final_bounce` uses the edit revision instead, since any change after
 a bounce changes the sound.
 
 An untouched project scores 0, even when its default tempo happens to fit.

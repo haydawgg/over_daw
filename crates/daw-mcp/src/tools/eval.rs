@@ -16,12 +16,44 @@
 
 use super::beat_report::{self, DrumOnsets, PartShape};
 
-/// True when `after` differs from `before` in anything `beat_report` reads,
-/// so a report on `before` no longer describes `after`. Mix moves (volume,
-/// pan, plug-in settings) do not count.
+/// The whole-song `beat_report` warnings of `p`, as `code:track_id` (or
+/// `code:song`) strings.
 #[must_use]
-pub fn beat_inputs_changed(before: &Project, after: &Project) -> bool {
-    beat_report::beat_inputs_changed(before, after)
+pub fn beat_report_warnings(p: &Project) -> HashSet<String> {
+    beat_report::report(p, &Map::new())
+        .ok()
+        .and_then(|r| r["findings"].as_array().cloned())
+        .into_iter()
+        .flatten()
+        .filter(|f| f["severity"] == "warn")
+        .map(|f| {
+            format!(
+                "{}:{}",
+                f["code"].as_str().unwrap_or("?"),
+                f["track_id"]
+                    .as_u64()
+                    .map_or_else(|| "song".to_owned(), |id| id.to_string())
+            )
+        })
+        .collect()
+}
+
+/// Whether a `beat_report` run on `checked` still covers `now`: the music
+/// (notes, clips, tracks, instruments, bar layout) is unchanged, and any
+/// other change it reads (markers, sidechains) raised no new warning.
+/// `checked_warnings` is [`beat_report_warnings`] of `checked`. Mix moves
+/// (volume, pan, plug-in settings) never count.
+#[must_use]
+pub fn report_still_current(
+    checked: &Project,
+    checked_warnings: &HashSet<String>,
+    now: &Project,
+) -> bool {
+    if !beat_report::beat_inputs_changed(checked, now) {
+        return true;
+    }
+    !beat_report::music_changed(checked, now)
+        && beat_report_warnings(now).is_subset(checked_warnings)
 }
 use super::*;
 use serde::Deserialize;
