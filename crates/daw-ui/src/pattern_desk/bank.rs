@@ -17,11 +17,22 @@ impl DawApp {
                 self.run_command(CommandId::DrumTrack, ui.ctx(), time);
             }
             ui.add_space(6.);
+            // `show_rows` trusts this height: a guess smaller than a real button
+            // row lets the last channels spill over "Clips on this channel".
+            let row_h = (ui.text_style_height(&egui::TextStyle::Button)
+                + 2.0 * ui.spacing().button_padding.y)
+                .max(ui.spacing().interact_size.y)
+                .max(19.0);
             egui::ScrollArea::vertical()
                 .id_salt("desk_channels")
-                .max_height((ui.available_height() * 0.46).clamp(80., 300.))
+                // Whole rows only, so the list never ends on half a channel.
+                .max_height({
+                    let step = row_h + ui.spacing().item_spacing.y;
+                    let h = (ui.available_height() * 0.46).clamp(80., 300.);
+                    (h / step).floor().max(2.0) * step
+                })
                 .auto_shrink([false, true])
-                .show_rows(ui, 26., self.project.tracks.len(), |ui, range| {
+                .show_rows(ui, row_h, self.project.tracks.len(), |ui, range| {
                     for i in range {
                         let track = &self.project.tracks[i];
                         ui.push_id(("channel", track.id), |ui| {
@@ -77,7 +88,7 @@ impl DawApp {
                     .id_salt(("desk_clips", track.id))
                     .max_height(250.)
                     .auto_shrink([false, true])
-                    .show_rows(ui, 24., count, |ui, range| {
+                    .show_rows(ui, row_h, count, |ui, range| {
                         let signatures = self.project.signature_map();
                         for i in range {
                             let (clip, name, kind, start) = if i < nm {

@@ -348,7 +348,7 @@ impl DawApp {
                                     let hit = p.hit(bank, lane as u8, step);
                                     let fill = match hit {
                                         Some(h) if h.accent => BRASS,
-                                        Some(_) => MINT,
+                                        Some(_) => crate::step_editor::lane_tint(lane),
                                         None if (col / 4).is_multiple_of(2) => SLATE,
                                         None => STRIPE,
                                     };
@@ -586,7 +586,11 @@ fn velocity_lane(
             );
             continue;
         };
-        let tint = if h.accent { BRASS } else { MINT };
+        let tint = if h.accent {
+            BRASS
+        } else {
+            crate::step_editor::lane_tint(usize::from(view.lane))
+        };
         let top = level(f32::from(h.velocity)).min(column.bottom() - 2.);
         let bar = Rect::from_min_max(pos2(column.left() + 1., top), column.right_bottom());
         let strength = 0.3 + 0.5 * f32::from(h.velocity) / 127.;

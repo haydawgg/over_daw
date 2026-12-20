@@ -285,17 +285,18 @@ pub(super) fn clip_menu(
         }
     }
     ui.separator();
-    if ui
-        .add(egui::Button::new(label(Id::Copy.menu_label())).shortcut_text(Id::Copy.shortcut(&ctx)))
-        .clicked()
-    {
-        action = Some(ClipAction::Copy);
-    }
+    // Cut, Copy, Paste: the order of the Edit menu and every other app.
     if ui
         .add(egui::Button::new(label(Id::Cut.menu_label())).shortcut_text(Id::Cut.shortcut(&ctx)))
         .clicked()
     {
         action = Some(ClipAction::Cut);
+    }
+    if ui
+        .add(egui::Button::new(label(Id::Copy.menu_label())).shortcut_text(Id::Copy.shortcut(&ctx)))
+        .clicked()
+    {
+        action = Some(ClipAction::Copy);
     }
     if let Some(paste) = paste_menu_item(
         ui,

@@ -443,17 +443,27 @@ impl TimelineView {
                 .allocate_exact_size(egui::vec2(gutter_width, ruler_height), egui::Sense::hover());
             ui.painter()
                 .rect_filled(spacer_rect, 0.0, theme::palette::SPACER);
-            ui.painter().text(
-                egui::pos2(spacer_rect.left() + 8.0, spacer_rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                "TRACKS",
-                egui::FontId::proportional(10.0),
-                theme::palette::TEXT_FAINT,
-            );
             let master_button = egui::Rect::from_center_size(
                 egui::pos2(spacer_rect.right() - 84.0, spacer_rect.center().y),
                 egui::vec2(54.0, 20.0),
             );
+            // A narrow gutter leaves no room beside Master and Tempo: drop the
+            // caption rather than paint "TRACK" under the Master button.
+            let caption = ui.painter().layout_no_wrap(
+                "TRACKS".to_owned(),
+                egui::FontId::proportional(10.0),
+                theme::palette::TEXT_FAINT,
+            );
+            if spacer_rect.left() + 8.0 + caption.size().x + 6.0 <= master_button.left() {
+                ui.painter().galley(
+                    egui::pos2(
+                        spacer_rect.left() + 8.0,
+                        spacer_rect.center().y - caption.size().y / 2.0,
+                    ),
+                    caption,
+                    theme::palette::TEXT_FAINT,
+                );
+            }
             if ui
                 .put(
                     master_button,
@@ -730,6 +740,28 @@ Right-click: set a punch locator or add a marker",
         #[cfg(test)]
         {
             self.last_tracks_viewport = (_tracks.inner_rect, given_bottom);
+        }
+        // Scrolled down, the top edge cuts through a track row. A short shade
+        // there says "more above" instead of leaving a stray sliver of buttons.
+        let scrolled = _tracks.state.clamped_offset().y;
+        if scrolled > 0.5 {
+            let top = _tracks.inner_rect;
+            let fade_h = scrolled.min(14.0);
+            let shade = theme::palette::SHADOW.gamma_multiply(0.55);
+            let mut mesh = egui::Mesh::default();
+            mesh.colored_vertex(top.left_top(), shade);
+            mesh.colored_vertex(top.right_top(), shade);
+            mesh.colored_vertex(
+                egui::pos2(top.right(), top.top() + fade_h),
+                egui::Color32::TRANSPARENT,
+            );
+            mesh.colored_vertex(
+                egui::pos2(top.left(), top.top() + fade_h),
+                egui::Color32::TRANSPARENT,
+            );
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            ui.painter().with_clip_rect(top).add(mesh);
         }
         self.apply_drag_autoscroll(ui, lanes_viewport, h_scroll_x, canvas_width, px_per_tick);
 

@@ -214,7 +214,7 @@ fn recent_projects(ui: &mut egui::Ui, recent: &[PathBuf], choice: &mut Option<Ch
     }
     ui.add_space(6.0);
     let browse = ui.add(
-        theme::Button::new("Browse for setup…")
+        theme::Button::new("Use another project’s setup…")
             .small()
             .tooltip(SETUP_HINT),
     );

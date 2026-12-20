@@ -90,6 +90,8 @@ impl DawApp {
                 egui::ScrollArea::vertical()
                     .max_height((height - 72.0).max(180.0))
                     .show(ui, |ui| {
+                        // Keep wrapped text clear of the floating scrollbar.
+                        ui.set_max_width(ui.available_width() - 16.0);
                         for topic in TOPICS {
                             ui.label(theme::heading(topic.title));
                             for step in topic.steps {

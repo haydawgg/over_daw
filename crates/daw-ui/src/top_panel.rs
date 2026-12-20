@@ -141,7 +141,7 @@ impl DawApp {
                         ui.separator();
                         let inspector_open = *self.inspector_open_mut(compact);
                         self.command_toggle(ui, Id::Inspector, inspector_open, ui_time);
-                        if ui.selectable_label(self.coproducer.panel_open, "Co-Producer MCP").clicked() {
+                        if ui.selectable_label(self.coproducer.panel_open, "Co-Producer").clicked() {
                             self.coproducer.panel_open = !self.coproducer.panel_open;
                             ui.close();
                         }
@@ -346,7 +346,9 @@ impl DawApp {
                             self.doc.title_draft = None;
                         }
                     } else {
-                        let max_chars = if micro { 4 } else if !quick_learn { 5 } else if tiny { 8 } else if compact || width < 1300.0 { 12 } else { 22 };
+                        // 1280 px (a common laptop width) has room for a 15-character name such
+                        // as "OverDAW Starter" before the centered view switch.
+                        let max_chars = if micro { 4 } else if !quick_learn { 5 } else if tiny { 8 } else if compact || width < 1240.0 { 12 } else if width < 1300.0 { 15 } else { 22 };
                         let title: String = if self.project.name.chars().count() > max_chars {
                             let short: String =
                                 self.project.name.chars().take(max_chars - 2).collect();
@@ -506,7 +508,7 @@ impl DawApp {
                                         role::DANGER
                                     })
                                     .toggled(self.coproducer.panel_open, role::ACCENT, OnStyle::Tint)
-                                    .tooltip("Live Co-Producer MCP server settings, stdio bridge config, and activity"),
+                                    .tooltip("Co-Producer: let an AI client work in this project, and see what it did"),
                             )
                             .clicked()
                         {
@@ -924,7 +926,7 @@ mod tests {
     fn coproducer_is_reachable_in_the_view_menu_and_toolbar() {
         let mut compact = Header::new(960.);
         compact.click("View");
-        compact.click("Co-Producer MCP");
+        compact.click("Co-Producer");
         assert!(compact.app.coproducer.panel_open);
         for (width, label) in [(1280., "AI"), (1920., "Co-Producer")] {
             let mut header = Header::new(width);

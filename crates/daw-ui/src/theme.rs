@@ -2886,25 +2886,25 @@ pub fn paint_icon(painter: &egui::Painter, icon: Icon, center: Pos2, size: f32, 
             }
         }
         Icon::Sliders => {
-            // Left-sidebar panel: a filled sidebar strip, a divider, and control rows
-            // in the remaining area.
-            let r = Rect::from_center_size(center, vec2(size * 0.92, size * 0.76));
-            painter.rect_stroke(r, 1.5, thin, StrokeKind::Inside);
-            let split_x = r.left() + size * 0.28;
+            // Left-sidebar panel: a window outline with its left third filled. The
+            // panel and keyboard glyphs sit side by side in the top bar, so each
+            // keeps one bold, distinct shape (and a little more size) instead of
+            // fine detail that blurs at 13 px.
+            let size = size * 1.15;
+            let r = Rect::from_center_size(center, vec2(size * 0.95, size * 0.78));
+            painter.rect_stroke(r, 2.0, thin, StrokeKind::Inside);
+            let split_x = r.left() + r.width() * 0.36;
             let sidebar = Rect::from_min_max(
                 pos2(r.left() + 1.0, r.top() + 1.0),
                 pos2(split_x, r.bottom() - 1.0),
             );
-            painter.rect_filled(sidebar, 1.0, color.gamma_multiply(0.85));
-            painter.line_segment([pos2(split_x, r.top()), pos2(split_x, r.bottom())], thin);
-            for (y, x) in [(-0.19, 0.20), (0.0, 0.06), (0.19, 0.14)] {
-                painter.line_segment([p(-0.08, y), p(0.38, y)], thin);
-                painter.circle_filled(p(x, y), (size * 0.09).max(1.2), color);
-            }
+            painter.rect_filled(sidebar, 1.0, color);
         }
         Icon::Piano => {
             // Mini piano: white-key divisions full height, two black keys hanging
             // from the top edge between the white keys.
+            let size = size * 1.15;
+            let p = |dx: f32, dy: f32| center + vec2(dx * size, dy * size);
             let r = Rect::from_center_size(center, vec2(size * 0.92, size * 0.72));
             painter.rect_stroke(r, 1.5, thin, StrokeKind::Inside);
             for dx in [-0.23, 0.0, 0.23] {

@@ -326,7 +326,13 @@ impl MixerView {
                 .find(|(t, _)| t == target)
                 .map(|(_, b)| b.as_str())
         };
-        let show_fx = !compact || self.show_fx_in_compact;
+        // A short window (720p laptops) cannot fit inserts, filter and trim *and* a
+        // usable fader. Fold the effect rows away, like a narrow window does, before
+        // the faders drop below about 140 px; the Effects toggle brings them back.
+        let fx_overhead = self.strip_overhead[1].unwrap_or(205.0) + 44.0;
+        let short = ui.available_height() - 40.0 - fx_overhead < 140.0;
+        let fold_fx = compact || short;
+        let show_fx = !fold_fx || self.show_fx_in_compact;
         let any_clipped =
             self.master_meter.clipped || self.track_meters.values().any(|m| m.clipped);
 
@@ -339,7 +345,7 @@ impl MixerView {
             if has_returns && !self.field_mode {
                 self.send_picker(ui, project);
             }
-            if compact
+            if fold_fx
                 && !self.field_mode
                 && self.send_return.is_none()
                 && ui
@@ -347,7 +353,7 @@ impl MixerView {
                         Button::new("Effects")
                             .small()
                             .toggled(self.show_fx_in_compact, role::ACCENT, OnStyle::Tint)
-                            .tooltip("Show filter and delay controls on each strip"),
+                            .tooltip("Show inserts, filter and trim on each strip (hidden to keep the faders tall)"),
                     )
                     .clicked()
             {
@@ -653,6 +659,11 @@ impl MixerView {
                                                             } else if track.is_group() {
                                                                 theme::badge(ui, "GRP", role::ACCENT);
                                                             }
+                                                            // Name reads from the left, like the Master
+                                                            // strip and the track list; the badge stays right.
+                                                            ui.with_layout(
+                                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                                |ui| {
                                                             let title = ui
                                                                 .add(
                                                                     egui::Label::new(
@@ -710,6 +721,8 @@ impl MixerView {
                                                                     ui.close();
                                                                 }
                                                             });
+                                                                },
+                                                            );
                                                         },
                                                     );
                                                 });
@@ -809,15 +822,20 @@ impl MixerView {
                                                             if ui
                                                                 .add_enabled(
                                                                     !frozen_rack,
-                                                                    Button::new(
-                                                                        if bypassed {
-                                                                            "○"
+                                                                    // A power light: green while the insert
+                                                                    // runs, dim when bypassed.
+                                                                    Button::new("")
+                                                                        .leading_dot(if bypassed {
+                                                                            palette::TEXT_FAINT
                                                                         } else {
-                                                                            "●"
-                                                                        },
-                                                                    )
-                                                                    .small()
-                                                                    .tooltip("Bypass this insert"),
+                                                                            role::ONLINE
+                                                                        })
+                                                                        .small()
+                                                                        .tooltip(if bypassed {
+                                                                            "Bypassed: click to turn this insert back on"
+                                                                        } else {
+                                                                            "On: click to bypass this insert"
+                                                                        }),
                                                                 )
                                                                 .clicked()
                                                             {
@@ -3130,7 +3148,7 @@ pub(crate) fn pan_drag_value(percent: &mut f32) -> egui::DragValue<'_> {
         .custom_parser(theme::keep_unedited(original, shown, parse_pan))
 }
 
-fn parse_pan(text: &str) -> Option<f64> {
+pub(crate) fn parse_pan(text: &str) -> Option<f64> {
     let text = text.trim().to_ascii_uppercase();
     if text == "C" || text.is_empty() {
         return Some(0.0);

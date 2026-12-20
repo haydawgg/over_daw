@@ -167,8 +167,7 @@ impl DawApp {
                 self.coproducer.server = Some(server);
             }
             Err(err) => {
-                self.coproducer.last_error =
-                    Some(format!("Failed to start Co-Producer MCP: {err}"));
+                self.coproducer.last_error = Some(format!("Failed to start Co-Producer: {err}"));
                 self.coproducer.enabled = false;
             }
         }
@@ -300,10 +299,16 @@ impl DawApp {
             return;
         }
         let mut open = true;
-        egui::Window::new("Co-Producer MCP")
+        // Open beside the AI button (top right, under the transport), not over the
+        // menu bar, and only as tall as its contents until the user resizes it.
+        let screen = ctx.content_rect();
+        let width = 440.0_f32.min(screen.width() - 24.0);
+        egui::Window::new("Co-Producer")
+            .id(crate::modal_focus::Window::CoProducer.id())
             .open(&mut open)
-            .default_width(484.0)
-            .default_height(620.0)
+            .default_width(width)
+            .default_pos(egui::pos2(screen.right() - width - 16.0, screen.top() + 104.0))
+            .max_height((screen.height() - 140.0).max(240.0))
             .vscroll(true)
             .resizable(true)
             .show(ctx, |ui| {
@@ -321,7 +326,7 @@ impl DawApp {
                     ui.colored_label(status.1, format!("● {}", status.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .checkbox(&mut self.coproducer.enabled, "Enable Server")
+                            .checkbox(&mut self.coproducer.enabled, "Allow AI clients")
                             .changed()
                         {
                             if self.coproducer.enabled {
@@ -357,11 +362,11 @@ impl DawApp {
                         }
                     });
                 }
-                ui.collapsing("MCP client connection", |ui| self.draw_mcp_connection(ui, ctx));
+                ui.collapsing("Connect an AI client (MCP)", |ui| self.draw_mcp_connection(ui, ctx));
                 ui.separator();
                 ui.label(theme::micro_heading("Recent Co-Producer Activity"));
                 if self.coproducer.activity_log.is_empty() {
-                    ui.weak("No agent calls yet. Connect an MCP client to jam live.");
+                    ui.weak("No AI activity yet. Tick Allow AI clients, then connect one below.");
                 } else {
                     egui::ScrollArea::vertical()
                         .max_height(140.0)
@@ -414,7 +419,7 @@ impl DawApp {
                 "Stdio connects to the last enabled window. Reconnect after switching projects.",
             );
         } else {
-            ui.weak("Enable the server to connect a client.");
+            ui.weak("Tick Allow AI clients above to connect one.");
         }
     }
 

@@ -1857,13 +1857,21 @@ impl DawApp {
             ui.horizontal(|ui| {
                 if let Some((index, count)) = slot {
                     if ui
-                        .add_enabled(index > 0, Button::new("←").small())
+                        .add_enabled(
+                            index > 0,
+                            Button::new("←")
+                                .small()
+                                .tooltip("Move earlier in the chain"),
+                        )
                         .clicked()
                     {
                         *request = Some(ChainRequest::MoveEffect(index, -1));
                     }
                     if ui
-                        .add_enabled(index + 1 < count, Button::new("→").small())
+                        .add_enabled(
+                            index + 1 < count,
+                            Button::new("→").small().tooltip("Move later in the chain"),
+                        )
                         .clicked()
                     {
                         *request = Some(ChainRequest::MoveEffect(index, 1));
@@ -2000,7 +2008,22 @@ impl DawApp {
             let params = self.chain_params(instance_id, ui_time);
             // Curated built-in preset pills (one undo step each).
             let presets = daw_plugins::host_api::builtin_presets_for(&cfg.plugin_id);
-            if !presets.is_empty() {
+            if presets.len() > 2 && !expanded {
+                // On a narrow card the pills wrap onto two rows and push the
+                // device's own face (the EQ curve) below a short pane: one menu
+                // keeps the face in view.
+                ui.menu_button("Presets ▾", |ui| {
+                    for preset in &presets {
+                        if ui.button(preset.name).clicked() {
+                            *request = Some(ChainRequest::BuiltinPreset {
+                                role: role_slot,
+                                params: preset.params,
+                            });
+                            ui.close();
+                        }
+                    }
+                });
+            } else if !presets.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     for preset in &presets {

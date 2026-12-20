@@ -865,21 +865,28 @@ impl DawApp {
                 if let Some(host) = &self.audio.host {
                     theme::badge(ui, "Active output", role::ONLINE);
                     ui.label(theme::heading(&host.device_name));
-                    ui.weak(format!(
-                        "{} · {} Hz · {} ch",
-                        host.host_id.name(), host.sample_rate, host.channels
-                    ));
+                    // One line of facts, one separator style, so it wraps as a unit.
+                    let mut facts = vec![
+                        host.host_id.name().to_string(),
+                        format!("{} Hz", host.sample_rate),
+                        format!("{} ch", host.channels),
+                    ];
                     if let Some(s) = self.latest_telemetry.filter(|s| s.block_frames > 0) {
                         let buffer_ms = 1000. * s.block_frames as f64 / host.sample_rate as f64;
-                        ui.weak(format!("{} frames · {buffer_ms:.1} ms buffer", s.block_frames));
+                        facts.push(format!("{} frames ({buffer_ms:.1} ms)", s.block_frames));
                     }
                     let delay = host.playback_delay_us.load(Ordering::Relaxed);
-                    if delay > 0 {
-                        ui.weak(format!("{:.1} ms output", delay as f64 / 1000.))
-                            .on_hover_text("Driver estimate from the callback to playback. Input latency is separate.");
+                    let delay_known = delay > 0;
+                    facts.push(if delay_known {
+                        format!("{:.1} ms output", delay as f64 / 1000.)
                     } else {
-                        ui.weak("Output delay unavailable");
-                    }
+                        "output delay unknown".to_owned()
+                    });
+                    ui.weak(facts.join(" · ")).on_hover_text(if delay_known {
+                        "Output delay is the driver's estimate from the callback to playback. Input latency is separate."
+                    } else {
+                        "This driver does not report its output delay."
+                    });
                 }
             });
             ui.horizontal(|ui| {

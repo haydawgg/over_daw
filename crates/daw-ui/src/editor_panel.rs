@@ -359,7 +359,11 @@ impl DawApp {
             } else {
                 80.0
             };
-            let cue_max_h = (avail_h - if compact { 90.0 } else { 200.0 }).max(timeline_h);
+            // Take the bar from the arrangement before the editor: below about
+            // 250 px the note editor is down to a row or two and stops being useful.
+            let cue_max_h = (avail_h - if compact { 90.0 } else { 250.0 })
+                .max(min_timeline_h + cue_bar_h)
+                .max(timeline_h);
             let timeline_h = (timeline_h + cue_bar_h).min(cue_max_h);
 
             let mut new_pattern = false;

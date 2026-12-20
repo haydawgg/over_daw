@@ -51,7 +51,8 @@ impl DawApp {
     }
 
     /// "EDITING Drums 2 · Beat · bar 5" and, while a track is armed,
-    /// "RECORDING TO Lead Synth" in the record red (filled while a take runs).
+    /// "ARMED Lead Synth" (muted), which becomes a filled red
+    /// "RECORDING TO Lead Synth" while a take runs.
     pub(crate) fn draw_target_chips(&self, ui: &mut egui::Ui) {
         if let Some((track, detail)) = self.editing_target() {
             let text = match &detail {
@@ -61,13 +62,14 @@ impl DawApp {
             target_chip(ui, "EDITING", &text, role::ACCENT, false);
         }
         if let Some(track) = self.recording_target() {
-            target_chip(
-                ui,
-                "RECORDING TO",
-                &track,
-                role::RECORD,
-                self.is_recording(),
-            );
+            // Red means a take is running everywhere else in the app, so an
+            // armed-but-stopped track reads as a quiet "ARMED" chip and only
+            // turns into the red "RECORDING TO" while the take records.
+            if self.is_recording() {
+                target_chip(ui, "RECORDING TO", &track, role::RECORD, true);
+            } else {
+                target_chip(ui, "ARMED", &track, theme::palette::TEXT_MUTED, false);
+            }
         }
     }
 }
@@ -97,10 +99,10 @@ fn target_chip(ui: &mut egui::Ui, caption: &str, name: &str, color: egui::Color3
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{caption} {name}"))
     });
-    response.on_hover_text(if caption == "EDITING" {
-        "Step and note edits go to this track and clip"
-    } else {
-        "A take records to this armed track"
+    response.on_hover_text(match caption {
+        "EDITING" => "Step and note edits go to this track and clip",
+        "ARMED" => "Press Record to record a take on this armed track",
+        _ => "A take is recording to this track",
     });
     let painter = ui.painter_at(rect);
     if solid {

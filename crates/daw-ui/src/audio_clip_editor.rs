@@ -104,13 +104,19 @@ impl AudioClipEditor {
             -60.0
         };
         ui.horizontal_wrapped(|ui| {
-            ui.strong(format!("Audio Clip — {track_name} / {}", snapshot.name));
+            // "Vocal" when the clip is named after its track, else "Take 2 on Vocal".
+            let heading = if snapshot.name.trim().is_empty() || snapshot.name == track_name {
+                track_name.clone()
+            } else {
+                format!("{} on {track_name}", snapshot.name)
+            };
+            ui.strong(heading);
             ui.separator();
             ui.label(
                 egui::RichText::new(format!(
-                    "Start: {}  |  Len: {} ticks",
+                    "Start {}  ·  {}",
                     meter.position(snapshot.start_tick),
-                    snapshot.length_ticks
+                    clip_length_label(&tempo, snapshot.start_tick, snapshot.length_ticks),
                 ))
                 .small()
                 .monospace(),
@@ -262,7 +268,18 @@ impl AudioClipEditor {
                     if ui.add(id.button(ui.ctx())).clicked(){out.transcribe=Some(id);ui.close();}
                 }
             });
-            if ui.add(Button::danger("Delete Clip").small()).clicked() {
+            ui.separator();
+            // Quiet, last in the row: deleting is one key away and in the clip
+            // menu, so it should not shout between routine tools.
+            if ui
+                .add(
+                    Button::new("Delete")
+                        .kind(theme::Kind::Ghost)
+                        .small()
+                        .tooltip(crate::CommandId::Delete.hint(ui.ctx(), "Delete this clip")),
+                )
+                .clicked()
+            {
                 out.delete_clip = true;
             }
         });
@@ -433,19 +450,25 @@ impl AudioClipEditor {
                     ui.weak("Loading audio…");
                 }
             } else if let Some(buf) = &buffer {
+                // One line for the source (full path on hover) keeps the
+                // waveform tall in a short window.
                 ui.label(format!(
-                    "{} Hz stereo · {:.2} s",
+                    "{} · {} Hz stereo · {:.2} s",
+                    crate::project_files::media_name(source),
                     buf.sample_rate,
                     buf.duration_secs()
-                ));
+                ))
+                .on_hover_text(&snapshot.file_path);
             }
         });
-        ui.collapsing(crate::project_files::media_name(source), |ui| {
-            ui.label(&snapshot.file_path);
-            if let Some(error) = failure {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-        });
+        if buffer.is_none() {
+            ui.collapsing(crate::project_files::media_name(source), |ui| {
+                ui.label(&snapshot.file_path);
+                if let Some(error) = failure {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+            });
+        }
 
         self.draw_canvas(
             ui,
@@ -1392,6 +1415,18 @@ impl crate::DawApp {
 /// Fade gain used for the canvas shading (mirrors the engine curves).
 fn eval_fade_gain(x: f32, curve: FadeCurve) -> f32 {
     curve.eval(x)
+}
+
+/// "16 beats · 8.00 s" for a clip `length` ticks long starting at `start`.
+fn clip_length_label(tempo: &daw_core::TempoMap, start: u64, length: u64) -> String {
+    let beats = length as f64 / f64::from(daw_core::time::PPQ);
+    let beats = if beats.fract().abs() < 1e-6 {
+        format!("{beats:.0} beats")
+    } else {
+        format!("{beats:.2} beats")
+    };
+    let secs = tempo.tick_to_seconds(start.saturating_add(length)) - tempo.tick_to_seconds(start);
+    format!("{beats} · {secs:.2} s")
 }
 
 #[cfg(test)]

@@ -424,12 +424,14 @@ impl DawApp {
             }
             let mut pan = s.pan * 100.;
             let mut db = mixer::gain_to_db(s.gain);
+            let (pan_exact, pan_shown) = (f64::from(pan), mixer::format_pan(s.pan));
+            let (db_exact, db_shown) = (f64::from(db), format!("{db:.1} dB"));
             let pan_label = ui.label(if s.vca {
                 "Pan · none on a VCA"
             } else if s.pan_read {
                 "Pan · automated"
             } else {
-                "Stereo pan (%)"
+                "Pan"
             });
             let r = ui
                 .add_enabled(
@@ -437,7 +439,15 @@ impl DawApp {
                     egui::Slider::new(&mut pan, -100.0..=100.)
                         // Never quantize a saved/automated value merely by showing it.
                         .clamping(egui::SliderClamping::Edits)
-                        .step_by(1.),
+                        .step_by(1.)
+                        // Same "L30 / C / R30" as the mixer and inspector; clicking into
+                        // the box and out again keeps the exact value.
+                        .custom_formatter(|v, _| mixer::format_pan((v / 100.0) as f32))
+                        .custom_parser(theme::keep_unedited(
+                            pan_exact,
+                            pan_shown,
+                            mixer::parse_pan,
+                        )),
                 )
                 .labelled_by(pan_label.id);
             if r.changed() {
@@ -447,14 +457,18 @@ impl DawApp {
             let level_label = ui.label(if s.level_read {
                 "Level · automated"
             } else {
-                "Output level (dB)"
+                "Level"
             });
             let r = ui
                 .add_enabled(
                     !s.fixed && !s.level_read,
                     egui::Slider::new(&mut db, -60.0..=3.5)
                         .clamping(egui::SliderClamping::Edits)
-                        .step_by(0.1),
+                        .step_by(0.1)
+                        .custom_formatter(|v, _| format!("{v:.1} dB"))
+                        .custom_parser(theme::keep_unedited(db_exact, db_shown, |text| {
+                            text.trim().trim_end_matches("dB").trim().parse().ok()
+                        })),
                 )
                 .labelled_by(level_label.id);
             if r.changed() {

@@ -547,6 +547,15 @@ impl Editor {
             ui.weak("No matching commands");
             return changed;
         }
+        // Keep each group together (stable, so commands keep their order).
+        let order = [
+            "General",
+            "Editing",
+            "Piano roll",
+            "Arrangement",
+            "Computer",
+        ];
+        rows.sort_by_key(|row| order.iter().position(|g| *g == row.2));
         let wide = ui.available_width() > 660.;
         let key_width = if wide {
             210.
@@ -575,13 +584,16 @@ impl Editor {
                     let actions = rect.right() - 130.;
                     let key_x = actions - key_width - 8.;
                     let label_x = rect.left() + if wide { 112. } else { 0. };
-                    if wide {
+                    // Name each group once, on its first row, like the Reference
+                    // tab's headings, instead of repeating it down every row.
+                    let first_of_group = idx == 0 || rows[idx - 1].2 != *group;
+                    if wide && first_of_group {
                         ui.painter().text(
                             egui::pos2(rect.left(), rect.center().y),
                             egui::Align2::LEFT_CENTER,
                             *group,
-                            egui::FontId::proportional(12.),
-                            theme::palette::TEXT_FAINT,
+                            egui::FontId::new(12., theme::semibold()),
+                            theme::palette::TEXT_MUTED,
                         );
                     }
                     let color = if *modified {
@@ -674,7 +686,12 @@ impl DawApp {
 pub(crate) fn display(ctx: &egui::Context, shortcut: &egui::KeyboardShortcut) -> String {
     let text = ctx.format_shortcut(shortcut);
     let name = shortcut.logical_key.name();
-    let symbol = shortcut.logical_key.symbol_or_name();
+    // egui spells Minus as the typographic "−", which is not ASCII punctuation;
+    // show the key cap's own "-" so Zoom Out reads "Ctrl+-" beside "Ctrl+=".
+    let symbol = match shortcut.logical_key {
+        egui::Key::Minus => "-",
+        key => key.symbol_or_name(),
+    };
     let punctuation = symbol.len() == 1 && symbol.bytes().all(|b| b.is_ascii_punctuation());
     match text.strip_suffix(name) {
         Some(prefix) if punctuation && name != symbol => format!("{prefix}{symbol}"),
@@ -686,6 +703,16 @@ pub(crate) fn display(ctx: &egui::Context, shortcut: &egui::KeyboardShortcut) ->
 mod tests {
     use super::*;
     use crate::modal_focus::EditorFocus;
+
+    #[test]
+    fn zoom_keys_read_as_their_key_caps() {
+        let ctx = egui::Context::default();
+        let minus = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Minus);
+        let equals = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Equals);
+        let (minus, equals) = (display(&ctx, &minus), display(&ctx, &equals));
+        assert!(minus.ends_with('-') && !minus.contains("Minus"), "{minus}");
+        assert!(equals.ends_with('='), "{equals}");
+    }
 
     fn assign(editor: &mut Editor, id: Id, key: &str) {
         editor.change(id, Change::Assign(key.into())).unwrap();
