@@ -18,7 +18,7 @@ pub struct SongSection {
 
 impl SongSection {
     pub fn length_ticks(&self) -> u64 {
-        self.end_tick - self.start_tick
+        self.end_tick.saturating_sub(self.start_tick)
     }
 }
 
@@ -55,11 +55,14 @@ impl Project {
         let meter = self.signature_map();
         let end = self.content_end_tick().max(meter.shift_bars(last_start, 1));
         let bar = meter.bar_tick(meter.bar_index(end));
-        if bar < end {
+        let rounded = if bar < end {
             meter.shift_bars(bar, 1)
         } else {
             end
-        }
+        };
+        // Bar arithmetic saturates at the end of time: a marker there must
+        // still start a section that ends at or after it.
+        rounded.max(end).max(last_start)
     }
 
     /// The song's sections in time order. The last runs to the end of the
@@ -219,6 +222,24 @@ mod tests {
         project.add_section(0, "Intro");
         project.add_section(2 * bar, "Verse");
         (project, bar)
+    }
+
+    #[test]
+    fn a_marker_at_the_end_of_time_never_makes_a_backwards_section() {
+        for tick in [u64::MAX, u64::MAX - 1] {
+            let (mut project, _) = song();
+            let far = project.add_section(tick, "Far");
+            let section = project.section(far).unwrap();
+            assert!(section.end_tick >= section.start_tick, "marker at {tick}");
+            assert_eq!(
+                section.length_ticks(),
+                section.end_tick - section.start_tick
+            );
+            // Repeating it is a no-op rather than an overflow.
+            assert!(project.duplicate_section(far));
+            // Copying it after itself must not overflow either (refusing is fine).
+            let _ = project.copy_section_to(far, section.end_tick);
+        }
     }
 
     #[test]

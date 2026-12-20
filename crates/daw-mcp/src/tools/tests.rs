@@ -865,6 +865,34 @@ fn first_context_is_bounded_and_never_starts_a_scan_or_edits() {
 }
 
 #[test]
+fn list_plugins_past_the_end_offset_neither_panics_nor_wraps_next_offset() {
+    let mut host = TestHost {
+        discovered: installed(150),
+        ..TestHost::default()
+    };
+    let page = call_tool(&mut host, "list_plugins", &json!({ "offset": u64::MAX })).unwrap();
+    assert_eq!(page["returned"], 0);
+    assert!(page.get("next_offset").is_none(), "{page}");
+}
+
+#[test]
+fn long_folder_names_are_cut_like_a_reopened_project_cuts_them() {
+    let mut host = TestHost::default();
+    let long = "f".repeat(300);
+    let made = call_tool(
+        &mut host,
+        "create_track",
+        &json!({"name": "Pad", "folder": long}),
+    )
+    .unwrap();
+    let id = made["track_id"].as_u64().unwrap();
+    let saved = host.project.track(id).unwrap().folder.clone();
+    assert_eq!(saved.chars().count(), daw_core::MAX_FOLDER_CHARS);
+    let reopened = Project::from_json(&host.project.to_json_pretty().unwrap()).unwrap();
+    assert_eq!(reopened.track(id).unwrap().folder, saved);
+}
+
+#[test]
 fn list_plugins_starts_one_scan_pages_and_filters_by_format() {
     let mut host = TestHost {
         discovered: installed(150),

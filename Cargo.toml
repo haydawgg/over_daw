@@ -25,7 +25,7 @@ daw-plugins = { path = "crates/daw-plugins" }
 daw-save = { path = "crates/daw-save" }
 daw-transcribe = { path = "crates/daw-transcribe" }
 serde = { version = "1.0", features = ["derive", "rc"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 cpal = "0.18"
 rtrb = "0.4"
 hound = "3.5"
