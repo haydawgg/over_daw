@@ -24,7 +24,7 @@ const SCORED_ELSEWHERE: &[&str] = &["two_section_arrangement"];
 /// `code:song`) strings.
 #[must_use]
 pub fn beat_report_warnings(p: &Project) -> HashSet<String> {
-    beat_report::report(p, &Map::new())
+    beat_report::full_report(p, &Map::new())
         .ok()
         .and_then(|r| r["findings"].as_array().cloned())
         .into_iter()
@@ -411,7 +411,8 @@ pub fn score(project: &Project, brief: &Brief, evidence: &Evidence<'_>) -> Value
         summary,
     } = *evidence;
     let mut card = Card::default();
-    let report = beat_report::report(project, &Map::new()).unwrap_or_else(|e| json!({"error":e}));
+    let report =
+        beat_report::full_report(project, &Map::new()).unwrap_or_else(|e| json!({"error":e}));
     let bars = report["window"]["bar_count"].as_u64().unwrap_or(0);
     let warnings: Vec<&str> = report["findings"]
         .as_array()
@@ -470,8 +471,10 @@ pub fn score(project: &Project, brief: &Brief, evidence: &Evidence<'_>) -> Value
             "craft",
             "beat_report",
             16.,
-            Some(16. - 4. * n as f64),
-            if n == 0 {
+            (report["partial"] != true).then_some(16. - 4. * n as f64),
+            if report["partial"] == true {
+                report["verdict"].as_str().unwrap_or_default().to_owned()
+            } else if n == 0 {
                 "No beat_report warnings.".into()
             } else {
                 format!("{n} beat_report warning(s): {}", charged.join(", "))

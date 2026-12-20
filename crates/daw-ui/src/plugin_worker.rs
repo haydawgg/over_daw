@@ -269,11 +269,28 @@ pub(crate) fn mcp_bounce_controlled(
     job: McpBounce,
     cancel: Option<&AtomicBool>,
 ) -> Result<serde_json::Value, String> {
+    supervised_bounce(job, cancel, "--mcp-bounce")
+}
+
+// Only the desktop audition worker can request the private two-output render.
+pub(crate) fn comparison_bounce(
+    job: McpBounce,
+    cancel: &AtomicBool,
+) -> Result<serde_json::Value, String> {
+    supervised_bounce(job, Some(cancel), "--mcp-compare")
+}
+
+fn supervised_bounce(
+    job: McpBounce,
+    cancel: Option<&AtomicBool>,
+    mode: &str,
+) -> Result<serde_json::Value, String> {
     let workspace =
         daw_mcp::analysis::bounce_workspace(&job.project, job.origin.as_deref(), &job.args)?;
     fn run(
         job: McpBounce,
         workspace: &Path,
+        mode: &str,
         cancel: Option<&AtomicBool>,
     ) -> io::Result<Result<serde_json::Value, String>> {
         let dir = tempfile::tempdir()?;
@@ -282,7 +299,7 @@ pub(crate) fn mcp_bounce_controlled(
         serde_json::to_writer(fs::File::create(&input)?, &job)?;
         drop(job);
         child(
-            "--mcp-bounce",
+            mode,
             &input,
             &output,
             Some(workspace),
@@ -294,8 +311,58 @@ pub(crate) fn mcp_bounce_controlled(
         )?;
         Ok(serde_json::from_reader(fs::File::open(output)?)?)
     }
-    run(job, workspace.path(), cancel)
+    run(job, workspace.path(), mode, cancel)
         .map_err(|err| format!("Offline bounce worker failed: {err}"))?
+}
+
+// No second plug-in instance for listening. Capture only the requested frames
+// at float precision while the normal full-song exporter writes the guard WAV.
+fn render_comparison_job(job: McpBounce) -> Result<serde_json::Value, String> {
+    let frames: [u64; 2] =
+        serde_json::from_value(job.args["capture_frames"].clone()).map_err(|e| e.to_string())?;
+    let path = Path::new(
+        job.args["output_path"]
+            .as_str()
+            .ok_or("Missing comparison output")?,
+    );
+    let (summary, samples) =
+        daw_engine::export::export_comparison(&job.project, path, job.origin.as_deref(), frames)
+            .map_err(|e| format!("Comparison render failed: {e}"))?;
+    if !summary.omissions.is_empty()
+        || summary.latency_capped
+        || samples.len() as u64 != (frames[1] - frames[0]) * 2
+    {
+        return Err(
+            "Incomplete comparison render. Check media, selection and plug-in latency.".into(),
+        );
+    }
+    let file =
+        fs::File::create_new(path.with_extension("preview.wav")).map_err(|e| e.to_string())?;
+    let mut writer = hound::WavWriter::new(
+        io::BufWriter::new(file),
+        hound::WavSpec {
+            channels: 2,
+            sample_rate: 48000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    for &s in &samples {
+        writer.write_sample(s).map_err(|e| e.to_string())?;
+    }
+    writer.finalize().map_err(|e| e.to_string())?;
+    let (left, right) = samples
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[l, r]| (l, r))
+        .unzip();
+    let audio = daw_core::DecodedAudio::from_channels(48000, left, right, Vec::new());
+    let mix = daw_mcp::analysis::analyze_decoded_audio(&audio, None);
+    Ok(
+        serde_json::json!({"partial":false,"latency_capped":false,"captured":true,"mix":mix,"frames":summary.frames_written}),
+    )
 }
 
 pub fn run_requested() -> Option<io::Result<()>> {
@@ -305,6 +372,7 @@ pub fn run_requested() -> Option<io::Result<()>> {
         && mode != "--render-wav"
         && mode != "--probe-clap"
         && mode != "--mcp-bounce"
+        && mode != "--mcp-compare"
     {
         return None;
     }
@@ -321,7 +389,7 @@ pub fn run_requested() -> Option<io::Result<()>> {
             let plugins = daw_engine::clap_host::scan_clap_plugins_in_checked(&[input])
                 .map_err(|err| io::Error::other(err.to_string()))?;
             serde_json::to_vec(&plugins)?
-        } else if mode == "--mcp-bounce" {
+        } else if mode == "--mcp-bounce" || mode == "--mcp-compare" {
             // The worker must also stop if the desktop exits during a hung plug-in call.
             std::thread::spawn(|| {
                 std::thread::sleep(MCP_WORKER_TIMEOUT + Duration::from_secs(5));
@@ -330,12 +398,16 @@ pub fn run_requested() -> Option<io::Result<()>> {
             let job: McpBounce = serde_json::from_reader(fs::File::open(input)?)?;
             let workspace =
                 progress_path.ok_or_else(|| io::Error::other("Missing bounce directory"))?;
-            serde_json::to_vec(&daw_mcp::analysis::bounce_in_worker(
-                &job.project,
-                job.origin.as_deref(),
-                &job.args,
-                &workspace,
-            ))?
+            if mode == "--mcp-compare" {
+                serde_json::to_vec(&render_comparison_job(job))?
+            } else {
+                serde_json::to_vec(&daw_mcp::analysis::bounce_in_worker(
+                    &job.project,
+                    job.origin.as_deref(),
+                    &job.args,
+                    &workspace,
+                ))?
+            }
         } else if mode == "--probe-clap" {
             // Hard stop: a hung plug-in must never outlive the check, even
             // when the app that started it has already quit (the parent's

@@ -45,6 +45,7 @@ pub(crate) struct CoProducerState {
     pub(crate) last_error: Option<String>,
     pub(crate) activity_log: VecDeque<String>,
     audition: Option<audition::Audition>,
+    render_cache: audition::Cache,
     highlight: Option<(u64, u64, Vec<u32>, f64)>,
     memory: daw_mcp::tools::SessionMemory,
     preview: Option<daw_mcp::tools::BatchPreview>,
@@ -68,6 +69,7 @@ impl CoProducerState {
             last_error: None,
             activity_log: VecDeque::new(),
             audition: None,
+            render_cache: Default::default(),
             highlight: None,
             memory: Default::default(),
             preview: None,
@@ -177,6 +179,7 @@ impl DawApp {
         self.cancel_audition();
         self.coproducer.highlight = None;
         self.coproducer.memory = Default::default();
+        self.coproducer.render_cache = Default::default();
         self.coproducer.preview = None;
         self.coproducer.server = None;
         self.coproducer.rpc_rx = None;
@@ -264,8 +267,13 @@ impl DawApp {
         if !env.try_start() {
             return;
         }
-        if tool == Some("audition_preview") {
-            let result = self.audition(ctx, &env.request.params["arguments"]);
+        if matches!(tool, Some("audition_preview" | "combine_directions")) {
+            let args = &env.request.params["arguments"];
+            let result = if tool == Some("combine_directions") {
+                self.combine_directions(ctx, args)
+            } else {
+                self.audition(ctx, args)
+            };
             let _ = env.reply_tx.send(Some(tool_call_response(
                 env.request.id.unwrap_or(Value::Null),
                 result,
@@ -512,6 +520,13 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
 
     fn edit_revision(&self) -> (u64, u64) {
         (self.app.doc.generation, self.app.edits.history().revision())
+    }
+
+    fn supports_direction_intent(&self) -> bool {
+        true
+    }
+    fn check_preview_apply(&self, id: &str) -> Result<(), String> {
+        self.app.check_direction(id)
     }
 
     fn prepare_preview(&mut self) -> Result<(), String> {

@@ -28,12 +28,344 @@ the app; the song and its devices are **live data**, not part of this guide.
    ID (one Undo step), or `discard_preview`. Preview again if the ID is stale.
    Access to editing tools is not approval to change the song.
 
+**Choose your direction.** When the user asks for alternatives, offer two or
+three independent edits to the same passage. For a bigger chorus, for example,
+try stronger drums, wider chords, or a quieter lead-in. Preserve the requested
+parts of the song in every version.
+
+1. Stage each complete option as its own `batch` with `dry_run:true`, a short
+   `label` and a `description` of what to listen for. Start a fresh set with
+   the first batch and use `keep_previous:true` on each subsequent batch.
+   Each starts from the live song. New clips may have the same numeric ID in
+   different proposals. Keep the preview ID and direction letter together.
+2. Pause playback before comparing. In the desktop window choose the first
+   bar and length, then **Compare all**. The equivalent MCP call is
+   `audition_preview` with
+   `{"action":"prepare","preview_id":"<id>","compare_all":true,"start":{"bar":9},"bars":4}`.
+   Without an explicit start, the active loop takes priority. Otherwise
+   the suggested bar follows the earliest edited clip or MIDI event
+   (`listen_tick`), falling back to the playhead. Use **First edit** to
+   return to that bar after changing the range.
+   The limit is four proposals plus Original, 1–8 bars and 30 seconds per version.
+3. Poll `action:"status"`. Preparing all directions preserves the selection.
+   Read each entry in `comparison.directions` for its mix and matching gain.
+   Preview audio bypasses the master meters. When ready, use `action:"original"` or
+   `action:"proposed"` with the desired ID. Each plays from the same start.
+   Loudness matching is on by default. The desktop play buttons also select
+   the corresponding direction for review. The radio buttons select silently.
+   **Stop** (`action:"stop_playback"`) keeps the audio ready to combine or replay without rendering again. **Stop & clear** (`action:"stop"`) releases the renders
+   and leaves the edits staged. Discarding a direction after rendering keeps
+   the other letters, audio and listening levels intact.
+4. Wait for the user to choose. They can apply the selected letter directly,
+   or you can use `apply_preview` with the approved ID. Check
+   `get_preview_status` for the current `selected_preview_id` and letter mapping.
+   A selection alone conveys no approval. New previews can reuse vacant letters.
+   Check the ID's status if the user may have applied it already. Applying
+   one choice retires the others. A single Undo restores the previous song.
+
+**Combine directions.** After **Compare all** finishes, expand **Combine
+directions**. Each row is a track with clip changes. Pick A for the lead,
+B for bass and C for drums, for example. Leave other rows on **Original**.
+Choose **Preview combination** to hear the result alongside the sources.
+With three options staged, the new option is D. Four is the total limit.
+Discard D to try a different combination without losing A, B or C.
+
+In a desktop MCP session, read `comparison.directions` from the ready
+`audition_preview` status. Use `available_tracks` and the latest
+`preview_id` of each unblocked source, including any replacement ID.
+For example, call `combine_directions` with the following arguments after
+substituting the actual track and preview IDs.
+
+```json
+{
+  "parts": [
+    {"track": 1, "preview_id": "<A ID>"},
+    {"track": 84, "preview_id": "<B ID>"},
+    {"track": 86, "preview_id": "<C ID>"}
+  ]
+}
+```
+
+Choose at least two different sources. Whole-track picks copy the verified
+MIDI and audio clips. Keep linked audio tracks together. Track instruments,
+routing, mix and unspecified tracks stay as they were in the original song.
+
+**Melody, bass and chords on one MIDI track.** Enable **Split MIDI** and
+leave **Auto** selected. Choose A for melody, B for bass and C for chords.
+Leave any row on **Original** to retain that part. Select **Preview
+combination** and listen to D before applying it.
+
+**Musical role memory.** In a dry-run batch, give each known part a
+`role` in the `notes` array of `write_midi_notes`. The same role applies
+to every pitch in a chord. When rewriting played or imported notes, read each
+zero-based `channel` with `get_clip_detail` and carry it into the write. A
+missing or null channel follows the track; it may not reach the recorded part
+on a multitimbral instrument. For example, these two attacks at C4 belong to
+different parts.
+
+```json
+[
+  {"start":"1.1.1", "pitch":60, "role":"melody"},
+  {"start":"1.1.1", "pitches":[60,64,67], "role":"chords"},
+  {"start":"1.1.1", "pitch":45, "role":"bass"}
+]
+```
+
+**Auto** uses remembered labels and infers missing roles. Hover over a
+source in **Split MIDI** to see how many notes were written with a role,
+assigned manually or inferred. **By pitch** overrides labels. Labels belong
+to the staged preview and follow copied notes into a combination or repair.
+New variations without a known mapping use Auto. Discarding or applying
+ends the preview. Project files and exported MIDI contain no role metadata.
+
+For MCP, call `get_preview_status` with the current `preview_id`,
+`role_track` and the audition's absolute tick pair as `role_range`.
+Use `offset` and `limit` to page through `roles.notes`. Each entry has
+a clip ID, resolved note ID, role and source (`writer`, `user` or `auto`).
+Check `ambiguous_unison` on inferred notes. After a repair, fetch the new
+preview's IDs before correcting a note.
+
+**Solo and correct parts.** When the comparison is ready, choose a
+direction and click **Solo & correct** for its MIDI track. Switch between
+**Solo Melody**, **Solo Bass**, **Solo Chords** and **Full mix** while
+listening. The play position stays aligned within that direction. Solo
+renders use a private copy with the selected notes and the source mix's
+matching gain. The live mixer, song and exports stay unchanged.
+
+Click a note in the piano roll or Shift-click to select several. For
+overlapping notes, use the checkboxes to choose individual copies.
+Red dots flag uncertain unisons. Assign up to 128 notes at once. This
+changes their roles and refreshes the solos. The full mix stays the same.
+Discard and rebuild any combination marked out of date.
+
+Over MCP, use `audition_preview` with the current `preview_id` and
+`track`. Send `action:"parts"` and poll `action:"status"` until
+`parts.status` is `ready` for that preview and track. Only one set of
+solos is cached per comparison. Send `action:"solo"` with `voice`
+set to `melody`, `bass` or `chords`. Use `action:"proposed"` for the
+full mix. To revise the source, send a request like this using IDs from
+`get_preview_status` for the reviewed bars.
+
+```json
+{
+  "action": "correct",
+  "preview_id": "<current ID>",
+  "track": 83,
+  "role_overrides": [{"clip_id": 154, "note_id": 455, "role": "chords"}]
+}
+```
+
+Use the returned **new preview ID** to poll and listen again. The old ID
+expires. Affected combinations cannot be applied. Corrections stay in the
+staged preview and do not move notes or edit the song.
+
+To correct one assignment for a single combination only, add
+`"role_overrides":[{"clip_id":154,"note_id":455,"role":"bass"}]`
+to a voice pick in `combine_directions`. Use IDs from that source.
+List each correction once per source and track. The correction takes
+priority over the writer and Auto for this combination only. Inspect
+`combined_from[].role_sources` for the breakdown and audition the result.
+
+Auto looks for regular and syncopated arpeggios against other sounding parts and groups
+notes played together or in a short roll. It uses similar duration,
+velocity and MIDI channel to identify two-note chords alongside other
+voices. It follows the moving lines across clips using pitch, rhythm and
+articulation. For three or more identical attacks, Auto reserves one copy
+each for melody and bass and assigns the rest to chords. The incoming
+pitch movement helps track the lines through repeated unisons. Original
+notes with unchanged IDs and properties across all selected sources stay
+in place once when combining multiple automatic parts.
+
+Listen through dense passages. MIDI cannot identify the original hand for
+identical events. Sparse or irregular patterns can also be ambiguous. Auto
+keeps a non-overlapping, single-channel line within one octave together
+when it stays entirely below middle C (bass) or at and above it (melody).
+Explicit note roles and corrections take priority. In uniform
+blocks of four or more simultaneous notes, Auto reserves the outer notes
+for the moving lines. **By pitch** offers a two-part melody and
+bass split only.
+
+For MCP, repeat the track ID and omit `split_pitch` on all Auto rows.
+
+```json
+{
+  "parts": [
+    {"track": 83, "voice": "melody", "preview_id": "<A ID>"},
+    {"track": 83, "voice": "bass", "preview_id": "<B ID>"},
+    {"track": 83, "voice": "chords", "preview_id": "<C ID>"}
+  ]
+}
+```
+
+For manual separation, set the same `split_pitch` from 1 through 127
+on both rows. You can include whole-track picks on other tracks.
+
+Only complete notes inside the comparison range are replaced. They keep
+their original timing, duration, channel and velocity. Held notes crossing
+either boundary, controller events and audio on the destination track stay
+original. Use whole-track picks for loops, patterns or recorded takes.
+Split picks preserve the chosen notes exactly. Whole-track musical goals
+from a source do not apply to an isolated register. Check the voice,
+split pitch and note count for each pick in `combined_from`.
+
+The new preview starts a comparison over the same bars. Poll
+`audition_preview` with `action:"status"` and the returned ID. Check
+`apply_blocker`, the inherited musical goals and the critique.
+`get_preview_status` lists the source mapping in `combined_from`.
+The comparison leaves the selected parts intact. If the combination
+fails verification, discard it and choose different parts. Ask for
+approval of the combination before applying. One Undo restores the song.
+
+**Lock and refine.** Select a verified combination, open **Lock and refine**,
+and choose one MIDI track, one part and the bars to change. Try **Fewer
+attacks**, **Syncopate**, **Softer** or **Stronger**, then click **Preview
+revision**. For example, to keep A’s melody and C’s chords while thinning
+B’s bass in the second half of a four-bar chorus, select Bass and bars 7–8.
+Only complete bass notes in those bars can change. A partial first bar
+counts as one bar. Notes held across a
+boundary stay locked. Use Solo and correct parts first if a note belongs
+to the wrong part.
+
+For MCP, call `audition_preview` with the combination's current ID.
+
+```json
+{
+  "action": "refine", "preview_id": "<D ID>", "track": 83, "voice": "bass",
+  "start": "7.1.1", "bars": 2, "method": "sparser"
+}
+```
+
+The presets are `sparser` (remove alternate attacks as groups), `syncopate`
+(delay alternate attacks by a sixteenth where they fit), `softer` and
+`stronger`. For a new phrase use `method:"replace"` and supply `notes`.
+Read the clip IDs and absolute song ticks from `get_preview_status` with
+`role_track`. Each note requires `clip_id`, `start_tick`, `duration_ticks`,
+`pitch` and `velocity`. An optional `channel` is zero-based. The phrase
+replaces all editable notes of that role and must fit the selected bars
+and clips containing editable notes.
+
+Poll `audition_preview` with `action:"status"` and the same ID. The previous
+combination remains playable during verification. The worker checks locked
+MIDI, compares audio against that combination outside the edit, and checks
+the original song outside the chorus. If `refinement.status` is `failed`,
+read `refinement.reason`. The old combination remains available. If it is
+`ready`, review `refinement.preview_id` and get fresh approval before applying.
+`combined_from` records the source picks. The revision's counts and tick
+range are in `refinement`. You can refine again using the new ID.
+
+**Musical goals.** On desktop, translate essential requests into the optional
+`intent` array on each dry-run batch. For a sparser hook on track 1 and a new
+drum rhythm on track 86, include
+`"intent":[{"track":1,"goal":"sparser"},{"track":86,"goal":"rhythm"}]`.
+Use project track IDs. The description is for the listener. Free text and
+genre names are not parsed as constraints.
+
+The comparison checks the selected bars against the original on each track.
+`denser` and `sparser` compare MIDI note counts. `rhythm` compares attack
+times rounded to twelfths of a quarter note (a chord has one entrance, regardless of its voicing), and `melody` compares ordered
+pitches. `higher` and `lower` require a change of at least one semitone in
+mean pitch, and `stronger` and `softer` compare mean velocity. The result
+normally must contain notes. For an explicit `sparser` goal, removing every note from an active part can make a deliberate break while the band continues. Muting, freezing, deleting or solo-excluding the entire track does not fulfill it. An entirely silent comparison passage is still blocked.
+A stated goal requires verification even for a single desktop preview.
+A missing goal blocks Apply. Revise the proposal and compare again.
+
+Repairs are also checked against the first proposal even without explicit
+goals. Each changed MIDI part must retain at least half its proposed note
+edits, including at least one proposed addition when replacing notes.
+`intent.goals` and `intent.midi_edits` report the checks and retention.
+These describe MIDI decisions. Listen for effects, masking and timbre.
+
+**Listening cues.** Read `critique` for the track, bars and musical positions
+to compare. For example, “G4 moved from 3.1.4 to 3.2.1” means the attack
+moved from the last sixteenth of beat one to beat two. A harmony added or removed at the same entrance is identified by pitch and position, not described as a new beat. Close or doubled
+pitches can trigger a suggestion to listen for masking. This is a MIDI
+overlap check. It cannot establish what the instruments sound like together.
+Listening suggestions never block Apply.
+
+Each direction's `musical_changes` compares up to three changed MIDI tracks
+with the original, prioritizing requested tracks. After **Lock and refine**
+it compares just the editable role and bars against the prior combination.
+The event score counts unmatched events on both sides divided by the total
+events on both sides. Timing, pitch, duration, velocity and channel count.
+The rhythm score uses the same formula on distinct attack times, so changing
+a chord's voicing without moving its attacks scores zero rhythm change.
+Both are percentages. Read `removed_attacks` and `added_attacks` for up to
+eight positions each. The desktop also shows loudness, clipping and rests
+where relevant.
+
+**Overall contrast.** `diversity.pairs`
+compares usable directions on a 0–100 scale. The nearest peer determines
+`diversity.score`, or null when no peer is available. Higher means more
+different. For MIDI, the weights are onset rhythm (30%), pitch at each
+onset (35%), duration and velocity (10%), changed tracks (15%) and the
+gain-normalized audio envelope (10%). The score ignores shared backing
+parts in the MIDI analysis. Audio-only comparisons use just the 25 ms
+energy envelope. Similar tone or perceived quality cannot be inferred
+from this number. Where the MIDI differs, `diversity.pairs[].listen`
+can identify a specific attack to compare. Blends intentionally share
+material with their sources and do not trigger advice to make them less alike.
+
+**Repeat comparisons.** `comparison.render_stats` reports worker time
+(`elapsed_ms`), fresh bounces (`rendered`), listening clips captured during
+a verification bounce (`captured`), and cache hits (`reused`). Only the
+internal synth and built-in Drums without insert effects qualify for the
+128 MiB session cache. The project, plug-in state, worker executable and
+render settings must match. Full-song WAVs and loop previews have separate
+entries. Protection, intent and gain matching are checked again on every
+comparison, even when all audio is reused.
+
+External plug-ins, effects, samples, and frozen or audio tracks always
+render fresh. During a protected comparison, independent versions can render
+in parallel. For selections within the song each worker captures the listening
+clip from the same pass as its full-song verification WAV; both channels must
+match at the WAV's precision. A loop extending past the song uses a separate
+playback render. Missing media or a failed verification blocks Apply. After
+**Lock and refine**, repeating Compare All rechecks the narrower edit against
+its previous combination, not just against the original, wider selection.
+
+For very similar MIDI options with an explicit rhythm goal, the desktop
+can try shifting alternate attacks in a later option. It keeps the change
+only if it increases separation, passes the intent and safety checks,
+and produces distinct audio. Always use the returned ID for approval.
+
+**Verse protection.** In the desktop direction picker, select the entire
+editable range before comparing. Each direction must pass two checks before
+Apply is available, including through MCP. First, the project outside those
+bars must match. Changes to global settings, track-wide settings or looped
+clips extending outside the range are blocked. Second, the full original
+and proposed songs are rendered at 48 kHz, 16-bit stereo with a half-second
+tail. Even a single sample difference outside the range blocks that choice.
+This can catch effects tails or instrument state changes. Nondeterministic
+plug-ins can also cause differences.
+
+**Automatic repair.** Compare all three directions together. The desktop keeps
+passing versions and retries each blocked slot up to eight times. It tries
+restoring protected material and keeping safe MIDI edits, then restoring the
+last beat. For OverDAW Drums it can adapt the groove to the original
+trigger counts, thinning dense patterns or using quiet ghost notes. It
+can also restore the original kick while keeping changes to other drums.
+Both attempts restore the final two beats. If needed it tries new phrasing
+on existing MIDI or fades on an
+audio clip wholly inside the selection. Each replacement must pass both
+checks again and have non-silent audio distinct from the original and other
+accepted excerpts. If no safe variation works, the direction stays blocked.
+
+Poll `audition_preview` until ready using the initial ID. Read `repair`,
+`replaces_preview_id`, `outside_range_checked` and `apply_blocker` for each
+direction. Use the returned **new** preview ID to listen or apply. Let the
+user review changed music before approval. Never widen the requested range. **Stop & clear** also clears verification. Compare again to enable Apply.
+Standalone edits without goals outside the direction picker and headless benchmarks do
+not run this desktop check.
+
 **Making a beat?** Read `overdaw://guide/beats` (the [beat playbook](beat-playbook.md))
 before writing drums, bass or chords, and run `beat_report` on every draft: it
 lists flat velocities, unchanging loops, missing fills, low-end clashes and
 out-of-key notes with suggested fixes. Fix its warnings before bouncing.
 Previews that change notes or clips include `beat_check` (warnings the
-proposal introduces and resolves). `search_samples` describes the first
+proposal introduces and resolves). For moved warnings, compare the changed
+bars or loop ranges. Each list shows five examples and a separate total.
+When `partial` is true, follow the verdict to check the next range or shorten
+the window. A bounce checks the live song after approval. `search_samples` describes the first
 results' sound (length, attack, tone, detected pitch, filename BPM/key), and
 `load_drum_rack_pad` accepts `tune_to` to put a pitched sample in key.
 
@@ -41,6 +373,8 @@ For drum patterns, `upsert_drum_pattern` takes ASCII grids (e.g. `x...x...`).
 Set `grid` per lane (`"1/16t"`, `"1/32"`, `"1/8t"`) for triplet hats and
 written-out rolls; that lane's grid string then has 24, 32 or 12 characters
 per bar, and `edit_drum_hits` steps count on the lane's own grid.
+For a sixteenth position with a tick remainder, use `+0t` through `+239t`.
+An eighth-note triplet on beat 3 starts at `1.3.1`, `1.3.2+80t` and `1.3.3+160t`.
 For individual notes use `edit_midi_notes` or `quantize_notes`.
 `bounce_and_analyze` writes a new audio file and measures it. It isn't needed
 to inspect the song or list its devices, but run it on every finished beat:

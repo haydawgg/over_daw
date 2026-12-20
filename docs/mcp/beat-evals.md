@@ -8,15 +8,17 @@ guides or playbook, or to compare models.
 
 ```sh
 cargo build --release -p daw-eval
-target/release/overdaw-beat-eval run --label before --runs 3
+target/release/overdaw-beat-eval run --agent-cmd 'my-agent --mcp-command {server} < {prompt_file}' --label before --runs 3
 # … change something …
-target/release/overdaw-beat-eval run --label after --runs 3
+target/release/overdaw-beat-eval run --agent-cmd 'my-agent --mcp-command {server} < {prompt_file}' --label after --runs 3
 target/release/overdaw-beat-eval compare beat-eval/before beat-eval/after
 ```
 
 A run uses real model calls and costs what those calls cost. The bundled
 cases take a model several minutes each. Use `--case trap-dark` to try one
 case first.
+
+Replace `my-agent` with your chosen CLI and adapt its flags. There is no default model client.
 
 ## What happens in a run
 
@@ -135,7 +137,7 @@ than 3 runs per case.
 
 ## Agents
 
-`--agent claude` (the default) runs Claude Code in print mode:
+`--agent claude` (explicit opt-in) runs Claude Code in print mode:
 
 ```sh
 claude -p <prompt> --mcp-config mcp.json --strict-mcp-config --restricted \

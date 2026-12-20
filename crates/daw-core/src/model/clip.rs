@@ -485,23 +485,28 @@ impl Clip {
     /// Assigns fresh IDs while keeping the two pieces of a note crossing the trim boundary linked.
     /// Controller points get fresh IDs from the same allocation.
     pub fn reassign_note_ids(&mut self, mut allocate: impl FnMut() -> u64) {
+        self.remap_event_ids(|_| allocate());
+    }
+
+    /// Remap notes and controller points consistently across takes and trimmed fragments.
+    pub fn remap_event_ids(&mut self, mut map: impl FnMut(u64) -> u64) {
         let mut ids = std::collections::HashMap::new();
         for note in self.notes.iter_mut().chain(&mut self.trimmed_notes) {
-            note.id = *ids.entry(note.id).or_insert_with(&mut allocate);
+            note.id = *ids.entry(note.id).or_insert_with_key(|&id| map(id));
         }
         for point in self
             .control_events
             .iter_mut()
             .chain(&mut self.trimmed_control_events)
         {
-            point.id = *ids.entry(point.id).or_insert_with(&mut allocate);
+            point.id = *ids.entry(point.id).or_insert_with_key(|&id| map(id));
         }
         for take in self.takes.iter_mut().chain(&mut self.trimmed_takes) {
             for note in &mut take.notes {
-                note.id = *ids.entry(note.id).or_insert_with(&mut allocate);
+                note.id = *ids.entry(note.id).or_insert_with_key(|&id| map(id));
             }
             for point in &mut take.control_events {
-                point.id = *ids.entry(point.id).or_insert_with(&mut allocate);
+                point.id = *ids.entry(point.id).or_insert_with_key(|&id| map(id));
             }
         }
     }

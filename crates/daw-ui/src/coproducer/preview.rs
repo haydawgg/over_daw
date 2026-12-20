@@ -4,6 +4,7 @@ use daw_mcp::tools::{ChangeKind, PreviewChange, accept_preview};
 
 impl DawApp {
     pub(super) fn draw_batch_preview(&mut self, ui: &mut egui::Ui) {
+        self.draw_audition(ui);
         let Some(preview) = &self.coproducer.preview else {
             return;
         };
@@ -14,10 +15,17 @@ impl DawApp {
         } else if preview.changes().is_empty() {
             Some("No changes to apply.".to_owned())
         } else {
-            self.coproducer_mutation_guard().err()
+            self.coproducer_mutation_guard()
+                .and_then(|_| self.check_direction(preview.id()))
+                .err()
         };
         // A press on an earlier preview must never release on a new Apply.
         let id = preview.id().to_owned();
+        let apply_label = if self.coproducer.memory.alternatives().is_empty() {
+            "Apply".to_owned()
+        } else {
+            format!("Apply {}", preview.direction())
+        };
         let mut apply = false;
         let mut discard = false;
         ui.push_id(&id, |ui| {
@@ -65,10 +73,12 @@ impl DawApp {
                 });
             if let Some(reason) = &blocked {
                 ui.colored_label(theme::role::SOLO, reason);
+            } else if preview.grouped() {
+                ui.colored_label(theme::role::ONLINE, "Verified · other bars unchanged");
             }
             ui.horizontal_wrapped(|ui| {
                 apply = ui
-                    .add_enabled(blocked.is_none(), theme::Button::primary("Apply"))
+                    .add_enabled(blocked.is_none(), theme::Button::primary(apply_label))
                     .clicked();
                 discard = ui.add(theme::Button::new("Discard")).clicked();
                 if blocked.is_none() {
@@ -76,14 +86,11 @@ impl DawApp {
                 }
             });
         });
-        self.draw_audition(ui, &id, blocked.is_none());
-        if discard || apply {
-            self.cancel_audition();
-        }
         if discard {
             let ui_time = self.last_ui_time;
             let _ =
                 daw_mcp::tools::discard_preview(&mut DawAppMcpAdapter { app: self, ui_time }, &id);
+            self.poll_audition();
             self.coproducer.record_activity("Preview discarded");
         } else if apply {
             let ui_time = self.last_ui_time;
@@ -91,6 +98,8 @@ impl DawApp {
             if let Err(error) = accept_preview(&mut adapter, &id) {
                 self.coproducer.record_activity(&error);
                 self.set_status(error, true, ui_time);
+            } else {
+                self.cancel_audition();
             }
         }
     }

@@ -51,8 +51,14 @@ mod sample_describe;
 mod sample_search;
 mod takes;
 mod timeline_audio;
-pub use preview::{BatchPreview, ChangeKind, PreviewChange, accept_preview};
-pub use preview::{SessionMemory, discard_preview, select_preview};
+pub use preview::{
+    BatchPreview, ChangeKind, DirectionRepair, MusicalGoal, MusicalIntent, PreviewChange,
+    accept_preview,
+};
+pub use preview::{
+    DirectionPart, MidiVoice, NoteRemap, PartNote, PhraseNote, Refinement, RoleOverride,
+    SessionMemory, discard_preview, phrase_feedback, select_preview, stage_combination,
+};
 pub use sample_search::{search_sample_library, search_sample_library_cancellable};
 
 /// Engine subsystems invalidated by a project mutation (the shared flags
@@ -179,6 +185,13 @@ pub trait LiveHostBackend {
         None
     }
     fn batch_preview(&mut self) -> &mut Option<BatchPreview>;
+    fn supports_direction_intent(&self) -> bool {
+        false
+    }
+    /// Live hosts may require an offline range check before approval.
+    fn check_preview_apply(&self, _id: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// Document generation and history revision, independent of playback.
     fn edit_revision(&self) -> (u64, u64);
     /// Fold unsnapshotted device changes into the comparison baseline.
@@ -266,6 +279,7 @@ pub fn call_tool(
             Ok(json!({"status":"discarded","preview_id":id}))
         }
         "apply_preview" => accept_preview(host, preview::required_id(args_obj)?),
+        "combine_directions" => Err("Combining directions requires the desktop comparison.".into()),
         "audition_preview" => Err("Audition requires the desktop audio worker".into()),
         "get_recording_status" => takes::recording_status(host, args_obj),
         "list_clip_takes" => takes::list(host.project(), args_obj),
@@ -428,6 +442,21 @@ fn handle_batch(
         None => false,
         Some(value) => value.as_bool().ok_or("batch `dry_run` must be a boolean")?,
     };
+    let intent: Vec<MusicalIntent> = if let Some(value) = args.get("intent") {
+        if !dry_run || !host.supports_direction_intent() {
+            return Err(
+                "Musical intent requires a desktop dry run and a verified audition.".into(),
+            );
+        }
+        let goals: Vec<MusicalIntent> = serde_json::from_value(value.clone())
+            .map_err(|e| format!("Invalid musical intent: {e}"))?;
+        if !(1..=16).contains(&goals.len()) {
+            return Err("Supply 1 to 16 musical goals.".into());
+        }
+        goals
+    } else {
+        Vec::new()
+    };
     if let Some(id) = args.get("preview_id") {
         if dry_run {
             return Err("preview_id cannot be used with dry_run".into());
@@ -507,7 +536,9 @@ fn handle_batch(
         .map(|v| v.as_bool().ok_or("keep_previous must be boolean"))
         .transpose()?
         .unwrap_or(false);
-    let execute = move |project: &mut Project, focus: &mut Option<(u64, Option<u64>)>| {
+    let execute = move |project: &mut Project,
+                        focus: &mut Option<(u64, Option<u64>)>,
+                        roles: &mut preview::Roles| {
         let mut results = Vec::with_capacity(parsed_actions.len());
         for (index, (tool, original)) in parsed_actions.iter().enumerate() {
             let mut tool_args = original.clone();
@@ -542,6 +573,7 @@ fn handle_batch(
                 &discovered,
                 &decoded_samples,
                 focus,
+                roles,
             )
             .map_err(|e| batch_error(index, tool, "", &e))?;
             let mut row = json!({ "tool": tool, "result": res });
@@ -568,11 +600,18 @@ fn handle_batch(
             combined_sync,
             label,
             alternative,
-            description,
+            preview::Brief {
+                description: description.into(),
+                intent,
+            },
             execute,
         );
     }
-    host.mutate_project(combined_sync, &label, Box::new(execute))
+    host.mutate_project(
+        combined_sync,
+        &label,
+        Box::new(move |p, f| execute(p, f, &mut Default::default())),
+    )
 }
 
 fn predecode_sample(
@@ -659,7 +698,15 @@ fn apply_single_action(
     focus: &mut Option<(u64, Option<u64>)>,
 ) -> Result<Value, String> {
     let before = project.clone();
-    let mut value = apply_project_action(project, name, args, discovered, decoded_samples, focus)?;
+    let mut value = apply_project_action(
+        project,
+        name,
+        args,
+        discovered,
+        decoded_samples,
+        focus,
+        &mut Default::default(),
+    )?;
     if let Some(reason) = no_change_reason(name, &before, project, &value)
         && let Some(obj) = value.as_object_mut()
     {
@@ -732,6 +779,7 @@ fn apply_project_action(
     discovered: &[DiscoveredClapPlugin],
     decoded_samples: &HashMap<String, Arc<DecodedAudio>>,
     focus: &mut Option<(u64, Option<u64>)>,
+    roles: &mut preview::Roles,
 ) -> Result<Value, String> {
     match name {
         "edit_arrangement" | "duplicate_section" => {
@@ -758,7 +806,7 @@ fn apply_project_action(
         "set_synth_patch" => action_set_synth_patch(project, args, focus),
         "set_tempo_meter_loop" => action_set_tempo_meter_loop(project, args),
         "upsert_drum_pattern" => action_upsert_drum_pattern(project, args, focus),
-        "write_midi_notes" => action_write_midi_notes(project, args, focus),
+        "write_midi_notes" => action_write_midi_notes(project, args, focus, roles),
         "edit_midi_notes" => action_edit_midi_notes(project, args, focus),
         "quantize_notes" => action_quantize_notes(project, args, focus),
         "transform_notes" => action_transform_notes(project, args, focus),
@@ -1080,6 +1128,7 @@ fn get_clip_detail(project: &Project, args: &Map<String, Value>) -> Result<Value
                 "velocity": n.velocity,
                 "start_tick": n.start_tick,
                 "duration_ticks": n.duration_ticks,
+                "channel": n.channel,
                 "local_pos": meter.position(n.start_tick).to_string(),
                 "local_bar_beat": format_bar_beat_sixteenth(n.start_tick, &meter),
             })
@@ -2599,6 +2648,7 @@ fn action_write_midi_notes(
     project: &mut Project,
     args: &Map<String, Value>,
     focus: &mut Option<(u64, Option<u64>)>,
+    roles: &mut preview::Roles,
 ) -> Result<Value, String> {
     let track_id = resolve_track_id(project, args, "track")?;
     if !project.track(track_id).is_some_and(Track::accepts_clips) {
@@ -2767,15 +2817,36 @@ fn action_write_midi_notes(
         let note_end = start_tick.saturating_add(duration_ticks);
         max_end = max_end.max(note_end);
 
+        let role = obj
+            .get("role")
+            .map(|v| {
+                serde_json::from_value::<MidiVoice>(v.clone())
+                    .map_err(|_| format!("note #{idx} role must be melody, bass or chords"))
+            })
+            .transpose()?;
+        let channel = obj
+            .get("channel")
+            .filter(|v| !v.is_null())
+            .map(|v| {
+                v.as_u64()
+                    .filter(|n| *n < 16)
+                    .map(|n| n as u8)
+                    .ok_or_else(|| format!("note #{idx} channel must be 0..15 or null"))
+            })
+            .transpose()?;
         for pitch in pitches {
-            if let Some(nid) = project.add_note(
+            if let Some(nid) = project.add_note_with_channel(
                 track_id,
                 clip_id,
                 pitch,
                 velocity,
                 start_tick,
                 duration_ticks,
+                channel,
             ) {
+                if let Some(role) = role {
+                    roles.written(track_id, clip_id, nid, role);
+                }
                 added_ids.push(nid);
             }
         }

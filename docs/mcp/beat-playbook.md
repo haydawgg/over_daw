@@ -30,20 +30,24 @@ point**: the user's ears and requests outrank it.
    Every `dry_run` preview that changes notes or clips also returns
    `beat_check`: the warnings that proposal introduces and resolves. Don't
    offer a preview whose `introduced` list you haven't addressed.
-7. **Finish with a bounce of the final version.** A beat isn't done until
+7. **Let the user listen before applying.** For contrasting directions, stage
+   each draft with a distinct label and keep earlier options using
+   `keep_previous: true` after the first. Use `audition_preview` with
+   `action: "prepare"` and `compare_all: true` on desktop. Let the user pick
+   a version and apply only the approved ID. See **Choose your direction** in
+   the Co-Producer guide.
+8. **Finish with a bounce of the final version.** A beat isn't done until
    `bounce_and_analyze` (range `"song"`) has run on the version you hand
    over. It checks both the notes and the sound: its `beat_report` field is
-   the whole-song beat_report of the bounced version, and its `loudness`
+   the check of the applied song. If `partial` is true, follow the verdict
+   and run `beat_report` on the remaining or shorter ranges. The `loudness`
    verdict says whether the level is right. A draft should land around −14
    to −9 LUFS integrated with peaks at or below −1 dBFS (see "Starting
    mix"). Fix every warning in `beat_report` and `diagnostics` (or tell the
    user why one stays), and bounce again after any change, even a volume.
    Only describe the beat as clean if the last bounce says so.
-8. **Let the user listen.** `audition_preview` so the user hears it before
-   `apply_preview`. Prefer offering two contrasting previews
-   (`keep_previous: true`) over asking abstract questions.
 
-Stage the whole draft as one `batch` with `dry_run: true` so it is one Undo.
+Stage each complete draft as one `batch` with `dry_run: true` for a single Undo.
 
 ## Rules that separate a beat from a loop
 

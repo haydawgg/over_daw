@@ -28,7 +28,7 @@ USAGE
   overdaw-beat-eval serve --project P    Run the headless MCP server on stdio
 
 RUN OPTIONS
-  --agent claude          Claude Code in print mode (default)
+  --agent claude          Claude Code in print mode (explicit opt-in)
   --agent-cmd TEMPLATE    Any CLI instead. Placeholders, already shell-quoted:
                           {prompt} {prompt_file} {mcp_config} {server} {dir} {model}
   --model NAME            Model for the agent
@@ -185,7 +185,13 @@ fn cmd_run(argv: &[String]) -> Result<(), String> {
             template: template.to_owned(),
             model,
         },
-        (None | Some("claude"), None) => Agent::Claude {
+        (None, None) => {
+            return Err(
+                "Choose a model client explicitly with --agent-cmd TEMPLATE or --agent claude"
+                    .into(),
+            );
+        }
+        (Some("claude"), None) => Agent::Claude {
             model,
             extra: a.all("agent-arg").into_iter().map(str::to_owned).collect(),
         },

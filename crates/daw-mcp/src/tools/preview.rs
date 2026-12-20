@@ -1,13 +1,58 @@
 //! One active batch with opt-in alternatives. The project shares unchanged tracks
 //! with history, and the resolved result survives catalog and selection changes.
 use super::*;
+mod combine;
+mod feedback;
+mod refine;
+pub use feedback::{PhraseNote, phrase_feedback};
+mod roles;
+pub use combine::{DirectionPart, MidiVoice, PartNote, RoleOverride, stage_combination};
+pub use refine::Refinement;
+pub use roles::NoteRemap;
+pub(super) use roles::Roles;
 pub(super) mod summary;
 pub use summary::{ChangeKind, PreviewChange};
 
 const STALE: &str = "Batch preview is stale or unavailable. Request a new dry_run.";
 
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MusicalGoal {
+    Rhythm,
+    Melody,
+    Denser,
+    Sparser,
+    Higher,
+    Lower,
+    Stronger,
+    Softer,
+}
+
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MusicalIntent {
+    pub track: u64,
+    pub goal: MusicalGoal,
+}
+
+pub(super) struct Brief {
+    pub description: String,
+    pub intent: Vec<MusicalIntent>,
+}
+
 pub struct BatchPreview {
+    outdated_parts: bool,
+    roles: Roles,
+    combined_range: Option<[u64; 2]>,
+    locked_parent: Option<(Project, [u64; 2])>,
+    intent: Vec<MusicalIntent>,
+    // A second comparison must not progressively dilute the first proposal.
+    original_proposal: Option<Project>,
     id: String,
+    order: u64,
+    direction: char,
+    grouped: bool,
+    listen_tick: Option<u64>,
     revision: (u64, u64),
     before: Project,
     after: Project,
@@ -23,8 +68,33 @@ pub struct BatchPreview {
 }
 
 impl BatchPreview {
+    pub fn part_feedback(&self) -> Option<&Value> {
+        self.result["refinement"].get("feedback")
+    }
+    pub fn locked_parent(&self) -> Option<&(Project, [u64; 2])> {
+        self.locked_parent.as_ref()
+    }
+    pub fn combined_range(&self) -> Option<[u64; 2]> {
+        self.combined_range
+    }
+    pub fn intent(&self) -> &[MusicalIntent] {
+        &self.intent
+    }
+    pub fn original_proposal(&self) -> &Project {
+        self.original_proposal.as_ref().unwrap_or(&self.after)
+    }
     pub fn id(&self) -> &str {
         &self.id
+    }
+    pub fn listen_tick(&self) -> Option<u64> {
+        self.listen_tick
+    }
+    /// Remains true even after the other directions are discarded.
+    pub fn grouped(&self) -> bool {
+        self.grouped
+    }
+    pub fn direction(&self) -> char {
+        self.direction
     }
     pub fn description(&self) -> &str {
         &self.description
@@ -54,17 +124,26 @@ pub(super) fn stage(
     sync: EditSync,
     label: String,
     alternative: bool,
-    description: &str,
-    execute: impl FnOnce(&mut Project, &mut Option<(u64, Option<u64>)>) -> Result<Value, String>,
+    brief: Brief,
+    execute: impl FnOnce(
+        &mut Project,
+        &mut Option<(u64, Option<u64>)>,
+        &mut Roles,
+    ) -> Result<Value, String>,
 ) -> Result<Value, String> {
     let before = host.project().clone();
     let mut after = before.clone();
     let mut focus = None;
-    let mut result = execute(&mut after, &mut focus)?;
+    let mut roles = Roles::default();
+    let mut result = execute(&mut after, &mut focus, &mut roles)?;
     after.normalize_derived_state();
+    roles.prune(&after);
+    result["remembered_notes"] = json!(roles.len());
     after.edit_budget_error(&before)?;
     let id = crate::generate_session_token().map_err(|e| format!("Cannot create preview: {e}"))?;
     let changes = summary::changes(&before, &after);
+    let listen_tick = changes.iter().filter_map(|c| c.listen_tick).min();
+    result["listen_tick"] = json!(listen_tick);
     let mut warnings = Vec::new();
     let removed = changes
         .iter()
@@ -93,7 +172,8 @@ pub(super) fn stage(
         }
     }
     result["warnings"] = json!(warnings);
-    result["description"] = json!(description);
+    result["description"] = json!(brief.description);
+    result["intent"] = json!(brief.intent);
     if let Some(check) = super::beat_report::preview_check(&before, &after) {
         result["beat_check"] = check;
     }
@@ -115,21 +195,43 @@ pub(super) fn stage(
     if !alternative {
         host.memory().expire_others();
     }
-    if let Some(old) = host.batch_preview().take() {
+    if let Some(mut old) = host.batch_preview().take() {
         if alternative {
             let m = host.memory();
-            if m.others.len() >= 3 {
+            old.grouped = true;
+            m.others.push(old);
+            m.others.sort_unstable_by_key(|p| p.order);
+            if m.others.len() > 3 {
                 let removed = m.others.remove(0);
                 m.remember(&removed, "replaced");
             }
-            m.others.push(old);
         } else {
             host.memory().remember(&old, "replaced");
         }
     }
+    // Keep surviving letters stable after discard or eviction. Only the ID
+    // authorizes a commit, since a new proposal may reuse a vacant letter.
+    let others = &host.memory().others;
+    let grouped = !others.is_empty() || !brief.intent.is_empty();
+    let direction = ('A'..='D')
+        .find(|c| others.iter().all(|p| p.direction != *c))
+        .expect("at most three retained alternatives");
+    result["direction"] = json!(direction);
+    let order = host.memory().next_order;
+    host.memory().next_order += 1;
     *host.batch_preview() = Some(BatchPreview {
+        outdated_parts: false,
+        roles,
+        combined_range: None,
+        locked_parent: None,
+        order,
+        direction,
+        grouped,
+        listen_tick,
         changes,
-        description: description.into(),
+        description: brief.description,
+        intent: brief.intent,
+        original_proposal: None,
         warnings,
         skipped,
         id: id.clone(),
@@ -167,6 +269,7 @@ pub const APPLIED_NEXT: &str = "Applied. Before you finish, bounce_and_analyze t
 
 pub fn accept_preview(host: &mut impl LiveHostBackend, id: &str) -> Result<Value, String> {
     host.prepare_preview()?;
+    host.check_preview_apply(id)?;
     select_preview(host, id)?;
     let revision = host.edit_revision();
     let mut preview = host.batch_preview().take().ok_or(STALE)?;
@@ -208,6 +311,7 @@ pub fn accept_preview(host: &mut impl LiveHostBackend, id: &str) -> Result<Value
 pub struct SessionMemory {
     pub(super) sample_paths: std::collections::VecDeque<String>,
     pub(super) context: std::collections::VecDeque<(String, Project)>,
+    next_order: u64,
     others: Vec<BatchPreview>,
     history: std::collections::VecDeque<(String, String, &'static str)>,
 }
@@ -224,6 +328,12 @@ impl SessionMemory {
         for p in std::mem::take(&mut self.others) {
             self.remember(&p, "replaced");
         }
+    }
+    /// Selecting a proposal swaps the active slot. Keep the display in letter order.
+    pub fn directions<'a>(&'a self, active: &'a BatchPreview) -> Vec<&'a BatchPreview> {
+        let mut all: Vec<_> = self.others.iter().chain(std::iter::once(active)).collect();
+        all.sort_unstable_by_key(|p| p.direction);
+        all
     }
     pub fn alternatives(&self) -> &[BatchPreview] {
         &self.others
@@ -273,14 +383,34 @@ pub(super) fn status(
 ) -> Result<Value, String> {
     let rev = host.edit_revision();
     let project = host.project().clone();
-    let describe = |p: &BatchPreview| json!({"preview_id":p.id,"label":p.label,"status":if p.is_current(rev,&project){"pending"}else{"stale"},"change_count":p.changes.len()});
+    let selected = host.batch_preview().as_ref().map(|p| p.id.clone());
+    let describe = |p: &BatchPreview| {
+        json!({
+            "preview_id":p.id, "label":p.label, "description":p.description, "intent":p.intent,
+            "direction":p.direction, "listen_tick":p.listen_tick, "selected":selected.as_deref()==Some(p.id()),
+            "status":if p.is_current(rev,&project){"pending"}else{"stale"},
+            "refinement":p.result.get("refinement"),"combined_from":p.result.get("combined_from"),"combined_range":p.combined_range,
+            "outdated_parts":p.outdated_parts,"remembered_notes":p.roles.len(),"change_count":p.changes.len()
+        })
+    };
     if args.contains_key("preview_id") {
         let id = required_id(args)?;
         if let Some(p) = find(host, id) {
             let mut row = describe(p);
-            row["description"] = json!(p.description);
             row["warnings"] = json!(p.warnings);
             let (offset, limit) = page_args(args, 32, 128);
+            if let Some(track) = args.get("role_track").and_then(Value::as_u64) {
+                let range = if let Some(v) = args.get("role_range") {
+                    serde_json::from_value::<[u64; 2]>(v.clone())
+                        .map_err(|_| "role_range needs two ticks")?
+                } else {
+                    p.combined_range.unwrap_or([0, u64::MAX])
+                };
+                if range[0] >= range[1] {
+                    return Err("Invalid role_range".into());
+                }
+                row["roles"] = p.role_page(track, range, offset, limit)?;
+            }
             row["changes"] = json!(
                 p.changes
                     .iter()
@@ -298,11 +428,85 @@ pub(super) fn status(
             .ok_or(STALE)?;
         return Ok(json!({"preview_id":id,"label":label,"status":state}));
     }
-    let mut pending = host
-        .batch_preview()
-        .iter()
-        .map(describe)
-        .collect::<Vec<_>>();
+    let mut pending: Vec<_> = host.batch_preview().iter().map(describe).collect();
     pending.extend(host.memory().others.iter().map(describe));
-    Ok(json!({"previews":pending}))
+    pending.sort_by(|a, b| a["direction"].as_str().cmp(&b["direction"].as_str()));
+    Ok(json!({"previews":pending,"selected_preview_id":selected}))
+}
+
+/// Prepared off-thread. A repair always gets a fresh approval ID and fresh
+/// change list. Replaying the original batch must never commit a repair.
+pub struct DirectionRepair {
+    remap: Option<NoteRemap>,
+    id: String,
+    project: Project,
+    description: String,
+    changes: Vec<PreviewChange>,
+    result: Value,
+}
+
+impl DirectionRepair {
+    pub fn with_remap(mut self, map: NoteRemap) -> Self {
+        self.remap = Some(map);
+        self
+    }
+
+    pub fn new(before: &Project, project: Project, description: String) -> Result<Self, String> {
+        let id = crate::generate_session_token().map_err(|e| e.to_string())?;
+        let changes = summary::changes(before, &project);
+        let mut result = json!({"ok":true,"repaired":true,"description":description,
+            "changes":changes.iter().take(MAX_BATCH_ACTIONS).collect::<Vec<_>>(),
+            "change_count":changes.len(),"listen_tick":changes.iter().filter_map(|c|c.listen_tick).min()});
+        if let Some(check) = super::beat_report::preview_check(before, &project) {
+            result["beat_check"] = check;
+        }
+        Ok(Self {
+            remap: None,
+            id,
+            project,
+            description,
+            changes,
+            result,
+        })
+    }
+}
+
+impl SessionMemory {
+    pub fn install_repair(
+        &mut self,
+        active: &mut BatchPreview,
+        old: &str,
+        repair: DirectionRepair,
+    ) -> Result<String, String> {
+        let p = if active.id == old {
+            active
+        } else {
+            self.others.iter_mut().find(|p| p.id == old).ok_or(STALE)?
+        };
+        let receipt = (p.id.clone(), p.label.clone());
+        p.id = repair.id;
+        p.original_proposal.get_or_insert_with(|| p.after.clone());
+        if let Some(remap) = repair.remap {
+            p.roles = remap.transfer(&p.roles);
+        }
+        p.after = repair.project;
+        p.roles.prune(&p.after);
+        p.description = repair.description;
+        if !p.label.ends_with(" (repaired)") {
+            p.label.push_str(" (repaired)");
+        }
+        p.changes = repair.changes;
+        p.listen_tick = p.changes.iter().filter_map(|c| c.listen_tick).min();
+        p.result = repair.result;
+        p.result["direction"] = json!(p.direction);
+        p.result["remembered_notes"] = json!(p.roles.len());
+        p.actions.clear();
+        p.skipped.clear();
+        p.warnings.clear();
+        p.focus = None;
+        p.sync = EditSync::SEQUENCE | EditSync::AUDIO;
+        let id = p.id.clone();
+        self.record(receipt.0, receipt.1, "repaired");
+        Ok(id)
+    }
 }

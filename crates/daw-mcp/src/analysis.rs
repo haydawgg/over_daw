@@ -426,7 +426,7 @@ fn bounce_with_stem_renderer(
         diagnostics.push(note.to_owned());
     }
     let beat_report = crate::tools::beat_report_for_bounce(project);
-    if beat_report["warnings"].as_u64().is_some_and(|n| n > 0)
+    if (beat_report["partial"] == true || beat_report["warnings"].as_u64().is_some_and(|n| n > 0))
         && let Some(v) = beat_report["verdict"].as_str()
     {
         diagnostics.push(v.to_owned());
