@@ -609,12 +609,11 @@ pub fn analyze_decoded_audio(audio: &DecodedAudio, summary_peak: Option<f32>) ->
         peak = peak.max(l.abs()).max(r.abs());
         sum_sq += f64::from(l) * f64::from(l) + f64::from(r) * f64::from(r);
         meter.push_frame(l, r);
-        let m = meter.momentary_lufs();
-        if m.is_finite() {
+        let (momentary, short_term) = meter.complete_window_lufs();
+        if let Some(m) = momentary {
             momentary_max = momentary_max.max(m);
         }
-        let st = meter.short_term_lufs();
-        if st.is_finite() {
+        if let Some(st) = short_term {
             short_term_max = short_term_max.max(st);
         }
     }
@@ -782,6 +781,62 @@ mod tests {
         project.transport.loop_region.enabled = true;
         project.transport.loop_region.end_tick = 480;
         project
+    }
+
+    #[test]
+    fn offline_lufs_maxima_require_complete_windows() {
+        // 25 ms attack, then a quiet tone. FFmpeg ebur128 on the same stereo
+        // fixture: max M −14.0 LUFS, max S −22.6 LUFS, integrated −14.0 LUFS.
+        let channel: Vec<f32> = (0..168_000)
+            .map(|i| {
+                let tone = (std::f64::consts::TAU * (i % 48) as f64 / 48.0).sin() as f32;
+                tone * if i < 1_200 { 0.8 } else { 0.01 }
+            })
+            .collect();
+        let report = |frames: usize| {
+            let x = channel[..frames].to_vec();
+            analyze_decoded_audio(
+                &DecodedAudio::from_channels(48_000, x.clone(), x, Vec::new()),
+                None,
+            )
+        };
+        let full = report(channel.len());
+        for (value, expected) in [
+            (full.momentary_max_lufs, -14.0),
+            (full.short_term_max_lufs, -22.6),
+            (full.integrated_lufs, -14.0),
+        ] {
+            assert!(
+                (value.unwrap() - expected).abs() <= 0.4,
+                "{value:?} vs {expected}"
+            );
+        }
+        for (frames, has_m, has_s) in [
+            (0, false, false),
+            (19_199, false, false),
+            (19_200, true, false),
+            (143_999, true, false),
+            (144_000, true, true),
+        ] {
+            let r = report(frames);
+            assert_eq!(
+                (
+                    r.momentary_max_lufs.is_some(),
+                    r.short_term_max_lufs.is_some()
+                ),
+                (has_m, has_s),
+                "{frames} frames"
+            );
+        }
+        let silence = vec![0.; 144_000];
+        let silent = analyze_decoded_audio(
+            &DecodedAudio::from_channels(48_000, silence.clone(), silence, Vec::new()),
+            None,
+        );
+        assert_eq!(
+            (silent.momentary_max_lufs, silent.short_term_max_lufs),
+            (None, None)
+        );
     }
 
     #[test]

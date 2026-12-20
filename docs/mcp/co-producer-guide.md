@@ -51,6 +51,10 @@ parts of the song in every version.
    Read each entry in `comparison.directions` for its mix and matching gain.
    Preview audio bypasses the master meters. When ready, use `action:"original"` or
    `action:"proposed"` with the desired ID. Each plays from the same start.
+   Even when comparing just one proposal with Original, `musical_changes`
+   describes changed MIDI parts in the selected bars. A mix-only edit may
+   legitimately have none. Those listening cues are not an outside-range
+   verification; read `outside_range_checked` separately.
    Loudness matching is on by default. The desktop play buttons also select
    the corresponding direction for review. The radio buttons select silently.
    **Stop** (`action:"stop_playback"`) keeps the audio ready to combine or replay without rendering again. **Stop & clear** (`action:"stop"`) releases the renders
@@ -413,6 +417,10 @@ to inspect the song or list its devices, but run it on every finished beat:
 it carries the `beat_report` of the version it rendered, and its `loudness`
 verdict says whether the mix is too quiet or too loud, and how to fix it (see
 the beat playbook).
+
+The reported maxima use complete windows: 400 ms for momentary loudness
+and 3 s for short-term loudness. Each is `null` when the render is too
+short for its window or has no reportable signal.
 
 **Arguments and Undo.** Arguments are checked against each tool's schema
 before anything runs: an unknown or misspelled key, a missing required value
