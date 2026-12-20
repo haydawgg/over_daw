@@ -361,16 +361,15 @@ mod tests {
 
         // Elsewhere, upward, into a missing folder or through a symlink
         // that leaves the folder: refused, and nothing is written.
-        let mut refused = vec![
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.path(), dir.join("out")).unwrap();
+        let refused = [
             root.path().join("escape.wav").display().to_string(),
             "../escape.wav".to_owned(),
             "missing/escape.wav".to_owned(),
+            // Through the symlink on Unix; a missing folder elsewhere.
+            "out/escape.wav".to_owned(),
         ];
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(root.path(), dir.join("out")).unwrap();
-            refused.push("out/escape.wav".to_owned());
-        }
         for path in refused {
             let err = bounce(&mut h, json!({"output_path":path})).unwrap_err();
             assert!(err.contains("bounce folder"), "{path}: {err}");

@@ -1,9 +1,10 @@
 //! The real binary end to end, with a scripted stand-in for the model: it
 //! pipes tool calls into the server command the runner hands it.
-use std::path::Path;
 use std::process::Command;
-use std::time::Instant;
+#[cfg(unix)]
+use std::{path::Path, time::Instant};
 
+#[cfg(unix)]
 use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_overdaw-beat-eval");
@@ -17,6 +18,9 @@ fn eval(args: &[&str]) -> (bool, String, String) {
     )
 }
 
+// The end-to-end run drives a shell pipeline, so it and its helpers are
+// Unix-only.
+#[cfg(unix)]
 fn read(path: &Path) -> Value {
     serde_json::from_str(
         &std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display())),
@@ -24,6 +28,7 @@ fn read(path: &Path) -> Value {
     .unwrap()
 }
 
+#[cfg(unix)]
 fn cases(dir: &Path) -> String {
     let path = dir.join("cases.json");
     std::fs::write(
@@ -37,6 +42,7 @@ fn cases(dir: &Path) -> String {
 }
 
 /// A shell command that plays the part of a model making a house beat.
+#[cfg(unix)]
 fn scripted_agent() -> String {
     let calls = [
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
