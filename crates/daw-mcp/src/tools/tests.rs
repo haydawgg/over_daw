@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 mod expression_placement;
 mod recorded_takes;
+mod song_session;
 
 pub(crate) struct TestHost {
     memory: SessionMemory,

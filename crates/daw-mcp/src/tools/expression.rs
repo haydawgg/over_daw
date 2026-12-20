@@ -238,3 +238,164 @@ pub(super) fn edit(
     *focus = Some((t, Some(c)));
     Ok(json!({"track_id":t,"clip_id":c,"affected_all_repeats":repeats,"points":result}))
 }
+
+/// A musical gesture expands to native MIDI events; it never changes the
+/// instrument's pitch range, tramples a bend, or rewrites a note.
+pub(super) fn glide(
+    p: &mut Project,
+    args: &Map<String, Value>,
+    focus: &mut Option<(u64, Option<u64>)>,
+) -> Result<Value, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Glide {
+        track_id: u64,
+        clip_id: u64,
+        note_id: u64,
+        semitones: f64,
+        duration_ticks: u64,
+        steps: Option<u32>,
+        curve: Option<String>,
+        bend_range_semitones: Option<f64>,
+        #[serde(default)]
+        edit_all_repeats: bool,
+    }
+    let q: Glide =
+        serde_json::from_value(Value::Object(args.clone())).map_err(|e| e.to_string())?;
+    let t = p
+        .track(q.track_id)
+        .filter(|t| t.accepts_clips())
+        .ok_or("Choose an unfrozen instrument track")?;
+    if t.clap_instrument.as_ref().is_some_and(|c| {
+        matches!(
+            c.plugin_id.as_str(),
+            daw_plugins::DRUM_RACK_ID | daw_plugins::DRUMS_ID
+        )
+    }) {
+        return Err("This percussion instrument does not play pitch bend. Use a bend-capable synth or chromatic Sampler.".into());
+    }
+    let c = p.clip(q.track_id, q.clip_id).ok_or("No such MIDI clip")?;
+    let n = c
+        .notes
+        .iter()
+        .find(|n| n.id == q.note_id)
+        .ok_or("No such note in clip")?;
+    let ch = n.channel;
+    // OverDAW’s ordinary synths may combine input channels into one voice
+    // bank. Never assume that a different channel safely isolates held notes.
+    let span = c.editable_midi_ticks();
+    let off = n
+        .start_tick
+        .checked_add(n.duration_ticks)
+        .filter(|t| *t < span)
+        .ok_or("Leave room in the source for a bend reset at note-off")?;
+    if !(2..=n.duration_ticks).contains(&q.duration_ticks) {
+        return Err("Choose a glide duration of at least two ticks within the held note.".into());
+    }
+    let start = off - q.duration_ticks;
+    if c.notes.iter().any(|other| {
+        other.id != n.id
+            && other.start_tick <= off
+            && other.start_tick.saturating_add(other.duration_ticks) > start
+    }) {
+        return Err("Pitch bend is channel-wide: another note overlaps this glide/reset. Isolate the note on a separate track.".into());
+    }
+    if t.clips.iter().any(|other| {
+        other.id != c.id
+            && !other.muted
+            && other.start_tick < c.start_tick.saturating_add(c.length_ticks)
+            && other.start_tick.saturating_add(other.length_ticks) > c.start_tick
+            && (!other.notes.is_empty() || !other.control_events.is_empty())
+    }) {
+        return Err("Another MIDI clip overlaps this source on the same track; isolate it before writing a channel-wide glide.".into());
+    }
+    // A bend not reset in a preceding clip can carry into this clip. Inspect
+    // the last occurrence arithmetically rather than expanding loops.
+    let previous = t
+        .clips
+        .iter()
+        .filter(|other| {
+            other.id != c.id
+                && !other.muted
+                && other.length_ticks > 0
+                && other.start_tick.saturating_add(other.length_ticks) <= c.start_tick
+        })
+        .flat_map(|other| {
+            let effective = other.editable_midi_ticks();
+            other
+                .control_events
+                .iter()
+                .filter(move |e| e.kind == K::PitchBend && e.tick < effective)
+                .map(move |e| {
+                    let last = if other.looped {
+                        e.tick
+                            + ((other.length_ticks - 1 - e.tick) / other.loop_cycle_ticks().max(1))
+                                * other.loop_cycle_ticks().max(1)
+                    } else {
+                        e.tick
+                    };
+                    (other.start_tick.saturating_add(last), e.value)
+                })
+        })
+        .max_by_key(|(tick, _)| *tick);
+    if c.control_events
+        .iter()
+        .any(|e| e.kind == K::PitchBend && (start..=off).contains(&e.tick))
+        || c.control_events
+            .iter()
+            .filter(|e| e.kind == K::PitchBend && e.tick < start)
+            .max_by_key(|e| e.tick)
+            .map(|e| e.value)
+            .or(previous.map(|(_, v)| v))
+            .is_some_and(|v| v != 0)
+    {
+        return Err("This channel already has an active or overlapping bend. Existing expression was left alone.".into());
+    }
+    let range = q.bend_range_semitones.unwrap_or(2.);
+    if t.clap_instrument
+        .as_ref()
+        .is_some_and(|c| crate::plugins::find_builtin_info(&c.plugin_id).is_some())
+        && range != 2.
+    {
+        return Err("Built-in instruments receive a fixed ±2-semitone pitch bend; choose a smaller interval or an external instrument configured for a wider range.".into());
+    }
+    if !range.is_finite()
+        || !(0.0..=96.).contains(&range)
+        || range == 0.
+        || !q.semitones.is_finite()
+        || q.semitones == 0.
+        || q.semitones.abs() > range
+    {
+        return Err("Requested interval must fit the receiving instrument's bend range".into());
+    }
+    let smooth = match q.curve.as_deref().unwrap_or("smooth") {
+        "smooth" => true,
+        "linear" => false,
+        _ => return Err("curve must be smooth or linear".into()),
+    };
+    let count = q
+        .steps
+        .unwrap_or(8)
+        .min(u32::try_from(q.duration_ticks).unwrap_or(u32::MAX));
+    if !(2..=32).contains(&count) || q.steps.is_some_and(|s| !(2..=32).contains(&s)) {
+        return Err("Use 2..32 steps".into());
+    }
+    let channel = ch.map_or_else(|| json!("track"), |v| json!(v + 1));
+    let point = |tick, v: i16| json!({"op":"add","lane":"pitch_bend","channel":channel,"tick":tick,"value":v});
+    let mut edits = Vec::new();
+    for i in 0..count {
+        let t = f64::from(i) / f64::from(count - 1);
+        let f = if smooth { t * t * (3. - 2. * t) } else { t };
+        let bend = if q.semitones >= 0. { 8191. } else { 8192. };
+        let offset =
+            (u128::from(i) * u128::from(q.duration_ticks - 1) / u128::from(count - 1)) as u64;
+        edits.push(point(
+            start + offset,
+            (bend * q.semitones * f / range).round() as i16,
+        ));
+    }
+    edits.push(point(off, 0));
+    let mut r=edit(p,json!({"track_id":q.track_id,"clip_id":q.clip_id,"edits":edits,"edit_all_repeats":q.edit_all_repeats}).as_object().unwrap(),focus)?;
+    r["glide"] = json!({"note_id":q.note_id,"start_tick":start,"reset_tick":off,"semitones":q.semitones,"assumed_bend_range_semitones":range});
+    Ok(r)
+}

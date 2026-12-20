@@ -287,6 +287,14 @@ pub(super) fn automation(p: &mut Project, a: &Args, focus: &mut Focus) -> Result
         .get("lane")
         .and_then(Value::as_str)
         .ok_or("lane required")?;
+    let requested = a
+        .get("value_unit")
+        .map(|v| v.as_str().ok_or("value_unit must be a string"))
+        .transpose()?;
+    if requested.is_some() && key != "parameter" {
+        return Err("value_unit only applies to plug-in parameter lanes".into());
+    }
+    let mut bounds = None;
     let (lane, min, max) = match key {
         "volume" if id == MASTER_BUS_ID => (&mut p.master_volume_automation, 0., 1.5),
         "volume" => (
@@ -312,6 +320,27 @@ pub(super) fn automation(p: &mut Project, a: &Args, focus: &mut Focus) -> Result
             let uid = cfg.uid;
             let spec = inspect_builtin_params(&cfg.plugin_id, &cfg.state_blob)
                 .and_then(|params| params.into_iter().find(|v| v.id == param && !v.readonly));
+            if let Some(unit) = requested.filter(|u| *u != "normalized") {
+                let v = spec
+                    .as_ref()
+                    .ok_or("The physical unit is unknown; use normalized for this parameter.")?;
+                if !matches!(unit, "Hz" | "dB" | "ms" | "s" | "cents")
+                    || v.unit != unit
+                    || !v.min.is_finite()
+                    || !v.max.is_finite()
+                    || v.min >= v.max
+                {
+                    return Err(format!(
+                        "Requested {unit} does not match the writable parameter {} ({})",
+                        v.name, v.unit
+                    ));
+                }
+                bounds = Some(daw_core::ParamBounds {
+                    min: v.min,
+                    max: v.max,
+                    stepped: v.stepped,
+                });
+            }
             let lanes = if id == MASTER_BUS_ID {
                 &mut p.master_param_automation
             } else {
@@ -337,6 +366,13 @@ pub(super) fn automation(p: &mut Project, a: &Args, focus: &mut Focus) -> Result
                 });
                 lanes.len() - 1
             };
+            if let Some(b) = bounds
+                && (lanes[idx].min != b.min
+                    || lanes[idx].max != b.max
+                    || lanes[idx].stepped != b.stepped)
+            {
+                return Err("Stored automation range disagrees with current parameter metadata; re-create the lane in the desktop.".into());
+            }
             (&mut lanes[idx].lane, 0., 1.)
         }
         _ => return Err("Unknown automation lane".into()),
@@ -344,6 +380,7 @@ pub(super) fn automation(p: &mut Project, a: &Args, focus: &mut Focus) -> Result
     // A lane that already holds points keeps its on/off state unless
     // `enabled` says otherwise. Adding points used to switch a lane the user
     // (or `set_track_mix` with disable_automation) had turned off back on.
+    let mut accepted = Vec::new();
     let new_lane = lane.points.is_empty();
     if let Some(points) = a.get("points") {
         let points = points
@@ -357,9 +394,27 @@ pub(super) fn automation(p: &mut Project, a: &Args, focus: &mut Focus) -> Result
             let tick = parse_position(&point["position"], &meter)?;
             let value = point["value"]
                 .as_f64()
-                .filter(|x| (min..=max).contains(x))
-                .ok_or("Automation value outside lane range")?;
-            let idx = lane.insert_point(tick, value as f32);
+                .filter(|v| v.is_finite())
+                .ok_or("Expected a finite automation value")?;
+            let value = if let Some(b) = bounds {
+                if !(b.min..=b.max).contains(&value) || (b.stepped && value.fract() != 0.) {
+                    return Err(format!(
+                        "Physical value must be in {}..{} in the parameter's unit",
+                        b.min, b.max
+                    ));
+                }
+                let normalized = b.normalize(value);
+                if accepted.len() < 32 {
+                    accepted.push(json!({"tick":tick,"value":value,"normalized":normalized}));
+                }
+                normalized
+            } else {
+                if !(min..=max).contains(&value) {
+                    return Err("Automation value outside lane range".into());
+                }
+                value as f32
+            };
+            let idx = lane.insert_point(tick, value);
             if let Some(curve) = point.get("curve") {
                 lane.points[idx].curve = curve
                     .as_f64()
@@ -378,7 +433,16 @@ pub(super) fn automation(p: &mut Project, a: &Args, focus: &mut Focus) -> Result
     if id != MASTER_BUS_ID {
         *focus = Some((id, None))
     }
-    Ok(json!({"track_id":id,"lane":key,"points":lane.points.len(),"enabled":lane.enabled}))
+    let mut report =
+        json!({"track_id":id,"lane":key,"points":lane.points.len(),"enabled":lane.enabled});
+    if key == "parameter" {
+        report["input_unit"] = json!(requested.unwrap_or("normalized"));
+        if let Some(b) = bounds {
+            report["physical_range"] = json!([b.min, b.max]);
+            report["first_32_input_points"] = json!(accepted);
+        }
+    }
+    Ok(report)
 }
 
 pub(super) fn drum(p: &mut Project, a: &Args, focus: &mut Focus) -> Result<Value, String> {

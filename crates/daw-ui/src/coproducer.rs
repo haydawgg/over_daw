@@ -34,6 +34,7 @@ use serde_json::{Map, Value, json};
 use crate::{BottomTab, DawApp, SelectedClip, edit, theme};
 
 mod preview;
+mod reference;
 
 const MAX_ACTIVITY_LOG: usize = 25;
 
@@ -45,7 +46,13 @@ pub(crate) struct CoProducerState {
     pub(crate) last_error: Option<String>,
     pub(crate) activity_log: VecDeque<String>,
     audition: Option<audition::Audition>,
+    reference: Option<reference::Reference>,
     render_cache: audition::Cache,
+    reviewed_media: std::collections::BTreeMap<String, Arc<audition::media::Media>>,
+    refresh_paths: std::collections::BTreeSet<std::path::PathBuf>,
+    refresh_in_flight: bool,
+    media_check: Option<audition::media::Pending>,
+    checked_media: Option<Arc<audition::media::Media>>,
     highlight: Option<(u64, u64, Vec<u32>, f64)>,
     memory: daw_mcp::tools::SessionMemory,
     preview: Option<daw_mcp::tools::BatchPreview>,
@@ -69,7 +76,13 @@ impl CoProducerState {
             last_error: None,
             activity_log: VecDeque::new(),
             audition: None,
+            reference: None,
             render_cache: Default::default(),
+            reviewed_media: Default::default(),
+            refresh_paths: Default::default(),
+            refresh_in_flight: false,
+            media_check: None,
+            checked_media: None,
             highlight: None,
             memory: Default::default(),
             preview: None,
@@ -177,9 +190,15 @@ impl DawApp {
 
     pub(crate) fn stop_coproducer_server(&mut self) {
         self.cancel_audition();
+        self.stop_reference();
         self.coproducer.highlight = None;
         self.coproducer.memory = Default::default();
         self.coproducer.render_cache = Default::default();
+        self.coproducer.reviewed_media.clear();
+        self.coproducer.refresh_paths.clear();
+        self.coproducer.refresh_in_flight = false;
+        audition::media::cancel_pending(&mut self.coproducer.media_check);
+        self.coproducer.checked_media = None;
         self.coproducer.preview = None;
         self.coproducer.server = None;
         self.coproducer.rpc_rx = None;
@@ -190,12 +209,23 @@ impl DawApp {
     pub(crate) fn poll_coproducer(&mut self, ctx: &egui::Context, ui_time: f64) {
         self.poll_coproducer_bounce();
         self.poll_audition();
+        if self.coproducer.reference.is_some()
+            && (self.coproducer.read_only
+                || self.recording.timing_locked()
+                || self.transport.playing_target(&self.project.transport))
+        {
+            self.stop_reference();
+        }
         self.ensure_coproducer_server(ctx);
         if !self.coproducer.is_running() {
             return;
         }
 
+        self.poll_reviewed_reloads();
         self.poll_sample_search();
+        if self.poll_media_check(ctx, ui_time) {
+            return;
+        }
         // Keep requests ordered while the sampler works. A single request per
         // frame bounds dispatch and lets the DAW service input and recording.
         if let Some(pending) = self.coproducer.samples.take() {
@@ -248,7 +278,13 @@ impl DawApp {
             self.start_sample_search(env, ctx);
             return;
         }
-        if let Some(name @ ("load_drum_rack_pad" | "place_audio_sample" | "batch")) = tool {
+        if let Some(
+            name @ ("load_drum_rack_pad"
+            | "load_sampler_instrument"
+            | "place_audio_sample"
+            | "batch"),
+        ) = tool
+        {
             if !env.is_pending() {
                 return;
             }
@@ -264,12 +300,29 @@ impl DawApp {
                 }
             }
         }
+        if let Some((id, media)) = self.media_for_rpc(tool, &env.request.params["arguments"]) {
+            if env.is_pending() {
+                self.start_media_check(ctx, id, media, audition::media::Request::Rpc(env));
+            }
+            return;
+        }
         if !env.try_start() {
             return;
         }
-        if matches!(tool, Some("audition_preview" | "combine_directions")) {
+        self.dispatch_verified_rpc(ctx, env, ui_time);
+    }
+    fn dispatch_verified_rpc(&mut self, ctx: &egui::Context, env: LiveRpcEnvelope, ui_time: f64) {
+        let tool = (env.request.method == "tools/call")
+            .then(|| env.request.params["name"].as_str())
+            .flatten();
+        if matches!(
+            tool,
+            Some("audition_preview" | "combine_directions" | "compare_reference")
+        ) {
             let args = &env.request.params["arguments"];
-            let result = if tool == Some("combine_directions") {
+            let result = if tool == Some("compare_reference") {
+                self.compare_reference(ctx, args)
+            } else if tool == Some("combine_directions") {
                 self.combine_directions(ctx, args)
             } else {
                 self.audition(ctx, args)
@@ -526,7 +579,8 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
         true
     }
     fn check_preview_apply(&self, id: &str) -> Result<(), String> {
-        self.app.check_direction(id)
+        self.app.check_direction(id)?;
+        self.app.verify_apply_media(id)
     }
 
     fn prepare_preview(&mut self) -> Result<(), String> {

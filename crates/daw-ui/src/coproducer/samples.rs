@@ -19,10 +19,14 @@ fn sample_paths(
     let mut paths = BTreeMap::<PathBuf, usize>::new();
     let mut collect = |name: &str, args: &Value| -> Result<(), String> {
         let (path, limit) = match name {
-            "place_audio_sample" => (
+            "load_sampler_instrument" | "place_audio_sample" => (
                 memory
                     .timeline_sample_path(args.as_object().ok_or("Expected sample arguments")?)?,
-                daw_plugins::MAX_RACK_TOTAL_FRAMES,
+                if name == "load_sampler_instrument" {
+                    daw_plugins::sampler::MAX_SAMPLE_FRAMES
+                } else {
+                    daw_plugins::MAX_RACK_TOTAL_FRAMES
+                },
             ),
             "load_drum_rack_pad" if args.get("clear").and_then(Value::as_bool) != Some(true) => {
                 let Some(p) = args

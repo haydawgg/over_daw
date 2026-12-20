@@ -136,3 +136,49 @@ pub(super) fn inspect(project: &Project, args: &Map<String, Value>) -> Result<Va
         "detune_cents":clip.detune_cents,"stretch_mode":clip.stretch_mode}),
     )
 }
+
+/// Chromatic counterpart to a drum pad: stage a referenced file, not embedded PCM.
+pub(super) fn load_sampler(
+    project: &mut Project,
+    args: &Map<String, Value>,
+    decoded: &HashMap<String, Arc<DecodedAudio>>,
+    focus: &mut Option<(u64, Option<u64>)>,
+) -> Result<Value, String> {
+    let tid = id(args, "track_id")?;
+    let root = parse_pitch(&args["root_note"])?;
+    let one_shot = match args["play_mode"].as_str() {
+        Some("one_shot") => true,
+        Some("gated") => false,
+        _ => return Err("play_mode must be gated or one_shot".into()),
+    };
+    let path = args["sample_path"].as_str().ok_or("sample_path required")?;
+    let audio = decoded.get(path).ok_or("No prepared sample")?;
+    if !(1..=daw_plugins::sampler::MAX_SAMPLE_FRAMES).contains(&audio.frame_count()) {
+        return Err("Sample exceeds the Sampler frame limit or is empty".into());
+    }
+    let track = project
+        .track_mut(tid)
+        .filter(|t| t.accepts_clips())
+        .ok_or("Choose an unfrozen instrument track")?;
+    let cfg=track.clap_instrument.as_mut().filter(|c| c.plugin_id==daw_plugins::SAMPLER_ID).ok_or("First mount the built-in Sampler in the intended track's instrument slot; no instrument was replaced.")?;
+    let base = daw_engine::sample_refs::pack_sampler_ref_state(
+        &cfg.state_blob,
+        &daw_engine::sample_refs::SampleRef::whole(path),
+        None,
+    );
+    cfg.state_blob = update_builtin_state_blob(
+        daw_plugins::SAMPLER_ID,
+        &base,
+        &[
+            (0, f64::from(root)),
+            (4, 0.),
+            (5, f64::from(u8::from(one_shot))),
+        ],
+    )
+    .ok_or("Could not update sample state")?
+    .into();
+    *focus = Some((tid, None));
+    Ok(
+        json!({"track_id":tid,"sample_path":path,"root_note":root,"play_mode":args["play_mode"],"playable_midi_range":[0,127],"frames":audio.frame_count(),"sample_rate":audio.sample_rate}),
+    )
+}

@@ -627,7 +627,9 @@ pub fn score(project: &Project, brief: &Brief, evidence: &Evidence<'_>) -> Value
             let mix = &a["mix"];
             let lufs = mix["integrated_lufs"].as_f64();
             let peak = mix["peak_dbfs"].as_f64().unwrap_or(f64::NEG_INFINITY);
-            let clipped = mix["clipped"].as_bool().unwrap_or(false);
+            let true_peak = mix["true_peak_dbtp"].as_f64();
+            let clipped =
+                mix["clipped"].as_bool().unwrap_or(false) || mix["true_peak_over"] == true;
             let audible = lufs.is_some_and(|l| l > -40.);
             card.add(
                 "mix",
@@ -643,13 +645,18 @@ pub fn score(project: &Project, brief: &Brief, evidence: &Evidence<'_>) -> Value
                 "mix",
                 "headroom",
                 4.,
-                Some(if audible && peak <= -0.3 && !clipped {
-                    4.
-                } else {
-                    0.
-                }),
+                Some(
+                    if audible && true_peak.unwrap_or(peak) <= -0.3 && !clipped {
+                        4.
+                    } else {
+                        0.
+                    },
+                ),
                 format!(
-                    "peak {peak:.1} dBFS{}",
+                    "sample peak {peak:.1} dBFS{}{}",
+                    true_peak
+                        .map(|v| format!(", true peak {v:.2} dBTP"))
+                        .unwrap_or_default(),
                     if clipped { ", clipped" } else { "" }
                 ),
             );

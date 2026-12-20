@@ -51,6 +51,9 @@ pub struct MixAnalysisDto {
     pub frames: usize,
     pub duration_secs: f64,
     pub peak_amplitude: f32,
+    /// Estimated inter-sample peak. None means unsupported/empty input, never a safe zero.
+    pub true_peak_dbtp: Option<f32>,
+    pub true_peak_over: Option<bool>,
     pub peak_dbfs: f32,
     pub rms_dbfs: f32,
     pub crest_factor_db: f32,
@@ -179,6 +182,15 @@ fn bounce_with_stem_renderer(
         .validate_loop_budgets()
         .map_err(|err| format!("project cannot be rendered: {err}"))?;
 
+    let ceiling = args
+        .get("true_peak_ceiling_dbtp")
+        .map(|v| {
+            v.as_f64()
+                .filter(|x| x.is_finite() && (-24.0..=0.0).contains(x))
+                .ok_or("true_peak_ceiling_dbtp must be between -24 and 0 dBTP")
+        })
+        .transpose()?
+        .unwrap_or(0.) as f32;
     let range = match args.get("range").and_then(Value::as_str) {
         Some(r) if r.eq_ignore_ascii_case("song") || r.eq_ignore_ascii_case("full") => {
             ExportRange::FullSong
@@ -421,7 +433,21 @@ fn bounce_with_stem_renderer(
             mix.peak_dbfs
         ));
     }
-    let loudness = loudness_verdict(mix.integrated_lufs, mix.peak_amplitude);
+    let headroom = mix
+        .true_peak_dbtp
+        .map(|v| if v > ceiling { "over" } else { "within" })
+        .unwrap_or("unmeasured");
+    if headroom == "over"
+        && let Some(tp) = mix.true_peak_dbtp
+    {
+        diagnostics.push(format!("Master exceeds {ceiling} dBTP (estimated {tp:.2} dBTP). Lower the output and re-bounce; sample peak alone misses inter-sample overs."));
+    }
+    let mut loudness = loudness_verdict(mix.integrated_lufs, mix.peak_amplitude);
+    if headroom == "over" && loudness["verdict"] == "quiet" {
+        loudness["fix"] = json!(
+            "Lower the output true peak first. Do not raise input drive on this master until a fresh bounce confirms headroom."
+        );
+    }
     if let Some(note) = loudness.get("fix").and_then(Value::as_str) {
         diagnostics.push(note.to_owned());
     }
@@ -535,6 +561,7 @@ fn bounce_with_stem_renderer(
         },
         "mix": mix,
         "loudness": loudness,
+        "headroom":{"status":headroom,"ceiling_dbtp":ceiling,"measured_dbtp":mix.true_peak_dbtp},
         "beat_report": beat_report,
         "tracks": track_reports,
         "stem_failures": stem_failures,
@@ -590,6 +617,8 @@ fn loudness_verdict(integrated_lufs: Option<f32>, peak_amplitude: f32) -> Value 
     v
 }
 
+mod true_peak;
+
 /// Computes loudness, dynamics, and spectral balance from a stereo [`DecodedAudio`].
 #[must_use]
 pub fn analyze_decoded_audio(audio: &DecodedAudio, summary_peak: Option<f32>) -> MixAnalysisDto {
@@ -623,6 +652,7 @@ pub fn analyze_decoded_audio(audio: &DecodedAudio, summary_peak: Option<f32>) ->
     } else {
         0.0
     };
+    let tp = true_peak::stereo(audio);
     let peak_dbfs = amp_to_db(peak);
     let rms_dbfs = amp_to_db(rms);
     let crest_factor_db = (peak_dbfs - rms_dbfs).max(0.0);
@@ -634,6 +664,8 @@ pub fn analyze_decoded_audio(audio: &DecodedAudio, summary_peak: Option<f32>) ->
         frames,
         duration_secs: audio.duration_secs(),
         peak_amplitude: peak,
+        true_peak_dbtp: tp.map(|v| 20. * v.max(1e-6).log10()),
+        true_peak_over: tp.map(|v| v > 1.),
         peak_dbfs: round1(peak_dbfs),
         rms_dbfs: round1(rms_dbfs),
         crest_factor_db: round1(crest_factor_db),
@@ -1233,5 +1265,67 @@ mod tests {
             json!({"integrated_lufs":-11.5,"target_lufs":[-14.0,-9.0],"verdict":"ok"})
         );
         assert_eq!(loudness_verdict(Some(-40.0), 0.0)["verdict"], "unmeasured");
+    }
+
+    #[test]
+    fn true_peak_ceiling_warns_without_changing_the_render() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = short_loop();
+        let render = |ceiling, name: &str| {
+            let path = dir.path().join(name);
+            let args = json!({"output_path":path,"range":"loop","analyze_tracks":false,
+                "format":"float32","tail_secs":0,"true_peak_ceiling_dbtp":ceiling});
+            bounce_and_analyze_project(&project, None, args.as_object().unwrap())
+        };
+        let strict = render(-24., "strict.wav").unwrap();
+        let normal = render(0., "normal.wav").unwrap();
+        assert_eq!(strict["headroom"]["status"], "over");
+        assert_eq!(normal["headroom"]["status"], "within");
+        assert_eq!(
+            strict["headroom"]["measured_dbtp"],
+            strict["mix"]["true_peak_dbtp"]
+        );
+        assert_eq!(
+            fs::read(dir.path().join("strict.wav")).unwrap(),
+            fs::read(dir.path().join("normal.wav")).unwrap()
+        );
+        assert!(render(1., "invalid.wav").unwrap_err().contains("ceiling"));
+        assert!(!dir.path().join("invalid.wav").exists());
+    }
+}
+
+#[cfg(test)]
+mod peak_regression {
+    use super::*;
+    #[test]
+    fn true_peak_detects_unclipped_inter_sample_overs_on_either_channel() {
+        for rate in [44_100, 48_000, 96_000] {
+            let half = rate as usize / 2;
+            let signal: Vec<_> = (0..half)
+                .map(|i| {
+                    1.10 * if i % 4 < 2 {
+                        std::f32::consts::FRAC_1_SQRT_2
+                    } else {
+                        -std::f32::consts::FRAC_1_SQRT_2
+                    }
+                })
+                .collect();
+            let audio = DecodedAudio::from_channels(rate, vec![0.; half], signal.clone(), vec![]);
+            let result = analyze_decoded_audio(&audio, None);
+            assert!(!result.clipped);
+            assert!(result.peak_dbfs < -2.);
+            assert_eq!(result.true_peak_over, Some(true), "{rate}: {result:?}");
+            assert!(result.true_peak_dbtp.unwrap() > 0.2);
+            let quiet: Vec<_> = signal.iter().map(|v| v * 0.5).collect();
+            let quiet = analyze_decoded_audio(
+                &DecodedAudio::from_channels(rate, quiet, vec![0.; half], vec![]),
+                None,
+            );
+            assert_eq!(quiet.true_peak_over, Some(false));
+            assert!(
+                (result.true_peak_dbtp.unwrap() - quiet.true_peak_dbtp.unwrap() - 6.02).abs()
+                    < 0.03
+            );
+        }
     }
 }

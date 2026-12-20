@@ -644,10 +644,11 @@ pub fn tool_definitions() -> Vec<Value> {
                     "delete": { "type": "boolean", "default": false },
                     "pitch": { "description": "New pitch (MIDI 0..127 or note name)." },
                     "velocity": { "type": "integer", "minimum": 1, "maximum": 127 },
-                    "start": { "description": "New clip-local start position." },
+                    "start": { "description": "New clip-local musical position (numeric values are beats); exclusive with start_tick." },
+                    "start_tick": {"type":"integer","minimum":0,"description":"Exact clip-local PPQ ticks; exclusive with start."},
                     "start_delta_ticks": { "type": "integer", "description": "Signed PPQ tick offset applied to start." },
                     "duration": { "description": "New note duration (e.g. \"1/16\", \"1/4\", or beats)." },
-                    "duration_ticks": { "description": "Alias for duration in ticks." }
+                    "duration_ticks": { "type":"integer","minimum":1,"description":"Exact PPQ ticks; exclusive with duration." }
                 }
             }
         }),
@@ -684,7 +685,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "bounce_and_analyze",
-            "description": "Render the live project offline to a new WAV file (requires write access) and measure peak dBFS, RMS, crest factor, clipping, ITU-R BS.1770-4 LUFS, 6-band spectral balance, and per-track silence/headroom diagnostics. Returns stem_coverage and, in the desktop, a comparison with the preceding successful bounce of this song when render settings and bounds match.",
+            "description": "Render the live project offline to a new WAV file (requires write access) and measure sample peak dBFS, oversampled true peak dBTP, RMS, crest factor, clipping, ITU-R BS.1770-4 LUFS, 6-band spectral balance, and per-track silence/headroom diagnostics. Returns stem_coverage and, in the desktop, a comparison with the preceding successful bounce of this song when render settings and bounds match.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -695,6 +696,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "tail_secs": { "type": "number", "minimum": 0.0, "maximum": 30.0, "default": 0.5, "description": "The renderer caps the configured tail at 10 seconds." },
                     "output_path": { "type": "string", "description": "Optional new .wav file. Existing files cannot be replaced. Defaults to a unique file in the system temp directory." },
                     "overwrite": { "type": "boolean", "description": "Only false is accepted: a bounce never replaces an existing file." },
+                    "true_peak_ceiling_dbtp":{"type":"number","minimum":-24,"maximum":0,"default":0,"description":"Report headroom against this reconstruction ceiling. Does not apply limiting or change audio."},
                     "allow_missing_media": { "type":"boolean", "default": false, "description": "Explicitly allow an incomplete mix. Inspect partial, omissions and stem_coverage; by default missing media aborts without publishing a WAV." },
                     "analyze_tracks": { "type": "boolean", "default": true, "description": "Inspect up to 16 source tracks for silence and headroom." }
                 }
@@ -910,9 +912,9 @@ fn extend_tools(tools: &mut Vec<Value>) {
     }
     add(
         "edit_automation",
-        "Merge points by timeline position. Volume 0..1.5, pan -1..1, plug-in parameter normalized 0..1. Use param_id from list_plugin_params. Built-in and existing third-party lanes. replace clears the entire lane. A new lane turns on; a lane that already has points keeps its on/off state unless enabled is given.",
+        "Merge points by timeline position. Volume 0..1.5, pan -1..1, plug-in parameter normalized 0..1 by default. Use value_unit for verified native physical units (for example Hz). Use param_id from list_plugin_params. Built-in and existing third-party lanes. replace clears the entire lane. A new lane turns on; a lane that already has points keeps its on/off state unless enabled is given.",
         &["track", "lane"],
-        json!({"track":target,"lane":{"type":"string","enum":["volume","pan","parameter"]},"slot":string,"effect_index":id,"param_id":id,"replace":boolean,"enabled":boolean,"points":{"type":"array","minItems":1,"maxItems":2048,"items":{"type":"object","required":["position","value"],"properties":{"position":position,"value":{"type":"number"},"curve":{"type":"number","minimum":-1,"maximum":1}}}}}),
+        json!({"track":target,"lane":{"type":"string","enum":["volume","pan","parameter"]},"slot":string,"effect_index":id,"param_id":id,"value_unit":{"type":"string","enum":["normalized","Hz","dB","ms","s","cents"]},"replace":boolean,"enabled":boolean,"points":{"type":"array","minItems":1,"maxItems":2048,"items":{"type":"object","required":["position","value"],"properties":{"position":position,"value":{"type":"number"},"curve":{"type":"number","minimum":-1,"maximum":1}}}}}),
     );
     add(
         "edit_drum_hits",
@@ -967,6 +969,30 @@ fn extend_tools(tools: &mut Vec<Value>) {
         json!({"track_id":id,"clip_id":id,"edit_all_repeats":boolean,"edits":{"type":"array","minItems":1,"maxItems":64,"items":operations}}),
     );
     add(
+        "write_pitch_glide",
+        "Stage a channel-safe bend over the last duration_ticks of a held note, with a center reset on release. Use a bend-capable instrument, and set bend_range_semitones to the receiving instrument’s configured range (default ±2). Rejects interfering notes and existing bends. Review and apply after approval.",
+        &[
+            "track_id",
+            "clip_id",
+            "note_id",
+            "semitones",
+            "duration_ticks",
+        ],
+        json!({"track_id":id,"clip_id":id,"note_id":id,"semitones":{"type":"number","minimum":-96,"maximum":96},"duration_ticks":{"type":"integer","minimum":2},"steps":{"type":"integer","minimum":2,"maximum":32},"curve":{"enum":["smooth","linear"]},"bend_range_semitones":{"type":"number","exclusiveMinimum":0,"maximum":96},"edit_all_repeats":boolean}),
+    );
+    add(
+        "load_sampler_instrument",
+        "Stage a chromatic sample from a prior search_samples result into an existing built-in Sampler. Set its root pitch and gated/one-shot playback. Replaces the old sample and slices, not other instrument parameters; no instrument is silently replaced.",
+        &["sample_path", "track_id", "root_note", "play_mode"],
+        json!({"sample_path":string,"track_id":id,"root_note":{"description":"MIDI pitch 0..127 or note name."},"play_mode":{"enum":["gated","one_shot"]}}),
+    );
+    add(
+        "compare_reference",
+        "Desktop monitor-only A/B. Prepare the current song versus an existing export using the exact sample_path from search_samples. Choose start and 1–8 bars (max 30 seconds). Reference starts at the same song time unless reference_start_seconds is given. Poll status for the original metrics and attenuation on both sides. Switch current/reference at the same playback position; stop_playback retains the pair, stop discards it. Neither file nor mix is changed.",
+        &["action"],
+        json!({"action":{"type":"string","enum":["prepare","status","current","reference","stop","stop_playback"]},"sample_path":string,"start":position,"bars":{"type":"integer","minimum":1,"maximum":8},"reference_start_seconds":{"type":"number","minimum":0}}),
+    );
+    add(
         "get_clip_edit_scope",
         "Read the exact source IDs and aligned audio microphone group for a proposed arrangement move/copy. MIDI clips are independent.",
         &["kind", "track_id", "clip_id"],
@@ -1014,6 +1040,9 @@ fn extend_tools(tools: &mut Vec<Value>) {
         &["preview_id", "action"],
         json!({"preview_id":string,"action":{"type":"string","enum":["prepare","status","original","proposed","stop_playback","stop","parts","correct","solo","refine"]},"method":{"type":"string","enum":["sparser","syncopate","softer","stronger","replace"]},"notes":{"type":"array","minItems":1,"maxItems":1024,"items":{"type":"object","additionalProperties":false,"required":["clip_id","start_tick","duration_ticks","pitch","velocity"],"properties":{"clip_id":id,"start_tick":id,"duration_ticks":{"type":"integer","minimum":1},"pitch":{"type":"integer","minimum":0,"maximum":127},"velocity":{"type":"integer","minimum":1,"maximum":127},"channel":{"type":"integer","minimum":0,"maximum":15}}}},"track":id,"voice":{"type":"string","enum":["melody","bass","chords"]},"role_overrides":{"type":"array","minItems":1,"maxItems":128,"items":{"type":"object","additionalProperties":false,"required":["clip_id","note_id","role"],"properties":{"clip_id":id,"note_id":id,"role":{"type":"string","enum":["melody","bass","chords"]}}}},"compare_all":{"type":"boolean","default":false},"start":position,"bars":{"type":"integer","minimum":1,"maximum":8},"matched":{"type":"boolean","default":true}}),
     );
+    if let Some(t) = tools.iter_mut().find(|t| t["name"] == "compare_reference") {
+        t["inputSchema"]["additionalProperties"] = json!(false);
+    }
     for t in tools.iter_mut().filter(|t| {
         matches!(
             t["name"].as_str(),
@@ -1023,6 +1052,8 @@ fn extend_tools(tools: &mut Vec<Value>) {
                     | "choose_clip_take"
                     | "list_midi_expression"
                     | "edit_midi_expression"
+                    | "write_pitch_glide"
+                    | "load_sampler_instrument"
                     | "get_clip_edit_scope"
                     | "place_arrangement_clips"
             )

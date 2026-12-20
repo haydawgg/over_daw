@@ -93,6 +93,18 @@ impl DawApp {
             self.poll_audition();
             self.coproducer.record_activity("Preview discarded");
         } else if apply {
+            if self.coproducer.media_check.is_some() {
+                return;
+            }
+            if let Some(media) = self.coproducer.reviewed_media.get(&id).cloned() {
+                self.start_media_check(
+                    ui.ctx(),
+                    id.clone(),
+                    media,
+                    audition::media::Request::Desktop(id),
+                );
+                return;
+            }
             let ui_time = self.last_ui_time;
             let mut adapter = DawAppMcpAdapter { app: self, ui_time };
             if let Err(error) = accept_preview(&mut adapter, &id) {
