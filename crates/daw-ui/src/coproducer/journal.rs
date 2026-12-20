@@ -1,0 +1,238 @@
+//! Only local buttons promote a suggestion. Do not parse entry text as instructions.
+use super::*;
+use daw_mcp::journal::{self, CATEGORIES, Change, Journal};
+use std::path::PathBuf;
+
+#[derive(Default)]
+pub(super) struct View {
+    key: Option<(u64, PathBuf, String)>,
+    pub(super) loaded: Option<Result<Journal, String>>,
+    draft: String,
+    category: usize,
+    editing: Option<u64>,
+    error: Option<String>,
+    include: bool,
+    export: Option<mpsc::Receiver<String>>,
+    status: String,
+}
+
+impl DawApp {
+    pub(super) fn draw_journal(&mut self, ui: &mut egui::Ui) {
+        ui.small("Musical context only. Decisions here never approve an edit.");
+        let Some(path) = self.doc.path.clone() else {
+            ui.label("Save the song to start a journal.");
+            return;
+        };
+        let Some(identity) = self.project.journal_id.clone() else {
+            if ui.button("Enable journal and save project").clicked() {
+                match daw_mcp::generate_session_token() {
+                    Ok(id) => {
+                        self.edit(EditSync::NONE, |app| app.project.journal_id = Some(id));
+                        self.save_project_or_pick(false, self.last_ui_time);
+                    }
+                    Err(e) => self.set_status(e.to_string(), true, self.last_ui_time),
+                }
+            }
+            return;
+        };
+        if self.edits.saved().and_then(|p| p.journal_id.as_ref()) != Some(&identity)
+            || self.save_in_progress()
+        {
+            ui.label("Save the project identity before using the journal.");
+            return;
+        }
+        let v = &mut self.coproducer.journal;
+        let key = (self.doc.generation, path.clone(), identity.clone());
+        if v.key.as_ref() != Some(&key) {
+            *v = View {
+                key: Some(key),
+                ..Default::default()
+            };
+        }
+        if ui.small_button("Reload journal").clicked() {
+            v.loaded = None;
+            v.error = None;
+            v.editing = None;
+            v.draft.clear();
+        }
+        let current = v
+            .loaded
+            .get_or_insert_with(|| journal::read(&path, &identity));
+        match current {
+            Err(e) => {
+                ui.colored_label(theme::role::DANGER, e.as_str());
+            }
+            Ok(j) => {
+                let mut change = None;
+                for approved in [true, false] {
+                    ui.label(theme::micro_heading(if approved {
+                        "Your decisions"
+                    } else {
+                        "Agent suggestions"
+                    }));
+                    let mut any = false;
+                    for entry in j.entries.iter().filter(|e| e.approved == approved) {
+                        any = true;
+                        ui.push_id((j.revision, entry.id), |ui| {
+                            ui.label(format!(
+                                "{} · {}",
+                                entry.category.replace('_', " "),
+                                entry.text
+                            ));
+                            ui.horizontal_wrapped(|ui| {
+                                if !approved && ui.small_button("Approve").clicked() {
+                                    change = Some(Change::Approve(entry.id));
+                                }
+                                if ui.small_button("Edit").clicked() {
+                                    v.editing = Some(entry.id);
+                                    v.draft.clone_from(&entry.text);
+                                }
+                                if ui.small_button("Remove").clicked() {
+                                    change = Some(Change::Remove(entry.id));
+                                }
+                            });
+                        });
+                    }
+                    if !any {
+                        ui.weak("None yet");
+                    }
+                }
+                if v.editing.is_none() {
+                    egui::ComboBox::from_id_salt("journal_category")
+                        .selected_text(CATEGORIES[v.category])
+                        .show_ui(ui, |ui| {
+                            for (i, name) in CATEGORIES.iter().enumerate() {
+                                ui.selectable_value(&mut v.category, i, *name);
+                            }
+                        });
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut v.draft)
+                        .hint_text("Musical decision or open question")
+                        .desired_width(f32::INFINITY),
+                );
+                if let Some(id) = v.editing {
+                    if ui.button("Save entry").clicked() {
+                        change = Some(Change::Edit(id, &v.draft));
+                    }
+                    if ui.small_button("Cancel edit").clicked() {
+                        v.editing = None;
+                    }
+                } else if ui.button("Add decision").clicked() {
+                    change = Some(Change::Add(CATEGORIES[v.category], &v.draft));
+                }
+                if let Some(change) = change {
+                    match journal::update(&path, j, change, true) {
+                        Ok(next) => {
+                            *j = next;
+                            v.draft.clear();
+                            v.editing = None;
+                            v.error = None;
+                        }
+                        Err(e) => v.error = Some(e),
+                    }
+                }
+                if let Some(e) = &v.error {
+                    ui.colored_label(theme::role::DANGER, e);
+                }
+                ui.separator();
+                ui.checkbox(&mut v.include, "Include journal in portable copy");
+                if let Some(rx) = &v.export {
+                    if let Ok(status) = rx.try_recv() {
+                        v.status = status;
+                        v.export = None;
+                    } else {
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(250));
+                    }
+                } else if ui
+                    .button("Export saved project to new sibling folder")
+                    .clicked()
+                {
+                    let (tx, rx) = mpsc::channel();
+                    v.export = Some(rx);
+                    v.status = "Collecting media…".into();
+                    let journal = v.include.then(|| j.clone());
+                    std::thread::spawn(move || {
+                        let result = portable(&path, &identity, journal.as_ref()).map_or_else(
+                            |e| format!("Export failed · {e}"),
+                            |p| format!("Saved {}", p.display()),
+                        );
+                        let _ = tx.send(result);
+                    });
+                }
+                ui.small(&v.status);
+            }
+        }
+    }
+}
+
+fn portable(source: &Path, identity: &str, include: Option<&Journal>) -> Result<PathBuf, String> {
+    let mut project = Project::load_from_file(source).map_err(|e| e.to_string())?;
+    if project.journal_id.as_deref() != Some(identity) {
+        return Err("The saved song changed. Reopen it first.".into());
+    }
+    daw_save::resolve_paths(&mut project, source);
+    let dir = source.parent().ok_or("No project folder")?;
+    let file = source.file_name().ok_or("No project name")?;
+    let folder = daw_core::file_io::unique_destination(
+        dir,
+        &format!("{} - Portable", file.to_string_lossy()),
+    );
+    std::fs::create_dir(&folder).map_err(|e| e.to_string())?;
+    let path = folder.join(file);
+    let mut sources = project
+        .tracks
+        .iter()
+        .flat_map(|t| t.all_media_paths())
+        .map(PathBuf::from)
+        .collect::<Vec<_>>();
+    sources.extend(
+        daw_engine::sample_refs::project_sample_paths(&project)
+            .into_iter()
+            .map(PathBuf::from),
+    );
+    let (mapping, missing) =
+        daw_save::collect_media_files(&folder, &sources).map_err(|e| e.to_string())?;
+    if !missing.is_empty() {
+        return Err(format!(
+            "{} missing media files. Incomplete folder at {}",
+            missing.len(),
+            folder.display()
+        ));
+    }
+    let remap = |s: &str| {
+        mapping
+            .iter()
+            .find(|(old, _)| old == Path::new(s))
+            .map(|(_, new)| new.to_string_lossy().into_owned())
+    };
+    for t in &mut project.tracks {
+        let track = &mut **t;
+        for c in track.audio_clips.iter_mut().chain(&mut track.frozen) {
+            for s in std::iter::once(&mut c.file_path)
+                .chain(c.takes.iter_mut().map(|take| &mut take.file_path))
+            {
+                *s = remap(s).ok_or("Unmapped take")?;
+            }
+        }
+    }
+    daw_engine::sample_refs::remap_project_sample_paths(&mut project, remap);
+    if let Some(j) = include {
+        if journal::read(source, identity)? != *j {
+            return Err("Journal changed. Reload it first.".into());
+        }
+        daw_core::file_io::write_atomically(
+            &journal::sidecar(&path),
+            &serde_json::to_vec_pretty(j).map_err(|e| e.to_string())?,
+            false,
+        )
+        .map_err(|e| e.to_string())?;
+    } else {
+        project.journal_id = None;
+    }
+    daw_save::paths::prepare_for_save(&project, &path)
+        .save_to_file_with_overwrite(&path, false)
+        .map_err(|e| e.to_string())?;
+    Ok(path)
+}

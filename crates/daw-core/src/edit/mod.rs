@@ -98,6 +98,7 @@ pub fn undoable_change(a: &Project, b: &Project) -> bool {
 pub fn unsaved_change(a: &Project, b: &Project) -> bool {
     // Destructured so a new persistent field fails to compile until it is listed here.
     let Project {
+        journal_id,
         name,
         format_version: _,
         transport,
@@ -127,7 +128,8 @@ pub fn unsaved_change(a: &Project, b: &Project) -> bool {
         time_signature,
         playhead_tick: _,
     } = transport;
-    *name != b.name
+    *journal_id != b.journal_id
+        || *name != b.name
         || *tracks != b.tracks
         || *next_id != b.next_id
         || *mixes != b.mixes

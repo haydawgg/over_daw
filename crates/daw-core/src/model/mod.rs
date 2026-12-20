@@ -182,6 +182,9 @@ impl DeviceComparison {
 /// Top-level DAW project document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
+    /// Optional stable identity for a user-enabled creative journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_id: Option<String>,
     pub name: String,
     /// On-disk schema version (see [`CURRENT_FORMAT_VERSION`]).
     #[serde(default)]
@@ -537,6 +540,7 @@ impl Project {
         };
 
         Self {
+            journal_id: None,
             name: "OverDAW Starter".to_owned(),
             format_version: CURRENT_FORMAT_VERSION,
             transport: TransportState {

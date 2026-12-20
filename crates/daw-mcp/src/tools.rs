@@ -46,6 +46,7 @@ mod context;
 pub mod eval;
 mod expression;
 pub mod headless;
+mod interchange;
 mod orientation;
 mod preview;
 mod production;
@@ -270,6 +271,8 @@ pub fn call_tool(
     match name {
         "get_overdaw_context" if args_obj.is_empty() => Ok(orientation::read(host)),
         "get_overdaw_context" => Err("get_overdaw_context takes no arguments".into()),
+        "session_journal"=>crate::journal::request(host,args_obj),
+        "inspect_midi_file"|"import_midi_clip"|"export_midi_clip"=>interchange::run(host,name,args_obj),
         "get_musical_context" => context::read(host, args_obj),
         "list_sections" => arrangement::read(host.project(), args_obj),
         "analyze_harmony" => context::harmony(host.project(), args_obj),
