@@ -287,7 +287,7 @@ pub fn call_tool(
                 sync,
                 &label,
                 Box::new(move |project, focus| {
-                    apply_project_action(
+                    apply_single_action(
                         project,
                         &name_owned,
                         &args_cloned,
@@ -311,7 +311,7 @@ pub fn call_tool_with_discovery(
         .as_object()
         .ok_or_else(|| "tool arguments must be a JSON object".to_owned())?;
     match name {
-        "create_track" | "mount_plugin" | "load_drum_rack_pad" => {
+        "create_track" | "mount_plugin" | "load_drum_rack_pad" | "set_sidechain" => {
             let discovered = host.discovered_plugins().to_vec();
             let mut decoded_samples = HashMap::new();
             if matches!(name, "load_drum_rack_pad" | "place_audio_sample") {
@@ -325,7 +325,7 @@ pub fn call_tool_with_discovery(
                 sync,
                 &label,
                 Box::new(move |project, focus| {
-                    apply_project_action(
+                    apply_single_action(
                         project,
                         &name_owned,
                         &args_cloned,
@@ -497,7 +497,9 @@ fn handle_batch(
                         .clone();
                 }
             }
-            let before = dry_run.then(|| project.clone());
+            // Live runs report a no-op too; it used to be flagged only in dry runs,
+            // so an applied action that changed nothing looked like a real edit.
+            let before = project.clone();
             let res = apply_project_action(
                 project,
                 tool,
@@ -508,20 +510,8 @@ fn handle_batch(
             )
             .map_err(|e| batch_error(index, tool, "", &e))?;
             let mut row = json!({ "tool": tool, "result": res });
-            if let Some(before) = before
-                && !daw_core::edit::undoable_change(&before, project)
-            {
-                let detail = &row["result"];
-                row["skipped"] = json!(if detail["matched_count"] == 0
-                    || detail["considered"] == 0
-                    || detail["deleted_count"] == 0
-                {
-                    "No notes matched the selection"
-                } else if tool == "quantize_notes" {
-                    "No notes moved at this grid and strength"
-                } else {
-                    "No change to the current settings or content"
-                });
+            if let Some(reason) = no_change_reason(tool, &before, project, &row["result"]) {
+                row["skipped"] = json!(reason);
             }
             results.push(row);
         }
@@ -599,6 +589,48 @@ fn predecode_sample(
     }
     decoded.insert(path.to_owned(), audio);
     Ok(())
+}
+
+/// Why an action that succeeded changed nothing, or `None` if it changed
+/// the project.
+fn no_change_reason(
+    tool: &str,
+    before: &Project,
+    after: &Project,
+    detail: &Value,
+) -> Option<&'static str> {
+    if daw_core::edit::undoable_change(before, after) {
+        return None;
+    }
+    Some(
+        if detail["matched_count"] == 0 || detail["considered"] == 0 || detail["deleted_count"] == 0
+        {
+            "No notes matched the selection"
+        } else if tool == "quantize_notes" {
+            "No notes moved at this grid and strength"
+        } else {
+            "No change to the current settings or content"
+        },
+    )
+}
+
+/// Runs one project action outside `batch`, flagging a no-op the same way.
+fn apply_single_action(
+    project: &mut Project,
+    name: &str,
+    args: &Map<String, Value>,
+    discovered: &[DiscoveredClapPlugin],
+    decoded_samples: &HashMap<String, Arc<DecodedAudio>>,
+    focus: &mut Option<(u64, Option<u64>)>,
+) -> Result<Value, String> {
+    let before = project.clone();
+    let mut value = apply_project_action(project, name, args, discovered, decoded_samples, focus)?;
+    if let Some(reason) = no_change_reason(name, &before, project, &value)
+        && let Some(obj) = value.as_object_mut()
+    {
+        obj.insert("skipped".into(), json!(reason));
+    }
+    Ok(value)
 }
 
 pub(crate) fn supports_batch_action(name: &str) -> bool {
@@ -687,7 +719,7 @@ fn apply_project_action(
         "place_audio_sample" => timeline_audio::place(project, args, decoded_samples, focus),
         "load_drum_rack_pad" => action_load_drum_rack_pad(project, args, decoded_samples, focus),
         "set_plugin_params" => action_set_plugin_params_in_project(project, args),
-        "set_sidechain" => action_set_sidechain(project, args),
+        "set_sidechain" => action_set_sidechain(project, args, discovered),
         "set_synth_patch" => action_set_synth_patch(project, args, focus),
         "set_tempo_meter_loop" => action_set_tempo_meter_loop(project, args),
         "upsert_drum_pattern" => action_upsert_drum_pattern(project, args, focus),
@@ -1663,9 +1695,13 @@ fn action_mount_plugin(
     }
     if let Some(sc_val) = args.get("sidechain_source") {
         let sc_id = resolve_track_id_value(project, sc_val)?;
-        if sc_id != track_id {
-            cfg.sidechain_track_id = Some(sc_id);
+        if sc_id == track_id {
+            return Err("sidechain_source cannot be the same track".into());
         }
+        if sidechain_capable(&cfg.plugin_id, discovered) == Some(false) {
+            return Err(format!("{} has no sidechain input", cfg.plugin_name));
+        }
+        cfg.sidechain_track_id = Some(sc_id);
     }
 
     let effect_index_arg = args
@@ -1771,12 +1807,25 @@ fn action_set_plugin_params_in_project(
     Ok(edit.report())
 }
 
-fn action_set_sidechain(project: &mut Project, args: &Map<String, Value>) -> Result<Value, String> {
+/// Whether an insert can take a sidechain input: `Some` when known (the
+/// built-in Compressor, or a scanned plug-in's declared ports), `None` for a
+/// plug-in that was never scanned in this session.
+fn sidechain_capable(plugin_id: &str, discovered: &[DiscoveredClapPlugin]) -> Option<bool> {
+    if crate::plugins::find_builtin_info(plugin_id).is_some() {
+        return Some(plugin_id == daw_plugins::COMPRESSOR_ID);
+    }
+    discovered
+        .iter()
+        .find(|d| d.id == plugin_id)
+        .map(|d| d.has_sidechain)
+}
+
+fn action_set_sidechain(
+    project: &mut Project,
+    args: &Map<String, Value>,
+    discovered: &[DiscoveredClapPlugin],
+) -> Result<Value, String> {
     let track_id = resolve_track_id(project, args, "track")?;
-    let effect_index = args
-        .get("effect_index")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
     let source_id = match args
         .get("source_track")
         .or_else(|| args.get("source_track_id"))
@@ -1793,10 +1842,50 @@ fn action_set_sidechain(project: &mut Project, args: &Map<String, Value>) -> Res
     let track = project
         .track_mut(track_id)
         .ok_or_else(|| format!("track {track_id} not found"))?;
+    let effect_index = match args.get("effect_index").and_then(Value::as_u64) {
+        Some(index) => index as usize,
+        // Without an index, pick the one insert this can apply to rather than
+        // silently wiring slot 0, which may be an EQ that ignores the input.
+        None => {
+            let candidates: Vec<usize> = track
+                .clap_effects
+                .iter()
+                .enumerate()
+                .filter(|(_, cfg)| match source_id {
+                    Some(_) => sidechain_capable(&cfg.plugin_id, discovered) != Some(false),
+                    None => cfg.sidechain_track_id.is_some(),
+                })
+                .map(|(i, _)| i)
+                .collect();
+            match candidates.as_slice() {
+                [only] => *only,
+                [] if source_id.is_none() => {
+                    return Err("no insert on this track has a sidechain to disconnect".into());
+                }
+                [] => {
+                    return Err(
+                        "no insert on this track accepts a sidechain; mount a Compressor first"
+                            .into(),
+                    );
+                }
+                several => {
+                    return Err(format!(
+                        "several inserts could take this sidechain (effect_index {several:?}); pass effect_index"
+                    ));
+                }
+            }
+        }
+    };
     let cfg = track
         .clap_effects
         .get_mut(effect_index)
         .ok_or_else(|| format!("no insert effect at index {effect_index}"))?;
+    if source_id.is_some() && sidechain_capable(&cfg.plugin_id, discovered) == Some(false) {
+        return Err(format!(
+            "{} at effect_index {effect_index} has no sidechain input",
+            cfg.plugin_name
+        ));
+    }
     cfg.sidechain_track_id = source_id;
     Ok(json!({
         "track_id": track_id,
