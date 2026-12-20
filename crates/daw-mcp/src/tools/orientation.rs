@@ -76,6 +76,6 @@ pub(super) fn read(host: &impl LiveHostBackend) -> Value {
         "guide_uri": crate::protocol::GUIDE_URI,
         "beat_guide_uri": crate::protocol::BEATS_URI,
         "next":{"near_selection":"get_musical_context","all_tracks_and_routing":"get_session_overview","plugin_parameters":"list_plugin_params",
-            "midi_expression":"list_midi_expression","beat_quality":"beat_report","arrangement_placement":"get_clip_edit_scope","edit_workflow":"Preview with batch dry_run:true; apply_preview only after approval."}
+            "midi_expression":"list_midi_expression","beat_quality":"beat_report","section_development":"list_sections with marker_id and compare_to","arrangement_placement":"get_clip_edit_scope","edit_workflow":"Preview with batch dry_run:true; apply_preview only after approval."}
     })
 }

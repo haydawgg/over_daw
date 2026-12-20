@@ -37,6 +37,7 @@ use crate::plugins::{
     update_builtin_state_blob,
 };
 
+mod arrangement;
 mod beat_report;
 pub(crate) use beat_report::for_bounce as beat_report_for_bounce;
 mod clip_placement;
@@ -269,7 +270,7 @@ pub fn call_tool(
         "get_overdaw_context" if args_obj.is_empty() => Ok(orientation::read(host)),
         "get_overdaw_context" => Err("get_overdaw_context takes no arguments".into()),
         "get_musical_context" => context::read(host, args_obj),
-        "list_sections" => Ok(context::sections(host.project())),
+        "list_sections" => arrangement::read(host.project(), args_obj),
         "analyze_harmony" => context::harmony(host.project(), args_obj),
         "beat_report" => beat_report::report(host.project(), args_obj),
         "get_preview_status" => preview::status(host, args_obj),
