@@ -953,6 +953,7 @@ impl DawApp {
                             )
                             .on_hover_text("Input trim in dB (pre-fader) · double-click for 0 dB");
                         track_slider_undo(&slider, &mut synth_gesture, &mut synth_discrete);
+                        let box_trim = trim;
                         let value = theme::value_box_sized(
                             ui,
                             egui::vec2(value_w, ui.spacing().interact_size.y),
@@ -961,7 +962,11 @@ impl DawApp {
                                 .speed(0.1)
                                 // Formatted like Volume's box ("+0.0 dB").
                                 .custom_formatter(|value, _| format!("{value:+.1} dB"))
-                                .custom_parser(mixer::parse_db),
+                                .custom_parser(theme::keep_unedited(
+                                    f64::from(box_trim),
+                                    format!("{box_trim:+.1} dB"),
+                                    mixer::parse_db,
+                                )),
                         )
                         .on_hover_text("Drag or type a trim in dB (−24 to +24)");
                         track_slider_undo(&value, &mut synth_gesture, &mut synth_discrete);
@@ -996,9 +1001,11 @@ impl DawApp {
                                 .range(0.0..=200.0)
                                 .speed(1.0)
                                 .custom_formatter(|value, _| format!("{value:.0} %"))
-                                .custom_parser(|text| {
-                                    text.trim().trim_end_matches('%').trim().parse().ok()
-                                }),
+                                .custom_parser(theme::keep_unedited(
+                                    f64::from(width * 100.0),
+                                    format!("{:.0} %", width * 100.0),
+                                    |text| text.trim().trim_end_matches('%').trim().parse().ok(),
+                                )),
                         )
                         .on_hover_text("Drag or type a width from 0% (mono) to 200%");
                         track_slider_undo(&value, &mut synth_gesture, &mut synth_discrete);
