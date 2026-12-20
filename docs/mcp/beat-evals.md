@@ -49,7 +49,9 @@ runs draw on the account's Claude usage, so a full 27-run eval can reach a
 The server starts from the same empty project as a new OverDAW window. It
 saves the project after every edit, so a run that times out still gets
 scored on what it made. The agent's whole process group is stopped at the
-timeout (900 seconds by default).
+timeout (900 seconds by default). Bounces stay in the run folder beside the
+project: one without `output_path` is saved as `bounce-N.wav`, a relative
+path resolves against the folder, and a path outside it is refused.
 
 ## The scorecard
 

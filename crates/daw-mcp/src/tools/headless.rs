@@ -19,6 +19,9 @@ pub struct HeadlessHost {
     playing: bool,
     playhead_tick: u64,
     metronome: (bool, f32),
+    /// When set, every bounce is written here and nowhere else.
+    bounce_dir: Option<PathBuf>,
+    bounces: u32,
 }
 
 impl HeadlessHost {
@@ -36,7 +39,71 @@ impl HeadlessHost {
             playing: false,
             playhead_tick: 0,
             metronome: (false, 0.5),
+            bounce_dir: None,
+            bounces: 0,
         }
+    }
+
+    /// Keeps every bounce inside `dir`: a bounce without `output_path` gets
+    /// `bounce-N.wav` there, a relative `output_path` resolves against it,
+    /// and a path outside it is refused. A scripted session can then never
+    /// write audio anywhere else on the machine.
+    #[must_use]
+    pub fn with_bounce_dir(mut self, dir: PathBuf) -> Self {
+        self.bounce_dir = Some(dir);
+        self
+    }
+
+    /// `args` with `output_path` placed inside the bounce folder, or why not.
+    fn confine_bounce(
+        &mut self,
+        dir: &Path,
+        args: &Map<String, Value>,
+    ) -> Result<Map<String, Value>, String> {
+        let outside = || {
+            format!(
+                "output_path must be a .wav file name inside this session's bounce folder ({}); pass a name such as \"mix.wav\", or leave output_path out",
+                dir.display()
+            )
+        };
+        let mut args = args.clone();
+        let path = match args.get("output_path") {
+            None => loop {
+                self.bounces += 1;
+                let p = dir.join(format!("bounce-{}.wav", self.bounces));
+                if !p.exists() {
+                    break p;
+                }
+            },
+            Some(v) => {
+                let given = Path::new(v.as_str().ok_or_else(outside)?);
+                let p = if given.is_absolute() {
+                    given.to_path_buf()
+                } else {
+                    dir.join(given)
+                };
+                // Only plain names below the folder: no "..", and the parent
+                // must really be the folder or inside it (symlinks resolved).
+                let below = p.strip_prefix(dir).map_err(|_| outside())?;
+                if below
+                    .components()
+                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
+                {
+                    return Err(outside());
+                }
+                let parent = p.parent().ok_or_else(outside)?;
+                let real_dir = dir
+                    .canonicalize()
+                    .map_err(|e| format!("bounce folder: {e}"))?;
+                let real_parent = parent.canonicalize().map_err(|_| outside())?;
+                if !real_parent.starts_with(&real_dir) {
+                    return Err(outside());
+                }
+                p
+            }
+        };
+        args.insert("output_path".into(), json!(path.display().to_string()));
+        Ok(args)
     }
 
     /// The project a new desktop window starts with: one empty instrument
@@ -233,7 +300,88 @@ impl LiveHostBackend for HeadlessHost {
         self.path.as_deref()
     }
 
+    fn bounce_and_analyze(&mut self, args: &Map<String, Value>) -> Result<Value, String> {
+        let args = match self.bounce_dir.clone() {
+            Some(dir) => self.confine_bounce(&dir, args)?,
+            None => args.clone(),
+        };
+        bounce_and_analyze_project(&self.project, self.path.as_deref(), &args)
+    }
+
     fn search_samples(&self, args: &Map<String, Value>) -> Result<Value, String> {
         search_sample_library(&self.sample_folders, &[], &[], args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host_in(dir: &Path) -> HeadlessHost {
+        let mut h = HeadlessHost::new(HeadlessHost::empty_project(), None, Vec::new())
+            .with_bounce_dir(dir.to_path_buf());
+        let beat = json!({"actions":[
+            {"tool":"set_tempo_meter_loop","args":{"bpm":120.0,"loop_bars":1,"loop_enabled":true}},
+            {"tool":"create_track","args":{"name":"Kit","plugin":"drums"}},
+            {"tool":"upsert_drum_pattern","args":{"track":"Kit","lanes":{"kick":"x...x...x...x..."}}}
+        ]});
+        call_tool(&mut h, "batch", &beat).unwrap();
+        h
+    }
+
+    fn bounce(h: &mut HeadlessHost, args: Value) -> Result<Value, String> {
+        let mut args = args;
+        args["range"] = json!("loop");
+        args["tail_secs"] = json!(0);
+        args["analyze_tracks"] = json!(false);
+        call_tool(h, "bounce_and_analyze", &args)
+    }
+
+    #[test]
+    fn bounces_stay_in_the_bounce_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("run");
+        std::fs::create_dir(&dir).unwrap();
+        let mut h = host_in(&dir);
+
+        // No path, then a plain name: both land in the folder.
+        let r = bounce(&mut h, json!({})).unwrap();
+        assert_eq!(
+            Path::new(r["wav_path"].as_str().unwrap()),
+            dir.join("bounce-1.wav")
+        );
+        let r = bounce(&mut h, json!({"output_path":"mix.wav"})).unwrap();
+        assert_eq!(
+            Path::new(r["wav_path"].as_str().unwrap()),
+            dir.join("mix.wav")
+        );
+        let inside = dir.join("v2.wav");
+        bounce(&mut h, json!({"output_path":inside})).unwrap();
+        assert!(inside.exists());
+
+        // Elsewhere, upward, into a missing folder or through a symlink
+        // that leaves the folder: refused, and nothing is written.
+        let mut refused = vec![
+            root.path().join("escape.wav").display().to_string(),
+            "../escape.wav".to_owned(),
+            "missing/escape.wav".to_owned(),
+        ];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.path(), dir.join("out")).unwrap();
+            refused.push("out/escape.wav".to_owned());
+        }
+        for path in refused {
+            let err = bounce(&mut h, json!({"output_path":path})).unwrap_err();
+            assert!(err.contains("bounce folder"), "{path}: {err}");
+        }
+        assert!(!root.path().join("escape.wav").exists());
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.retain(|n| n != "out");
+        names.sort();
+        assert_eq!(names, ["bounce-1.wav", "mix.wav", "v2.wav"]);
     }
 }

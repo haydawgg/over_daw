@@ -332,7 +332,14 @@ fn cmd_serve(argv: &[String]) -> Result<(), String> {
         file => Project::load_from_file(Path::new(file))
             .map_err(|e| format!("could not load --start {file}: {e}"))?,
     };
-    let mut host = HeadlessHost::new(project, Some(path), sample_dirs(&a)?);
+    // Bounces stay in the run folder beside the project, whatever path the
+    // model asks for.
+    let bounce_dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let mut host =
+        HeadlessHost::new(project, Some(path), sample_dirs(&a)?).with_bounce_dir(bounce_dir);
     let outputs = serve::Outputs {
         log: a.get("log").map(PathBuf::from),
         session: a.get("session").map(PathBuf::from),
