@@ -24,6 +24,7 @@ struct Window {
     release: Option<u64>,
     audio: usize,
     audio_across: usize,
+    audio_end: Option<u64>,
     clipped: bool,
 }
 
@@ -108,6 +109,7 @@ fn inspect(
         }
         budget -= 1;
         if !c.muted && c.start_tick < end && c.end_tick() > boundary {
+            w.audio_end = Some(w.audio_end.unwrap_or_default().max(c.end_tick()));
             w.audio += 1;
             w.audio_across += usize::from(c.start_tick < boundary);
         }
@@ -118,13 +120,14 @@ fn inspect(
     w
 }
 
-fn facts(w: &Window, start: u64, end: u64, meter: &SignatureMap) -> Value {
+fn facts(w: &Window, start: u64, end: u64, meter: &SignatureMap, complete: bool) -> Value {
     let at = |tick: u64| json!({"tick":tick,"position":meter.position(tick).to_string()});
     let quarters = end.saturating_sub(start) as f64 / f64::from(daw_core::PPQ);
-    json!({"last_attack":w.attacks.last().filter(|_|!w.clipped).map(|n|at(n.tick)),
-        "last_gate_end":w.release.filter(|_|!w.clipped).map(at),
-        "trailing_rest_ticks":w.release.filter(|_|!w.clipped).map(|t|end.saturating_sub(t)),
-        "gate_crosses_end":w.release.filter(|_|!w.clipped).map(|t|t>end),"work_limited":w.clipped,"note_attacks":w.attacks.len(),"attacks_per_quarter":(!w.clipped && quarters>0.).then(|| (100.*w.attacks.len() as f64/quarters).round()/100.),
+    let last = w.release.filter(|_| !w.clipped && complete);
+    json!({"last_attack":w.attacks.last().filter(|_|!w.clipped && complete).map(|n|at(n.tick)),
+        "last_gate_end":last.map(at),"midi_trailing_rest_ticks":last.map(|t|end.saturating_sub(t)),
+        "trailing_rest_ticks":last.filter(|t|w.audio_end.is_none_or(|a|a<=*t)).map(|t|end.saturating_sub(t)),
+        "gate_crosses_end":last.map(|t|t>end),"work_limited":w.clipped,"note_attacks":w.attacks.len(),"attacks_per_quarter":(!w.clipped && quarters>0.).then(|| (100.*w.attacks.len() as f64/quarters).round()/100.),
         "last_attack_preceding_bar":w.before.filter(|_|!w.clipped).map(at),"notes_held_across_entry":w.held,
         "first_attack":w.attacks.first().filter(|_|!w.clipped).map(|n|at(n.tick)),"audio_clip_spans":w.audio,"audio_spans_across_entry":w.audio_across})
 }
@@ -221,6 +224,52 @@ fn motif(source: &Window, target: &Window, meter: &SignatureMap) -> Option<Value
     Some(result)
 }
 
+/// A question about the master bounce needs a *possible* route to Master.
+/// This is not signal analysis: automation is a possible path, a live direct
+/// hardware output is not in the bounce, and a pre-fader send survives a zero
+/// source fader. Traverse each bus at most once (including malformed cycles).
+fn master_path(p: &Project, source: &Track) -> bool {
+    if p.master_volume <= 0. && !p.master_volume_automation.is_active() {
+        return false;
+    }
+    let mut pending = vec![source.id];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(t) = p.track(id) else {
+            continue;
+        };
+        if t.muted {
+            continue;
+        }
+        let post = (t.volume > 0. || t.volume_automation.is_active())
+            && t.vca
+                .and_then(|v| p.track(v))
+                .is_none_or(|v| !v.muted && (v.volume > 0. || v.volume_automation.is_active()));
+        if post && t.hardware_output.is_none() {
+            if let Some(bus) = t.output_bus {
+                pending.push(bus);
+            } else {
+                return true;
+            }
+        }
+        for (ret, level, pre) in t.routing().3 {
+            if ret != 0
+                && (pre || post)
+                && (level > 0.
+                    || t.send_automation
+                        .iter()
+                        .any(|a| a.return_id == ret && a.lane.is_active()))
+            {
+                pending.push(ret);
+            }
+        }
+    }
+    false
+}
+
 pub(super) fn read(p: &Project, args: &Map<String, Value>) -> Result<Value, String> {
     if args.is_empty() {
         return Ok(context::sections(p));
@@ -270,7 +319,7 @@ pub(super) fn read(p: &Project, args: &Map<String, Value>) -> Result<Value, Stri
         let drums = crate::plugins::is_drum_track(t);
         let w = inspect(t, target, &meter, drums, &mut request_budget);
         let mut row = json!({"track_id":t.id,"name":t.name,"muted":t.muted,"solo":t.solo,
-            "target":facts(&w,target.start_tick,limit(target),&meter)});
+            "target":facts(&w,target.start_tick,limit(target),&meter,limit(target)==target.end_tick)});
         row["instrument"] = json!(
             t.clap_instrument
                 .as_ref()
@@ -279,11 +328,15 @@ pub(super) fn read(p: &Project, args: &Map<String, Value>) -> Result<Value, Stri
         );
         let active =
             |window: &Window| !window.attacks.is_empty() || window.held > 0 || window.audio > 0;
-        row["present"] = json!(active(&w));
+        row["present"] = json!(if active(&w) {
+            Some(true)
+        } else {
+            (!w.clipped && limit(target) == target.end_tick).then_some(false)
+        });
         let mut question = "Does the last release leave the next entrance room? Compare shortening the last gate with keeping the overlap.";
         if let Some(s) = reference {
             let r = inspect(t, s, &meter, drums, &mut request_budget);
-            row["reference"] = facts(&r, s.start_tick, limit(s), &meter);
+            row["reference"] = facts(&r, s.start_tick, limit(s), &meter, limit(s) == s.end_tick);
             row["returning_phrase"] = json!(motif(&r, &w, &meter));
             if !w.clipped
                 && !r.clipped
@@ -338,7 +391,7 @@ pub(super) fn read(p: &Project, args: &Map<String, Value>) -> Result<Value, Stri
                 };
             }
         }
-        if !t.muted
+        if master_path(p, t)
             && (!solo || Track::solo_audible(t, &p.tracks))
             && !w.clipped
             && limit(target) == target.end_tick
@@ -359,7 +412,7 @@ pub(super) fn read(p: &Project, args: &Map<String, Value>) -> Result<Value, Stri
                 question = "Does the tail bridge the change? Compare a shorter release with the continuous texture.";
             }
             cues.push(json!({"code":"section_return","source":"project_events","range_ticks":[at,until],"song_seconds":[tempo.tick_to_seconds(at),tempo.tick_to_seconds(until)],"track_ids":[t.id],"listen_for":question,
-            "evidence":{"track":t.name,"contrast":row["contrast"],"target":row["target"],"reference":row["reference"]},"audition":{"action":"prepare","start":{"ticks":at},"bars":1,"matched":true}}));
+            "evidence":{"track":t.name,"contrast":row["contrast"],"target":row["target"],"reference":row["reference"]},"audition":(until == meter.shift_bars(at, 1)).then(||json!({"action":"prepare","start":{"ticks":at},"bars":1,"matched":true}))}));
         }
         tracks.push(row);
     }

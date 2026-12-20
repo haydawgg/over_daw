@@ -43,6 +43,87 @@ struct Request {
     bars: Option<u8>,
 }
 
+// Inspect sounding gates, not just attacks inside the selection. A chord held
+// across the left edge is still a second voice. Resolve inherited channels the
+// same way as playback, and never infer a melody from GM kit trigger numbers.
+fn ending(t: &Track, clip_id: u64, start: u64, end: u64) -> Result<&daw_core::MidiNote, String> {
+    let c = t
+        .clips
+        .iter()
+        .find(|c| c.id == clip_id)
+        .ok_or("Unknown phrase clip")?;
+    if c.muted || c.looped || c.pattern.is_some() || !c.takes.is_empty() {
+        return Err("Choose plain, unmuted, unlooped MIDI".into());
+    }
+    if c.notes.len() > 75_000 {
+        return Err("Phrase clip exceeds the review budget; select a smaller source clip".into());
+    }
+    let from = start.saturating_sub(c.start_tick);
+    let to = end.saturating_sub(c.start_tick).min(c.length_ticks);
+    let mut line = c
+        .notes
+        .iter()
+        .filter(|n| n.start_tick < to && n.end_tick().min(c.length_ticks) > from)
+        .collect::<Vec<_>>();
+    line.sort_unstable_by_key(|n| n.start_tick);
+    let last = line
+        .last()
+        .copied()
+        .filter(|n| n.start_tick >= from)
+        .ok_or("No phrase attacks in this selection")?;
+    let channel = |n: &daw_core::MidiNote| n.channel.unwrap_or(t.midi_output_channel);
+    if line.iter().any(|n| crate::plugins::is_drum_note(n))
+        || line.windows(2).any(|w| {
+            channel(w[0]) != channel(w[1])
+                || w[0].start_tick == w[1].start_tick
+                || w[0].end_tick().saturating_sub(w[1].start_tick) > u64::from(daw_core::PPQ) / 8
+        })
+        || last.end_tick() > to
+    {
+        return Err("Select one pitched monophonic line ending inside the range".into());
+    }
+    Ok(last)
+}
+
+// Bound source work even for loops whose notes all fall outside their cycle.
+// Older analyze_harmony implementations have no partial-result indicator.
+fn estimate_budget(p: &Project, track: Option<u64>, start: u64, end: u64) -> bool {
+    let mut remaining = 75_000u64;
+    for t in p
+        .tracks
+        .iter()
+        .filter(|t| track.is_none_or(|id| t.id == id) && !t.muted && !t.is_frozen())
+    {
+        for c in &t.clips {
+            let Some(rest) = remaining.checked_sub(1) else {
+                return false;
+            };
+            remaining = rest;
+            if c.muted
+                || c.notes.is_empty()
+                || c.start_tick >= end
+                || c.start_tick.saturating_add(c.length_ticks) <= start
+            {
+                continue;
+            }
+            let repeats = if c.looped {
+                let cycle = c.loop_cycle_ticks();
+                (end.saturating_sub(c.start_tick).min(c.length_ticks))
+                    .div_ceil(cycle)
+                    .saturating_sub(start.saturating_sub(c.start_tick) / cycle)
+            } else {
+                1
+            };
+            let Some(rest) = remaining.checked_sub(repeats.saturating_mul(c.notes.len() as u64))
+            else {
+                return false;
+            };
+            remaining = rest;
+        }
+    }
+    true
+}
+
 pub(super) fn suggest(
     p: &Project,
     args: &Map<String, Value>,
@@ -65,15 +146,73 @@ pub(super) fn suggest(
     if end <= start {
         return Err("Invalid phrase bounds".into());
     }
+    let track = r
+        .track
+        .as_ref()
+        .map(|_| resolve_track_id(p, args, "track"))
+        .transpose()?;
+    let source = track.and_then(|id| p.track(id));
+    let last = if phrases {
+        if let Some(t) = source
+            && (!t.accepts_clips() || t.muted || crate::plugins::is_drum_track(t))
+        {
+            return Err("Choose an editable, unmuted pitched track for the audition".into());
+        }
+        if let Some(clip) = r.clip_id {
+            Some(ending(
+                source.ok_or("Supply the track and clip_id for an existing phrase")?,
+                clip,
+                start,
+                end,
+            )?)
+        } else {
+            if let Some(t) = source
+                && (t.clips.iter().any(|c| {
+                    c.start_tick < end && c.start_tick.saturating_add(c.length_ticks) > start
+                }) || t
+                    .audio_clips
+                    .iter()
+                    .any(|c| c.start_tick < end && c.end_tick() > start))
+            {
+                return Err("Destination span is occupied. Give clip_id for an existing ending or choose a free span or track.".into());
+            }
+            None
+        }
+    } else {
+        None
+    };
+    // A named track is real evidence, not just a destination label. For a new
+    // empty sketch only, permit a clearly labeled arrangement-wide fallback.
+    let mut estimate_scope = None;
     let estimate = if r.key.is_none() {
-        let scan = json!({"start":{"ticks":start},"bars":bars});
-        let h = context::harmony(p, scan.as_object().unwrap())?;
-        Some(
-            h["key_estimate"]
-                .as_str()
-                .ok_or("Supply key, e.g. Eb, when the MIDI does not establish a key")?
-                .to_owned(),
-        )
+        let mut scan = json!({"start":{"ticks":start},"bars":bars});
+        if let Some(id) = track {
+            scan["track"] = json!(id);
+        }
+        let key = |a: &Value| -> Result<Option<String>, String> {
+            if !estimate_budget(p, a.get("track").and_then(Value::as_u64), start, end) {
+                return Err(
+                    "Harmony review was work-limited; supply the intended key or narrow the range"
+                        .into(),
+                );
+            }
+            let h = context::harmony(p, a.as_object().unwrap())?;
+            if h["partial"] == true {
+                return Err(
+                    "Harmony review was work-limited; supply the intended key or narrow the range"
+                        .into(),
+                );
+            }
+            Ok(h["key_estimate"].as_str().map(str::to_owned))
+        };
+        let mut found = key(&scan)?;
+        estimate_scope = Some(if track.is_some() { "track" } else { "project" });
+        if found.is_none() && phrases && last.is_none() && track.is_some() {
+            scan.as_object_mut().unwrap().remove("track");
+            found = key(&scan)?;
+            estimate_scope = Some("project_fallback");
+        }
+        Some(found.ok_or("Supply key, e.g. Eb, when the selected MIDI does not establish a key")?)
     } else {
         None
     };
@@ -111,6 +250,16 @@ pub(super) fn suggest(
         "counter_melody" => (55, 74),
         _ => return Err("Unknown role".into()),
     };
+    let (bottom, top) = if let Some(n) = last
+        && r.role.is_none()
+    {
+        (
+            n.pitch.saturating_sub(12),
+            n.pitch.saturating_add(12).min(127),
+        )
+    } else {
+        (bottom, top)
+    };
     let low = r
         .low
         .as_ref()
@@ -127,46 +276,15 @@ pub(super) fn suggest(
     let names = spell(key, &scale);
     let degrees=scale.iter().enumerate().map(|(i,&pc)|json!({"degree":i+1,"name":names[i],"pitch_class":pc,"chord_member":chord.iter().position(|x|*x==pc).map(|i|2*i+1),
         "pitches":pitches.iter().filter(|&&n|n%12==pc).collect::<Vec<_>>()})).collect::<Vec<_>>();
-    let mut result = json!({"key":key,"mode":mode,"estimate":estimate,"degrees":degrees,"chord_degree":degree,"chord_tones":([0,2,4,6].map(|i|&names[(usize::from(degree)-1+i)%7])),"available":pitches,"register":[low,high]});
+    let mut result = json!({"key":key,"mode":mode,"estimate":estimate,"estimate_scope":estimate_scope,"degrees":degrees,"chord_degree":degree,"chord_tones":([0,2,4,6].map(|i|&names[(usize::from(degree)-1+i)%7])),"available":pitches,"register":[low,high]});
     if !phrases {
         return Ok(result);
     }
     if pitches.is_empty() {
         return Err("No scale pitches in this register".into());
     }
-    let track = r
-        .track
-        .as_ref()
-        .map(|_| resolve_track_id(p, args, "track"))
-        .transpose()?;
     result["audition_preview"] = json!({"action":"prepare","compare_all":true,"matched":true,"start":{"ticks":start},"bars":bars});
-    if let Some(clip) = r.clip_id {
-        let id = track.ok_or("Supply the track and clip_id for an existing phrase")?;
-        let c = p.clip(id, clip).ok_or("Unknown phrase clip")?;
-        if c.muted || c.looped || c.pattern.is_some() || !c.takes.is_empty() {
-            return Err("Choose plain, unmuted, unlooped MIDI".into());
-        }
-        let mut line = c
-            .notes
-            .iter()
-            .filter(|n| {
-                let at = c.start_tick.saturating_add(n.start_tick);
-                at >= start && at < end && n.start_tick < c.length_ticks
-            })
-            .collect::<Vec<_>>();
-        line.sort_by_key(|n| n.start_tick);
-        let last = line.last().ok_or("No phrase attacks in this selection")?;
-        // A little legato overlap is common. Exclude simultaneous attacks,
-        // mixed channels and sustained accompaniment under a moving voice.
-        if line.windows(2).any(|w| {
-            w[0].channel != w[1].channel
-                || w[0].start_tick == w[1].start_tick
-                || w[0].end_tick().saturating_sub(w[1].start_tick) > u64::from(daw_core::PPQ) / 8
-        }) || c.start_tick.saturating_add(last.end_tick()) > end
-            || last.end_tick() > c.length_ticks
-        {
-            return Err("Select one monophonic line ending inside the range".into());
-        }
+    if let (Some(clip), Some(id), Some(last)) = (r.clip_id, track, last) {
         let mut ideas = Vec::new();
         let mut offer = |label: &str, change: Value| {
             let mut edit = json!({"track":id,"clip":clip,"note_ids":[last.id]});

@@ -616,7 +616,8 @@ impl DawApp {
                 }
             }
             let range = [start, end];
-            let briefs = preview.grouped().then(|| {
+            let compare_all = args["compare_all"] == true;
+            let briefs = (preview.grouped() || compare_all).then(|| {
                 directions
                     .iter()
                     .map(|p| critique::Brief {
@@ -647,8 +648,14 @@ impl DawApp {
                 })
                 .map_err(|e| e.to_string())?;
             // In a group, the required request ID only identifies the set.
-            let compare_all = args["compare_all"] == true;
-            if !compare_all {
+            if compare_all {
+                // A full-song range check must also gate Apply while the single
+                // candidate is rendering, after cancellation, or on failure.
+                // All retained alternatives have already been marked grouped.
+                if let Some(active) = &mut self.coproducer.preview {
+                    active.require_comparison();
+                }
+            } else {
                 daw_mcp::tools::select_preview(&mut DawAppMcpAdapter { app: self, ui_time }, id)?;
             }
             self.cancel_audition();
@@ -1378,6 +1385,53 @@ mod tests {
         }
         assert_eq!(app.project, before);
         assert_eq!(app.edits.undo_len(), 0);
+    }
+
+    #[test]
+    fn explicit_single_direction_comparison_enforces_protection_before_apply() {
+        let mut app = DawApp::new();
+        app.coproducer.read_only = false;
+        let t = app.project.tracks[0].id;
+        let c = app
+            .project
+            .add_clip(t, "Protected ending", 0, 11520)
+            .unwrap();
+        let a = app.project.add_note(t, c, 60, 80, 0, 480).unwrap();
+        let b = app.project.add_note(t, c, 64, 90, 3840, 480).unwrap();
+        let base = app.project.clone();
+        let ctx = egui::Context::default();
+        let call = |app: &mut DawApp, name: &str, args: Value| {
+            call_tool_with_discovery(&mut DawAppMcpAdapter { app, ui_time: 1. }, name, &args)
+        };
+        let r=call(&mut app,"batch",json!({"dry_run":true,"keep_previous":true,"actions":[{"tool":"edit_midi_notes","args":{"track":t,"clip_id":c,"note_ids":[a,b],"velocity":65}}]})).unwrap();
+        let old = &r["preview_id"];
+        app.audition_with(&ctx,&json!({"action":"prepare","preview_id":old,"compare_all":true,"start":"2.1.1","bars":1}),|j,_|daw_mcp::analysis::bounce_and_analyze_project(&j.project,None,&j.args)).unwrap();
+        assert!(call(&mut app, "apply_preview", json!({"preview_id":old})).is_err());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let status = loop {
+            let v = app
+                .audition(&ctx, &json!({"action":"status","preview_id":old}))
+                .unwrap();
+            if v["status"] != "rendering" {
+                break v;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let row = &status["comparison"]["directions"][0];
+        assert_eq!(row["outside_range_checked"], true, "{status}");
+        assert!(row["apply_blocker"].is_null(), "{row}");
+        assert_eq!(&row["replaces_preview_id"], old, "{row}");
+        assert!(call(&mut app, "apply_preview", json!({"preview_id":old})).is_err());
+        assert_eq!(app.project, base);
+        call(
+            &mut app,
+            "apply_preview",
+            json!({"preview_id":row["preview_id"]}),
+        )
+        .unwrap();
+        let notes = &app.project.clip(t, c).unwrap().notes;
+        assert_eq!((notes[0].velocity, notes[1].velocity), (80, 65));
     }
 
     #[test]
