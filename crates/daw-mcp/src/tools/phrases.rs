@@ -1,8 +1,27 @@
 //! Read-only sketches. Return regular batch arguments, never a second edit path.
 use super::*;
-const NAMES: [&str; 12] = [
-    "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
-];
+// Spell successive scale degrees with successive letter names, including
+// uncommon accidentals in altered minor and sharp/flat keys.
+fn spell(key: &str, scale: &[u8; 7]) -> [String; 7] {
+    let letters = b"CDEFGAB";
+    let first = letters
+        .iter()
+        .position(|c| *c == key.as_bytes()[0].to_ascii_uppercase())
+        .unwrap();
+    std::array::from_fn(|i| {
+        let index = (first + i) % 7;
+        let delta = (scale[i] + 12 - [0, 2, 4, 5, 7, 9, 11][index]) % 12;
+        let accidental = match delta {
+            0 => "",
+            1 => "#",
+            2 => "##",
+            11 => "b",
+            10 => "bb",
+            _ => "?",
+        };
+        format!("{}{accidental}", letters[index] as char)
+    })
+}
 
 #[derive(serde::Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -19,6 +38,7 @@ struct Request {
     chromatic: bool,
     repeat: bool,
     track: Option<Value>,
+    clip_id: Option<u64>,
     start: Option<Value>,
     bars: Option<u8>,
 }
@@ -104,9 +124,10 @@ pub(super) fn suggest(
     let pitches = (low..=high)
         .filter(|n| scale.contains(&(n % 12)))
         .collect::<Vec<_>>();
-    let degrees=scale.iter().enumerate().map(|(i,&pc)|json!({"degree":i+1,"name":NAMES[pc as usize],"pitch_class":pc,"chord_member":chord.iter().position(|x|*x==pc).map(|i|2*i+1),
+    let names = spell(key, &scale);
+    let degrees=scale.iter().enumerate().map(|(i,&pc)|json!({"degree":i+1,"name":names[i],"pitch_class":pc,"chord_member":chord.iter().position(|x|*x==pc).map(|i|2*i+1),
         "pitches":pitches.iter().filter(|&&n|n%12==pc).collect::<Vec<_>>()})).collect::<Vec<_>>();
-    let mut result = json!({"key":key,"mode":mode,"estimate":estimate,"degrees":degrees,"chord_degree":degree,"chord_tones":chord.map(|pc|NAMES[pc as usize]),"available":pitches,"register":[low,high]});
+    let mut result = json!({"key":key,"mode":mode,"estimate":estimate,"degrees":degrees,"chord_degree":degree,"chord_tones":([0,2,4,6].map(|i|&names[(usize::from(degree)-1+i)%7])),"available":pitches,"register":[low,high]});
     if !phrases {
         return Ok(result);
     }
@@ -118,6 +139,64 @@ pub(super) fn suggest(
         .as_ref()
         .map(|_| resolve_track_id(p, args, "track"))
         .transpose()?;
+    result["audition_preview"] = json!({"action":"prepare","compare_all":true,"matched":true,"start":{"ticks":start},"bars":bars});
+    if let Some(clip) = r.clip_id {
+        let id = track.ok_or("Supply the track and clip_id for an existing phrase")?;
+        let c = p.clip(id, clip).ok_or("Unknown phrase clip")?;
+        if c.muted || c.looped || c.pattern.is_some() || !c.takes.is_empty() {
+            return Err("Choose plain, unmuted, unlooped MIDI".into());
+        }
+        let mut line = c
+            .notes
+            .iter()
+            .filter(|n| {
+                let at = c.start_tick.saturating_add(n.start_tick);
+                at >= start && at < end && n.start_tick < c.length_ticks
+            })
+            .collect::<Vec<_>>();
+        line.sort_by_key(|n| n.start_tick);
+        let last = line.last().ok_or("No phrase attacks in this selection")?;
+        // A little legato overlap is common. Exclude simultaneous attacks,
+        // mixed channels and sustained accompaniment under a moving voice.
+        if line.windows(2).any(|w| {
+            w[0].channel != w[1].channel
+                || w[0].start_tick == w[1].start_tick
+                || w[0].end_tick().saturating_sub(w[1].start_tick) > u64::from(daw_core::PPQ) / 8
+        }) || c.start_tick.saturating_add(last.end_tick()) > end
+            || last.end_tick() > c.length_ticks
+        {
+            return Err("Select one monophonic line ending inside the range".into());
+        }
+        let mut ideas = Vec::new();
+        let mut offer = |label: &str, change: Value| {
+            let mut edit = json!({"track":id,"clip":clip,"note_ids":[last.id]});
+            edit.as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            ideas.push(json!({"name":label,"batch":{"dry_run":true,"keep_previous":true,"label":label,"actions":[{"tool":"edit_midi_notes","args":edit}]}}));
+        };
+        if last.duration_ticks > 1 {
+            offer(
+                "Leave a breath",
+                json!({"duration_ticks":last.duration_ticks.div_ceil(2),"velocity":last.velocity.saturating_sub(10).max(1)}),
+            );
+        }
+        for (label, above) in [("Lift the ending", true), ("Settle lower", false)] {
+            if let Some(pitch) = pitches
+                .iter()
+                .copied()
+                .filter(|&n| n != last.pitch && (n > last.pitch) == above)
+                .min_by_key(|n| (!chord[..3].contains(&(n % 12)), n.abs_diff(last.pitch)))
+            {
+                offer(label, json!({"pitch":pitch}));
+            }
+        }
+        result["candidates"] = json!(ideas);
+        result["next"] = json!(
+            "Only the final note changes. Compare against keeping the original. Recheck the preview ID after any range repair."
+        );
+        return Ok(result);
+    }
     let count = u64::from(r.density.unwrap_or(if role == "bass" { 3 } else { 4 }));
     if !(1..=16).contains(&count) {
         return Err("density must be 1..16 attacks per bar".into());
@@ -228,9 +307,8 @@ pub(super) fn suggest(
         ideas.push(json!({"name":label,"notes":notes,"batch":preview}));
     }
     result["candidates"] = json!(ideas);
-    result["audition_preview"] = json!({"action":"prepare","compare_all":true,"matched":true,"start":{"ticks":start},"bars":bars});
     result["next"] = json!(
-        "Choose a free destination track. Stage preferred candidates with batch, add the resulting preview_id to audition_preview, compare with the original and ask before applying. Chromatic notes and repetition are welcome."
+        "Choose a free destination track. Stage preferred candidates with batch, add the resulting preview_id to audition_preview, poll status, check for new IDs after repairs, and ask before applying. Keep the original when preferred. Chromatic notes and repetition are welcome."
     );
     Ok(result)
 }

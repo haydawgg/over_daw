@@ -349,7 +349,9 @@ pub(super) fn read(p: &Project, args: &Map<String, Value>) -> Result<Value, Stri
                 target.start_tick
             } else {
                 meter
-                    .bar_tick(meter.bar_index(target.end_tick - 1))
+                    .bar_tick(
+                        meter.bar_index(w.attacks.last().map_or(target.end_tick - 1, |n| n.tick)),
+                    )
                     .max(target.start_tick)
             };
             let until = target.end_tick.min(meter.shift_bars(at, 1));
@@ -357,7 +359,7 @@ pub(super) fn read(p: &Project, args: &Map<String, Value>) -> Result<Value, Stri
                 question = "Does the tail bridge the change? Compare a shorter release with the continuous texture.";
             }
             cues.push(json!({"code":"section_return","source":"project_events","range_ticks":[at,until],"song_seconds":[tempo.tick_to_seconds(at),tempo.tick_to_seconds(until)],"track_ids":[t.id],"listen_for":question,
-            "audition_preview":{"action":"prepare","start":{"ticks":at},"bars":1,"matched":true}}));
+            "evidence":{"track":t.name,"contrast":row["contrast"],"target":row["target"],"reference":row["reference"]},"audition":{"action":"prepare","start":{"ticks":at},"bars":1,"matched":true}}));
         }
         tracks.push(row);
     }
@@ -366,4 +368,37 @@ pub(super) fn read(p: &Project, args: &Map<String, Value>) -> Result<Value, Stri
         "next_offset":(offset.saturating_add(TRACKS)<total).then(||offset+TRACKS),
         "scope":"Arrangement data, not rendered sound: includes muted tracks (flagged), skips muted clips, and reports only audio placement on frozen tracks. Held notes are note lengths, not sustain pedal. A returning phrase is four consecutive single-pitch entrances with proportional spacing and identical pitch intervals on one track; null is not proof of no motif. Counts are lower bounds when work_limited; narrow to a track to give it the full request budget."}),
     )
+}
+
+// Only compare complete sections inside the actual bounce. Use one adjacent
+// pair and the same bounded first page as list_sections.
+pub(super) fn review(p: &Project, start: u64, end: u64) -> (Vec<Value>, bool) {
+    let sections = p.sections();
+    let mut pairs = sections
+        .windows(2)
+        .filter(|w| w[0].start_tick >= start && w[1].end_tick <= end);
+    let Some(pair) = pairs.next() else {
+        return (vec![], false);
+    };
+    let args = json!({"marker_id":pair[1].marker_id,"compare_to":pair[0].marker_id});
+    let Ok(report) = read(p, args.as_object().unwrap()) else {
+        return (vec![], true);
+    };
+    let limited =
+        pairs.next().is_some()
+            || !report["next_offset"].is_null()
+            || report["reference"]["complete_span"] != true
+            || report["section"]["complete_span"] != true
+            || report["tracks"].as_array().into_iter().flatten().any(|r| {
+                r["reference"]["work_limited"] == true || r["target"]["work_limited"] == true
+            });
+    let cues = report["listening_cues"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["evidence"]["contrast"].is_string())
+        .take(2)
+        .cloned()
+        .collect();
+    (cues, limited)
 }

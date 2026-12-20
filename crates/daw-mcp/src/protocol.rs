@@ -856,10 +856,10 @@ fn extend_tools(tools: &mut Vec<Value>) {
         tones.clone(),
     );
     let mut sketch = tones;
-    sketch.as_object_mut().unwrap().extend(json!({"role":{"enum":["hook","bass","counter_melody"]},"density":{"type":"integer","minimum":1,"maximum":16},"pocket":{"enum":["straight","push","behind","swing"]},"track":target,"seed":id,"chromatic":{"type":"boolean"},"repeat":{"type":"boolean"}}).as_object().unwrap().clone());
+    sketch.as_object_mut().unwrap().extend(json!({"clip_id":id,"role":{"enum":["hook","bass","counter_melody"]},"density":{"type":"integer","minimum":1,"maximum":16},"pocket":{"enum":["straight","push","behind","swing"]},"track":target,"seed":id,"chromatic":{"type":"boolean"},"repeat":{"type":"boolean"}}).as_object().unwrap().clone());
     add(
         "suggest_phrase_contour",
-        "Read three sketches at a bar boundary. Density is attacks per bar. Optionally supply destination track for dry-run batches. No project edits.",
+        "Read three sketches at a bar boundary. Density is attacks per bar. Supply destination track for dry-run batches. With clip_id, offer only ending changes in the existing line, preserving its rhythm and density. No project edits.",
         &[],
         sketch,
     );

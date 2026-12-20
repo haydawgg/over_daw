@@ -250,7 +250,7 @@ fn sketches_use_local_ticks_and_stage_without_mutation() {
         &json!({"key":"Eb","mode":"dorian","low":60,"high":"C5"}),
     )
     .unwrap();
-    assert_eq!(tones["chord_tones"], json!(["Eb", "F#", "Bb", "C#"]));
+    assert_eq!(tones["chord_tones"], json!(["Eb", "Gb", "Bb", "Db"]));
     for role in ["hook", "bass", "counter_melody"] {
         let args = json!({"track":t,"role":role,"key":"F#","mode":"minor","density":3,"bars":2,"start":"2.1.1","seed":88,"low":43,"high":65,"pocket":"swing","chromatic":true});
         let result = call_tool(&mut h, "suggest_phrase_contour", &args).unwrap();
@@ -279,4 +279,45 @@ fn sketches_use_local_ticks_and_stage_without_mutation() {
         }
     }
     assert_eq!(h.project, before);
+}
+
+#[test]
+fn ending_variants_preserve_the_call_and_review_uses_bounce_bounds() {
+    let (mut h, t, _, _) = setup();
+    let c = h.project.add_clip(t, "Call", 0, 7680).unwrap();
+    for start in [0, 3840] {
+        for i in 0..4 {
+            h.project
+                .add_note(t, c, 65 + i, 90, start + u64::from(i) * 480, 300)
+                .unwrap();
+        }
+    }
+    let before = h.project.clone();
+    let x = call_tool(
+        &mut h,
+        "suggest_phrase_contour",
+        &json!({"track":t,"clip_id":c,"start":"2.1.1","key":"F","mode":"minor"}),
+    )
+    .unwrap();
+    assert_eq!(h.project, before);
+    let plan = call_tool(&mut h, "batch", &x["candidates"][0]["batch"]).unwrap();
+    call_tool(
+        &mut h,
+        "apply_preview",
+        &json!({"preview_id":plan["preview_id"]}),
+    )
+    .unwrap();
+    assert_eq!(
+        h.project.clip(t, c).unwrap().notes[..7],
+        before.clip(t, c).unwrap().notes[..7]
+    );
+    assert_eq!(h.project.clip(t, c).unwrap().notes[7].duration_ticks, 150);
+    let cues = |start| {
+        score_cues(&h.project, start, h.project.sections_end_tick())
+            .0
+            .iter()
+            .any(|c| c["code"] == "section_return")
+    };
+    assert!(cues(0));
+    assert!(!cues(1));
 }
