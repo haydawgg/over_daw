@@ -190,6 +190,8 @@ fn render_comparison(
             blocked[i].captured = Some(pair);
         }
     }
+    // No further render or media read takes place after this receipt check.
+    media.recheck(cancel)?;
     let (sources, reports): (Vec<_>, Vec<_>) = blocked
         .iter_mut()
         .map(|v| {
@@ -228,6 +230,11 @@ fn render_comparison(
             RenderedVersion {
                 review: critique::Review {
                     intent: blocked.intent,
+                    // Headroom applies to ordinary and grouped auditions alike.
+                    notes: (mix["true_peak_over"] == true)
+                        .then(|| "Inter-sample peak exceeds 0 dBTP. Lower the output and verify a fresh bounce.".to_owned())
+                        .into_iter()
+                        .collect(),
                     ..Default::default()
                 },
                 matched: attenuate(&raw, gain_db),
@@ -243,13 +250,12 @@ fn render_comparison(
     if let Some(briefs) = briefs {
         critique::review(&mut versions, &phrases, &briefs, &projects, range);
     }
-    media.recheck(cancel)?;
     Ok(Comparison {
-        media,
         render_stats: run.stats(start),
         versions,
         metric,
         protected,
+        media,
     })
 }
 

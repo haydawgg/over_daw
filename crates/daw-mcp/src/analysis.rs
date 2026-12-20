@@ -817,32 +817,6 @@ mod tests {
     }
 
     #[test]
-    fn true_peak_ceiling_warns_without_changing_the_render() {
-        let dir = tempfile::tempdir().unwrap();
-        let project = short_loop();
-        let render = |ceiling, name: &str| {
-            let path = dir.path().join(name);
-            let args = json!({"output_path":path,"range":"loop","analyze_tracks":false,
-                "format":"float32","tail_secs":0,"true_peak_ceiling_dbtp":ceiling});
-            bounce_and_analyze_project(&project, None, args.as_object().unwrap())
-        };
-        let strict = render(-24., "strict.wav").unwrap();
-        let normal = render(0., "normal.wav").unwrap();
-        assert_eq!(strict["headroom"]["status"], "over");
-        assert_eq!(normal["headroom"]["status"], "within");
-        assert_eq!(
-            strict["headroom"]["measured_dbtp"],
-            strict["mix"]["true_peak_dbtp"]
-        );
-        assert_eq!(
-            fs::read(dir.path().join("strict.wav")).unwrap(),
-            fs::read(dir.path().join("normal.wav")).unwrap()
-        );
-        assert!(render(1., "invalid.wav").unwrap_err().contains("ceiling"));
-        assert!(!dir.path().join("invalid.wav").exists());
-    }
-
-    #[test]
     fn rejects_overwrite_non_wav_and_protected_destinations() {
         let project = short_loop();
         let dir = tempfile::tempdir().unwrap();
@@ -1236,6 +1210,32 @@ mod tests {
             json!({"integrated_lufs":-11.5,"target_lufs":[-14.0,-9.0],"verdict":"ok"})
         );
         assert_eq!(loudness_verdict(Some(-40.0), 0.0)["verdict"], "unmeasured");
+    }
+
+    #[test]
+    fn true_peak_ceiling_warns_without_changing_the_render() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = short_loop();
+        let render = |ceiling, name: &str| {
+            let path = dir.path().join(name);
+            let args = json!({"output_path":path,"range":"loop","analyze_tracks":false,
+                "format":"float32","tail_secs":0,"true_peak_ceiling_dbtp":ceiling});
+            bounce_and_analyze_project(&project, None, args.as_object().unwrap())
+        };
+        let strict = render(-24., "strict.wav").unwrap();
+        let normal = render(0., "normal.wav").unwrap();
+        assert_eq!(strict["headroom"]["status"], "over");
+        assert_eq!(normal["headroom"]["status"], "within");
+        assert_eq!(
+            strict["headroom"]["measured_dbtp"],
+            strict["mix"]["true_peak_dbtp"]
+        );
+        assert_eq!(
+            fs::read(dir.path().join("strict.wav")).unwrap(),
+            fs::read(dir.path().join("normal.wav")).unwrap()
+        );
+        assert!(render(1., "invalid.wav").unwrap_err().contains("ceiling"));
+        assert!(!dir.path().join("invalid.wav").exists());
     }
 }
 
