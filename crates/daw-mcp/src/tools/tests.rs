@@ -1495,6 +1495,19 @@ fn one_proposal_can_be_approved_by_id_and_other_ids_expire() {
     }
     assert_eq!(h.project, before);
     call_tool(&mut h, "discard_preview", &ids[1]).unwrap();
+    let pending = call_tool(&mut h, "get_preview_status", &json!({})).unwrap();
+    assert_eq!(pending["previews"][1]["direction"], "C");
+    assert_eq!(pending["previews"][1]["selected"], true);
+    let replacement = call_tool(
+        &mut h,
+        "batch",
+        &json!({"dry_run":true,"keep_previous":true,
+        "label":"Piano","actions":[{"tool":"create_track","args":{"name":"Piano"}}]}),
+    )
+    .unwrap();
+    assert_eq!(replacement["direction"], "B");
+    assert_ne!(replacement["preview_id"], ids[1]["preview_id"]);
+    assert!(call_tool(&mut h, "apply_preview", &ids[1]).is_err());
     call_tool(&mut h, "apply_preview", &ids[0]).unwrap();
     for (arg, status) in ids.iter().zip(["applied", "discarded", "replaced"]) {
         assert_eq!(

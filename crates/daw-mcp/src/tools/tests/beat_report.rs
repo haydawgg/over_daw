@@ -440,3 +440,103 @@ fn applied_previews_point_to_the_final_bounce() {
             .contains("bounce_and_analyze")
     );
 }
+
+#[test]
+fn moved_loops_and_duplicate_notes_report_both_locations() {
+    fn phrase(first: u32) -> Project {
+        let mut h = empty();
+        run(&mut h, "create_track", json!({"name":"Keys"}));
+        let phrase = notes(first..first + 8, |b| {
+            vec![json!({"pitch":"C4","start":format!("{b}.1.1"),"duration":"1/8"}); 2]
+        });
+        run(
+            &mut h,
+            "write_midi_notes",
+            json!({"track":"Keys","clip_length":"16 bars","notes":phrase}),
+        );
+        h.project
+    }
+    let delta = crate::tools::beat_report::preview_check(&phrase(1), &phrase(9)).unwrap();
+    for (field, start) in [("resolved", 1), ("introduced", 9)] {
+        let rows = delta[field].as_array().unwrap();
+        assert!(
+            rows.iter()
+                .any(|f| f["code"] == "unchanging_loop" && f["range"] == json!([start, start + 7])),
+            "{delta}"
+        );
+        assert!(
+            rows.iter()
+                .any(|f| f["code"] == "duplicate_notes" && f["bars"][0] == start),
+            "{delta}"
+        );
+    }
+}
+
+#[test]
+fn long_songs_do_not_get_a_clean_verdict_from_a_partial_check() {
+    let mut h = empty();
+    let before = h.project.clone();
+    run(&mut h, "create_track", json!({"name":"Keys"}));
+    let note = json!({"pitch":"C4","start":"280.1.1","duration":"1/8"});
+    run(
+        &mut h,
+        "write_midi_notes",
+        json!({"track":"Keys","clip_length":"300 bars","notes":[note,note]}),
+    );
+    for r in [
+        run(&mut h, "beat_report", json!({})),
+        crate::tools::beat_report_for_bounce(&h.project),
+    ] {
+        assert_eq!(r["partial"], true);
+        assert_eq!(r["warnings"], 0);
+        assert!(r["verdict"].as_str().unwrap().contains("bar 257"));
+    }
+    let delta = crate::tools::beat_report::preview_check(&before, &h.project).unwrap();
+    assert!(delta["next"].as_str().unwrap().contains("Partial"));
+    let tail = run(&mut h, "beat_report", json!({"start":"257.1.1"}));
+    assert!(codes(&tail, "warn").contains("duplicate_notes"));
+    assert_eq!(tail["partial"], false);
+}
+
+#[test]
+fn warning_counts_and_deltas_include_hidden_rows() {
+    let mut h = robotic_loop();
+    let lead = h.project.tracks.pop().unwrap();
+    for id in 100..155 {
+        let mut t = lead.clone();
+        t.id = id;
+        h.project.tracks.push(t);
+    }
+    let r = run(&mut h, "beat_report", json!({}));
+    assert_eq!(r["findings"].as_array().unwrap().len(), 48);
+    assert!(r["warnings"].as_u64().unwrap() >= 55);
+    let before = h.project.clone();
+    h.project.tracks.last_mut().unwrap().muted = true;
+    let delta = crate::tools::beat_report::preview_check(&before, &h.project).unwrap();
+    assert!(
+        delta["resolved"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["track_id"] == 154 && f["code"] == "duplicate_notes"),
+        "{delta}"
+    );
+}
+
+#[test]
+fn event_budget_only_marks_a_scan_partial_when_music_was_skipped() {
+    let mut h = empty();
+    run(&mut h, "create_track", json!({"name":"Keys"}));
+    run(
+        &mut h,
+        "write_midi_notes",
+        json!({"track":"Keys","notes":[{"pitch":"C4","start":"1.1.1","duration":"1/8"}]}),
+    );
+    let note = h.project.tracks[0].clips[0].notes[0];
+    h.project.tracks[0].clips[0].notes.resize(200_000, note);
+    assert_eq!(run(&mut h, "beat_report", json!({}))["partial"], false);
+    h.project.tracks[0].clips[0].notes.push(note);
+    let result = crate::tools::beat_report_for_bounce(&h.project);
+    assert_eq!(result["partial"], true);
+    assert!(result["verdict"].as_str().unwrap().contains("Event limit"));
+}

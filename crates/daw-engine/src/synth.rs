@@ -719,7 +719,10 @@ impl Synth {
             self.smoothed_sustain += (target_sustain - self.smoothed_sustain) * sustain_coeff;
             let sustain = self.smoothed_sustain;
             let decay_step = ((1.0 - sustain).max(0.0) / decay_denom).max(1e-9);
-            let mut mix = 0.0_f32;
+            // Earlier releases can change the voice-slot order of later chords.
+            // Accumulate with guard bits so intermediate rounding doesn't leak
+            // those changes into an otherwise identical verse.
+            let mut mix = 0.0_f64;
 
             for &idx in &active_indices[..active_count] {
                 let voice = &mut self.voices[idx];
@@ -807,9 +810,10 @@ impl Synth {
                     voice.active = false;
                 }
 
-                mix += out;
+                mix += f64::from(out);
             }
 
+            let mix = mix as f32;
             left[i] += mix;
             right[i] += mix;
         }
@@ -829,6 +833,24 @@ fn compute_decay_factor(tau_secs: f32, sample_rate: u32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simultaneous_chord_is_stable_across_voice_slot_orders() {
+        let render = |pitches: [u8; 5]| {
+            let mut synth = Synth::new(48_000);
+            for pitch in pitches {
+                synth.note_on(pitch, 88, NoteSource::Sequencer, Some(u64::from(pitch)));
+            }
+            let (mut left, mut right) = ([0.0; 4096], [0.0; 4096]);
+            synth.render_add(&mut left, &mut right, 4096);
+            assert!(left.iter().any(|&x| x != 0.));
+            assert_eq!(left, right);
+            left
+        };
+        let a = render([45, 57, 60, 64, 67]);
+        let b = render([64, 60, 45, 67, 57]);
+        assert!(a == b);
+    }
 
     #[test]
     fn all_notes_off_releases_the_sustain_pedal() {

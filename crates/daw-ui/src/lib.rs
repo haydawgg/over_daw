@@ -247,6 +247,19 @@ pub fn run() -> eframe::Result {
                     !app.audio.setup_complete || app.audio.host.is_none();
                 app.refresh_track_templates();
                 app.layout.show_start = app.layout.start_at_launch;
+                // Use the normal document loader and its recovery and media checks.
+                if std::env::args_os().nth(1).as_deref()
+                    == Some(std::ffi::OsStr::new("--open-project"))
+                    && let Some(path) = std::env::args_os().nth(2)
+                    && app
+                        .files
+                        .recovery
+                        .as_ref()
+                        .and_then(|r| r.previous())
+                        .is_none()
+                {
+                    app.request_project_action(project_files::ProjectAction::Open(path.into()), 0.);
+                }
             }
             if std::env::args_os().any(|arg| arg == "--pattern-desk") {
                 app.set_desk_open(true);

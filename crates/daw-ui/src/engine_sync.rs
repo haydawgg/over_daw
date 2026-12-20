@@ -21,6 +21,11 @@ impl DawApp {
             Command::RemoveTrack { track_id } => self.engine_track_ids.retain(|&id| id != track_id),
             // All auditions share one preview voice. A replacement must not
             // be stopped later by closing the take comparison.
+            Command::SwitchPreview(ref packet) => {
+                self.studio.take_preview = None;
+                self.samples.previewing = None;
+                self.audio.preview_voice = Arc::downgrade(packet);
+            }
             Command::PreviewAudio(ref packet) => {
                 self.studio.take_preview = None;
                 self.samples.previewing = None;

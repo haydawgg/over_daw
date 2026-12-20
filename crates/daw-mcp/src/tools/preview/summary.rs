@@ -16,6 +16,9 @@ pub struct PreviewChange {
     pub kind: ChangeKind,
     pub track_id: Option<u64>,
     pub clip_id: Option<u64>,
+    /// Suggested listening position on the song timeline, before bar rounding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listen_tick: Option<u64>,
     pub name: String,
     pub details: Vec<String>,
 }
@@ -206,7 +209,10 @@ fn track_details(old: Option<&Track>, new: Option<&Track>) -> Vec<String> {
     out
 }
 
-fn midi_details(a: Option<&Clip>, b: Option<&Clip>) -> Vec<String> {
+fn midi_details(a: Option<&Clip>, b: Option<&Clip>) -> (Vec<String>, Option<u64>) {
+    // Reuse the note/controller diff. A late edit in a long clip can be many
+    // bars away from its start. For moved events include the old time too.
+    let mut first = u64::MAX;
     let mut out = Vec::new();
     if let (Some(x), Some(y)) = (a, b) {
         delta(&mut out, "Start (ticks)", x.start_tick, y.start_tick);
@@ -219,9 +225,12 @@ fn midi_details(a: Option<&Clip>, b: Option<&Clip>) -> Vec<String> {
         );
         if x.control_events != y.control_events {
             let mut counts = [0; 3];
-            for (_, kind, _, _) in
+            for (_, kind, old, new) in
                 differences(x.control_events.iter(), y.control_events.iter(), |p| p.id)
             {
+                for point in old.into_iter().chain(new) {
+                    first = first.min(point.tick);
+                }
                 counts[match kind {
                     ChangeKind::Add => 0,
                     ChangeKind::Edit => 1,
@@ -261,7 +270,10 @@ fn midi_details(a: Option<&Clip>, b: Option<&Clip>) -> Vec<String> {
         delta(&mut out, "Loop", x.looped, y.looped);
         if x.notes != y.notes {
             let mut counts = [0; 3];
-            for (_, kind, _, _) in differences(x.notes.iter(), y.notes.iter(), |n| n.id) {
+            for (_, kind, old, new) in differences(x.notes.iter(), y.notes.iter(), |n| n.id) {
+                for note in old.into_iter().chain(new) {
+                    first = first.min(note.start_tick);
+                }
                 counts[match kind {
                     ChangeKind::Add => 0,
                     ChangeKind::Edit => 1,
@@ -280,7 +292,23 @@ fn midi_details(a: Option<&Clip>, b: Option<&Clip>) -> Vec<String> {
         if x.pattern != y.pattern {
             out.push("Step pattern changed".into());
         }
+        if x.start_tick != y.start_tick
+            || x.looped != y.looped
+            || x.loop_length_ticks != y.loop_length_ticks
+            || x.muted != y.muted
+        {
+            first = 0;
+        } else if x.length_ticks != y.length_ticks {
+            first = first.min(x.length_ticks.min(y.length_ticks));
+        }
     } else if let Some(clip) = a.or(b) {
+        first = clip
+            .notes
+            .iter()
+            .map(|n| n.start_tick)
+            .chain(clip.control_events.iter().map(|p| p.tick))
+            .min()
+            .unwrap_or(0);
         out.push(format!("{} notes", clip.notes.len()));
         if !clip.takes.is_empty() {
             out.push(format!(
@@ -291,7 +319,15 @@ fn midi_details(a: Option<&Clip>, b: Option<&Clip>) -> Vec<String> {
             ));
         }
     }
-    out
+    let start = a.into_iter().chain(b).map(|c| c.start_tick).min();
+    let tick = start.map(|t| {
+        if first == u64::MAX {
+            t
+        } else {
+            t.saturating_add(first)
+        }
+    });
+    (out, tick)
 }
 
 pub(crate) fn changes(before: &Project, after: &Project) -> Vec<PreviewChange> {
@@ -371,6 +407,7 @@ pub(crate) fn changes(before: &Project, after: &Project) -> Vec<PreviewChange> {
             kind: ChangeKind::Edit,
             track_id: None,
             clip_id: None,
+            listen_tick: None,
             name: "Song & master".into(),
             details,
         });
@@ -379,10 +416,12 @@ pub(crate) fn changes(before: &Project, after: &Project) -> Vec<PreviewChange> {
         let (old, new) = (old.map(|t| &**t), new.map(|t| &**t));
         let track = new.or(old).unwrap();
         let track_id = Some(id);
+        let track_row = rows.len();
         rows.push(PreviewChange {
             kind,
             track_id,
             clip_id: None,
+            listen_tick: None,
             name: track.name.clone(),
             details: track_details(old, new),
         });
@@ -392,12 +431,14 @@ pub(crate) fn changes(before: &Project, after: &Project) -> Vec<PreviewChange> {
             |c| c.id,
         ) {
             let clip = y.or(x).unwrap();
+            let (details, listen_tick) = midi_details(x, y);
             rows.push(PreviewChange {
                 kind,
                 track_id,
                 clip_id: Some(cid),
                 name: format!("MIDI · {}", clip.name),
-                details: midi_details(x, y),
+                details,
+                listen_tick,
             });
         }
         for (cid, kind, x, y) in differences(
@@ -446,8 +487,15 @@ pub(crate) fn changes(before: &Project, after: &Project) -> Vec<PreviewChange> {
                 track_id,
                 clip_id: Some(cid),
                 name: format!("Audio · {}", clip.name),
+                listen_tick: x.into_iter().chain(y).map(|c| c.start_tick).min(),
                 details,
             });
+        }
+        let clips = rows.len() - track_row - 1;
+        if clips > 0 && rows[track_row].details.is_empty() {
+            rows[track_row]
+                .details
+                .push(format!("Changed clips on this track: {clips}"));
         }
     }
     rows
@@ -457,6 +505,35 @@ pub(crate) fn changes(before: &Project, after: &Project) -> Vec<PreviewChange> {
 mod tests {
     use super::*;
     use crate::tools::tests::TestHost;
+
+    #[test]
+    fn audition_cue_follows_a_late_edit_in_a_long_clip() {
+        let mut host = TestHost::default();
+        let t = host.project.add_track("Lead").unwrap();
+        let c = host.project.add_clip(t, "Phrase", 3840, 16 * 3840).unwrap();
+        host.project.add_note(t, c, 60, 100, 0, 480).unwrap();
+        let n = host
+            .project
+            .add_note(t, c, 64, 100, 8 * 3840 + 120, 480)
+            .unwrap();
+        let r=call_tool(&mut host,"batch",&json!({"dry_run":true,"actions":[
+            {"tool":"edit_midi_notes","args":{"track":t,"clip_id":c,"note_ids":[n],"velocity":80}}
+        ]})).unwrap();
+        assert_eq!(r["listen_tick"], 9 * 3840 + 120);
+        assert_eq!(
+            r["changes"][0]["details"][0],
+            "Changed clips on this track: 1"
+        );
+        let status = call_tool(
+            &mut host,
+            "get_preview_status",
+            &json!({"preview_id":r["preview_id"]}),
+        )
+        .unwrap();
+        assert_eq!(status["listen_tick"], r["listen_tick"]);
+        assert_eq!(status["direction"], "A");
+        assert_eq!(status["selected"], true);
+    }
 
     #[test]
     fn preview_shows_indirect_clip_deletions_and_unchanged_actions() {

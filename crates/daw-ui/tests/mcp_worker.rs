@@ -103,3 +103,85 @@ fn native_worker_requires_explicit_partial_consent_for_one_missing_take() {
     assert!(run(true).is_err());
     assert_eq!(fs::read(wav).unwrap(), b"keep");
 }
+
+#[test]
+fn comparison_worker_captures_the_verified_stereo_frames_and_refuses_missing_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("stereo.wav");
+    let mut source = hound::WavWriter::create(
+        &real,
+        hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .unwrap();
+    for i in 0..24_000 {
+        source.write_sample(((i % 31) * 70) as i16).unwrap();
+        source.write_sample(-(((i % 23) * 83) as i16)).unwrap();
+    }
+    source.finalize().unwrap();
+    let mut song = daw_core::Project::default();
+    let track = song.add_track("Stereo take").unwrap();
+    song.add_audio_clip(track, "Stereo take", real.to_string_lossy(), 0, 960)
+        .unwrap();
+    let run = |output: &std::path::Path| {
+        let input = dir.path().join("job.json");
+        let result = dir.path().join("result.json");
+        let job = json!({"project":song,"origin":null,
+            "args":{"output_path":output,"capture_frames":[1023,1249]}});
+        fs::write(&input, serde_json::to_vec(&job).unwrap()).unwrap();
+        let workspace = tempfile::tempdir_in(dir.path()).unwrap();
+        assert!(
+            Command::new(env!("CARGO_BIN_EXE_daw-ui"))
+                .arg("--mcp-compare")
+                .args([input.as_path(), result.as_path(), workspace.path()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        serde_json::from_slice::<Result<Value, String>>(&fs::read(&result).unwrap()).unwrap()
+    };
+    let path = dir.path().join("guard.wav");
+    let report = run(&path).unwrap();
+    assert_eq!(report["captured"], true);
+    assert_eq!(report["partial"], false);
+    assert_eq!(report["latency_capped"], false);
+    let mut guard = hound::WavReader::open(&path).unwrap();
+    assert_eq!(report["frames"], guard.duration());
+    guard.seek(1023).unwrap();
+    let expected = guard
+        .samples::<i16>()
+        .take((1249 - 1023) * 2)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(
+        expected
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|[l, r]| *l > 0 && *r < 0)
+    );
+    let mut clip = hound::WavReader::open(path.with_extension("preview.wav")).unwrap();
+    assert_eq!(
+        (
+            clip.spec().channels,
+            clip.spec().sample_rate,
+            clip.duration()
+        ),
+        (2, 48_000, 1249 - 1023)
+    );
+    assert_eq!(clip.spec().sample_format, hound::SampleFormat::Float);
+    assert!(
+        clip.samples::<f32>()
+            .map(|v| daw_engine::export::quantize_pcm16(v.unwrap(), 1.0, None))
+            .eq(expected)
+    );
+
+    fs::rename(&real, dir.path().join("absent.wav")).unwrap();
+    let bad = dir.path().join("unverified.wav");
+    assert!(run(&bad).unwrap_err().contains("stereo.wav"));
+    assert!(!bad.exists() && !bad.with_extension("preview.wav").exists());
+}

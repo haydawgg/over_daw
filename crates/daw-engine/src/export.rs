@@ -527,6 +527,60 @@ pub fn export_project_to_wav_with_options(
     )
 }
 
+/// Render a full 48 kHz verification master and keep one short, interleaved
+/// stereo excerpt before quantization. Both outputs share the same DSP pass,
+/// including pre-roll, latency compensation and plug-in state.
+pub fn export_comparison(
+    project: &Project,
+    path: &Path,
+    project_path: Option<&Path>,
+    [start, end]: [u64; 2],
+) -> Result<(ExportSummary, Vec<f32>), ExportError> {
+    project
+        .validate_loop_budgets()
+        .map_err(ExportError::LoopBudgetExceeded)?;
+    if start >= end || end - start > 48_000 * 30 {
+        return Err(ExportError::RangeTooLarge);
+    }
+    let mut excerpt = Excerpt {
+        start,
+        end,
+        samples: Vec::with_capacity((end - start) as usize * 2),
+    };
+    let summary = render_to_wav_inner(
+        project,
+        project,
+        path,
+        ExportConfig {
+            sample_rate: 48_000,
+            range: ExportRange::FullSong,
+            format: WavFormat::Pcm16,
+            tail_secs: 0.5,
+            dither: false,
+            ..Default::default()
+        },
+        ExportOptions {
+            project_path,
+            ..Default::default()
+        },
+        false,
+        TrackRenderFlags {
+            stem_taps: &[],
+            audible_ids: &[],
+            is_track_render: false,
+        },
+        WavFormat::Pcm16,
+        Some(&mut excerpt),
+    )?;
+    Ok((summary, excerpt.samples))
+}
+
+struct Excerpt {
+    start: u64,
+    end: u64,
+    samples: Vec<f32>,
+}
+
 /// The audible closure of a render tapped at `taps`: the tapped nodes,
 /// members of tapped groups, senders into any audible return (including
 /// nested returns), and sidechain sources of audible inserts — every
@@ -733,6 +787,7 @@ fn render_to_wav(
             preserve_headroom,
             track_flags,
             wav_format,
+            None,
         ),
         ExportFormat::Flac16 | ExportFormat::Flac24 => render_encoded(
             render_project,
@@ -812,6 +867,7 @@ fn render_encoded(
         preserve_headroom,
         track_flags,
         wav_format,
+        None,
     )?;
 
     validate_destination(source_project, path, options.project_path)?;
@@ -1151,6 +1207,7 @@ fn render_to_wav_inner(
     preserve_headroom: bool,
     track_flags: TrackRenderFlags<'_>,
     wav_format: WavFormat,
+    mut excerpt: Option<&mut Excerpt>,
 ) -> Result<ExportSummary, ExportError> {
     validate_destination(source_project, path, options.project_path)?;
     if path.try_exists()? && !options.overwrite {
@@ -1538,6 +1595,7 @@ fn render_to_wav_inner(
                     &mut skip_frames,
                     options.progress_done,
                     options.progress_rendered,
+                    excerpt.as_deref_mut(),
                 )?;
             }
             if let Some(w) = writer.take() {
@@ -2012,6 +2070,7 @@ fn render_frames_to_wav(
     skip_frames: &mut u64,
     progress_done: Option<&AtomicU64>,
     progress_rendered: Option<&AtomicU64>,
+    mut excerpt: Option<&mut Excerpt>,
 ) -> Result<(), ExportError> {
     let mut remaining = total_frames;
     while remaining > 0 {
@@ -2021,8 +2080,9 @@ fn render_frames_to_wav(
 
         let skip = (*skip_frames).min(chunk as u64);
         *skip_frames -= skip;
-        for &sample in &slice[skip as usize * 2..] {
-            let clean = if sample.is_finite() {
+        let written = &slice[skip as usize * 2..];
+        let clean_sample = |sample: f32| {
+            if sample.is_finite() {
                 if preserve_headroom {
                     sample
                 } else {
@@ -2030,7 +2090,25 @@ fn render_frames_to_wav(
                 }
             } else {
                 0.0
-            };
+            }
+        };
+        if let Some(capture) = excerpt.as_deref_mut() {
+            let first = capture.start.saturating_sub(*frames_written);
+            let last = capture
+                .end
+                .saturating_sub(*frames_written)
+                .min((written.len() / 2) as u64);
+            if first < last {
+                capture.samples.extend(
+                    written[first as usize * 2..last as usize * 2]
+                        .iter()
+                        .copied()
+                        .map(clean_sample),
+                );
+            }
+        }
+        for &sample in written {
+            let clean = clean_sample(sample);
             *peak_amplitude = peak_amplitude.max((clean * gain).abs());
             if let Some(stage) = collect.as_mut() {
                 stage.push(clean)?;

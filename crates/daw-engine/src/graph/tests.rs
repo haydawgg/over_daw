@@ -453,6 +453,45 @@ fn reference_monitor_follows_transport_without_changing_programme() {
 }
 
 #[test]
+fn aligned_preview_switch_keeps_fractional_position_without_allocating() {
+    let (mut engine, mut channels) = AudioEngine::from_project(44100, &Project::demo_4bar());
+    let packet = |value| {
+        Arc::new(DecodedAudio::from_channels(
+            48000,
+            vec![value; 4096],
+            vec![value; 4096],
+            vec![],
+        ))
+    };
+    let mix = packet(0.25);
+    let solo = packet(0.125);
+    channels
+        .cmd_tx
+        .push(Command::PreviewAudio(Some(mix.clone())))
+        .unwrap();
+    let mut samples = [0.; 512];
+    engine.render_interleaved_f32(&mut samples, 2);
+    let pos = engine.preview_pos;
+    assert!(pos > 256.);
+    for (i, buffer) in [solo.clone(), mix.clone(), solo.clone()]
+        .into_iter()
+        .enumerate()
+    {
+        channels
+            .cmd_tx
+            .push(Command::SwitchPreview(buffer.clone()))
+            .unwrap();
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut samples, 2));
+        assert!((engine.preview_pos - pos * (i + 2) as f64).abs() < 1e-6);
+        assert!(Arc::ptr_eq(engine.preview.as_ref().unwrap(), &buffer));
+        assert!(matches!(
+            channels.garbage_rx.pop(),
+            Ok(Garbage::ReplacedPreview(_))
+        ));
+    }
+}
+
+#[test]
 fn preview_audition_plays_resampled_audio_and_retires_its_buffer() {
     let project = Project::demo_4bar();
     let (mut engine, mut channels) = AudioEngine::from_project(44_100, &project);

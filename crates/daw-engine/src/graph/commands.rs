@@ -417,6 +417,20 @@ impl AudioEngine {
                         self.preview_gain = gain.clamp(0.0, 1.5);
                     }
                 }
+                Command::SwitchPreview(audio) => {
+                    if !self.preview_active
+                        || self.preview.as_ref().is_none_or(|old| {
+                            old.sample_rate != audio.sample_rate
+                                || old.frame_count() != audio.frame_count()
+                        })
+                    {
+                        self.preview_pos = 0.;
+                    }
+                    if let Some(old) = self.preview.replace(audio) {
+                        self.retire_garbage(Garbage::ReplacedPreview(old));
+                    }
+                    self.preview_active = true;
+                }
                 Command::PreviewAudio(audio) => {
                     if let Some(old) = self.preview.take() {
                         self.retire_garbage(Garbage::PreviewAudio(old));

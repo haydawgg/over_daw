@@ -695,6 +695,8 @@ pub enum Command {
     /// `Some` starts playback from the first frame, `None` stops. A replaced
     /// buffer is retired through [`Garbage::PreviewAudio`].
     PreviewAudio(Option<Arc<DecodedAudio>>),
+    /// Switch aligned audition buffers at the current sample, or start if idle.
+    SwitchPreview(Arc<DecodedAudio>),
     /// Audition (sample-preview) gain, linear `0.0..=1.5` (UX Batch 2).
     SetPreviewGain(f32),
     /// Session-only monitor state. Source frame zero maps to song time zero.
@@ -1435,6 +1437,8 @@ pub enum Garbage {
     PreparedAudioClips(Box<PreparedAudioClips>),
     /// A preview (audition) buffer replaced or finished on the audio thread.
     PreviewAudio(Arc<DecodedAudio>),
+    /// Retired by a switch, not a completion notification for the UI.
+    ReplacedPreview(Arc<DecodedAudio>),
     /// Replaced monitor source, released off the audio thread.
     ReferenceAudio(Arc<DecodedAudio>),
 }

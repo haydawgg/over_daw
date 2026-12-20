@@ -215,6 +215,7 @@ fn cases_help_and_mistakes() {
     assert!(ok && help.contains("--agent-cmd"));
     for bad in [
         vec!["dance"],
+        vec!["run"],
         vec!["run", "--runs", "0"],
         vec!["run", "--agent", "gpt"],
         vec!["run", "--case", "nope"],

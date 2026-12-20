@@ -101,10 +101,7 @@ impl Report {
             f["track"] = json!(t.name);
         }
         if !bars.is_empty() {
-            f["bars"] = json!(bars.iter().take(MAX_LISTED_BARS).collect::<Vec<_>>());
-            if bars.len() > MAX_LISTED_BARS {
-                f["more_bars"] = json!(bars.len() - MAX_LISTED_BARS);
-            }
+            f["bars"] = json!(bars);
         }
         if let Value::Object(more) = extra {
             f.as_object_mut().unwrap().extend(more);
@@ -201,8 +198,14 @@ fn role_of(t: &Track, events: &[Ev]) -> Role {
     }
 }
 
+#[derive(Default)]
+struct EventBudget {
+    used: usize,
+    truncated: bool,
+}
+
 /// Reads a track's notes and audio placements inside the window.
-fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut usize) -> Part<'a> {
+fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut EventBudget) -> Part<'a> {
     let (ws, we) = (grid.begin(), grid.end());
     let mut events = Vec::new();
     for c in t.clips.iter().filter(|c| {
@@ -213,10 +216,11 @@ fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut usize) -> Part<'a> {
             if start < ws || start >= we {
                 continue;
             }
-            if *budget == 0 {
+            if budget.used == MAX_EVENTS {
+                budget.truncated = true;
                 break;
             }
-            *budget -= 1;
+            budget.used += 1;
             events.push(Ev {
                 pitch: n.pitch,
                 velocity: n.velocity,
@@ -305,6 +309,12 @@ pub(crate) fn for_bounce(p: &Project) -> Value {
         Ok(r) => r,
         Err(e) => return json!({"error": e}),
     };
+    if let Some(m) = r.as_object_mut() {
+        m.remove("parts");
+    }
+    if r["partial"] == true {
+        return r;
+    }
     let warnings = r["warnings"].as_u64().unwrap_or(0);
     let nothing = r["window"]["bar_count"] == 0;
     r["verdict"] = json!(match (nothing, warnings) {
@@ -314,20 +324,39 @@ pub(crate) fn for_bounce(p: &Project) -> Value {
             "{n} beat_report warning(s) on the bounced version. Fix them (or tell the user why they stay), then bounce again."
         ),
     });
-    if let Value::Object(m) = &mut r {
-        m.remove("parts");
-    }
     r
 }
 
 pub(super) fn report(p: &Project, a: &Map<String, Value>) -> Result<Value, String> {
+    let mut result = full_report(p, a)?;
+    if let Some(findings) = result["findings"].as_array_mut() {
+        findings.truncate(MAX_FINDINGS);
+        for f in findings {
+            limit_bars(f);
+        }
+    }
+    Ok(result)
+}
+
+fn limit_bars(f: &mut Value) {
+    if let Some(bars) = f.get_mut("bars").and_then(Value::as_array_mut)
+        && bars.len() > MAX_LISTED_BARS
+    {
+        let extra = bars.len() - MAX_LISTED_BARS;
+        bars.truncate(MAX_LISTED_BARS);
+        f["more_bars"] = json!(extra);
+    }
+}
+
+// Apply display limits only after counting and comparing findings.
+pub(super) fn full_report(p: &Project, a: &Map<String, Value>) -> Result<Value, String> {
     let only = a
         .get("track")
         .map(|_| resolve_track_id(p, a, "track"))
         .transpose()?;
     let (grid, truncated_bars) = window(p, a)?;
     let mut skipped = Vec::new();
-    let mut budget = MAX_EVENTS;
+    let mut budget = EventBudget::default();
     let mut parts = Vec::new();
     if grid.count() > 0 {
         for t in &p.tracks {
@@ -436,13 +465,23 @@ pub(super) fn report(p: &Project, a: &Map<String, Value>) -> Result<Value, Strin
     r.findings
         .sort_by_key(|f| u8::from(f["severity"] != "warn"));
     let total = r.findings.len();
-    r.findings.truncate(MAX_FINDINGS);
     let warnings = r
         .findings
         .iter()
         .filter(|f| f["severity"] == "warn")
         .count();
+    let partial = truncated_bars || budget.truncated;
     let verdict = match (count, warnings) {
+        (_, n) if partial => {
+            let mut note = format!("Partial beat check of bars {}–{} found {n} warning(s).",grid.number(0),grid.first + count as u64);
+            if budget.truncated {
+                note.push_str(" Event limit reached. Recheck this range in shorter windows.");
+            }
+            if truncated_bars {
+                note.push_str(&format!(" Continue beat_report at bar {}.",grid.number(count)));
+            }
+            note
+        }
         (0, _) => "Nothing to analyze: the window has no MIDI or audio.".to_owned(),
         (_, 0) => {
             "No warnings. Before you finish, bounce_and_analyze the final version: it repeats this check and measures loudness. Then let the user listen.".to_owned()
@@ -465,7 +504,8 @@ pub(super) fn report(p: &Project, a: &Map<String, Value>) -> Result<Value, Strin
         "findings_total":total,
         "parts":stats,
         "skipped":skipped,
-        "events_truncated":budget == 0,
+        "partial":partial,
+        "events_truncated":budget.truncated,
         "basis":"Unmuted MIDI, drum patterns and audio clip placement. No audio is decoded and plug-in sound is unknown. Thresholds are genre-neutral heuristics: fix warnings or say why they stay. See overdaw://guide/beats.",
     }))
 }
@@ -555,7 +595,7 @@ fn lint_velocity(r: &mut Report, part: &Part) {
             } else {
                 "Shape the phrase: louder on strong beats and phrase peaks, softer on passing notes, or humanize with transform_notes velocity_range 8-15."
             },
-            json!({"velocity":[min,max]}),
+            json!({"velocity":[min,max],"lane":class}),
         );
     }
 }
@@ -981,39 +1021,72 @@ pub(super) fn preview_check(before: &Project, after: &Project) -> Option<Value> 
         return None;
     }
     let args = Map::new();
-    let old = report(before, &args).ok()?;
-    let new = report(after, &args).ok()?;
-    let key = |f: &Value| (f["code"].clone(), f["track_id"].clone());
-    let warns = |r: &Value| {
+    let old = full_report(before, &args).ok()?;
+    let new = full_report(after, &args).ok()?;
+    let (introduced, added) = warning_diff(&new, &old);
+    let (resolved, removed) = warning_diff(&old, &new);
+    let next = if new["partial"] == true {
+        new["verdict"].as_str()?
+    } else if old["partial"] == true {
+        "Previous check was partial. Verify changes with beat_report in shorter windows."
+    } else if new["warnings"] == 0 {
+        "No beat_report warnings after this change."
+    } else {
+        "Run beat_report for bars and fixes."
+    };
+    Some(json!({
+        "warnings_before":old["warnings"],"warnings_after":new["warnings"],
+        "partial_before":old["partial"],"partial_after":new["partial"],
+        "introduced":introduced,"resolved":resolved,
+        "introduced_total":added,"resolved_total":removed,"next":next,
+    }))
+}
+
+// A loop is identified by its span. For aggregate findings, only show the
+// bars that changed, even when both versions have the same warning count.
+fn warning_diff(report: &Value, other: &Value) -> (Vec<Value>, usize) {
+    fn warnings(r: &Value) -> impl Iterator<Item = &Value> {
         r["findings"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|f| f["severity"] == "warn")
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-    let (was, now) = (warns(&old), warns(&new));
-    let old_keys = was.iter().map(key).collect::<HashSet<_>>();
-    let new_keys = now.iter().map(key).collect::<HashSet<_>>();
-    let brief = |f: &Value| json!({"code":f["code"],"track":f["track"],"message":f["message"]});
-    let introduced = now
-        .iter()
-        .filter(|f| !old_keys.contains(&key(f)))
-        .take(5)
-        .map(brief)
-        .collect::<Vec<_>>();
-    let resolved = was
-        .iter()
-        .filter(|f| !new_keys.contains(&key(f)))
-        .take(5)
-        .map(|f| json!({"code":f["code"],"track":f["track"]}))
-        .collect::<Vec<_>>();
-    Some(json!({
-        "warnings_before":was.len(),"warnings_after":now.len(),
-        "introduced":introduced,"resolved":resolved,
-        "next":if now.is_empty() {"No beat_report warnings after this change."} else {"Run beat_report for bars and fixes."},
-    }))
+    }
+    fn key(f: &Value) -> (&Value, &Value, &Value, &Value, &Value) {
+        (
+            &f["code"],
+            &f["track_id"],
+            &f["range"],
+            &f["lane"],
+            &f["role"],
+        )
+    }
+    let existing: HashMap<_, _> = warnings(other).map(|f| (key(f), f)).collect();
+    let mut rows = Vec::new();
+    let mut count = 0;
+    for f in warnings(report) {
+        let mut row = f.clone();
+        if let Some(previous) = existing.get(&key(f)) {
+            let Some(bars) = row.get_mut("bars").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            let seen: HashSet<_> = previous["bars"].as_array().into_iter().flatten().collect();
+            bars.retain(|bar| !seen.contains(bar));
+            if bars.is_empty() {
+                continue;
+            }
+        }
+        count += 1;
+        if rows.len() < 5 {
+            limit_bars(&mut row);
+            if let Some(fields) = row.as_object_mut() {
+                fields.remove("fix");
+                fields.remove("severity");
+            }
+            rows.push(row);
+        }
+    }
+    (rows, count)
 }
 
 /// Where drum hits land in each bar of the song, for genre checks.
@@ -1033,7 +1106,7 @@ pub(super) fn drum_onsets(p: &Project) -> DrumOnsets {
         },
         false,
     ));
-    let mut budget = MAX_EVENTS;
+    let mut budget = EventBudget::default();
     let mut hits = Vec::new();
     for t in p.tracks.iter().filter(|t| !t.muted && !t.is_frozen()) {
         let part = collect(t, &grid, &mut budget);
@@ -1076,7 +1149,7 @@ pub(super) fn song_shape(p: &Project) -> Vec<PartShape> {
     let Ok((grid, _)) = window(p, &Map::new()) else {
         return Vec::new();
     };
-    let mut budget = MAX_EVENTS;
+    let mut budget = EventBudget::default();
     let mut shapes = Vec::new();
     for t in p.tracks.iter().filter(|t| !t.muted && !t.is_frozen()) {
         let part = collect(t, &grid, &mut budget);

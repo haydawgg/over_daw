@@ -192,7 +192,7 @@ fn parse_position_str(raw: &str, meter: &SignatureMap) -> Result<u64, String> {
                     .filter(|digits| digits.bytes().all(|b| b.is_ascii_digit()))
                     .and_then(|digits| digits.parse::<u64>().ok())
                     .filter(|&ticks| ticks < TICKS)
-                    .ok_or_else(|| format!("invalid tick remainder in {raw:?}"))?;
+                    .ok_or_else(|| format!("invalid tick remainder in {raw:?}. Use +0t through +239t after the sixteenth. For 320 ticks after 1.3.1 use 1.3.2+80t"))?;
                 (pos, ticks)
             } else {
                 (sub, 0)
@@ -645,6 +645,12 @@ mod tests {
             let pos = format_bar_beat_sixteenth(tick, &meter);
             assert_eq!(parse_position(&Value::from(pos), &meter).unwrap(), tick);
         }
+        let err = parse_position(&Value::from("1.3.1+320t"), &meter).unwrap_err();
+        assert!(err.contains("1.3.2+80t"));
+        assert_eq!(
+            parse_position(&Value::from("1.3.2+80t"), &meter).unwrap(),
+            2240
+        );
         for invalid in ["1.1.2+7", "1.1.2+-1t", "1.1.2+240t", "1.1.2++7t", "1.2+7t"] {
             assert!(parse_position(&Value::from(invalid), &meter).is_err());
         }
