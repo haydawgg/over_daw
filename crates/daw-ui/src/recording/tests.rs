@@ -3347,7 +3347,7 @@ fn recorded_channel_and_poly_pressure_survive_save_and_reload() {
         .iter()
         .map(|p| (p.kind, p.value, p.channel))
         .collect();
-    points.sort_by_key(|&(kind, ..)| kind.order_key());
+    points.sort_by_key(|&(kind, ..)| kind.dispatch_order());
     assert_eq!(
         points,
         vec![

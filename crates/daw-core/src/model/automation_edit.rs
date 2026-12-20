@@ -16,6 +16,37 @@ impl Project {
         lanes
     }
 
+    /// Whether a same-track copy would remove or change an existing
+    /// destination point. Includes the interpolated anchors that the copy
+    /// actually writes, and treats an unchanged shared boundary as safe.
+    #[must_use]
+    pub fn copied_automation_conflicts(&self, id: u64, start: u64, end: u64, delta: i64) -> bool {
+        let Some(t) = self.track(id) else {
+            return false;
+        };
+        let span = start.saturating_add_signed(delta)..=end.saturating_add_signed(delta);
+        [&t.volume_automation, &t.pan_automation]
+            .into_iter()
+            .chain(t.send_automation.iter().map(|s| &s.lane))
+            .chain(t.param_automation.iter().map(|p| &p.lane))
+            .any(|lane| {
+                let first = lane.points.partition_point(|p| p.tick < *span.start());
+                let existing =
+                    &lane.points[first..lane.points.partition_point(|p| p.tick <= *span.end())];
+                if existing.is_empty() {
+                    return false;
+                }
+                let copied = Self::span_automation_points(lane, start, end, delta);
+                !copied.is_empty()
+                    && existing.iter().any(|old| {
+                        copied
+                            .binary_search_by_key(&old.tick, |p| p.tick)
+                            .ok()
+                            .is_none_or(|i| copied[i] != *old)
+                    })
+            })
+    }
+
     /// Points that represent a lane's shape over `[span_start, span_end)`
     /// shifted by `delta_ticks`: the explicit points inside the span plus
     /// evaluated edge anchors when the span boundary falls on an implicit

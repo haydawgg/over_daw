@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 /// Copies each existing source into `<project_dir>/Media/`, de-duplicating
 /// by file name (`kick.wav`, then `kick (2).wav`, …). Sources already inside
-/// Media map to themselves. Returns the `(source, destination)` pairs in
+/// Media are mapped through the project folder used for this save. Returns the `(source, destination)` pairs in
 /// input order plus every source that does not exist on disk, so the
 /// caller can warn instead of reporting a clean collection while
 /// references still point at missing files. Copies are staged beside the
@@ -17,6 +17,16 @@ pub fn collect_media_files(
 ) -> std::io::Result<(Vec<(PathBuf, PathBuf)>, Vec<PathBuf>)> {
     let media_dir = project_dir.join("Media");
     std::fs::create_dir_all(&media_dir)?;
+    // A linked project folder is fine, but a linked Media directory cannot
+    // promise a self-contained archive. Don't write through it and report success.
+    if std::fs::symlink_metadata(&media_dir)?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(std::io::Error::other(
+            "Media is a symbolic link; use a real Media folder to collect a portable project",
+        ));
+    }
     // Compare directory identities, not the leaf: a missing Media/kick.wav
     // still reserves its name under symlinked, mounted or case-folded aliases.
     let media_absolute = std::path::absolute(&media_dir)?;
@@ -50,39 +60,50 @@ pub fn collect_media_files(
             }
             continue;
         }
-        let Some(file_name) = source
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-        else {
+        let Some(leaf) = source.file_name() else {
             continue;
         };
-        // Already collected: keep the path as-is.
-        if is_local(source)? {
-            mapping.push((source.clone(), source.clone()));
+        // Name regular local files through *this* project folder, even if
+        // it was opened via an alias. Save can then store Media/name.wav.
+        // A symlink is not collected bytes: if its target is moved/unplugged,
+        // copying the link in the archive would lose the sound.
+        if is_local(source)? && !std::fs::symlink_metadata(source)?.file_type().is_symlink() {
+            mapping.push((source.clone(), media_dir.join(leaf)));
             continue;
         }
+        let file_name = leaf.to_string_lossy().into_owned();
         let (stem, ext) = match file_name.rfind('.') {
             Some(dot) if dot > 0 => (&file_name[..dot], &file_name[dot..]),
             _ => (file_name.as_str(), ""),
         };
         let mut candidate = file_name.clone();
         let mut suffix = 2_u32;
-        loop {
+        let (destination, same_file) = loop {
             let destination = media_dir.join(&candidate);
-            let same_file = destination.is_file()
-                && daw_core::file_io::paths_refer_to_same_file(&destination, source)?;
-            let taken = used_names.contains(&candidate.to_lowercase())
-                || (destination.exists() && !same_file);
-            if !taken {
-                break;
+            // Even a dangling symlink occupies its name. Never trust a
+            // link that currently resolves to the right bytes or replace it.
+            if !used_names.contains(&candidate.to_lowercase()) {
+                match std::fs::symlink_metadata(&destination) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        break (destination, false);
+                    }
+                    Ok(entry)
+                        if entry.is_file()
+                            && daw_core::file_io::paths_refer_to_same_file(
+                                &destination,
+                                source,
+                            )? =>
+                    {
+                        break (destination, true);
+                    }
+                    Ok(_) => {}
+                    Err(err) => return Err(err),
+                }
             }
             candidate = format!("{stem} ({suffix}){ext}");
             suffix += 1;
-        }
+        };
         used_names.insert(candidate.to_lowercase());
-        let destination = media_dir.join(&candidate);
-        let same_file = destination.is_file()
-            && daw_core::file_io::paths_refer_to_same_file(&destination, source)?;
         if !same_file {
             // Stage beside the destination and publish by rename, so an
             // interrupted copy never leaves a truncated media file that

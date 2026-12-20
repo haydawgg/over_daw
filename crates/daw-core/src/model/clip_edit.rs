@@ -495,24 +495,37 @@ impl Project {
             pieces.push((head, local_start, local_end));
             id
         };
-        let orig_active = original.active_take;
+        let orig_active = sync_index;
+        let Some(track) = self.track(track_id) else {
+            return false;
+        };
+        let mut new_pieces: Vec<Clip> = Vec::with_capacity(pieces.len());
+        for (piece_index, (mut clip, from, to)) in pieces.into_iter().enumerate() {
+            clip.takes = sliced_takes(from, to);
+            let outgoing = if from == local_end { take } else { orig_active };
+            comp_expression::carry_at_splice(
+                &original,
+                track,
+                outgoing,
+                from,
+                &mut clip.takes,
+                &mut allocate,
+            );
+            clip.active_take = orig_active;
+            clip.notes.clone_from(&clip.takes[orig_active].notes);
+            clip.control_events
+                .clone_from(&clip.takes[orig_active].control_events);
+            if piece_index > 0 {
+                clip.reassign_note_ids(&mut allocate);
+            }
+            new_pieces.push(clip);
+        }
         let Some(track) = self.track_mut(track_id) else {
             return false;
         };
         let Some(pos) = track.clips.iter().position(|c| c.id == clip_id) else {
             return false;
         };
-        let mut new_pieces: Vec<Clip> = Vec::with_capacity(pieces.len());
-        for (piece_index, (mut clip, from, to)) in pieces.into_iter().enumerate() {
-            clip.takes = sliced_takes(from, to);
-            clip.active_take = orig_active.min(clip.takes.len().saturating_sub(1));
-            // Sibling pieces share the sliced takes' note/control IDs;
-            // freshly spawned pieces get globally unique ones.
-            if piece_index > 0 {
-                clip.reassign_note_ids(&mut allocate);
-            }
-            new_pieces.push(clip);
-        }
         track.clips.splice(pos..pos + 1, new_pieces.drain(..));
         self.next_id = next_id;
         // Activate the comped take on the middle piece (mirrors its notes in).

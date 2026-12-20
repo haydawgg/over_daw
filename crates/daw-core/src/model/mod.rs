@@ -16,6 +16,7 @@ mod automation_edit;
 mod budget;
 mod clip;
 mod clip_edit;
+mod comp_expression;
 mod compile;
 mod instrument;
 mod note_edit;

@@ -88,7 +88,15 @@ impl Project {
             )
         });
 
-        control_events.sort_by_key(|ev| (ev.tick, ev.track_id, ev.kind.order_key(), ev.channel));
+        control_events.sort_by_key(|ev| {
+            (
+                ev.tick,
+                matches!(ev.kind, MidiControlKind::PolyPressure(_)),
+                ev.track_id,
+                ev.kind.dispatch_order(),
+                ev.channel,
+            )
+        });
 
         let automation = self
             .tracks

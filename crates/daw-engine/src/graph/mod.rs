@@ -324,6 +324,8 @@ struct TrackChannel {
     monitor_map: Option<crate::audio_input::InputChannelMap>,
     /// Hardware MIDI output port and channel (`None` = no output).
     midi_out_port: Option<u8>,
+    /// Sequenced hardware has no audio fader after the MIDI cable.
+    hardware_sequence_suppressed: bool,
     midi_out_channel: u8,
     hardware_live: HardwareMidiState,
     hardware_sequenced: HardwareSequenced,
@@ -487,6 +489,7 @@ struct TrackMixer {
     pending_mods: Box<[PendingMod]>,
     pending_mods_count: usize,
     /// Hardware MIDI output queue (UI-owned consumer).
+    hardware_gate_dirty: bool,
     midi_out_tx: Producer<MidiOutPacket>,
     /// Frames left in the current control block (`0` = the next chunk
     /// starts a new one). See [`CONTROL_BLOCK_FRAMES`].

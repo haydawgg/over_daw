@@ -271,6 +271,25 @@ impl ClapAudioNode {
         self.queue_pressure(sample_offset, None, value, channel);
     }
 
+    /// A MIDI patch selection has no CLAP-note expression equivalent.
+    /// The child must retain the offset and explicit channel of the event.
+    pub(crate) fn queue_program_change(
+        &mut self,
+        sample_offset: u32,
+        program: u8,
+        channel: Option<u8>,
+    ) {
+        if self.bypassed || !self.supports_midi_notes || !self.has_room() {
+            return;
+        }
+        let ch = channel.unwrap_or(self.midi_channel).min(15);
+        self.input_events.push(&MidiEvent::new(
+            sample_offset,
+            0,
+            [0xC0 | ch, program.min(127), 0],
+        ));
+    }
+
     /// Queues polyphonic key pressure for `pitch` (`0..=127`), allocation-free.
     pub fn queue_poly_pressure(
         &mut self,

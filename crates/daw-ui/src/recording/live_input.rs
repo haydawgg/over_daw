@@ -226,19 +226,21 @@ impl DawApp {
             .recovery
             .as_ref()
             .map_or_else(Vec::new, |recovery| recovery.previous_media_paths());
-        let moved = crate::recording_journal::recover_orphans_with_persisted(
-            &journal, &recovered, &persisted,
-        );
+        let (moved, offline) =
+            crate::recording_journal::recover_orphans_report(&journal, &recovered, &persisted);
+        let mut messages = Vec::new();
         if !moved.is_empty() {
-            self.set_status(
-                format!(
-                    "Recovered {} unsaved recording take(s) from a crash to {}",
-                    moved.len(),
-                    recovered.display()
-                ),
-                true,
-                0.0,
-            );
+            messages.push(format!(
+                "Recovered {} unsaved recording take(s) from a crash to {}",
+                moved.len(),
+                recovered.display()
+            ));
+        }
+        if let Some(first) = offline.first() {
+            messages.push(format!("Kept placement for {} unavailable take(s). Reconnect the drive containing {} and restart OverDAW to retry.", offline.len(), first.display()));
+        }
+        if !messages.is_empty() {
+            self.set_status(messages.join(" "), true, 0.0);
         }
     }
 }

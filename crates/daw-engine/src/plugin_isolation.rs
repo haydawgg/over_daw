@@ -67,6 +67,8 @@ pub const EVENT_BYPASS: u32 = 9;
 pub const EVENT_CHANNEL_PRESSURE: u32 = 10;
 /// Polyphonic key pressure (`a` = pitch, `b` = value `0..=127`).
 pub const EVENT_POLY_PRESSURE: u32 = 11;
+/// MIDI Program Change (`a` = program 0..127).
+pub const EVENT_PROGRAM_CHANGE: u32 = 12;
 
 pub(crate) struct Events {
     items: [IsolationEvent; MAX_EVENTS],

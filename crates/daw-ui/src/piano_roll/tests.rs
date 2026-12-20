@@ -2359,3 +2359,134 @@ fn nonloop_final_note_gui_q() {
     assert!(out.sequence_dirty);
     assert!(after.contains(&(42, 3800, 3830)));
 }
+
+// Ordinary mouse actions through the native egui piano roll. A modifier event is
+// set, as it is by winit, in every frame of the Shift-drag.
+fn shift_lane_frame(ed: &mut Editor, events: Vec<egui::Event>) -> PianoRollOutput {
+    let mut with_shift = vec![egui::Event::ModifiersChanged(egui::Modifiers::SHIFT)];
+    with_shift.extend(events);
+    ed.frame(with_shift).0
+}
+
+fn lane_pos(ed: &Editor, tick: u64, y: f32) -> egui::Pos2 {
+    let (r, offset) = ed.view.last_viewport.unwrap();
+    egui::pos2(
+        r.left() - offset.x + tick as f32 * ed.view.pixels_per_beat / 960.0,
+        r.bottom() + 4.0 + y,
+    )
+}
+
+#[test]
+fn default_ramp_preserves_explicit_midi_channel_expression() {
+    let mut ed = Editor::new();
+    ed.view.controller_lane = ControllerLane::PitchBend;
+    ed.view.snap = GridDivision::Sixteenth;
+    ed.view.follow_note_channel = false;
+    ed.project.tracks[0].patch.mpe.members = 0;
+    let kind = MidiControlKind::PitchBend;
+    for (channel, at, value) in [(2, 480, 800), (7, 720, -600), (2, 960, -800), (7, 960, 600)] {
+        ed.project
+            .add_note_with_channel(ed.track, ed.clip, 60 + channel, 96, 0, 1680, Some(channel))
+            .unwrap();
+        ed.project
+            .add_control_point_with_channel(ed.track, ed.clip, kind, at, value, Some(channel))
+            .unwrap();
+    }
+    ed.frame(vec![]);
+    let from = lane_pos(&ed, 90, 10.);
+    let low = lane_pos(&ed, 260, 11.);
+    let to = lane_pos(&ed, 1470, 30.);
+    shift_lane_frame(&mut ed, vec![egui::Event::PointerMoved(from)]);
+    shift_lane_frame(
+        &mut ed,
+        vec![gutter_button(from, true, egui::Modifiers::SHIFT)],
+    );
+    shift_lane_frame(&mut ed, vec![egui::Event::PointerMoved(low)]);
+    shift_lane_frame(&mut ed, vec![egui::Event::PointerMoved(to)]);
+    let out = shift_lane_frame(
+        &mut ed,
+        vec![gutter_button(to, false, egui::Modifiers::SHIFT)],
+    );
+    let points = &ed.project.clip(ed.track, ed.clip).unwrap().control_events;
+    let count = points.iter().filter(|p| p.channel.is_some()).count();
+    assert!(out.discrete_edited);
+    assert!(
+        points.iter().any(|p| p.channel.is_none()),
+        "default-channel ramp is audible"
+    );
+    assert_eq!(
+        count, 4,
+        "drawing on the default stream must not erase two other channels"
+    );
+}
+
+#[test]
+fn pedal_click_outside_editable_window_never_creates_silent_point() {
+    for (length, cycle) in [(960, None), (3840, Some(960))] {
+        let mut ed = Editor::new();
+        ed.view.controller_lane = ControllerLane::Sustain;
+        ed.view.snap = GridDivision::Sixteenth;
+        let clip = ed.project.clip_mut(ed.track, ed.clip).unwrap();
+        clip.length_ticks = length;
+        clip.looped = cycle.is_some();
+        clip.loop_length_ticks = cycle;
+        ed.frame(vec![]);
+        let inside = lane_pos(&ed, 485, 8.);
+        let outside = lane_pos(&ed, 1445, 8.);
+        ed.click(inside);
+        let out = ed.click(outside);
+        let clip = ed.project.clip(ed.track, ed.clip).unwrap();
+        let scheduled = clip.effective_control_occurrences();
+        assert!(!out.sequence_dirty);
+        assert!(
+            clip.control_events
+                .iter()
+                .all(|p| scheduled.iter().any(|(s, _)| s.id == p.id)),
+            "UI must not commit an inaudible point"
+        );
+    }
+}
+
+#[test]
+fn right_click_targets_dot_under_mouse_not_another_channel_at_same_tick() {
+    let mut ed = Editor::new();
+    ed.view.controller_lane = ControllerLane::PitchBend;
+    ed.view.follow_note_channel = false;
+    ed.project.tracks[0].patch.mpe.members = 0;
+    for (ch, val) in [(2, -8192), (7, 8191)] {
+        ed.project
+            .add_control_point_with_channel(
+                ed.track,
+                ed.clip,
+                MidiControlKind::PitchBend,
+                480,
+                val,
+                Some(ch),
+            )
+            .unwrap();
+    }
+    ed.frame(vec![]);
+    let upper_dot = lane_pos(&ed, 480, 6.);
+    ed.frame(vec![egui::Event::PointerMoved(upper_dot)]);
+    for pressed in [true, false] {
+        ed.frame(vec![egui::Event::PointerButton {
+            pos: upper_dot,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+    let left = ed
+        .project
+        .clip(ed.track, ed.clip)
+        .unwrap()
+        .control_events
+        .iter()
+        .map(|p| (p.channel, p.value))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        left,
+        [(Some(2), -8192)],
+        "right click should remove only the upper, positive-bend breakpoint"
+    );
+}

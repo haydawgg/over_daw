@@ -194,6 +194,7 @@ impl TrackMixer {
             }
         }
         if routing_changed {
+            self.hardware_gate_dirty = true;
             // A send edge appeared: the cached routing plan is out of date.
             self.plan.invalidate();
         }

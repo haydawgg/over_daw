@@ -625,12 +625,12 @@ pub(crate) fn duplicate_clips(
     project: &mut Project,
     clips: &[ClipRef],
     follow_automation: bool,
-) -> Vec<ClipRef> {
+) -> Result<Vec<ClipRef>, &'static str> {
     let (Some((group_start, end)), Some(ClipboardItem::Clips(copied))) = (
         group_span(project, clips),
         ClipboardItem::from_clips(project, clips),
     ) else {
-        return Vec::new();
+        return Err("Select a clip to duplicate.");
     };
     let spans: Vec<(u64, u64, u64)> = clips
         .iter()
@@ -645,18 +645,32 @@ pub(crate) fn duplicate_clips(
         .min()
         .map(|index| project.tracks[index].id);
     let Some(track) = top else {
-        return Vec::new();
+        return Err("Select a clip to duplicate.");
     };
-    let Ok(pasted) = paste_clips(project, track, end, &copied) else {
-        return Vec::new();
-    };
+    let delta =
+        i64::try_from(end - group_start).map_err(|_| "Clip timing is too large to duplicate.")?;
+    if follow_automation
+        && spans.iter().any(|&(t, start, len)| {
+            project.copied_automation_conflicts(t, start, start.saturating_add(len), delta)
+        })
+    {
+        return Err(
+            "Duplicate would overwrite automation. Choose another position or turn off Automation Follow.",
+        );
+    }
+    let pasted = paste_clips(project, track, end, &copied)?;
     if follow_automation {
-        let delta = end as i64 - group_start as i64;
         for (track, start, len) in spans {
-            project.duplicate_automation_in_span(track, track, start, start + len, delta);
+            project.duplicate_automation_in_span(
+                track,
+                track,
+                start,
+                start.saturating_add(len),
+                delta,
+            );
         }
     }
-    pasted
+    Ok(pasted)
 }
 
 /// Deletes every clip in `clips`. Returns how many were removed. With
@@ -1137,7 +1151,7 @@ mod tests {
         assert!(pasted.iter().all(|&(track, _)| track == t3));
 
         // Duplicate shifts the group by its span (7_680 - 1_920 = 5_760).
-        let dup = duplicate_clips(&mut project, &group, false);
+        let dup = duplicate_clips(&mut project, &group, false).unwrap();
         assert_eq!(dup[0].1.bounds(&project, dup[0].0).unwrap().0, 7_680);
         assert_eq!(dup[1].1.bounds(&project, dup[1].0).unwrap().0, 9_600);
 
@@ -1245,7 +1259,7 @@ mod tests {
         assert_eq!(ticks(&project, t2), vec![960, 1_920]);
 
         // Duplicate: copies land after the group span (ends 2880) with points.
-        let dup = duplicate_clips(&mut project, &moved, true);
+        let dup = duplicate_clips(&mut project, &moved, true).unwrap();
         assert_eq!(dup.len(), 1);
         assert_eq!(ticks(&project, t2), vec![960, 1_920, 2_880, 3_840]);
 

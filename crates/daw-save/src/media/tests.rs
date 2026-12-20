@@ -87,3 +87,77 @@ fn symlinked_project_reserves_missing_leaf_in_either_source_order() {
         assert_eq!(std::fs::read(&mapping[0].1).unwrap(), b"unrelated");
     }
 }
+
+// Exercise the on-disk project, not only the path returned by Collect.
+#[cfg(unix)]
+#[test]
+fn collected_audio_survives_moving_an_aliased_song_or_unplugging_a_linked_library() {
+    use daw_core::Project;
+    use std::{fs, os::unix::fs::symlink};
+    const WAV: &[u8] = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\xbb\0\0\0\x77\x01\0\x02\0\x10\0data\x02\0\0\0\x34\x12";
+    for linked_sample in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let song = tmp.path().join("Song");
+        let opened = tmp.path().join("Current");
+        let library = tmp.path().join("library.wav");
+        fs::create_dir_all(song.join("Media")).unwrap();
+        symlink(&song, &opened).unwrap();
+        let input = song.join("Media/kick.wav");
+        if linked_sample {
+            fs::write(&library, WAV).unwrap();
+            symlink(&library, &input).unwrap();
+            // Neither the link nor similarly named material may be overwritten.
+            fs::write(song.join("Media/kick (2).wav"), b"other take").unwrap();
+        } else {
+            fs::write(&input, WAV).unwrap();
+        }
+        let (map, missing) = collect_media_files(&opened, std::slice::from_ref(&input)).unwrap();
+        assert!(missing.is_empty());
+        let dest = &map[0].1;
+        assert!(fs::symlink_metadata(dest).unwrap().is_file());
+        if linked_sample {
+            assert_eq!(fs::read_link(input).unwrap(), library);
+            assert_eq!(
+                fs::read(song.join("Media/kick (2).wav")).unwrap(),
+                b"other take"
+            );
+        }
+        let mut p = Project::demo_4bar();
+        let track = p.tracks[0].id;
+        let clip = p
+            .add_audio_clip(track, "kick", dest.to_string_lossy(), 0, 480)
+            .unwrap();
+        crate::SaveJob::start(p, opened.join("song.overdaw.json"), false, false)
+            .finish()
+            .result
+            .unwrap();
+        let moved = tmp.path().join("Moved");
+        fs::rename(song, &moved).unwrap();
+        if linked_sample {
+            fs::remove_file(library).unwrap();
+        }
+        let file = moved.join("song.overdaw.json");
+        let mut reopened = Project::load_from_file(&file).unwrap();
+        assert!(Path::new(&reopened.audio_clip(track, clip).unwrap().file_path).is_relative());
+        crate::resolve_paths(&mut reopened, &file);
+        assert_eq!(
+            fs::read(&reopened.audio_clip(track, clip).unwrap().file_path).unwrap(),
+            WAV
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn external_media_directory_link_refuses_without_writing_to_external_library() {
+    let root = tempfile::tempdir().unwrap();
+    let library = root.path().join("Library");
+    let song = root.path().join("Song");
+    std::fs::create_dir(&library).unwrap();
+    std::fs::create_dir(&song).unwrap();
+    std::os::unix::fs::symlink(&library, song.join("Media")).unwrap();
+    let sample = root.path().join("sample.wav");
+    std::fs::write(&sample, b"audio").unwrap();
+    assert!(collect_media_files(&song, &[sample]).is_err());
+    assert_eq!(std::fs::read_dir(library).unwrap().count(), 0);
+}

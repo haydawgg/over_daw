@@ -489,6 +489,15 @@ impl ClapPluginRack {
                     None,
                     channel,
                 ),
+                0xC0 => inst.mirror_isolation_event(
+                    crate::plugin_isolation::EVENT_PROGRAM_CHANGE,
+                    0,
+                    u32::from(bytes[1] & 0x7f),
+                    0,
+                    0.0,
+                    None,
+                    channel,
+                ),
                 0xD0 => inst.mirror_isolation_event(
                     crate::plugin_isolation::EVENT_CHANNEL_PRESSURE,
                     0,

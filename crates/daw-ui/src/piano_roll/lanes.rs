@@ -533,16 +533,19 @@ impl PianoRollView {
                 (lane_rect.bottom() - 4.0 - pos.y) / (lane_rect.height() - 10.0).max(1.0);
             lane.value_at_fraction(fraction)
         };
+        let Some(clip) = project.clip(track_id, clip_id) else {
+            return;
+        };
+        let origin = clip.start_tick;
+        let end = clip.editable_midi_ticks();
+        if end == 0 {
+            return;
+        }
         let meter = project.signature_map();
-        let origin = project
-            .clip(track_id, clip_id)
-            .map_or(0, |clip| clip.start_tick);
+        let raw_tick = |pos: egui::Pos2| x_to_tick(origin_x, pos.x, px_per_tick);
         let tick_at = |pos: egui::Pos2| {
             meter
-                .floor(
-                    origin.saturating_add(x_to_tick(origin_x, pos.x, px_per_tick)),
-                    self.snap,
-                )
+                .floor(origin.saturating_add(raw_tick(pos).min(end - 1)), self.snap)
                 .saturating_sub(origin)
         };
         let x_of = |tick: u64| origin_x + tick as f32 * px_per_tick;
@@ -551,8 +554,13 @@ impl PianoRollView {
             clip.control_events
                 .iter()
                 .filter(|p| p.kind == kind && (!isolate || p.channel == channel))
-                .map(|p| ((x_of(p.tick) - pos.x).abs(), p.id))
-                .filter(|(dist, _)| *dist <= 10.0)
+                .map(|p| {
+                    (
+                        egui::pos2(x_of(p.tick), y_of(p.value)).distance_sq(pos),
+                        p.id,
+                    )
+                })
+                .filter(|(dist_sq, _)| *dist_sq <= 100.0)
                 .min_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(_, id)| id)
         };
@@ -566,7 +574,7 @@ impl PianoRollView {
         } else {
             None
         };
-        if let Some(pos) = press_pos {
+        if let Some(pos) = press_pos.filter(|&pos| raw_tick(pos) < end) {
             focus_piano_roll(ui, editor_focus);
             let smooth_lane = matches!(
                 lane,
@@ -625,7 +633,7 @@ impl PianoRollView {
                             .iter()
                             .filter(|p| {
                                 p.kind == kind
-                                    && (!isolate || p.channel == channel)
+                                    && p.channel == channel
                                     && p.tick >= lo
                                     && p.tick <= hi
                             })
@@ -661,13 +669,13 @@ impl PianoRollView {
                     if tick >= hi {
                         break;
                     }
-                    tick = (tick + step).min(hi);
+                    tick = tick.saturating_add(step).min(hi);
                 }
                 let inserted = batch.len();
                 if let Some(clip) = project.clip_mut(track_id, clip_id) {
                     clip.control_events.extend(batch);
                     clip.control_events
-                        .sort_by_key(|p| (p.tick, p.kind.order_key(), p.channel));
+                        .sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
                 }
                 if inserted > 0 || !doomed.is_empty() {
                     out.sequence_dirty = true;

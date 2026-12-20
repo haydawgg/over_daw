@@ -222,7 +222,7 @@ impl Project {
                         channel: point.channel,
                     });
                 }
-                pending.sort_by_key(|p| (p.tick, p.kind.order_key(), p.channel));
+                pending.sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
                 pending.dedup_by(|later, kept| {
                     if later.kind == kept.kind
                         && later.tick == kept.tick
@@ -237,7 +237,7 @@ impl Project {
                 if let Some(clip) = self.clip_mut(tid, cid) {
                     clip.control_events.extend(pending);
                     clip.control_events
-                        .sort_by_key(|p| (p.tick, p.kind.order_key()));
+                        .sort_by_key(|p| (p.tick, p.kind.dispatch_order()));
                 }
             }
             created_tracks.push(tid);

@@ -48,10 +48,9 @@ use crate::clap_host::{ClapAudioNode, ClapPluginRole, LoadedClapPlugin};
 use crate::plugin_isolation::{HostProcessor, IsolatedClient, IsolationEvent};
 
 /// Wire-format version exchanged in the INIT handshake. Bump it whenever
-/// layouts or required descriptor meanings change. V8 requires a CLAP
-/// helper to report its actual sidechain, not V7's unconditional zero:
-/// mixing these versions could silently remove a compressor's key.
-const CHILD_PROTOCOL_VERSION: u32 = 8;
+/// layouts or required behavior changes. V9 must deliver Program Change;
+/// a V8 helper silently ignores it and renders the previous instrument.
+const CHILD_PROTOCOL_VERSION: u32 = 9;
 
 const MSG_INIT: u8 = 1;
 const MSG_BLOCK: u8 = 6; // Includes two sidechain planes, even for a silent key.
@@ -1367,7 +1366,8 @@ fn spawn_child_from(
 fn apply_event(node: &mut ClapAudioNode, event: &IsolationEvent) {
     use crate::plugin_isolation::{
         EVENT_BYPASS, EVENT_CC, EVENT_CHANNEL_PRESSURE, EVENT_CHOKE, EVENT_NOTE_OFF, EVENT_NOTE_ON,
-        EVENT_PARAM, EVENT_PARAM_MOD, EVENT_PITCH_BEND, EVENT_POLY_PRESSURE, EVENT_RESET,
+        EVENT_PARAM, EVENT_PARAM_MOD, EVENT_PITCH_BEND, EVENT_POLY_PRESSURE, EVENT_PROGRAM_CHANGE,
+        EVENT_RESET,
     };
     match event.kind {
         EVENT_NOTE_ON => node.queue_note_on(
@@ -1402,6 +1402,9 @@ fn apply_event(node: &mut ClapAudioNode, event: &IsolationEvent) {
             event.channel,
             event.b.min(96) as u8,
         ),
+        EVENT_PROGRAM_CHANGE => {
+            node.queue_program_change(event.sample_offset, event.a.min(127) as u8, event.channel)
+        }
         EVENT_CHANNEL_PRESSURE => {
             node.queue_channel_pressure(event.sample_offset, event.b.min(127) as u8, event.channel)
         }

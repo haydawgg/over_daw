@@ -907,3 +907,47 @@ fn concurrent_recovery_publishes_every_take_exactly_once() {
         "journals and locks cleaned: {leftovers:?}"
     );
 }
+
+#[test]
+fn temporarily_offline_published_take_keeps_placement_through_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("journal");
+    let recovered = dir.path().join("Recovered Takes");
+    let drive = dir.path().join("Project Drive");
+    let offline = dir.path().join("Drive Offline");
+    std::fs::create_dir_all(drive.join("Recordings")).unwrap();
+    let (source, mut manifest) = prepared_take_fixture(dir.path());
+    manifest.published_path = drive.join("Recordings/Lead.wav");
+    manifest.project_path = Some(drive.join("Song.overdaw.json"));
+    std::fs::copy(&source, &manifest.published_path).unwrap();
+    write_manifest(&source, &manifest).unwrap();
+    std::fs::rename(&drive, &offline).unwrap();
+
+    // This pre-existing manifest has no proof that the raw journal and the
+    // processed/trimmed published WAV are identical. Preserve the transaction.
+    for _ in 0..2 {
+        let (found, pending) = recover_orphans_report(&journal, &recovered, &[]);
+        assert!(found.is_empty());
+        assert_eq!(pending, [manifest.published_path.clone()]);
+        assert_eq!(read(&source), PLACED_TAKE_SAMPLES);
+        let retained = read_manifest(&manifest_path_for(&source)).expect("placement still durable");
+        assert_eq!(retained.track_id, manifest.track_id);
+        assert_eq!(retained.start_tick, manifest.start_tick);
+        assert_eq!(retained.parts, manifest.parts);
+        assert_eq!(retained.published_path, manifest.published_path);
+    }
+    std::fs::rename(&offline, &drive).unwrap();
+    let files = recover_orphans_with_persisted(&journal, &recovered, &[]);
+    let [take] = files.as_slice() else {
+        panic!("expected exactly one placed take: {files:?}");
+    };
+    assert_eq!(read(take), PLACED_TAKE_SAMPLES);
+    let r = read_manifest(&manifest_path_for(take)).unwrap();
+    assert_eq!(r.track_id, manifest.track_id);
+    assert_eq!(r.start_tick, manifest.start_tick);
+    assert_eq!(r.loop_span, manifest.loop_span);
+    assert_eq!(r.take_offsets, manifest.take_offsets);
+    assert_eq!(r.project_path, manifest.project_path);
+    assert!(manifest.published_path.exists());
+    assert!(recover_orphans_with_persisted(&journal, &recovered, &[]).is_empty());
+}

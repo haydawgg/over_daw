@@ -256,3 +256,58 @@ fn one_preview_can_create_a_track_and_place_its_sample_twice() {
     call(&mut host, "undo", json!({})).unwrap();
     assert!(host.project.track(tid).is_none());
 }
+
+#[test]
+fn sample_layer_must_not_orphan_the_existing_linked_pair() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wav = tmp.path().join("Tambourine.wav");
+    write_test_stereo_wav(&wav, 48000, &vec![0.25; 48000], &vec![0.25; 48000]);
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    h.project.transport.bpm = 120.0;
+    h.project.tempo_points.clear();
+    let mut pair = vec![];
+    for name in ["Close mic", "Room mic"] {
+        let t = h.project.add_track(name).unwrap();
+        h.project.track_mut(t).unwrap().edit_group = 1;
+        let c = h
+            .project
+            .add_audio_clip(t, name, wav.to_str().unwrap(), 0, 1920)
+            .unwrap();
+        pair.push((t, c));
+    }
+    let scope = |h: &mut TestHost, (t, c): (u64, u64)| {
+        call(
+            h,
+            "get_clip_edit_scope",
+            json!({"kind":"audio","track_id":t,"clip_id":c}),
+        )
+    };
+    assert_eq!(
+        scope(&mut h, pair[1]).unwrap()["members"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let found = call(
+        &mut h,
+        "search_samples",
+        json!({"folder":tmp.path(),"query":"Tambourine"}),
+    )
+    .unwrap();
+    let action = json!({"tool":"place_audio_sample","args":{"track_id":pair[0].0,"start_tick":0,"sample_path":found["samples"][0]["path"]}});
+    let original = h.project.to_json_pretty().unwrap();
+    let error = call(&mut h, "batch", json!({"dry_run":true,"actions":[action]})).unwrap_err();
+    assert!(error.contains("ungrouped"), "{error}");
+    assert_eq!(h.project.to_json_pretty().unwrap(), original);
+    for member in pair {
+        assert_eq!(
+            scope(&mut h, member).unwrap()["members"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+}

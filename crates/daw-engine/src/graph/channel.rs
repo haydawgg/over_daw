@@ -109,6 +109,7 @@ impl TrackChannel {
             midi_armed: false,
             monitor_map: None,
             midi_out_port: None,
+            hardware_sequence_suppressed: false,
             midi_out_channel: 0,
             hardware_live: HardwareMidiState::default(),
             hardware_sequenced: HardwareSequenced::default(),
@@ -189,6 +190,7 @@ impl TrackChannel {
         self.midi_armed = false;
         self.monitor_map = None;
         self.midi_out_port = None;
+        self.hardware_sequence_suppressed = false;
         self.midi_out_channel = 0;
         self.hardware_live = HardwareMidiState::default();
         self.hardware_sequenced = HardwareSequenced::default();

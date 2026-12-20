@@ -10,6 +10,18 @@ impl AudioEngine {
                 break;
             };
             processed += 1;
+            if matches!(
+                &cmd,
+                Command::UpsertTrack { .. }
+                    | Command::RemoveTrack { .. }
+                    | Command::SetTrackMute { .. }
+                    | Command::SetTrackSolo { .. }
+                    | Command::SetTrackRouting { .. }
+                    | Command::SetTrackVca { .. }
+                    | Command::SetTrackMidiOutput { .. }
+            ) {
+                self.mixer.hardware_gate_dirty = true;
+            }
             // Normal transport always wins, including count-in, external seeks,
             // project replacement and record start. Never leak a temporary loop.
             match &cmd {
@@ -415,6 +427,7 @@ impl AudioEngine {
                 }
             }
         }
+        self.mixer.refresh_hardware_gates();
     }
 
     pub(super) fn drain_clap_commands(&mut self) {
