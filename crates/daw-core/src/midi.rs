@@ -135,6 +135,9 @@ fn decode(
         return Err(MidiFileError::UnsupportedSequential);
     }
     let source_ppq = match header.timing {
+        Timing::Metrical(tpqn) if !desktop_split && tpqn.as_int() == 0 => {
+            return Err(MidiFileError::ImportLimit("zero source PPQ"));
+        }
         Timing::Metrical(tpqn) => u64::from(tpqn.as_int()).max(1),
         Timing::Timecode(_, _) => return Err(MidiFileError::UnsupportedTimecodeTiming),
     };

@@ -497,3 +497,114 @@ fn expression_placement_are_discoverable_as_two_reads_and_two_preview_required_e
         assert_ne!(names.as_array().unwrap().iter().any(|v| v == name), read);
     }
 }
+
+#[test]
+fn interchange_is_clip_scoped_no_clobber_and_one_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("phrase.mid");
+    let mut h = TestHost::default();
+    let track = h.project.add_track("Keys").unwrap();
+    let clip = h.project.add_clip(track, "Export", 3840, 1920).unwrap();
+    h.project
+        .add_note_with_channel(track, clip, 63, 93, 120, 840, Some(4))
+        .unwrap();
+    h.project
+        .add_control_point_with_channel(
+            track,
+            clip,
+            daw_core::MidiControlKind::PitchBend,
+            380,
+            -420,
+            Some(4),
+        )
+        .unwrap();
+    let args = json!({"track":track,"clip_id":clip,"path":path});
+    let stage = call_tool(&mut h, "export_midi_clip", &args).unwrap();
+    assert!(!path.exists());
+    let mut commit = args.clone();
+    commit["export_id"] = stage["export_id"].clone();
+    std::fs::write(&path, b"keep").unwrap();
+    assert!(call_tool(&mut h, "export_midi_clip", &commit).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+    std::fs::remove_file(&path).unwrap();
+    commit["export_id"] =
+        call_tool(&mut h, "export_midi_clip", &args).unwrap()["export_id"].clone();
+    call_tool(&mut h, "export_midi_clip", &commit).unwrap();
+    let before = h.project.clone();
+    let mut import = json!({"track":track,"start":"3.1.1","path":path});
+    assert!(call_tool(&mut h, "import_midi_clip", &import).is_err());
+    import["source_track"] = json!(1);
+    let stage = call_tool(&mut h, "import_midi_clip", &import).unwrap();
+    assert_eq!(h.project, before);
+    call_tool(
+        &mut h,
+        "apply_preview",
+        &json!({"preview_id":stage["preview_id"]}),
+    )
+    .unwrap();
+    let c = h
+        .project
+        .clip(track, stage["clip_id"].as_u64().unwrap())
+        .unwrap();
+    assert_eq!(c.start_tick, 7680);
+    let n = c.notes[0];
+    assert_eq!(
+        (
+            n.pitch,
+            n.velocity,
+            n.channel,
+            n.start_tick,
+            n.duration_ticks
+        ),
+        (63, 93, Some(4), 120, 840)
+    );
+    let point = c.control_events[0];
+    assert_eq!(
+        (point.value, point.channel, point.tick),
+        (-420, Some(4), 380)
+    );
+    assert!(call_tool(&mut h, "import_midi_clip", &import).is_err());
+    h.undo().unwrap();
+    assert_eq!(h.project, before);
+}
+
+#[test]
+fn type_zero_keeps_multiple_channels_and_480_ppq_expression() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("line.mid");
+    let events = [
+        0, 0x92, 60, 98, 0, 0xb2, 1, 69, 120, 0xe2, 0, 80, 120, 0x95, 67, 90, 0x81, 112, 0x82, 60,
+        0, 120, 0x85, 67, 0, 0, 0xff, 47, 0,
+    ];
+    let mut file = b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk".to_vec();
+    file.extend((events.len() as u32).to_be_bytes());
+    file.extend(events);
+    std::fs::write(&path, &file).unwrap();
+    let mut h = bare();
+    let t = h.project.add_track("Destination").unwrap();
+    let plan = call(
+        &mut h,
+        "import_midi_clip",
+        json!({"path":path,"track":t,"start":0}),
+    )
+    .unwrap();
+    assert_eq!(plan["source"]["source_ppq"], 480);
+    std::fs::remove_file(&path).unwrap();
+    apply(&mut h, &plan);
+    let clip = &h.project.track(t).unwrap().clips[0];
+    let n = clip.notes[1];
+    assert_eq!(
+        (
+            n.pitch,
+            n.start_tick,
+            n.velocity,
+            n.channel,
+            n.duration_ticks
+        ),
+        (67, 480, 90, Some(5), 720)
+    );
+    assert_eq!(clip.notes[0].channel, Some(2));
+    assert_eq!(clip.control_events[1].tick, 240);
+    assert_eq!(clip.control_events[1].channel, Some(2));
+    assert_eq!(clip.control_events[0].kind, K::ControlChange(1));
+}

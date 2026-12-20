@@ -236,3 +236,44 @@ fn portable(source: &Path, identity: &str, include: Option<&Journal>) -> Result<
         .map_err(|e| e.to_string())?;
     Ok(path)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portable_export_only_includes_decisions_when_requested() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("Move.overdaw.json");
+        let id = daw_mcp::generate_session_token().unwrap();
+        let mut p = Project {
+            journal_id: Some(id.clone()),
+            ..Project::default()
+        };
+        let input = temp.path().join("source.wav");
+        std::fs::write(&input, b"audio bytes").unwrap();
+        let track = p.tracks[0].id;
+        p.add_audio_clip(track, "Room", input.to_string_lossy().to_string(), 0, 3840)
+            .unwrap();
+        p.save_to_file(&source).unwrap();
+        let first = journal::read(&source, &id).unwrap();
+        let approved =
+            journal::update(&source, &first, Change::Add("locked_part", "Opening"), true).unwrap();
+        let public = portable(&source, &id, None).unwrap();
+        assert!(!journal::sidecar(&public).exists());
+        assert!(
+            Project::load_from_file(&public)
+                .unwrap()
+                .journal_id
+                .is_none()
+        );
+        let private = portable(&source, &id, Some(&approved)).unwrap();
+        assert_ne!(private, public);
+        assert_eq!(journal::read(&private, &id).unwrap(), approved);
+        let mut restored = Project::load_from_file(&private).unwrap();
+        daw_save::resolve_paths(&mut restored, &private);
+        let copied = Path::new(&restored.tracks[0].audio_clips[0].file_path);
+        assert!(copied.starts_with(private.parent().unwrap()));
+        assert_eq!(std::fs::read(copied).unwrap(), b"audio bytes");
+    }
+}

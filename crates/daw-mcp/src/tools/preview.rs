@@ -35,6 +35,7 @@ pub struct MusicalIntent {
     pub goal: MusicalGoal,
 }
 
+#[derive(Default)]
 pub(super) struct Brief {
     pub description: String,
     pub intent: Vec<MusicalIntent>,

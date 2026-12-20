@@ -45,6 +45,10 @@ fn export(
     if path.try_exists().map_err(|e| e.to_string())? {
         return Err("Choose a new MIDI filename".into());
     }
+    let parent = path.parent().ok_or("Missing MIDI folder")?;
+    if !parent.is_dir() {
+        return Err("Select an existing destination directory".into());
+    }
     let mut single = p.clone();
     single.tracks.retain(|t| t.id == track);
     single.tempo_points.clear();
@@ -138,8 +142,22 @@ pub(super) fn run(
     if part.notes.len() + part.control_events.len() > 50_000 {
         return Err("Choose a smaller part (50,000 events maximum)".into());
     }
+    // In the project a lane has one value per kind, channel and tick.
+    // Keep the last point after PPQ rounding, as desktop import does.
+    let count = part.control_events.len();
+    part.control_events
+        .sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
+    part.control_events.dedup_by(|later, kept| {
+        if later.tick == kept.tick && later.kind == kept.kind && later.channel == kept.channel {
+            kept.value = later.value;
+            true
+        } else {
+            false
+        }
+    });
+    let collapsed = count - part.control_events.len();
     let label = format!(
-        "MIDI track {index} · {} notes · {} expression points",
+        "MIDI track {index} · {} notes · {} expression points · {collapsed} coincident points collapsed",
         part.notes.len(),
         part.control_events.len()
     );
@@ -151,7 +169,7 @@ pub(super) fn run(
         false,
         preview::Brief {
             description: format!("{label}. {LIMITS}"),
-            intent: vec![],
+            ..Default::default()
         },
         move |p, focus, _| {
             let id = p
@@ -168,7 +186,7 @@ pub(super) fn run(
             clip.control_events = part.control_events;
             *focus = Some((track, Some(id)));
             Ok(
-                json!({"source":info,"source_track":index,"clip_id":id,"track":track,"range_ticks":[start,end]}),
+                json!({"coincident_controls_collapsed":collapsed,"source":info,"source_track":index,"clip_id":id,"track":track,"range_ticks":[start,end]}),
             )
         },
     )
