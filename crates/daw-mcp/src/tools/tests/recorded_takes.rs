@@ -477,16 +477,49 @@ fn fixed_length_note_write_refuses_a_wholly_inaudible_note_atomically() {
 #[test]
 fn punch_returns_to_expression_inherited_from_an_earlier_clip() {
     use daw_core::{MidiControlKind, MidiControlPoint};
-    let (mut h,t,c)=fixture();
-    assert!(h.project.move_clip(t,c,3840));
-    let before=h.project.add_clip(t,"Intro",0,1920).unwrap();
-    h.project.add_control_point_with_channel(t,before,MidiControlKind::ControlChange(11),0,40,Some(2)).unwrap();
-    let id=h.project.allocate_id();
-    let clip=h.project.clip_mut(t,c).unwrap();
-    clip.takes[1].control_events.push(MidiControlPoint {id,kind:MidiControlKind::ControlChange(11),tick:90,value:89,channel:Some(2)});
-    let proposal=select(&mut h,json!({"kind":"midi","track_id":t,"clip_id":c,"take":2,"start_tick":4320,"end_tick":5280}));
-    apply(&mut h,&proposal);
-    let real:Vec<_>=h.project.track(t).unwrap().clips.iter().flat_map(|c| c.control_events.iter().filter_map(move |p| (p.kind==MidiControlKind::ControlChange(11)).then_some((c.start_tick+p.tick,p.value)))).collect();
-    assert!(real.contains(&(4320,89)), "{real:?}");
-    assert!(real.contains(&(5280,40)), "restore the intro's expression, not a reset: {real:?}");
+    let (mut h, t, c) = fixture();
+    assert!(h.project.move_clip(t, c, 3840));
+    let before = h.project.add_clip(t, "Intro", 0, 1920).unwrap();
+    h.project
+        .add_control_point_with_channel(
+            t,
+            before,
+            MidiControlKind::ControlChange(11),
+            0,
+            40,
+            Some(2),
+        )
+        .unwrap();
+    let id = h.project.allocate_id();
+    let clip = h.project.clip_mut(t, c).unwrap();
+    clip.takes[1].control_events.push(MidiControlPoint {
+        id,
+        kind: MidiControlKind::ControlChange(11),
+        tick: 90,
+        value: 89,
+        channel: Some(2),
+    });
+    let proposal = select(
+        &mut h,
+        json!({"kind":"midi","track_id":t,"clip_id":c,"take":2,"start_tick":4320,"end_tick":5280}),
+    );
+    apply(&mut h, &proposal);
+    let real: Vec<_> = h
+        .project
+        .track(t)
+        .unwrap()
+        .clips
+        .iter()
+        .flat_map(|c| {
+            c.control_events.iter().filter_map(move |p| {
+                (p.kind == MidiControlKind::ControlChange(11))
+                    .then_some((c.start_tick + p.tick, p.value))
+            })
+        })
+        .collect();
+    assert!(real.contains(&(4320, 89)), "{real:?}");
+    assert!(
+        real.contains(&(5280, 40)),
+        "restore the intro's expression, not a reset: {real:?}"
+    );
 }

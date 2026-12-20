@@ -650,6 +650,18 @@ mod tests {
             Some(([0xE1, 0, 0x40], 3))
         );
         assert_eq!(
+            lv2_midi_bytes(
+                &event(
+                    crate::plugin_isolation::EVENT_PROGRAM_CHANGE,
+                    42,
+                    0,
+                    Some(3)
+                ),
+                0
+            ),
+            Some(([0xc3, 42, 0], 2))
+        );
+        assert_eq!(
             lv2_midi_bytes(&event(EVENT_CHANNEL_PRESSURE, 0, 90, None), 0),
             Some(([0xD0, 90, 0], 2))
         );

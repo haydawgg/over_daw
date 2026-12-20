@@ -29,7 +29,9 @@ fn pitch_hz(same_tick: bool) -> f32 {
     let mut audio = vec![0f32; 32000 * 2];
     e.render_interleaved_f32(&mut audio, 2);
     let left: Vec<f32> = audio
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .skip(6000)
         .take(24000)
         .map(|p| p[0])

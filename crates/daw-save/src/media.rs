@@ -84,9 +84,18 @@ pub fn collect_media_files(
             // link that currently resolves to the right bytes or replace it.
             if !used_names.contains(&candidate.to_lowercase()) {
                 match std::fs::symlink_metadata(&destination) {
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => break (destination, false),
-                    Ok(entry) if entry.is_file()
-                        && daw_core::file_io::paths_refer_to_same_file(&destination, source)? => break (destination, true),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        break (destination, false);
+                    }
+                    Ok(entry)
+                        if entry.is_file()
+                            && daw_core::file_io::paths_refer_to_same_file(
+                                &destination,
+                                source,
+                            )? =>
+                    {
+                        break (destination, true);
+                    }
                     Ok(_) => {}
                     Err(err) => return Err(err),
                 }

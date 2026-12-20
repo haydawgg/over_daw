@@ -55,17 +55,46 @@ fn same_tick_parameter_protocol_retains_order_through_reopen_and_midi_export() {
     let mut p = Project::default();
     p.tracks.clear();
     let t = p.add_track("Controller performance").unwrap();
-    let c = p.add_clip(t,"Parameters",0,960).unwrap();
-    let ordered=[(101,0),(100,0),(6,12),(38,50),(99,1),(98,2),(6,9),(101,127),(100,127)];
-    let points=ordered.map(|(cc,value)| MidiControlPoint { id:p.allocate_id(), tick: 100, channel:Some(2), kind:MidiControlKind::ControlChange(cc), value});
-    p.clip_mut(t,c).unwrap().control_events.extend(points);
-    let p=Project::from_json(&p.to_json_pretty().unwrap()).unwrap();
-    let bytes=export_project_to_midi_bytes(&p).unwrap();
-    let smf=Smf::parse(&bytes).unwrap();
-    let mut at=0;
-    let cc:Vec<_>=smf.tracks[1].iter().filter_map(|e|{
-        at+=e.delta.as_int();
-        if let TrackEventKind::Midi{channel,message:MidiMessage::Controller{controller,value}}=e.kind && at==100 && channel.as_int()==2 {Some((controller.as_int(),i16::from(value.as_int())))}else{None}
-    }).collect();
-    assert_eq!(cc,ordered);
+    let c = p.add_clip(t, "Parameters", 0, 960).unwrap();
+    let ordered = [
+        (101, 0),
+        (100, 0),
+        (6, 12),
+        (38, 50),
+        (99, 1),
+        (98, 2),
+        (6, 9),
+        (101, 127),
+        (100, 127),
+    ];
+    let points = ordered.map(|(cc, value)| MidiControlPoint {
+        id: p.allocate_id(),
+        tick: 100,
+        channel: Some(2),
+        kind: MidiControlKind::ControlChange(cc),
+        value,
+    });
+    p.clip_mut(t, c).unwrap().control_events.extend(points);
+    let p = Project::from_json(&p.to_json_pretty().unwrap()).unwrap();
+    let bytes = export_project_to_midi_bytes(&p).unwrap();
+    let smf = Smf::parse(&bytes).unwrap();
+    let mut at = 0;
+    let cc: Vec<_> = smf.tracks[1]
+        .iter()
+        .filter_map(|e| {
+            at += e.delta.as_int();
+            if let TrackEventKind::Midi {
+                channel,
+                message: MidiMessage::Controller { controller, value },
+            } = e.kind
+                && at == 100
+                && channel.as_int() == 2
+            {
+                Some((controller.as_int(), i16::from(value.as_int())))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(cc, ordered);
 }
