@@ -510,7 +510,7 @@ impl Project {
             channel,
         });
         clip.control_events
-            .sort_by_key(|p| (p.tick, p.kind.order_key(), p.channel));
+            .sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
         Some(id)
     }
 
@@ -550,7 +550,7 @@ impl Project {
         clip.control_events[index].tick = tick;
         clip.control_events[index].value = value;
         clip.control_events
-            .sort_by_key(|p| (p.tick, p.kind.order_key(), p.channel));
+            .sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
         true
     }
 
@@ -718,7 +718,7 @@ impl Project {
             }
         }
         notes.sort_by_key(|note| (note.start_tick, note.pitch));
-        control_events.sort_by_key(|p| (p.tick, p.kind.order_key()));
+        control_events.sort_by_key(|p| (p.tick, p.kind.dispatch_order()));
         let keep = picked[0].id;
         track
             .clips

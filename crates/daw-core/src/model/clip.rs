@@ -54,6 +54,20 @@ impl MidiControlKind {
         }
     }
 
+    /// Stable same-tick MIDI dispatch order. RPN/NRPN selection and Data
+    /// Entry are a protocol: preserve the original order *within* that
+    /// family, including multiple selections or deselection at one tick.
+    /// Bank select and program still precede a note's per-key pressure.
+    #[must_use]
+    pub fn dispatch_order(self) -> u16 {
+        match self {
+            Self::ControlChange(6 | 38 | 96..=101) => 6,
+            Self::ProgramChange => 122,
+            Self::PolyPressure(pitch) => 123 + u16::from(pitch.min(127)),
+            _ => self.order_key(),
+        }
+    }
+
     /// Clamps `value` into this kind's valid range (CC, program and pressure
     /// `0..=127`, bend `-8192..=8191`).
     #[must_use]
@@ -1209,7 +1223,7 @@ impl MidiTrim {
                 visible.push(point);
             }
         }
-        visible.sort_by_key(|p| (p.tick, p.kind.order_key(), p.channel));
+        visible.sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
     }
 }
 

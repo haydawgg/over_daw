@@ -286,7 +286,7 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
             note_pairs.sort_by_key(|(_, n)| (n.start_tick, n.pitch));
             let mut control_pairs: Vec<(u8, MidiControlPoint)> =
                 control_channels.into_iter().zip(control_events).collect();
-            control_pairs.sort_by_key(|(_, p)| (p.tick, p.kind.order_key()));
+            control_pairs.sort_by_key(|(_, p)| (p.tick, p.kind.dispatch_order()));
             let base_name = track_name.unwrap_or_else(|| format!("MIDI Track {}", track_idx + 1));
             for ch in 0_u8..16 {
                 if !channel_has_events[usize::from(ch)] {
@@ -320,7 +320,7 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
             }
         } else if !notes.is_empty() || !control_events.is_empty() {
             notes.sort_by_key(|n| (n.start_tick, n.pitch));
-            control_events.sort_by_key(|p| (p.tick, p.kind.order_key()));
+            control_events.sort_by_key(|p| (p.tick, p.kind.dispatch_order()));
             let max_note_end = notes.iter().map(|n| n.end_tick()).max().unwrap_or(0);
             let max_control_end = control_events
                 .iter()
@@ -453,7 +453,8 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
             },
         }
         // (tick, order, event): controllers first at a tick (sustain down /
-        // bend before the note it shapes), then NoteOff, then NoteOn.
+        // bend before the note it shapes), then NoteOff, NoteOn, and per-key
+        // pressure after the voice it addresses exists (as in live playback).
         let mut events: Vec<(u64, u8, ExportEvent)> = Vec::new();
 
         let mut track_end_tick = 0_u64;
@@ -466,7 +467,11 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
                 if point.kind.is_persistable() {
                     events.push((
                         clip.start_tick.saturating_add(local),
-                        0,
+                        if matches!(point.kind, MidiControlKind::PolyPressure(_)) {
+                            3
+                        } else {
+                            0
+                        },
                         ExportEvent::Control {
                             kind: point.kind,
                             value: point.kind.clamp_value(point.value),
