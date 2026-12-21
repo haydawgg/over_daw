@@ -122,6 +122,11 @@ impl BatchPreview {
     pub fn listen_tick(&self) -> Option<u64> {
         self.listen_tick
     }
+    /// An explicit protected comparison stays required for this proposal even if
+    /// it was the only staged direction or that comparison is later cancelled.
+    pub fn require_comparison(&mut self) {
+        self.grouped = true;
+    }
     /// Remains true even after the other directions are discarded.
     pub fn grouped(&self) -> bool {
         self.grouped

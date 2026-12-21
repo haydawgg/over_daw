@@ -212,3 +212,363 @@ fn first_plain_return_does_not_hide_a_later_octave_lift_of_the_same_cell() {
     assert_eq!(later[0]["target_tick"], 11520);
     assert_eq!(later[0]["transpose_semitones"], 12);
 }
+
+#[test]
+fn returning_chromatic_hook_is_evidence_not_an_error() {
+    let (mut h, t, a, b) = setup();
+    let c = h.project.add_clip(t, "Hook", 0, 7680).unwrap();
+    for at in [0, 3840] {
+        for i in 0..4 {
+            h.project
+                .add_note(t, c, 60 + i, 88, at + u64::from(i) * 480, 240)
+                .unwrap();
+        }
+    }
+    let x = call_tool(
+        &mut h,
+        "list_sections",
+        &json!({"marker_id":b,"compare_to":a,"intent":"repeat"}),
+    )
+    .unwrap();
+    assert_eq!(x["tracks"][0]["contrast"], "same_attacks_and_pitches");
+    assert_eq!(x["tracks"][0]["target"]["last_gate_end"]["tick"], 5520);
+    assert!(
+        x["listening_cues"][0]["listen_for"]
+            .as_str()
+            .unwrap()
+            .contains("Keep the motif")
+    );
+}
+
+#[test]
+fn sketches_use_local_ticks_and_stage_without_mutation() {
+    let (mut h, t, _, _) = setup();
+    let before = h.project.clone();
+    let tones = call_tool(
+        &mut h,
+        "get_scale_tones",
+        &json!({"key":"Eb","mode":"dorian","low":60,"high":"C5"}),
+    )
+    .unwrap();
+    assert_eq!(tones["chord_tones"], json!(["Eb", "Gb", "Bb", "Db"]));
+    for role in ["hook", "bass", "counter_melody"] {
+        let args = json!({"track":t,"role":role,"key":"F#","mode":"minor","density":3,"bars":2,"start":"2.1.1","seed":88,"low":43,"high":65,"pocket":"swing","chromatic":true});
+        let result = call_tool(&mut h, "suggest_phrase_contour", &args).unwrap();
+        assert_eq!(
+            result,
+            call_tool(&mut h, "suggest_phrase_contour", &args).unwrap()
+        );
+        let candidates = result["candidates"].as_array().unwrap();
+        assert_ne!(candidates[0]["notes"], candidates[1]["notes"]);
+        for idea in candidates {
+            let notes = idea["notes"].as_array().unwrap();
+            assert_eq!(notes.len(), 6);
+            for n in notes {
+                assert!((43..=65).contains(&n["pitch"].as_u64().unwrap()));
+                assert!(
+                    n["start"]["ticks"].as_u64().unwrap()
+                        + n["duration"]["ticks"].as_u64().unwrap()
+                        <= 7680
+                );
+            }
+            let staged = call_tool(&mut h, "batch", &idea["batch"]).unwrap();
+            assert_eq!(
+                staged["listen_tick"],
+                3840 + notes[0]["start"]["ticks"].as_u64().unwrap()
+            );
+        }
+    }
+    assert_eq!(h.project, before);
+}
+
+#[test]
+fn ending_variants_preserve_the_call_and_review_uses_bounce_bounds() {
+    let (mut h, t, _, _) = setup();
+    let c = h.project.add_clip(t, "Call", 0, 7680).unwrap();
+    for start in [0, 3840] {
+        for i in 0..4 {
+            h.project
+                .add_note(t, c, 65 + i, 90, start + u64::from(i) * 480, 300)
+                .unwrap();
+        }
+    }
+    let before = h.project.clone();
+    let x = call_tool(
+        &mut h,
+        "suggest_phrase_contour",
+        &json!({"track":t,"clip_id":c,"start":"2.1.1","key":"F","mode":"minor"}),
+    )
+    .unwrap();
+    assert_eq!(h.project, before);
+    let plan = call_tool(&mut h, "batch", &x["candidates"][0]["batch"]).unwrap();
+    call_tool(
+        &mut h,
+        "apply_preview",
+        &json!({"preview_id":plan["preview_id"]}),
+    )
+    .unwrap();
+    assert_eq!(
+        h.project.clip(t, c).unwrap().notes[..7],
+        before.clip(t, c).unwrap().notes[..7]
+    );
+    assert_eq!(h.project.clip(t, c).unwrap().notes[7].duration_ticks, 150);
+    let cues = |start| {
+        score_cues(&h.project, start, h.project.sections_end_tick())
+            .0
+            .iter()
+            .any(|c| c["code"] == "section_return")
+    };
+    assert!(cues(0));
+    assert!(!cues(1));
+}
+
+#[test]
+fn endings_only_offer_an_audible_pitched_single_line_within_the_actual_register() {
+    let (mut h, t, _, _) = setup();
+    let c = h.project.add_clip(t, "Bass", 0, 7680).unwrap();
+    h.project.add_note(t, c, 36, 85, 3840, 400).unwrap();
+    let last = h.project.add_note(t, c, 38, 85, 4320, 400).unwrap();
+    let ask = |h: &mut TestHost| {
+        call_tool(
+            h,
+            "suggest_phrase_contour",
+            &json!({"track":t,"clip_id":c,"start":"2.1.1","key":"C"}),
+        )
+    };
+    let v = ask(&mut h).unwrap();
+    let pitches = v["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["batch"]["actions"][0]["args"]["pitch"].as_u64())
+        .collect::<Vec<_>>();
+    assert!(pitches.iter().any(|&p| p < 38) && pitches.iter().any(|&p| p > 38));
+    assert!(pitches.iter().all(|&p| p.abs_diff(38) <= 12));
+    h.project.add_note(t, c, 24, 85, 3000, 2000).unwrap(); // accompaniment already sounding on entry
+    assert!(ask(&mut h).is_err());
+    h.project
+        .clip_mut(t, c)
+        .unwrap()
+        .notes
+        .retain(|n| n.pitch != 24);
+    for n in &mut h.project.clip_mut(t, c).unwrap().notes {
+        n.channel = Some(9)
+    }
+    assert!(ask(&mut h).is_err());
+    for n in &mut h.project.clip_mut(t, c).unwrap().notes {
+        n.channel = (n.id == last).then_some(0)
+    }
+    assert!(ask(&mut h).is_ok()); // explicit zero and the track's default zero are one voice
+    h.project.track_mut(t).unwrap().muted = true;
+    assert!(ask(&mut h).is_err());
+}
+
+#[test]
+fn sketch_destinations_must_be_free_and_editable() {
+    let (mut h, t, _, _) = setup();
+    h.project
+        .add_audio_clip(t, "Bed", "not-opened.wav", 3840, 100)
+        .unwrap();
+    let ask = |h: &mut TestHost, start| {
+        call_tool(
+            h,
+            "suggest_phrase_contour",
+            &json!({"track":t,"key":"C","start":{"ticks":start}}),
+        )
+    };
+    assert!(ask(&mut h, 0).is_ok());
+    assert!(ask(&mut h, 3840).is_err());
+    h.project.track_mut(t).unwrap().midi_output_channel = 9;
+    assert!(ask(&mut h, 0).is_err());
+}
+
+#[test]
+fn incomplete_section_scans_never_claim_absence_or_a_known_ending() {
+    let (mut h, t, a, b) = setup();
+    let clip = h
+        .project
+        .add_clip(t, "Sparse long clip", 0, 3840 * 70)
+        .unwrap();
+    h.project.add_note(t, clip, 60, 80, 3840 * 50, 400).unwrap();
+    let read = |h: &mut TestHost| {
+        call_tool(h, "list_sections", &json!({"marker_id":b,"compare_to":a})).unwrap()
+    };
+    let v = read(&mut h);
+    assert!(v["tracks"][0]["present"].is_null());
+    h.project.add_note(t, clip, 60, 80, 3840 * 3, 400).unwrap();
+    let v = read(&mut h);
+    let row = &v["tracks"][0];
+    assert_eq!(row["present"], true);
+    assert!(
+        row["target"]["last_attack"].is_null() && row["target"]["trailing_rest_ticks"].is_null()
+    );
+}
+
+#[test]
+fn partial_bar_section_cue_does_not_offer_an_audition_beyond_its_bounds() {
+    let (mut h, t, a, b) = setup();
+    h.project.add_section(4320, "Next");
+    let c = h.project.add_clip(t, "Answer", 3840, 400).unwrap();
+    h.project.add_note(t, c, 60, 80, 0, 240).unwrap();
+    let v = call_tool(
+        &mut h,
+        "list_sections",
+        &json!({"marker_id":b,"compare_to":a,"track":t}),
+    )
+    .unwrap();
+    let cue = &v["listening_cues"][0];
+    assert_eq!(cue["range_ticks"], json!([3840, 4320]));
+    assert!(cue["audition"].is_null());
+}
+
+#[test]
+fn track_key_estimates_do_not_leak_across_parts_or_silently_replace_missing_evidence() {
+    let (mut h, low, _, _) = setup();
+    let high = h.project.add_track("Counterline").unwrap();
+    let a = h
+        .project
+        .add_clip(low, "C major harmonic bed", 0, 3840)
+        .unwrap();
+    let b = h
+        .project
+        .add_clip(high, "F# minor phrase", 0, 3840)
+        .unwrap();
+    for pitch in [60, 64, 67] {
+        h.project.add_note(low, a, pitch, 100, 0, 3840).unwrap();
+    }
+    for (i, pitch) in [66, 69, 73].into_iter().enumerate() {
+        h.project
+            .add_note(high, b, pitch, 90, i as u64 * 480, 180)
+            .unwrap();
+    }
+    let whole = call_tool(&mut h, "get_scale_tones", &json!({})).unwrap();
+    let own = call_tool(&mut h, "get_scale_tones", &json!({"track":high})).unwrap();
+    assert_eq!(whole["key"], "C");
+    assert_eq!(own["key"], "F#");
+    assert_eq!(own["estimate_scope"], "track");
+    let end = call_tool(
+        &mut h,
+        "suggest_phrase_contour",
+        &json!({"track":high,"clip_id":b}),
+    )
+    .unwrap();
+    assert_eq!(end["key"], own["key"]);
+    let dest = h.project.add_track("Empty").unwrap();
+    assert_eq!(
+        call_tool(&mut h, "suggest_phrase_contour", &json!({"track":dest})).unwrap()["estimate_scope"],
+        "project_fallback"
+    );
+    h.project.clip_mut(high, b).unwrap().notes.truncate(1);
+    assert!(
+        call_tool(
+            &mut h,
+            "suggest_phrase_contour",
+            &json!({"track":high,"clip_id":b})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn bounce_questions_follow_possible_master_routes_not_silent_tracks_and_buses() {
+    let (mut h, t, a, b) = setup();
+    let c = h.project.add_clip(t, "Answer", 3840, 240).unwrap();
+    h.project.add_note(t, c, 65, 80, 0, 240).unwrap();
+    let g = h.project.add_group_track("Silent group").unwrap();
+    h.project.track_mut(g).unwrap().muted = true;
+    h.project.track_mut(t).unwrap().output_bus = Some(g);
+    let asks = |h: &mut TestHost| {
+        let r = call_tool(
+            h,
+            "list_sections",
+            &json!({"marker_id":b,"compare_to":a,"track":t}),
+        )
+        .unwrap();
+        assert_eq!(r["tracks"][0]["present"], true);
+        !r["listening_cues"].as_array().unwrap().is_empty()
+    };
+    assert!(!asks(&mut h));
+    h.project.track_mut(t).unwrap().output_bus = None;
+    h.project.track_mut(t).unwrap().volume = 0.;
+    assert!(!asks(&mut h));
+    let ret = h.project.add_return_track("Verb").unwrap();
+    h.project.track_mut(t).unwrap().set_send(ret, 0.75);
+    assert!(!asks(&mut h));
+    assert!(h.project.set_send_pre_fader(t, ret, true));
+    assert!(asks(&mut h));
+    h.project.track_mut(ret).unwrap().muted = true;
+    assert!(!asks(&mut h));
+    h.project.track_mut(t).unwrap().volume = 0.8;
+    h.project.set_hardware_output(t, Some(1));
+    assert!(!asks(&mut h));
+}
+
+#[test]
+fn melodic_release_does_not_claim_silence_over_audio_and_gate_crossing_stays_visible() {
+    let (mut h, t, a, b) = setup();
+    let c = h.project.add_clip(t, "Voices", 0, 7680).unwrap();
+    h.project.add_note(t, c, 60, 90, 3600, 600).unwrap();
+    h.project.add_note(t, c, 64, 90, 4300, 300).unwrap();
+    h.project
+        .add_audio_clip(t, "Texture", "not-opened.wav", 4480, 1500)
+        .unwrap();
+    let r = call_tool(
+        &mut h,
+        "list_sections",
+        &json!({"marker_id":b,"compare_to":a,"track":t}),
+    )
+    .unwrap();
+    let row = &r["tracks"][0];
+    assert_eq!(row["reference"]["last_gate_end"]["tick"], 4200);
+    assert_eq!(row["reference"]["gate_crosses_end"], true);
+    assert_eq!(row["target"]["midi_trailing_rest_ticks"], 3080);
+    assert!(row["target"]["trailing_rest_ticks"].is_null());
+}
+
+#[test]
+fn optional_key_inference_is_bounded_even_for_sparse_short_loops() {
+    let (mut h, t, _, _) = setup();
+    let c = h.project.add_clip(t, "Sparse source", 0, 3840 * 8).unwrap();
+    for pitch in [60, 62, 64, 65] {
+        h.project.add_note(t, c, pitch, 80, 10, 1).unwrap();
+    }
+    let c = h.project.clip_mut(t, c).unwrap();
+    c.looped = true;
+    c.loop_length_ticks = Some(1);
+    assert!(
+        call_tool(&mut h, "get_scale_tones", &json!({"bars":8}))
+            .unwrap_err()
+            .contains("work-limited")
+    );
+    assert!(call_tool(&mut h, "get_scale_tones", &json!({"key":"C","bars":8})).is_ok());
+}
+
+#[test]
+fn new_sketches_follow_local_meter_and_do_not_cross_a_short_bar() {
+    let (mut h, t, _, _) = setup();
+    h.project.signature_points.push(daw_core::SignaturePoint {
+        tick: 3840,
+        signature: TimeSignature {
+            numerator: 3,
+            denominator: 4,
+        },
+    });
+    let ideas=call_tool(&mut h,"suggest_phrase_contour",&json!({"track":t,"key":"D","bars":2,"role":"counter_melody","pocket":"swing","density":4,"seed":40})).unwrap();
+    for c in ideas["candidates"].as_array().unwrap() {
+        let n = c["notes"].as_array().unwrap();
+        assert_eq!(n.len(), 8);
+        for (i, n) in n.iter().enumerate() {
+            let at = n["start"]["ticks"].as_u64().unwrap();
+            let end = at + n["duration"]["ticks"].as_u64().unwrap();
+            if i < 4 {
+                assert!(end <= 3840);
+            } else {
+                assert!(at >= 3840 && end <= 6720);
+            }
+        }
+        assert_eq!(
+            c["batch"]["actions"][0]["args"]["clip_length"]["ticks"],
+            6720
+        );
+    }
+}

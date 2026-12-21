@@ -849,11 +849,26 @@ fn extend_tools(tools: &mut Vec<Value>) {
         &[],
         json!({"track":target,"start":position,"bars":bars,"since":string,"offset":id,"note_offset":id,"limit":id}),
     );
+    let tones = json!({"track":target,"key":string,"mode":{"enum":["major","minor","harmonic_minor","dorian","phrygian","lydian","mixolydian","locrian","ionian","aeolian"]},"low":{},"high":{},"chord_degree":{"type":"integer","minimum":1,"maximum":7},"start":position,"bars":{"type":"integer","minimum":1,"maximum":8}});
+    add(
+        "get_scale_tones",
+        "Read degrees, seventh chord and MIDI pitches between inclusive low/high (note names or MIDI). Supply a tonic like Eb or estimate from the selected track and bars.",
+        &[],
+        tones.clone(),
+    );
+    let mut sketch = tones;
+    sketch.as_object_mut().unwrap().extend(json!({"clip_id":id,"role":{"enum":["hook","bass","counter_melody"]},"density":{"type":"integer","minimum":1,"maximum":16},"pocket":{"enum":["straight","push","behind","swing"]},"track":target,"seed":id,"chromatic":{"type":"boolean"},"repeat":{"type":"boolean"}}).as_object().unwrap().clone());
+    add(
+        "suggest_phrase_contour",
+        "Read three sketches at a bar boundary. Density is attacks per bar. Supply a free pitched destination for dry-run batches. With clip_id, offer only ending changes in the existing line, preserving its rhythm and density. No project edits.",
+        &[],
+        sketch,
+    );
     add(
         "list_sections",
         "List section marker IDs and timeline bounds. Give marker_id to inspect the musical entry, MIDI attacks and audio placements per track. Optionally compare_to an earlier idea by marker ID to locate a returning four-note phrase even if transposed or rhythmically stretched. Musical evidence, not a quality score or an audio analysis. Use track to focus or offset to page.",
         &[],
-        json!({"marker_id":id,"compare_to":id,"track":target,"offset":id}),
+        json!({"marker_id":id,"compare_to":id,"track":target,"offset":id,"intent":{"enum":["open","repeat","develop"],"description":"Choose the purpose of the comparison for your style."}}),
     );
     add(
         "analyze_harmony",
@@ -1049,7 +1064,9 @@ fn extend_tools(tools: &mut Vec<Value>) {
         matches!(
             t["name"].as_str(),
             Some(
-                "list_clip_takes"
+                "get_scale_tones"
+                    | "suggest_phrase_contour"
+                    | "list_clip_takes"
                     | "get_recording_status"
                     | "choose_clip_take"
                     | "list_midi_expression"

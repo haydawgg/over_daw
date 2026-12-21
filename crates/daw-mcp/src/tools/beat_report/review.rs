@@ -39,6 +39,7 @@ pub(crate) fn score_cues(p: &Project, start: u64, end: u64) -> (Vec<Value>, bool
         .flat_map(|t| collect(t, &g, &mut budget))
         .collect();
     let mut out = vec![];
+    let (section_cues, section_limit) = crate::tools::arrangement::review(p, start, end);
     let mut kicks: Vec<_> = parts
         .iter()
         .filter(|t| t.role == Role::Drums)
@@ -183,9 +184,11 @@ pub(crate) fn score_cues(p: &Project, start: u64, end: u64) -> (Vec<Value>, bool
             out.push(v)
         }
     }
+    out.extend(section_cues);
     (
         out,
-        lim != last
+        section_limit
+            || lim != last
             || budget.truncated
             || p.tracks.len() > 128
             || all.len() > 16
