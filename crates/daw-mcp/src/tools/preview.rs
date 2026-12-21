@@ -37,6 +37,7 @@ pub struct MusicalIntent {
     pub goal: MusicalGoal,
 }
 
+#[derive(Default)]
 pub(super) struct Brief {
     pub policy: Policy,
     pub description: String,
@@ -364,6 +365,8 @@ pub fn accept_reviewed_preview(
 
 #[derive(Default)]
 pub struct SessionMemory {
+    pub(super) midi_export: Option<super::interchange::Export>,
+    pub(crate) journal_scope: Option<crate::journal::Scope>,
     pub(super) sample_paths: std::collections::VecDeque<String>,
     pub(super) context: std::collections::VecDeque<(String, Project)>,
     next_order: u64,

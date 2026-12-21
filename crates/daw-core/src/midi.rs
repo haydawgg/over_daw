@@ -92,6 +92,31 @@ impl From<midly::Error> for MidiFileError {
 
 /// Parses raw `.mid` bytes (SMF Format 0 or 1, Metrical PPQ) and rescales ticks to `PPQ = 960`.
 pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
+    decode(bytes, true).map(|(m, _, _, _)| m)
+}
+
+/// The same SMF decoder, preserving physical track indices and all channels
+/// for single-clip interchange. Returns format, source PPQ and indexed parts.
+pub fn clip_sources(bytes: &[u8]) -> Result<ClipSources, MidiFileError> {
+    let (m, format, ppq, indices) = decode(bytes, false)?;
+    Ok(ClipSources {
+        format,
+        ppq,
+        parts: indices.into_iter().zip(m.tracks).collect(),
+    })
+}
+
+pub struct ClipSources {
+    pub format: u8,
+    pub ppq: u64,
+    pub parts: Vec<(usize, ImportedMidiTrack)>,
+}
+
+fn decode(
+    bytes: &[u8],
+    desktop_split: bool,
+) -> Result<(ImportedMidi, u8, u64, Vec<usize>), MidiFileError> {
+    let mut indices = Vec::new();
     if bytes.len() as u64 > MAX_MIDI_BYTES {
         return Err(MidiFileError::ImportLimit("file larger than 32 MiB"));
     }
@@ -110,6 +135,9 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
         return Err(MidiFileError::UnsupportedSequential);
     }
     let source_ppq = match header.timing {
+        Timing::Metrical(tpqn) if !desktop_split && tpqn.as_int() == 0 => {
+            return Err(MidiFileError::ImportLimit("zero source PPQ"));
+        }
         Timing::Metrical(tpqn) => u64::from(tpqn.as_int()).max(1),
         Timing::Timecode(_, _) => return Err(MidiFileError::UnsupportedTimecodeTiming),
     };
@@ -288,7 +316,7 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
                 .iter()
                 .any(|event| event.kind == MidiControlKind::ProgramChange))
             && channel_has_events.iter().filter(|&&b| b).count() > 1;
-        if split_channels {
+        if desktop_split && split_channels {
             let mut note_pairs: Vec<(u8, MidiNote)> =
                 note_channels.into_iter().zip(notes).collect();
             note_pairs.sort_by_key(|(_, n)| (n.start_tick, n.pitch));
@@ -327,6 +355,7 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
                 });
             }
         } else if !notes.is_empty() || !control_events.is_empty() {
+            indices.push(track_idx);
             notes.sort_by_key(|n| (n.start_tick, n.pitch));
             control_events.sort_by_key(|p| (p.tick, p.kind.dispatch_order()));
             let max_note_end = notes.iter().map(|n| n.end_tick()).max().unwrap_or(0);
@@ -356,13 +385,52 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
     if !signature_points.is_empty() {
         time_signature.get_or_insert(TimeSignature::default());
     }
-    Ok(ImportedMidi {
-        signature_points,
-        bpm,
-        tempo_points,
-        time_signature,
-        tracks,
-    })
+    Ok((
+        ImportedMidi {
+            signature_points,
+            bpm,
+            tempo_points,
+            time_signature,
+            tracks,
+        },
+        u8::from(header.format == Format::Parallel),
+        source_ppq,
+        indices,
+    ))
+}
+
+/// The single-port SMF channel this track's untagged events use when the whole
+/// song is exported. Resolve it before removing the rest of the arrangement.
+pub fn export_channel(project: &Project, track_id: u64) -> Option<u8> {
+    project
+        .tracks
+        .iter()
+        .zip(channels::plan(project))
+        .find_map(|(track, channel)| (track.id == track_id).then_some(channel.as_int()))
+}
+
+/// Coincident state values in a lane keep the final value, but RPN/NRPN
+/// selects, Data Entry and Data Increment/Decrement are ordered MIDI commands.
+/// Two adjacent Data Increments change the receiver twice.
+pub fn prepare_imported_controls(points: &mut Vec<MidiControlPoint>) -> usize {
+    let before = points.len();
+    points.sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
+    points.dedup_by(|later, kept| {
+        if later.tick == kept.tick
+            && later.kind == kept.kind
+            && later.channel == kept.channel
+            && !matches!(
+                later.kind,
+                MidiControlKind::ControlChange(6 | 38 | 96..=101)
+            )
+        {
+            kept.value = later.value;
+            true
+        } else {
+            false
+        }
+    });
+    before - points.len()
 }
 
 /// Reads and parses a `.mid` file from disk.

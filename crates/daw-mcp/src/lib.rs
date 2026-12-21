@@ -9,6 +9,7 @@
 //! - Loopback Streamable HTTP server + `--mcp-stdio` bridge (`transport`)
 
 pub mod analysis;
+pub mod journal;
 pub mod music;
 pub mod plugins;
 pub mod protocol;

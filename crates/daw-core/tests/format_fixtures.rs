@@ -38,3 +38,23 @@ fn format_5_fixture_survives_a_save_and_reopen() {
     assert_eq!(reopened, first);
     assert_eq!(reopened.to_json_pretty().expect("project saves"), saved);
 }
+
+#[test]
+fn only_journal_enabled_projects_need_format_seven() {
+    let mut p = Project::from_json(V5_GLASS_TRANSIT).unwrap();
+    assert_eq!(raw_format_version(&p.to_json_pretty().unwrap()), 5);
+    p.journal_id = Some("0123456789abcdef0123456789abcdef".into());
+    let seven = p.to_json_pretty().unwrap();
+    assert_eq!(
+        raw_format_version(&seven),
+        7,
+        "old readers would drop the journal identity on save"
+    );
+    assert_eq!(Project::from_json(&seven).unwrap().journal_id, p.journal_id);
+    p.add_vca_track("VCA").unwrap();
+    assert_eq!(raw_format_version(&p.to_json_pretty().unwrap()), 7);
+    // Omitting the private journal in a portable copy restores the song's
+    // actual minimum format instead of locking all old readers out.
+    p.journal_id = None;
+    assert_eq!(raw_format_version(&p.to_json_pretty().unwrap()), 6);
+}

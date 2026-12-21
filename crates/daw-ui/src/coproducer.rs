@@ -34,12 +34,14 @@ use serde_json::{Map, Value, json};
 
 use crate::{BottomTab, DawApp, SelectedClip, edit, theme};
 
+mod journal;
 mod preview;
 mod reference;
 
 const MAX_ACTIVITY_LOG: usize = 25;
 
 pub(crate) struct CoProducerState {
+    journal: journal::View,
     pub(crate) enabled: bool,
     pub(crate) follow_ai: bool,
     pub(crate) read_only: bool,
@@ -72,6 +74,7 @@ pub(crate) struct CoProducerState {
 impl CoProducerState {
     pub(crate) fn from_settings(settings: &crate::app_settings::AppSettings) -> Self {
         Self {
+            journal: Default::default(),
             enabled: settings.coproducer_enabled,
             follow_ai: settings.coproducer_follow_ai,
             read_only: settings.coproducer_read_only,
@@ -353,9 +356,14 @@ impl DawApp {
 
     fn execute_coproducer(&mut self, env: LiveRpcEnvelope, ui_time: f64) {
         let mut adapter = DawAppMcpAdapter { app: self, ui_time };
-        let reviewing = env.request.params["name"] == "batch"
-            && env.request.params["arguments"]["dry_run"] == true;
+        let is_journal = env.request.params["name"] == "session_journal";
+        let reviewing = env.request.params["name"] == "import_midi_clip"
+            || env.request.params["name"] == "batch"
+                && env.request.params["arguments"]["dry_run"] == true;
         let resp = handle_request(&mut adapter, env.request);
+        if is_journal {
+            self.coproducer.journal.loaded = None;
+        }
         if reviewing
             && resp
                 .as_ref()
@@ -431,6 +439,7 @@ impl DawApp {
                         .on_hover_text("Select the tracks and clips edited by Co-Producer.");
                 });
 
+                ui.collapsing("Creative journal",|ui|self.draw_journal(ui));
                 self.draw_production_status(ui);
                 self.draw_batch_preview(ui);
                 if self.coproducer.memory.history().any(|r|r.2=="applied"){
