@@ -97,7 +97,23 @@ impl AudioClipEditor {
         let meter = project.signature_map();
         let tempo = project.tempo_map();
 
-        // --- Toolbar row: heading, position, gain (dB), follow-tempo, delete.
+        // --- One toolbar row for what every take needs: gain, pitch and fades.
+        // Everything else is in the Audio menu, so the waveform keeps the space.
+        let fade_ms = |ticks: u64, from_start: bool| -> String {
+            let (a, b) = if from_start {
+                (
+                    snapshot.start_tick,
+                    snapshot.start_tick.saturating_add(ticks),
+                )
+            } else {
+                (
+                    snapshot.end_tick().saturating_sub(ticks),
+                    snapshot.end_tick(),
+                )
+            };
+            let secs = tempo.tick_to_seconds(b) - tempo.tick_to_seconds(a);
+            format!("{:.0} ms", (secs * 1000.0).max(0.0))
+        };
         let mut gain_db = if snapshot.gain > 0.0 {
             20.0 * snapshot.gain.log10()
         } else {
@@ -155,49 +171,6 @@ impl AudioClipEditor {
             );
 
             ui.separator();
-            let mut follow = snapshot.follow_tempo;
-            if ui
-                .add(theme::Switch::new(&mut follow).text("Follow Tempo"))
-                .on_hover_text("Stretch the clip's audio when the tempo changes")
-                .changed()
-                && let Some(clip) = project.audio_clip_mut(track_id, clip_id)
-            {
-                clip.set_follow_tempo(follow, &tempo);
-                out.audio_clips_dirty = true;
-                out.discrete_edited = true;
-            }
-
-            ui.separator();
-            ui.label("Stretch");
-            let mut chosen_mode = None;
-            theme::Dropdown::new(
-                "audio_clip_stretch_mode",
-                snapshot.stretch_mode.label(),
-            )
-            .small()
-            .width(92.0)
-            .tooltip("Spectral: independent pitch/time · Repitch: tape-style · Beats: transient slicing")
-            .show(ui, |ui| {
-                for mode in daw_core::StretchMode::ALL {
-                    if ui
-                        .selectable_label(snapshot.stretch_mode == mode, mode.label())
-                        .clicked()
-                    {
-                        chosen_mode = Some(mode);
-                        ui.close();
-                    }
-                }
-            });
-            if let Some(mode) = chosen_mode
-                && let Some(clip) = project.audio_clip_mut(track_id, clip_id)
-                && clip.stretch_mode != mode
-            {
-                clip.stretch_mode = mode;
-                out.audio_clips_dirty = true;
-                out.discrete_edited = true;
-            }
-
-            ui.separator();
             ui.label("Pitch");
             let mut pitch = i32::from(snapshot.pitch_semitones);
             let pitch_resp = ui
@@ -223,84 +196,7 @@ impl AudioClipEditor {
                 &mut out.discrete_edited,
             );
 
-            ui.label("Detune");
-            let mut detune = snapshot.detune_cents;
-            let detune_resp = ui
-                .add(
-                    egui::DragValue::new(&mut detune)
-                        .range(-100.0..=100.0)
-                        .speed(0.2)
-                        .suffix(" ct"),
-                )
-                .on_hover_text("Fine tuning in cents (double-click to reset)");
-            if detune_resp.double_clicked() {
-                detune = 0.0;
-            }
-            if (detune_resp.changed() || detune_resp.double_clicked())
-                && let Some(clip) = project.audio_clip_mut(track_id, clip_id)
-            {
-                clip.detune_cents = if detune.is_finite() {
-                    detune.clamp(-100.0, 100.0)
-                } else {
-                    0.0
-                };
-                out.audio_clips_dirty = true;
-            }
-            crate::track_slider_undo(
-                &detune_resp,
-                &mut out.gesture_active,
-                &mut out.discrete_edited,
-            );
-
             ui.separator();
-            if ui
-                .add(
-                    Button::new("Slice to Sampler")
-                        .small()
-                        .tooltip("Detect transients and create a sampler track playing each slice"),
-                )
-                .clicked()
-            {
-                out.slice_to_sampler = true;
-            }
-            ui.menu_button("To MIDI",|ui|{
-                for id in [crate::CommandId::TranscribeClip,crate::CommandId::TranscribeDrums] {
-                    if ui.add(id.button(ui.ctx())).clicked(){out.transcribe=Some(id);ui.close();}
-                }
-            });
-            ui.separator();
-            // Quiet, last in the row: deleting is one key away and in the clip
-            // menu, so it should not shout between routine tools.
-            if ui
-                .add(
-                    Button::new("Delete")
-                        .kind(theme::Kind::Ghost)
-                        .small()
-                        .tooltip(crate::CommandId::Delete.hint(ui.ctx(), "Delete this clip")),
-                )
-                .clicked()
-            {
-                out.delete_clip = true;
-            }
-        });
-
-        // --- Fades + offline process row.
-        let fade_ms = |ticks: u64, from_start: bool| -> String {
-            let (a, b) = if from_start {
-                (
-                    snapshot.start_tick,
-                    snapshot.start_tick.saturating_add(ticks),
-                )
-            } else {
-                (
-                    snapshot.end_tick().saturating_sub(ticks),
-                    snapshot.end_tick(),
-                )
-            };
-            let secs = tempo.tick_to_seconds(b) - tempo.tick_to_seconds(a);
-            format!("{:.0} ms", (secs * 1000.0).max(0.0))
-        };
-        ui.horizontal_wrapped(|ui| {
             ui.label("Fade In");
             let mut curve_in = snapshot.fade_in_curve;
             let before_in = curve_in;
@@ -357,78 +253,160 @@ impl AudioClipEditor {
             ui.weak(fade_ms(snapshot.fade_out_ticks, false));
 
             ui.separator();
-            theme::menu_button(
-                ui,
-                Button::new("Process")
+            let more = ui.add(
+                Button::new("Audio")
                     .small()
                     .menu()
-                    .tooltip("Render a new processed WAV copy of this clip"),
-                |ui| {
-                    ui.set_min_width(180.0);
-                    for (label, process) in [
-                        ("Reverse", ClipProcess::Reverse),
-                        ("Normalize (0 dBFS)", ClipProcess::Normalize),
-                    ] {
-                        if ui.button(label).clicked() {
-                            out.clip_process = Some(process);
-                            ui.close();
-                        }
-                    }
-                    ui.separator();
-                    ui.weak("Render Pitch Shift");
-                    for (label, st) in [
-                        ("Down 1 Octave (−12 st)", -12_i8),
-                        ("Down 1 Semitone (−1 st)", -1),
-                        ("Up 1 Semitone (+1 st)", 1),
-                        ("Up 1 Octave (+12 st)", 12),
-                    ] {
-                        if ui.button(label).clicked() {
-                            out.clip_process = Some(ClipProcess::Pitch(st));
-                            ui.close();
-                        }
-                    }
-                    ui.separator();
-                    ui.weak("Render Time-Stretch");
-                    for (label, pct) in [
-                        ("Double Speed (50%)", 50_u16),
-                        ("Faster (75%)", 75),
-                        ("Slower (150%)", 150),
-                        ("Half Speed (200%)", 200),
-                    ] {
-                        if ui.button(label).clicked() {
-                            out.clip_process = Some(ClipProcess::Stretch(pct));
-                            ui.close();
-                        }
-                    }
-                },
+                    .tooltip("Tempo, stretch, detune, processing and conversion for this clip"),
             );
+            egui::Popup::menu(&more)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    ui.set_min_width(220.0);
+            let mut follow = snapshot.follow_tempo;
             if ui
-                .add(
-                    Button::new("Transients")
-                        .small()
-                        .toggled(
-                            self.show_transients,
-                            theme::role::ACCENT,
-                            theme::OnStyle::Tint,
-                        )
-                        .tooltip("Show detected audio transients on the waveform"),
-                )
-                .clicked()
+                .add(egui::Checkbox::new(&mut follow, "Follow Tempo"))
+                .on_hover_text("Stretch the clip's audio when the tempo changes")
+                .changed()
+                && let Some(clip) = project.audio_clip_mut(track_id, clip_id)
             {
-                self.show_transients = !self.show_transients;
-            }
-            if ui
-                .add(
-                    Button::new("Auto-Warp")
-                        .small()
-                        .tooltip("Snap warp markers to detected transients on the beat grid"),
-                )
-                .clicked()
-                && let Some(buf) = audio_cache.get_cached(Path::new(&snapshot.file_path))
-                && auto_warp_clip_to_transients(project, track_id, clip_id, buf)
-            {
+                clip.set_follow_tempo(follow, &tempo);
                 out.audio_clips_dirty = true;
                 out.discrete_edited = true;
+            }
+
+            ui.menu_button("Stretch Mode", |ui| {
+                for mode in daw_core::StretchMode::ALL {
+                    if ui
+                        .selectable_label(snapshot.stretch_mode == mode, mode.label())
+                        .on_hover_text("Spectral: independent pitch/time · Repitch: tape-style · Beats: transient slicing")
+                        .clicked()
+                    {
+                        if let Some(clip) = project.audio_clip_mut(track_id, clip_id)
+                            && clip.stretch_mode != mode
+                        {
+                            clip.stretch_mode = mode;
+                            out.audio_clips_dirty = true;
+                            out.discrete_edited = true;
+                        }
+                        ui.close();
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+            ui.label("Detune");
+            let mut detune = snapshot.detune_cents;
+            let detune_resp = ui
+                .add(
+                    egui::DragValue::new(&mut detune)
+                        .range(-100.0..=100.0)
+                        .speed(0.2)
+                        .suffix(" ct"),
+                )
+                .on_hover_text("Fine tuning in cents (double-click to reset)");
+            if detune_resp.double_clicked() {
+                detune = 0.0;
+            }
+            if (detune_resp.changed() || detune_resp.double_clicked())
+                && let Some(clip) = project.audio_clip_mut(track_id, clip_id)
+            {
+                clip.detune_cents = if detune.is_finite() {
+                    detune.clamp(-100.0, 100.0)
+                } else {
+                    0.0
+                };
+                out.audio_clips_dirty = true;
+            }
+            crate::track_slider_undo(
+                &detune_resp,
+                &mut out.gesture_active,
+                &mut out.discrete_edited,
+            );
+
+            });
+            ui.separator();
+            for (label, process) in [
+                ("Reverse", ClipProcess::Reverse),
+                ("Normalize (0 dBFS)", ClipProcess::Normalize),
+            ] {
+                if ui.button(label).clicked() {
+                    out.clip_process = Some(process);
+                    ui.close();
+                }
+            }
+            ui.menu_button("Render Pitch Shift", |ui| {
+                for (label, st) in [
+                    ("Down 1 Octave (−12 st)", -12_i8),
+                    ("Down 1 Semitone (−1 st)", -1),
+                    ("Up 1 Semitone (+1 st)", 1),
+                    ("Up 1 Octave (+12 st)", 12),
+                ] {
+                    if ui.button(label).clicked() {
+                        out.clip_process = Some(ClipProcess::Pitch(st));
+                        ui.close();
+                    }
+                }
+            });
+            ui.menu_button("Render Time-Stretch", |ui| {
+                for (label, pct) in [
+                    ("Double Speed (50%)", 50_u16),
+                    ("Faster (75%)", 75),
+                    ("Slower (150%)", 150),
+                    ("Half Speed (200%)", 200),
+                ] {
+                    if ui.button(label).clicked() {
+                        out.clip_process = Some(ClipProcess::Stretch(pct));
+                        ui.close();
+                    }
+                }
+            });
+            ui.separator();
+            ui.checkbox(&mut self.show_transients, "Show Transients")
+                .on_hover_text("Show detected audio transients on the waveform");
+            if ui
+                .button("Auto-Warp")
+                .on_hover_text("Snap warp markers to detected transients on the beat grid")
+                .clicked()
+            {
+                if let Some(buf) = audio_cache.get_cached(Path::new(&snapshot.file_path))
+                    && auto_warp_clip_to_transients(project, track_id, clip_id, buf)
+                {
+                    out.audio_clips_dirty = true;
+                    out.discrete_edited = true;
+                }
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .button("Slice to Sampler")
+                .on_hover_text("Detect transients and create a sampler track playing each slice")
+                .clicked()
+            {
+                out.slice_to_sampler = true;
+                ui.close();
+            }
+            for id in [
+                crate::CommandId::TranscribeClip,
+                crate::CommandId::TranscribeDrums,
+            ] {
+                if ui.add(id.button(ui.ctx())).clicked() {
+                    out.transcribe = Some(id);
+                    ui.close();
+                }
+            }
+                });
+            // Quiet, last in the row: deleting is one key away and in the clip
+            // menu, so it should not shout between routine tools.
+            if ui
+                .add(
+                    Button::new("Delete")
+                        .kind(theme::Kind::Ghost)
+                        .small()
+                        .tooltip(crate::CommandId::Delete.hint(ui.ctx(), "Delete this clip")),
+                )
+                .clicked()
+            {
+                out.delete_clip = true;
             }
         });
 
@@ -436,8 +414,8 @@ impl AudioClipEditor {
         let source = Path::new(&snapshot.file_path);
         let buffer = audio_cache.get_cached(source);
         let failure = audio_cache.cached_failure(source);
-        ui.horizontal_wrapped(|ui| {
-            if buffer.is_none() {
+        if buffer.is_none() {
+            ui.horizontal_wrapped(|ui| {
                 if ui.add(Button::new("Locate File…").small()).clicked() {
                     out.relink_path = Some(source.to_path_buf());
                 }
@@ -449,19 +427,7 @@ impl AudioClipEditor {
                 } else {
                     ui.weak("Loading audio…");
                 }
-            } else if let Some(buf) = &buffer {
-                // One line for the source (full path on hover) keeps the
-                // waveform tall in a short window.
-                ui.label(format!(
-                    "{} · {} Hz stereo · {:.2} s",
-                    crate::project_files::media_name(source),
-                    buf.sample_rate,
-                    buf.duration_secs()
-                ))
-                .on_hover_text(&snapshot.file_path);
-            }
-        });
-        if buffer.is_none() {
+            });
             ui.collapsing(crate::project_files::media_name(source), |ui| {
                 ui.label(&snapshot.file_path);
                 if let Some(error) = failure {
@@ -522,7 +488,17 @@ impl AudioClipEditor {
 
         // Zoom controls.
         ui.horizontal(|ui| {
-            ui.weak("Waveform");
+            // The full path and the gestures stay one hover away.
+            let source = Path::new(&clip.file_path);
+            let name = crate::project_files::media_name(source);
+            ui.weak(buf.as_ref().map_or_else(
+                || name.to_string(),
+                |b| format!("{name} · {} Hz · {:.2} s", b.sample_rate, b.duration_secs()),
+            ))
+            .on_hover_text(format!(
+                "{}\nCtrl+wheel zooms · drag the ruler to seek · Alt+drag slips · drag the fade handles",
+                clip.file_path
+            ));
             if ui
                 .add(
                     Button::icon(Icon::Minus)
@@ -555,7 +531,7 @@ impl AudioClipEditor {
                 span = window_secs.min(full_secs.max(0.05));
             }
             if ui
-                .small_button("Playhead")
+                .add(crate::theme::Button::new("Playhead").small())
                 .on_hover_text("Zoom to one second around the playhead")
                 .clicked()
             {
@@ -565,14 +541,18 @@ impl AudioClipEditor {
                 self.scroll_secs = (at - length / 2.).clamp(0., (window_secs - length).max(0.));
             }
             if span < window_secs {
-                crate::theme::native_slider(
-                    ui,
-                    egui::Slider::new(&mut self.scroll_secs, 0.0..=window_secs - span)
-                        .show_value(false),
-                )
-                .on_hover_text("Scroll through the waveform");
+                let mut at = self.scroll_secs as f32;
+                if ui
+                    .add(
+                        crate::theme::Slider::new(&mut at, 0.0..=(window_secs - span) as f32)
+                            .label("Waveform position"),
+                    )
+                    .on_hover_text("Scroll through the waveform")
+                    .changed()
+                {
+                    self.scroll_secs = f64::from(at);
+                }
             }
-            ui.weak("Ctrl+wheel zooms · drag ruler to seek · Alt+drag slips · drag fade handles");
         });
 
         let preview_size = egui::vec2(ui.available_width(), ui.available_height().max(96.0));
@@ -814,7 +794,7 @@ impl AudioClipEditor {
                             egui::pos2(x + 3.0, wave_rect.top() + 7.0),
                             egui::Align2::LEFT_CENTER,
                             format!("{}", bar + 1),
-                            egui::FontId::monospace(10.0),
+                            egui::FontId::monospace(10.5),
                             theme::alpha(theme::palette::HIGHLIGHT, 150),
                         );
                     }

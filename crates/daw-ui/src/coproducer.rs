@@ -453,7 +453,7 @@ impl DawApp {
                 ui.separator();
                 ui.label(theme::micro_heading("Recent Co-Producer Activity"));
                 if self.coproducer.activity_log.is_empty() {
-                    ui.weak("No AI activity yet. Tick Allow AI clients, then connect one below.");
+                    ui.weak("No AI activity yet. Tick Allow AI clients, then connect one above.");
                 } else {
                     egui::ScrollArea::vertical()
                         .max_height(140.0)

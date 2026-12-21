@@ -86,7 +86,7 @@ impl Target {
         drop(audio);
         if action == CommandId::ExtractGuitar {
             #[cfg(not(feature = "onnx"))]
-            return Err("Guitar extraction requires an ONNX build".into());
+            return Err("Guitar extraction is not included in this version".into());
             #[cfg(feature = "onnx")]
             {
                 let guitar = daw_transcribe::stems_guitar::extract_guitar(&mix, cancel)

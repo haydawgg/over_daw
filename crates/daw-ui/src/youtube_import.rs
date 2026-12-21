@@ -182,14 +182,14 @@ impl DawApp {
 
         let modal = egui::Modal::new(egui::Id::unique("youtube_audio_import")).show(ctx, |ui| {
             ui.set_width(460.0);
-            ui.label(crate::theme::heading("Import YouTube Audio").size(16.0));
+            ui.label(crate::theme::heading("Import YouTube Audio").size(15.0));
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(
                     "Downloads the video's audio as an MP3 into the project's \
                      recordings folder and places it on a new track at the playhead.",
                 )
-                .size(11.5)
+                .size(12.0)
                 .color(crate::theme::palette::TEXT_MUTED),
             );
             ui.add_space(8.0);
@@ -220,7 +220,7 @@ impl DawApp {
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(error)
-                        .size(11.5)
+                        .size(12.0)
                         .color(ui.visuals().error_fg_color),
                 );
             }

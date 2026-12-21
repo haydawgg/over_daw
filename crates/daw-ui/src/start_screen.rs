@@ -99,12 +99,12 @@ fn card(
     let mut y = preview.bottom() + 12.0;
     let title = painter.layout_no_wrap(
         title.to_owned(),
-        FontId::new(16.0, theme::semibold()),
+        FontId::new(15.0, theme::semibold()),
         palette::TEXT,
     );
     let detail = painter.layout_no_wrap(
         detail.to_owned(),
-        FontId::monospace(11.0),
+        FontId::monospace(12.0),
         palette::TEXT_MUTED,
     );
     let title_h = title.size().y;
@@ -159,7 +159,7 @@ fn recent_row(ui: &mut egui::Ui, path: &Path, width: f32) -> egui::Response {
     for (text, font, color, y) in [
         (
             name.to_owned(),
-            FontId::new(14.0, theme::semibold()),
+            FontId::new(13.0, theme::semibold()),
             palette::TEXT,
             0.0,
         ),

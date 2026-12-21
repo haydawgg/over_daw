@@ -279,7 +279,7 @@ impl DawApp {
             }
             ui.label(
                 egui::RichText::new(format!("{}/{}", self.palette.selected + 1, count))
-                    .size(12.)
+                    .size(12.0)
                     .color(palette::TEXT_MUTED),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -296,7 +296,7 @@ impl DawApp {
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(detail)
-                            .size(12.)
+                            .size(12.0)
                             .color(palette::TEXT_MUTED),
                     )
                     .truncate(),
@@ -354,6 +354,9 @@ impl PaletteEntry {
         match id {
             _ if app.master_selected() && id.requires_track() => "Master selected · Choose a track",
             Capture if app.master_selected() => "Arm a track to capture MIDI",
+            Capture if app.is_recording() => "Finish recording first",
+            Capture => "Play some notes first",
+            MuteTrack | SoloTrack | ArmTrack if !app.edits.dragging() => "Select another track",
             EffectParameters if app.master_selected() && app.project.master_effects.is_empty() => {
                 "Add a Master effect"
             }
@@ -381,7 +384,7 @@ impl PaletteEntry {
             NextMarker | PreviousMarker if app.is_recording() => "Stop recording first",
             NextMarker => "No later marker",
             PreviousMarker => "No earlier marker",
-            ExtractGuitar if !cfg!(feature = "onnx") => "Requires an ONNX build",
+            ExtractGuitar if !cfg!(feature = "onnx") => "Not included in this version",
             SplitIntoStems | ExtractGuitar | SliceToDrumRack | ConsolidateClip | StripSilence
             | TranscribeClip | TranscribeDrums | SliceSampler => {
                 if app.is_recording() || app.recording.is_finalizing() {
@@ -401,7 +404,9 @@ impl PaletteEntry {
             }
             DrumTrack | NewPattern | ConvertPattern if app.is_recording() => "Stop recording first",
             _ if app.edits.dragging() => "Finish the current edit",
-            DrumTrack | AddTrack | NewPattern | GroupBus | AddVca => "Track limit reached",
+            DrumTrack | AddTrack | AddAudioTrack | NewPattern | GroupBus | AddVca => {
+                "Track limit reached"
+            }
             ConvertPattern => "Select a step pattern",
             DuplicateTrack => "Check track limits",
             CreateClip | VolumeAutomation => "Select an unfrozen track",

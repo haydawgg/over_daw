@@ -111,7 +111,7 @@ impl DawApp {
                     recall = Some(name.clone());
                 }
                 if ui
-                    .small_button("Remove")
+                    .add(crate::theme::Button::new("Remove").small())
                     .on_hover_text(format!("Delete the saved layout “{name}”"))
                     .clicked()
                 {

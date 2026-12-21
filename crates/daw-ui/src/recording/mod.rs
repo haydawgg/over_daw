@@ -506,6 +506,11 @@ pub(crate) struct RecordingState {
     punch_out_tick: Option<u64>,
     /// MIDI takes merge into an existing overlapping clip (overdub) instead of a new clip.
     pub(crate) midi_overdub: bool,
+    /// Selecting a track arms it, so Record goes where the user is working.
+    pub(crate) arm_follows: bool,
+    /// Document generation and selection the last follow looked at. A new
+    /// document only records its selection, keeping the arming it was saved with.
+    pub(crate) followed_selection: Option<(u64, Option<u64>)>,
     pub(crate) input_device: Option<String>,
     /// Which device channels feed the stereo take.
     pub(crate) input_channel_map: daw_engine::InputChannelMap,
@@ -578,6 +583,8 @@ impl RecordingState {
             wrap_origin: None,
             punch_out_tick: None,
             midi_overdub: settings.midi_overdub,
+            arm_follows: settings.arm_follows_selection,
+            followed_selection: None,
             input_device: settings.input_device.clone(),
             input_channel_map: settings.input_channels,
             offset_ms: settings.record_offset_ms,

@@ -482,7 +482,7 @@ impl TimelineView {
                     cr.min + egui::vec2(6.0, 3.0),
                     egui::Align2::LEFT_TOP,
                     label,
-                    egui::FontId::proportional(11.0),
+                    egui::FontId::proportional(12.0),
                     theme::palette::HIGHLIGHT,
                 );
                 if let Some(buffer) = decoded {
@@ -615,7 +615,7 @@ impl TimelineView {
                     egui::Align2::LEFT_TOP,
                     // The note preview already says "MIDI"; the header is for the name.
                     format!("{}{}", if clip.muted { "[Muted] " } else { "" }, clip.name),
-                    egui::FontId::proportional(11.0),
+                    egui::FontId::proportional(12.0),
                     theme::palette::HIGHLIGHT,
                 );
                 if clip.takes.len() > 1 {
@@ -763,7 +763,7 @@ impl TimelineView {
                     egui::pos2(cr.left() + 6.0, cr.top() + 2.0),
                     egui::Align2::LEFT_TOP,
                     title_label,
-                    egui::FontId::proportional(11.0),
+                    egui::FontId::proportional(12.0),
                     theme::palette::HIGHLIGHT,
                 );
                 if ac.takes.len() > 1 {
@@ -929,7 +929,7 @@ impl TimelineView {
                     egui::pos2(rec_rect.left() + 6.0, rec_rect.top() + 3.0),
                     egui::Align2::LEFT_TOP,
                     "● Recording…",
-                    egui::FontId::proportional(11.0),
+                    egui::FontId::proportional(12.0),
                     theme::palette::HIGHLIGHT,
                 );
             }
@@ -1194,7 +1194,7 @@ impl TimelineView {
                 header_rect.left_center() + egui::vec2(8.0, 0.0),
                 egui::Align2::LEFT_CENTER,
                 "MASTER BUS · fader & insert automation",
-                egui::FontId::proportional(11.0),
+                egui::FontId::proportional(12.0),
                 theme::palette::TEXT_MUTED,
             );
             let master_lanes = self.master_auto_lanes.clone();

@@ -44,7 +44,7 @@ impl DawApp {
                                 ui.label(
                                     RichText::new(format!("{:02}", i + 1))
                                         .monospace()
-                                        .size(11.)
+                                        .size(12.0)
                                         .color(SOFT),
                                 );
                                 let name = if track.is_frozen() {

@@ -65,7 +65,10 @@ impl DawApp {
                 ..Default::default()
             };
         }
-        if ui.small_button("Reload journal").clicked() {
+        if ui
+            .add(crate::theme::Button::new("Reload journal").small())
+            .clicked()
+        {
             v.loaded = None;
             v.error = None;
             v.editing = None;
@@ -96,17 +99,24 @@ impl DawApp {
                                 entry.text
                             ));
                             ui.horizontal_wrapped(|ui| {
-                                if !approved && ui.small_button("Approve").clicked() {
+                                if !approved
+                                    && ui
+                                        .add(crate::theme::Button::new("Approve").small())
+                                        .clicked()
+                                {
                                     change = Some(Change::Approve(entry.id));
                                 }
-                                if ui.small_button("Edit").clicked() {
+                                if ui.add(crate::theme::Button::new("Edit").small()).clicked() {
                                     v.editing = Some(Editing {
                                         id: entry.id,
                                         revision: j.revision,
                                     });
                                     v.draft.clone_from(&entry.text);
                                 }
-                                if ui.small_button("Remove").clicked() {
+                                if ui
+                                    .add(crate::theme::Button::new("Remove").small())
+                                    .clicked()
+                                {
                                     change = Some(Change::Remove(entry.id));
                                 }
                             });
@@ -118,6 +128,7 @@ impl DawApp {
                 }
                 if v.editing.is_none() {
                     egui::ComboBox::from_id_salt("journal_category")
+                        .icon(crate::theme::combo_icon)
                         .selected_text(CATEGORIES[v.category])
                         .show_ui(ui, |ui| {
                             for (i, name) in CATEGORIES.iter().enumerate() {
@@ -137,7 +148,10 @@ impl DawApp {
                             Err(e) => v.error = Some(e),
                         }
                     }
-                    if ui.small_button("Cancel edit").clicked() {
+                    if ui
+                        .add(crate::theme::Button::new("Cancel edit").small())
+                        .clicked()
+                    {
                         v.editing = None;
                     }
                 } else if ui.button("Add decision").clicked() {

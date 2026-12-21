@@ -170,7 +170,7 @@ impl DawApp {
                                 );
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(&message).size(11.5).color(
+                                        egui::RichText::new(&message).size(12.0).color(
                                             if is_error {
                                                 role::ON_DANGER_CONTAINER
                                             } else {
@@ -237,7 +237,7 @@ impl DawApp {
                     } else if let Some(hint) = self.status_bar.hover_hint {
                         ui.label(
                             egui::RichText::new(hint)
-                                .size(11.0)
+                                .size(12.0)
                                 .color(palette::TEXT_FAINT),
                         );
                     }
@@ -268,7 +268,7 @@ impl DawApp {
                                         "Export {:.0}%",
                                         done as f64 * 100.0 / total as f64
                                     ))
-                                    .size(11.0)
+                                    .size(12.0)
                                     .color(palette::TEXT_MUTED),
                                 )
                                 .on_hover_text("Export in progress");
@@ -331,7 +331,7 @@ impl DawApp {
                             ui.add_space(14.0);
                             ui.label(
                                 egui::RichText::new(summary)
-                                    .size(11.5)
+                                    .size(12.0)
                                     .color(palette::TEXT_MUTED),
                             );
                         }
@@ -362,7 +362,7 @@ impl DawApp {
             .painter()
             .layout_no_wrap(
                 detail.clone(),
-                egui::FontId::proportional(11.0),
+                egui::FontId::proportional(12.0),
                 palette::TEXT_FAINT,
             )
             .size()
@@ -376,7 +376,7 @@ impl DawApp {
             ],
             egui::Label::new(
                 egui::RichText::new(&detail)
-                    .size(11.0)
+                    .size(12.0)
                     .color(palette::TEXT_FAINT),
             )
             .truncate(),

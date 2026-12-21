@@ -18,6 +18,9 @@ const fn plain(k: Key) -> Shortcut {
 const fn cmd(k: Key) -> Shortcut {
     Shortcut::new(Modifiers::COMMAND, k)
 }
+const fn alt(k: Key) -> Shortcut {
+    Shortcut::new(Modifiers::ALT, k)
+}
 const fn shifted(k: Key) -> Shortcut {
     Shortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), k)
 }
@@ -61,7 +64,12 @@ commands! {
     MasterDelay, General, "Add Master Delay";
     ReleaseNotes, General, "Release All Notes", plain(Key::Escape);
     AddTrack, Arrangement, "Add Track", cmd(Key::T);
+    AddAudioTrack, General, "Add Audio Track", shifted(Key::T);
     DuplicateTrack, Arrangement, "Duplicate Track", shifted(Key::D);
+    MuteTrack, General, "Mute / Unmute Track", alt(Key::M);
+    SoloTrack, General, "Solo / Unsolo Track", alt(Key::S);
+    ArmTrack, General, "Arm / Disarm Track", alt(Key::R);
+    ArmFollows, General, "Arm Follows Selection";
     RenameTrack, Arrangement, "Rename Track";
     Delete, Editing, "Delete Selection", plain(Key::Delete), plain(Key::Backspace);
     DeleteTrack, Arrangement, "Delete Track";
@@ -92,13 +100,13 @@ commands! {
     #[cfg(feature = "youtube")]
     ImportYouTube, General, "Import YouTube Audio as MP3";
     ImportMidi, General, "Import MIDI";
-    ExportAudio, General, "Export Audio";
+    ExportAudio, General, "Export Audio", shifted(Key::E);
     ExportStems, General, "Export Stems";
     ExportMidi, General, "Export MIDI";
     Undo, General, "Undo", cmd(Key::Z);
     Redo, General, "Redo", shifted(Key::Z), cmd(Key::Y);
-    Mixer, General, "Show Mixer";
-    Arrangement, General, "Show Arrangement";
+    Mixer, General, "Show Mixer", cmd(Key::Num2);
+    Arrangement, General, "Show Arrangement", cmd(Key::Num1);
     ChooseReference, General, "Choose Reference Audio…";
     ToggleReference, General, "Switch A/B Reference Monitoring";
     ClearReference, General, "Clear Reference Audio";
@@ -114,7 +122,7 @@ commands! {
     AudioSettings, General, "Audio Settings";
     Shortcuts, General, "Keyboard Shortcuts", plain(Key::F1);
     Guide, General, "Quick Guide";
-    SampleBrowser, General, "Toggle Sample Browser";
+    SampleBrowser, General, "Toggle Sample Browser", cmd(Key::B);
     CollectMedia, General, "Collect All Media…";
     #[cfg(feature = "youtube")]
     AudioToMidi, General, "Import Audio / YouTube to MIDI…";
@@ -143,7 +151,7 @@ commands! {
     WorkspaceMix, General, "Layout: Mixing", plain(Key::F5);
     WorkspaceFocus, General, "Layout: Focus", plain(Key::F6);
     NewProject, General, "New Project", cmd(Key::N);
-    SaveAs, General, "Save As…";
+    SaveAs, General, "Save As…", shifted(Key::S);
     Quit, General, "Quit", cmd(Key::Q);
     ClearSolo, General, "Clear Solo";
     ClearRecent, General, "Clear Recent Projects";
@@ -218,6 +226,9 @@ impl CommandId {
                 DuplicateTrack
                     | Rename
                     | CreateClip
+                    | MuteTrack
+                    | SoloTrack
+                    | ArmTrack
                     | ImportAudio
                     | InstrumentParameters
                     | Freeze
@@ -238,6 +249,8 @@ impl CommandId {
             Self::ExportAudio => &["render", "wav", "mixdown"],
             Self::ExportStems => &["separate tracks"],
             Self::DrumTrack => &["drums"],
+            Self::AddAudioTrack => &["vocal track", "audio track", "record audio"],
+            Self::ArmFollows => &["auto arm", "record arm"],
             Self::OpenPiano => &["piano"],
             Self::ShowDevices => &["effects", "fx"],
             Self::Reliability => &["takes", "gaps", "plug-in cpu", "dropouts"],
@@ -274,7 +287,16 @@ impl CommandId {
             Rename => "Rename Clip",
             Split => "Split at Playhead",
             SampleBrowser => "Sample Browser",
-            DuplicateTrack => "Duplicate Track",
+            Metronome => "Metronome",
+            ToggleLoop => "Loop",
+            TogglePunch => "Auto Punch",
+            MidiLearn => "MIDI Learn",
+            Mixer => "Mixer",
+            Arrangement => "Arrangement",
+            WorkspaceArrange => "Tracking",
+            WorkspaceEdit => "Editing",
+            WorkspaceMix => "Mixing",
+            WorkspaceFocus => "Focus",
             _ => self.spec().label,
         }
     }
@@ -351,7 +373,16 @@ impl DawApp {
             }
             DrumTrack => !self.edits.dragging() && !self.is_recording() && room,
             ScanPlugins => self.clap.scan_rx.is_none(),
-            AddTrack => room && !self.edits.dragging(),
+            AddTrack | AddAudioTrack => room && !self.edits.dragging(),
+            MuteTrack => track().is_some() && !self.edits.dragging(),
+            SoloTrack => {
+                !self.edits.dragging() && track().is_some_and(|t| !t.is_return() && !t.is_vca())
+            }
+            ArmTrack => {
+                !self.edits.dragging()
+                    && !self.recording.timing_locked()
+                    && track().is_some_and(Track::accepts_clips)
+            }
             GroupBus => {
                 room && !self.edits.dragging() && self.project.group_count() < daw_core::MAX_GROUPS
             }
@@ -684,6 +715,50 @@ impl DawApp {
                 app.selected_track_id = Some(tid);
                 app.selected_clip = None;
             }),
+            AddAudioTrack => self.edit(edit::Sync::NONE, |app| {
+                let (tid, cmd) = append_track(&mut app.project);
+                let source = recording::audio_source(app.recording.input_channel_map);
+                let number = 1 + app
+                    .project
+                    .tracks
+                    .iter()
+                    .filter(|t| recording::audio_map(t.input_source).is_some())
+                    .count();
+                if let Some(track) = app.project.track_mut(tid) {
+                    track.name = format!("Audio {number}");
+                    track.input_source = source;
+                }
+                app.send_command(cmd);
+                app.selected_track_id = Some(tid);
+                app.selected_clip = None;
+            }),
+            MuteTrack | SoloTrack => {
+                if let Some(tid) = track {
+                    self.edit(edit::Sync::NONE, |app| {
+                        let commands = if id == MuteTrack {
+                            click_mute(&mut app.project, tid, false)
+                        } else {
+                            click_solo(&mut app.project, tid, false)
+                        };
+                        for command in commands {
+                            app.send_command(command);
+                        }
+                    });
+                }
+            }
+            ArmTrack => {
+                if let Some(tid) = track {
+                    self.edit(edit::Sync::NONE, |app| {
+                        let armed = app.project.track(tid).is_some_and(|t| t.armed);
+                        recording::set_track_armed(&mut app.project, tid, !armed);
+                    });
+                    self.sync_armed_track();
+                }
+            }
+            ArmFollows => {
+                self.recording.arm_follows = !self.recording.arm_follows;
+                self.save_settings();
+            }
             DuplicateTrack => {
                 if let Some(tid) = track {
                     self.edit(edit::Sync::NONE, |app| app.duplicate_track(tid, time));

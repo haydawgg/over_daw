@@ -136,7 +136,7 @@ impl TempoLane {
                     egui::Align2::LEFT_TOP
                 },
                 format!("{bpm:.0}"),
-                egui::FontId::proportional(10.0),
+                egui::FontId::proportional(10.5),
                 palette::TEXT_MUTED,
             );
         };
@@ -166,7 +166,7 @@ impl TempoLane {
                 at + egui::vec2(7.0, 0.0),
                 egui::Align2::LEFT_CENTER,
                 format!("{:.1} BPM", drag.point.bpm),
-                egui::FontId::proportional(11.0),
+                egui::FontId::proportional(12.0),
                 palette::TEXT,
             );
         }
@@ -280,7 +280,7 @@ pub(crate) fn ruler_marks(
                 egui::pos2(x + 3.0, y),
                 egui::Align2::LEFT_TOP,
                 format!("{:.1} BPM", point.bpm),
-                egui::FontId::proportional(10.0),
+                egui::FontId::proportional(10.5),
                 role::ACCENT,
             );
             next_label = x + 58.0;

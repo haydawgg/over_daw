@@ -243,7 +243,7 @@ pub(super) fn preview(
                             inner.left_bottom(),
                             egui::Align2::LEFT_BOTTOM,
                             label,
-                            egui::FontId::proportional(11.),
+                            egui::FontId::proportional(12.0),
                             theme::palette::TEXT,
                         );
                     }
@@ -266,7 +266,11 @@ pub(super) fn preview(
         egui::Order::Tooltip,
         ui.scope_id().with("repeat-range"),
     ));
-    let text = painter.layout_no_wrap(label, egui::FontId::proportional(12.), theme::palette::TEXT);
+    let text = painter.layout_no_wrap(
+        label,
+        egui::FontId::proportional(12.0),
+        theme::palette::TEXT,
+    );
     let size = text.size() + egui::vec2(18., 10.);
     let screen = ui.ctx().content_rect().shrink(6.);
     let at = egui::pos2(

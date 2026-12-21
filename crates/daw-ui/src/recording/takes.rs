@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// Status suffix for what a recording did to the clips it landed on.
+pub(super) fn replaced_text(replaced: daw_core::ReplacedClips) -> String {
+    match (replaced.stacked_takes, replaced.muted) {
+        (0, 0) => String::new(),
+        (0, 1) => "; the clip underneath was muted".to_owned(),
+        (0, muted) => format!("; {muted} clips underneath were muted"),
+        (1, _) => "; the previous take is in the clip's take menu".to_owned(),
+        (takes, _) => format!("; {takes} previous takes are in the clip's take menu"),
+    }
+}
+
 impl DawApp {
     /// Writes `samples` to a WAV file and places them as an audio clip at
     /// `start_tick`. With `forced_path` the picker already confirmed the
@@ -159,6 +170,7 @@ impl DawApp {
                 clip.offset_secs = *take_offsets.last().unwrap_or(&0.0);
             }
         }
+        let replaced = replaced_text(self.project.replace_audio_under(track_id, clip_id));
         self.audio_cache.insert(path, decoded);
         self.selected_track_id = Some(track_id);
         self.selected_clip = Some(SelectedClip::Audio(clip_id));
@@ -167,13 +179,13 @@ impl DawApp {
             .recorded(track_name.clone(), secs, dropped, stream_errors);
         if dropped > 0 {
             self.set_status(
-                format!("Recorded {secs:.1} s of audio; {dropped} frames were lost while the app was busy and replaced with silence"),
+                format!("Recorded {secs:.1} s of audio; {dropped} frames were lost while the app was busy and replaced with silence{replaced}"),
                 true,
                 ui_time,
             );
         } else {
             self.set_status(
-                format!("Recorded {secs:.1} s of audio onto “{track_name}”"),
+                format!("Recorded {secs:.1} s of audio onto “{track_name}”{replaced}"),
                 false,
                 ui_time,
             );
@@ -496,7 +508,7 @@ impl DawApp {
                 } else {
                     format!("Delete {parked_count} unsaved recordings?")
                 })
-                .size(16.0),
+                .size(15.0),
             );
             ui.add_space(4.0);
             ui.label(

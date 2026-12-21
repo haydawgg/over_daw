@@ -208,7 +208,7 @@ impl DawApp {
                 pos2(plot.left() - 4., y),
                 Align2::RIGHT_CENTER,
                 label,
-                FontId::monospace(9.),
+                FontId::monospace(10.5),
                 MUTED,
             );
         }
@@ -221,17 +221,18 @@ impl DawApp {
                 pos2(x, outer.bottom() - 12.),
                 Align2::CENTER_CENTER,
                 s,
-                FontId::monospace(10.),
+                FontId::monospace(10.5),
                 FIELD,
             );
         }
+        let dots = dot_positions(plot, sources);
         for selected in [false, true] {
             for (n, s) in sources
                 .iter()
                 .enumerate()
                 .filter(|(_, s)| (Some(s.id) == source) == selected)
             {
-                let p = point(plot, s.pan, s.gain);
+                let p = dots[n];
                 let c = if s.muted { MUTED } else { s.color };
                 let r = if selected { 11. } else { 8. };
                 if s.vca {
@@ -252,7 +253,7 @@ impl DawApp {
                         Stroke::new(if selected { 2. } else { 1. }, c),
                         egui::StrokeKind::Inside,
                     );
-                    painter.text(p, Align2::CENTER_CENTER, "VCA", FontId::monospace(8.), c);
+                    painter.text(p, Align2::CENTER_CENTER, "VCA", FontId::monospace(10.5), c);
                     continue;
                 }
                 if selected {
@@ -270,7 +271,7 @@ impl DawApp {
                     p,
                     Align2::CENTER_CENTER,
                     (n + 1).to_string(),
-                    FontId::monospace(9.),
+                    FontId::monospace(10.5),
                     c,
                 );
             }
@@ -281,20 +282,19 @@ impl DawApp {
                 .or(response.interact_pointer_pos());
             if let Some(p) = hit {
                 // A roster-selected dot wins ties when sources have identical positions.
-                if let Some(s) = sources
+                if let Some((s, _)) = sources
                     .iter()
-                    .filter(|s| {
-                        let at = point(plot, s.pan, s.gain);
+                    .zip(&dots)
+                    .filter(|(s, at)| {
                         if s.vca {
                             (at.x - p.x).abs() <= 27. && (at.y - p.y).abs() <= 12.
                         } else {
                             at.distance(p) <= 18.
                         }
                     })
-                    .min_by(|a, b| {
-                        point(plot, a.pan, a.gain)
-                            .distance_sq(p)
-                            .total_cmp(&point(plot, b.pan, b.gain).distance_sq(p))
+                    .min_by(|(a, at_a), (b, at_b)| {
+                        at_a.distance_sq(p)
+                            .total_cmp(&at_b.distance_sq(p))
                             .then_with(|| (Some(b.id) == source).cmp(&(Some(a.id) == source)))
                     })
                 {
@@ -366,7 +366,7 @@ impl DawApp {
             RichText::new(
                 "Left–right: pan · height: level · drag a dot, arrows nudge, Shift for fine steps",
             )
-            .size(11.)
+            .size(12.0)
             .color(MUTED),
         );
     }
@@ -404,7 +404,7 @@ impl DawApp {
         };
         {
             ui.separator();
-            ui.label(RichText::new(&s.name).size(16.).strong());
+            ui.label(RichText::new(&s.name).size(15.0).strong());
             if s.vca {
                 ui.label("VCA · scales its tracks' level; they keep their own positions");
             } else if let Some(vca) = &s.under_vca {
@@ -436,9 +436,8 @@ impl DawApp {
             let r = ui
                 .add_enabled(
                     !s.fixed && !s.pan_read && !s.vca,
-                    egui::Slider::new(&mut pan, -100.0..=100.)
+                    crate::theme::ValueSlider::new(&mut pan, -100.0..=100.)
                         // Never quantize a saved/automated value merely by showing it.
-                        .clamping(egui::SliderClamping::Edits)
                         .step_by(1.)
                         // Same "L30 / C / R30" as the mixer and inspector; clicking into
                         // the box and out again keeps the exact value.
@@ -462,8 +461,7 @@ impl DawApp {
             let r = ui
                 .add_enabled(
                     !s.fixed && !s.level_read,
-                    egui::Slider::new(&mut db, -60.0..=3.5)
-                        .clamping(egui::SliderClamping::Edits)
+                    crate::theme::ValueSlider::new(&mut db, -60.0..=3.5)
                         .step_by(0.1)
                         .custom_formatter(|v, _| format!("{v:.1} dB"))
                         .custom_parser(theme::keep_unedited(db_exact, db_shown, |text| {
@@ -510,6 +508,58 @@ impl DawApp {
             });
         }
     }
+}
+
+/// Where each dot is drawn: its pan and level, except that dots sharing a spot
+/// fan out around it so every one can be seen and grabbed.
+pub(super) fn dot_positions(plot: Rect, sources: &[Source]) -> Vec<Pos2> {
+    const TOUCHING: f32 = 12.;
+    let true_at: Vec<Pos2> = sources.iter().map(|s| point(plot, s.pan, s.gain)).collect();
+    let mut shown = true_at.clone();
+    let mut placed = vec![false; sources.len()];
+    for first in 0..sources.len() {
+        if placed[first] || sources[first].vca {
+            continue;
+        }
+        let group: Vec<usize> = (first..sources.len())
+            .filter(|&i| {
+                !placed[i] && !sources[i].vca && true_at[i].distance(true_at[first]) < TOUCHING
+            })
+            .collect();
+        for &i in &group {
+            placed[i] = true;
+        }
+        if group.len() < 2 {
+            continue;
+        }
+        // Neighbours on the ring clear the selected dot's outline.
+        let step = std::f32::consts::TAU / group.len() as f32;
+        let radius = 13. / (step * 0.5).sin();
+        for (slot, &i) in group.iter().enumerate() {
+            let angle = std::f32::consts::PI + step * slot as f32;
+            shown[i] = true_at[first] + radius * egui::Vec2::angled(angle);
+        }
+    }
+    // Dots close by, but not on the same spot, can still touch that ring:
+    // ease overlapping pairs apart. Dots nobody touches do not move.
+    const APART: f32 = 24.;
+    for _ in 0..12 {
+        for a in 0..sources.len() {
+            for b in 0..a {
+                if sources[a].vca || sources[b].vca {
+                    continue;
+                }
+                let gap = shown[a] - shown[b];
+                let distance = gap.length();
+                if distance > 0.01 && distance < APART {
+                    let push = gap / distance * (APART - distance) * 0.5;
+                    shown[a] += push;
+                    shown[b] -= push;
+                }
+            }
+        }
+    }
+    shown
 }
 
 fn point(r: Rect, pan: f32, gain: f32) -> Pos2 {

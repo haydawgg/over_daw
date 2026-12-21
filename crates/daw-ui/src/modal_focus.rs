@@ -341,8 +341,9 @@ impl DawApp {
             Some(Window::Tempo) => self.timeline.tempo_lane.cancel_editor(),
             Some(Window::Plugin) => self.clap.editor_slot = None,
             Some(Window::Inspector) => self.layout.show_compact_inspector = false,
-            // These windows have explicit close controls only.
-            Some(Window::Export | Window::MissingMedia) => return None,
+            Some(Window::MissingMedia) => self.files.show_missing_media = false,
+            // A render in progress is stopped with its own button only.
+            Some(Window::Export) => return None,
             None if self.samples.open
                 && self.samples.has_focus
                 && (self.samples.previewing.is_some()

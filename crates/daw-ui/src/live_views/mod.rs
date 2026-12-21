@@ -42,7 +42,12 @@ struct Cue {
 use theme::palette::{CUE_ACCENT as DESK, FIELD_ACCENT as FIELD, TEXT_MUTED as MUTED};
 
 fn eyebrow(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
-    ui.label(egui::RichText::new(text).monospace().size(11.).color(color));
+    ui.label(
+        egui::RichText::new(text)
+            .monospace()
+            .size(12.0)
+            .color(color),
+    );
 }
 
 impl DawApp {

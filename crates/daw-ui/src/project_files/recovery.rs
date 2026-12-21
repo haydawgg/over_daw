@@ -157,7 +157,7 @@ impl DawApp {
         let mut restore = None;
         egui::Modal::new(egui::Id::unique("restore_project")).show(ctx, |ui| {
             ui.set_width(380.0);
-            ui.label(crate::theme::heading("Recover your last session?").size(16.0));
+            ui.label(crate::theme::heading("Recover your last session?").size(15.0));
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(

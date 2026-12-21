@@ -48,7 +48,21 @@ impl DawApp {
             self.run_command(Id::ToggleDevices, ctx, ui_time);
         }
         // Transport keys work in every view, like Space.
-        for id in [Id::Stop, Id::Record, Id::Metronome, Id::ToggleLoop] {
+        for id in [
+            Id::Stop,
+            Id::Record,
+            Id::Metronome,
+            Id::ToggleLoop,
+            Id::SaveAs,
+            Id::ExportAudio,
+            Id::Arrangement,
+            Id::Mixer,
+            Id::SampleBrowser,
+            Id::AddAudioTrack,
+            Id::MuteTrack,
+            Id::SoloTrack,
+            Id::ArmTrack,
+        ] {
             if id.consume(ctx) {
                 self.run_command(id, ctx, ui_time);
             }
@@ -279,7 +293,7 @@ impl DawApp {
                     egui::pos2(key_rect.center().x, key_rect.bottom() - 10.0),
                     egui::Align2::CENTER_CENTER,
                     format!("C{oct}"),
-                    egui::FontId::proportional(11.0),
+                    egui::FontId::proportional(12.0),
                     theme::keys::TYPING_LABEL,
                 );
             }
@@ -288,7 +302,7 @@ impl DawApp {
                     egui::pos2(key_rect.center().x, key_rect.bottom() - 25.0),
                     egui::Align2::CENTER_CENTER,
                     hint,
-                    egui::FontId::monospace(11.0),
+                    egui::FontId::monospace(12.0),
                     theme::keys::TYPING_HINT,
                 );
             }
@@ -317,7 +331,7 @@ impl DawApp {
                     egui::pos2(key_rect.center().x, key_rect.bottom() - 12.0),
                     egui::Align2::CENTER_CENTER,
                     hint,
-                    egui::FontId::monospace(11.0),
+                    egui::FontId::monospace(12.0),
                     theme::keys::TYPING_BLACK_HINT,
                 );
             }

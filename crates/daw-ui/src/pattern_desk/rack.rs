@@ -146,7 +146,7 @@ impl DawApp {
                         .selected_track_id
                         .and_then(|id| self.project.track(id))
                         .map_or("Rack", |t| t.name.as_str());
-                    ui.label(RichText::new(channel).size(17.).strong().color(PAPER));
+                    ui.label(RichText::new(channel).size(20.0).strong().color(PAPER));
                 } else {
                     heading(ui, "Channel rack");
                 }
@@ -196,6 +196,7 @@ impl DawApp {
                     );
                     if !p.chain.is_empty() {
                         egui::ComboBox::from_id_salt("desk_chain_slot")
+                            .icon(crate::theme::combo_icon)
                             .selected_text("Chain slot")
                             .show_ui(ui, |ui| {
                                 for (index, code) in p.chain.iter().enumerate() {
@@ -207,7 +208,10 @@ impl DawApp {
                                 }
                             });
                     }
-                    if ui.small_button("Full step editor").clicked() {
+                    if ui
+                        .add(crate::theme::Button::new("Full step editor").small())
+                        .clicked()
+                    {
                         to_native = true;
                     }
                 });
@@ -273,7 +277,7 @@ impl DawApp {
                             ui.add_sized(
                                 [lane_w, 15.],
                                 egui::Label::new(
-                                    RichText::new("VOICE / STEP").size(10.).color(SOFT),
+                                    RichText::new("VOICE / STEP").size(10.5).color(SOFT),
                                 )
                                 .truncate(),
                             );
@@ -283,7 +287,7 @@ impl DawApp {
                                     egui::Label::new(
                                         RichText::new(format!("{:02}", offset + col + 1))
                                             .monospace()
-                                            .size(10.)
+                                            .size(10.5)
                                             .color(if live == Some(col + offset) {
                                                 BRASS
                                             } else {
@@ -301,7 +305,7 @@ impl DawApp {
                                     .add_sized(
                                         [lane_w, 21.],
                                         egui::Label::new(
-                                            RichText::new(name(lane)).size(12.).color(if chosen {
+                                            RichText::new(name(lane)).size(12.0).color(if chosen {
                                                 BRASS
                                             } else {
                                                 PAPER
@@ -336,7 +340,7 @@ impl DawApp {
                                                 "{} grid · edit this lane in the full step editor",
                                                 grid.label()
                                             ))
-                                            .size(11.)
+                                            .size(12.0)
                                             .color(SOFT),
                                         )
                                         .truncate(),
@@ -559,14 +563,14 @@ fn velocity_lane(
         gutter.left_top() + vec2(2., 4.),
         egui::Align2::LEFT_TOP,
         view.name,
-        egui::FontId::proportional(12.),
+        egui::FontId::proportional(12.0),
         BRASS,
     );
     names.text(
         gutter.left_top() + vec2(2., 20.),
         egui::Align2::LEFT_TOP,
         "Velocity",
-        egui::FontId::proportional(11.),
+        egui::FontId::proportional(12.0),
         SOFT,
     );
     painter.rect_filled(plot, 4., SLATE);
@@ -607,7 +611,7 @@ fn velocity_lane(
                     egui::Align2::CENTER_BOTTOM
                 },
                 h.velocity.to_string(),
-                egui::FontId::monospace(10.),
+                egui::FontId::monospace(10.5),
                 if inside { INK } else { SOFT },
             );
         }
@@ -623,7 +627,7 @@ fn velocity_lane(
             pos2(plot.right() - 4., plot.top() + 2.),
             egui::Align2::RIGHT_TOP,
             format!("vel {velocity}"),
-            egui::FontId::monospace(10.),
+            egui::FontId::monospace(10.5),
             PAPER,
         );
     }

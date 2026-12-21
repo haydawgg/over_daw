@@ -309,10 +309,13 @@ impl DawApp {
         if let Some(first) = missing.first() {
             self.set_status(
                 format!(
-                    "Collected {} media file(s) into Media/, but {} referenced \
-                     file(s) are missing (first: {})",
-                    mapping.len(),
-                    missing.len(),
+                    "Collected {} into Media/, but {} missing (first: {})",
+                    crate::theme::counted(mapping.len(), "media file"),
+                    if missing.len() == 1 {
+                        "1 referenced file is".to_owned()
+                    } else {
+                        format!("{} referenced files are", missing.len())
+                    },
                     first.display()
                 ),
                 true,
@@ -322,7 +325,10 @@ impl DawApp {
         self.finish_save(project_path, true, false, ui_time);
         if missing.is_empty() && !self.edits.is_dirty() {
             self.set_status(
-                format!("Collected {} media file(s) into Media/", mapping.len()),
+                format!(
+                    "Collected {} into Media/",
+                    crate::theme::counted(mapping.len(), "media file")
+                ),
                 false,
                 ui_time,
             );

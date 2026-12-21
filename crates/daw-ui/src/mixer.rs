@@ -82,6 +82,8 @@ pub struct MixerOutput {
     /// Remove insert `index` from a track. Deferred to the app shell so it
     /// can snapshot live CLAP state before the mutation (see `main.rs`).
     pub fx_remove_request: Option<(u64, usize)>,
+    /// Append an insert to a track. Deferred like `fx_remove_request`.
+    pub fx_add_request: Option<(u64, daw_core::ClapPluginConfig)>,
     /// Move/copy an insert: `(src_track, src_idx, dst_track, dst_idx, clone)`.
     /// Deferred like `fx_remove_request` for snapshot-first ordering.
     pub fx_drop_request: Option<(u64, usize, u64, usize, bool)>,
@@ -526,7 +528,11 @@ impl MixerView {
         // Faders: no trailing fill (a filled rail reads like a level meter).
         ui.visuals_mut().slider_trailing_fill = false;
         ui.horizontal_top(|ui| {
-            let tracks_avail_w = (ui.available_width() - master_strip_w - 16.0).max(150.0);
+            let tracks_avail_w = (ui.available_width()
+                - master_strip_w
+                // The separator, the gap on each side of it, and the strip's outline.
+                - (6.0 + 2.0 * ui.spacing().item_spacing.x + 4.0))
+                .max(150.0);
 
             ui.allocate_ui_with_layout(
                 egui::vec2(tracks_avail_w, strip_h),
@@ -535,6 +541,40 @@ impl MixerView {
                     ui.horizontal(|ui| {
                         ui.label(theme::micro_heading("Tracks"));
                         ui.add_space(8.);
+                        theme::menu_button(
+                            ui,
+                            Button::new("Add")
+                                .with_icon(crate::theme::Icon::Plus)
+                                .small()
+                                .tooltip("Add a track, a return or a group bus"),
+                            |ui| {
+                                use crate::CommandId as Id;
+                                ui.set_min_width(200.0);
+                                for (id, label) in [
+                                    (Id::AddTrack, "Track"),
+                                    (Id::AddAudioTrack, "Audio Track"),
+                                    (Id::DrumTrack, "Drum Track"),
+                                    (Id::ReverbReturn, "Reverb Return"),
+                                    (Id::DelayReturn, "Delay Return"),
+                                    (Id::GroupBus, "Group Bus"),
+                                ] {
+                                    if ui
+                                        .add_enabled(
+                                            track_count < MAX_TRACKS,
+                                            egui::Button::new(label)
+                                                .shortcut_text(id.shortcut(ui.ctx())),
+                                        )
+                                        .on_disabled_hover_text(format!(
+                                            "Maximum {MAX_TRACKS} tracks reached"
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.requests.push(MixerRequest::Run(id));
+                                        ui.close();
+                                    }
+                                }
+                            },
+                        );
                         out.open_submix = ui.add(
                             Button::new("Create Submix…")
                                 .small()
@@ -649,7 +689,20 @@ impl MixerView {
 
                                                 // Track name: a title that selects the track when clicked, with a RET
                                                 // badge reserved at the right edge on return strips.
+                                                // The header around the name answers the same clicks as
+                                                // the name itself. It is added first, so the name stays on top.
                                                 let mut title_rect = egui::Rect::NOTHING;
+                                                let header = ui.interact(
+                                                    egui::Rect::from_min_size(
+                                                        egui::pos2(bar_rect.left(), content_top),
+                                                        egui::vec2(strip_w, 32.0),
+                                                    ),
+                                                    egui::Id::unique("mixer_strip_header").with(track.id),
+                                                    egui::Sense::click(),
+                                                );
+                                                if header.clicked() {
+                                                    *selected_track_id = Some(track.id);
+                                                }
                                                 ui.horizontal(|ui| {
                                                     ui.with_layout(
                                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -684,7 +737,7 @@ impl MixerView {
                                                             if title.double_clicked() {
                                                                 self.renaming = Some((track.id, track.name.clone(), false));
                                                             }
-                                                            title.context_menu(|ui| {
+                                                            let mut menu = |ui: &mut egui::Ui| {
                                                                 if ui.button("Rename").clicked() {
                                                                     self.renaming = Some((track.id, track.name.clone(), false));
                                                                     ui.close();
@@ -720,7 +773,9 @@ impl MixerView {
                                                                     out.discrete_edited = true;
                                                                     ui.close();
                                                                 }
-                                                            });
+                                                            };
+                                                            title.context_menu(&mut menu);
+                                                            header.context_menu(&mut menu);
                                                                 },
                                                             );
                                                         },
@@ -916,20 +971,35 @@ impl MixerView {
                                                     if !frozen_rack
                                                         && track.clap_effects.len()
                                                             < daw_core::MAX_TRACK_EFFECTS
-                                                        && ui
+                                                    {
+                                                        let add_fx = ui
                                                             .add(
                                                                 Button::new("+ FX")
                                                                     .small()
-                                                                    .tooltip(
-                                                                        "Add an insert in the inspector",
-                                                                    ),
-                                                            )
-                                                            .clicked()
-                                                    {
-                                                        *selected_track_id = Some(track.id);
-                                                        out.show_inspector = true;
-                                                        out.inspector_tab = crate::track_inspector::InspectorTab::Fx;
-                                                        out.focus_add_insert = true;
+                                                                    .tooltip("Add an effect to this track"),
+                                                            );
+                                                        let mut picked = None;
+                                                        egui::Popup::menu(&add_fx).show(|ui| {
+                                                            ui.set_min_width(220.0);
+                                                            picked = effect_choices(ui, discovered);
+                                                            ui.separator();
+                                                            if ui
+                                                                .button("Browse in Inspector…")
+                                                                .on_hover_text("Search, scan for plug-ins and see details")
+                                                                .clicked()
+                                                            {
+                                                                *selected_track_id = Some(track.id);
+                                                                out.show_inspector = true;
+                                                                out.inspector_tab =
+                                                                    crate::track_inspector::InspectorTab::Fx;
+                                                                out.focus_add_insert = true;
+                                                                ui.close();
+                                                            }
+                                                        });
+                                                        if let Some(config) = picked {
+                                                            *selected_track_id = Some(track.id);
+                                                            out.fx_add_request = Some((track.id, config));
+                                                        }
                                                     }
                                                 }
 
@@ -1586,20 +1656,30 @@ impl MixerView {
                                                     // drawn below in the same `ui`.
                                                     ui.add_enabled_ui(!frozen, |ui| {
                                                     let mut filter_changed = false;
-                                                    if ui
-                                                        .add(
-                                                            Button::new("Low-pass")
-                                                                .small()
-                                                                .min_width(strip_w - 6.0)
-                                                                .toggled(track.filter.enabled, role::ACCENT, OnStyle::Tint)
-                                                                .tooltip("Low-pass filter on this track"),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        track.filter.enabled = !track.filter.enabled;
-                                                        filter_changed = true;
-                                                        out.discrete_edited = true;
-                                                    }
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                                        let filter = &mut track.filter;
+for (text, name, tip, on) in [
+                                                            ("HPF", "High-pass", "High-pass filter: removes rumble and low mud", &mut filter.high_pass),
+                                                            ("LPF", "Low-pass", "Low-pass filter: rolls off the highs", &mut filter.enabled),
+                                                        ] {
+                                                            if ui
+                                                                .add(
+                                                                    Button::new(text)
+                                                                        .small()
+                                                                        .fixed_width((strip_w - 10.0) * 0.5)
+                                                                        .toggled(*on, role::ACCENT, OnStyle::Tint)
+                                                                        .accessible_label(name)
+                                                                        .tooltip(tip),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                *on = !*on;
+                                                                filter_changed = true;
+                                                                out.discrete_edited = true;
+                                                            }
+                                                        }
+                                                    });
                                                     // Compact pre-fader utility: phase + trim.
                                                     {
                                                         let mut utility_changed = false;
@@ -1624,7 +1704,7 @@ impl MixerView {
                                                             let mut trim = track.input_trim_db;
                                                             ui.label(
                                                                 egui::RichText::new("Trim")
-                                                                    .size(10.0)
+                                                                    .size(10.5)
                                                                     .color(theme::palette::TEXT_MUTED),
                                                             );
                                                             ui.spacing_mut().slider_width = 44.0;
@@ -1661,6 +1741,25 @@ impl MixerView {
                                                                 },
                                                             );
                                                         }
+                                                    }
+                                                    if track.filter.high_pass {
+                                                        let resp = slider_2row(
+                                                            ui,
+                                                            "High-pass",
+                                                            &mut track.filter.high_pass_hz,
+                                                            20.0..=1_000.0,
+                                                            true,
+                                                            Some(80.0),
+                                                            |v, _| theme::format_unit(v, theme::Unit::Hertz),
+                                                            |t| theme::parse_unit(t, theme::Unit::Hertz),
+                                                        )
+                                                        .on_hover_text("High-pass corner: lows below it are removed");
+                                                        filter_changed |= resp.changed();
+                                                        track_continuous_undo(
+                                                            &resp,
+                                                            &mut out.gesture_active,
+                                                            &mut out.discrete_edited,
+                                                        );
                                                     }
                                                     // Collapsed to the toggle pill when bypassed.
                                                     if track.filter.enabled {
@@ -2404,7 +2503,7 @@ impl MixerView {
                                             "Auto {}",
                                             crate::auto_write::automation_mode_label(mode)
                                         ))
-                                        .size(10.0)
+                                        .size(10.5)
                                         .color(theme::palette::TEXT_FAINT),
                                     )
                                     .on_hover_text(
@@ -2567,46 +2666,7 @@ impl MixerView {
                                         let mut picked: Option<daw_core::ClapPluginConfig> = None;
                                         egui::Popup::menu(&add_resp).show(|ui| {
                                             ui.set_min_width(220.0);
-                                            let mut any = false;
-                                            for plugin in discovered.iter().filter(|p| p.is_effect) {
-                                                any = true;
-                                                if ui
-                                                    .selectable_label(false, &plugin.name)
-                                                    .on_hover_text(
-                                                        if daw_engine::clap_host::is_builtin_bundle(
-                                                            &plugin.path,
-                                                        ) {
-                                                            format!(
-                                                                "Built into OverDAW. {}",
-                                                                plugin
-                                                                    .description
-                                                                    .as_deref()
-                                                                    .unwrap_or_default()
-                                                            )
-                                                        } else {
-                                                            plugin.path.display().to_string()
-                                                        },
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    picked = Some(daw_core::ClapPluginConfig {
-                                                        isolated: plugin.default_isolation(),
-                                                        bundle_path: plugin
-                                                            .path
-                                                            .to_string_lossy()
-                                                            .into_owned(),
-                                                        plugin_id: plugin.id.clone(),
-                                                        plugin_name: plugin.name.clone(),
-                                                        ..Default::default()
-                                                    });
-                                                    ui.close();
-                                                }
-                                            }
-                                            if !any {
-                                                ui.weak(
-                                                    "No effects listed. Scan in the Inspector to search the plug-in folders.",
-                                                );
-                                            }
+                                            picked = effect_choices(ui, discovered);
                                         });
                                         if let Some(config) = picked {
                                             out.master_fx_add_request = Some(config);
@@ -2850,7 +2910,7 @@ fn compact_send_row(
                 egui::pos2(rect.left() + 5.0, rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 label,
-                egui::FontId::proportional(10.0),
+                egui::FontId::proportional(10.5),
                 if *level > 0.001 {
                     palette::TEXT
                 } else {
@@ -2922,7 +2982,7 @@ fn paint_fader(
                 egui::pos2(x + 12.0, ty),
                 egui::Align2::LEFT_CENTER,
                 format!("{}", db as i32),
-                egui::FontId::monospace(10.0),
+                egui::FontId::monospace(10.5),
                 palette::TEXT_MUTED,
             );
         }
@@ -3052,7 +3112,7 @@ fn draw_vertical_stereo_meter(ui: &mut egui::Ui, meter: &mut StereoMeterState, s
             clip_rect.center(),
             egui::Align2::CENTER_CENTER,
             "CLIP",
-            egui::FontId::monospace(11.0),
+            egui::FontId::monospace(12.0),
             theme::palette::HIGHLIGHT,
         );
     }
@@ -3181,7 +3241,7 @@ fn paint_meter_scale(ui: &egui::Ui, column: egui::Rect, meter_left: f32, x: f32)
             egui::pos2(x + 4.0, y),
             egui::Align2::LEFT_CENTER,
             format!("{}", db as i32),
-            egui::FontId::monospace(10.0),
+            egui::FontId::monospace(10.5),
             palette::TEXT_MUTED,
         );
     }
@@ -3233,6 +3293,48 @@ pub(crate) fn level_position(db: f32) -> f32 {
 /// -12 to -3 dB, above -3 dB), so headroom reads at a glance. Unlit zones show faintly.
 /// `vertical` meters fill bottom-up, horizontal ones left to right.
 /// A compact plug-in slot on a strip: a small caption and the plug-in's name.
+/// The installed effects as menu rows; returns the one clicked.
+fn effect_choices(
+    ui: &mut egui::Ui,
+    discovered: &[daw_engine::DiscoveredClapPlugin],
+) -> Option<daw_core::ClapPluginConfig> {
+    let mut picked = None;
+    let mut any = false;
+    egui::ScrollArea::vertical()
+        .max_height(360.0)
+        .show(ui, |ui| {
+            for plugin in discovered.iter().filter(|p| p.is_effect) {
+                any = true;
+                let tip = if daw_engine::clap_host::is_builtin_bundle(&plugin.path) {
+                    format!(
+                        "Built into OverDAW. {}",
+                        plugin.description.as_deref().unwrap_or_default()
+                    )
+                } else {
+                    plugin.path.display().to_string()
+                };
+                if ui
+                    .selectable_label(false, &plugin.name)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    picked = Some(daw_core::ClapPluginConfig {
+                        isolated: plugin.default_isolation(),
+                        bundle_path: plugin.path.to_string_lossy().into_owned(),
+                        plugin_id: plugin.id.clone(),
+                        plugin_name: plugin.name.clone(),
+                        ..Default::default()
+                    });
+                    ui.close();
+                }
+            }
+        });
+    if !any {
+        ui.weak("No effects listed. Scan in the Inspector to search the plug-in folders.");
+    }
+    picked
+}
+
 fn plugin_slot(
     ui: &mut egui::Ui,
     width: f32,
@@ -3260,7 +3362,7 @@ fn plugin_slot(
         egui::pos2(rect.left() + 5.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         caption,
-        egui::FontId::proportional(10.0),
+        egui::FontId::proportional(10.5),
         palette::TEXT_FAINT,
     );
     // Ellipsize before the status dot at the right edge instead of cutting a
@@ -3272,7 +3374,7 @@ fn plugin_slot(
     };
     let mut job = egui::text::LayoutJob::simple_singleline(
         strip_plugin_name(name).to_owned(),
-        egui::FontId::proportional(11.0),
+        egui::FontId::proportional(12.0),
         color,
     );
     job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 48.0).max(12.0));

@@ -296,7 +296,7 @@ pub(crate) fn paint_eq_crosshair(
     };
     let galley = painter.layout_no_wrap(
         label,
-        egui::FontId::monospace(10.0),
+        egui::FontId::monospace(10.5),
         crate::theme::palette::TEXT,
     );
     let pill = align

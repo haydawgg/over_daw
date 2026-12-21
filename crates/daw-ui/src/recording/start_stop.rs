@@ -537,11 +537,22 @@ impl DawApp {
                 clip.takes = takes;
                 clip.active_take = active_pass;
             }
+            let replaced = if overdub {
+                String::new()
+            } else {
+                let span = (region.start_tick, region.end_tick);
+                super::takes::replaced_text(
+                    self.project.replace_midi_under(track_id, clip_id, span),
+                )
+            };
             self.selected_track_id = Some(track_id);
             self.selected_clip = Some(SelectedClip::Midi(clip_id));
 
             self.set_status(
-                format!("Recorded {note_total} MIDI note(s) into clip"),
+                format!(
+                    "Recorded {}{replaced}",
+                    crate::theme::counted(note_total, "MIDI note")
+                ),
                 false,
                 ui_time,
             );
@@ -661,7 +672,10 @@ impl DawApp {
                 self.selected_clip = Some(SelectedClip::Midi(existing_id));
 
                 self.set_status(
-                    format!("Overdubbed {note_count} MIDI note(s) into clip"),
+                    format!(
+                        "Overdubbed {} into clip",
+                        crate::theme::counted(note_count, "MIDI note")
+                    ),
                     false,
                     ui_time,
                 );
@@ -693,11 +707,25 @@ impl DawApp {
                     point.channel,
                 );
             }
+            let replaced = if overdub {
+                String::new()
+            } else {
+                let span = (
+                    start_tick,
+                    start_tick.saturating_add(rel_end.max(captured_end)),
+                );
+                super::takes::replaced_text(
+                    self.project.replace_midi_under(track_id, clip_id, span),
+                )
+            };
             self.selected_track_id = Some(track_id);
             self.selected_clip = Some(SelectedClip::Midi(clip_id));
 
             self.set_status(
-                format!("Recorded {note_count} MIDI note(s) into clip"),
+                format!(
+                    "Recorded {}{replaced}",
+                    crate::theme::counted(note_count, "MIDI note")
+                ),
                 false,
                 ui_time,
             );

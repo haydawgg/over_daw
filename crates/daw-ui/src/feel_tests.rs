@@ -797,6 +797,10 @@ fn mixer_add_fx_reveals_the_selected_strips_rack() {
         let label = if width > 1000. { "+ FX" } else { "FX:" };
         w.click_at(w.find(label).center());
         w.settle();
+        if width > 1000. {
+            w.click_at(w.find("Browse in Inspector…").center());
+            w.settle();
+        }
         assert!(w.app.layout.show_mixer_inspector || w.app.layout.show_compact_inspector);
         assert_eq!(
             w.app.layout.inspector_tab,
@@ -1078,4 +1082,62 @@ fn transcription_setup_footer_fits_a_compact_window() {
     window.settle();
     let analyze = window.find("Analyze");
     assert!(window.screen.contains_rect(analyze), "{analyze:?}");
+}
+
+#[test]
+fn mixer_strip_adds_an_effect_without_leaving_the_mixer() {
+    let mut w = Window::new(1920., 1080.);
+    w.view(true);
+    w.settle();
+    let before = w.app.project.tracks[0].clap_effects.len();
+    let undo = w.app.edits.undo_len();
+    w.click_at(w.find("+ FX").center());
+    w.settle();
+    w.click_at(w.find("OverDAW Delay").center());
+    w.settle();
+    let effects = &w.app.project.tracks[0].clap_effects;
+    assert_eq!(effects.len(), before + 1);
+    assert_eq!(effects[before].plugin_id, daw_core::BUILTIN_DELAY_ID);
+    assert_eq!(w.app.edits.undo_len(), undo + 1);
+    assert!(!w.app.layout.show_mixer_inspector);
+}
+
+#[test]
+fn arming_follows_the_selection_without_an_undo_step_or_unsaved_change() {
+    let mut w = Window::new(1280., 800.);
+    w.settle();
+    let first = w.app.project.tracks[0].id;
+    let second = w.app.project.tracks[1].id;
+    crate::recording::set_track_armed_exclusive(&mut w.app.project, first, true);
+    let saved = w.app.project.clone();
+    w.app.edits.reset(&saved, false);
+    let armed = |w: &Window| {
+        w.app
+            .project
+            .tracks
+            .iter()
+            .filter(|t| t.armed)
+            .map(|t| t.id)
+            .collect::<Vec<_>>()
+    };
+
+    w.app.selected_track_id = Some(second);
+    w.app.selected_clip = None;
+    w.settle();
+    assert_eq!(armed(&w), [second]);
+    w.app.update_dirty_state();
+    assert!(!w.app.edits.is_dirty());
+    assert_eq!(w.app.edits.undo_len(), 0);
+
+    // A deliberate multi-track setup is left alone, and so is everything
+    // once the option is off.
+    crate::recording::set_track_armed(&mut w.app.project, first, true);
+    w.app.selected_track_id = Some(first);
+    w.settle();
+    assert_eq!(armed(&w).len(), 2);
+    crate::recording::set_track_armed(&mut w.app.project, second, false);
+    w.app.recording.arm_follows = false;
+    w.app.selected_track_id = Some(second);
+    w.settle();
+    assert_eq!(armed(&w), [first]);
 }

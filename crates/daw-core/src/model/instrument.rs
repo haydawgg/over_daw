@@ -116,25 +116,51 @@ impl Default for SynthPatch {
     }
 }
 
-/// Per-track 12 dB/oct low-pass filter settings.
+/// Per-track 12 dB/oct low-pass and high-pass filter settings. The two are
+/// switched separately; `enabled`, `cutoff_hz` and `resonance` are the low-pass.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct FilterParams {
     pub enabled: bool,
     pub cutoff_hz: f32,
     pub resonance: f32,
+    /// Removes rumble and low mud below `high_pass_hz`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub high_pass: bool,
+    #[serde(
+        default = "default_high_pass_hz",
+        skip_serializing_if = "is_default_high_pass_hz"
+    )]
+    pub high_pass_hz: f32,
+}
+
+const fn default_high_pass_hz() -> f32 {
+    FilterParams::DEFAULT.high_pass_hz
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes a reference"
+)]
+fn is_default_high_pass_hz(hz: &f32) -> bool {
+    *hz == FilterParams::DEFAULT.high_pass_hz
 }
 
 impl Default for FilterParams {
     fn default() -> Self {
-        Self {
-            enabled: false,
-            cutoff_hz: 8_000.0,
-            resonance: 0.15,
-        }
+        Self::DEFAULT
     }
 }
 
 impl FilterParams {
+    /// Both filters off.
+    pub const DEFAULT: Self = Self {
+        enabled: false,
+        cutoff_hz: 8_000.0,
+        resonance: 0.15,
+        high_pass: false,
+        high_pass_hz: 80.0,
+    };
+
     /// Clamps cutoff and resonance to stable finite audio ranges.
     #[must_use]
     pub fn sanitized(self) -> Self {
@@ -152,6 +178,12 @@ impl FilterParams {
             enabled: self.enabled,
             cutoff_hz,
             resonance,
+            high_pass: self.high_pass,
+            high_pass_hz: if self.high_pass_hz.is_finite() {
+                self.high_pass_hz.clamp(20.0, 1_000.0)
+            } else {
+                Self::DEFAULT.high_pass_hz
+            },
         }
     }
 }

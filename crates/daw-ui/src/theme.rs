@@ -28,18 +28,19 @@ pub mod radius {
     pub const LG: u8 = 16;
 }
 
-/// Tonal roles for the opt-in Pattern Desk. Other workspaces are unchanged.
+/// The opt-in Pattern Desk's names for the shared surfaces and roles.
 pub mod pattern_desk {
+    use super::{palette, role};
     use eframe::egui::Color32;
-    pub const INK: Color32 = Color32::from_rgb(17, 27, 30);
-    pub const SLATE: Color32 = Color32::from_rgb(34, 49, 51);
-    pub const EDGE: Color32 = Color32::from_rgb(69, 91, 89);
-    pub const PAPER: Color32 = Color32::from_rgb(237, 238, 217);
-    pub const SOFT: Color32 = Color32::from_rgb(171, 191, 183);
-    pub const MINT: Color32 = Color32::from_rgb(129, 224, 183);
-    pub const BRASS: Color32 = Color32::from_rgb(244, 191, 115);
-    pub const CORAL: Color32 = Color32::from_rgb(240, 158, 141);
-    pub const STRIPE: Color32 = Color32::from_rgb(45, 65, 66);
+    pub const INK: Color32 = palette::BG1;
+    pub const SLATE: Color32 = palette::BG3;
+    pub const EDGE: Color32 = palette::LINE_SOFT;
+    pub const PAPER: Color32 = palette::TEXT;
+    pub const SOFT: Color32 = palette::TEXT_MUTED;
+    pub const MINT: Color32 = role::ACCENT;
+    pub const BRASS: Color32 = role::LOOP;
+    pub const CORAL: Color32 = role::DANGER;
+    pub const STRIPE: Color32 = palette::BG4;
 }
 
 /// Surface and text colors (Material 3 Dark cool slate-navy tonal ramp).
@@ -143,13 +144,13 @@ pub mod grid {
     /// Rows outside the chosen scale.
     pub const ROW_OFF_SCALE: Color32 = Color32::from_rgb(11, 13, 18);
     /// Octave lines in the piano roll, bar lines in the arrangement.
-    pub const MAJOR_LINE: Color32 = Color32::from_rgb(48, 56, 70);
+    pub const MAJOR_LINE: Color32 = Color32::from_rgb(74, 85, 106);
     /// Row lines in the piano roll, beat lines in the arrangement.
-    pub const MINOR_LINE: Color32 = Color32::from_rgb(31, 36, 46);
+    pub const MINOR_LINE: Color32 = Color32::from_rgb(42, 49, 62);
     /// Piano-roll vertical lines: bar, beat and subdivision.
-    pub const BAR_LINE: Color32 = Color32::from_rgb(84, 96, 118);
-    pub const BEAT_LINE: Color32 = Color32::from_rgb(52, 60, 74);
-    pub const SUB_LINE: Color32 = Color32::from_rgb(34, 40, 50);
+    pub const BAR_LINE: Color32 = Color32::from_rgb(112, 126, 152);
+    pub const BEAT_LINE: Color32 = Color32::from_rgb(72, 82, 102);
+    pub const SUB_LINE: Color32 = Color32::from_rgb(46, 53, 67);
     /// Arrangement lane background.
     pub const LANE: Color32 = Color32::from_rgb(15, 18, 25);
     /// Lane of the selected track.
@@ -260,10 +261,11 @@ pub mod role {
     pub const ACCENT: Color32 = Color32::from_rgb(138, 180, 248);
     /// Ink on filled Primary buttons (`#062E6F`, WCAG AA/AAA on `ACCENT`).
     pub const ON_PRIMARY: Color32 = Color32::from_rgb(6, 46, 111);
-    /// Tonal container for selected segments & active tonal chips (`#1D3557`).
-    pub const PRIMARY_CONTAINER: Color32 = Color32::from_rgb(29, 53, 87);
-    /// Text/icon inside `PRIMARY_CONTAINER` (`#D3E3FD`).
-    pub const ON_PRIMARY_CONTAINER: Color32 = Color32::from_rgb(211, 227, 253);
+    /// Tonal container for selected segments & active tonal chips (`#345282`),
+    /// clearly brighter than a control at rest.
+    pub const PRIMARY_CONTAINER: Color32 = Color32::from_rgb(52, 82, 130);
+    /// Text/icon inside `PRIMARY_CONTAINER` (`#EEF4FF`).
+    pub const ON_PRIMARY_CONTAINER: Color32 = Color32::from_rgb(238, 244, 255);
     /// Hover accent (`#A8C7FA`).
     pub const ACCENT_HOVER: Color32 = Color32::from_rgb(168, 199, 250);
     /// Unified keyboard focus ring across all editors.
@@ -274,6 +276,9 @@ pub mod role {
     pub const READOUT: Color32 = Color32::from_rgb(228, 233, 241);
     /// Record arm and recording.
     pub const RECORD: Color32 = Color32::from_rgb(198, 60, 68);
+    /// The record dot on a dark control: `RECORD` itself is a fill for white
+    /// text and too dark to stand out as a glyph.
+    pub const RECORD_ICON: Color32 = Color32::from_rgb(242, 98, 104);
     /// Mute (magenta-rose: distinct hue from record red).
     pub const MUTE: Color32 = Color32::from_rgb(202, 100, 180);
     /// Solo.
@@ -287,7 +292,7 @@ pub mod role {
     /// Playing transport.
     pub const PLAY: Color32 = Color32::from_rgb(76, 188, 120);
     /// Destructive actions.
-    pub const DANGER: Color32 = Color32::from_rgb(218, 82, 82);
+    pub const DANGER: Color32 = Color32::from_rgb(234, 108, 104);
     /// M3 Dark error container (`#3B1E24`) for error snackbars and alerts.
     pub const DANGER_CONTAINER: Color32 = Color32::from_rgb(59, 30, 36);
     /// Text/icon on `DANGER_CONTAINER` (`#FFB4AB`).
@@ -507,10 +512,10 @@ fn apply_style(style: &mut egui::Style) {
     v.widgets.hovered = widget(BG4, BG0, BORDER_STRONG, Color32::WHITE, 0.0);
     v.widgets.active = widget(BG4, BG2, role::ACCENT, Color32::WHITE, 0.0);
     v.widgets.open = widget(BG4, BG3, role::ACCENT, Color32::WHITE, 0.0);
-    // Themed widgets carry their own Material 3 disabled tokens (quiet BG3 wash +
-    // TEXT_FAINT ink); egui's blanket 50 % opacity dim would mute those tokens a
-    // second time and push disabled text below 3.5:1 contrast.
-    v.disabled_alpha = 1.0;
+    // Plain egui widgets (menu rows, labels, checkboxes) have no disabled colors
+    // of their own, so fade them. Themed widgets carry their own quiet disabled
+    // tokens and undo the fade with `own_painter`.
+    v.disabled_alpha = DISABLED_ALPHA;
 
     let s = &mut style.spacing;
     s.item_spacing = vec2(8.0, 8.0);
@@ -526,6 +531,19 @@ fn apply_style(style: &mut egui::Style) {
     s.scroll.interact_handle_opacity = 0.6;
     style.drag_value_text_style = egui::TextStyle::Monospace;
     style.animation_time = ANIMATION_TIME;
+}
+
+/// Opacity of disabled plain egui widgets.
+const DISABLED_ALPHA: f32 = 0.5;
+
+/// The painter for a widget that draws its own disabled look, without egui's
+/// blanket fade on top of it.
+fn own_painter(ui: &Ui) -> egui::Painter {
+    let mut painter = ui.painter().clone();
+    if !ui.is_enabled() {
+        painter.set_opacity(painter.opacity() / DISABLED_ALPHA);
+    }
+    painter
 }
 
 /// Seconds for egui's eased transitions and the app's own glides.
@@ -838,9 +856,9 @@ impl Button {
                 fill: if color == role::ACCENT {
                     role::PRIMARY_CONTAINER
                 } else {
-                    mix(BG2, color, 0.22)
+                    mix(BG2, color, 0.34)
                 },
-                border: Color32::TRANSPARENT,
+                border: color.gamma_multiply(0.7),
                 text: if color == role::ACCENT {
                     role::ON_PRIMARY_CONTAINER
                 } else {
@@ -849,7 +867,9 @@ impl Button {
             },
             (Some((false, _, _)), _) | (None, Kind::Secondary) => Look {
                 fill: BG3,
-                border: Color32::TRANSPARENT,
+                // Without an edge the button disappears on a selected row or
+                // strip, whose fill is nearly the same.
+                border: BORDER,
                 text: TEXT,
             },
             (None, Kind::Primary) => Look {
@@ -911,7 +931,7 @@ impl Button {
                 text: role::ON_PRIMARY,
             },
             (None, Kind::Danger) => Look {
-                fill: mix(role::DANGER, BG1, 0.18),
+                fill: mix(role::DANGER, BG1, 0.42),
                 border: role::DANGER,
                 text: Color32::WHITE,
             },
@@ -1027,7 +1047,7 @@ impl Widget for Button {
             } else {
                 size.radius()
             }));
-            let painter = ui.painter();
+            let painter = &own_painter(ui);
             painter.rect(
                 rect,
                 radius,
@@ -1647,7 +1667,7 @@ impl Widget for Switch<'_> {
             let track_fill = mix(off_track, on_track, anim);
             let off_stroke = mix(palette::BORDER, palette::BORDER_STRONG, hover);
             let stroke_alpha = 1.0 - anim;
-            let painter = ui.painter();
+            let painter = &own_painter(ui);
             painter.rect(
                 track_rect,
                 CornerRadius::same(9),
@@ -1806,7 +1826,7 @@ impl Dropdown {
                 .kind(Kind::Secondary)
                 .look(enabled, hover, press);
             let radius = CornerRadius::same(size.radius());
-            let painter = ui.painter();
+            let painter = &own_painter(ui);
             painter.rect(
                 rect,
                 radius,
@@ -2463,7 +2483,7 @@ impl Widget for Slider<'_> {
                 enabled && response.has_focus(),
                 crate::motion::duration(ui.ctx(), 0.10),
             );
-            let painter = ui.painter();
+            let painter = &own_painter(ui);
             let center = rect.center();
             let thumb_size = if self.vertical {
                 vec2(THUMB.y, THUMB.x)
@@ -2648,14 +2668,143 @@ fn remember_slider(response: &Response) {
     });
 }
 
-/// A native egui slider, including its number field, participates in the
-/// same arrow-key ownership as the themed faders.
-pub(crate) fn native_slider(ui: &mut Ui, slider: egui::Slider<'_>) -> Response {
-    let response = ui.add(slider);
-    if response.has_focus() {
-        remember_slider(&response);
+type Formatter<'a> = Box<dyn Fn(f64, std::ops::RangeInclusive<usize>) -> String + 'a>;
+type Parser<'a> = Box<dyn Fn(&str) -> Option<f64> + 'a>;
+
+/// A themed [`Slider`] with an editable number and an optional caption after
+/// it. Showing a value never clamps or rounds it; only an edit does.
+#[must_use = "add it with `ui.add(...)`"]
+pub struct ValueSlider<'a> {
+    value: &'a mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    text: String,
+    suffix: &'static str,
+    logarithmic: bool,
+    decimals: Option<usize>,
+    step: Option<f32>,
+    formatter: Option<Formatter<'a>>,
+    parser: Option<Parser<'a>>,
+}
+
+impl<'a> ValueSlider<'a> {
+    pub fn new(value: &'a mut f32, range: std::ops::RangeInclusive<f32>) -> Self {
+        Self {
+            value,
+            range,
+            text: String::new(),
+            suffix: "",
+            logarithmic: false,
+            decimals: None,
+            step: None,
+            formatter: None,
+            parser: None,
+        }
     }
-    response
+
+    pub fn text(mut self, text: impl Into<String>) -> Self {
+        self.text = text.into();
+        self
+    }
+
+    pub fn suffix(mut self, suffix: &'static str) -> Self {
+        self.suffix = suffix;
+        self
+    }
+
+    pub fn logarithmic(mut self, logarithmic: bool) -> Self {
+        self.logarithmic = logarithmic;
+        self
+    }
+
+    pub fn fixed_decimals(mut self, decimals: usize) -> Self {
+        self.decimals = Some(decimals);
+        self
+    }
+
+    pub fn step_by(mut self, step: f32) -> Self {
+        self.step = Some(step);
+        self
+    }
+
+    pub fn custom_formatter(
+        mut self,
+        formatter: impl Fn(f64, std::ops::RangeInclusive<usize>) -> String + 'a,
+    ) -> Self {
+        self.formatter = Some(Box::new(formatter));
+        self
+    }
+
+    pub fn custom_parser(mut self, parser: impl Fn(&str) -> Option<f64> + 'a) -> Self {
+        self.parser = Some(Box::new(parser));
+        self
+    }
+}
+
+impl Widget for ValueSlider<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        ui.horizontal(|ui| {
+            let (lo, hi) = (*self.range.start(), *self.range.end());
+            let mut moved = *self.value;
+            let mut slider = ui.add(
+                Slider::new(&mut moved, self.range.clone())
+                    .logarithmic(self.logarithmic)
+                    .label(self.text.as_str()),
+            );
+            let edited = slider.is_pointer_button_down_on() || slider.has_focus();
+            if edited && moved != *self.value {
+                *self.value = self.step.map_or(moved, |step| {
+                    (lo + ((moved - lo) / step).round() * step).clamp(lo, hi)
+                });
+            } else {
+                slider.flags.remove(egui::response::Flags::CHANGED);
+            }
+            let speed = f64::from(self.step.unwrap_or_else(|| {
+                if self.logarithmic {
+                    (self.value.abs() * 0.01).max((hi - lo) * 1.0e-5)
+                } else {
+                    (hi - lo) / 300.0
+                }
+            }));
+            let mut field = egui::DragValue::new(self.value)
+                .range(self.range)
+                .clamp_existing_to_range(false)
+                .speed(speed)
+                .suffix(self.suffix);
+            field = match self.decimals {
+                Some(decimals) => field.fixed_decimals(decimals),
+                None => field.max_decimals(3),
+            };
+            if let Some(formatter) = self.formatter {
+                field = field.custom_formatter(formatter);
+            }
+            if let Some(parser) = self.parser {
+                field = field.custom_parser(parser);
+            }
+            let field = ui
+                .scope(|ui| {
+                    recess_values(ui);
+                    ui.add(field)
+                })
+                .inner;
+            if !self.text.is_empty() {
+                ui.label(self.text);
+            }
+            slider.union(field)
+        })
+        .inner
+    }
+}
+
+/// The filled triangle egui draws on a `ComboBox`, replaced by the chevron of
+/// [`Dropdown`].
+pub fn combo_icon(ui: &Ui, rect: Rect, visuals: &egui::style::WidgetVisuals, _open: bool) {
+    paint_icon(
+        ui.painter(),
+        Icon::ChevronDown,
+        rect.center(),
+        7.0,
+        visuals.text_color(),
+    );
 }
 
 /// Whether a slider currently owns keyboard focus. Editors drawn
@@ -2950,6 +3099,11 @@ fn stepped_nudge(
     let fifths = *carry + units;
     *carry = fifths % 5.;
     (fifths / 5.).trunc() * step
+}
+
+/// `1 track` / `3 tracks`, for status text.
+pub fn counted(count: usize, noun: &str) -> String {
+    format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
 }
 
 #[cfg(test)]

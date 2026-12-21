@@ -22,6 +22,8 @@ pub(crate) enum MixerRequest {
     /// Recall snapshot slot `0` (A) or `1` (B).
     RecallMix(usize),
     AddVca,
+    /// A command from the Mixer's Add menu.
+    Run(crate::CommandId),
     /// Delete a track (a VCA strip's Delete): its members' links go with it.
     DeleteTrack(u64),
 }
@@ -100,9 +102,7 @@ impl MixerView {
             .show(ui, |ui| {
                 ui.set_min_width(260.0);
                 let mut target = self.loudness_target.unwrap_or(-14.0);
-                if theme::native_slider(
-                    ui,
-                    egui::Slider::new(&mut target, -30.0..=-6.0)
+                if ui.add(crate::theme::ValueSlider::new(&mut target, -30.0..=-6.0)
                         .step_by(0.5)
                         .text("Target LUFS"),
                 )
@@ -277,7 +277,7 @@ impl MixerView {
                             if members.is_empty() {
                                 ui.label(
                                     egui::RichText::new("Assign tracks from their Output menu")
-                                        .size(11.0)
+                                        .size(12.0)
                                         .color(palette::TEXT_FAINT),
                                 );
                             }
@@ -285,7 +285,7 @@ impl MixerView {
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(name)
-                                            .size(11.0)
+                                            .size(12.0)
                                             .color(palette::TEXT_MUTED),
                                     )
                                     .truncate(),
@@ -402,7 +402,7 @@ impl DawApp {
     }
 
     /// Applies the Mixer's queued requests, each as one undo step.
-    pub(crate) fn apply_mixer_requests(&mut self, ui_time: f64) {
+    pub(crate) fn apply_mixer_requests(&mut self, ctx: &egui::Context, ui_time: f64) {
         for request in std::mem::take(&mut self.mixer.requests) {
             let locked = self.recording.session.is_some()
                 || self.recording.is_finalizing()
@@ -418,6 +418,7 @@ impl DawApp {
                 MixerRequest::RecallMix(slot) => {
                     self.edit(Sync::TRACKS, |app| app.project.recall_mix(slot));
                 }
+                MixerRequest::Run(id) => self.run_command(id, ctx, ui_time),
                 MixerRequest::AddVca => self.edit(Sync::NONE, |app| app.add_vca(ui_time)),
                 MixerRequest::DeleteTrack(id) => {
                     if self.recording.protects_track(id) || !self.project.can_delete_track(id) {

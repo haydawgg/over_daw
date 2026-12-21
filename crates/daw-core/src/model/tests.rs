@@ -2360,6 +2360,7 @@ fn ensure_valid_next_id_recovers_stale_counter_and_compile_includes_muted_tracks
         enabled: true,
         cutoff_hz: f32::NAN,
         resonance: 9.0,
+        ..FilterParams::DEFAULT
     }
     .sanitized();
     assert_eq!(bad_filter.cutoff_hz, 8_000.0);

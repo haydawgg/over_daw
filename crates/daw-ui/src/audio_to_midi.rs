@@ -136,7 +136,7 @@ impl Default for AudioToMidiPanel {
 impl AudioToMidiPanel {
     fn draw_source_options(&mut self, ui: &mut egui::Ui) {
         let previous = self.mode;
-        egui::ComboBox::from_label("Source type")
+        egui::ComboBox::from_label("Source type").icon(crate::theme::combo_icon)
                             .selected_text(match self.mode {
                                 TranscriptionMode::SingleInstrument(_) => "Single instrument",
                                 TranscriptionMode::Melody => "Vocals / solo melody",
@@ -182,13 +182,14 @@ impl AudioToMidiPanel {
                                     );
                                 } else {
                                     ui.label(
-                                        "MuScriptor (requires an ONNX build: --features onnx)",
+                                        "MuScriptor Multi-Instrument (not included in this version)",
                                     );
                                 }
                             });
         ui.add_space(6.0);
         if let TranscriptionMode::SingleInstrument(kind) = &mut self.mode {
             egui::ComboBox::from_label("Instrument")
+                .icon(crate::theme::combo_icon)
                 .selected_text(kind.label())
                 .show_ui(ui, |ui| {
                     for choice in [
@@ -244,18 +245,26 @@ impl AudioToMidiPanel {
             );
             ui.selectable_value(&mut self.quality, Quality::CrossCheck, "Cross-check")
                 .on_hover_text(
-                    "Check attacks, expression and piano sustain. ONNX builds download CREPE Tiny for voice, guitar and bass on first use.",
+                    if cfg!(feature = "onnx") {
+                        "Check attacks, expression and piano sustain. Downloads CREPE Tiny for voice, guitar and bass on first use."
+                    } else {
+                        "Check attacks, expression and piano sustain."
+                    },
                 );
         });
 
-        ui.add(egui::Slider::new(&mut self.onset_threshold, 0.05..=0.95).text("Onset threshold"));
+        ui.add(
+            crate::theme::ValueSlider::new(&mut self.onset_threshold, 0.05..=0.95)
+                .text("Onset threshold"),
+        );
         if mode != TranscriptionMode::Drums {
             ui.add(
-                egui::Slider::new(&mut self.frame_threshold, 0.05..=0.9).text("Frame threshold"),
+                crate::theme::ValueSlider::new(&mut self.frame_threshold, 0.05..=0.9)
+                    .text("Frame threshold"),
             );
             let min_ms = self.min_note_secs * 1000.0;
             ui.add(
-                egui::Slider::new(&mut self.min_note_secs, 0.02..=0.5)
+                crate::theme::ValueSlider::new(&mut self.min_note_secs, 0.02..=0.5)
                     .text(format!("Min note length ({min_ms:.0} ms)")),
             );
         }
@@ -491,9 +500,9 @@ impl DawApp {
         {
             let free = daw_core::MAX_TRACKS.saturating_sub(existing_count);
             let message = format!(
-                "Not enough track slots: {} stem(s) selected but only {free} free \
+                "Not enough track slots: {} selected but only {free} free \
                  (the project limit is {})",
-                enabled_stems.len(),
+                crate::theme::counted(enabled_stems.len(), "stem"),
                 daw_core::MAX_TRACKS
             );
             self.audio_to_midi.error = Some(message.clone());
@@ -631,8 +640,9 @@ impl DawApp {
         let free = daw_core::MAX_TRACKS.saturating_sub(existing);
         if needed > free {
             let message = format!(
-                "This import needs {needed} track(s) but only {free} of {} are free. \
+                "This import needs {} but only {free} of {} are free. \
                  Turn off some instruments{} or enable \"Replace current tracks\".",
+                crate::theme::counted(needed, "track"),
                 daw_core::MAX_TRACKS,
                 if options.include_muted_audio_stems {
                     " or the muted A/B audio stems"
@@ -722,9 +732,10 @@ impl DawApp {
         );
         self.set_status(
             format!(
-                "Imported {}: {} track(s), {note_count} notes, {tempo_note} ({}, {})",
+                "Imported {}: {}, {}, {tempo_note} ({}, {})",
                 review.result.title,
-                created.len(),
+                crate::theme::counted(created.len(), "track"),
+                crate::theme::counted(note_count, "note"),
                 review.result.separator_label,
                 review.result.transcriber_label
             ),
@@ -1035,7 +1046,7 @@ impl DawApp {
                 } else {
                     "Import Audio to MIDI"
                 })
-                .size(16.0),
+                .size(15.0),
             );
             ui.add_space(4.0);
 
@@ -1058,13 +1069,13 @@ impl DawApp {
                         review.result.transcriber_label,
                         key_str
                     ))
-                    .size(11.5)
+                    .size(12.0)
                     .color(crate::theme::palette::TEXT_MUTED),
                 );
                 for warning in &review.result.warnings {
                     ui.label(
                         egui::RichText::new(warning)
-                            .size(11.5)
+                            .size(12.0)
                             .color(ui.visuals().error_fg_color),
                     );
                 }
@@ -1188,7 +1199,7 @@ impl DawApp {
                                                     pan_label,
                                                     bend_info
                                                 ))
-                                                .size(11.0)
+                                                .size(12.0)
                                                 .color(crate::theme::palette::TEXT_FAINT),
                                             );
                                         });
@@ -1199,7 +1210,7 @@ impl DawApp {
                                                 egui::ComboBox::from_id_salt((
                                                     "a2m_inst_choice",
                                                     idx,
-                                                ))
+                                                )).icon(crate::theme::combo_icon)
                                                 .width(210.0)
                                                 .selected_text(choice_label(current))
                                                 .show_ui(ui, |ui| {
@@ -1342,7 +1353,7 @@ impl DawApp {
                         self.audio_to_midi.quantize_strength,
                         self.audio_to_midi.quantize_per_instrument,
                     );
-                    egui::ComboBox::from_id_salt("a2m_quantize_review")
+                    egui::ComboBox::from_id_salt("a2m_quantize_review").icon(crate::theme::combo_icon)
                         .selected_text(quantize_label(current.0, current.1))
                         .show_ui(ui, |ui| {
                             for (strength, per_instrument) in
@@ -1410,18 +1421,17 @@ impl DawApp {
                 feature = "migraphx"
             )) {
                 egui::Frame::new()
-                    .fill(crate::theme::role::DANGER_CONTAINER)
+                    .fill(crate::theme::palette::CARD)
                     .corner_radius(6.0)
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
                         ui.label(
                             egui::RichText::new(
-                                "This build uses local DSP. Enable neural transcription \
-                                 for Basic Pitch, HTDemucs and OaF drums \
-                                 with: cargo run -p daw-ui --features onnx (or cuda/rocm on supported GPUs)",
+                                "This version uses the standard converter. Clear, single-instrument \
+                                 recordings convert best; check the result of a full mix by ear.",
                             )
-                            .size(11.5)
-                            .color(crate::theme::role::ON_DANGER_CONTAINER),
+                            .size(12.0)
+                            .color(crate::theme::palette::TEXT_MUTED),
                         );
                     });
                 ui.add_space(8.0);
@@ -1986,7 +1996,7 @@ mod tests {
             "review kept for adjustment"
         );
         let error = app.audio_to_midi.error.clone().unwrap_or_default();
-        assert!(error.contains("needs 2 track(s)"), "{error}");
+        assert!(error.contains("needs 2 tracks"), "{error}");
     }
 
     #[test]

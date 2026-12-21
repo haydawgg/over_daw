@@ -111,6 +111,18 @@ impl SampleBrowser {
         browser
     }
 
+    /// Lists the Starter Sounds folder once, for a browser that never had it.
+    pub(crate) fn offer_starter_sounds(mut self, already: bool) -> Self {
+        if !already && let Some(folder) = crate::starter_sounds::folder() {
+            if self.open {
+                self.add_folder(folder);
+            } else if !self.folders.contains(&folder) {
+                self.folders.push(folder);
+            }
+        }
+        self
+    }
+
     /// Rescans every configured folder for audio files on a background
     /// thread (session-tagged, mirroring `MediaLoader`) so `refresh()` never
     /// stalls the UI thread. Call [`Self::poll_scans`] each frame; replies
@@ -123,7 +135,13 @@ impl SampleBrowser {
         self.is_scanning = true;
         std::thread::spawn(move || {
             let mut files = Vec::new();
+            let starter = crate::starter_sounds::folder();
             for folder in &folders {
+                if starter.as_ref() == Some(folder)
+                    && let Err(err) = crate::starter_sounds::write_missing(folder)
+                {
+                    eprintln!("Could not write the starter sounds: {err}");
+                }
                 collect_audio_files(folder, 0, &mut files);
             }
             files.sort();
@@ -349,7 +367,7 @@ fn plugin_star(ui: &mut egui::Ui, favorite: bool, name: &str) -> bool {
         rect.center(),
         egui::Align2::CENTER_CENTER,
         if favorite { "★" } else { "☆" },
-        egui::FontId::proportional(14.0),
+        egui::FontId::proportional(13.0),
         color,
     );
     response.clicked()
@@ -537,6 +555,7 @@ impl DawApp {
             ui.spacing_mut().item_spacing.x = 4.0;
             if !presets.is_empty() {
                 egui::ComboBox::from_id_salt("preset_choice")
+                    .icon(crate::theme::combo_icon)
                     .width(84.0)
                     .selected_text(index.checked_sub(1).map_or("Default", |i| presets[i].name))
                     .show_ui(ui, |ui| {
@@ -559,7 +578,7 @@ impl DawApp {
                     "org.overdaw.fm-keys" | daw_plugins::DRUMS_ID
                 )
                 && ui
-                    .small_button("Preview")
+                    .add(crate::theme::Button::new("Preview").small())
                     .on_hover_text("Hear this instrument and preset")
                     .clicked()
             {
@@ -574,14 +593,14 @@ impl DawApp {
             if let Some(t) = self.active_track_id().and_then(|id| self.project.track(id))
                 && t.accepts_clips()
                 && ui
-                    .small_button("Replace")
+                    .add(crate::theme::Button::new("Replace").small())
                     .on_hover_text(format!("Replace the instrument on {}", t.name))
                     .clicked()
             {
                 action = Some(PluginRowAction::Load(payload.clone()));
             }
             if ui
-                .small_button("+ Track")
+                .add(crate::theme::Button::new("+ Track").small())
                 .on_hover_text("Add a new track playing this instrument")
                 .clicked()
             {
@@ -923,6 +942,18 @@ impl DawApp {
                     {
                         self.samples.refresh();
                     }
+                    if let Some(folder) = crate::starter_sounds::folder()
+                        .filter(|folder| !self.samples.folders.contains(folder))
+                        && ui
+                            .add(
+                                theme::Button::new("Starter Sounds")
+                                    .small()
+                                    .tooltip("Add OverDAW's own drum one-shots"),
+                            )
+                            .clicked()
+                    {
+                        self.samples.add_folder(folder);
+                    }
                 });
 
                 ui.add_space(4.0);
@@ -1130,7 +1161,7 @@ BrowserTab::Templates => {
                                 == Some(path.as_path())
                                 || self.samples.preview_pending.as_deref() == Some(path.as_path());
                             let is_selected = self.samples.selected.as_deref() == Some(path.as_path());
-                            let marker = if is_previewing { "■ " } else { "  " };
+                            let marker = if is_previewing { "■ " } else { "" };
                             let label = format!(
                                 "{marker}{}",
                                 path.file_name()
@@ -1141,7 +1172,9 @@ BrowserTab::Templates => {
                             let resp = ui.horizontal(|ui| {
                                 if ui
                                     .add(
-                                        egui::Button::new(if is_favorite { "★" } else { "☆" })
+                                        theme::Button::new(if is_favorite { "★" } else { "☆" })
+                                            .small()
+                                            .kind(theme::Kind::Ghost)
                                     )
                                     .on_hover_text(if is_favorite {
                                         "Remove from favorites"
@@ -1153,8 +1186,8 @@ BrowserTab::Templates => {
                                     self.samples.toggle_favorite(&path);
                                 }
                                 ui.add(
-                                    egui::Button::new(label).truncate()
-                                        .selected(is_selected)
+                                    egui::Button::selectable(is_selected, label)
+                                        .truncate()
                                         .sense(egui::Sense::click_and_drag()),
                                 )
                                 .on_hover_text(path.display().to_string())

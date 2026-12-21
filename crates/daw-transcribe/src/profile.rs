@@ -607,6 +607,7 @@ pub fn configure_track_for_role(
                 enabled: true,
                 cutoff_hz: cutoff_hint.clamp(700.0, 1_100.0),
                 resonance: 0.18,
+                ..FilterParams::DEFAULT
             };
             track
                 .clap_effects
@@ -635,6 +636,7 @@ pub fn configure_track_for_role(
                 enabled: true,
                 cutoff_hz: cutoff_hint.clamp(550.0, 2_400.0),
                 resonance: 0.32,
+                ..FilterParams::DEFAULT
             };
             track
                 .clap_effects
@@ -696,6 +698,7 @@ pub fn configure_track_for_role(
                 enabled: true,
                 cutoff_hz: cutoff_hint.clamp(1_800.0, 4_200.0),
                 resonance: 0.22,
+                ..FilterParams::DEFAULT
             };
             track
                 .clap_effects
@@ -783,6 +786,7 @@ pub fn configure_track_for_role(
                 enabled: true,
                 cutoff_hz: cutoff_hint.clamp(1_200.0, 4_200.0),
                 resonance: 0.14,
+                ..FilterParams::DEFAULT
             };
             track.clap_effects.push(chorus(&[
                 (0, 0.35),
@@ -811,6 +815,7 @@ pub fn configure_track_for_role(
                 enabled: true,
                 cutoff_hz: cutoff_hint.clamp(1_600.0, 6_500.0),
                 resonance: 0.28,
+                ..FilterParams::DEFAULT
             };
             track
                 .clap_effects
@@ -835,6 +840,7 @@ pub fn configure_track_for_role(
                 enabled: true,
                 cutoff_hz: cutoff_hint.clamp(1_400.0, 5_500.0),
                 resonance: 0.26,
+                ..FilterParams::DEFAULT
             };
             track
                 .clap_effects
@@ -876,6 +882,7 @@ pub fn configure_track_for_role(
                 enabled: true,
                 cutoff_hz: cutoff_hint.clamp(1_100.0, 6_000.0),
                 resonance: 0.16,
+                ..FilterParams::DEFAULT
             };
             track
                 .clap_effects
@@ -900,6 +907,7 @@ pub fn configure_track_for_role(
                 enabled: true,
                 cutoff_hz: cutoff_hint.clamp(1_000.0, 5_000.0),
                 resonance: 0.12,
+                ..FilterParams::DEFAULT
             };
             track
                 .clap_effects

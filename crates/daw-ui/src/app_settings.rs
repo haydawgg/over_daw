@@ -38,6 +38,9 @@ pub(crate) struct AppSettings {
     /// MIDI recording merges into an existing overlapping clip instead of replacing it.
     #[serde(default)]
     pub midi_overdub: bool,
+    /// Track > Arm Follows Selection.
+    #[serde(default = "default_arm_follows")]
+    pub arm_follows_selection: bool,
     /// Enabled live MIDI input ports (reopened at launch).
     #[serde(default)]
     pub midi_input_ports: Vec<String>,
@@ -65,6 +68,9 @@ pub(crate) struct AppSettings {
     /// Folders listed in the docked sample browser.
     #[serde(default)]
     pub sample_folders: Vec<PathBuf>,
+    /// The Starter Sounds folder has been listed once; removing it sticks.
+    #[serde(default)]
+    pub starter_sounds_added: bool,
     /// The docked sample browser panel was open.
     #[serde(default)]
     pub sample_browser_open: bool,
@@ -94,6 +100,10 @@ pub(crate) struct AppSettings {
     pub recent_plugins: Vec<String>,
     /// Open the start screen at launch.
     pub show_start_screen: bool,
+}
+
+fn default_arm_follows() -> bool {
+    true
 }
 
 fn legacy_setup_complete() -> bool {
@@ -129,6 +139,7 @@ impl Default for AppSettings {
             keyboard_open: false,
             mixer_tab: false,
             midi_overdub: false,
+            arm_follows_selection: true,
             midi_input_ports: Vec::new(),
             midi_output_ports: Vec::new(),
             input_device: None,
@@ -142,6 +153,7 @@ impl Default for AppSettings {
             record_offset_ms: 0.0,
             calibrated_path: None,
             sample_folders: Vec::new(),
+            starter_sounds_added: false,
             sample_browser_open: false,
             favorite_samples: Vec::new(),
             coproducer_enabled: false,
@@ -270,6 +282,7 @@ mod tests {
             inspector_width: 360.0,
             keyboard_open: true,
             midi_overdub: true,
+            arm_follows_selection: false,
             midi_input_ports: vec!["Keys".to_owned()],
             midi_output_ports: vec!["Synth".to_owned()],
             input_device: Some("Mic".to_owned()),
@@ -283,6 +296,7 @@ mod tests {
             record_offset_ms: 12.0,
             calibrated_path: None,
             sample_folders: vec![PathBuf::from("samples")],
+            starter_sounds_added: true,
             sample_browser_open: true,
             favorite_samples: vec![PathBuf::from("fav.wav")],
             mixer_tab: true,
