@@ -335,7 +335,7 @@ impl PianoRollView {
                             egui::pos2(nr.left() + 3.0, nr.center().y),
                             egui::Align2::LEFT_CENTER,
                             pitch_name_for_scale(note.pitch, self.scale),
-                            egui::FontId::proportional(10.0),
+                            egui::FontId::proportional(10.5),
                             theme::text_on(fill),
                         );
                 }
@@ -547,7 +547,7 @@ pub(super) fn paint_piano_ruler(
             egui::pos2(x + 4.0, ruler.center().y),
             egui::Align2::LEFT_CENTER,
             (bar + 1).to_string(),
-            egui::FontId::monospace(11.0),
+            egui::FontId::monospace(12.0),
             theme::grid::RULER_TEXT,
         );
         painter.vline(

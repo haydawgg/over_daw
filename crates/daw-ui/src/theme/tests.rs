@@ -53,6 +53,39 @@ fn colors_are_only_defined_in_the_theme() {
     );
 }
 
+/// Raw text sizes stay on the type scale, so labels that belong together match.
+#[test]
+fn text_sizes_stay_on_the_type_scale() {
+    fn visit(dir: &std::path::Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                visit(&path, found);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                for (n, line) in text.lines().enumerate() {
+                    for pat in [".size(", "FontId::proportional(", "FontId::monospace("] {
+                        for rest in line.split(pat).skip(1) {
+                            let number = rest.split(')').next().unwrap_or_default();
+                            if let Ok(size) = number.trim_end_matches("_f32").parse::<f32>()
+                                && ![10.5, 12., 13., 15., 20., 24.].contains(&size)
+                            {
+                                found.push(format!("{}:{}: {size}", path.display(), n + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    visit(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut found,
+    );
+    assert!(found.is_empty(), "text sizes off the scale: {found:?}");
+}
+
 #[test]
 fn text_colors_meet_wcag_aa_on_the_surfaces_they_sit_on() {
     use palette::*;

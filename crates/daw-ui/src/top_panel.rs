@@ -20,7 +20,14 @@ impl DawApp {
         if ui
             .add_enabled(
                 self.command_enabled(id, ui.ctx()),
-                egui::Checkbox::new(&mut checked, id.menu_label()),
+                egui::Checkbox::new(
+                    &mut checked,
+                    (
+                        id.menu_label(),
+                        egui::Atom::grow(),
+                        egui::RichText::new(id.shortcut(ui.ctx())).weak(),
+                    ),
+                ),
             )
             .changed()
         {
@@ -132,10 +139,14 @@ impl DawApp {
                         let zoom = ctx.zoom_factor();
                         ui.label(
                             egui::RichText::new(format!("Interface size: {:.0}%", zoom * 100.0))
-                                .size(11.0)
+                                .size(12.0)
                                 .color(theme::palette::TEXT_FAINT),
                         );
                         for id in [Id::ZoomIn, Id::ZoomOut, Id::ActualSize] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        ui.separator();
+                        for id in [Id::Arrangement, Id::Mixer] {
                             self.command_item(ui, id, ui_time);
                         }
                         ui.separator();
@@ -160,16 +171,30 @@ impl DawApp {
                             ui.close();
                         }
                         ui.separator();
-                        ui.label(theme::micro_heading("Layouts"));
-                        for id in [Id::WorkspaceArrange, Id::WorkspaceEdit, Id::WorkspaceMix, Id::WorkspaceFocus] {
-                            self.command_item(ui, id, ui_time);
-                        }
-                        ui.label(theme::micro_heading("Saved layouts"));
-                        self.saved_layouts_menu(ui);
+                        // A submenu, so the menu still fits a laptop screen.
+                        ui.menu_button("Layouts", |ui| {
+                            ui.set_min_width(200.0);
+                            for id in [Id::WorkspaceArrange, Id::WorkspaceEdit, Id::WorkspaceMix, Id::WorkspaceFocus] {
+                                self.command_item(ui, id, ui_time);
+                            }
+                            ui.separator();
+                            ui.label(theme::micro_heading("Saved layouts"));
+                            self.saved_layouts_menu(ui);
+                        });
                     });
                     ui.menu_button("Track", |ui| {
                         ui.set_min_width(220.0);
-                        for id in [Id::AddTrack, Id::DuplicateTrack, Id::RenameTrack, Id::DeleteTrack] {
+                        for id in [Id::AddTrack, Id::AddAudioTrack, Id::DrumTrack] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        ui.separator();
+                        for id in [Id::MuteTrack, Id::SoloTrack, Id::ArmTrack] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        let follows = self.recording.arm_follows;
+                        self.command_toggle(ui, Id::ArmFollows, follows, ui_time);
+                        ui.separator();
+                        for id in [Id::DuplicateTrack, Id::RenameTrack, Id::DeleteTrack] {
                             self.command_item(ui, id, ui_time);
                         }
                         ui.separator();
@@ -236,6 +261,15 @@ impl DawApp {
                                 ui.weak(crate::punch::LOCKED);
                             }
                         });
+                        ui.menu_button("Automation", |ui| {
+                            transport::automation_settings(
+                                ui,
+                                &mut self.timeline.auto_write_mode,
+                                &mut self.timeline.touch_return_ms,
+                                &mut self.timeline.auto_follow,
+                            );
+                        });
+                        self.command_toggle(ui, Id::MidiLearn, self.midi_learn.mode, ui_time);
                         ui.separator();
                         for id in [Id::GoToBar, Id::AddMarker, Id::PreviousMarker, Id::NextMarker] {
                             self.command_item(ui, id, ui_time);
@@ -256,18 +290,11 @@ impl DawApp {
                             self.command_item(ui, Id::Tips, ui_time);
                         }
                     });
-                    if !quick_learn {
-                        self.command_toggle(ui, Id::MidiLearn, self.midi_learn.mode, ui_time);
-                    }
                     };
                     if width < 890.0 {
                         ui.menu_button("Menu", menus);
                     } else {
                         menus(ui);
-                    }
-                    if self.desk.open {
-                        self.desk_menubar(ui, ui_time);
-                        return;
                     }
                     let micro = width < 456.;
                     if micro {
@@ -458,7 +485,12 @@ impl DawApp {
                         if self.bottom_tab != BottomTab::Mixer {
                             self.last_pane_tab = self.bottom_tab;
                         }
-                        self.bottom_tab = if mixer { BottomTab::Mixer } else { self.last_pane_tab };
+                        if self.desk.open && !mixer {
+                            self.run_command(Id::Arrangement, &ctx, ui_time);
+                        } else {
+                            self.bottom_tab =
+                                if mixer { BottomTab::Mixer } else { self.last_pane_tab };
+                        }
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -483,7 +515,9 @@ impl DawApp {
                         {
                             self.layout.show_audio_settings = !self.layout.show_audio_settings;
                         }
-                        if quick_learn && ui
+                        // Only while it is on: it takes over every click, so the way
+                        // out has to be in sight. Transport > MIDI Learn starts it.
+                        if quick_learn && self.midi_learn.mode && ui
                             .add(
                                 Button::new(if narrow { "Learn" } else { "MIDI Learn" })
                                     .pill()
@@ -1025,13 +1059,7 @@ mod tests {
             } else {
                 "Audio Offline"
             };
-            let first_action = if width >= 644 {
-                "Export"
-            } else if width >= 584 {
-                "Learn"
-            } else {
-                setup
-            };
+            let first_action = if width >= 644 { "Export" } else { setup };
             assert!(
                 mixer.right() <= header.bounds(first_action).left(),
                 "{width}: {mixer:?} {:?}",
@@ -1211,7 +1239,10 @@ mod tests {
         use crate::timeline::AutoWriteMode;
         let mut header = Header::new(1920.0);
         assert!(header.app.timeline.auto_follow);
-        header.click("Auto Read");
+        assert!(!header.labels().contains(&"Auto Read"));
+        header.app.timeline.auto_write_mode = AutoWriteMode::Touch;
+        header.frame(vec![]);
+        header.click("Auto Touch");
         header.click("Latch");
         assert_eq!(header.app.timeline.auto_write_mode, AutoWriteMode::Latch);
         // The menu stays open for the follow option.

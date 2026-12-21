@@ -302,3 +302,34 @@ fn field_two_axis_latch_stays_held_after_release_until_transport_stops() {
     app.perform_undo(0.4);
     assert_eq!(app.project.track(id), Some(&before));
 }
+
+#[test]
+fn coincident_field_dots_fan_out_and_lone_dots_stay_put() {
+    let source = |id, pan| super::field::Source {
+        id,
+        name: String::new(),
+        color: crate::theme::role::ACCENT,
+        pan,
+        gain: 0.8,
+        fixed: false,
+        pan_read: false,
+        level_read: false,
+        muted: false,
+        peak: 0.,
+        vca: false,
+        under_vca: None,
+    };
+    let plot = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 400.));
+    let lone = super::field::dot_positions(plot, &[source(9, -0.8)])[0];
+    let sources: Vec<_> = (0..6)
+        .map(|id| source(id, 0.))
+        .chain([source(9, -0.8)])
+        .collect();
+    let dots = super::field::dot_positions(plot, &sources);
+    assert_eq!(dots[6], lone);
+    for a in 0..6 {
+        for b in 0..a {
+            assert!(dots[a].distance(dots[b]) > 16., "{a} and {b} overlap");
+        }
+    }
+}

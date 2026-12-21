@@ -414,22 +414,11 @@ impl AutoParam {
     }
 }
 
-/// A lane name cut to fit the automation chip.
-fn chip_name(name: &str) -> String {
-    let mut chars = name.chars();
-    let short: String = chars.by_ref().take(8).collect();
-    if chars.next().is_some() {
-        format!("{short}…")
-    } else {
-        short
-    }
-}
-
 impl TimelineView {
     /// A track's volume or pan automation, drawn over its (dimmed) clips and edited with the
     /// mouse: click adds a point, drag moves it, Alt+drag a segment bends it, double-click
-    /// deletes a point, right-click for more. The chip at the left switches the parameter
-    /// and turns the lane between Read and Off.
+    /// deletes a point, right-click for more. The lane's header in the track list switches
+    /// the parameter and turns the lane between Read and Off.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn automation_lane(
         &mut self,
@@ -467,109 +456,35 @@ impl TimelineView {
                 .position(|p| egui::pos2(x_of(p.tick), y_of(p.value)).distance(pos) <= 7.0)
         };
 
-        // Parameter / mode chip at the visible left edge.
-        let chip = egui::Rect::from_min_size(
-            egui::pos2(visible.left() + 6.0, lane_rect.top() + 4.0),
-            egui::vec2(132.0, 18.0),
-        );
-        let (name_rect, mode_rect) = chip.split_left_right_at_x(chip.left() + 84.0);
-        let id = ui
-            .scope_id()
-            .with(("automation_chip", track_id, format!("{param:?}")));
-        let name_resp = ui
-            .interact(name_rect, id.with("param"), egui::Sense::click())
-            .on_hover_text(if matches!(param, AutoParam::Plugin { .. }) {
-                format!("{title}: click for the next automation lane")
-            } else {
-                "Switch to the next automation lane (volume, pan, plug-in parameters)".to_owned()
-            });
-        let mode_resp = ui
-            .interact(mode_rect, id.with("mode"), egui::Sense::click())
-            .on_hover_text("Read: the lane drives the track · Off: the fader / knob does");
-        name_resp.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{title} automation"))
+        lane_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Group, true, format!("{title} automation lane"))
         });
-        let enabled = lane_ref(project, target, param).is_some_and(|lane| lane.enabled);
-        mode_resp.widget_info(|| {
-            egui::WidgetInfo::selected(egui::Role::Button, true, enabled, "Read automation")
-        });
-        if name_resp.clicked() {
-            // Cycle this lane to the next parameter (closing it if that lane
-            // is already open below).
-            let all = target_all(project, target);
-            let next = all
-                .iter()
-                .position(|p| *p == param)
-                .map_or(all.first().copied().unwrap_or(param), |at| {
-                    all[(at + 1) % all.len()]
-                });
-            match target {
-                LaneTarget::Track(id) => {
-                    let mut remove_track = false;
-                    if let Some(params) = self.automation_lanes.get_mut(&id) {
-                        if params.contains(&next) {
-                            params.retain(|p| *p != param);
-                        } else if let Some(slot) = params.iter_mut().find(|p| **p == param) {
-                            *slot = next;
-                        }
-                        remove_track = params.is_empty();
-                    }
-                    if remove_track {
-                        self.automation_lanes.remove(&id);
-                    }
-                }
-                LaneTarget::Master => {
-                    if self.master_auto_lanes.contains(&next) {
-                        self.master_auto_lanes.retain(|p| *p != param);
-                    } else if let Some(slot) =
-                        self.master_auto_lanes.iter_mut().find(|p| **p == param)
-                    {
-                        *slot = next;
-                    }
-                    if self.master_auto_lanes.is_empty() {
-                        self.show_master_automation = false;
-                    }
-                }
-            }
-        }
-        if mode_resp.clicked()
-            && let Some(lane) = lane_mut(project, target, param)
-        {
-            lane.enabled = !lane.enabled;
-            out.sequence_dirty = true;
-            out.discrete_edited = true;
-        }
         let pos = lane_resp
             .interact_pointer_pos()
             .or_else(|| lane_resp.hover_pos());
         let press_origin = ui.input(|i| i.pointer.press_origin());
-        let on_chip = name_resp.hovered()
-            || mode_resp.hovered()
-            || pos.is_some_and(|p| chip.contains(p))
-            || press_origin.is_some_and(|p| chip.contains(p));
 
         // Editing.
         let lane = lane_ref(project, target, param).unwrap_or(&EMPTY_AUTOMATION_LANE);
-        let hovered_point = pos.filter(|_| !on_chip).and_then(|p| point_hit(lane, p));
+        let hovered_point = pos.and_then(|p| point_hit(lane, p));
         if hovered_point.is_some()
             || self
                 .auto_drag
                 .is_some_and(|d| d.track_id == track_id && d.bend.is_none())
         {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-        } else if lane_resp.hovered() && !on_chip {
+        } else if lane_resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
         let mut changed = false;
-        if !on_chip && lane_resp.double_clicked() {
+        if lane_resp.double_clicked() {
             if let Some(index) = hovered_point {
                 if let Some(lane) = lane_mut(project, target, param) {
                     lane.points.remove(index);
                 }
                 changed = true;
             }
-        } else if !on_chip
-            && lane_resp.drag_started()
+        } else if lane_resp.drag_started()
             && let Some(press) = press_origin
         {
             let alt = ui.input(|i| i.modifiers.alt);
@@ -607,8 +522,7 @@ impl TimelineView {
                 });
                 out.sequence_dirty = true;
             }
-        } else if !on_chip
-            && lane_resp.clicked()
+        } else if lane_resp.clicked()
             && hovered_point.is_none()
             && let Some(pos) = pos
         {
@@ -618,7 +532,7 @@ impl TimelineView {
             }
             lane.insert_point(meter.snap(tick_at_x(pos.x), self.snap), value_at_y(pos.y));
             changed = true;
-        } else if !on_chip && lane_resp.secondary_clicked() {
+        } else if lane_resp.secondary_clicked() {
             self.auto_menu = Some((track_id, param, hovered_point));
         }
 
@@ -865,14 +779,20 @@ impl TimelineView {
                 x += 12.0;
             }
             if lane_rect.height() >= 30.0 {
+                // Keep clear of the line showing the current value.
+                let (hint_y, align) = if y > lane_rect.center().y {
+                    (lane_rect.top() + 5.0, egui::Align2::LEFT_TOP)
+                } else {
+                    (lane_rect.bottom() - 5.0, egui::Align2::LEFT_BOTTOM)
+                };
                 painter.text(
-                    egui::pos2(chip.right() + 10.0, chip.center().y),
-                    egui::Align2::LEFT_CENTER,
+                    egui::pos2(visible.left() + 10.0, hint_y),
+                    align,
                     format!(
                         "Click to add {} points · Alt+drag bends a segment",
                         title.to_lowercase()
                     ),
-                    egui::FontId::proportional(11.0),
+                    egui::FontId::proportional(12.0),
                     theme::palette::TEXT_MUTED,
                 );
             }
@@ -959,42 +879,5 @@ impl TimelineView {
                 );
             }
         }
-
-        // Chip on top of everything.
-        let chip_painter = ui.painter();
-        chip_painter.rect(
-            chip,
-            4.0,
-            theme::palette::BG2,
-            egui::Stroke::new(1.0, theme::palette::BORDER),
-            egui::StrokeKind::Inside,
-        );
-        if name_resp.hovered() {
-            chip_painter.rect_filled(name_rect.shrink(1.0), 3.0, theme::palette::BG4);
-        }
-        chip_painter.text(
-            name_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            format!("{} ▾", chip_name(&title)),
-            egui::FontId::proportional(11.0),
-            param.color(),
-        );
-        let mode_fill = if lane.enabled {
-            param.color().gamma_multiply(0.85)
-        } else {
-            theme::palette::BG3
-        };
-        chip_painter.rect_filled(mode_rect.shrink(2.0), 3.0, mode_fill);
-        chip_painter.text(
-            mode_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            if lane.enabled { "Read" } else { "Off" },
-            egui::FontId::proportional(11.0),
-            if lane.enabled {
-                theme::palette::TEXT_ON_LIGHT
-            } else {
-                theme::palette::TEXT_MUTED
-            },
-        );
     }
 }

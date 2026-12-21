@@ -738,6 +738,7 @@ fn headless_multi_track_render_is_allocation_free_and_non_silent() {
                             enabled: true,
                             cutoff_hz: 2_400.0,
                             resonance: 0.3,
+                            ..FilterParams::DEFAULT
                         },
                     });
                     let _ = channels.cmd_tx.push(Command::SetMasterVolume(0.9));
@@ -2345,6 +2346,7 @@ fn from_project_prevents_block0_solo_bleed_and_filter_transient() {
         enabled: true,
         cutoff_hz: 200.0,
         resonance: 0.0,
+        ..FilterParams::DEFAULT
     };
     let (mut filt_engine, mut filt_ch) = AudioEngine::from_project(48_000, &filt_proj);
     filt_ch.cmd_tx.push(Command::SetPlaying(true)).unwrap();
@@ -3612,6 +3614,7 @@ fn audio_clip_pitch_resampling_and_swap_are_allocation_free() {
                 enabled: true,
                 cutoff_hz: 200.0,
                 resonance: 0.0,
+                ..FilterParams::DEFAULT
             },
         });
         for _ in 0..6 {

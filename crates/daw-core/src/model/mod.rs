@@ -32,6 +32,8 @@ mod sections;
 pub use sections::SongSection;
 mod split;
 pub use split::RangePiece;
+mod take_stack;
+pub use take_stack::ReplacedClips;
 mod time_edit;
 mod track;
 mod tracks;

@@ -137,7 +137,7 @@ fn grid_picker(
         if let Some(db) = compact_reduction {
             ui.label(
                 egui::RichText::new(duck_label(db))
-                    .size(11.)
+                    .size(12.0)
                     .color(palette::TEXT),
             );
         }
@@ -175,7 +175,7 @@ fn delay_slider(
             } else {
                 palette::TEXT
             };
-            ui.label(egui::RichText::new(label).size(12.).color(color));
+            ui.label(egui::RichText::new(label).size(12.0).color(color));
         });
     });
     let range = param.min_value as f32..=param.max_value as f32;
@@ -263,7 +263,7 @@ fn echo_map(ui: &mut egui::Ui, spacing: f64, feedback: f32, reduction: Option<f3
         chart.right_top(),
         egui::Align2::RIGHT_TOP,
         duck_label(reduction),
-        egui::FontId::proportional(11.),
+        egui::FontId::proportional(12.0),
         palette::TEXT,
     );
 }

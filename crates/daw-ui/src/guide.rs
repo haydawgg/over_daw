@@ -18,7 +18,7 @@ const TOPICS: &[Topic] = &[
     Topic {
         title: "Bring sounds in",
         steps: &[
-            "Open the Browser and drag a sample onto a track, or drop audio files from your file manager.",
+            "Open the Browser for the Starter Sounds or your own folders. Drag a sample onto a track, or drop files from your file manager.",
             "Add instruments and effects in Devices or with + FX on a mixer strip.",
         ],
         commands: &[Id::SampleBrowser, Id::ImportAudio, Id::AddTrack],
@@ -26,11 +26,17 @@ const TOPICS: &[Topic] = &[
     Topic {
         title: "Record",
         steps: &[
-            "Arm a track with its ● button. For audio, choose the input under I/O & Routing in the Track inspector.",
+            "Select the track to record: arming follows it. For a microphone or guitar, use Track > Add Audio Track, then choose the input under I/O & Routing.",
             "Press Record. The button beside it holds count-in, pre-roll, punch and metronome level, and shows which are on.",
-            "Played something good without recording? Capture MIDI keeps the phrase.",
+            "Recording over a clip replaces it there and keeps the old one as an earlier take.",
+            "Played something good without recording? Transport > Capture keeps the phrase.",
         ],
-        commands: &[Id::Record, Id::Capture, Id::AudioSettings],
+        commands: &[
+            Id::AddAudioTrack,
+            Id::Record,
+            Id::Capture,
+            Id::AudioSettings,
+        ],
     },
     Topic {
         title: "Edit clips",
@@ -53,7 +59,8 @@ const TOPICS: &[Topic] = &[
     Topic {
         title: "Mix",
         steps: &[
-            "Open the Mixer for faders, inserts and sends. Add a reverb return, then raise each track's send.",
+            "Open the Mixer for faders, inserts and sends. + FX on a strip adds an effect; HPF clears low rumble.",
+            "Add a reverb return, then raise each track's send.",
             "Sends on Faders turns every fader into one return's send level.",
         ],
         commands: &[Id::Mixer, Id::ReverbReturn],

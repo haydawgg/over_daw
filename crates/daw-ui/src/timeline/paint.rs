@@ -414,7 +414,7 @@ pub(super) fn paint_take_pill(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         format!("Take {}/{} ▾", active_take + 1, take_count),
-        egui::FontId::proportional(10.0),
+        egui::FontId::proportional(10.5),
         theme::palette::HIGHLIGHT,
     );
     rect
@@ -494,7 +494,7 @@ pub(super) fn paint_placement(ui: &egui::Ui, rect: egui::Rect, label: &str) {
         rect.min + egui::vec2(5.0, 4.0),
         egui::Align2::LEFT_TOP,
         label,
-        egui::FontId::proportional(11.0),
+        egui::FontId::proportional(12.0),
         theme::palette::HIGHLIGHT,
     );
     // Floating drag badge pill, bottom-right of the placement rect.
@@ -502,7 +502,7 @@ pub(super) fn paint_placement(ui: &egui::Ui, rect: egui::Rect, label: &str) {
         let painter = ui.painter_at(rect.intersect(ui.clip_rect()));
         let galley = painter.layout_no_wrap(
             label.to_owned(),
-            egui::FontId::proportional(11.0),
+            egui::FontId::proportional(12.0),
             theme::palette::HIGHLIGHT,
         );
         let badge_size = egui::vec2(galley.size().x + 16.0, 18.0);

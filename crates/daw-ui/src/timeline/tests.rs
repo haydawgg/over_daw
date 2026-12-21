@@ -1380,45 +1380,54 @@ fn automation_lane_ui_adds_drags_switches_and_deletes_points() {
     // Clicking inside the lane adds the first point and switches Read on.
     let (_, output) = frame(&mut view, &mut project, vec![]);
     let nodes = output.platform_output.accesskit_update.unwrap().nodes;
-    let chip_bounds = nodes
+    let lane_bounds = nodes
         .iter()
         .find_map(|(_, node)| {
-            (node.label() == Some("Volume automation"))
+            (node.label() == Some("Volume automation lane"))
                 .then(|| node.bounds())
                 .flatten()
         })
-        .expect("Volume automation chip should be exposed");
-    let add_pos = egui::pos2(chip_bounds.x1 as f32 + 120.0, chip_bounds.y1 as f32 + 14.0);
+        .expect("Volume automation lane should be exposed");
+    let add_pos = egui::pos2(lane_bounds.x0 as f32 + 210.0, lane_bounds.y0 as f32 + 36.0);
     let (out, _) = frame(&mut view, &mut project, tap(add_pos));
     assert!(out.sequence_dirty && out.discrete_edited);
     assert!(project.tracks[0].volume_automation.enabled);
     assert_eq!(project.tracks[0].volume_automation.points.len(), 1);
 
-    // Clicking the parameter chip switches to Pan without dropping a Volume point behind it.
-    let chip_pos = egui::pos2(
-        ((chip_bounds.x0 + chip_bounds.x1) * 0.5) as f32,
-        ((chip_bounds.y0 + chip_bounds.y1) * 0.5) as f32,
-    );
-    frame(&mut view, &mut project, tap(chip_pos));
-    assert_eq!(
-        view.automation_lanes.get(&t1).cloned(),
-        Some(vec![AutoParam::Pan])
-    );
-    assert_eq!(project.tracks[0].volume_automation.points.len(), 1);
-
-    // Switch back to Volume, drag the point, then double-click to delete it.
-    frame(&mut view, &mut project, vec![]);
-    frame(&mut view, &mut project, tap(chip_pos));
-    assert_eq!(
-        view.automation_lanes.get(&t1).cloned(),
-        Some(vec![AutoParam::Volume])
-    );
+    // Choosing Pan in the lane's header leaves the Volume point alone.
+    let center_of = |output: &egui::FullOutput, label: &str| {
+        let bounds = output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.label() == Some(label))
+            .find_map(|(_, node)| node.bounds())
+            .unwrap_or_else(|| panic!("{label} should be exposed"));
+        egui::pos2(
+            ((bounds.x0 + bounds.x1) * 0.5) as f32,
+            ((bounds.y0 + bounds.y1) * 0.5) as f32,
+        )
+    };
+    for (from, to, param) in [
+        ("Volume automation", "Pan", AutoParam::Pan),
+        ("Pan automation", "Volume", AutoParam::Volume),
+    ] {
+        let (_, output) = frame(&mut view, &mut project, vec![]);
+        frame(&mut view, &mut project, tap(center_of(&output, from)));
+        let (_, output) = frame(&mut view, &mut project, vec![]);
+        frame(&mut view, &mut project, tap(center_of(&output, to)));
+        assert_eq!(view.automation_lanes.get(&t1).cloned(), Some(vec![param]));
+        assert_eq!(project.tracks[0].volume_automation.points.len(), 1);
+    }
     // The Volume lane now lives in a 44px sub-row under the clip lane;
-    // derive its geometry from the chip (lane top + 4, lane left + 6).
+    // derive its geometry from that row.
     let px_per_tick = view.pixels_per_beat / 960.0;
-    let inner_top = chip_bounds.y0 as f32 + 2.0;
+    let inner_top = lane_bounds.y0 as f32 + 6.0;
     let inner_h = AUTO_LANE_HEIGHT - 12.0;
-    let lane_left = chip_bounds.x0 as f32 - 6.0;
+    let lane_left = lane_bounds.x0 as f32;
     let point_pos = |pt: daw_core::AutomationPoint| {
         egui::pos2(
             lane_left + pt.tick as f32 * px_per_tick,
@@ -1488,7 +1497,7 @@ fn automation_lane_ui_adds_drags_switches_and_deletes_points() {
     assert!(out.sequence_dirty && out.discrete_edited);
     assert!(project.tracks[0].volume_automation.points.is_empty());
 
-    // Clicking the Read/Off portion of the chip toggles automation Read off.
+    // The Read/Off button in the header toggles automation Read off.
     let mode_bounds = nodes
         .iter()
         .find_map(|(_, node)| {

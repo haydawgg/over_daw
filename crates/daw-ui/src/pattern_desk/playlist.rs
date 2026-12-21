@@ -122,14 +122,20 @@ impl DawApp {
                     self.desk.first_bar =
                         first.saturating_add(columns).min(u64::from(u32::MAX) - 16);
                 }
-                if ui.small_button("To source").clicked() {
+                if ui
+                    .add(crate::theme::Button::new("To source").small())
+                    .clicked()
+                {
                     self.desk.first_bar = self
                         .selected_track_id
                         .zip(self.selected_clip)
                         .and_then(|(t, c)| c.bounds(&self.project, t))
                         .map_or(0, |(t, _)| meter.bar_index(t) / columns * columns);
                 }
-                if ui.small_button("To target").clicked() {
+                if ui
+                    .add(crate::theme::Button::new("To target").small())
+                    .clicked()
+                {
                     self.desk.first_bar = dest / columns * columns;
                 }
             });
@@ -144,7 +150,7 @@ impl DawApp {
             ui.horizontal(|ui| {
                 ui.add_sized(
                     [label_w, 17.],
-                    egui::Label::new(RichText::new("CHANNEL").size(11.).color(SOFT)).truncate(),
+                    egui::Label::new(RichText::new("CHANNEL").size(12.0).color(SOFT)).truncate(),
                 );
                 for bar in first..first + columns {
                     if ui
@@ -251,7 +257,7 @@ impl DawApp {
                                         .add_sized(
                                             [cell_w, 25.],
                                             egui::Button::new(
-                                                RichText::new(label).size(11.).color(txt),
+                                                RichText::new(label).size(12.0).color(txt),
                                             )
                                             .fill(color)
                                             .truncate()

@@ -424,7 +424,7 @@ fn panel(ui: &mut Ui, heading: &str, add: impl FnOnce(&mut Ui)) {
             ui.set_width(ui.available_width());
             ui.spacing_mut().interact_size.y = 18.;
             ui.spacing_mut().item_spacing.y = 4.;
-            ui.label(theme::heading(heading).size(15.));
+            ui.label(theme::heading(heading).size(15.0));
             ui.add_space(3.);
             add(ui);
         });
@@ -432,12 +432,12 @@ fn panel(ui: &mut Ui, heading: &str, add: impl FnOnce(&mut Ui)) {
 
 fn row(ui: &mut Ui, label: &str, value: impl ToString, warn: bool) -> egui::Response {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).color(palette::TEXT_MUTED).size(12.5));
+        ui.label(RichText::new(label).color(palette::TEXT_MUTED).size(13.0));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 RichText::new(value.to_string())
                     .monospace()
-                    .size(12.5)
+                    .size(13.0)
                     .color(if warn { role::SOLO } else { palette::TEXT }),
             );
         });
@@ -455,7 +455,7 @@ impl Report {
         };
         ui.horizontal_wrapped(|ui| {
             theme::badge(ui, status, color);
-            ui.label(theme::heading(format!("Engine {}", self.generation)).size(15.))
+            ui.label(theme::heading(format!("Engine {}", self.generation)).size(15.0))
                 .on_hover_text("Generation increases each time an output engine starts.");
             if let (Some(host), Some(rate), Some(ch)) =
                 (self.backend, self.sample_rate, self.channels)
@@ -502,7 +502,7 @@ impl Report {
             .corner_radius(8.)
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(theme::heading("Callback time").size(15.));
+                    ui.label(theme::heading("Callback time").size(15.0));
                     ui.weak(format!("Last {} buffers", self.callback_us.len()));
                     ui.add_space(8.);
                     ui.colored_label(role::ACCENT, format!("P99  {}", ms(self.p99_us)))
@@ -532,7 +532,7 @@ impl Report {
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
                         "Waiting for audio callbacks",
-                        egui::FontId::proportional(14.),
+                        egui::FontId::proportional(13.0),
                         palette::TEXT_MUTED,
                     );
                     return;

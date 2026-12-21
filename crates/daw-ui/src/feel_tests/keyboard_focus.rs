@@ -158,11 +158,16 @@ fn inspector_commits_each_midi_routing_drag_just_once() {
         w.app.project.tracks[0].midi_output_port = Some("Test".into());
         w.app.project.tracks[0].patch.mpe.members = 8;
         w.settle();
-        if label == "Ch" {
+        let section = if label == "Ch" {
+            "I/O & Routing"
+        } else {
+            "Folder, Edit Group"
+        };
+        {
             let at = w
                 .nodes
                 .iter()
-                .find(|n| n.0.starts_with("I/O & Routing"))
+                .find(|n| n.0.starts_with(section))
                 .unwrap()
                 .2
                 .center();
@@ -251,8 +256,10 @@ fn takes_gap_jump_from_mixer_hands_keys_back_to_the_arrangement() {
     assert_ne!(w.app.selected_track_id, Some(track));
 }
 
-fn open_view_menu(w: &mut Window) {
+fn open_layouts_menu(w: &mut Window) {
     w.click_at(w.find("View").center());
+    w.settle();
+    w.click_at(w.find("Layouts").center());
     w.settle();
 }
 
@@ -261,14 +268,14 @@ fn saved_layout_restore_selects_the_visible_editor() {
     let mut w = Window::new(1280., 800.);
     w.view(true);
     w.app.studio.layout_name = "Mix test".into();
-    open_view_menu(&mut w);
+    open_layouts_menu(&mut w);
     w.click_at(w.find("Save").center());
     w.settle();
     assert!(w.app.studio.library.layouts.contains_key("Mix test"));
     w.step(key_stroke(Key::Escape));
     w.view(false);
     assert_eq!(w.app.focus.editor, EditorFocus::Timeline);
-    open_view_menu(&mut w);
+    open_layouts_menu(&mut w);
     w.click_at(w.find("Mix test").center());
     assert_eq!(w.app.bottom_tab, BottomTab::Mixer);
     assert_eq!(w.app.focus.editor, EditorFocus::Mixer);
@@ -298,12 +305,7 @@ fn mixer_loudness_slider_arrows_do_not_navigate_the_mixer() {
     let nodes = out.platform_output.accesskit_update.unwrap().nodes;
     let (id, _) = nodes
         .iter()
-        .find(|(_, node)| {
-            node.role() == Role::Slider
-                && nodes.iter().any(|(id, label)| {
-                    node.labelled_by().contains(id) && label.value() == Some("Target LUFS")
-                })
-        })
+        .find(|(_, node)| node.role() == Role::Slider && node.label() == Some("Target LUFS"))
         .expect("Target LUFS");
     w.step(vec![egui::Event::AccessKitActionRequest(
         egui::accesskit::ActionRequest {

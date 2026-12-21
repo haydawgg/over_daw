@@ -232,13 +232,13 @@ pub(crate) fn readout(ui: &mut eframe::egui::Ui, reading: Option<TunerReading>) 
             ui.label(
                 egui::RichText::new(format!("{:+.0}¢  {:.1} Hz", reading.cents, reading.freq_hz))
                     .monospace()
-                    .size(11.0)
+                    .size(12.0)
                     .color(theme::palette::TEXT_MUTED),
             );
         } else {
             ui.label(
                 egui::RichText::new("Play a note")
-                    .size(11.0)
+                    .size(12.0)
                     .color(theme::palette::TEXT_MUTED),
             );
         }

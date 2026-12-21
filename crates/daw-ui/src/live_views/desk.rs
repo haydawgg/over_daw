@@ -166,7 +166,11 @@ impl DawApp {
             eyebrow(ui, "NEXT DOWNBEAT", DESK);
             ui.add(egui::Label::new(RichText::new(&s.name).strong()).truncate());
         } else {
-            ui.label(RichText::new("NEXT  /  none queued").size(11.).color(MUTED));
+            ui.label(
+                RichText::new("NEXT  /  none queued")
+                    .size(12.0)
+                    .color(MUTED),
+            );
         }
     }
 
@@ -258,7 +262,9 @@ impl DawApp {
                     self.timeline.cue_panel_open = false;
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(egui::Label::new(RichText::new(text).size(11.).color(color)).truncate());
+                    ui.add(
+                        egui::Label::new(RichText::new(text).size(12.0).color(color)).truncate(),
+                    );
                 });
             });
         });
@@ -427,7 +433,7 @@ fn bar_clock(
         pos2(x, c.y - 10.),
         label,
         format!("BAR {:02}", bar + 1),
-        FontId::monospace(17.),
+        FontId::monospace(20.0),
         theme::palette::TEXT_BRIGHT,
     );
     let beat = (tick.saturating_sub(start) / len) + 1;
@@ -435,7 +441,7 @@ fn bar_clock(
         pos2(x, c.y + 10.),
         label,
         format!("BEAT {beat}  ·  {}/{}", sig.numerator, sig.denominator),
-        FontId::monospace(11.),
+        FontId::monospace(12.0),
         MUTED,
     );
     if let Some(s) = current {

@@ -23,6 +23,57 @@ impl DawApp {
     }
 
     #[allow(clippy::type_complexity)]
+    /// Moves the record arm to a newly selected track. Several armed tracks are
+    /// a deliberate multi-track setup and stay as they are. Like the selection
+    /// itself this is not an edit: no undo step, no unsaved change.
+    pub(crate) fn arm_selected_track(&mut self) {
+        let selected = self.selected_track_id;
+        let generation = self.doc.generation;
+        let previous = self
+            .recording
+            .followed_selection
+            .replace((generation, selected));
+        if !self.recording.arm_follows
+            || previous.is_none_or(|(was_in, was)| was_in != generation || was == selected)
+            || self.recording.session.is_some()
+            || self.recording.is_finalizing()
+            || self.edits.dragging()
+            || self.project.tracks.iter().filter(|t| t.armed).count() > 1
+        {
+            return;
+        }
+        let Some(id) = selected.filter(|&id| {
+            self.project
+                .track(id)
+                .is_some_and(|t| t.accepts_clips() && !t.armed)
+        }) else {
+            return;
+        };
+        set_track_armed_exclusive(&mut self.project, id, true);
+        self.accept_followed_arming();
+        self.sync_armed_track();
+    }
+
+    /// While the arm follows the selection it is not part of the song: carry
+    /// the current arming into the saved baseline so it never reads as unsaved.
+    pub(crate) fn accept_followed_arming(&mut self) {
+        if !self.recording.arm_follows {
+            return;
+        }
+        let tracks = &self.project.tracks;
+        self.edits.adjust_saved(|saved| {
+            for track in tracks {
+                if saved
+                    .track(track.id)
+                    .is_some_and(|t| t.armed != track.armed)
+                    && let Some(old) = saved.track_mut(track.id)
+                {
+                    old.armed = track.armed;
+                }
+            }
+        });
+    }
+
     pub(crate) fn sync_armed_track(&mut self) {
         if let Some(ch) = &self.audio.engine {
             let monitored = self
@@ -45,41 +96,38 @@ impl DawApp {
             },
             |host| host.connected_ports(),
         );
-        let routing: Vec<(u64, bool, u8, Option<u8>, Option<u8>, u8)> = self
+        let commands: Vec<Command> = self
             .project
             .tracks
             .iter()
-            .map(|track| {
-                let mask = crate::midi_input::in_port_mask(
-                    &connected_inputs,
-                    track.midi_input_port.as_deref(),
-                );
-                let output = crate::midi_input::out_port_index(
-                    &connected_outputs,
-                    track.midi_output_port.as_deref(),
-                );
-                (
-                    track.id,
-                    monitors_live_midi(track),
-                    mask,
-                    track.midi_input_channel,
-                    output,
-                    track.midi_output_channel,
-                )
+            .flat_map(|track| {
+                let track_id = track.id;
+                [
+                    Command::SetTrackMidiArmed {
+                        track_id,
+                        armed: monitors_live_midi(track),
+                    },
+                    Command::SetTrackMidiInput {
+                        track_id,
+                        port_mask: crate::midi_input::in_port_mask(
+                            &connected_inputs,
+                            track.midi_input_port.as_deref(),
+                        ),
+                        channel: track.midi_input_channel,
+                    },
+                    Command::SetTrackMidiOutput {
+                        track_id,
+                        port_index: crate::midi_input::out_port_index(
+                            &connected_outputs,
+                            track.midi_output_port.as_deref(),
+                        ),
+                        channel: track.midi_output_channel,
+                    },
+                ]
             })
             .collect();
-        for (track_id, armed, mask, channel, output, output_channel) in routing {
-            self.send_command(Command::SetTrackMidiArmed { track_id, armed });
-            self.send_command(Command::SetTrackMidiInput {
-                track_id,
-                port_mask: mask,
-                channel,
-            });
-            self.send_command(Command::SetTrackMidiOutput {
-                track_id,
-                port_index: output,
-                channel: output_channel,
-            });
+        for command in commands {
+            self.send_command(command);
         }
     }
 

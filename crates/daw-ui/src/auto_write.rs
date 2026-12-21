@@ -77,6 +77,7 @@ pub(crate) fn automation_mode_picker(
     };
     let mut changed = false;
     egui::ComboBox::from_id_salt(id_salt)
+        .icon(crate::theme::combo_icon)
         .selected_text(selected)
         .width(120.0)
         .show_ui(ui, |ui| {

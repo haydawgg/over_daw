@@ -713,8 +713,16 @@ impl DawApp {
                     ui.add_space(2.0);
                     // Tabs keep the inspector one screen tall: the channel header above
                     // stays put while Track, Instrument, FX and Sends take turns below.
+                    // A track that records audio and holds no notes has no use for the
+                    // MIDI ports or the instrument, unless something is set there.
+                    let audio_only = track.input_source != daw_core::TrackInputSource::Midi
+                        && track.clips.is_empty()
+                        && track.clap_instrument.is_none()
+                        && track.midi_input_port.is_none()
+                        && track.midi_input_channel.is_none()
+                        && track.midi_output_port.is_none();
                     let mut tabs = vec![(InspectorTab::Track, "Track")];
-                    if track.is_return() || track.is_group() {
+                    if track.is_return() || track.is_group() || audio_only {
                         if inspector_tab == InspectorTab::Instrument {
                             inspector_tab = InspectorTab::Track;
                         }
@@ -742,6 +750,7 @@ impl DawApp {
                     ui.add_space(2.0);
                     if inspector_tab == InspectorTab::Track {
                     theme::card(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     if track.is_return() {
                         ui.weak("Return track: other tracks feed it through their sends, and its insert effects process the mix.");
                     } else if track.is_group() {
@@ -750,9 +759,13 @@ impl DawApp {
                     // Hardware routing lives behind a collapsing header so
                     // the inspector stays uncluttered (UX Batch 2.3); it
                     // opens by default only for non-default routing.
-                    let io_summary = format!(
-                        "I/O & Routing ({} · {})",
-                        track.midi_input_port.as_deref().unwrap_or("All MIDI"),
+                    let mut io_summary = "I/O & Routing (".to_owned();
+                    if !audio_only {
+                        io_summary += track.midi_input_port.as_deref().unwrap_or("All MIDI");
+                        io_summary += " · ";
+                    }
+                    io_summary += &format!(
+                        "{})",
                         match track.input_source {
                             daw_core::TrackInputSource::Midi => "MIDI",
                             daw_core::TrackInputSource::AudioMono(_) => "Audio Mono",
@@ -769,6 +782,7 @@ impl DawApp {
                         .show(ui, |ui| {
                     if input_locked { ui.weak("Input routing is locked during recording."); ui.disable(); }
                     ui.horizontal_wrapped(|ui| {
+                        if !audio_only {
                         theme::caption_fixed(ui, "MIDI In");
                         let port = track
                             .midi_input_port
@@ -869,6 +883,7 @@ impl DawApp {
                             synth_discrete = true;
                         }
                         ui.add_space(6.0);
+                        }
                         theme::caption_fixed(ui, "Rec Input");
                         let label = match track.input_source {
                             daw_core::TrackInputSource::Midi => "MIDI".to_owned(),
@@ -1064,8 +1079,20 @@ impl DawApp {
                         });
                     }
                     ui.add_space(6.0);
-                    ui.label(theme::micro_heading("Organise"));
-                    ui.push_id(("track_options", generation, tid), |ui| {
+                    // Folded like the utility above; open when something is set.
+                    let organised = !track.folder.is_empty()
+                        || track.edit_group > 0
+                        || track.patch.mpe.members > 0;
+                    egui::CollapsingHeader::new(if !track.accepts_clips() {
+                        "Folder"
+                    } else if track.input_source == daw_core::TrackInputSource::Midi {
+                        "Folder, Edit Group & MPE"
+                    } else {
+                        "Folder & Edit Group"
+                    })
+                    .id_salt(("track_options", generation, tid))
+                    .default_open(organised)
+                    .show(ui, |ui| {
                         track_edit_options(ui,track,input_locked,&mut synth_gesture,&mut synth_discrete,&mut midi_routing_changed,&mut pending_cmds);
                     });
                     });
@@ -1076,7 +1103,7 @@ impl DawApp {
                         .clap_instrument
                         .as_ref()
                         .map(|cfg| if cfg.plugin_name.is_empty() { cfg.plugin_id.clone() } else { cfg.plugin_name.clone() });
-                    if inspector_tab == InspectorTab::Instrument && !track.is_return() && !track.is_group() {
+                    if inspector_tab == InspectorTab::Instrument {
                     theme::card(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(theme::micro_heading("Instrument"));
@@ -1297,7 +1324,7 @@ impl DawApp {
                     let mut filter_dirty = false;
                     theme::card(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(theme::micro_heading("Filter"));
+                        ui.label(theme::micro_heading("Low-pass Filter"));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let mut enabled = track.filter.enabled;
                             let label = if enabled { "On" } else { "Off" };
@@ -1328,6 +1355,29 @@ impl DawApp {
                         let res_resp = theme::param_with_reset(ui, "Resonance", &mut track.filter.resonance, 0.0..=0.9, theme::Unit::Percent, false, Some(0.15));
                         filter_dirty |= res_resp.changed();
                         track_slider_undo(&res_resp, &mut synth_gesture, &mut synth_discrete);
+                    }
+
+                    ui.horizontal(|ui| {
+                        theme::caption(ui, "High-pass");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label = if track.filter.high_pass { "On" } else { "Off" };
+                            if ui
+                                .add(
+                                    theme::Switch::new(&mut track.filter.high_pass)
+                                        .text(label)
+                                        .tooltip("High-pass filter: removes rumble and low mud"),
+                                )
+                                .changed()
+                            {
+                                filter_dirty = true;
+                                synth_discrete = true;
+                            }
+                        });
+                    });
+                    if track.filter.high_pass {
+                        let resp = theme::param_with_reset(ui, "Below", &mut track.filter.high_pass_hz, 20.0..=1_000.0, theme::Unit::Hertz, true, Some(80.0));
+                        filter_dirty |= resp.changed();
+                        track_slider_undo(&resp, &mut synth_gesture, &mut synth_discrete);
                     }
 
                     if filter_dirty {
@@ -1638,6 +1688,7 @@ fn track_edit_options(
                 }
             };
             egui::ComboBox::from_id_salt(("edits", tid))
+                .icon(crate::theme::combo_icon)
                 .selected_text(label(track.edit_group))
                 .show_ui(ui, |ui| {
                     for i in 0..=16 {
@@ -1789,10 +1840,14 @@ mod tab_tests {
         app.project = crate::demo::starter_demo();
         app.selected_track_id = app.project.tracks.first().map(|t| t.id);
         let expect = [
-            (InspectorTab::Track, "ORGANISE", "Attack"),
-            (InspectorTab::Instrument, "Attack", "ORGANISE"),
-            (InspectorTab::Fx, "FILTER", "Attack"),
-            (InspectorTab::Sends, "AUTOMATION", "FILTER"),
+            (InspectorTab::Track, "Folder, Edit Group & MPE", "Attack"),
+            (
+                InspectorTab::Instrument,
+                "Attack",
+                "Folder, Edit Group & MPE",
+            ),
+            (InspectorTab::Fx, "LOW-PASS FILTER", "Attack"),
+            (InspectorTab::Sends, "AUTOMATION", "LOW-PASS FILTER"),
         ];
         for (tab, shown, hidden) in expect {
             app.layout.inspector_tab = tab;
@@ -1820,6 +1875,32 @@ mod tab_tests {
         app.layout.inspector_tab = InspectorTab::Instrument;
         let texts = inspector_texts(&mut app);
         assert!(!has(&texts, "Instrument"), "{texts:?}");
+        assert_eq!(app.layout.inspector_tab, InspectorTab::Track);
+    }
+
+    #[test]
+    fn audio_tracks_hide_the_midi_ports_and_the_instrument_until_they_hold_notes() {
+        let mut app = DawApp::new();
+        app.project = crate::demo::starter_demo();
+        let track = &mut app.project.tracks[0];
+        let id = track.id;
+        track.input_source = daw_core::TrackInputSource::AudioMono(0);
+        app.selected_track_id = Some(id);
+        assert!(!app.project.tracks[0].clips.is_empty());
+        let texts = inspector_texts(&mut app);
+        assert!(
+            has(&texts, "Instrument") && has(&texts, "MIDI In"),
+            "{texts:?}"
+        );
+
+        app.project.tracks[0].clips.clear();
+        app.layout.inspector_tab = InspectorTab::Instrument;
+        let texts = inspector_texts(&mut app);
+        assert!(
+            !has(&texts, "Instrument") && !has(&texts, "MIDI In"),
+            "{texts:?}"
+        );
+        assert!(has(&texts, "Rec Input"), "{texts:?}");
         assert_eq!(app.layout.inspector_tab, InspectorTab::Track);
     }
 }

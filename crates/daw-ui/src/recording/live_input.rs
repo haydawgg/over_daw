@@ -231,13 +231,13 @@ impl DawApp {
         let mut messages = Vec::new();
         if !moved.is_empty() {
             messages.push(format!(
-                "Recovered {} unsaved recording take(s) from a crash to {}",
-                moved.len(),
+                "Recovered {} from a crash to {}",
+                crate::theme::counted(moved.len(), "unsaved recording take"),
                 recovered.display()
             ));
         }
         if let Some(first) = offline.first() {
-            messages.push(format!("Kept placement for {} unavailable take(s). Reconnect the drive containing {} and restart OverDAW to retry.", offline.len(), first.display()));
+            messages.push(format!("Kept placement for {}. Reconnect the drive containing {} and restart OverDAW to retry.", crate::theme::counted(offline.len(), "unavailable take"), first.display()));
         }
         if !messages.is_empty() {
             self.set_status(messages.join(" "), true, 0.0);

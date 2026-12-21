@@ -386,7 +386,7 @@ impl Parts {
                 egui::pos2(left + 2., rect.top()),
                 egui::Align2::LEFT_TOP,
                 (bar + 1).to_string(),
-                egui::FontId::monospace(10.),
+                egui::FontId::monospace(10.5),
                 ui.visuals().weak_text_color(),
             );
         }

@@ -197,9 +197,84 @@ impl CompensationDelay {
     }
 }
 
-/// Real-time safe 12 dB/oct Cytomic/ZDF trapezoidal low-pass filter (stereo).
+/// The track's high-pass: a fixed Butterworth-like slope with a smoothed corner.
+#[derive(Debug, Clone)]
+struct HighPass {
+    cutoff: f32,
+    wet: f32,
+    /// `[ic1, ic2]` for left and right.
+    state: [[f64; 2]; 2],
+    /// Corner the cached `coefs` were computed for (`NAN` forces a recompute).
+    coef_cutoff: f64,
+    coefs: (f64, f64, f64),
+}
+
+impl HighPass {
+    const K: f64 = core::f64::consts::SQRT_2;
+
+    fn new(params: FilterParams) -> Self {
+        let mut filter = Self {
+            cutoff: 0.0,
+            wet: 0.0,
+            state: [[0.0; 2]; 2],
+            coef_cutoff: f64::NAN,
+            coefs: (1.0, 0.0, 0.0),
+        };
+        filter.settle(params);
+        filter
+    }
+
+    fn settle(&mut self, params: FilterParams) {
+        self.cutoff = params.high_pass_hz;
+        self.wet = if params.high_pass { 1.0 } else { 0.0 };
+        self.state = [[0.0; 2]; 2];
+    }
+
+    fn process_block(
+        &mut self,
+        params: FilterParams,
+        sample_rate: u32,
+        smooth: f32,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) {
+        if !params.high_pass && self.wet < 1e-5 {
+            self.settle(params);
+            return;
+        }
+        let target_wet = if params.high_pass { 1.0 } else { 0.0 };
+        let sr = f64::from(sample_rate);
+        for (l, r) in left.iter_mut().zip(right) {
+            self.cutoff += (params.high_pass_hz - self.cutoff) * smooth;
+            self.wet += (target_wet - self.wet) * smooth;
+            let cutoff = f64::from(self.cutoff).clamp(20.0, (0.45 * sr).max(20.0));
+            if self.coef_cutoff.is_nan() || (cutoff - self.coef_cutoff).abs() > cutoff * 1e-6 {
+                let g = (PI * cutoff / sr).tan();
+                let a1 = 1.0 / (1.0 + g * (g + Self::K));
+                self.coefs = (a1, g * a1, g * g * a1);
+                self.coef_cutoff = cutoff;
+            }
+            let (a1, a2, a3) = self.coefs;
+            for (sample, [ic1, ic2]) in [l, r].into_iter().zip(&mut self.state) {
+                let dry = sanitize_f32(*sample);
+                let x = f64::from(dry);
+                // The low-pass step leaves the band output in the first state:
+                // v1 = (new ic1 + old ic1) / 2.
+                let old_ic1 = *ic1;
+                let low = step_svf(x, a1, a2, a3, ic1, ic2);
+                let band = 0.5 * (*ic1 + old_ic1);
+                let high = x - Self::K * band - low;
+                *sample = dry * (1.0 - self.wet) + high as f32 * self.wet;
+            }
+        }
+    }
+}
+
+/// Real-time safe 12 dB/oct Cytomic/ZDF trapezoidal low-pass filter (stereo),
+/// after an optional high-pass.
 #[derive(Debug, Clone)]
 pub struct StereoSvfFilter {
+    high_pass: HighPass,
     sample_rate: u32,
     params: FilterParams,
     current_cutoff: f32,
@@ -223,6 +298,7 @@ impl StereoSvfFilter {
         let sr = sample_rate.max(1);
         let params = FilterParams::default().sanitized();
         Self {
+            high_pass: HighPass::new(params),
             sample_rate: sr,
             params,
             current_cutoff: params.cutoff_hz,
@@ -251,6 +327,7 @@ impl StereoSvfFilter {
         self.current_resonance = self.params.resonance;
         self.current_wet = if self.params.enabled { 1.0 } else { 0.0 };
         self.reset();
+        self.high_pass.settle(self.params);
     }
 
     /// Updates sample rate and resets smoothing coefficients.
@@ -259,6 +336,7 @@ impl StereoSvfFilter {
         self.sample_rate = sr;
         self.smooth_coeff = compute_smooth_coeff(0.01, sr);
         self.coef_cutoff = f64::NAN;
+        self.high_pass.coef_cutoff = f64::NAN;
         self.reset();
     }
 
@@ -268,6 +346,7 @@ impl StereoSvfFilter {
         self.ic2_l = 0.0;
         self.ic1_r = 0.0;
         self.ic2_r = 0.0;
+        self.high_pass.state = [[0.0; 2]; 2];
     }
 
     /// Whether the filter's state is below -180 dBFS, so silence in gives
@@ -278,6 +357,12 @@ impl StereoSvfFilter {
             && self.ic2_l.abs() < QUIET
             && self.ic1_r.abs() < QUIET
             && self.ic2_r.abs() < QUIET
+            && self
+                .high_pass
+                .state
+                .iter()
+                .flatten()
+                .all(|s| s.abs() < QUIET)
     }
 
     /// Jumps parameter smoothing to its targets and clears the state, for a
@@ -288,6 +373,7 @@ impl StereoSvfFilter {
         self.current_resonance = self.params.resonance;
         self.current_wet = if self.params.enabled { 1.0 } else { 0.0 };
         self.reset();
+        self.high_pass.settle(self.params);
     }
 
     /// Processes `frames` stereo samples in-place with zero allocations.
@@ -297,12 +383,23 @@ impl StereoSvfFilter {
             return;
         }
 
+        self.high_pass.process_block(
+            self.params,
+            self.sample_rate,
+            self.smooth_coeff,
+            &mut left[..frames],
+            &mut right[..frames],
+        );
+
         let target_wet = if self.params.enabled { 1.0 } else { 0.0 };
         if !self.params.enabled && self.current_wet < 1e-5 {
             self.current_wet = 0.0;
             self.current_cutoff = self.params.cutoff_hz;
             self.current_resonance = self.params.resonance;
-            self.reset();
+            self.ic1_l = 0.0;
+            self.ic2_l = 0.0;
+            self.ic1_r = 0.0;
+            self.ic2_r = 0.0;
             return;
         }
 
@@ -416,6 +513,7 @@ mod tests {
             enabled: true,
             cutoff_hz: 220.0,
             resonance: 0.1,
+            ..FilterParams::DEFAULT
         });
 
         // Allow 10 ms parameter smoothers to settle over 4,096 frames (~85 ms).
@@ -440,6 +538,46 @@ mod tests {
         assert!(
             hf_filt < hf_dry * 0.05,
             "expected >95% high-frequency attenuation, dry={hf_dry}, filt={hf_filt}"
+        );
+    }
+
+    #[test]
+    fn high_pass_removes_lows_keeps_highs_and_never_allocates() {
+        use assert_no_alloc::assert_no_alloc;
+
+        let sr = 48_000_u32;
+        // Peak level of a sine at `hz` after the filter has settled.
+        let level = |high_pass: bool, hz: f32| {
+            let mut left: Vec<f32> = (0..9_600)
+                .map(|n| (2.0 * core::f32::consts::PI * hz * n as f32 / sr as f32).sin())
+                .collect();
+            let mut right = left.clone();
+            let mut filter = StereoSvfFilter::new(sr);
+            filter.set_params_immediate(FilterParams {
+                high_pass,
+                high_pass_hz: 200.0,
+                ..FilterParams::DEFAULT
+            });
+            assert_no_alloc(|| {
+                for (l, r) in left.chunks_mut(512).zip(right.chunks_mut(512)) {
+                    let frames = l.len();
+                    filter.process_block(l, r, frames);
+                }
+            });
+            assert_eq!(left, right);
+            left[4_800..]
+                .iter()
+                .fold(0.0_f32, |peak, s| peak.max(s.abs()))
+        };
+        assert!(level(true, 40.0) < 0.06, "12 dB/oct: two octaves down");
+        assert!(
+            (level(true, 200.0) - 0.707).abs() < 0.02,
+            "-3 dB at the corner"
+        );
+        assert!((level(true, 4_000.0) - 1.0).abs() < 0.01);
+        assert!(
+            (level(false, 40.0) - 1.0).abs() < 1.0e-3,
+            "off is untouched"
         );
     }
 

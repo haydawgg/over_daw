@@ -115,6 +115,7 @@ impl DawApp {
             keyboard_open: self.layout.show_keyboard_panel,
             mixer_tab: self.bottom_tab == BottomTab::Mixer,
             midi_overdub: self.recording.midi_overdub,
+            arm_follows_selection: self.recording.arm_follows,
             midi_input_ports: self.midi.enabled_ports.clone(),
             midi_output_ports: self.midi_out.enabled_ports.clone(),
             input_device: self.recording.input_device.clone(),
@@ -128,6 +129,7 @@ impl DawApp {
             record_offset_ms: self.recording.offset_ms,
             calibrated_path: self.recording.calibrated_path.clone(),
             sample_folders: self.samples.folders.clone(),
+            starter_sounds_added: true,
             sample_browser_open: self.samples.open,
             favorite_samples: self.samples.favorites.clone(),
             coproducer_enabled: self.coproducer.enabled,
@@ -221,7 +223,7 @@ impl DawApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new("Tip")
-                            .size(11.0)
+                            .size(12.0)
                             .strong()
                             .color(theme::role::ACCENT),
                     );

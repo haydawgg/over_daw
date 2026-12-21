@@ -604,7 +604,7 @@ impl PianoRollView {
                                 area.center(),
                                 egui::Align2::CENTER_CENTER,
                                 cue,
-                                egui::FontId::proportional(12.),
+                                egui::FontId::proportional(12.0),
                                 theme::palette::TEXT,
                             );
                         }

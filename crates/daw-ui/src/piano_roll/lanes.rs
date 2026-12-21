@@ -241,7 +241,7 @@ impl PianoRollView {
                     egui::pos2(key_rect.left() + 5.0, key_rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     label,
-                    egui::FontId::proportional(11.0),
+                    egui::FontId::proportional(12.0),
                     if is_active {
                         theme::palette::HIGHLIGHT
                     } else {
@@ -311,7 +311,7 @@ impl PianoRollView {
                     center,
                     egui::Align2::CENTER_CENTER,
                     format!("C{}", pitch as i8 / 12 - 1),
-                    egui::FontId::monospace(11.0),
+                    egui::FontId::monospace(12.0),
                     theme::palette::TEXT,
                 );
             }
@@ -503,7 +503,7 @@ impl PianoRollView {
                     lane_rect.center(),
                     egui::Align2::CENTER_CENTER,
                     "Select a note to edit its expression",
-                    egui::FontId::proportional(12.),
+                    egui::FontId::proportional(12.0),
                     ui.visuals().text_color(),
                 );
                 return;

@@ -151,12 +151,14 @@ impl DawApp {
                 if clip.takes.len() > 1
                     && !clip.looped
                     && self.recording.session.is_none()
-                    && ui.small_button("Compare takes").clicked()
+                    && ui
+                        .add(crate::theme::Button::new("Compare takes").small())
+                        .clicked()
                 {
                     self.studio.show_takes();
                 }
                 if ui
-                    .small_button("Play song from here")
+                    .add(crate::theme::Button::new("Play song from here").small())
                     .on_hover_text("Play the whole song from this clip's start")
                     .clicked()
                 {
@@ -368,6 +370,7 @@ impl DawApp {
 
             let mut new_pattern = false;
             let mut new_drum_track = false;
+            let mut new_audio_track = false;
             let mut timeline_dirty = false;
             let mut audio_clips_dirty = false;
             let mut open_audio_modal = false;
@@ -435,6 +438,7 @@ impl DawApp {
                     );
                     new_pattern = t_out.new_pattern;
                     new_drum_track = t_out.new_drum_track;
+                    new_audio_track = t_out.new_audio_track;
                     timeline_dirty = t_out.sequence_dirty;
                     audio_clips_dirty = t_out.audio_clips_dirty || t_out.tempo_changed;
                     if t_out.full_engine_sync {
@@ -543,6 +547,9 @@ impl DawApp {
 
             if new_pattern {
                 self.run_command(CommandId::NewPattern, ui.ctx(), ui_time);
+            }
+            if new_audio_track {
+                self.run_command(CommandId::AddAudioTrack, ui.ctx(), ui_time);
             }
             if new_drum_track && !self.edits.dragging() {
                 self.new_drum_track();
@@ -1030,6 +1037,16 @@ impl DawApp {
                     if let Some((track_id, fx_idx)) = m_out.fx_remove_request {
                         self.edit(edit::Sync::PLUGINS, |app| {
                             app.apply_fx_remove(track_id, fx_idx)
+                        });
+                    }
+                    if let Some((track_id, config)) = m_out.fx_add_request {
+                        self.edit(edit::Sync::CLAP | edit::Sync::SEQUENCE, |app| {
+                            if let Some(track) = app.project.track_mut(track_id)
+                                && !track.is_frozen()
+                                && track.clap_effects.len() < daw_core::MAX_TRACK_EFFECTS
+                            {
+                                track.clap_effects.push(config);
+                            }
                         });
                     }
                     if let Some((src_track, src_idx, dst_track, dst_idx, clone)) =

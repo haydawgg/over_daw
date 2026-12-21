@@ -108,6 +108,7 @@ const SYNTH_CARD_PRESETS: [SynthCardPreset; 6] = [
             enabled: true,
             cutoff_hz: 9_000.0,
             resonance: 0.2,
+            ..daw_core::FilterParams::DEFAULT
         },
     },
     SynthCardPreset {
@@ -122,6 +123,7 @@ const SYNTH_CARD_PRESETS: [SynthCardPreset; 6] = [
             enabled: true,
             cutoff_hz: 900.0,
             resonance: 0.45,
+            ..daw_core::FilterParams::DEFAULT
         },
     },
     SynthCardPreset {
@@ -136,6 +138,7 @@ const SYNTH_CARD_PRESETS: [SynthCardPreset; 6] = [
             enabled: true,
             cutoff_hz: 400.0,
             resonance: 0.1,
+            ..daw_core::FilterParams::DEFAULT
         },
     },
     SynthCardPreset {
@@ -150,6 +153,7 @@ const SYNTH_CARD_PRESETS: [SynthCardPreset; 6] = [
             enabled: true,
             cutoff_hz: 3_000.0,
             resonance: 0.15,
+            ..daw_core::FilterParams::DEFAULT
         },
     },
     SynthCardPreset {
@@ -164,6 +168,7 @@ const SYNTH_CARD_PRESETS: [SynthCardPreset; 6] = [
             enabled: true,
             cutoff_hz: 2_500.0,
             resonance: 0.3,
+            ..daw_core::FilterParams::DEFAULT
         },
     },
     SynthCardPreset {
@@ -178,6 +183,7 @@ const SYNTH_CARD_PRESETS: [SynthCardPreset; 6] = [
             enabled: true,
             cutoff_hz: 1_800.0,
             resonance: 0.1,
+            ..daw_core::FilterParams::DEFAULT
         },
     },
 ];
@@ -587,12 +593,14 @@ impl DawApp {
                                 discrete_edited = true;
                             }
                             if filter.enabled {
-                                let resp = crate::theme::native_slider(
-                                    ui,
-                                    egui::Slider::new(&mut filter.cutoff_hz, 40.0..=18_000.0)
-                                        .logarithmic(true)
-                                        .suffix(" Hz")
-                                        .text("Cutoff"),
+                                let resp = ui.add(
+                                    crate::theme::ValueSlider::new(
+                                        &mut filter.cutoff_hz,
+                                        40.0..=18_000.0,
+                                    )
+                                    .logarithmic(true)
+                                    .suffix(" Hz")
+                                    .text("Cutoff"),
                                 );
                                 changed |= resp.changed();
                                 crate::track_slider_undo(
@@ -608,6 +616,42 @@ impl DawApp {
                                 changed |= resp2.changed();
                                 crate::track_slider_undo(
                                     &resp2,
+                                    &mut gesture_active,
+                                    &mut discrete_edited,
+                                );
+                            }
+                            if ui
+                                .add(Button::new("High-pass").small().toggled(
+                                    filter.high_pass,
+                                    role::ACCENT,
+                                    OnStyle::Tint,
+                                ))
+                                .clicked()
+                            {
+                                filter.high_pass = !filter.high_pass;
+                                changed = true;
+                                discrete_edited = true;
+                            }
+                            if filter.high_pass {
+                                theme::caption(
+                                    ui,
+                                    &format!(
+                                        "Below {}",
+                                        theme::format_unit(
+                                            f64::from(filter.high_pass_hz),
+                                            theme::Unit::Hertz
+                                        )
+                                    ),
+                                );
+                                let resp = ui.add(
+                                    theme::Slider::new(&mut filter.high_pass_hz, 20.0..=1_000.0)
+                                        .logarithmic(true)
+                                        .reset(80.0)
+                                        .label("High-pass frequency"),
+                                );
+                                changed |= resp.changed();
+                                crate::track_slider_undo(
+                                    &resp,
                                     &mut gesture_active,
                                     &mut discrete_edited,
                                 );
@@ -653,12 +697,7 @@ impl DawApp {
                                 .show(ui, |ui| {
                                     for (idx, plugin) in self.clap.discovered.iter().enumerate() {
                                         if plugin.is_effect
-                                            && ui
-                                                .selectable_label(
-                                                    false,
-                                                    format!("{} ({})", plugin.name, plugin.id),
-                                                )
-                                                .clicked()
+                                            && ui.selectable_label(false, &plugin.name).clicked()
                                         {
                                             chosen = Some(idx);
                                             ui.close();
@@ -798,12 +837,7 @@ impl DawApp {
                                 .show(ui, |ui| {
                                     for (idx, plugin) in self.clap.discovered.iter().enumerate() {
                                         if plugin.is_effect
-                                            && ui
-                                                .selectable_label(
-                                                    false,
-                                                    format!("{} ({})", plugin.name, plugin.id),
-                                                )
-                                                .clicked()
+                                            && ui.selectable_label(false, &plugin.name).clicked()
                                         {
                                             chosen = Some(idx);
                                             ui.close();
@@ -1121,16 +1155,14 @@ impl DawApp {
                             }
                         });
                         let slider_resp = if synced {
-                            crate::theme::native_slider(
-                                ui,
-                                egui::Slider::new(&mut beats, 0.25..=8.0)
+                            ui.add(
+                                crate::theme::ValueSlider::new(&mut beats, 0.25..=8.0)
                                     .logarithmic(true)
                                     .text("Beats"),
                             )
                         } else {
-                            crate::theme::native_slider(
-                                ui,
-                                egui::Slider::new(&mut rate, 0.05..=20.0)
+                            ui.add(
+                                crate::theme::ValueSlider::new(&mut rate, 0.05..=20.0)
                                     .logarithmic(true)
                                     .text("Rate Hz"),
                             )
@@ -1160,16 +1192,14 @@ impl DawApp {
                     } => {
                         let mut attack = attack_ms;
                         let mut release = release_ms;
-                        let ra = crate::theme::native_slider(
-                            ui,
-                            egui::Slider::new(&mut attack, 0.1..=200.0)
+                        let ra = ui.add(
+                            crate::theme::ValueSlider::new(&mut attack, 0.1..=200.0)
                                 .logarithmic(true)
                                 .text("Attack ms"),
                         );
                         crate::track_slider_undo(&ra, &mut gesture, &mut discrete);
-                        let rr = crate::theme::native_slider(
-                            ui,
-                            egui::Slider::new(&mut release, 1.0..=2000.0)
+                        let rr = ui.add(
+                            crate::theme::ValueSlider::new(&mut release, 1.0..=2000.0)
                                 .logarithmic(true)
                                 .text("Release ms"),
                         );
@@ -1194,10 +1224,8 @@ impl DawApp {
                     }
                     daw_core::ModSource::Macro { value } => {
                         let mut v = value;
-                        let resp = crate::theme::native_slider(
-                            ui,
-                            egui::Slider::new(&mut v, 0.0..=1.0).text("Value"),
-                        );
+                        let resp =
+                            ui.add(crate::theme::ValueSlider::new(&mut v, 0.0..=1.0).text("Value"));
                         crate::track_slider_undo(&resp, &mut gesture, &mut discrete);
                         if resp.changed()
                             && let Some(track) = self.project.track_mut(track_id)
@@ -1252,10 +1280,8 @@ impl DawApp {
                             }
                         });
                     let mut depth = target.depth;
-                    let resp = crate::theme::native_slider(
-                        ui,
-                        egui::Slider::new(&mut depth, -1.0..=1.0).text("Depth"),
-                    );
+                    let resp = ui
+                        .add(crate::theme::ValueSlider::new(&mut depth, -1.0..=1.0).text("Depth"));
                     crate::track_slider_undo(&resp, &mut gesture, &mut discrete);
                     if (resp.changed() || chosen.is_some())
                         && let Some(track) = self.project.track_mut(track_id)
@@ -1505,10 +1531,8 @@ impl DawApp {
             discrete |= changed;
             if chance_on {
                 let mut p = probability;
-                let resp = crate::theme::native_slider(
-                    ui,
-                    egui::Slider::new(&mut p, 0.0..=1.0).text("Probability"),
-                );
+                let resp =
+                    ui.add(crate::theme::ValueSlider::new(&mut p, 0.0..=1.0).text("Probability"));
                 crate::track_slider_undo(&resp, &mut gesture, &mut discrete);
                 if resp.changed()
                     && let Some(track) = self.project.track_mut(track_id)
@@ -1656,9 +1680,8 @@ impl DawApp {
                 ("Sustain", &mut adsr.sustain_level, 0.0..=1.0_f32),
                 ("Release", &mut adsr.release_secs, 0.005..=2.5_f32),
             ] {
-                let resp = crate::theme::native_slider(
-                    ui,
-                    egui::Slider::new(value, range)
+                let resp = ui.add(
+                    crate::theme::ValueSlider::new(value, range)
                         .logarithmic(label != "Sustain")
                         .suffix(if label == "Sustain" { "" } else { " s" })
                         .text(label),
@@ -1668,10 +1691,7 @@ impl DawApp {
             }
             patch.adsr = adsr;
             let mut gain = patch.gain;
-            let resp = crate::theme::native_slider(
-                ui,
-                egui::Slider::new(&mut gain, 0.0..=1.0).text("Level"),
-            );
+            let resp = ui.add(crate::theme::ValueSlider::new(&mut gain, 0.0..=1.0).text("Level"));
             changed |= resp.changed();
             crate::track_slider_undo(&resp, &mut *gesture, &mut *discrete);
             patch.gain = gain;
@@ -1789,14 +1809,15 @@ impl DawApp {
                 _ => 230.0,
             });
             ui.horizontal(|ui| {
-                ui.label(theme::micro_heading(match role_slot {
-                    ClapPluginRole::Instrument => "Instrument",
-                    ClapPluginRole::Effect(_) => "Insert",
-                }));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some((fx_idx, _)) = slot
                         && ui
-                            .add(Button::icon(Icon::Close).small().kind(Kind::Ghost))
+                            .add(
+                                Button::icon(Icon::Close)
+                                    .small()
+                                    .kind(Kind::Ghost)
+                                    .tooltip("Remove this effect"),
+                            )
                             .clicked()
                     {
                         *request = Some(ChainRequest::RemoveEffect(fx_idx));
@@ -1829,52 +1850,41 @@ impl DawApp {
                     {
                         *request = Some(ChainRequest::ToggleIsolated(slot.map(|(i, _)| i)));
                     }
+                    // The name takes what the buttons leave.
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(plugin_label(cfg)).strong())
+                                .truncate(),
+                        )
+                        .on_hover_text(match role_slot {
+                            ClapPluginRole::Instrument => "Instrument",
+                            ClapPluginRole::Effect(_) => "Insert effect",
+                        });
+                    });
                 });
             });
-            ui.label(plugin_label(cfg).to_owned());
             let active_b = self
                 .project
                 .device_comparisons
                 .get(&(track_id, cfg.uid))
                 .is_some_and(|state| state.matches(cfg) && state.active_b);
+            let presets = if instance_id.is_some() {
+                daw_plugins::host_api::builtin_presets_for(&cfg.plugin_id)
+            } else {
+                Default::default()
+            };
+            let builtin =
+                daw_engine::clap_host::is_builtin_bundle(std::path::Path::new(&cfg.bundle_path));
+            // One row of tools, so the device's own face stays in view.
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 for (label, selected) in [("A", !active_b), ("B", active_b)] {
                     let button = Button::new(label)
                         .small()
-                        .toggled(selected, role::ACCENT, OnStyle::Solid)
+                        .toggled(selected, role::ACCENT, OnStyle::Tint)
                         .tooltip("Switch sounds and keep edits. Only the active sound is saved with the project.");
                     if ui.add(button).clicked() && !selected {
                         *request = Some(ChainRequest::Compare(role_slot, CompareAction::Switch));
-                    }
-                }
-                let copy = Button::new(if active_b { "B → A" } else { "A → B" })
-                    .small()
-                    .tooltip("Copy the current sound over the other slot without switching");
-                if ui.add(copy).clicked() {
-                    *request = Some(ChainRequest::Compare(role_slot, CompareAction::Copy));
-                }
-            });
-            ui.horizontal(|ui| {
-                if let Some((index, count)) = slot {
-                    if ui
-                        .add_enabled(
-                            index > 0,
-                            Button::new("←")
-                                .small()
-                                .tooltip("Move earlier in the chain"),
-                        )
-                        .clicked()
-                    {
-                        *request = Some(ChainRequest::MoveEffect(index, -1));
-                    }
-                    if ui
-                        .add_enabled(
-                            index + 1 < count,
-                            Button::new("→").small().tooltip("Move later in the chain"),
-                        )
-                        .clicked()
-                    {
-                        *request = Some(ChainRequest::MoveEffect(index, 1));
                     }
                 }
                 if is_eq
@@ -1895,9 +1905,6 @@ impl DawApp {
                     }
                     self.device_chain.eq_drag = None;
                 }
-                if ui.add(Button::new("Params").small()).clicked() {
-                    *request = Some(ChainRequest::OpenEditor(role_slot));
-                }
                 if let Some(instance_id) = instance_id
                     && let Some(loaded) = self.clap.instances.get_mut(&instance_id)
                     && loaded.has_editor()
@@ -1917,6 +1924,62 @@ impl DawApp {
                         ));
                     }
                 }
+                if !builtin && ui.add(Button::new("Params").small()).clicked() {
+                    *request = Some(ChainRequest::OpenEditor(role_slot));
+                }
+                // A few presets show as pills below; more fold into a menu.
+                if presets.len() > 2 && !expanded {
+                    theme::menu_button(
+                        ui,
+                        Button::new("Presets").small().tooltip("Load a factory sound"),
+                        |ui| {
+                            for preset in &presets {
+                                if ui.button(preset.name).clicked() {
+                                    *request = Some(ChainRequest::BuiltinPreset {
+                                        role: role_slot,
+                                        params: preset.params,
+                                    });
+                                    ui.close();
+                                }
+                            }
+                        },
+                    );
+                }
+                let more = ui.add(
+                    Button::icon(Icon::MoreVert)
+                        .small()
+                        .accessible_label("More device actions")
+                        .tooltip("Copy between A and B, move, all parameters"),
+                );
+                egui::Popup::menu(&more).show(|ui| {
+                        if ui
+                            .button(if active_b { "Copy B to A" } else { "Copy A to B" })
+                            .on_hover_text(
+                                "Copy the current sound over the other slot without switching",
+                            )
+                            .clicked()
+                        {
+                            *request =
+                                Some(ChainRequest::Compare(role_slot, CompareAction::Copy));
+                            ui.close();
+                        }
+                        if let Some((index, count)) = slot {
+                            for (label, enabled, step) in [
+                                ("Move Earlier", index > 0, -1),
+                                ("Move Later", index + 1 < count, 1),
+                            ] {
+                                if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                                    *request = Some(ChainRequest::MoveEffect(index, step));
+                                    ui.close();
+                                }
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("All Parameters…").clicked() {
+                            *request = Some(ChainRequest::OpenEditor(role_slot));
+                            ui.close();
+                        }
+                });
             });
 
             // The engine reports a mounted plug-in that refused to start
@@ -2007,23 +2070,7 @@ impl DawApp {
             };
             let params = self.chain_params(instance_id, ui_time);
             // Curated built-in preset pills (one undo step each).
-            let presets = daw_plugins::host_api::builtin_presets_for(&cfg.plugin_id);
-            if presets.len() > 2 && !expanded {
-                // On a narrow card the pills wrap onto two rows and push the
-                // device's own face (the EQ curve) below a short pane: one menu
-                // keeps the face in view.
-                ui.menu_button("Presets ▾", |ui| {
-                    for preset in &presets {
-                        if ui.button(preset.name).clicked() {
-                            *request = Some(ChainRequest::BuiltinPreset {
-                                role: role_slot,
-                                params: preset.params,
-                            });
-                            ui.close();
-                        }
-                    }
-                });
-            } else if !presets.is_empty() {
+            if !presets.is_empty() && (expanded || presets.len() <= 2) {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     for preset in &presets {
@@ -2162,7 +2209,7 @@ impl DawApp {
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(&param.name)
-                            .size(11.0)
+                            .size(12.0)
                             .color(theme::palette::TEXT_MUTED),
                     )
                     .truncate(),
@@ -2317,7 +2364,7 @@ impl DawApp {
         }
         if expanded {
             let guide = egui::Stroke::new(1., theme::alpha(theme::palette::HIGHLIGHT, 22));
-            let font = egui::FontId::monospace(10.);
+            let font = egui::FontId::monospace(10.5);
             for (hz, label) in [
                 (50., "50 Hz"),
                 (100., "100"),
@@ -2863,14 +2910,14 @@ impl DawApp {
                                 rect.left_top() + egui::vec2(4.0, 3.0),
                                 egui::Align2::LEFT_TOP,
                                 name,
-                                egui::FontId::proportional(10.0),
+                                egui::FontId::proportional(10.5),
                                 theme::palette::TEXT,
                             );
                             painter.text(
                                 rect.left_bottom() + egui::vec2(4.0, -3.0),
                                 egui::Align2::LEFT_BOTTOM,
                                 drum_pad_key_label(pad),
-                                egui::FontId::monospace(10.0),
+                                egui::FontId::monospace(10.5),
                                 theme::palette::TEXT_FAINT,
                             );
                             if meta.muted || meta.solo {
@@ -2878,7 +2925,7 @@ impl DawApp {
                                     rect.right_top() + egui::vec2(-4.0, 3.0),
                                     egui::Align2::RIGHT_TOP,
                                     if meta.muted { "M" } else { "S" },
-                                    egui::FontId::proportional(10.0),
+                                    egui::FontId::proportional(10.5),
                                     if meta.muted {
                                         theme::role::MUTE
                                     } else {
@@ -3040,12 +3087,19 @@ impl DawApp {
                 let Some(param) = params.iter().find(|p| p.id == id) else {
                     continue;
                 };
-                let mut value = param.value;
-                let resp = crate::theme::native_slider(
-                    ui,
-                    egui::Slider::new(&mut value, param.min_value..=param.max_value)
-                        .text(&param.name),
+                let mut shown = param.value as f32;
+                let resp = ui.add(
+                    crate::theme::ValueSlider::new(
+                        &mut shown,
+                        param.min_value as f32..=param.max_value as f32,
+                    )
+                    .text(&param.name),
                 );
+                let value = if resp.changed() {
+                    f64::from(shown)
+                } else {
+                    param.value
+                };
                 let primary_held =
                     resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
                 *param_held |= resp.dragged() || primary_held;
@@ -3283,7 +3337,13 @@ impl DawApp {
                 }
                 .sanitized();
                 track.patch.gain = preset.gain.clamp(0.0, 1.0);
-                track.filter = preset.filter.sanitized();
+                // A preset sets the tone (low-pass); the high-pass is a mix choice.
+                track.filter = daw_core::FilterParams {
+                    high_pass: track.filter.high_pass,
+                    high_pass_hz: track.filter.high_pass_hz,
+                    ..preset.filter
+                }
+                .sanitized();
                 let (waveform, adsr, gain, filter) = (
                     track.patch.waveform,
                     track.patch.adsr,

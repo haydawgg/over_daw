@@ -136,10 +136,13 @@ impl DawApp {
                 if ready {
                     changed |= ui
                         .add(
-                            egui::Slider::new(&mut self.reference.trim_db, -36.0..=12.0)
-                                .step_by(0.1)
-                                .suffix(" dB")
-                                .text("B trim"),
+                            crate::theme::ValueSlider::new(
+                                &mut self.reference.trim_db,
+                                -36.0..=12.0,
+                            )
+                            .step_by(0.1)
+                            .suffix(" dB")
+                            .text("B trim"),
                         )
                         .changed();
                 }

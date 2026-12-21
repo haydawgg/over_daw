@@ -506,7 +506,7 @@ impl TimelineView {
                         egui::pos2(x + 4.0, ruler_viewport_rect.top() + 4.0),
                         egui::Align2::LEFT_TOP,
                         format!("{bar_num}"),
-                        egui::FontId::monospace(11.0),
+                        egui::FontId::monospace(12.0),
                         theme::grid::RULER_TEXT,
                     );
                 }
@@ -603,7 +603,7 @@ fn draw_meter_lane(
                 "{}/{}",
                 point.signature.numerator, point.signature.denominator
             ),
-            egui::FontId::monospace(11.0),
+            egui::FontId::monospace(12.0),
             theme::role::ACCENT,
         );
     }

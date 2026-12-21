@@ -91,16 +91,22 @@ fn saved_layout_recall_retargets_shortcuts_after_the_editors_have_drawn() {
     })).unwrap();
     w.click_at(w.find("View").center());
     w.settle();
+    w.click_at(w.find("Layouts").center());
+    w.settle();
     w.click_at(w.find("Console").center());
     assert_eq!(w.app.bottom_tab, BottomTab::Mixer);
     assert_eq!(w.app.focus.editor, EditorFocus::Mixer);
     assert!(matches!(w.app.selected_clip, Some(SelectedClip::Midi(_))));
     w.click_at(w.find("View").center());
     w.settle();
+    w.click_at(w.find("Layouts").center());
+    w.settle();
     w.click_at(w.find("Notes").center());
     assert_eq!(w.app.bottom_tab, BottomTab::PianoRoll);
     assert_eq!(w.app.focus.editor, EditorFocus::PianoRoll);
     w.click_at(w.find("View").center());
+    w.settle();
+    w.click_at(w.find("Layouts").center());
     w.settle();
     w.click_at(w.find("Rack").center());
     assert_eq!(w.app.bottom_tab, BottomTab::Devices);
@@ -180,4 +186,23 @@ fn piano_roll_tool_hints_show_the_remapped_keys() {
             "{name} expected {expected}, found {labels:?}"
         );
     }
+}
+
+#[test]
+fn arrangement_toolbar_stays_on_screen_beside_the_browser() {
+    let mut w = Window::new(1024., 640.);
+    w.app.layout.show_synth_panel = true;
+    w.app.set_sample_browser_open(true);
+    w.settle();
+    let edge = w.app.samples.panel_rect.left();
+    for label in ["Actions", "Arrangement view options"] {
+        let at = w.find(label);
+        assert!(at.right() <= edge, "{label} at {at:?} runs under {edge}");
+    }
+    let before = w.app.timeline.pixels_per_beat;
+    w.click_at(w.find("Arrangement view options").center());
+    w.settle();
+    w.click_at(w.find("Zoom In").center());
+    w.settle();
+    assert!(w.app.timeline.pixels_per_beat > before);
 }

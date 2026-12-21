@@ -64,15 +64,17 @@ click("Rack"); idle(6)
 click("STEP  /  Step pattern  ·  bar 5"); idle(6)
 click("Snare step 3: off"); idle(6)
 key("Z", cmd=True); key("Z", cmd=True, shift=True)
-# Prove this is an intentional arm change, not just the demo's default lead.
+# The demo arms the lead while the drums are being edited: with the two apart,
+# the chips must name both.
 command("toggle piano keyboard")
+frames.append({"target": "ARMED Lead Synth"})
+# Prove this is an intentional arm change, not just the demo's default lead.
 click("Switch to Drums 2"); idle()
 click("Arm and monitor this instrument"); idle()
-frames.append({"target": "ARMED Drums 2"})
+frames.append({"target": "Recording options: ARMED · Drums 2"})
+# Selecting another instrument moves the arm with it.
 click("Lead Synth"); idle()
-click("Switch to Lead Synth"); idle()
-click("Arm and monitor this instrument"); idle()
-frames.append({"target": "ARMED Lead Synth"})
+frames.append({"target": "Recording options: ARMED · Lead Synth"})
 click("● Record into timeline"); idle(7)
 key("Slash")  # The four-bar starter loop is on. Record over the second drum phrase.
 seek_six()

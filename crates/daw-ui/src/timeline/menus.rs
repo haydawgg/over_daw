@@ -399,7 +399,7 @@ pub(super) fn clip_menu(
         if group_len <= 1 {
             ui.label(
                 egui::RichText::new("Color")
-                    .size(11.0)
+                    .size(12.0)
                     .color(theme::palette::TEXT_MUTED),
             );
             let current = match clip {

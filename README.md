@@ -353,6 +353,25 @@ pair. Individual faders, inserts, sends and automation stay in place.
 The mixer reveals the new fader, and **Undo** restores the prior routes
 and removes the bus together. Stop playback or recording before creating it.
 
+## Tracks, takes and shortcuts
+
+- **Track → Add Audio Track** (**Ctrl+Shift+T**) makes a track that records
+  your audio input. **Ctrl+T** adds an instrument track.
+- Arming follows the selected track. Arm two or more tracks to keep your own
+  setup, or turn off **Track → Arm Follows Selection**.
+- Recording over a clip replaces it for that stretch. A clip with the same
+  start becomes an earlier take you can switch back to; anything else covered
+  is cut or muted, not deleted. MIDI **Overdub** still merges instead.
+- **Alt+M**, **Alt+S** and **Alt+R** mute, solo and arm the selected track.
+  **Ctrl+1** and **Ctrl+2** switch between Arrangement and Mixer, **Ctrl+B**
+  opens the Browser and **Ctrl+Shift+E** opens Export.
+- Window layouts are under **View → Layouts**. Automation write modes and
+  MIDI Learn are under **Transport**.
+- The Browser starts with **Starter Sounds**, drum one-shots rendered by
+  OverDAW's own drum synth and yours to use. Remove the folder like any other.
+
+On a Mac, use **⌘** for Ctrl and **⌥** for Alt.
+
 ## Record a specific passage with Auto Punch
 
 Hold **Ctrl+Shift** (**⌘⇧** on Mac) and drag on the arrangement ruler.

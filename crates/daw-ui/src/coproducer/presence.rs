@@ -182,7 +182,7 @@ impl DawApp {
                     if self.coproducer.read_only && ui.available_width() > 440. {
                         ui.label(
                             egui::RichText::new("Read-only")
-                                .size(11.)
+                                .size(12.0)
                                 .color(theme::palette::TEXT_MUTED),
                         );
                     }
@@ -191,24 +191,24 @@ impl DawApp {
                         theme::status_dot(ui, color);
                         ui.label(
                             egui::RichText::new("Co-Producer")
-                                .size(11.5)
+                                .size(12.0)
                                 .strong()
                                 .color(theme::palette::TEXT),
                         );
-                        ui.label(egui::RichText::new(label).size(11.5).strong().color(color));
+                        ui.label(egui::RichText::new(label).size(12.0).strong().color(color));
                         if ui.available_width() > 48. {
                             theme::divider_v(ui, 12.);
                             if matches!(state, Presence::Idle(Some(_))) {
                                 ui.label(
                                     egui::RichText::new("Last request:")
-                                        .size(11.5)
+                                        .size(12.0)
                                         .color(theme::palette::TEXT_FAINT),
                                 );
                             }
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(detail)
-                                        .size(11.5)
+                                        .size(12.0)
                                         .color(theme::palette::TEXT_MUTED),
                                 )
                                 .truncate(),

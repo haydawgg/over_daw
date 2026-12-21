@@ -727,6 +727,7 @@ impl Project {
                 track.patch.adsr.release_secs,
                 track.filter.cutoff_hz,
                 track.filter.resonance,
+                track.filter.high_pass_hz,
             ]
             .iter()
             .filter(|value| !value.is_finite())

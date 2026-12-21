@@ -50,11 +50,24 @@ impl DawApp {
         })
     }
 
-    /// "EDITING Drums 2 · Beat · bar 5" and, while a track is armed,
-    /// "ARMED Lead Synth" (muted), which becomes a filled red
-    /// "RECORDING TO Lead Synth" while a take runs.
+    /// Whether a take would land somewhere other than the selected track.
+    fn targets_differ(&self) -> bool {
+        self.project
+            .tracks
+            .iter()
+            .any(|t| t.armed && Some(t.id) != self.selected_track_id)
+    }
+
+    /// "EDITING Drums 2 · Beat · bar 5" beside "ARMED Lead Synth" (muted)
+    /// when those are different tracks; with one track doing both, there is
+    /// nothing to tell apart and no chip. While a take runs, a filled red
+    /// "RECORDING TO Lead Synth" always shows.
     pub(crate) fn draw_target_chips(&self, ui: &mut egui::Ui) {
-        if let Some((track, detail)) = self.editing_target() {
+        let differ = self.targets_differ();
+        if !differ && !self.is_recording() {
+            return;
+        }
+        if differ && let Some((track, detail)) = self.editing_target() {
             let text = match &detail {
                 Some(detail) => format!("{track} · {detail}"),
                 None => track,

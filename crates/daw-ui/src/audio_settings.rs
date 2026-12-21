@@ -919,6 +919,7 @@ impl DawApp {
                     let label = |pair: u8| format!("Out {}/{}", pair * 2 + 1, pair * 2 + 2);
                     d.pair_choice = d.pair_choice.min(pairs as u8 - 1);
                     egui::ComboBox::from_id_salt("output_pair_test_choice")
+                        .icon(crate::theme::combo_icon)
                         .selected_text(label(d.pair_choice))
                         .width(90.)
                         .show_ui(ui, |ui| {
@@ -1090,8 +1091,7 @@ impl DawApp {
                 if ui.add(
                     // Rounding while displaying a measured value would turn
                     // the calibration into a manual edit on the very next frame.
-                    egui::Slider::new(&mut d.choices.offset_ms, -100.0..=200.0)
-                        .clamping(egui::SliderClamping::Edits)
+                    crate::theme::ValueSlider::new(&mut d.choices.offset_ms, -100.0..=200.0)
                         .fixed_decimals(2)
                         .suffix(" ms"),
                 )

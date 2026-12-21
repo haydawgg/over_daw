@@ -123,7 +123,7 @@ fn collect_all_reserves_missing_references_and_warns_after_background_save() {
         assert!(
             app.status_messages_for_test()
                 .iter()
-                .any(|msg| msg.contains("are missing") && msg.contains("kick.wav"))
+                .any(|msg| msg.contains("is missing") && msg.contains("kick.wav"))
         );
     }
 }
@@ -1545,4 +1545,25 @@ fn scripted_capture_answers_the_export_picker_and_never_opens_a_dialog() {
     app.run_file_picker(&ctx, &eframe::Frame::_new_kittest(), 0.2);
     assert!(app.files.active_picker.is_none() && app.files.picker.is_none());
     assert!(!app.files.modal_open());
+}
+
+#[test]
+fn export_opens_on_the_high_quality_preset_and_notices_a_silent_range() {
+    let export = ExportDialog::default();
+    assert_eq!(
+        export.config.effective_format(),
+        ExportFormat::Wav(WavFormat::Pcm24)
+    );
+
+    let mut project = crate::demo::starter_demo();
+    let song = ExportRange::FullSong.bounds(&project);
+    assert!(!range_is_silent(&project, song));
+    assert!(range_is_silent(&project, (song.1 * 10, song.1 * 11)));
+    project.master_volume = 0.0;
+    assert!(range_is_silent(&project, song));
+    project.master_volume = 1.0;
+    for track in &mut project.tracks {
+        track.muted = true;
+    }
+    assert!(range_is_silent(&project, song));
 }

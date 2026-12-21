@@ -285,7 +285,9 @@ impl DawApp {
                 track.clips.clear();
                 track.audio_clips.clear();
                 track.armed = false;
+                // Both filters are in the rendered audio now.
                 track.filter.enabled = false;
+                track.filter.high_pass = false;
                 track.clap_instrument = None;
                 track.clap_effects.clear();
                 track.legacy_clap_effect = None;
@@ -867,6 +869,7 @@ mod tests {
         app.project = Project::demo_4bar();
         let track_count = app.project.tracks.len();
         app.project.tracks[0].hardware_output = Some(1);
+        app.project.tracks[0].filter.high_pass = true;
         let source = daw_core::Track::clone(&app.project.tracks[0]);
         let config = ExportConfig {
             sample_rate: 8_000,
@@ -964,6 +967,7 @@ mod tests {
                     assert_eq!(frozen_after.length_ticks, frozen_ticks);
                 }
                 TrackRenderMode::BounceInPlace => {
+                    assert!(!track.filter.high_pass, "it is in the audio already");
                     assert_eq!(app.project.tracks.len(), track_count);
                     assert!(track.clips.is_empty());
                     assert_eq!(track.audio_clips.len(), 1);

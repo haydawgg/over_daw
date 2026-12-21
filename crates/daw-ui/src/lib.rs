@@ -63,6 +63,7 @@ mod sample_browser;
 mod shortcuts;
 mod spectrum;
 mod start_screen;
+mod starter_sounds;
 mod status_bar;
 mod step_editor;
 mod strip_silence;
@@ -493,7 +494,8 @@ impl DawApp {
             .with_plugin_lists(
                 settings.favorite_plugins.clone(),
                 settings.recent_plugins.clone(),
-            ),
+            )
+            .offer_starter_sounds(settings.starter_sounds_added),
             track_render: None,
             clip_process: None,
             strip_silence: None,
@@ -810,6 +812,7 @@ impl eframe::App for DawApp {
         self.desk_keys(&ctx);
         let content_height = ctx.input(|i| i.content_rect().height());
         self.handle_workspace_hotkeys(&ctx, content_height, ui_time);
+        self.arm_selected_track();
 
         self.edits
             .begin_frame(may_edit.then(|| self.project.clone()));
@@ -852,7 +855,7 @@ impl eframe::App for DawApp {
         self.sync_cue_panel();
         let frame_before = self.commit_frame_edits(edits.gesture, edits.discrete);
         self.flush_queued_sync();
-        self.apply_mixer_requests(ui_time);
+        self.apply_mixer_requests(&ctx, ui_time);
 
         self.draw_audio_to_midi_panel(&ctx, ui_time);
         #[cfg(feature = "youtube")]

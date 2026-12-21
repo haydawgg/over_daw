@@ -62,9 +62,9 @@ pub use model::{
     MAX_VCAS, MIN_LANE_HEIGHT, Marker, MasterDelayParams, MasterReverbParams, MidiControlKind,
     MidiControlPoint, MidiControlSource, MidiLearnSourceKind, MidiLearnTarget, MidiMapping,
     MidiNote, MidiTake, ModSource, ModTarget, NoteFxConfig, ParamLane, Project, RangePiece,
-    SendLane, SongSection, StretchMode, SubmixError, SubmixOutput, SynthPatch, TRACK_COLOR_COUNT,
-    Track, TrackInputSource, TrackKind, TrackModulator, TrackRouting, TrackSend, TransportState,
-    WarpMarker, Waveform, automation_curve, automation_value, midi_target_track_id,
+    ReplacedClips, SendLane, SongSection, StretchMode, SubmixError, SubmixOutput, SynthPatch,
+    TRACK_COLOR_COUNT, Track, TrackInputSource, TrackKind, TrackModulator, TrackRouting, TrackSend,
+    TransportState, WarpMarker, Waveform, automation_curve, automation_value, midi_target_track_id,
     shifted_warp_markers, thin_automation_points,
 };
 pub use shared::Shared;

@@ -209,7 +209,12 @@ fn finalize_take_with_manifest_writer(
         }
     }
     if stream_errors > 0 {
-        warning.get_or_insert_with(|| format!("The audio input reported {stream_errors} error(s) during the take. The recording may be incomplete."));
+        warning.get_or_insert_with(|| {
+            format!(
+                "The audio input reported {} during the take. The recording may be incomplete.",
+                crate::theme::counted(stream_errors as usize, "error")
+            )
+        });
     }
     let source = if let Some(path) = parked_publication {
         ParkedSamples::File {

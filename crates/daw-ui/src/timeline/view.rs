@@ -72,12 +72,25 @@ impl TimelineView {
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if theme::editor_heading(ui, "Arrangement", *editor_focus == EditorFocus::Timeline)
+            // With the browser and inspector both open on a small screen, zoom
+            // and Follow move into the options menu, then the heading goes.
+            let tight = ui.available_width() < 660.0;
+            let gap = |ui: &mut egui::Ui| {
+                if !tight {
+                    ui.add_space(8.0);
+                    theme::divider_v(ui, 16.0);
+                    ui.add_space(8.0);
+                }
+            };
+            if ui.available_width() >= 500.0
+                && theme::editor_heading(ui, "Arrangement", *editor_focus == EditorFocus::Timeline)
                 .clicked()
             {
                 *editor_focus = EditorFocus::Timeline;
             }
-            ui.add_space(8.0);
+            if !tight {
+                ui.add_space(8.0);
+            }
 
             let can_add_track = project.tracks.len() < MAX_TRACKS;
             let can_add_clip = selected_track_id
@@ -107,6 +120,28 @@ impl TimelineView {
                         .clicked()
                     {
                         add_track_clicked = true;
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            can_add_track,
+                            egui::Button::new("Audio Track")
+                                .shortcut_text(Id::AddAudioTrack.shortcut(ui.ctx())),
+                        )
+                        .on_hover_text("Add a track that records from your audio input")
+                        .on_disabled_hover_text(format!("Maximum {MAX_TRACKS} tracks reached"))
+                        .clicked()
+                    {
+                        out.new_audio_track = true;
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(can_add_track, egui::Button::new("Drum Track"))
+                        .on_hover_text("Add a Drums track with a step pattern ready to program")
+                        .on_disabled_hover_text(format!("Maximum {MAX_TRACKS} tracks reached"))
+                        .clicked()
+                    {
+                        out.new_drum_track = true;
                         ui.close();
                     }
                     ui.add_enabled_ui(can_add_track, |ui| {
@@ -150,15 +185,6 @@ impl TimelineView {
                         .clicked()
                     {
                         out.new_pattern = true;
-                        ui.close();
-                    }
-                    if ui
-                        .add_enabled(can_add_track, egui::Button::new("Drum Track"))
-                        .on_hover_text("Add a Drums track with a step pattern ready to program")
-                        .on_disabled_hover_text(format!("Maximum {MAX_TRACKS} tracks reached"))
-                        .clicked()
-                    {
-                        out.new_drum_track = true;
                         ui.close();
                     }
                     if ui
@@ -208,9 +234,7 @@ impl TimelineView {
                 }
             }
 
-            ui.add_space(8.0);
-            theme::divider_v(ui, 16.0);
-            ui.add_space(8.0);
+            gap(ui);
             theme::Dropdown::new(
                 "arrangement_snap",
                 match self.snap {
@@ -249,9 +273,10 @@ impl TimelineView {
                 self.set_edit_mode(mode);
             }
 
-            ui.add_space(8.0);
-            theme::divider_v(ui, 16.0);
-            ui.add_space(8.0);
+            gap(ui);
+            let mut zoom = 1.0_f32;
+            let mut fit = false;
+            if !tight {
             if ui
                 .add(
                     Button::icon(Icon::Minus)
@@ -262,7 +287,7 @@ impl TimelineView {
                 )
                 .clicked()
             {
-                self.pixels_per_beat = (self.pixels_per_beat / 1.25).clamp(0.01, 160.0);
+                zoom = 1.0 / 1.25;
             }
             if ui
                 .add(
@@ -274,7 +299,7 @@ impl TimelineView {
                 )
                 .clicked()
             {
-                self.pixels_per_beat = (self.pixels_per_beat * 1.25).clamp(0.01, 160.0);
+                zoom = 1.25;
             }
             if ui
                 .add(
@@ -290,22 +315,7 @@ impl TimelineView {
                 )
                 .clicked()
             {
-                let width = fit_width;
-                let ticks_per_beat = project.transport.time_signature.ticks_per_beat().max(1);
-                match clipboard::group_span(project, &self.selection) {
-                    Some((start, end)) if end > start => {
-                        // Leave a little room on both sides of the selection.
-                        let beats = (end - start) as f32 / ticks_per_beat as f32;
-                        self.pixels_per_beat = (width * 0.9 / beats).clamp(0.01, 160.0);
-                        let margin =
-                            (width * 0.05 / self.pixels_per_beat * ticks_per_beat as f32) as u64;
-                        self.pending_scroll_tick = Some(start.saturating_sub(margin));
-                    }
-                    _ => {
-                        self.pixels_per_beat = song_zoom;
-                        self.pending_scroll_tick = Some(0);
-                    }
-                }
+                fit = true;
             }
             ui.add_space(4.0);
             if ui
@@ -318,6 +328,7 @@ impl TimelineView {
                 .clicked()
             {
                 self.follow_playhead = !self.follow_playhead;
+            }
             }
 
             // Selection actions and view options sit at the far end.
@@ -333,6 +344,17 @@ impl TimelineView {
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
                         ui.set_min_width(200.0);
+                        if tight {
+                            if ui.button("Zoom In").clicked() {
+                                zoom = 1.25;
+                            }
+                            if ui.button("Zoom Out").clicked() {
+                                zoom = 1.0 / 1.25;
+                            }
+                            fit = ui.button("Zoom to Fit").clicked();
+                            ui.checkbox(&mut self.follow_playhead, "Follow Playhead");
+                            ui.separator();
+                        }
                         ui.label(theme::micro_heading("Track height"));
                         let mut index = self.row_height_index;
                         if theme::segmented(
@@ -346,7 +368,7 @@ impl TimelineView {
                         }
                         ui.label(
                             egui::RichText::new("Or Alt+scroll over the tracks")
-                                .size(11.0)
+                                .size(12.0)
                                 .color(theme::palette::TEXT_FAINT),
                         );
                     });
@@ -416,6 +438,27 @@ impl TimelineView {
                     }
                 });
             });
+            if zoom != 1.0 {
+                self.pixels_per_beat = (self.pixels_per_beat * zoom).clamp(0.01, 160.0);
+            }
+            if fit {
+                let width = fit_width;
+                let ticks_per_beat = project.transport.time_signature.ticks_per_beat().max(1);
+                match clipboard::group_span(project, &self.selection) {
+                    Some((start, end)) if end > start => {
+                        // Leave a little room on both sides of the selection.
+                        let beats = (end - start) as f32 / ticks_per_beat as f32;
+                        self.pixels_per_beat = (width * 0.9 / beats).clamp(0.01, 160.0);
+                        let margin =
+                            (width * 0.05 / self.pixels_per_beat * ticks_per_beat as f32) as u64;
+                        self.pending_scroll_tick = Some(start.saturating_sub(margin));
+                    }
+                    _ => {
+                        self.pixels_per_beat = song_zoom;
+                        self.pending_scroll_tick = Some(0);
+                    }
+                }
+            }
         });
 
         ui.add_space(4.0);
@@ -451,7 +494,7 @@ impl TimelineView {
             // caption rather than paint "TRACK" under the Master button.
             let caption = ui.painter().layout_no_wrap(
                 "TRACKS".to_owned(),
-                egui::FontId::proportional(10.0),
+                egui::FontId::proportional(10.5),
                 theme::palette::TEXT_FAINT,
             );
             if spacer_rect.left() + 8.0 + caption.size().x + 6.0 <= master_button.left() {
@@ -535,7 +578,7 @@ Right-click: set a punch locator or add a marker",
                         header.left_center() + egui::vec2(8.0, 0.0),
                         egui::Align2::LEFT_CENTER,
                         "SECTIONS",
-                        egui::FontId::proportional(10.0),
+                        egui::FontId::proportional(10.5),
                         theme::palette::TEXT_MUTED,
                     );
                 }
@@ -553,7 +596,7 @@ Right-click: set a punch locator or add a marker",
                             egui::Align2::LEFT_CENTER
                         },
                         "LOCKED",
-                        egui::FontId::new(10.0, theme::semibold()),
+                        egui::FontId::new(10.5, theme::semibold()),
                         role::SOLO,
                     );
                 }
@@ -624,7 +667,7 @@ Right-click: set a punch locator or add a marker",
                     name_rect.left_center() + egui::vec2(8.0, 0.0),
                     egui::Align2::LEFT_CENTER,
                     "Tempo",
-                    egui::FontId::proportional(11.0),
+                    egui::FontId::proportional(12.0),
                     theme::palette::TEXT_MUTED,
                 );
                 ui.allocate_exact_size(
@@ -650,7 +693,7 @@ Right-click: set a punch locator or add a marker",
                     name_rect.left_center() + egui::vec2(8.0, 0.0),
                     egui::Align2::LEFT_CENTER,
                     "Meter",
-                    egui::FontId::proportional(11.0),
+                    egui::FontId::proportional(12.0),
                     theme::palette::TEXT_MUTED,
                 );
                 ui.allocate_exact_size(

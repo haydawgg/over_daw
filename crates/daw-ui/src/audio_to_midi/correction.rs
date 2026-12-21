@@ -508,7 +508,7 @@ impl Editor {
         let mut action = Action::None;
         let locked = self.job.is_some() || self.candidate.is_some();
         ui.horizontal_wrapped(|ui| {
-            ui.label(theme::heading("Correct notes").size(18.));
+            ui.label(theme::heading("Correct notes").size(20.0));
             ui.weak(format!("{}  ·  {} notes", title, self.notes.len()));
             let start = self.selected.map_or(0, |i| i + 1);
             if ui
@@ -620,7 +620,7 @@ impl Editor {
                 }
             } else {
                 ui.weak("Onset");
-                ui.add(egui::Slider::new(&mut self.threshold, 0.05..=0.95).fixed_decimals(2));
+                ui.add(crate::theme::ValueSlider::new(&mut self.threshold, 0.05..=0.95).fixed_decimals(2));
                 let hint = "Reanalyze the displayed audio. Locked notes and notes starting outside the region stay unchanged.";
                 if ui.button("Regenerate region").on_hover_text(hint).clicked() {
                     self.regenerate(false);
@@ -728,7 +728,7 @@ impl Editor {
                     egui::Align2::LEFT_TOP
                 },
                 format!("{t:.2}s"),
-                egui::FontId::monospace(10.),
+                egui::FontId::monospace(10.5),
                 palette::TEXT_MUTED,
             );
         }
@@ -766,7 +766,7 @@ impl Editor {
                     pos2(full.left() + 3., y),
                     egui::Align2::LEFT_TOP,
                     format!("C{}", pitch as i16 / 12 - 1),
-                    egui::FontId::monospace(10.),
+                    egui::FontId::monospace(10.5),
                     palette::TEXT_FAINT,
                 );
             }

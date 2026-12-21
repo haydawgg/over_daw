@@ -100,7 +100,7 @@ fn loudness_readout(ui: &mut egui::Ui, short_term: Option<f32>, integrated: Opti
             );
             ui.label(
                 egui::RichText::new("LUFS S")
-                    .size(10.0)
+                    .size(10.5)
                     .color(palette::TEXT_FAINT),
             );
         },
@@ -242,7 +242,7 @@ fn destination_button(
         egui::pos2(left, rect.top() + 2.0),
         egui::Align2::LEFT_TOP,
         label,
-        egui::FontId::new(10.0, theme::semibold()),
+        egui::FontId::new(10.5, theme::semibold()),
         color,
     );
     // Count-in and punch change what Record does, so their state shows on
@@ -251,7 +251,7 @@ fn destination_button(
         + painter
             .layout_no_wrap(
                 label.to_owned(),
-                egui::FontId::new(10.0, theme::semibold()),
+                egui::FontId::new(10.5, theme::semibold()),
                 color,
             )
             .size()
@@ -260,7 +260,7 @@ fn destination_button(
     for tag in record_option_tags(record) {
         let galley = painter.layout_no_wrap(
             tag.to_owned(),
-            egui::FontId::new(9.0, theme::semibold()),
+            egui::FontId::new(10.5, theme::semibold()),
             role::ACCENT,
         );
         let tag_left = tag_right - galley.size().x;
@@ -447,7 +447,7 @@ fn timing_fields(
         ui.spacing_mut().item_spacing.y = 1.0;
         ui.label(
             egui::RichText::new("METER")
-                .size(10.0)
+                .size(10.5)
                 .color(palette::TEXT_FAINT),
         );
         if recording {
@@ -503,7 +503,7 @@ fn timing_fields(
             ui.spacing_mut().item_spacing.y = 1.0;
             ui.label(
                 egui::RichText::new("LOOP")
-                    .size(10.0)
+                    .size(10.5)
                     .color(palette::TEXT_FAINT),
             );
             ui.horizontal_centered(|ui| {
@@ -620,7 +620,7 @@ fn toggles(
     }
 }
 
-fn automation_settings(
+pub(crate) fn automation_settings(
     ui: &mut egui::Ui,
     mode: &mut AutoWriteMode,
     touch_return_ms: &mut f32,
@@ -636,7 +636,7 @@ fn automation_settings(
             egui::Button::selectable(selected, egui::RichText::new(name).strong())
                 .right_text(
                     egui::RichText::new(detail)
-                        .size(11.0)
+                        .size(12.0)
                         .color(palette::TEXT_FAINT),
                 )
                 .min_size(egui::vec2(ui.available_width(), 24.0)),
@@ -1050,7 +1050,7 @@ impl TransportBar {
                                 Icon::Record,
                                 rec_resp.rect.center(),
                                 14.0 * (1.0 - 0.14 * squeeze),
-                                role::RECORD,
+                                role::RECORD_ICON,
                             );
                         }
                         crate::motion::ripple_on_rise(
@@ -1069,7 +1069,9 @@ impl TransportBar {
                 )
                 .inner;
             let mode = *record.auto_write_mode;
-            if inline_auto {
+            // Reading is the normal state; the mode shows here while it will write.
+            // Transport > Automation holds the same settings at any time.
+            if inline_auto && mode != AutoWriteMode::Read {
                 let label = match mode {
                     AutoWriteMode::Read => "Auto Read",
                     AutoWriteMode::Touch => "Auto Touch",
@@ -1092,8 +1094,10 @@ impl TransportBar {
                         automation_settings(ui, record.auto_write_mode, record.touch_return_ms, record.auto_follow);
                     });
             }
+            // Appears once there is a phrase to keep. Its space stays reserved so
+            // the row doesn't move under the pointer while someone plays.
             if !compact && ui
-                .add_enabled(
+                .add_visible(
                     record.capture_ready && !recording,
                     Button::new("Capture MIDI")
                         .small()
@@ -1101,7 +1105,6 @@ impl TransportBar {
                             "Keep your recent phrase on the instruments you played, including notes held across a loop",
                         ),
                 )
-                .on_disabled_hover_text("Play some notes first, then capture them")
                 .clicked()
             {
                 out.capture_clicked = true;
@@ -1198,7 +1201,7 @@ impl TransportBar {
                             *record.midi_overdub = overdub;
                         }
                         ui.weak(
-                            "Overdub merges the take into the clip under the playhead instead of making a new one.",
+                            "Replace keeps earlier passes in the clip's take menu. Overdub adds the new notes to them.",
                         );
                     }
                     ui.add_space(6.0);
@@ -1333,7 +1336,7 @@ impl TransportBar {
                             ui.spacing_mut().item_spacing.y = 1.0;
                             ui.label(
                                 egui::RichText::new(state)
-                                    .size(10.0)
+                                    .size(10.5)
                                     .color(state_color),
                             );
                             ui.allocate_ui_with_layout(
@@ -1397,7 +1400,7 @@ impl TransportBar {
                             ui.spacing_mut().item_spacing.y = 1.0;
                             ui.label(
                                 egui::RichText::new(if short_readout { "BPM" } else { "TEMPO" })
-                                    .size(10.0)
+                                    .size(10.5)
                                     .color(palette::TEXT_FAINT),
                             );
                             ui.horizontal(|ui| {
@@ -1738,7 +1741,7 @@ impl TransportBar {
                     egui::pos2(x + 4.0, rect.top() + 8.0),
                     egui::Align2::LEFT_CENTER,
                     bar_num.to_string(),
-                    egui::FontId::proportional(10.0),
+                    egui::FontId::proportional(10.5),
                     theme::palette::TEXT_FAINT,
                 );
             }
@@ -1759,7 +1762,7 @@ impl TransportBar {
             painter.vline(span.left(), span.y_range(), egui::Stroke::new(1.5, color));
             let label = painter.layout_no_wrap(
                 section.name.clone(),
-                egui::FontId::new(10.0, theme::semibold()),
+                egui::FontId::new(10.5, theme::semibold()),
                 palette::TEXT,
             );
             if label.size().x + 6.0 <= span.width() {
@@ -1907,7 +1910,7 @@ fn draw_master_meter(
                     egui::Align2::CENTER_BOTTOM
                 },
                 format!("{}", db.abs()),
-                egui::FontId::monospace(10.0),
+                egui::FontId::monospace(10.5),
                 palette::TEXT_FAINT,
             );
         }

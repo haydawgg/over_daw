@@ -183,7 +183,7 @@ impl TimelineView {
                 ui.separator();
                 ui.label(
                     egui::RichText::new("Color")
-                        .size(11.0)
+                        .size(12.0)
                         .color(theme::palette::TEXT_MUTED),
                 );
                 if let Some(color) = crate::color_swatches(ui, project.tracks[idx].color) {
@@ -330,7 +330,7 @@ impl TimelineView {
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(&text[..1])
-                                    .size(10.0)
+                                    .size(10.5)
                                     .strong()
                                     .color(role::AUTO_PARAM),
                             )
@@ -366,7 +366,9 @@ impl TimelineView {
                     // headers stable under pointer movement.
                 });
                 ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = if compact_rows { 2.0 } else { 4.0 };
+                                            // Five buttons fit even the narrowest track list.
+                                            let narrow = gutter_width < 186.0;
+                                            ui.spacing_mut().item_spacing.x = if compact_rows || narrow { 2.0 } else { 4.0 };
                                             let toggle = |text: &str, on: bool, color, style, tip: &str| {
                                                 // R / In / A read as icons; M and S stay letters (the DAW convention).
                                                 let btn = match text {
@@ -379,6 +381,7 @@ impl TimelineView {
                                                     .toggled(on, color, style)
                                                     .accessible_label(tip)
                                                     .tooltip(tip);
+                                                let btn = if narrow { btn.fixed_width(22.0) } else { btn };
                                                 if compact_rows { btn.small() } else { btn }
                                             };
                                             if !accepts_clips {
@@ -403,7 +406,7 @@ impl TimelineView {
                                                 };
                                                 ui.label(
                                                     egui::RichText::new(label)
-                                                        .size(10.0)
+                                                        .size(10.5)
                                                         .color(color),
                                                 )
                                                 .on_hover_text(tip);
@@ -507,12 +510,17 @@ impl TimelineView {
                     );
                     ui.painter()
                         .rect_filled(rect, 2.0, theme::palette::LANE_HEADER);
+                    ui.painter().rect_filled(
+                        rect.with_max_x(rect.left() + 3.0),
+                        2.0,
+                        param.color(),
+                    );
                     // Render inside the rect allocated above;
                     // allocating again would consume a second
                     // AUTO_LANE_HEIGHT and misalign every row.
                     let mut lane_ui = ui.new_child(
                         egui::UiBuilder::new()
-                            .max_rect(rect)
+                            .max_rect(rect.with_min_x(rect.left() + 6.0))
                             .layout(egui::Layout::left_to_right(egui::Align::Center)),
                     );
                     lane_ui.horizontal(|ui| {
@@ -525,6 +533,7 @@ impl TimelineView {
                                                     )
                                                     .small()
                                                     .width(74.0)
+                                                    .accessible_label(format!("{} automation", param.title(project, &project.tracks[idx])))
                                                     .tooltip("Automation parameter for this lane")
                                                     .show(ui, |ui| {
                                                         for option in
@@ -571,7 +580,7 @@ impl TimelineView {
                                                                 enabled,
                                                                 role::ACCENT,
                                                                 OnStyle::Tint,
-                                                            )
+                                                            ).accessible_label("Read automation")
                                                             .tooltip(
                                                                 "Read: the lane drives the track · Off: the fader / knob does",
                                                             ),
@@ -730,7 +739,7 @@ impl TimelineView {
                 header_rect.left_center() + egui::vec2(8.0, 0.0),
                 egui::Align2::LEFT_CENTER,
                 "MASTER",
-                egui::FontId::proportional(11.0),
+                egui::FontId::proportional(12.0),
                 theme::palette::TEXT,
             );
             let master_lanes = self.master_auto_lanes.clone();
@@ -742,9 +751,11 @@ impl TimelineView {
                 );
                 ui.painter()
                     .rect_filled(rect, 2.0, theme::palette::MASTER_LANE_HEADER);
+                ui.painter()
+                    .rect_filled(rect.with_max_x(rect.left() + 3.0), 2.0, param.color());
                 let mut lane_ui = ui.new_child(
                     egui::UiBuilder::new()
-                        .max_rect(rect)
+                        .max_rect(rect.with_min_x(rect.left() + 6.0))
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 );
                 lane_ui.horizontal(|ui| {
@@ -754,6 +765,10 @@ impl TimelineView {
                     theme::Dropdown::new(format!("master_auto_lane_{lane_pos}"), title)
                         .small()
                         .width(96.0)
+                        .accessible_label(format!(
+                            "{} automation",
+                            lane_title(project, LaneTarget::Master, param)
+                        ))
                         .tooltip("Master automation parameter for this lane")
                         .show(ui, |ui| {
                             for option in target_all(project, LaneTarget::Master) {
@@ -784,6 +799,7 @@ impl TimelineView {
                             Button::new(if enabled { "Read" } else { "Off" })
                                 .small()
                                 .toggled(enabled, role::ACCENT, OnStyle::Tint)
+                                .accessible_label("Read automation")
                                 .tooltip(
                                     "Read: the lane drives the master · Off: the fader / knob does",
                                 ),

@@ -786,7 +786,7 @@ impl StepEditor {
             let mut grid = p.grid(self.lane);
             let mut regridded = false;
             ui.weak("Grid");
-            egui::ComboBox::from_id_salt(("lane grid", self.clip, self.lane))
+            egui::ComboBox::from_id_salt(("lane grid", self.clip, self.lane)).icon(crate::theme::combo_icon)
                 .width(64.)
                 .selected_text(grid.label())
                 .show_ui(ui, |ui| {
@@ -1019,7 +1019,7 @@ impl StepEditor {
             heading.center(),
             egui::Align2::CENTER_CENTER,
             caption,
-            egui::FontId::proportional(12.),
+            egui::FontId::proportional(12.0),
             if focused {
                 role::ON_PRIMARY_CONTAINER
             } else {
@@ -1052,7 +1052,7 @@ impl StepEditor {
                 pos2(origin.x + (col as f32 + 0.5) * dx, origin.y - 11.),
                 egui::Align2::CENTER_CENTER,
                 (step + 1).to_string(),
-                egui::FontId::monospace(11.),
+                egui::FontId::monospace(12.0),
                 color,
             );
         }
@@ -1084,7 +1084,7 @@ impl StepEditor {
                     label.left_center() + vec2(5., 0.),
                     egui::Align2::LEFT_CENTER,
                     &labels[lane as usize],
-                    egui::FontId::proportional(12.),
+                    egui::FontId::proportional(12.0),
                     if self.lane == lane {
                         tint
                     } else {
@@ -1318,14 +1318,14 @@ impl StepEditor {
             label.left_top() + vec2(5., 4.),
             egui::Align2::LEFT_TOP,
             &labels[lane],
-            egui::FontId::proportional(12.),
+            egui::FontId::proportional(12.0),
             tint,
         );
         names.text(
             label.left_top() + vec2(5., 20.),
             egui::Align2::LEFT_TOP,
             "Velocity",
-            egui::FontId::proportional(11.),
+            egui::FontId::proportional(12.0),
             palette::TEXT_FAINT,
         );
         painter.rect_filled(plot, 4., palette::BG1);
@@ -1376,7 +1376,7 @@ impl StepEditor {
                             egui::Align2::CENTER_BOTTOM
                         },
                         h.velocity.to_string(),
-                        egui::FontId::monospace(10.),
+                        egui::FontId::monospace(10.5),
                         palette::TEXT_MUTED,
                     );
                 }
@@ -1406,7 +1406,7 @@ impl StepEditor {
                 pos2(plot.right() - 4., plot.top() + 2.),
                 egui::Align2::RIGHT_TOP,
                 format!("vel {}", velocity_at(plot, pos.y)),
-                egui::FontId::monospace(10.),
+                egui::FontId::monospace(10.5),
                 palette::TEXT,
             );
         }

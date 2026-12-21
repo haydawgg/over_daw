@@ -4505,3 +4505,60 @@ fn coproducer_transport_cannot_interrupt_a_take_or_bypass_read_only() {
         }
     }
 }
+
+#[test]
+fn recording_audio_over_a_take_keeps_one_clip_and_one_undo_step_of_takes() {
+    let mut app = DawApp::new();
+    let dir = tempfile::tempdir().unwrap();
+    app.doc.path = Some(dir.path().join("Song.overdaw.json"));
+    let track_id = app.project.tracks[0].id;
+    for (level, frames) in [(0.25_f32, 48_000), (0.5, 47_000)] {
+        let samples = vec![level; frames * 2];
+        let landed = app.commit_audio_take(
+            track_id,
+            0,
+            &samples,
+            48_000,
+            0,
+            &[],
+            0,
+            None,
+            false,
+            &[],
+            None,
+            None,
+            0.0,
+        );
+        assert!(landed.is_ok());
+    }
+    let clips = &app.project.track(track_id).unwrap().audio_clips;
+    assert_eq!(clips.len(), 1, "the first take must not keep sounding");
+    assert_eq!((clips[0].takes.len(), clips[0].active_take), (2, 1));
+    assert_ne!(clips[0].takes[0].file_path, clips[0].takes[1].file_path);
+    assert_eq!(clips[0].file_path, clips[0].takes[1].file_path);
+}
+
+#[test]
+fn replace_mode_midi_stacks_takes_and_overdub_mode_does_not() {
+    let (mut app, id) = midi_test_app();
+    for pitch in [60, 64] {
+        let mut session = midi_recording_session(id);
+        session.midi[0].notes.clear();
+        app.recording.session = Some(session);
+        set_midi_clock(&mut app, 0);
+        let on = LiveMidiEvent::NoteOn {
+            pitch,
+            velocity: 100,
+        };
+        app.process_recording_batch(&mut [(tagged(0, 0, on), 100)], 1.0);
+        app.finish_recording(2.0, true);
+    }
+    let clips = &app.project.track(id).unwrap().clips;
+    assert_eq!(clips.len(), 1);
+    assert_eq!((clips[0].takes.len(), clips[0].active_take), (2, 1));
+    assert_eq!(
+        clips[0].notes.iter().map(|n| n.pitch).collect::<Vec<_>>(),
+        [64]
+    );
+    assert_eq!(clips[0].takes[0].notes[0].pitch, 60);
+}

@@ -172,16 +172,21 @@ impl DawApp {
                         p.plugin_name
                     ));
                     if p.editor_open() {
-                        if ui.small_button("Close").clicked() {
+                        if ui.add(crate::theme::Button::new("Close").small()).clicked() {
                             p.close_editor();
                         }
-                    } else if ui.small_button("Editor").clicked()
+                    } else if ui
+                        .add(crate::theme::Button::new("Editor").small())
+                        .clicked()
                         && let Err(e) = p.open_editor(&format!("{name} · {}", p.plugin_name))
                     {
                         self.studio.notice = e.to_string();
                         self.clap.editor_slot = Some((track, role));
                     }
-                    if ui.small_button("Parameters").clicked() {
+                    if ui
+                        .add(crate::theme::Button::new("Parameters").small())
+                        .clicked()
+                    {
                         self.clap.editor_slot = Some((track, role));
                     }
                 })

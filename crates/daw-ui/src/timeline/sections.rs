@@ -173,7 +173,7 @@ impl TimelineView {
                         egui::RichText::new(&section.name)
                             .family(theme::semibold())
                             .color(theme::palette::TEXT_BRIGHT)
-                            .size(14.),
+                            .size(13.0),
                     )
                     .truncate(),
                 );
@@ -185,7 +185,7 @@ impl TimelineView {
             });
         });
         if locked {
-            ui.label(egui::RichText::new(LOCK_HINT).size(11.).color(role::SOLO));
+            ui.label(egui::RichText::new(LOCK_HINT).size(12.0).color(role::SOLO));
         }
         ui.separator();
         if menu_entry(ui, !locked, "Jump to Start", "Enter").clicked() {
@@ -523,11 +523,11 @@ impl TimelineView {
                 egui::pos2(rect.left() + 8.0, rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 "No sections yet: click + to add one, or right-click here",
-                egui::FontId::proportional(11.0),
+                egui::FontId::proportional(12.0),
                 theme::palette::TEXT_FAINT,
             );
         }
-        let font = egui::FontId::new(11.5, theme::semibold());
+        let font = egui::FontId::new(12.0, theme::semibold());
         for (section, block) in &blocks {
             if !block.intersects(rect) {
                 continue;
@@ -592,7 +592,7 @@ impl TimelineView {
             );
             let bars = clipped.layout_no_wrap(
                 bar_span(&meter, section),
-                egui::FontId::proportional(11.),
+                egui::FontId::proportional(12.0),
                 theme::palette::TEXT,
             );
             if left + name.size().x + bars.size().x + 12.0 <= right {

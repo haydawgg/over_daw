@@ -241,7 +241,6 @@ fn existing_stems(items: &[(u64, PathBuf)]) -> BTreeSet<PathBuf> {
         .collect()
 }
 
-#[derive(Default)]
 pub(crate) struct ExportDialog {
     pub open: bool,
     config: ExportConfig,
@@ -276,6 +275,54 @@ pub(crate) struct ExportDialog {
     /// Export was pressed before a destination existed: start as soon as the
     /// save/folder picker returns one. Consumed on every terminal result.
     start_after_pick: bool,
+}
+
+impl Default for ExportDialog {
+    /// Opens on the High-quality WAV preset.
+    fn default() -> Self {
+        Self {
+            open: false,
+            config: ExportConfig {
+                format: WavFormat::Pcm24,
+                ..ExportConfig::default()
+            },
+            destination: None,
+            existing_mix: false,
+            overwrite_mix: false,
+            approved_stems: None,
+            state: ExportState::default(),
+            cancel: Default::default(),
+            progress_done: Default::default(),
+            progress_total: Default::default(),
+            mode: ExportMode::default(),
+            bound_generation: 0,
+            stem_selection: Default::default(),
+            stem_selection_initialized: false,
+            include_returns: false,
+            metadata: ExportMetadata::default(),
+            ffmpeg_available: None,
+            start_after_pick: false,
+        }
+    }
+}
+
+/// Whether nothing on an audible track plays between `start` and `end`, so a
+/// mix of that range would be a silent file.
+fn range_is_silent(project: &Project, (start, end): (u64, u64)) -> bool {
+    let any_solo = project.tracks.iter().any(|t| t.solo && !t.is_return());
+    let inside = |from: u64, length: u64| from < end && from.saturating_add(length) > start;
+    project.master_volume <= 0.0
+        || !project.tracks.iter().any(|track| {
+            !track.muted
+                && track.volume > 0.0
+                && (!any_solo || daw_core::Track::solo_audible(track, &project.tracks))
+                && (track.clips.iter().any(|c| {
+                    !c.muted && !c.notes.is_empty() && inside(c.start_tick, c.length_ticks)
+                }) || track
+                    .audio_clips
+                    .iter()
+                    .any(|c| !c.muted && inside(c.start_tick, c.length_ticks)))
+        })
 }
 
 impl ExportDialog {
@@ -526,7 +573,7 @@ impl ExportDialog {
                 ui.colored_label(theme::role::ACCENT, egui::RichText::new(mode).strong());
                 ui.label(format!("{format}  ·  {rate_khz} kHz"));
             });
-            ui.add(egui::Label::new(egui::RichText::new(duration_detail).size(12.)).truncate());
+            ui.add(egui::Label::new(egui::RichText::new(duration_detail).size(12.0)).truncate());
             if let Some(path) = &self.destination {
                 let full = path.display().to_string();
                 ui.horizontal(|ui| {
@@ -944,8 +991,8 @@ impl DawApp {
             self.update_dirty_state();
             self.set_status(
                 format!(
-                    "Relinked {relinked} plug-in(s) to this computer's installed copies \
-                     (matched by plug-in ID)"
+                    "Relinked {} to this computer's installed copies (matched by plug-in ID)",
+                    crate::theme::counted(relinked, "plug-in")
                 ),
                 false,
                 ui_time,
@@ -1236,7 +1283,7 @@ impl DawApp {
             let mut choice = None;
             let modal = egui::Modal::new(egui::Id::unique("discard_take_too")).show(ctx, |ui| {
                 ui.set_width(380.0);
-                ui.label(crate::theme::heading("Discard the unsaved recording too?").size(16.0));
+                ui.label(crate::theme::heading("Discard the unsaved recording too?").size(15.0));
                 ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(
@@ -1272,7 +1319,7 @@ impl DawApp {
         let mut choice = None;
         let modal = egui::Modal::new(egui::Id::unique("save_project_first")).show(ctx, |ui| {
             ui.set_width(360.0);
-            ui.label(crate::theme::heading("Save changes before closing this project?").size(16.0));
+            ui.label(crate::theme::heading("Save changes before closing this project?").size(15.0));
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new("Your edits will be lost if you don't save them.")
@@ -2213,6 +2260,10 @@ impl DawApp {
                                 let reason = error.to_string();
                                 ui.add(egui::Label::new(egui::RichText::new(&reason).color(ui.visuals().error_fg_color)).truncate()).on_hover_text(reason);
                             }
+                            ExportState::Idle if !stems && range_is_silent(&self.project, export.config.range.bounds(&self.project)) => {
+                                ui.add(egui::Label::new(egui::RichText::new("The file would be silent: nothing plays in this range.").color(warn)).truncate())
+                                    .on_hover_text("Check the range, muted or soloed tracks, and the master fader.");
+                            }
                             _ => {}
                         }
                     }
@@ -2377,6 +2428,8 @@ impl DawApp {
             .id(crate::modal_focus::Window::MissingMedia.id())
             .open(&mut self.files.show_missing_media)
             .default_width(400.0)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
             .collapsible(false)
             .show(ctx, |ui| {
                 if let Some(notice) = notice {

@@ -394,6 +394,7 @@ impl Editor {
             ui.weak("Preset");
             let mut choice = None;
             egui::ComboBox::from_id_salt("shortcut preset")
+                .icon(crate::theme::combo_icon)
                 .selected_text(self.preset_name())
                 .width(154.)
                 .show_ui(ui, |ui| {
@@ -592,7 +593,7 @@ impl Editor {
                             egui::pos2(rect.left(), rect.center().y),
                             egui::Align2::LEFT_CENTER,
                             *group,
-                            egui::FontId::new(12., theme::semibold()),
+                            egui::FontId::new(12.0, theme::semibold()),
                             theme::palette::TEXT_MUTED,
                         );
                     }
@@ -639,7 +640,10 @@ impl Editor {
                         theme::role::ACCENT
                     };
                     let button = egui::Button::new(
-                        egui::RichText::new(text).monospace().size(12.).color(color),
+                        egui::RichText::new(text)
+                            .monospace()
+                            .size(12.0)
+                            .color(color),
                     )
                     .truncate()
                     .selected(active)

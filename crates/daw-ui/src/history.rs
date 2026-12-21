@@ -46,6 +46,7 @@ impl DawApp {
         let editor = self.editing_insert();
         self.project = step.project;
         self.restore_insert_editor(editor);
+        self.accept_followed_arming();
         self.update_dirty_state();
         self.sync_project_to_engine(false, Some(ui_time));
         self.set_status(format!("Undid: {}", step.label), false, ui_time);
@@ -71,6 +72,7 @@ impl DawApp {
         let editor = self.editing_insert();
         self.project = step.project;
         self.restore_insert_editor(editor);
+        self.accept_followed_arming();
         self.update_dirty_state();
         self.sync_project_to_engine(false, Some(ui_time));
         self.set_status(format!("Redid: {}", step.label), false, ui_time);
@@ -114,6 +116,7 @@ impl DawApp {
         if moved > 0 {
             self.clip_process = None;
             self.track_render = None;
+            self.accept_followed_arming();
             self.update_dirty_state();
             self.sync_project_to_engine(false, Some(ui_time));
             let verb = if steps < 0 { "Undid" } else { "Redid" };
@@ -166,7 +169,7 @@ impl DawApp {
                 if undo.len() > SHOWN {
                     ui.label(
                         egui::RichText::new(format!("{} older edits", undo.len() - SHOWN))
-                            .size(11.0)
+                            .size(12.0)
                             .color(theme::palette::TEXT_FAINT),
                     );
                 }

@@ -740,6 +740,14 @@ impl EditLog {
         self.saved.as_ref()
     }
 
+    /// Applies a change that is not an edit (such as arming that follows the
+    /// selection) to the saved baseline too, so it doesn't count as unsaved.
+    pub fn adjust_saved(&mut self, change: impl FnOnce(&mut Project)) {
+        if let Some(saved) = &mut self.saved {
+            change(saved);
+        }
+    }
+
     /// Recomputes the unsaved state from `project`. Returns whether the
     /// project just went from unsaved to saved (an undo back to the saved
     /// state), so the host can drop its crash-recovery copy.

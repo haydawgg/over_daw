@@ -47,23 +47,17 @@ impl Desk {
     }
 }
 fn caption(ui: &mut Ui, text: impl Into<String>) {
-    ui.label(RichText::new(text).monospace().size(11.).color(SOFT));
+    ui.label(RichText::new(text).size(12.0).color(SOFT));
 }
 fn heading(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).size(21.).strong().color(PAPER));
+    ui.label(RichText::new(text).size(20.0).strong().color(PAPER));
 }
 fn chip(ui: &mut Ui, label: &str, selected: bool, hint: &str) -> egui::Response {
-    let text = RichText::new(label)
-        .strong()
-        .color(if selected { INK } else { PAPER });
     ui.add(
-        egui::Button::new(text)
-            .selected(selected)
-            .fill(if selected { MINT } else { SLATE })
-            .min_size(egui::vec2(0., 26.))
-            .corner_radius(4),
+        theme::Button::new(label)
+            .toggled(selected, theme::role::ACCENT, theme::OnStyle::Tint)
+            .tooltip(hint),
     )
-    .on_hover_text(hint)
 }
 fn region() -> egui::Frame {
     egui::Frame::new()
@@ -176,20 +170,6 @@ impl DawApp {
             }
         }
     }
-    pub(super) fn desk_menubar(&mut self, ui: &mut Ui, time: f64) {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .small_button("Classic view")
-                .on_hover_text("Return to the standard workspace; your song stays open")
-                .clicked()
-            {
-                self.set_desk_open(false);
-            }
-            if ui.available_width() > 125. && ui.small_button("Commands…").clicked() {
-                self.run_command(CommandId::FindCommand, ui.ctx(), time);
-            }
-        });
-    }
     fn desk_wide(ui: &Ui) -> bool {
         ui.available_width() >= 800. && ui.ctx().input(|i| i.content_rect().height() >= 520.)
     }
@@ -203,12 +183,7 @@ impl DawApp {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.;
-                    ui.label(
-                        RichText::new("OD / PATTERN DESK")
-                            .monospace()
-                            .strong()
-                            .color(BRASS),
-                    );
+                    ui.label(theme::micro_heading("Pattern Desk"));
                     ui.add_space(4.);
                     if chip(
                         ui,
@@ -282,13 +257,15 @@ impl DawApp {
                     {
                         self.desk.show_channels = !self.desk.show_channels;
                     }
-                    if !bank_toggle && ui.available_width() > 185. {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add(
-                                egui::Label::new(RichText::new(&self.project.name).color(SOFT))
-                                    .truncate(),
-                            );
-                        });
+                    if chip(
+                        ui,
+                        "Classic view",
+                        false,
+                        "Return to the standard workspace; your song stays open",
+                    )
+                    .clicked()
+                    {
+                        self.set_desk_open(false);
                     }
                 });
             });
