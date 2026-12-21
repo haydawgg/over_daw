@@ -44,7 +44,7 @@ Read this aloud. Don't name buttons or menus.
 > 5. Undo your last change to the copy, then redo it.
 > 6. Export the song to a WAV file on the desktop.
 
-**Recording-first variant** (Pattern Desk condition only, at the end): "Now record a short idea on the Lead Synth into the song." This checks that **● Record into timeline** and the **ARMED** chip lead people out of the desk correctly.
+**Recording-first variant** (Pattern Desk condition only, at the end): "Now record a short idea on the Lead Synth into the song." This checks that **● Record into timeline** and the armed track (named on the transport's recording button, and in an **ARMED** chip when it isn't the selected track) lead people out of the desk correctly.
 
 ## Moderator rules
 
@@ -59,7 +59,7 @@ Read this aloud. Don't name buttons or menus.
 | Time to first sound | From the first frame of the app window to the first playback of a pattern the participant changed (from the recording). |
 | Step times | Start and end of each task step. |
 | Unaided completion | All six steps with no assist. |
-| Wrong-track edits | Any edit to the original pattern while the participant was working on the copy, or to a track other than the one in the **EDITING** chip. Count them from the recording, then confirm in the saved project: the bar-1 clip's pattern must match what they made in step 2. |
+| Wrong-track edits | Any edit to the original pattern while the participant was working on the copy, or to a track other than the selected one (named in the **EDITING** chip when another track is armed). Count them from the recording, then confirm in the saved project: the bar-1 clip's pattern must match what they made in step 2. |
 | Undo restores | After step 5's Undo, the copy matches its state before the last edit and the original is unchanged. |
 | Export | The WAV exists, is longer than 5 bars, and is not silent. |
 | Recording target | In the variant: the take lands on Lead Synth, and they could say where it would go before pressing Record. |
