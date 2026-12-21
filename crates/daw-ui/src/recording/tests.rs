@@ -4562,3 +4562,74 @@ fn replace_mode_midi_stacks_takes_and_overdub_mode_does_not() {
     );
     assert_eq!(clips[0].takes[0].notes[0].pitch, 60);
 }
+
+fn arm_follow_app() -> (DawApp, u64, u64) {
+    let mut app = DawApp::new();
+    while app
+        .project
+        .tracks
+        .iter()
+        .filter(|t| t.accepts_clips())
+        .count()
+        < 2
+    {
+        app.project.add_track("Extra").unwrap();
+    }
+    let ids: Vec<u64> = app
+        .project
+        .tracks
+        .iter()
+        .filter(|t| t.accepts_clips())
+        .map(|t| t.id)
+        .take(2)
+        .collect();
+    for track in &mut app.project.tracks {
+        track.armed = false;
+    }
+    app.recording.arm_follows = true;
+    app.selected_track_id = None;
+    app.arm_selected_track();
+    (app, ids[0], ids[1])
+}
+
+#[test]
+fn undo_and_redo_leave_the_record_arm_on_the_selected_track() {
+    let (mut app, a, b) = arm_follow_app();
+    app.selected_track_id = Some(a);
+    app.arm_selected_track();
+    app.edit(crate::edit::Sync::NONE, |app| {
+        app.project.track_mut(b).unwrap().name = "Renamed".into();
+    });
+    app.selected_track_id = Some(b);
+    app.arm_selected_track();
+    let armed = |app: &DawApp, id| app.project.track(id).unwrap().armed;
+    assert!(armed(&app, b) && !armed(&app, a));
+    assert!(app.perform_undo(0.0));
+    app.arm_selected_track();
+    assert!(armed(&app, b) && !armed(&app, a), "undo kept the arm on B");
+    assert!(app.perform_redo(0.0));
+    assert!(armed(&app, b) && !armed(&app, a), "redo kept the arm on B");
+    app.jump_history(-1, 0.0);
+    assert!(
+        armed(&app, b) && !armed(&app, a),
+        "history jump kept it too"
+    );
+}
+
+#[test]
+fn a_track_selected_by_starting_a_drag_is_armed_once_the_drag_ends() {
+    let (mut app, a, b) = arm_follow_app();
+    app.selected_track_id = Some(a);
+    app.arm_selected_track();
+    app.selected_track_id = Some(b);
+    let before = app.project.clone();
+    app.edits.begin_frame(Some(before));
+    app.edits.commit_frame(&mut app.project, true, false);
+    assert!(app.edits.dragging());
+    app.arm_selected_track();
+    assert!(!app.project.track(b).unwrap().armed, "not mid-drag");
+    app.edits.commit_frame(&mut app.project, false, false);
+    app.arm_selected_track();
+    assert!(app.project.track(b).unwrap().armed);
+    assert!(!app.project.track(a).unwrap().armed);
+}

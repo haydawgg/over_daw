@@ -152,6 +152,9 @@ impl DawApp {
             .as_ref()
             .and_then(|state| state.previous().map(Path::to_path_buf))
         else {
+            if let Some(open) = self.files.open_after_recovery.take() {
+                self.request_project_action(ProjectAction::Open(open), ui_time);
+            }
             return;
         };
         let mut restore = None;

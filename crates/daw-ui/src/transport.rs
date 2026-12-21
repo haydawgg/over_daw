@@ -1930,7 +1930,8 @@ fn draw_master_meter(
         crate::mixer::paint_zoned_level(&painter, row, amp, false);
         // 2 px peak-hold tick at the decaying hold level.
         let hold_norm = crate::mixer::gain_to_fader(hold);
-        if hold_norm > 0.01 {
+        // A very narrow header (high UI zoom) leaves no room for the tick.
+        if hold_norm > 0.01 && row.width() > 2.0 {
             let x =
                 (row.left() + row.width() * hold_norm).clamp(row.left() + 1.0, row.right() - 1.0);
             painter.rect_filled(

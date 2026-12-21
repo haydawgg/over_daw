@@ -5,6 +5,9 @@ use crate::timeline::repeat::{Extent, Plan};
 fn phrase_repeat_is_one_undo_preserves_the_grabbed_row_and_keeps_the_pickup() {
     let mut app = crate::DawApp::new();
     app.project = crate::empty_project();
+    // Grabbing a row selects its track, and the record arm follows the
+    // selection once the drag ends; this test compares whole tracks.
+    app.recording.arm_follows = false;
     let p = &mut app.project;
     let a = p.tracks[0].id;
     let b = p.add_track("Room").unwrap();
