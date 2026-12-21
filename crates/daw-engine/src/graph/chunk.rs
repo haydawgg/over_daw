@@ -824,6 +824,9 @@ impl TrackMixer {
         let (target_gl, target_gr, target_gate) =
             (plan.target_gl, plan.target_gr, plan.target_gate);
         let slot = &mut self.channels[slot_index];
+        snap_smoother(&mut slot.current_gain_l, target_gl);
+        snap_smoother(&mut slot.current_gain_r, target_gr);
+        snap_smoother(&mut slot.current_gate, target_gate);
         // Once a smoother sits at its fixed point (one more step leaves it
         // unchanged), every step this chunk would too: apply the constant
         // gains in a loop the compiler can vectorize. Bit-identical.
@@ -868,6 +871,7 @@ impl TrackMixer {
                 continue;
             }
             let current = &mut slot.send_current[send];
+            snap_smoother(current, level);
             let (src_l, src_r) = if pre_fader {
                 (&slot.out_l[..frames], &slot.out_r[..frames])
             } else {

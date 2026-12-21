@@ -391,3 +391,42 @@ fn queued_busy_notice_does_not_belong_to_a_replacement_document() {
     render(&mut engine);
     assert!(feedback(&mut channels).is_empty());
 }
+
+#[test]
+fn a_controller_mute_also_silences_the_external_synth() {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    project.tracks[0].clips[0].notes.clear();
+    let clip = project.tracks[0].clips[0].id;
+    project.add_note(track, clip, 64, 100, 0, 7_680).unwrap();
+    let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+    let mut table = MidiControlTable::new(3);
+    assert!(table.push(cc_entry(
+        20,
+        MidiControlTarget::TrackMute { track_id: track }
+    )));
+    for command in [
+        Command::SetMidiControlTable(table),
+        Command::SetTrackMidiOutput {
+            track_id: track,
+            port_index: Some(2),
+            channel: 0,
+        },
+        Command::SetPlaying(true),
+    ] {
+        channels.cmd_tx.push(command).unwrap();
+    }
+    render(&mut engine);
+    let sent: Vec<_> = std::iter::from_fn(|| channels.midi_out_rx.pop().ok()).collect();
+    assert!(sent.iter().any(|p| p.bytes == [0x90, 64, 100]), "{sent:?}");
+    cc(&mut channels, 20, 127);
+    for _ in 0..4 {
+        render(&mut engine);
+    }
+    let sent: Vec<_> = std::iter::from_fn(|| channels.midi_out_rx.pop().ok()).collect();
+    assert!(
+        sent.iter()
+            .any(|p| p.port_index == 2 && p.bytes == [0x80, 64, 0]),
+        "muting from a controller must release the hardware note: {sent:?}"
+    );
+}

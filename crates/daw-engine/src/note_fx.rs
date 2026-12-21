@@ -410,6 +410,11 @@ impl TrackNoteFxChain {
             }
         }
         if arp {
+            if released == 0 {
+                // A note the arpeggiator never took in (held from before the
+                // arp was added or enabled) still sounds raw: release it.
+                out.push(root_pitch, 0, false, source, note_id, channel);
+            }
             if self.held.iter().all(Option::is_none) {
                 self.stop_arp(out);
             }
@@ -822,6 +827,24 @@ mod tests {
 
     fn out_notes(out: &FxOut) -> Vec<(u8, u8, bool)> {
         out.iter().map(|n| (n.pitch, n.velocity, n.on)).collect()
+    }
+
+    #[test]
+    fn arpeggiator_passes_through_the_off_of_a_note_it_never_took_in() {
+        let mut chain = TrackNoteFxChain::new(48_000);
+        chain.set_configs(
+            &[NoteFxConfig::Arpeggiator {
+                enabled: true,
+                rate: GridDivision::Sixteenth,
+                mode: ArpMode::Up,
+                octaves: 1,
+                gate: 0.5,
+            }],
+            &mut FxOut::new(),
+        );
+        let mut out = FxOut::new();
+        chain.note_off(60, None, NoteSource::Live, None, &mut out);
+        assert_eq!(out_notes(&out), vec![(60, 0, false)]);
     }
 
     #[test]

@@ -67,6 +67,18 @@ enum MidiOutCmd {
     Shutdown,
 }
 
+/// All Notes Off, sustain pedal up and pitch bend centred on every channel:
+/// what a device needs to stop sounding when its port closes mid-note.
+fn release_messages() -> impl Iterator<Item = [u8; 3]> {
+    (0..16_u8).flat_map(|channel| {
+        [
+            [0xB0 | channel, 64, 0],
+            [0xB0 | channel, 123, 0],
+            [0xE0 | channel, 0, 0x40],
+        ]
+    })
+}
+
 /// Opens one output port on the worker thread; returns its slot index.
 fn connect_on_worker(
     connections: &mut [Option<MidiOutputConnection>; MAX_MIDI_OUT_PORTS],
@@ -120,6 +132,14 @@ fn handle_cmd(
                 .iter()
                 .position(|n| n.as_deref() == Some(name.as_str()))
             {
+                // The engine's note-offs for this port are still queued
+                // behind the command (or not sent yet): silence the device
+                // before the connection goes, or its notes keep sounding.
+                if let Some(connection) = connections[index].as_mut() {
+                    for message in release_messages() {
+                        let _ = connection.send(&message);
+                    }
+                }
                 connections[index] = None;
                 names[index] = None;
             }
@@ -286,6 +306,22 @@ impl Drop for MidiOutputHost {
         self.cmd_tx = None;
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::release_messages;
+
+    #[test]
+    fn closing_a_port_releases_notes_pedal_and_bend_on_every_channel() {
+        let messages: Vec<[u8; 3]> = release_messages().collect();
+        assert_eq!(messages.len(), 48);
+        for channel in 0..16_u8 {
+            assert!(messages.contains(&[0xB0 | channel, 123, 0]));
+            assert!(messages.contains(&[0xB0 | channel, 64, 0]));
+            assert!(messages.contains(&[0xE0 | channel, 0, 0x40]));
         }
     }
 }

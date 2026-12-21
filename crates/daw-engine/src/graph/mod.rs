@@ -47,6 +47,18 @@ mod midi_control_tests;
 #[cfg(test)]
 mod tests;
 
+/// Below this distance (-120 dB) a one-pole smoother is snapped onto its
+/// target. The recurrence otherwise stalls on a subnormal value, which costs
+/// a microcode assist per multiply on x86 for as long as the track renders.
+const SMOOTHER_SNAP: f32 = 1e-6;
+
+#[inline]
+fn snap_smoother(current: &mut f32, target: f32) {
+    if (target - *current).abs() < SMOOTHER_SNAP {
+        *current = target;
+    }
+}
+
 /// Linear gain for a sanitized trim in dB (`-24..=24`; non-finite → unity).
 fn triangle_lfo(phase: f32) -> f32 {
     let p = phase.rem_euclid(1.0);

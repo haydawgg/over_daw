@@ -316,12 +316,18 @@ impl AudioEngine {
             MidiControlTarget::TrackMute { track_id } => {
                 let slot = self.mixer.find_slot_mut(track_id)?;
                 slot.muted = !slot.muted;
-                Some(MidiControlResult::Switch(slot.muted))
+                let on = slot.muted;
+                // External synths follow mute and solo too (as automation does).
+                self.mixer.hardware_gate_dirty = true;
+                Some(MidiControlResult::Switch(on))
             }
             MidiControlTarget::TrackSolo { track_id } => {
                 let slot = self.mixer.find_slot_mut(track_id)?;
                 slot.solo = !slot.solo;
-                Some(MidiControlResult::Switch(slot.solo))
+                let on = slot.solo;
+                // External synths follow mute and solo too (as automation does).
+                self.mixer.hardware_gate_dirty = true;
+                Some(MidiControlResult::Switch(on))
             }
             MidiControlTarget::TrackSend {
                 track_id,
