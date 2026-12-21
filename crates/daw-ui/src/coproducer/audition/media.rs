@@ -208,7 +208,7 @@ impl Media {
 }
 
 pub(crate) enum Request {
-    Desktop(String),
+    Desktop(String, Vec<String>),
     Rpc(LiveRpcEnvelope),
 }
 pub(crate) struct Pending {
@@ -300,7 +300,7 @@ impl DawApp {
             let e = format!("Could not verify source audio: {e}");
             match request {
                 Request::Rpc(env) => reject(env, e),
-                Request::Desktop(_) => self.set_status(e, true, self.last_ui_time),
+                Request::Desktop(..) => self.set_status(e, true, self.last_ui_time),
             }
             return;
         }
@@ -364,9 +364,13 @@ impl DawApp {
                 Err(e) => reject(env, e),
             },
             Request::Rpc(_) => {}
-            Request::Desktop(id) => match checked.and_then(|()| {
-                daw_mcp::tools::accept_preview(&mut DawAppMcpAdapter { app: self, ui_time }, &id)
-                    .map(|_| ())
+            Request::Desktop(id, overrides) => match checked.and_then(|()| {
+                daw_mcp::tools::accept_reviewed_preview(
+                    &mut DawAppMcpAdapter { app: self, ui_time },
+                    &id,
+                    &overrides,
+                )
+                .map(|_| ())
             }) {
                 Ok(()) => self.cancel_audition(),
                 Err(e) => {

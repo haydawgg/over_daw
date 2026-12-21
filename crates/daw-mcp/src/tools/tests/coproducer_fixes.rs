@@ -211,3 +211,287 @@ fn batch_actions_are_checked_against_their_own_schema() {
     );
     assert!(h.project.tracks.iter().any(|tr| tr.name == "Pad"));
 }
+
+#[test]
+fn harmony_changes_with_bass_and_range_across_meters() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    let t = h.project.add_track("Changes").unwrap();
+    h.project.signature_points = vec![daw_core::SignaturePoint {
+        tick: 3840,
+        signature: TimeSignature {
+            numerator: 7,
+            denominator: 8,
+        },
+    }];
+    let c = h.project.add_clip(t, "Changes", 0, 7200).unwrap();
+    for (i, pitches) in [
+        vec![52, 55, 60, 71],
+        vec![60, 63, 66],
+        vec![60, 64, 68],
+        vec![60, 65, 67],
+        vec![60, 63, 67, 70],
+        vec![60, 64, 67, 70, 74],
+        vec![60, 67],
+    ]
+    .iter()
+    .enumerate()
+    {
+        for &pitch in pitches {
+            h.project
+                .add_note(t, c, pitch, 100, i as u64 * 960, 960)
+                .unwrap();
+        }
+    }
+    let analysis = call(
+        &mut h,
+        "analyze_harmony",
+        json!({"bars":2,"start":{"ticks":50},"end":{"ticks":6600}}),
+    );
+    let slices = &analysis["segments"];
+    assert_eq!(slices[0]["start_tick"], 50);
+    assert_eq!(slices[0]["bass_pitch"], 52);
+    assert_eq!(slices[0]["inversion"], 1);
+    assert_eq!(slices[2]["confidence"], "ambiguous");
+    assert_eq!(slices[6]["confidence"], "low");
+    assert_eq!(slices[6]["end_tick"], 6600);
+    for (i, expected) in [
+        "C major 7",
+        "C diminished",
+        "C augmented",
+        "C sus4",
+        "C minor 7",
+        "C 9",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(&slices[i]["chord"], expected);
+    }
+    assert_eq!(analysis["bars"][1]["bar"], 2);
+    let other = h.project.add_track("Solo").unwrap();
+    h.project.track_mut(other).unwrap().solo = true;
+    assert_eq!(
+        call(&mut h, "analyze_harmony", json!({}))["segments"],
+        json!([])
+    );
+}
+
+#[test]
+fn warning_override_bound_to_staged_preview() {
+    let mut h = TestHost::default();
+    call(
+        &mut h,
+        "create_track",
+        json!({"name":"Kit","plugin":"drums"}),
+    );
+    let actions = json!([{"tool":"upsert_drum_pattern","args":{"track":"Kit","bars":1,"lanes":{"kick":"x...x...x...x...","closed_hat":"x.x.x.x.x.x.x.x."}}}]);
+    let before = h.project.clone();
+    let p = call(
+        &mut h,
+        "batch",
+        json!({"actions":actions,"dry_run":true,"block_new_codes":["flat_velocity"]}),
+    );
+    let id = json!({"preview_id":p["preview_id"]});
+    let status = call(&mut h, "get_preview_status", id.clone());
+    assert_eq!(
+        status["musical_review_policy"]["requires_override"],
+        json!(["flat_velocity"])
+    );
+    assert_eq!(status["beat_check"], p["beat_check"]);
+    assert!(call_tool(&mut h, "apply_preview", &id).is_err());
+    assert!(
+        call_tool(
+            &mut h,
+            "batch",
+            &json!({"actions":actions,"preview_id":p["preview_id"]})
+        )
+        .is_err()
+    );
+    assert_eq!(h.project, before);
+    let accepted = json!({"preview_id":p["preview_id"],"override_codes":["flat_velocity"]});
+    call(&mut h, "apply_preview", accepted.clone());
+    h.undo().unwrap();
+    assert_eq!(h.project, before);
+    assert!(call_tool(&mut h, "apply_preview", &accepted).is_err());
+}
+
+#[test]
+fn named_rack_tones_and_passing_motion_are_evidence() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    call(
+        &mut h,
+        "create_track",
+        json!({"name":"Pads","plugin":"drum-rack"}),
+    );
+    call(
+        &mut h,
+        "write_midi_notes",
+        json!({"track":"Pads","notes":[{"start":0,"pitches":[36,37,38,39,40],"duration":"1/1"}]}),
+    );
+    let cfg = h.project.tracks[0].clap_instrument.as_mut().unwrap();
+    let mut state = vec![];
+    for (i, name) in ["C3", "E3", "G3", "B3", "Kick"].into_iter().enumerate() {
+        let meta = daw_plugins::DrumPadMeta {
+            name: name.into(),
+            muted: i == 3,
+            ..Default::default()
+        };
+        state = daw_plugins::update_pad_in_state(&state, i, &meta, None);
+    }
+    cfg.state_blob = state.into();
+    let t = h.project.add_track("Line").unwrap();
+    let c = h.project.add_clip(t, "Ornament", 0, 3840).unwrap();
+    for (pitch, at, len) in [
+        (72, 0, 240),
+        (74, 240, 240),
+        (76, 480, 240),
+        (73, 960, 1920),
+    ] {
+        h.project.add_note(t, c, pitch, 95, at, len).unwrap();
+    }
+    let x = call(&mut h, "analyze_harmony", json!({}));
+    assert_eq!(x["segments"][1]["chord"], "C major");
+    assert_eq!(x["segments"][1]["notes_total"], 4);
+    assert_eq!(x["segments"][1]["notes"][3]["role"], "passing_candidate");
+    assert!(x.to_string().contains("sustained_tension"));
+}
+
+#[test]
+fn partial_checks_are_labelled_and_policy_requires_review() {
+    let mut h = TestHost::default();
+    let t = h.project.tracks[0].id;
+    let x = call(
+        &mut h,
+        "batch",
+        json!({"dry_run":true,"block_new_codes":["flat_velocity"],"actions":[{"tool":"write_midi_notes","args":{"track":t,"clip_start":"270.1.1","notes":[{"start":0,"pitch":54,"duration":1}]}}]}),
+    );
+    assert_eq!(x["beat_check"]["coverage"], "partial");
+    assert!(
+        x["musical_review_policy"]["requires_override"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("partial_coverage"))
+    );
+}
+
+#[test]
+fn harmony_follows_vca_and_all_static_signal_paths() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    let t = h.project.add_track("Chord").unwrap();
+    let c = h.project.add_clip(t, "Notes", 0, 3840).unwrap();
+    for pitch in [60, 64, 67] {
+        h.project.add_note(t, c, pitch, 90, 0, 960).unwrap();
+    }
+    let group = h.project.add_group_track("Group").unwrap();
+    let cue = h.project.add_return_track("Cue").unwrap();
+    let vca = h.project.add_vca_track("Control").unwrap();
+    assert!(h.project.set_output_bus(t, Some(group)));
+    assert!(h.project.set_track_vca(t, Some(vca)));
+    let heard = |h: &mut TestHost| {
+        call(h, "analyze_harmony", json!({"track":"Chord"}))["segments"][0]["chord"] == "C major"
+    };
+    assert!(heard(&mut h));
+    h.project.track_mut(vca).unwrap().muted = true;
+    assert!(!heard(&mut h), "muted VCA must silence its member");
+    h.project.track_mut(vca).unwrap().muted = false;
+    h.project.track_mut(group).unwrap().muted = true;
+    assert!(!heard(&mut h));
+    assert!(h.project.set_send_level_and_tap(t, cue, 0.5, Some(false)));
+    assert!(
+        heard(&mut h),
+        "the parallel return bypasses the muted group"
+    );
+    h.project.track_mut(t).unwrap().volume = 0.0;
+    assert!(!heard(&mut h));
+    assert!(h.project.set_send_pre_fader(t, cue, true));
+    assert!(heard(&mut h), "a pre-fader send survives the source fader");
+    h.project.track_mut(vca).unwrap().muted = true;
+    assert!(!heard(&mut h), "VCA mute gates even the pre-fader tap");
+    h.project.track_mut(vca).unwrap().muted = false;
+    h.project.track_mut(cue).unwrap().muted = true;
+    assert!(!heard(&mut h));
+    h.project.track_mut(t).unwrap().midi_output_port = Some("Stage synth".into());
+    assert!(
+        heard(&mut h),
+        "hardware MIDI gates do not follow the audio fader or bus"
+    );
+}
+
+#[test]
+fn misnamed_warning_policy_must_not_silently_disable_review() {
+    let mut h = TestHost::default();
+    let before = h.project.clone();
+    let args = json!({"dry_run":true,"block_new_codes":["flat_velocty"],"actions":[{"tool":"create_track","args":{"name":"New"}}]});
+    let e = call_tool(&mut h, "batch", &args)
+        .expect_err("unknown warning code must not stage a preview");
+    assert!(
+        e.contains("block_new_codes") && e.contains("flat_velocity"),
+        "{e}"
+    );
+    assert_eq!(h.project, before);
+    assert!(h.batch_preview().is_none());
+}
+
+#[test]
+fn gm_percussion_mode_changes_are_checked_before_apply() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    call(
+        &mut h,
+        "create_track",
+        json!({"name":"GM","plugin":"gm-player"}),
+    );
+    let notes = (0..8)
+        .map(|i| json!({"start":i as f64/2.,"pitch":42,"velocity":88,"duration":"1/16"}))
+        .collect::<Vec<_>>();
+    call(
+        &mut h,
+        "write_midi_notes",
+        json!({"track":"GM","notes":notes}),
+    );
+    let actions = json!([{"tool":"set_plugin_params","args":{"track":"GM","slot":"instrument","params":{"Drum Kit":1.0}}}]);
+    let x = call(
+        &mut h,
+        "batch",
+        json!({"dry_run":true,"actions":actions,"block_new_codes":["flat_velocity"]}),
+    );
+    assert_eq!(x["beat_check"]["coverage"], "complete");
+    assert_eq!(
+        x["musical_review_policy"]["requires_override"],
+        json!(["flat_velocity"])
+    );
+    assert!(
+        call_tool(
+            &mut h,
+            "apply_preview",
+            &json!({"preview_id":x["preview_id"]})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn dense_harmony_counts_and_classifies_every_active_voice() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    // Realistic layered unisons: only note evidence is capped. A pitch above
+    // 128 simultaneous lower notes must still count toward the chord reading.
+    let t = h.project.add_track("Pads").unwrap();
+    let c = h.project.add_clip(t, "Layers", 0, 3840).unwrap();
+    for i in 0..128 {
+        h.project
+            .add_note(t, c, if i % 2 == 0 { 48 } else { 52 }, 90, 0, 960)
+            .unwrap();
+    }
+    h.project.add_note(t, c, 67, 90, 0, 960).unwrap();
+    let x = call(&mut h, "analyze_harmony", json!({}));
+    let seg = &x["segments"][0];
+    assert_eq!(seg["notes_total"], 129);
+    assert_eq!(seg["chord"], "C major");
+    assert_eq!(seg["confidence"], "high");
+    assert_eq!(seg["notes"].as_array().unwrap().len(), 32);
+    assert_eq!(x["partial"], true);
+}

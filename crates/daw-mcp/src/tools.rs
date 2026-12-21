@@ -39,8 +39,8 @@ use crate::plugins::{
 
 mod arrangement;
 mod beat_report;
-pub(crate) use beat_report::for_bounce as beat_report_for_bounce;
 pub(crate) use beat_report::review::score_cues;
+pub(crate) use beat_report::{WARNING_CODES, for_bounce as beat_report_for_bounce};
 mod clip_placement;
 mod context;
 pub mod eval;
@@ -55,7 +55,7 @@ mod takes;
 mod timeline_audio;
 pub use preview::{
     BatchPreview, ChangeKind, DirectionRepair, MusicalGoal, MusicalIntent, PreviewChange,
-    accept_preview,
+    accept_preview, accept_reviewed_preview,
 };
 pub use preview::{
     DirectionPart, MidiVoice, NoteRemap, PartNote, PhraseNote, Refinement, RoleOverride,
@@ -280,7 +280,10 @@ pub fn call_tool(
             discard_preview(host, id)?;
             Ok(json!({"status":"discarded","preview_id":id}))
         }
-        "apply_preview" => accept_preview(host, preview::required_id(args_obj)?),
+        "apply_preview" => {
+    let codes:Vec<String>=serde_json::from_value(args_obj.get("override_codes").cloned().unwrap_or(json!([]))).map_err(|_|"override_codes needs a list of approved codes")?;
+    accept_reviewed_preview(host,preview::required_id(args_obj)?,&codes)
+},
         "combine_directions" => Err("Combining directions requires the desktop comparison.".into()),
         "audition_preview" | "compare_reference" => Err("Audition requires the desktop audio worker".into()),
         "get_recording_status" => takes::recording_status(host, args_obj),
@@ -443,6 +446,25 @@ fn handle_batch(
     let dry_run = match args.get("dry_run") {
         None => false,
         Some(value) => value.as_bool().ok_or("batch `dry_run` must be a boolean")?,
+    };
+    let policy = if let Some(codes) = args.get("block_new_codes") {
+        if !dry_run {
+            return Err("block_new_codes requires dry_run:true".into());
+        }
+        let codes: preview::Policy = serde_json::from_value(codes.clone())
+            .map_err(|_| "Expected a list of warning codes")?;
+        if let Some(unknown) = codes
+            .iter()
+            .find(|code| !WARNING_CODES.contains(&code.as_str()))
+        {
+            return Err(format!(
+                "Unknown block_new_codes warning {unknown:?}; supported codes: {}",
+                WARNING_CODES.join(", ")
+            ));
+        }
+        codes
+    } else {
+        Default::default()
     };
     let intent: Vec<MusicalIntent> = if let Some(value) = args.get("intent") {
         if !dry_run || !host.supports_direction_intent() {
@@ -610,6 +632,7 @@ fn handle_batch(
             label,
             alternative,
             preview::Brief {
+                policy,
                 description: description.into(),
                 intent,
             },

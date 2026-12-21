@@ -1,6 +1,6 @@
 //! The review panel and MCP share the same single-use staged edit.
 use super::*;
-use daw_mcp::tools::{ChangeKind, PreviewChange, accept_preview};
+use daw_mcp::tools::{ChangeKind, PreviewChange, accept_reviewed_preview};
 
 impl DawApp {
     pub(super) fn draw_batch_preview(&mut self, ui: &mut egui::Ui) {
@@ -26,6 +26,8 @@ impl DawApp {
         } else {
             format!("Apply {}", preview.direction())
         };
+        let overrides = preview.required_overrides();
+        let mut reviewed = overrides.is_empty();
         let mut apply = false;
         let mut discard = false;
         ui.push_id(&id, |ui| {
@@ -36,6 +38,49 @@ impl DawApp {
             ));
             if !preview.description().is_empty() {
                 ui.label(preview.description());
+            }
+            if let Some(check) = preview.beat_check() {
+                let partial = check["coverage"] == "partial";
+                ui.label(theme::micro_heading("Musical advisories"));
+                ui.colored_label(
+                    if partial {
+                        theme::role::SOLO
+                    } else {
+                        theme::role::ACCENT
+                    },
+                    format!(
+                        "{} new · {} resolved · {} MIDI & layout check",
+                        check["introduced_total"],
+                        check["resolved_total"],
+                        if partial { "Partial" } else { "Complete" }
+                    ),
+                );
+                for (caption, key) in [("New", "introduced_codes"), ("Resolved", "resolved_codes")]
+                {
+                    let names = check[key]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>();
+                    if !names.is_empty() {
+                        ui.small(format!("{caption} · {}", names.join(", ")));
+                    }
+                }
+                if partial {
+                    ui.label(
+                        "Some bars or events were skipped. Check shorter windows before deciding.",
+                    );
+                }
+            }
+            if !overrides.is_empty() {
+                let key = ui.scope_id().with("musical_review");
+                reviewed = ui.data(|d| d.get_temp(key)).unwrap_or(false);
+                ui.checkbox(
+                    &mut reviewed,
+                    format!("I reviewed and accept {}", overrides.join(", ")),
+                );
+                ui.data_mut(|d| d.insert_temp(key, reviewed));
             }
             for message in preview.warnings() {
                 ui.colored_label(theme::role::DANGER, message);
@@ -72,13 +117,16 @@ impl DawApp {
                         });
                 });
             if let Some(reason) = &blocked {
-                ui.colored_label(theme::role::SOLO, reason);
+                ui.colored_label(theme::role::DANGER, format!("Apply blocked · {reason}"));
             } else if preview.grouped() {
                 ui.colored_label(theme::role::ONLINE, "Verified · other bars unchanged");
             }
             ui.horizontal_wrapped(|ui| {
                 apply = ui
-                    .add_enabled(blocked.is_none(), theme::Button::primary(apply_label))
+                    .add_enabled(
+                        blocked.is_none() && reviewed,
+                        theme::Button::primary(apply_label),
+                    )
                     .clicked();
                 discard = ui.add(theme::Button::new("Discard")).clicked();
                 if blocked.is_none() {
@@ -101,13 +149,13 @@ impl DawApp {
                     ui.ctx(),
                     id.clone(),
                     media,
-                    audition::media::Request::Desktop(id),
+                    audition::media::Request::Desktop(id, overrides),
                 );
                 return;
             }
             let ui_time = self.last_ui_time;
             let mut adapter = DawAppMcpAdapter { app: self, ui_time };
-            if let Err(error) = accept_preview(&mut adapter, &id) {
+            if let Err(error) = accept_reviewed_preview(&mut adapter, &id, &overrides) {
                 self.coproducer.record_activity(&error);
                 self.set_status(error, true, ui_time);
             } else {

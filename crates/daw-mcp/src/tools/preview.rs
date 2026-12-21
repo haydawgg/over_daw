@@ -13,6 +13,8 @@ pub(super) use roles::Roles;
 pub(super) mod summary;
 pub use summary::{ChangeKind, PreviewChange};
 
+pub(super) type Policy = std::collections::BTreeSet<String>;
+
 const STALE: &str = "Batch preview is stale or unavailable. Request a new dry_run.";
 
 #[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
@@ -36,11 +38,13 @@ pub struct MusicalIntent {
 }
 
 pub(super) struct Brief {
+    pub policy: Policy,
     pub description: String,
     pub intent: Vec<MusicalIntent>,
 }
 
 pub struct BatchPreview {
+    policy: Policy,
     outdated_parts: bool,
     roles: Roles,
     combined_range: Option<[u64; 2]>,
@@ -67,7 +71,36 @@ pub struct BatchPreview {
     warnings: Vec<String>,
 }
 
+fn classify(result: &mut Value, policy: &Policy) {
+    let check = &result["beat_check"];
+    let mut required: Vec<_> = check["introduced_codes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|code| policy.contains(*code))
+        .collect();
+    if !policy.is_empty() && check["coverage"] == "partial" {
+        required.push("partial_coverage");
+    }
+    result["musical_review_policy"] = json!({"block_new_codes":policy,"requires_override":required,
+        "coverage":check.get("coverage").and_then(Value::as_str).unwrap_or("unchanged")});
+}
+
 impl BatchPreview {
+    pub fn beat_check(&self) -> Option<&Value> {
+        self.result.get("beat_check").filter(|v| v.is_object())
+    }
+    pub fn required_overrides(&self) -> Vec<String> {
+        self.result["musical_review_policy"]["requires_override"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    }
+
     pub fn part_feedback(&self) -> Option<&Value> {
         self.result["refinement"].get("feedback")
     }
@@ -177,6 +210,7 @@ pub(super) fn stage(
     if let Some(check) = super::beat_report::preview_check(&before, &after) {
         result["beat_check"] = check;
     }
+    classify(&mut result, &brief.policy);
     let skipped = result["results"]
         .as_array()
         .into_iter()
@@ -220,6 +254,7 @@ pub(super) fn stage(
     let order = host.memory().next_order;
     host.memory().next_order += 1;
     *host.batch_preview() = Some(BatchPreview {
+        policy: brief.policy,
         outdated_parts: false,
         roles,
         combined_range: None,
@@ -265,14 +300,29 @@ pub fn apply_batch_preview(
 
 /// Desktop approval is tied to the ID that was visible when clicked.
 /// Added to every applied preview's result.
-pub const APPLIED_NEXT: &str = "Applied. Before you finish, bounce_and_analyze this version: it runs beat_report on the notes and measures the loudness. Fix what it reports, and bounce again after any later change.";
+pub const APPLIED_NEXT: &str = "Applied. Before you finish, bounce_and_analyze this version: it runs beat_report on the notes and measures the loudness. Review musical advisories in context and bounce again after any later change.";
 
 pub fn accept_preview(host: &mut impl LiveHostBackend, id: &str) -> Result<Value, String> {
+    accept_reviewed_preview(host, id, &[])
+}
+
+pub fn accept_reviewed_preview(
+    host: &mut impl LiveHostBackend,
+    id: &str,
+    reviewed: &[String],
+) -> Result<Value, String> {
+    let required = find(host, id).ok_or(STALE)?.required_overrides();
+    if required != reviewed {
+        return Err(format!(
+            "Review new musical advisories with the user. To override after approval, supply override_codes exactly {required:?} for this preview."
+        ));
+    }
     host.prepare_preview()?;
     host.check_preview_apply(id)?;
     select_preview(host, id)?;
     let revision = host.edit_revision();
     let mut preview = host.batch_preview().take().ok_or(STALE)?;
+    preview.result["overridden_codes"] = json!(reviewed);
     let label = preview.label.clone();
     let receipt = (preview.id.clone(), label.clone());
     let result = host.mutate_project(
@@ -386,6 +436,7 @@ pub(super) fn status(
     let selected = host.batch_preview().as_ref().map(|p| p.id.clone());
     let describe = |p: &BatchPreview| {
         json!({
+            "beat_check":p.beat_check(),"musical_review_policy":p.result["musical_review_policy"],
             "preview_id":p.id, "label":p.label, "description":p.description, "intent":p.intent,
             "direction":p.direction, "listen_tick":p.listen_tick, "selected":selected.as_deref()==Some(p.id()),
             "status":if p.is_current(rev,&project){"pending"}else{"stale"},
@@ -498,6 +549,7 @@ impl SessionMemory {
         p.changes = repair.changes;
         p.listen_tick = p.changes.iter().filter_map(|c| c.listen_tick).min();
         p.result = repair.result;
+        classify(&mut p.result, &p.policy);
         p.result["direction"] = json!(p.direction);
         p.result["remembered_notes"] = json!(p.roles.len());
         p.actions.clear();
