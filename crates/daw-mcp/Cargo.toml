@@ -10,6 +10,7 @@ publish = false
 daw-core.workspace = true
 daw-engine.workspace = true
 daw-plugins.workspace = true
+daw-save.workspace = true
 rustfft = "6.4"
 getrandom = "0.4"
 serde.workspace = true

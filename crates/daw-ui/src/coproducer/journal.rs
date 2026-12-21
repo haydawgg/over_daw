@@ -41,7 +41,10 @@ impl DawApp {
         let Some(identity) = self.project.journal_id.clone() else {
             ui.small("Enabling the journal saves this song in format 7. For older OverDAW builds, export a portable copy without the journal.");
             if ui.button("Enable journal and save project").clicked() {
-                match daw_mcp::generate_session_token() {
+                // A journal already beside this song (enabled before, then
+                // undone) keeps its decisions: reuse its identity.
+                let existing = daw_mcp::journal::existing_identity(&path);
+                match existing.map_or_else(daw_mcp::generate_session_token, Ok) {
                     Ok(id) => {
                         self.edit(EditSync::NONE, |app| app.project.journal_id = Some(id));
                         self.save_project_or_pick(false, self.last_ui_time);

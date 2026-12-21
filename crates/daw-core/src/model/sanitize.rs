@@ -814,6 +814,7 @@ struct RepairCounts {
     invalid_output_buses: usize,
     invalid_hardware_outputs: usize,
     missing_send_targets: usize,
+    invalid_patterns: usize,
 }
 
 impl RepairCounts {
@@ -825,6 +826,7 @@ impl RepairCounts {
             invalid_output_buses,
             invalid_hardware_outputs,
             missing_send_targets,
+            invalid_patterns,
         } = self;
         if *id_repairs > 0 {
             notes.push(format!(
@@ -839,6 +841,11 @@ impl RepairCounts {
         if *truncated_mod_targets > 0 {
             notes.push(format!(
                 "truncated {truncated_mod_targets} excess modulator target(s)"
+            ));
+        }
+        if *invalid_patterns > 0 {
+            notes.push(format!(
+                "removed {invalid_patterns} damaged step pattern(s); their notes are kept"
             ));
         }
         if *invalid_output_buses > 0 {
@@ -972,6 +979,16 @@ fn repair_track(
     track.filter = track.filter.sanitized();
     for clip in &mut track.clips {
         repair_midi_clip(clip, ids);
+        // The Pattern Desk indexes and does u8 arithmetic on these fields;
+        // a damaged pattern is dropped and the clip plays its notes.
+        if clip
+            .pattern
+            .as_ref()
+            .is_some_and(|pattern| !pattern.valid())
+        {
+            clip.pattern = None;
+            counts.invalid_patterns += 1;
+        }
     }
     for audio_clip in track.audio_clips.iter_mut().chain(&mut track.frozen) {
         repair_audio_clip(audio_clip, ids, loaded_format, tempo);

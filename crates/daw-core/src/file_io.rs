@@ -68,6 +68,7 @@ impl AtomicFile {
             .unwrap_or_else(|| Path::new("."));
         let temp_path = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
         write(&temp_path)?;
+        publish_permissions(&temp_path, destination);
         {
             // Read+write: sync_all on a read-only handle is denied on Windows.
             let staged = std::fs::OpenOptions::new()
@@ -90,6 +91,7 @@ impl AtomicFile {
     }
 
     pub fn commit(self, overwrite: bool) -> io::Result<()> {
+        publish_permissions(self.staging.path(), &self.destination);
         self.staging.as_file().sync_all()?;
         let destination = self.destination;
         if overwrite {
@@ -100,6 +102,39 @@ impl AtomicFile {
         sync_parent_dir(&destination);
         Ok(())
     }
+}
+
+/// Gives a staging file the permissions the published file should have.
+/// Temporary files are created owner-only (0600); without this every save
+/// would make a shared project, export or copy unreadable to the group.
+/// Replacing a file keeps its mode; a new file gets 0666 minus the umask,
+/// like any file the user creates. Best effort.
+fn publish_permissions(staging: &Path, destination: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(destination)
+            .map(|meta| meta.permissions().mode() & 0o7777)
+            .unwrap_or_else(|_| 0o666 & !process_umask());
+        let _ = std::fs::set_permissions(staging, std::fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    let _ = (staging, destination);
+}
+
+/// The process umask, read without changing it (Linux exposes it in
+/// `/proc/self/status`); the usual 022 elsewhere.
+#[cfg(unix)]
+fn process_umask() -> u32 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("Umask:"))
+                .and_then(|value| u32::from_str_radix(value.trim(), 8).ok())
+        })
+        .unwrap_or(0o022)
 }
 
 /// Makes a just-renamed directory entry durable: on POSIX filesystems a
@@ -286,6 +321,26 @@ pub fn paths_refer_to_same_file(a: &Path, b: &Path) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_the_file_mode_and_new_files_follow_the_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("song.overdaw.json");
+        std::fs::write(&path, b"{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        write_atomically(&path, b"{ }", true).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o640, "a replaced file keeps its mode");
+        let fresh = dir.path().join("export.wav");
+        write_atomically(&fresh, b"RIFF", false).unwrap();
+        assert_eq!(mode(&fresh), 0o666 & !process_umask(), "not owner-only");
+        let external = dir.path().join("export.mp3");
+        AtomicFile::commit_external(&external, false, |staging| std::fs::write(staging, b"ID3"))
+            .unwrap();
+        assert_eq!(mode(&external), 0o666 & !process_umask());
+    }
 
     #[test]
     fn staged_write_preserves_destination_until_commit_and_respects_no_clobber() {
