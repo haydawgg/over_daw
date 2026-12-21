@@ -296,7 +296,11 @@ impl LoadedClapPlugin {
         match &mut self.instance {
             #[cfg(plugin_bridge)]
             MainInstance::Remote(remote) => remote.take_reload(),
-            _ => false,
+            MainInstance::Child(child) => child.state().take_reload(),
+            // A shadow instance's isolated child reports through its state.
+            MainInstance::Local(local) => local.access_shared_handler(|h| {
+                h.child_state().is_some_and(|child| child.take_reload())
+            }),
         }
     }
 

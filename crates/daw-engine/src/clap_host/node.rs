@@ -129,6 +129,9 @@ impl ClapAudioNode {
             isolated: None,
             iso_events: crate::plugin_isolation::Events::new(),
             dropped_mirror_events: 0,
+            iso_manual: [(0, 0.0); ISO_MANUAL_MEMORY],
+            iso_manual_len: 0,
+            iso_edit_stall: 0,
             iso_scratch_l: vec![0.0; max_frames],
             iso_scratch_r: vec![0.0; max_frames],
             iso_silence: vec![0.0; max_frames],
@@ -304,6 +307,64 @@ impl ClapAudioNode {
         }
     }
 
+    fn remember_manual_edit(&mut self, param_id: u32, value: f64) {
+        let len = self.iso_manual_len;
+        if let Some(slot) = self.iso_manual[..len]
+            .iter_mut()
+            .find(|(id, _)| *id == param_id)
+        {
+            slot.1 = value;
+        } else if len < ISO_MANUAL_MEMORY {
+            self.iso_manual[len] = (param_id, value);
+            self.iso_manual_len += 1;
+        } else {
+            // Full: drop the oldest. Re-sending fewer knobs only delays
+            // acknowledgement until the user next touches one of them.
+            self.iso_manual.copy_within(1.., 0);
+            self.iso_manual[ISO_MANUAL_MEMORY - 1] = (param_id, value);
+        }
+    }
+
+    /// Called once per isolated block, before its events are sent. Forgets
+    /// acknowledged hand edits; after [`ISO_EDIT_RESEND_BLOCKS`] blocks with
+    /// one still pending, sends the remembered values again under a new edit
+    /// number (setting a parameter to its current value is harmless).
+    pub(super) fn resend_lost_manual_edits(&mut self) {
+        let pending = self
+            .isolated
+            .as_ref()
+            .is_some_and(|backend| !backend.state.crashed() && backend.state.edit_pending());
+        if !pending {
+            self.iso_manual_len = 0;
+            self.iso_edit_stall = 0;
+            return;
+        }
+        self.iso_edit_stall = self.iso_edit_stall.saturating_add(1);
+        if self.iso_edit_stall < ISO_EDIT_RESEND_BLOCKS {
+            return;
+        }
+        self.iso_edit_stall = 0;
+        for index in 0..self.iso_manual_len {
+            let (param_id, value) = self.iso_manual[index];
+            if !self.accepts_isolated_param(param_id, true) {
+                break;
+            }
+            let edit_sequence = self
+                .isolated
+                .as_ref()
+                .map_or(0, crate::child_host::IsolatedBackend::begin_edit);
+            self.mirror_isolation_event(
+                crate::plugin_isolation::EVENT_PARAM,
+                0,
+                param_id,
+                edit_sequence,
+                value,
+                None,
+                None,
+            );
+        }
+    }
+
     // A rejected value must not advance begin_edit or be marked as sent
     // by the automation cache. The child cannot acknowledge a lost edit.
     fn accepts_isolated_param(&mut self, id: u32, manual: bool) -> bool {
@@ -444,6 +505,9 @@ impl ClapAudioNode {
             Some(backend) if user_edit => backend.begin_edit(),
             _ => 0,
         };
+        if edit_sequence != 0 {
+            self.remember_manual_edit(param_id, value);
+        }
         self.mirror_isolation_event(
             crate::plugin_isolation::EVENT_PARAM,
             0,

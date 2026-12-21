@@ -54,6 +54,9 @@ pub(crate) struct MainLink {
     waker: Waker,
     /// The editor window is opening or open (reported in BLOCK_OUT).
     pub(crate) editor: Arc<AtomicBool>,
+    /// The plug-in requested a restart on the main thread (reported in
+    /// BLOCK_OUT, cleared once sent).
+    pub(crate) restart: Arc<AtomicBool>,
 }
 
 impl MainLink {
@@ -168,10 +171,12 @@ pub(crate) fn run(protocol: impl FnOnce(MainLink) -> i32 + Send + 'static) -> i3
     let (tx, rx) = mpsc::channel();
     let waker = Waker::new();
     let editor = Arc::new(AtomicBool::new(false));
+    let restart = Arc::new(AtomicBool::new(false));
     let link = MainLink {
         tx,
         waker: waker.clone(),
         editor: Arc::clone(&editor),
+        restart: Arc::clone(&restart),
     };
     let spawned = std::thread::Builder::new()
         .name("plugin-host-protocol".to_owned())
@@ -182,7 +187,7 @@ pub(crate) fn run(protocol: impl FnOnce(MainLink) -> i32 + Send + 'static) -> i3
     if spawned.is_err() {
         return 1;
     }
-    let mut main = MainSide::new(editor);
+    let mut main = MainSide::new(editor, restart);
     loop {
         loop {
             match rx.try_recv() {
@@ -207,6 +212,7 @@ pub(crate) fn run(protocol: impl FnOnce(MainLink) -> i32 + Send + 'static) -> i3
 /// Everything the main thread owns.
 struct MainSide {
     editor_flag: Arc<AtomicBool>,
+    restart_flag: Arc<AtomicBool>,
     plugin: Option<LoadedClapPlugin>,
     #[cfg(target_os = "linux")]
     vst3: Option<crate::vst3_host::Vst3Main>,
@@ -215,8 +221,9 @@ struct MainSide {
 }
 
 impl MainSide {
-    fn new(editor_flag: Arc<AtomicBool>) -> Self {
+    fn new(editor_flag: Arc<AtomicBool>, restart_flag: Arc<AtomicBool>) -> Self {
         Self {
+            restart_flag,
             #[cfg(target_os = "linux")]
             editor: crate::child_editor::EditorHost::new(Arc::clone(&editor_flag)),
             editor_flag,
@@ -328,6 +335,9 @@ impl MainSide {
     fn poll(&mut self) {
         if let Some(plugin) = &mut self.plugin {
             plugin.poll_main_thread();
+            if plugin.take_restart_requested() {
+                self.restart_flag.store(true, Ordering::Release);
+            }
         }
         #[cfg(target_os = "linux")]
         if let Some(vst3) = &mut self.vst3 {

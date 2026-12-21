@@ -26,6 +26,7 @@ impl ClapAudioNode {
         let in_right = self.in_map.right;
         let out_right = self.out_map.right;
         let sc_port = self.in_map.sidechain;
+        self.resend_lost_manual_edits();
         let events = self.iso_events.as_slice();
         let param_output = {
             let (in_l, in_r): (&[f32], &[f32]) = match in_main {
