@@ -29,15 +29,21 @@ impl DawApp {
     pub(crate) fn arm_selected_track(&mut self) {
         let selected = self.selected_track_id;
         let generation = self.doc.generation;
+        // A recording, a take still landing or a drag only delays the
+        // follow: leave the selection unhandled so it is armed afterwards.
+        if self.recording.arm_follows
+            && (self.recording.session.is_some()
+                || self.recording.is_finalizing()
+                || self.edits.dragging())
+        {
+            return;
+        }
         let previous = self
             .recording
             .followed_selection
             .replace((generation, selected));
         if !self.recording.arm_follows
             || previous.is_none_or(|(was_in, was)| was_in != generation || was == selected)
-            || self.recording.session.is_some()
-            || self.recording.is_finalizing()
-            || self.edits.dragging()
             || self.project.tracks.iter().filter(|t| t.armed).count() > 1
         {
             return;
@@ -52,6 +58,41 @@ impl DawApp {
         set_track_armed_exclusive(&mut self.project, id, true);
         self.accept_followed_arming();
         self.sync_armed_track();
+    }
+
+    /// Which tracks are armed now, kept across Undo/Redo while the arm
+    /// follows the selection (empty when it does not).
+    pub(crate) fn followed_arming(&self) -> Vec<(u64, bool)> {
+        if !self.recording.arm_follows {
+            return Vec::new();
+        }
+        self.project
+            .tracks
+            .iter()
+            .map(|t| (t.id, t.armed))
+            .collect()
+    }
+
+    /// Undo/Redo restore whole snapshots, `armed` included. While the arm
+    /// follows the selection it is not part of the song, so put back the
+    /// arming from before the history step instead of an old track's.
+    pub(crate) fn restore_followed_arming(&mut self, arming: &[(u64, bool)]) {
+        if !self.recording.arm_follows {
+            return;
+        }
+        // When the armed track itself goes away (undoing the bounce that
+        // created it, say), the restored arming is the best guess left.
+        let kept_armed = self
+            .project
+            .tracks
+            .iter()
+            .any(|t| arming.iter().any(|&(id, armed)| id == t.id && armed));
+        if !kept_armed {
+            return;
+        }
+        for track in &mut self.project.tracks {
+            track.armed = arming.iter().any(|&(id, armed)| id == track.id && armed);
+        }
     }
 
     /// While the arm follows the selection it is not part of the song: carry

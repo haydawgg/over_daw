@@ -1567,3 +1567,39 @@ fn export_opens_on_the_high_quality_preset_and_notices_a_silent_range() {
     }
     assert!(range_is_silent(&project, song));
 }
+
+#[test]
+fn a_project_named_at_launch_opens_after_the_recovery_prompt_is_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let old_path = dir.path().join("session-old.json");
+    write_snapshot(&old_path, Project::demo_4bar());
+    let song = dir.path().join("Requested.overdaw.json");
+    let mut requested = Project::demo_4bar();
+    requested.name = "Requested".to_owned();
+    requested.save_to_file(&song).unwrap();
+    let mut app = DawApp::new();
+    app.files.recovery = Some(recovery_with_previous(
+        dir.path().join("session-new.json"),
+        old_path,
+    ));
+    app.files.open_after_recovery = Some(song.clone());
+    let ctx = egui::Context::default();
+    ctx.run_ui(egui::RawInput::default(), |ui| {
+        app.draw_recovery_dialog(ui.ctx(), 0.0);
+    })
+    .textures_delta
+    .clear();
+    assert!(
+        app.files.open_after_recovery.is_some(),
+        "held while the prompt is up"
+    );
+    app.files.recovery.as_mut().unwrap().discard_previous();
+    ctx.run_ui(egui::RawInput::default(), |ui| {
+        app.draw_recovery_dialog(ui.ctx(), 0.0);
+    })
+    .textures_delta
+    .clear();
+    assert!(app.files.open_after_recovery.is_none());
+    assert_eq!(app.doc.path.as_deref(), Some(song.as_path()));
+    assert_eq!(app.project.name, "Requested");
+}

@@ -120,6 +120,8 @@ pub(crate) struct FileWorkflow {
     pub closing: bool,
     pub export: ExportDialog,
     pub recovery: Option<daw_save::RecoveryStore>,
+    /// A project named on the command line while the recovery prompt was up.
+    pub open_after_recovery: Option<PathBuf>,
     pub show_missing_media: bool,
     pub(crate) media_scan: Option<MediaScan>,
     /// Second confirmation before discarding parked recordings with the

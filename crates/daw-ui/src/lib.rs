@@ -252,14 +252,22 @@ pub fn run() -> eframe::Result {
                 if std::env::args_os().nth(1).as_deref()
                     == Some(std::ffi::OsStr::new("--open-project"))
                     && let Some(path) = std::env::args_os().nth(2)
-                    && app
+                {
+                    if app
                         .files
                         .recovery
                         .as_ref()
                         .and_then(|r| r.previous())
                         .is_none()
-                {
-                    app.request_project_action(project_files::ProjectAction::Open(path.into()), 0.);
+                    {
+                        app.request_project_action(
+                            project_files::ProjectAction::Open(path.into()),
+                            0.,
+                        );
+                    } else {
+                        // Answer the recovery prompt first, then open the file.
+                        app.files.open_after_recovery = Some(path.into());
+                    }
                 }
             }
             if std::env::args_os().any(|arg| arg == "--pattern-desk") {
@@ -795,8 +803,11 @@ impl eframe::App for DawApp {
         // (idle, playback) and while an already-started drag is just moving.
         let text_focus = ctx.text_edit_focused();
         let had_text_focus = std::mem::replace(&mut self.text_focus_last_frame, text_focus);
+        // Typing and clicking already count through `frame_may_edit`; the
+        // frame after focus leaves a field covers its commit-on-blur. A
+        // focused field alone must not copy the project on every playback
+        // frame.
         let may_edit = self.palette.edit.is_some()
-            || text_focus
             || had_text_focus
             || frame_may_edit(&ctx, self.edits.dragging())
             || self.timeline.is_renaming()

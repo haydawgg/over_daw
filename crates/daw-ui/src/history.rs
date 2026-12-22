@@ -44,8 +44,10 @@ impl DawApp {
         self.track_render = None;
         self.release_all_live_inputs();
         let editor = self.editing_insert();
+        let arming = self.followed_arming();
         self.project = step.project;
         self.restore_insert_editor(editor);
+        self.restore_followed_arming(&arming);
         self.accept_followed_arming();
         self.update_dirty_state();
         self.sync_project_to_engine(false, Some(ui_time));
@@ -70,8 +72,10 @@ impl DawApp {
         self.track_render = None;
         self.release_all_live_inputs();
         let editor = self.editing_insert();
+        let arming = self.followed_arming();
         self.project = step.project;
         self.restore_insert_editor(editor);
+        self.restore_followed_arming(&arming);
         self.accept_followed_arming();
         self.update_dirty_state();
         self.sync_project_to_engine(false, Some(ui_time));
@@ -95,6 +99,7 @@ impl DawApp {
         if steps < 0 {
             self.snapshot_clap_states_into_project();
         }
+        let arming = self.followed_arming();
         let mut moved = 0;
         for _ in 0..steps.unsigned_abs() {
             let next = if steps < 0 {
@@ -116,6 +121,7 @@ impl DawApp {
         if moved > 0 {
             self.clip_process = None;
             self.track_render = None;
+            self.restore_followed_arming(&arming);
             self.accept_followed_arming();
             self.update_dirty_state();
             self.sync_project_to_engine(false, Some(ui_time));
