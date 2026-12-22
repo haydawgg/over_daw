@@ -209,7 +209,9 @@ mod tests {
         call_tool_with_discovery(&mut DawAppMcpAdapter { app, ui_time: 1. }, name, &args)
     }
     fn ready(app: &mut DawApp, ctx: &egui::Context, id: &Value) -> Value {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        // Only a guard against a hung render, not a speed test: on a loaded
+        // Windows CI runner a full comparison can take well over 30 seconds.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
         loop {
             let status = app
                 .audition(ctx, &json!({"action":"status","preview_id":id}))
@@ -330,7 +332,7 @@ mod tests {
             .unwrap();
         ready(&mut app, &ctx, &d["preview_id"]);
         let parts = |app: &mut DawApp, id: &Value| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
             loop {
                 let status = ready(app, &ctx, id);
                 let part = &status["parts"];
