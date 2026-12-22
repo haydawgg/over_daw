@@ -174,6 +174,11 @@ impl Kernel for Compressor {
                 release
             };
             self.reduction += (target - self.reduction) * coefficient;
+            // Snap the last millionth of a dB: the one-pole release otherwise
+            // settles on a subnormal value and stays there.
+            if (target - self.reduction).abs() < 1e-6 {
+                self.reduction = target;
+            }
             let mix = self.mix.next(params[MIX]);
             let gain_db = self.makeup.next(params[MAKEUP]) - self.reduction;
             if gain_db != last_gain_db {
@@ -209,6 +214,28 @@ mod tests {
         assert!(
             released > self_compressed * 1.2,
             "connected silent sidechain should release: {released} vs {self_compressed}"
+        );
+    }
+
+    #[test]
+    fn gain_reduction_releases_to_exactly_zero_in_silence() {
+        let params: Vec<f32> = PARAMS.iter().map(|s| s.default as f32).collect();
+        let mut comp = Compressor::new(48_000.0, 512);
+        let mut l = vec![0.9_f32; 4_800];
+        let mut r = l.clone();
+        comp.render(&params, &mut l, &mut r);
+        assert!(comp.reduction_db() > 1.0, "the burst should compress");
+        let mut l = vec![0.0_f32; 512];
+        let mut r = vec![0.0_f32; 512];
+        for _ in 0..(48_000 * 20 / 512) {
+            l.fill(0.0);
+            r.fill(0.0);
+            comp.render(&params, &mut l, &mut r);
+        }
+        assert_eq!(
+            comp.reduction_db(),
+            0.0,
+            "release must not stall on a subnormal"
         );
     }
 

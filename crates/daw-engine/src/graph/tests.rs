@@ -7660,3 +7660,157 @@ fn submix_keeps_the_hardware_mix_off_master() {
     assert!(residual < 2e-6, "direct cue changed: {residual:e}");
     println!("48 kHz Out 3/4: peak={direct:.6}, peak residual={residual:e}, Master={main}");
 }
+
+fn render_blocks(engine: &mut AudioEngine, blocks: usize) {
+    let mut buf = vec![0.0_f32; 512 * 2];
+    for _ in 0..blocks {
+        engine.render_interleaved_f32(&mut buf, 2);
+    }
+}
+
+fn voices_across_identical_swap(fx: daw_core::NoteFxConfig, pitch: u8) -> (u16, u16) {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    project.tracks[0].clips[0].notes.clear();
+    let clip = project.tracks[0].clips[0].id;
+    project.add_note(track, clip, pitch, 110, 0, 7_680).unwrap();
+    project.track_mut(track).unwrap().note_fx = vec![fx];
+    let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+    channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+    render_blocks(&mut engine, 20);
+    let before = engine.active_voice_count();
+    channels
+        .cmd_tx
+        .push(Command::SwapPreparedSequence(Box::new(
+            daw_core::PreparedSequence::new(project.compile_sequence()),
+        )))
+        .unwrap();
+    // Long enough for any wrongly released voice to finish its release.
+    assert_no_alloc(|| render_blocks_no_alloc(&mut engine, 80));
+    (before, engine.active_voice_count())
+}
+
+fn render_blocks_no_alloc(engine: &mut AudioEngine, blocks: usize) {
+    let mut buf = [0.0_f32; 512 * 2];
+    for _ in 0..blocks {
+        engine.render_interleaved_f32(&mut buf, 2);
+    }
+}
+
+#[test]
+fn editing_during_playback_keeps_note_fx_chord_and_scale_notes_sounding() {
+    let chord = daw_core::NoteFxConfig::Chord {
+        enabled: true,
+        intervals: [4, 7, 0, 0],
+    };
+    assert_eq!(voices_across_identical_swap(chord, 60), (3, 3));
+    let scale = daw_core::NoteFxConfig::ScaleEnforcer {
+        enabled: true,
+        root: 0,
+        kind: 0,
+    };
+    // C# snaps to D: the sounded pitch differs from the sequenced one.
+    assert_eq!(voices_across_identical_swap(scale, 61), (1, 1));
+}
+
+#[test]
+fn deleting_a_note_fx_note_during_playback_still_releases_it() {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    project.tracks[0].clips[0].notes.clear();
+    let clip = project.tracks[0].clips[0].id;
+    let note = project.add_note(track, clip, 60, 110, 0, 7_680).unwrap();
+    project.track_mut(track).unwrap().note_fx = vec![daw_core::NoteFxConfig::Chord {
+        enabled: true,
+        intervals: [4, 7, 0, 0],
+    }];
+    let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+    channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+    render_blocks(&mut engine, 20);
+    assert_eq!(engine.active_voice_count(), 3);
+    assert_eq!(project.delete_notes(track, clip, &[note]), 1);
+    channels
+        .cmd_tx
+        .push(Command::SwapPreparedSequence(Box::new(
+            daw_core::PreparedSequence::new(project.compile_sequence()),
+        )))
+        .unwrap();
+    render_blocks(&mut engine, 120);
+    assert_eq!(engine.active_voice_count(), 0, "a deleted chord must stop");
+}
+
+#[test]
+fn a_key_held_while_the_arpeggiator_is_added_is_released_with_the_key() {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    project.tracks[0].clips[0].notes.clear();
+    let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+    channels
+        .cmd_tx
+        .push(Command::NoteOn {
+            track_id: track,
+            pitch: 60,
+            velocity: 100,
+        })
+        .unwrap();
+    render_blocks(&mut engine, 2);
+    assert_eq!(engine.active_voice_count(), 1);
+    let mut note_fx = [None; daw_core::MAX_NOTE_FX];
+    note_fx[0] = Some(daw_core::NoteFxConfig::Arpeggiator {
+        enabled: true,
+        rate: daw_core::GridDivision::Sixteenth,
+        mode: daw_core::ArpMode::Up,
+        octaves: 1,
+        gate: 0.5,
+    });
+    channels
+        .cmd_tx
+        .push(Command::SetTrackNoteFx {
+            track_id: track,
+            note_fx,
+        })
+        .unwrap();
+    render_blocks(&mut engine, 2);
+    channels
+        .cmd_tx
+        .push(Command::NoteOff {
+            track_id: track,
+            pitch: 60,
+        })
+        .unwrap();
+    render_blocks(&mut engine, 200);
+    assert_eq!(engine.active_voice_count(), 0, "released key must stop");
+}
+
+#[test]
+fn a_muted_playing_track_and_the_master_mono_blend_settle_on_exact_zero() {
+    let project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+    channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+    render_blocks(&mut engine, 4);
+    channels
+        .cmd_tx
+        .push(Command::SetTrackMute {
+            track_id: track,
+            muted: true,
+        })
+        .unwrap();
+    render_blocks(&mut engine, 200);
+    let slot = engine
+        .mixer
+        .channels
+        .iter()
+        .find(|s| s.in_use && s.track_id == track)
+        .unwrap();
+    assert!(
+        slot.synth.active_voice_count() > 0,
+        "the track still renders"
+    );
+    assert_eq!(slot.current_gate, 0.0, "no subnormal gate");
+    for mono in [true, false] {
+        channels.cmd_tx.push(Command::SetMasterMono(mono)).unwrap();
+        render_blocks(&mut engine, 200);
+    }
+    assert_eq!(engine.master_mono_current, 0.0, "mono blend fully off");
+}

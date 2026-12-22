@@ -248,6 +248,8 @@ impl AudioEngine {
             } else {
                 0.0
             };
+            snap_smoother(&mut self.current_master_gain, target_master);
+            snap_smoother(&mut self.master_mono_current, mono_target);
             for i in 0..chunk_frames {
                 self.current_master_gain +=
                     (target_master - self.current_master_gain) * self.gain_smooth_coeff;

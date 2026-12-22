@@ -309,9 +309,15 @@ impl NoteSink for TrackMixer {
                 continue;
             }
             let tid = self.channels[index].track_id;
-            self.channels[index]
-                .synth
-                .release_sequencer_voices_except(|nid, pitch| keep(tid, nid, pitch));
+            // A Note FX track's voices carry the transformed pitch (chord
+            // tones, scale snaps, arp steps), which the new sequence cannot
+            // match by note id and pitch. The chain still holds each note by
+            // its source identity, so it alone decides which voices stop.
+            if !self.channels[index].note_fx.has_enabled() {
+                self.channels[index]
+                    .synth
+                    .release_sequencer_voices_except(|nid, pitch| keep(tid, nid, pitch));
+            }
             if self.channels[index].note_fx.has_enabled() {
                 let mut out = FxOut::new();
                 self.channels[index]
@@ -341,7 +347,17 @@ impl NoteSink for TrackMixer {
                 }
             }
         }
-        self.clap_rack.release_sequencer_notes_except(&mut keep);
+        let channels = &self.channels;
+        let fx_track = |track_id: u64| {
+            channels
+                .iter()
+                .any(|c| c.in_use && c.track_id == track_id && c.note_fx.has_enabled())
+        };
+        // Note FX tracks were released through their chain above.
+        self.clap_rack
+            .release_sequencer_notes_except(&mut |tid, nid, pitch| {
+                fx_track(tid) || keep(tid, nid, pitch)
+            });
         self.release_edited_hardware_notes(keep);
     }
 

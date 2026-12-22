@@ -378,9 +378,18 @@ impl MultiMidiInputHost {
     fn disconnect_slot(&mut self, slot: usize) {
         if let Some(connection) = self.connections.get_mut(slot).and_then(Option::take) {
             let (_midi_in, state) = connection.close();
-            self.producers[slot] = state
+            let mut producer = state
                 .tx
                 .or_else(|| state.handoff.lock().ok().and_then(|mut guard| guard.take()));
+            // The engine still holds this port's keys and sustain pedal; the
+            // device can no longer send their note-offs, so release them as a
+            // System Reset would before the slot is reused.
+            if let (Some(tx), Ok(port_index)) = (producer.as_mut(), u8::try_from(slot)) {
+                for event in port_events(port_index, &[0xFF]) {
+                    let _ = tx.push(event);
+                }
+            }
+            self.producers[slot] = producer;
             self.record_producers[slot] = state.record_tx.or_else(|| {
                 state
                     .record_handoff
