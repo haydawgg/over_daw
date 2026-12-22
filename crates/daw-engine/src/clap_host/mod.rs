@@ -314,6 +314,12 @@ impl fmt::Debug for LoadedClapPlugin {
     }
 }
 
+/// Hand edits remembered per isolated node for re-sending.
+const ISO_MANUAL_MEMORY: usize = 16;
+/// Blocks an isolated hand edit may stay unacknowledged before it is sent
+/// again. Edits normally land within the ring's two-quantum delay.
+const ISO_EDIT_RESEND_BLOCKS: u32 = 16;
+
 /// Real-time audio-thread DSP node wrapping a started CLAP audio processor and pre-allocated
 /// audio/event buffers (`assert_no_alloc`-clean during processing).
 pub struct ClapAudioNode {
@@ -373,6 +379,14 @@ pub struct ClapAudioNode {
     /// allocation-free like `input_events`).
     iso_events: crate::plugin_isolation::Events,
     dropped_mirror_events: u64,
+    /// The newest hand edit per parameter sent to the isolated child, kept
+    /// until the child acknowledges it: an edit lost on the way (full event
+    /// queue, missed quantum, reset) is sent again instead of blocking every
+    /// state save until the next knob move.
+    iso_manual: [(u32, f64); ISO_MANUAL_MEMORY],
+    iso_manual_len: usize,
+    /// Blocks processed since the oldest unacknowledged hand edit.
+    iso_edit_stall: u32,
     /// Scratch the isolation client writes into before the result is
     /// copied into the output ports (sized `max_frames` at activation).
     iso_scratch_l: Vec<f32>,

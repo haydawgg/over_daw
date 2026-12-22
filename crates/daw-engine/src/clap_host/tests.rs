@@ -2908,3 +2908,53 @@ fn isolated_manual_edit_rejected_by_all_releases_never_blocks_save() {
 fn isolated_manual_edit_rejected_by_previous_slice_never_blocks_save() {
     check_saturated_edit(true, true);
 }
+
+/// A hand edit lost after it was accepted (reset, missed quantum, bypass)
+/// is sent again, so saving does not stay blocked until the next knob move.
+#[test]
+fn isolated_manual_edit_lost_on_the_way_is_resent_and_unblocks_save() {
+    let path = Path::new(BUILTIN_BUNDLE_PATH);
+    let (mut loaded, mut node) = LoadedClapPlugin::load_from_path(
+        path,
+        "org.overdaw.fm-keys",
+        "",
+        ClapPluginRole::Instrument,
+        48_000,
+        256,
+        None,
+    )
+    .unwrap();
+    node.isolate(path, 48_000, None).unwrap();
+    let param = loaded.list_params()[0].clone();
+    let target = if param.value == param.min_value {
+        param.max_value
+    } else {
+        param.min_value
+    };
+    node.queue_param_value(param.id, target);
+    // What a reset or a rejected quantum does to the queued edit.
+    node.iso_events.clear();
+    let mut processed = 0;
+    for _ in 0..(ISO_EDIT_RESEND_BLOCKS as usize + 8) {
+        assert_no_alloc(|| {
+            node.process_block(
+                &[0.; 256],
+                &[0.; 256],
+                &mut [0.; 256],
+                &mut [0.; 256],
+                256,
+                None,
+            );
+        });
+        processed += 1;
+        wait_for_iso_quanta(&node, processed);
+    }
+    let snapshot = loaded.save_state_clearing_dirty();
+    let actual = loaded.list_params()[0].value;
+    loaded.deactivate_node(node);
+    assert!(snapshot.is_ok(), "save must not stay blocked: {snapshot:?}");
+    assert!(
+        (actual - target).abs() < 1e-5,
+        "the lost value reached the plug-in"
+    );
+}

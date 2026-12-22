@@ -73,6 +73,10 @@ const BLOCK_FLAG_PARAM_OUTPUT: u8 = 0x01;
 const BLOCK_FLAG_PROCESS_FAILED: u8 = 0x02;
 /// The child's editor window is opening or open.
 const BLOCK_FLAG_EDITOR_OPEN: u8 = 0x04;
+/// The plug-in asked for a restart (CLAP `request_restart`, e.g. after a
+/// latency change). A running instance can't be reactivated across the
+/// pipe, so the DAW captures its state and remounts the slot.
+const BLOCK_FLAG_RESTART: u8 = 0x08;
 /// INIT_OK capability bit: the child can show the plug-in's own editor.
 const INIT_FLAG_HAS_EDITOR: u8 = 0x01;
 /// Generous bounds for the INIT_OK descriptor (a malformed reply must not
@@ -441,6 +445,8 @@ enum ControlRequest {
     LoadState(Vec<u8>, mpsc::Sender<bool>),
     /// `Some(title)` opens the editor, `None` closes it.
     Editor(Option<String>, mpsc::Sender<bool>),
+    /// Asks the child to stop processing, deactivate and exit (teardown).
+    Shutdown,
 }
 
 struct PendingSave {
@@ -467,9 +473,16 @@ pub(crate) struct ChildState {
     has_editor: bool,
     /// Mirrors the child's editor window, from each BLOCK_OUT.
     editor_open: Arc<AtomicBool>,
+    /// The child reported a restart request (see [`BLOCK_FLAG_RESTART`]).
+    reload: Arc<AtomicBool>,
 }
 
 impl ChildState {
+    /// Whether the plug-in asked for a restart since the last call.
+    pub(crate) fn take_reload(&self) -> bool {
+        self.reload.swap(false, Ordering::AcqRel)
+    }
+
     /// Whether the child can show the plug-in's own editor window.
     pub(crate) fn has_editor(&self) -> bool {
         self.has_editor && self.sync.is_none()
@@ -763,9 +776,35 @@ impl IsolatedBackend {
     }
 }
 
+/// How long teardown waits for a child to deactivate and exit on its own
+/// before killing it.
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
+
+impl IsolatedBackend {
+    /// Lets a healthy child stop processing, deactivate and destroy its
+    /// plug-in (which may write settings or licence files on exit), then
+    /// kills it if it has not exited within [`SHUTDOWN_GRACE`].
+    fn shut_down(&self) {
+        if !self.state.crashed() && self.state.request(ControlRequest::Shutdown) {
+            let deadline = std::time::Instant::now() + SHUTDOWN_GRACE;
+            while std::time::Instant::now() < deadline {
+                let exited = self.child.lock().ok().is_some_and(|mut slot| {
+                    slot.as_mut()
+                        .is_none_or(|child| child.try_wait().ok().flatten().is_some())
+                });
+                if exited {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        self.kill_child();
+    }
+}
+
 impl Drop for IsolatedBackend {
     fn drop(&mut self) {
-        self.kill_child();
+        self.shut_down();
     }
 }
 
@@ -783,6 +822,7 @@ struct PipeHostProcessor<W: Write + Send + 'static, R: Read + Send + 'static> {
     param_output: Arc<AtomicBool>,
     editor_open: Arc<AtomicBool>,
     plugin_latency: Arc<AtomicU32>,
+    reload: Arc<AtomicBool>,
 }
 
 impl<W: Write + Send + 'static, R: Read + Send + 'static> PipeHostProcessor<W, R> {
@@ -844,6 +884,12 @@ impl<W: Write + Send + 'static, R: Read + Send + 'static> PipeHostProcessor<W, R
                         self.editor_open.store(title.is_some(), Ordering::Release);
                     }
                     let _ = reply.send(ok);
+                }
+                ControlRequest::Shutdown => {
+                    let _ = self
+                        .writer
+                        .write_all(&[MSG_SHUTDOWN])
+                        .and_then(|()| self.writer.flush());
                 }
             }
         }
@@ -975,6 +1021,9 @@ impl<W: Write + Send + 'static, R: Read + Send + 'static> HostProcessor
                 }
                 self.editor_open
                     .store(flags & BLOCK_FLAG_EDITOR_OPEN != 0, Ordering::Release);
+                if flags & BLOCK_FLAG_RESTART != 0 {
+                    self.reload.store(true, Ordering::Release);
+                }
             }
             Err(_) => {
                 self.crashed.store(true, Ordering::Release);
@@ -1294,7 +1343,9 @@ fn spawn_child_from(
     let applied_edit = Arc::new(AtomicU32::new(0));
     let editor_open = Arc::new(AtomicBool::new(false));
     let plugin_latency = Arc::new(AtomicU32::new(reply.latency));
+    let reload = Arc::new(AtomicBool::new(false));
     let processor = PipeHostProcessor {
+        reload: Arc::clone(&reload),
         editor_open: Arc::clone(&editor_open),
         plugin_latency: Arc::clone(&plugin_latency),
         transport: None,
@@ -1345,6 +1396,7 @@ fn spawn_child_from(
                 applied_edit,
                 has_editor: reply.flags & INIT_FLAG_HAS_EDITOR != 0,
                 editor_open,
+                reload,
             },
             transport,
             child: child_slot,
@@ -1779,6 +1831,9 @@ fn run_protocol(main: MainLink) -> i32 {
                 if main.editor.load(Ordering::Acquire) {
                     flags |= BLOCK_FLAG_EDITOR_OPEN;
                 }
+                if main.restart.swap(false, Ordering::AcqRel) {
+                    flags |= BLOCK_FLAG_RESTART;
+                }
                 let latency = hosted.latency();
                 let send = (|| -> std::io::Result<()> {
                     output.write_all(&[MSG_BLOCK_OUT])?;
@@ -1853,7 +1908,14 @@ fn run_protocol(main: MainLink) -> i32 {
                     return 0;
                 }
             }
-            MSG_SHUTDOWN => return 0,
+            MSG_SHUTDOWN => {
+                // Stop processing here, on the audio thread, before the
+                // main thread deactivates and destroys the plug-in.
+                if let Some(Hosted::Clap(node)) = hosted.as_mut() {
+                    node.stop_processing();
+                }
+                return 0;
+            }
             _ => return 1,
         }
     }
@@ -2345,6 +2407,7 @@ mod tests {
         let param_output = Arc::new(AtomicBool::new(false));
         let plugin_latency = Arc::new(AtomicU32::new(7));
         let mut processor = PipeHostProcessor {
+            reload: Arc::new(AtomicBool::new(false)),
             transport: None,
             writer: std::io::BufWriter::new(req_w),
             reader: std::io::BufReader::new(resp_r),
@@ -2389,12 +2452,54 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_request_from_the_child_asks_the_daw_to_reload_the_slot() {
+        let (_req_r, req_w) = std::io::pipe().unwrap();
+        let (resp_r, mut resp_w) = std::io::pipe().unwrap();
+        let (_control_tx, control_rx) = mpsc::channel();
+        let reload = Arc::new(AtomicBool::new(false));
+        let mut processor = PipeHostProcessor {
+            reload: Arc::clone(&reload),
+            transport: None,
+            writer: std::io::BufWriter::new(req_w),
+            reader: std::io::BufReader::new(resp_r),
+            control_rx,
+            applied_edit: Arc::new(AtomicU32::new(0)),
+            crashed: Arc::new(AtomicBool::new(false)),
+            process_failed: Arc::new(AtomicBool::new(false)),
+            param_output: Arc::new(AtomicBool::new(false)),
+            editor_open: Arc::new(AtomicBool::new(false)),
+            plugin_latency: Arc::new(AtomicU32::new(0)),
+        };
+        for flags in [0, BLOCK_FLAG_RESTART] {
+            resp_w.write_all(&[MSG_BLOCK_OUT]).unwrap();
+            write_u64(&mut resp_w, 0).unwrap();
+            resp_w.write_all(&f32s_to_bytes(&[0.0; 4])).unwrap();
+            resp_w.write_all(&f32s_to_bytes(&[0.0; 4])).unwrap();
+            resp_w.write_all(&[flags]).unwrap();
+            write_u32(&mut resp_w, 0).unwrap();
+            resp_w.flush().unwrap();
+            let (mut out_l, mut out_r) = ([0.0_f32; 4], [0.0_f32; 4]);
+            processor.process_sc(
+                &[0.0; 4],
+                &[0.0; 4],
+                &[0.0; 4],
+                &[0.0; 4],
+                &mut out_l,
+                &mut out_r,
+                &[],
+            );
+            assert_eq!(reload.load(Ordering::Acquire), flags != 0);
+        }
+    }
+
+    #[test]
     fn editor_requests_round_trip_and_block_flags_track_the_window() {
         let (req_r, req_w) = std::io::pipe().unwrap();
         let (resp_r, mut resp_w) = std::io::pipe().unwrap();
         let (control_tx, control_rx) = mpsc::channel();
         let editor_open = Arc::new(AtomicBool::new(false));
         let mut processor = PipeHostProcessor {
+            reload: Arc::new(AtomicBool::new(false)),
             transport: None,
             writer: std::io::BufWriter::new(req_w),
             reader: std::io::BufReader::new(resp_r),
