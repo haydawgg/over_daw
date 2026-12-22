@@ -228,7 +228,7 @@ fn motif(source: &Window, target: &Window, meter: &SignatureMap) -> Option<Value
 /// This is not signal analysis: automation is a possible path, a live direct
 /// hardware output is not in the bounce, and a pre-fader send survives a zero
 /// source fader. Traverse each bus at most once (including malformed cycles).
-fn master_path(p: &Project, source: &Track) -> bool {
+pub(crate) fn master_path(p: &Project, source: &Track) -> bool {
     if p.master_volume <= 0. && !p.master_volume_automation.is_active() {
         return false;
     }

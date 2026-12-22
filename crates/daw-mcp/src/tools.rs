@@ -38,6 +38,7 @@ use crate::plugins::{
 };
 
 mod arrangement;
+pub(crate) use arrangement::master_path;
 mod beat_report;
 pub(crate) use beat_report::review::score_cues;
 pub(crate) use beat_report::{WARNING_CODES, for_bounce as beat_report_for_bounce};
@@ -269,6 +270,8 @@ pub fn call_tool(
         .as_object()
         .ok_or_else(|| "tool arguments must be a JSON object".to_owned())?;
     crate::validate::validate_tool_args(name, args_obj)?;
+    let canonical = crate::validate::canonical_tool_args(name, args_obj);
+    let args_obj = canonical.as_ref().unwrap_or(args_obj);
     match name {
         "get_overdaw_context" if args_obj.is_empty() => Ok(orientation::read(host)),
         "get_overdaw_context" => Err("get_overdaw_context takes no arguments".into()),
@@ -366,6 +369,8 @@ pub fn call_tool_with_discovery(
     match name {
         "create_track" | "mount_plugin" | "load_drum_rack_pad" | "set_sidechain" => {
             crate::validate::validate_tool_args(name, args_obj)?;
+            let canonical = crate::validate::canonical_tool_args(name, args_obj);
+            let args_obj = canonical.as_ref().unwrap_or(args_obj);
             let discovered = host.discovered_plugins().to_vec();
             let mut decoded_samples = HashMap::new();
             if matches!(name, "load_drum_rack_pad" | "place_audio_sample") {
@@ -511,7 +516,7 @@ fn handle_batch(
             .get("tool")
             .and_then(Value::as_str)
             .ok_or_else(|| batch_error(idx, "", "", "Missing tool name"))?;
-        let tool_args = match obj.get("args") {
+        let mut tool_args = match obj.get("args") {
             Some(Value::Object(args)) => args.clone(),
             None => Map::new(),
             _ => return Err(batch_error(idx, tool, "", "Expected an arguments object")),
@@ -542,6 +547,7 @@ fn handle_batch(
         }
         crate::validate::validate_batch_action_args(tool, &tool_args)
             .map_err(|e| batch_error(idx, tool, "", &e))?;
+        crate::validate::canonicalize_tool_args(tool, &mut tool_args);
         combined_sync.merge(sync_for_action(tool));
         parsed_actions.push((tool.to_owned(), tool_args));
     }

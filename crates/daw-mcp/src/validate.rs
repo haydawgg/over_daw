@@ -13,7 +13,10 @@
 //! An object schema that lists `properties` is closed unless it sets
 //! `additionalProperties: true`; free-form maps (plug-in `params`,
 //! `synth_patch`) declare no properties and stay open. String enums match
-//! case-insensitively after trimming, as the tools themselves do.
+//! case-insensitively after trimming, and [`canonical_tool_args`] then
+//! rewrites them to the spelling the schema lists: several tools compare
+//! those strings exactly, so `"Read"` or `"Stop"` used to pass validation
+//! and then do something else (or nothing) without saying why.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -54,6 +57,79 @@ pub fn validate_tool_args(name: &str, args: &Map<String, Value>) -> Result<(), S
 /// be `{"from_action": "1/track_id"}` references resolved while it runs.
 pub fn validate_batch_action_args(name: &str, args: &Map<String, Value>) -> Result<(), String> {
     validate(name, args, true)
+}
+
+/// The arguments with every string enum value spelled as the schema lists
+/// it, or `None` when they already are. Call after validation passed.
+#[must_use]
+pub fn canonical_tool_args(name: &str, args: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let schema = schemas().get(name)?;
+    let mut value = Value::Object(args.clone());
+    if !canonicalize(schema, &mut value) {
+        return None;
+    }
+    match value {
+        Value::Object(map) => Some(map),
+        _ => None,
+    }
+}
+
+/// [`canonical_tool_args`] in place, for a `batch` action. Returns whether
+/// anything changed.
+pub fn canonicalize_tool_args(name: &str, args: &mut Map<String, Value>) -> bool {
+    match canonical_tool_args(name, args) {
+        Some(canonical) => {
+            *args = canonical;
+            true
+        }
+        None => false,
+    }
+}
+
+fn canonicalize(schema: &Value, value: &mut Value) -> bool {
+    if !schema.is_object() {
+        return false;
+    }
+    let mut changed = false;
+    if let (Some(Value::Array(allowed)), Some(text)) = (schema.get("enum"), value.as_str())
+        && !allowed.iter().any(|a| a.as_str() == Some(text))
+        && let Some(canonical) = allowed
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|a| a.eq_ignore_ascii_case(text.trim()))
+    {
+        *value = Value::String(canonical.to_owned());
+        changed = true;
+    }
+    match value {
+        Value::Object(obj) => {
+            if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+                for (key, item) in obj.iter_mut() {
+                    if let Some(item_schema) = properties.get(key) {
+                        changed |= canonicalize(item_schema, item);
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            if let Some(item_schema) = schema.get("items") {
+                for item in items.iter_mut() {
+                    changed |= canonicalize(item_schema, item);
+                }
+            }
+        }
+        _ => {}
+    }
+    for keyword in ["oneOf", "anyOf"] {
+        if let Some(Value::Array(branches)) = schema.get(keyword)
+            && let Some(branch) = branches
+                .iter()
+                .find(|branch| check(branch, value, "", true).is_ok())
+        {
+            changed |= canonicalize(branch, value);
+        }
+    }
+    changed
 }
 
 fn validate(name: &str, args: &Map<String, Value>, allow_refs: bool) -> Result<(), String> {
