@@ -12,6 +12,23 @@ impl DawApp {
         self.combine_with(ctx, args, offline)
     }
 
+    /// Start a combination from the desktop picker. Hash the reviewed source
+    /// audio on a worker first, so the window keeps drawing, and stage the
+    /// parts once that one check passes.
+    pub(in crate::coproducer) fn request_combination(&mut self, ctx: &egui::Context, args: Value) {
+        if self.coproducer.media_check.is_some() {
+            return;
+        }
+        if let Some((id, media)) = self.media_for_rpc(Some("combine_directions"), &args) {
+            self.start_media_check(ctx, id, media, super::media::Request::Combine(args));
+            return;
+        }
+        if let Err(e) = self.combine_directions(ctx, &args) {
+            self.coproducer.record_activity(&e);
+            self.set_status(e, true, self.last_ui_time);
+        }
+    }
+
     pub(super) fn combine_with(
         &mut self,
         ctx: &egui::Context,
@@ -209,7 +226,9 @@ mod tests {
         call_tool_with_discovery(&mut DawAppMcpAdapter { app, ui_time: 1. }, name, &args)
     }
     fn ready(app: &mut DawApp, ctx: &egui::Context, id: &Value) -> Value {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        // Only a guard against a hung render, not a speed test: on a loaded
+        // Windows CI runner a full comparison can take well over 30 seconds.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
         loop {
             let status = app
                 .audition(ctx, &json!({"action":"status","preview_id":id}))
@@ -295,6 +314,83 @@ mod tests {
     }
 
     #[test]
+    fn the_desktop_combine_checks_source_audio_off_the_ui_thread_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("loop.wav");
+        let mut w = hound::WavWriter::create(
+            &wav,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 48000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for i in 0..48000 {
+            let v = (8000. * (i as f32 * 0.03).sin()) as i16;
+            w.write_sample(v).unwrap();
+            w.write_sample(v).unwrap();
+        }
+        w.finalize().unwrap();
+        let mut app = DawApp::new();
+        app.coproducer.read_only = false;
+        let audio = app.project.tracks[0].id;
+        app.project
+            .add_audio_clip(audio, "Loop", wav.display().to_string(), 0, 3840)
+            .unwrap();
+        let track = app.project.add_track("Piano").unwrap();
+        let clip = app.project.add_clip(track, "Stack", 0, 3840).unwrap();
+        let ctx = egui::Context::default();
+        let mut ids = Vec::new();
+        for (lead, bass) in [(72, 43), (76, 48)] {
+            let r = call(
+                &mut app,
+                "batch",
+                json!({"dry_run":true,"keep_previous":true,
+                "actions":[{"tool":"write_midi_notes","args":{"track":track,"clip_id":clip,"notes":[
+                    {"pitch":lead,"start":0,"role":"melody"},{"pitch":bass,"start":0,"role":"bass"}]}}]}),
+            )
+            .unwrap();
+            ids.push(r["preview_id"].clone());
+        }
+        app.audition_with(
+            &ctx,
+            &json!({"action":"prepare","compare_all":true,"bars":1,"preview_id":ids[0]}),
+            render,
+        )
+        .unwrap();
+        ready(&mut app, &ctx, &ids[0]);
+        app.poll_audition();
+        assert!(
+            app.coproducer
+                .reviewed_media
+                .contains_key(ids[0].as_str().unwrap()),
+            "the comparison must hold a receipt for the audio file"
+        );
+        let staged = |app: &DawApp| app.coproducer.audition.as_ref().unwrap().ids.clone();
+        let compared = staged(&app);
+        app.request_combination(
+            &ctx,
+            json!({"parts":[
+                {"track":track,"preview_id":ids[0],"voice":"melody"},
+                {"track":track,"preview_id":ids[1],"voice":"bass"}
+            ]}),
+        );
+        // Nothing was hashed or staged on this thread yet.
+        assert!(app.coproducer.media_check.is_some());
+        assert_eq!(staged(&app), compared);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        while app.poll_media_check(&ctx, 1.) && app.coproducer.media_check.is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.coproducer.media_check.is_none());
+        assert!(app.coproducer.checked_media.is_none());
+        assert_ne!(staged(&app), compared, "the combination was staged");
+    }
+
+    #[test]
     fn solo_correct_and_retire_a_dependent_combination() {
         let mut app = DawApp::new();
         app.coproducer.read_only = false;
@@ -330,7 +426,7 @@ mod tests {
             .unwrap();
         ready(&mut app, &ctx, &d["preview_id"]);
         let parts = |app: &mut DawApp, id: &Value| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
             loop {
                 let status = ready(app, &ctx, id);
                 let part = &status["parts"];

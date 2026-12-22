@@ -74,6 +74,48 @@ pub fn decode_audio_file_limited(
     decode_media_source(mss, ext, max_frames)
 }
 
+/// The sample rate a file declares, read from its header without decoding.
+pub fn audio_file_sample_rate(path: &Path) -> Result<u32, AudioDecodeError> {
+    let file = std::fs::File::open(path)?;
+    let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+        hint.with_extension(ext);
+    }
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|err| AudioDecodeError::Probe(err.to_string()))?;
+    probed
+        .format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or(AudioDecodeError::NoAudioTrack)?
+        .codec_params
+        .sample_rate
+        .ok_or(AudioDecodeError::UnsupportedSampleRate)
+}
+
+/// Decode only `frames` frames starting at `start_frame`, however long the
+/// file is. Frames before the window are decoded and dropped, never kept, and
+/// reading stops once the window is full. The result is shorter than
+/// `frames` (possibly empty) when the file ends first.
+pub fn decode_audio_file_window(
+    path: &Path,
+    start_frame: u64,
+    frames: usize,
+) -> Result<Arc<DecodedAudio>, AudioDecodeError> {
+    let file = std::fs::File::open(path)?;
+    let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
+    let ext = path.extension().and_then(|s| s.to_str());
+    decode_media_source_in(mss, ext, frames, Some(start_frame))
+}
+
 /// Decodes raw audio bytes in memory (WAV, FLAC, MP3, OGG Vorbis) into an immutable stereo buffer.
 pub fn decode_audio_bytes(
     bytes: Vec<u8>,
@@ -459,6 +501,17 @@ fn decode_media_source(
     extension_hint: Option<&str>,
     max_frames: usize,
 ) -> Result<Arc<DecodedAudio>, AudioDecodeError> {
+    decode_media_source_in(mss, extension_hint, max_frames, None)
+}
+
+/// With `window_start`, keep at most `max_frames` frames from that source
+/// frame on, and do not hold the file's length against the limit.
+fn decode_media_source_in(
+    mss: MediaSourceStream,
+    extension_hint: Option<&str>,
+    max_frames: usize,
+    window_start: Option<u64>,
+) -> Result<Arc<DecodedAudio>, AudioDecodeError> {
     let mut hint = Hint::new();
     if let Some(ext) = extension_hint {
         hint.with_extension(ext);
@@ -495,8 +548,13 @@ fn decode_media_source(
         }
         Ok(())
     };
-    check_frames(expected_frames)?;
-    let use_mapped = expected_frames > MAPPED_DECODE_THRESHOLD_FRAMES;
+    // Source frames read so far, kept or not (window decodes only).
+    let mut position = 0_u64;
+    let windowed = window_start.is_some();
+    if !windowed {
+        check_frames(expected_frames)?;
+    }
+    let use_mapped = !windowed && expected_frames > MAPPED_DECODE_THRESHOLD_FRAMES;
     // Unique per decode (never shared with another handle): see
     // `mapped_temp_paths`.
     let mapped_paths = if use_mapped {
@@ -550,7 +608,7 @@ fn decode_media_source(
             Err(SymphoniaError::IoError(err))
                 if err.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
-                if eof_is_truncated(sink.frames(), codec_params.n_frames) {
+                if !windowed && eof_is_truncated(sink.frames(), codec_params.n_frames) {
                     return Err(truncation_error(sink.frames(), codec_params.n_frames));
                 }
                 break;
@@ -579,6 +637,16 @@ fn decode_media_source(
                 if frames == 0 || stream_params.is_none() {
                     return Err(AudioDecodeError::Decode(err.to_string()));
                 }
+                if let Some(start) = window_start {
+                    let keep = window_slice(start, position, frames, max_frames - sink.frames());
+                    let silence = vec![0.0; keep.len()];
+                    sink.push_batch(&silence, &silence)?;
+                    position = position.saturating_add(frames);
+                    if sink.frames() >= max_frames {
+                        break;
+                    }
+                    continue;
+                }
                 check_frames((sink.frames() as u64).saturating_add(frames))?;
                 sink.push_gap(frames, &mut concealed, codec_params.n_frames)?;
                 continue;
@@ -586,7 +654,7 @@ fn decode_media_source(
             Err(SymphoniaError::IoError(err))
                 if err.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
-                if eof_is_truncated(sink.frames(), codec_params.n_frames) {
+                if !windowed && eof_is_truncated(sink.frames(), codec_params.n_frames) {
                     return Err(truncation_error(sink.frames(), codec_params.n_frames));
                 }
                 break;
@@ -617,7 +685,9 @@ fn decode_media_source(
             continue;
         }
 
-        check_frames(sink.frames().saturating_add(n_frames) as u64)?;
+        if !windowed {
+            check_frames(sink.frames().saturating_add(n_frames) as u64)?;
+        }
         if !is_mapped && n_frames > MEMORY_DECODE_MAX_FRAMES.saturating_sub(sink.frames()) {
             return Err(AudioDecodeError::Decode(
                 "Clip exceeds the 512 MiB decoded audio limit".into(),
@@ -673,13 +743,22 @@ fn decode_media_source(
                 }
             }
         }
+        if let Some(start) = window_start {
+            let keep = window_slice(start, position, n_frames as u64, max_frames - sink.frames());
+            sink.push_batch(&batch_l[keep.clone()], &batch_r[keep])?;
+            position = position.saturating_add(n_frames as u64);
+            if sink.frames() >= max_frames {
+                break;
+            }
+            continue;
+        }
         sink.push_batch(&batch_l, &batch_r)?;
     }
 
     if sample_rate == 0 {
         return Err(AudioDecodeError::UnsupportedSampleRate);
     }
-    if sink.frames() == 0 {
+    if sink.frames() == 0 && !windowed {
         return Err(AudioDecodeError::EmptyAudio);
     }
 
@@ -721,6 +800,15 @@ fn decode_media_source(
             )))
         }
     }
+}
+
+/// Which frames of a decoded block at `position` (with `len` frames) fall in
+/// a window starting at `start`, keeping at most `room` more frames.
+fn window_slice(start: u64, position: u64, len: u64, room: usize) -> std::ops::Range<usize> {
+    let skip = start.saturating_sub(position).min(len);
+    let take = (len - skip).min(room as u64);
+    let skip = skip as usize;
+    skip..skip + take as usize
 }
 
 #[inline]
@@ -1594,6 +1682,44 @@ impl AudioBufferCache {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_window_decode_returns_exactly_the_frames_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ramp.wav");
+        let mut w = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 44100,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for i in 0..20_000_i32 {
+            let v = (i % 30_000) as i16;
+            w.write_sample(v).unwrap();
+            w.write_sample(-v).unwrap();
+        }
+        w.finalize().unwrap();
+        let full = decode_audio_file(&path).unwrap();
+        assert_eq!(audio_file_sample_rate(&path).unwrap(), 44100);
+        for (start, frames) in [
+            (0_u64, 10_usize),
+            (12_345, 4_000),
+            (19_990, 50),
+            (25_000, 10),
+        ] {
+            let part = decode_audio_file_window(&path, start, frames).unwrap();
+            let from = (start as usize).min(full.frame_count());
+            let to = (from + frames).min(full.frame_count());
+            assert_eq!(part.frame_count(), to - from, "{start}+{frames}");
+            assert_eq!(part.left_slice(), &full.left_slice()[from..to]);
+            assert_eq!(part.right_slice(), &full.right_slice()[from..to]);
+            assert_eq!(part.sample_rate, 44100);
+        }
+    }
+
     use core::f32::consts::TAU;
 
     use super::*;

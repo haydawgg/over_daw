@@ -108,3 +108,17 @@ fn a_journal_write_cannot_follow_the_user_to_another_project() {
     assert_eq!(saved["suggestions"][0]["text"], "D minor");
     assert!(!crate::journal::sidecar(&a).exists());
 }
+
+#[test]
+fn an_enum_in_another_case_runs_as_the_listed_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let song = dir.path().join("Song.overdaw.json");
+    let mut h = TestHost::default();
+    h.project.journal_id = Some("0123456789abcdef0123456789abcdef".into());
+    h.project.save_to_file(&song).unwrap();
+    h.project_path = Some(song);
+    let lower = call_tool(&mut h, "session_journal", &json!({"operation":"read"})).unwrap();
+    let upper = call_tool(&mut h, "session_journal", &json!({"operation":" Read "})).unwrap();
+    assert_eq!(upper["revision"], lower["revision"]);
+    assert!(upper["journal_token"].is_string());
+}

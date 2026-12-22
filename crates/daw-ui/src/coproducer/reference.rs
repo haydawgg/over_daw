@@ -40,24 +40,22 @@ impl Drop for Reference {
         self.cancel.store(true, Ordering::Relaxed)
     }
 }
-fn prepare(
-    mut project: Project,
-    origin: Option<PathBuf>,
-    path: PathBuf,
+/// Decode only the reference frames that line up with `range`, with one
+/// spare frame. Returns the frames, where they start in the file and how many
+/// the window needs.
+fn reference_window(
+    project: &Project,
+    path: &Path,
     offset: Option<f64>,
     range: [u64; 2],
     cancel: &AtomicBool,
-) -> Result<Pair, String> {
-    // A full-length export is allowed, but decoding cannot consume unbounded memory.
+) -> Result<(Arc<DecodedAudio>, usize, usize), String> {
+    // A reference of any length works: only the listening window is decoded.
     if cancel.load(Ordering::Relaxed) {
         return Err("Comparison stopped".into());
     }
-    let reference = daw_engine::audio_file::decode_audio_file_limited(&path, 28_800_000)
+    let rate = daw_engine::audio_file::audio_file_sample_rate(path)
         .map_err(|e| format!("Reference: {e}"))?;
-    if cancel.load(Ordering::Relaxed) {
-        return Err("Comparison stopped".into());
-    }
-    let rate = reference.sample_rate;
     if !daw_engine::STANDARD_SAMPLE_RATES.contains(&rate) {
         return Err(format!(
             "Use a reference at one of the native export rates: {:?}",
@@ -73,10 +71,31 @@ fn prepare(
     if count == 0 || count > rate as usize * 30 {
         return Err("Choose a window up to 30 seconds".into());
     }
-    let available = reference.frame_count().saturating_sub(at);
-    if available < count {
+    // One spare frame: the bounce may round one frame longer than `count`.
+    let reference = daw_engine::audio_file::decode_audio_file_window(path, at as u64, count + 1)
+        .map_err(|e| format!("Reference: {e}"))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Comparison stopped".into());
+    }
+    if reference.sample_rate != rate {
+        return Err("Reference: the sample rate changed while decoding".into());
+    }
+    if reference.frame_count() < count {
         return Err("The reference does not cover this window. Choose fewer bars or an earlier reference_start_seconds.".into());
     }
+    Ok((reference, at, count))
+}
+fn prepare(
+    mut project: Project,
+    origin: Option<PathBuf>,
+    path: PathBuf,
+    offset: Option<f64>,
+    range: [u64; 2],
+    cancel: &AtomicBool,
+) -> Result<Pair, String> {
+    let (reference, at, count) = reference_window(&project, &path, offset, range, cancel)?;
+    let rate = reference.sample_rate;
+    let available = reference.frame_count();
     let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let output = temp.path().join("current.wav");
     project.transport.loop_region = daw_core::LoopRegion {
@@ -111,8 +130,8 @@ fn prepare(
     }
     let reference = Arc::new(DecodedAudio::from_channels(
         rate,
-        reference.left_slice()[at..at + frames].to_vec(),
-        reference.right_slice()[at..at + frames].to_vec(),
+        reference.left_slice()[..frames].to_vec(),
+        reference.right_slice()[..frames].to_vec(),
         vec![],
     ));
     match_pair(current, reference, range, at)
@@ -312,6 +331,50 @@ mod tests {
         let r = app.coproducer.reference.as_ref().unwrap();
         assert!(!r.preparing());
         assert!(matches!(r.result.as_ref(),Some(Err(e)) if e=="test result"));
+    }
+    #[test]
+    fn a_reference_longer_than_any_decode_limit_still_compares_its_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("master.wav");
+        let mut w = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 48000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for i in 0..4 * 48000 {
+            let v = (6000. * (i as f32 * 0.05).sin()) as i16;
+            w.write_sample(v).unwrap();
+            w.write_sample(v).unwrap();
+        }
+        w.finalize().unwrap();
+        // Claim a data chunk far longer than the old whole-file limit, as a
+        // long high-rate master would. Only the window may be read.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let data = bytes.windows(4).position(|w| w == b"data").unwrap();
+        bytes[data + 4..data + 8].copy_from_slice(&0xF000_0000_u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&0xF100_0000_u32.to_le_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        let project = Project::demo_4bar();
+        let (window, at, count) = reference_window(
+            &project,
+            &path,
+            Some(1.0),
+            [0, 3840],
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!((at, count), (48000, 96000));
+        assert_eq!(window.frame_count(), count + 1);
+        let full = daw_engine::audio_file::decode_audio_file_limited(&path, 28_800_000);
+        assert!(
+            full.is_err(),
+            "a whole-file decode refuses a reference this long"
+        );
     }
     #[test]
     fn aligned_reference_levels_match_without_amplification_or_edits() {

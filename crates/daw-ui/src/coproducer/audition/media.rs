@@ -209,6 +209,8 @@ impl Media {
 
 pub(crate) enum Request {
     Desktop(String, Vec<String>),
+    /// The desktop "Preview combination" button, with its `parts` arguments.
+    Combine(Value),
     Rpc(LiveRpcEnvelope),
 }
 pub(crate) struct Pending {
@@ -300,7 +302,9 @@ impl DawApp {
             let e = format!("Could not verify source audio: {e}");
             match request {
                 Request::Rpc(env) => reject(env, e),
-                Request::Desktop(..) => self.set_status(e, true, self.last_ui_time),
+                Request::Desktop(..) | Request::Combine(_) => {
+                    self.set_status(e, true, self.last_ui_time);
+                }
             }
             return;
         }
@@ -364,6 +368,15 @@ impl DawApp {
                 Err(e) => reject(env, e),
             },
             Request::Rpc(_) => {}
+            // Every part of a combination shares the comparison's receipt,
+            // so this one check covers them all.
+            Request::Combine(args) => {
+                if let Err(e) = checked.and_then(|()| self.combine_directions(ctx, &args).map(drop))
+                {
+                    self.coproducer.record_activity(&e);
+                    self.set_status(e, true, ui_time);
+                }
+            }
             Request::Desktop(id, overrides) => match checked.and_then(|()| {
                 daw_mcp::tools::accept_reviewed_preview(
                     &mut DawAppMcpAdapter { app: self, ui_time },

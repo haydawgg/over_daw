@@ -336,11 +336,35 @@ fn bounce_with_stem_renderer(
     let overlaps = |start: u64, length: u64| {
         length > 0 && start < end_tick && start.saturating_add(length) > start_tick
     };
-    let eligible = project
+    let in_range = |track: &daw_core::Track| {
+        (!track.is_frozen()
+            && track
+                .clips
+                .iter()
+                .any(|clip| !clip.muted && overlaps(clip.start_tick, clip.length_ticks)))
+            || track
+                .playback_audio_clips()
+                .iter()
+                .any(|clip| !clip.muted && overlaps(clip.start_tick, clip.length_ticks))
+    };
+    // A review cue names stems that compete in the bounce, so it only counts
+    // tracks that reach it: not muted, not silenced by solo, routed to Master.
+    let any_solo = project.tracks.iter().any(|t| t.solo && !t.is_return());
+    let audible = |track: &daw_core::Track| {
+        crate::tools::master_path(project, track)
+            && (!any_solo || daw_core::Track::solo_audible(track, &project.tracks))
+    };
+    let mut eligible: Vec<&daw_core::Track> = project
         .tracks
         .iter()
-        .filter(|t| !t.is_group() && !t.is_return() && !t.is_vca());
-    let eligible_count = eligible.clone().count();
+        .map(|t| &**t)
+        .filter(|t| !t.is_group() && !t.is_return() && !t.is_vca())
+        .collect();
+    // The stem limit keeps the tracks that sound in this range, not the
+    // first ones in project order.
+    eligible.sort_by_key(|t| (!(in_range(t) && audible(t)), !in_range(t)));
+    let eligible_count = eligible.len();
+    let mut inaudible_skipped = Vec::new();
     let musical_review = args
         .get("musical_review")
         .and_then(Value::as_bool)
@@ -356,7 +380,7 @@ fn bounce_with_stem_renderer(
             format: WavFormat::Float32,
             ..config
         };
-        for track in eligible.take(MAX_STEM_ANALYSIS_TRACKS) {
+        for &track in eligible.iter().take(MAX_STEM_ANALYSIS_TRACKS) {
             check_cancelled()?;
             let stem_path = scratch.join(format!("track-{}.wav", track.id));
             let failure = |stage: &str, error: String| {
@@ -400,16 +424,10 @@ fn bounce_with_stem_renderer(
                 }
             };
             let has_content = !track.clips.is_empty() || !track.playback_audio_clips().is_empty();
-            let has_content_in_range = (!track.is_frozen()
-                && track
-                    .clips
-                    .iter()
-                    .any(|clip| !clip.muted && overlaps(clip.start_tick, clip.length_ticks)))
-                || track
-                    .playback_audio_clips()
-                    .iter()
-                    .any(|clip| !clip.muted && overlaps(clip.start_tick, clip.length_ticks));
-            if musical_review {
+            let has_content_in_range = in_range(track);
+            if musical_review && !audible(track) {
+                inaudible_skipped.push(track.id);
+            } else if musical_review {
                 review_stems.push(review::Stem::measure(
                     track.id,
                     &stem_audio,
@@ -553,13 +571,15 @@ fn bounce_with_stem_renderer(
         }
     }
     let review = musical_review.then(|| {
-        review::report(
+        let mut report = review::report(
             project,
             (start_tick, end_tick),
             &review_stems,
             eligible_count,
             !summary.omissions.is_empty(),
-        )
+        );
+        report["audio_coverage"]["inaudible_tracks_skipped"] = json!(inaudible_skipped);
+        report
     });
     // A racing writer can still claim the name after preflight. Never
     // replace it or remove anything at the caller's destination on error.
@@ -1146,6 +1166,58 @@ mod tests {
             );
             assert_eq!(report["tracks"].as_array().unwrap().len(), measured);
             assert_eq!(report["stem_failures"], json!([]));
+        }
+    }
+
+    #[test]
+    fn musical_review_measures_only_audible_tracks_that_play_in_range() {
+        let mut host = TestHost::default();
+        let batch = json!({"actions": [
+            { "tool": "set_tempo_meter_loop", "args": { "bpm": 120.0, "loop_bars": 1, "loop_enabled": true } },
+            { "tool": "create_track", "args": { "name": "Kit A", "plugin": "drums" } },
+            { "tool": "upsert_drum_pattern", "args": { "track": "Kit A", "lanes": { "kick": "x...x...x...x..." } } },
+            { "tool": "create_track", "args": { "name": "Kit B", "plugin": "drums" } },
+            { "tool": "upsert_drum_pattern", "args": { "track": "Kit B", "lanes": { "kick": "x...x...x...x..." } } }
+        ]});
+        call_tool_with_discovery(&mut host, "batch", &batch).unwrap();
+        let mut project = host.project;
+        let sounding: Vec<u64> = project
+            .tracks
+            .iter()
+            .filter(|t| t.name.starts_with("Kit "))
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(sounding.len(), 2);
+        let muted = sounding[0];
+        project.track_mut(muted).unwrap().muted = true;
+        // Sixteen empty tracks ahead of the music used to fill the stem limit.
+        for _ in 0..16 {
+            project.add_track("Empty").unwrap();
+        }
+        project.tracks.rotate_right(16);
+        let dir = tempfile::tempdir().unwrap();
+        let args = json!({
+            "output_path": dir.path().join("mix.wav"), "range": "loop",
+            "tail_secs": 0, "musical_review": true,
+        });
+        let report = bounce_and_analyze_project(&project, None, args.as_object().unwrap()).unwrap();
+        let measured: Vec<u64> = report["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["track_id"].as_u64().unwrap())
+            .collect();
+        for id in &sounding {
+            assert!(measured.contains(id), "track {id} plays in range");
+        }
+        let coverage = &report["musical_review"]["audio_coverage"];
+        assert_eq!(coverage["inaudible_tracks_skipped"], json!([muted]));
+        assert_eq!(
+            coverage["measured_stems"].as_u64().unwrap() as usize,
+            measured.len() - 1
+        );
+        for cue in report["musical_review"]["cues"].as_array().unwrap() {
+            assert!(!cue.to_string().contains(&format!("\"track_ids\":[{muted}")));
         }
     }
 

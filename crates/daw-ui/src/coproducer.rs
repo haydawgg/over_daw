@@ -264,7 +264,7 @@ impl DawApp {
             return;
         }
 
-        let Some(env) = self
+        let Some(mut env) = self
             .coproducer
             .rpc_rx
             .as_ref()
@@ -278,9 +278,11 @@ impl DawApp {
         {
             self.coproducer.recent_request = Some((label, ui_time));
         }
-        let tool = (env.request.method == "tools/call")
+        let tool_name = (env.request.method == "tools/call")
             .then(|| env.request.params["name"].as_str())
-            .flatten();
+            .flatten()
+            .map(str::to_owned);
+        let tool = tool_name.as_deref();
         // Requests routed to background workers below never reach
         // `call_tool`, so check their arguments against the schema here too.
         if let Some(name) = tool
@@ -289,6 +291,14 @@ impl DawApp {
         {
             reject(env, err);
             return;
+        }
+        // Tools handled here compare enum strings exactly: spell them as the
+        // schema does, so `"Stop"` stops instead of failing as unknown.
+        if let Some(name) = tool
+            && let Some(args) = env.request.params["arguments"].as_object()
+            && let Some(canonical) = daw_mcp::validate::canonical_tool_args(name, args)
+        {
+            env.request.params["arguments"] = Value::Object(canonical);
         }
         if tool == Some("search_samples") {
             self.start_sample_search(env, ctx);

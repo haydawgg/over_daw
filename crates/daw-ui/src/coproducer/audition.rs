@@ -1142,10 +1142,7 @@ impl DawApp {
             && let Some(parts) =
                 combine::picker(ui, &self.project, &directions, audio, range, enabled)
         {
-            if let Err(e) = self.combine_directions(ui.ctx(), &json!({"parts":parts})) {
-                self.coproducer.record_activity(&e);
-                self.set_status(e, true, self.last_ui_time);
-            }
+            self.request_combination(ui.ctx(), json!({"parts":parts}));
             return;
         }
         let Some((name, target)) = action else { return };

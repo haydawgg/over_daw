@@ -23,6 +23,10 @@ const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HTTP_WORKERS: usize = 16;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time one whole request (headers and body) may take to arrive.
+const HTTP_REQUEST_DEADLINE: Duration = Duration::from_secs(30);
+/// A chunk-size or trailer line of a chunked body.
+const MAX_CHUNK_LINE_BYTES: usize = 1024;
 const DISPATCH_TIMEOUT: Duration = Duration::from_secs(75);
 const DISCOVERY_GUARD_INTERVAL: Duration = Duration::from_millis(500);
 // Windows may wait for loopback SYN retries before surfacing a refusal.
@@ -395,11 +399,9 @@ fn handle_http_connection(
         ),
         "DELETE" => write_http_response(&mut stream, 200, "OK", "application/json", br#"{}"#),
         "POST" => {
-            let rpc: JsonRpcRequest = match serde_json::from_slice(&req.body) {
+            let rpc: JsonRpcRequest = match crate::protocol::parse_request(&req.body) {
                 Ok(rpc) => rpc,
-                Err(err) => {
-                    let resp =
-                        JsonRpcResponse::err(Value::Null, -32700, format!("parse error: {err}"));
+                Err(resp) => {
                     let bytes = serde_json::to_vec(&resp).unwrap_or_default();
                     return write_http_response(&mut stream, 200, "OK", "application/json", &bytes);
                 }
@@ -527,9 +529,88 @@ fn is_loopback_host(host: Option<&str>) -> bool {
     hostname.eq_ignore_ascii_case("localhost") || hostname == "127.0.0.1" || hostname == "::1"
 }
 
+/// Reads one HTTP request with a byte limit on every line and one deadline
+/// for the whole request. A plain `read_line` buffers without limit until a
+/// newline, and the per-read socket timeout never fires while bytes keep
+/// trickling in, so a local client could grow memory or hold a worker.
+struct DeadlineReader<'a> {
+    reader: &'a mut BufReader<TcpStream>,
+    deadline: std::time::Instant,
+}
+
+impl<'a> DeadlineReader<'a> {
+    fn new(reader: &'a mut BufReader<TcpStream>) -> Self {
+        Self {
+            reader,
+            deadline: std::time::Instant::now() + HTTP_REQUEST_DEADLINE,
+        }
+    }
+
+    fn fill(&mut self) -> io::Result<&[u8]> {
+        let remaining = self
+            .deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "HTTP request too slow"))?;
+        self.reader
+            .get_ref()
+            .set_read_timeout(Some(remaining.min(HTTP_IO_TIMEOUT)))?;
+        self.reader.fill_buf()
+    }
+
+    /// Appends one line (newline included) to `out`; 0 at end of input.
+    fn line(&mut self, out: &mut String, limit: usize) -> io::Result<usize> {
+        let mut bytes = Vec::new();
+        loop {
+            let buf = self.fill()?;
+            if buf.is_empty() {
+                break;
+            }
+            let (take, done) = match buf.iter().position(|&b| b == b'\n') {
+                Some(pos) => (pos + 1, true),
+                None => (buf.len(), false),
+            };
+            if bytes.len() + take > limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP headers too large",
+                ));
+            }
+            bytes.extend_from_slice(&buf[..take]);
+            self.reader.consume(take);
+            if done {
+                break;
+            }
+        }
+        let text = String::from_utf8(bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "HTTP header is not UTF-8"))?;
+        out.push_str(&text);
+        Ok(text.len())
+    }
+
+    fn exact(&mut self, out: &mut [u8]) -> io::Result<()> {
+        let mut filled = 0;
+        while filled < out.len() {
+            let buf = self.fill()?;
+            if buf.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF in HTTP body",
+                ));
+            }
+            let take = buf.len().min(out.len() - filled);
+            out[filled..filled + take].copy_from_slice(&buf[..take]);
+            self.reader.consume(take);
+            filled += take;
+        }
+        Ok(())
+    }
+}
+
 fn read_http_request(reader: &mut BufReader<TcpStream>) -> io::Result<Option<HttpRequest>> {
+    let mut reader = DeadlineReader::new(reader);
     let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line)?;
+    let n = reader.line(&mut request_line, MAX_HTTP_HEADER_BYTES)?;
     if n == 0 {
         return Ok(None);
     }
@@ -544,7 +625,10 @@ fn read_http_request(reader: &mut BufReader<TcpStream>) -> io::Result<Option<Htt
     let mut auth = None;
     loop {
         let mut line = String::new();
-        let read = reader.read_line(&mut line)?;
+        let read = reader.line(
+            &mut line,
+            MAX_HTTP_HEADER_BYTES.saturating_sub(header_bytes),
+        )?;
         if read == 0 || line == "\r\n" || line == "\n" {
             break;
         }
@@ -588,7 +672,7 @@ fn read_http_request(reader: &mut BufReader<TcpStream>) -> io::Result<Option<Htt
         ));
     }
     let body = if chunked {
-        read_chunked_body(reader)?
+        read_chunked_body(&mut reader)?
     } else {
         let len = content_length.unwrap_or(0);
         if len > MAX_HTTP_BODY_BYTES {
@@ -599,7 +683,7 @@ fn read_http_request(reader: &mut BufReader<TcpStream>) -> io::Result<Option<Htt
         }
         let mut body = vec![0_u8; len];
         if len > 0 {
-            reader.read_exact(&mut body)?;
+            reader.exact(&mut body)?;
         }
         body
     };
@@ -612,11 +696,11 @@ fn read_http_request(reader: &mut BufReader<TcpStream>) -> io::Result<Option<Htt
     }))
 }
 
-fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> io::Result<Vec<u8>> {
+fn read_chunked_body(reader: &mut DeadlineReader<'_>) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
         let mut size_line = String::new();
-        if reader.read_line(&mut size_line)? == 0 {
+        if reader.line(&mut size_line, MAX_CHUNK_LINE_BYTES)? == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "unexpected EOF in chunked body",
@@ -628,7 +712,7 @@ fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> io::Result<Vec<u8>> {
         if size == 0 {
             loop {
                 let mut trailer = String::new();
-                let n = reader.read_line(&mut trailer)?;
+                let n = reader.line(&mut trailer, MAX_CHUNK_LINE_BYTES)?;
                 if n == 0 || trailer == "\r\n" || trailer == "\n" {
                     break;
                 }
@@ -643,9 +727,9 @@ fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> io::Result<Vec<u8>> {
         }
         let prev = out.len();
         out.resize(prev + size, 0);
-        reader.read_exact(&mut out[prev..])?;
+        reader.exact(&mut out[prev..])?;
         let mut crlf = [0_u8; 2];
-        reader.read_exact(&mut crlf)?;
+        reader.exact(&mut crlf)?;
         if &crlf != b"\r\n" {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -702,10 +786,9 @@ fn serve_stdio(
         if trimmed.is_empty() {
             continue;
         }
-        let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
+        let req: JsonRpcRequest = match crate::protocol::parse_request(trimmed.as_bytes()) {
             Ok(req) => req,
-            Err(err) => {
-                let resp = JsonRpcResponse::err(Value::Null, -32700, format!("parse error: {err}"));
+            Err(resp) => {
                 serde_json::to_writer(&mut writer, &resp)?;
                 writer.write_all(b"\n")?;
                 writer.flush()?;
@@ -1441,5 +1524,33 @@ mod tests {
         assert!(raw.contains("\"isError\":false"));
         drop(server);
         let _ = ui_thread.join();
+    }
+    #[test]
+    fn a_request_line_without_an_end_is_refused_before_it_grows() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let (done, result) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let (tx, _rx) = mpsc::channel();
+            done.send(handle_http_connection(
+                stream,
+                "test",
+                &tx,
+                &|| {},
+                Arc::new(AtomicBool::new(false)),
+                DISPATCH_TIMEOUT,
+            ))
+            .unwrap();
+        });
+        // No newline, no token: more than the whole header budget.
+        let junk = vec![b'A'; MAX_HTTP_HEADER_BYTES + 4096];
+        let _ = client.write_all(&junk);
+        let finished = result.recv_timeout(Duration::from_secs(5));
+        assert!(
+            finished.is_ok(),
+            "the worker must give up, not keep reading"
+        );
+        worker.join().unwrap();
     }
 }

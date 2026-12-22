@@ -24,11 +24,38 @@ fn bundled_guide(uri: &str) -> Option<&'static str> {
 #[derive(Debug, Clone, Deserialize)]
 pub struct JsonRpcRequest {
     pub jsonrpc: String,
-    #[serde(default)]
+    /// `None` only when the member is absent (a notification). An explicit
+    /// `"id": null` is still a request and gets a response.
+    #[serde(default, deserialize_with = "present_id")]
     pub id: Option<Value>,
     pub method: String,
     #[serde(default)]
     pub params: Value,
+}
+
+fn present_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
+/// Parses one JSON-RPC message, or the error response to send instead:
+/// -32700 for text that is not JSON, -32600 (echoing any readable `id`) for
+/// JSON that is not a request, and -32600 for a batch, which this server
+/// handles one request at a time.
+pub fn parse_request(bytes: &[u8]) -> Result<JsonRpcRequest, JsonRpcResponse> {
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|err| JsonRpcResponse::err(Value::Null, -32700, format!("parse error: {err}")))?;
+    if value.is_array() {
+        return Err(JsonRpcResponse::err(
+            Value::Null,
+            -32600,
+            "JSON-RPC batches are not supported; send one request at a time",
+        ));
+    }
+    let id = value.get("id").cloned().unwrap_or(Value::Null);
+    serde_json::from_value(value)
+        .map_err(|err| JsonRpcResponse::err(id, -32600, format!("invalid request: {err}")))
 }
 
 /// Outgoing JSON-RPC 2.0 response.
@@ -85,7 +112,9 @@ pub fn handle_stateless(req: JsonRpcRequest) -> Result<Option<JsonRpcResponse>, 
             .id
             .map(|id| JsonRpcResponse::err(id, -32600, "jsonrpc must be \"2.0\"")));
     }
-    if req.method.starts_with("notifications/") || req.id.is_none() {
+    // Only a message without an id is a notification; a request with an
+    // id always gets a response, whatever its method is called.
+    if req.id.is_none() {
         return Ok(None);
     }
     let id = req.id.clone().unwrap_or(Value::Null);
@@ -1179,5 +1208,43 @@ mod tests {
         )
         .unwrap();
         assert_eq!(call.result.unwrap()["isError"], false);
+    }
+}
+
+#[cfg(test)]
+mod rpc_edge_tests {
+    use super::*;
+
+    #[test]
+    fn a_request_with_an_id_always_gets_an_answer() {
+        for raw in [
+            r#"{"jsonrpc":"2.0","id":3,"method":"notifications/x"}"#,
+            r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+        ] {
+            let req = parse_request(raw.as_bytes()).unwrap();
+            assert!(req.id.is_some(), "{raw}");
+            let answered = match handle_stateless(req) {
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                // Left for the live host, which answers unknown methods.
+                Err(_) => true,
+            };
+            assert!(answered, "{raw}");
+        }
+        let note =
+            parse_request(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).unwrap();
+        assert!(matches!(handle_stateless(note), Ok(None)));
+    }
+
+    #[test]
+    fn malformed_messages_get_the_right_error_codes() {
+        let code = |raw: &str| parse_request(raw.as_bytes()).unwrap_err();
+        let not_json = code("{oops");
+        assert_eq!(not_json.error.as_ref().unwrap().code, -32700);
+        let no_method = code(r#"{"jsonrpc":"2.0","id":7}"#);
+        assert_eq!(no_method.error.as_ref().unwrap().code, -32600);
+        assert_eq!(no_method.id, serde_json::json!(7));
+        let batch = code(r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#);
+        assert_eq!(batch.error.as_ref().unwrap().code, -32600);
     }
 }
