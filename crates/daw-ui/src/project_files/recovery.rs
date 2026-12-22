@@ -236,12 +236,24 @@ impl DawApp {
                 return;
             }
         };
+        // The song was saved again after this snapshot (another window, a
+        // sync client): restoring onto its path would let the next Save
+        // replace that newer work, so restore it as an untitled copy.
+        let newer_on_disk = snapshot
+            .origin_changed_on_disk()
+            .then(|| snapshot.origin.clone())
+            .flatten();
+        let origin = if newer_on_disk.is_some() {
+            None
+        } else {
+            snapshot.origin
+        };
         let (sanitized, repair_notes) = snapshot.project.sanitized_with_report();
         // Over-budget snapshots restore too: replace_project
         // lands them in safe mode (editing/saving work,
         // playback preparation is withheld).
         let recovered_with_repairs = !repair_notes.is_empty();
-        self.replace_project(sanitized, snapshot.origin, true, ui_time);
+        self.replace_project(sanitized, origin, true, ui_time);
         // Clear `previous` *now*: `write_recovery` early-returns while a
         // previous snapshot is pending, and leaving it set would redraw
         // this modal every frame (an infinite loop). The local `path`
@@ -257,7 +269,17 @@ impl DawApp {
             if let Some(recovery) = &mut self.files.recovery {
                 recovery.release_previous_lock();
             }
-            if recovered_with_repairs {
+            if let Some(saved) = &newer_on_disk {
+                self.set_status(
+                    format!(
+                        "Recovered unsaved edits as an untitled copy: {} was saved \
+                         again after this recovery copy, so it was left unchanged",
+                        saved.display()
+                    ),
+                    true,
+                    ui_time,
+                );
+            } else if recovered_with_repairs {
                 self.set_status(repair_warning_message(&repair_notes), true, ui_time);
             } else {
                 self.set_status("Recovered unsaved edits", false, ui_time);

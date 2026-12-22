@@ -26,7 +26,52 @@ pub const SNAPSHOT_INTERVAL_SECS: f64 = 10.0;
 #[derive(Serialize, Deserialize)]
 pub struct RecoverySnapshot {
     pub origin: Option<PathBuf>,
+    /// The origin file's modification time (nanoseconds since the Unix
+    /// epoch) when the snapshot was written. A later time at restore means
+    /// another window, machine or sync client changed the song since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_modified: Option<u64>,
     pub project: Project,
+}
+
+impl RecoverySnapshot {
+    /// Whether the origin file was changed after this snapshot was taken,
+    /// so restoring over it and saving would replace newer work.
+    #[must_use]
+    pub fn origin_changed_on_disk(&self) -> bool {
+        match (&self.origin, self.origin_modified) {
+            (Some(origin), Some(recorded)) => {
+                file_modified_nanos(origin).is_some_and(|now| now > recorded)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A file's modification time in nanoseconds since the Unix epoch.
+#[must_use]
+pub fn file_modified_nanos(path: &Path) -> Option<u64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let since = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    u64::try_from(since.as_nanos()).ok()
+}
+
+/// Whether this build can open the snapshot at `path`. Snapshots written
+/// by a newer OverDAW are left alone for that version to offer.
+fn snapshot_version_supported(path: &Path) -> bool {
+    #[derive(Deserialize)]
+    struct Probe {
+        project: ProbeProject,
+    }
+    #[derive(Deserialize)]
+    struct ProbeProject {
+        #[serde(default)]
+        format_version: u32,
+    }
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Probe>(&bytes).ok())
+        .is_none_or(|probe| probe.project.format_version <= daw_core::CURRENT_FORMAT_VERSION)
 }
 
 /// Why a recovery snapshot could not be restored.
@@ -119,6 +164,7 @@ impl RecoveryStore {
                 name.starts_with("session-") && name.ends_with(".json")
             })
             .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+            .filter(|(_, path)| snapshot_version_supported(path))
             .filter_map(|(modified, path)| {
                 let lock = recovery_lock(&path)?;
                 Some((modified, (path, lock)))
@@ -247,7 +293,7 @@ impl RecoveryStore {
         let mut paths: Vec<PathBuf> = Vec::new();
         let mut push = |reference: &str| {
             let path = Path::new(reference);
-            let resolved = if path.is_relative() {
+            let resolved = if path.is_relative() && !crate::paths::is_foreign_absolute(reference) {
                 folder
                     .as_ref()
                     .map_or_else(|| path.to_path_buf(), |folder| folder.join(path))
@@ -340,14 +386,16 @@ impl RecoveryStore {
         self.last_written = Some(project.clone());
         let mut backup_project = project.clone();
         backup_project.sanitize_floats_for_save();
-        let backup = RecoverySnapshot {
+        let mut backup = RecoverySnapshot {
             origin,
+            origin_modified: None,
             project: backup_project,
         };
         let path = self.path.clone();
         let spawned = std::thread::Builder::new()
             .name("overdaw-recovery".into())
             .spawn(move || {
+                backup.origin_modified = backup.origin.as_deref().and_then(file_modified_nanos);
                 if let Some(dir) = path.parent() {
                     std::fs::create_dir_all(dir)?;
                 }

@@ -137,6 +137,7 @@ fn recovery_with_previous(new_path: PathBuf, old_path: PathBuf) -> RecoveryStore
 fn write_snapshot(path: &Path, project: Project) {
     let snapshot = RecoverySnapshot {
         origin: None,
+        origin_modified: None,
         project,
     };
     std::fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
@@ -244,6 +245,38 @@ fn recovery_restore_writes_new_snapshot_and_deletes_old_once() {
     let new_snapshot: RecoverySnapshot =
         serde_json::from_slice(&std::fs::read(&new_path).unwrap()).unwrap();
     assert_eq!(new_snapshot.project.name, "Recovered song");
+}
+
+#[test]
+fn recovering_a_snapshot_older_than_its_saved_song_restores_an_untitled_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let song = dir.path().join("Song.overdaw.json");
+    Project::demo_4bar().save_to_file(&song).unwrap();
+    let recorded = daw_save::file_modified_nanos(&song).unwrap();
+    let old_path = dir.path().join("session-old.json");
+    let mut recovered = Project::demo_4bar();
+    recovered.name = "Crashed edits".to_owned();
+    let snapshot = RecoverySnapshot {
+        origin: Some(song.clone()),
+        origin_modified: Some(recorded),
+        project: recovered,
+    };
+    std::fs::write(&old_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    // Another window saves the same song after the crash.
+    std::fs::File::options()
+        .write(true)
+        .open(&song)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+        .unwrap();
+    let mut app = DawApp::new();
+    app.files.recovery = Some(recovery_with_previous(
+        dir.path().join("session-new.json"),
+        old_path.clone(),
+    ));
+    app.restore_recovery_snapshot(&old_path, 0.0);
+    assert_eq!(app.project.name, "Crashed edits");
+    assert_eq!(app.doc.path, None, "Save must not overwrite the newer song");
 }
 
 #[test]

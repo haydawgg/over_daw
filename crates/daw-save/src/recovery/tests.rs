@@ -5,7 +5,11 @@ use daw_core::Project;
 use super::*;
 
 fn write_snapshot(path: &Path, origin: Option<PathBuf>, project: Project) {
-    let snapshot = RecoverySnapshot { origin, project };
+    let snapshot = RecoverySnapshot {
+        origin,
+        origin_modified: None,
+        project,
+    };
     std::fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
 }
 
@@ -250,4 +254,65 @@ fn an_unreaped_snapshot_cannot_be_replaced_or_claimed_as_durable() {
     store.clear();
     assert!(!path.exists());
     assert!(!store.is_writing());
+}
+
+#[test]
+fn snapshots_from_a_newer_overdaw_are_left_for_that_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let snap = dir.path().join("session-1-1.json");
+    let mut value = serde_json::to_value(RecoverySnapshot {
+        origin: None,
+        origin_modified: None,
+        project: Project::demo_4bar(),
+    })
+    .unwrap();
+    value["project"]["format_version"] = serde_json::json!(daw_core::CURRENT_FORMAT_VERSION + 1);
+    std::fs::write(&snap, serde_json::to_vec(&value).unwrap()).unwrap();
+    let store = RecoveryStore::discover_in(dir.path()).unwrap();
+    assert!(
+        store.previous().is_none(),
+        "not offered, so never discarded"
+    );
+    assert!(snap.exists());
+}
+
+#[test]
+fn a_snapshot_knows_when_its_song_was_saved_again_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let song = dir.path().join("Song.overdaw.json");
+    std::fs::write(&song, b"{}").unwrap();
+    let recorded = file_modified_nanos(&song).unwrap();
+    let snapshot = RecoverySnapshot {
+        origin: Some(song.clone()),
+        origin_modified: Some(recorded),
+        project: Project::demo_4bar(),
+    };
+    assert!(!snapshot.origin_changed_on_disk());
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    std::fs::File::options()
+        .write(true)
+        .open(&song)
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    assert!(snapshot.origin_changed_on_disk());
+    let old = RecoverySnapshot {
+        origin_modified: None,
+        ..snapshot
+    };
+    assert!(!old.origin_changed_on_disk(), "older snapshots can't tell");
+}
+
+#[test]
+fn written_snapshots_record_the_origin_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let song = dir.path().join("Song.overdaw.json");
+    std::fs::write(&song, b"{}").unwrap();
+    let mut store = RecoveryStore::unlocked(dir.path().join("session-new.json"), None);
+    store
+        .start_write(Some(song.clone()), &Project::demo_4bar())
+        .unwrap();
+    store.reap(true).unwrap().unwrap();
+    let written = read_snapshot(&dir.path().join("session-new.json")).unwrap();
+    assert_eq!(written.origin_modified, file_modified_nanos(&song));
 }

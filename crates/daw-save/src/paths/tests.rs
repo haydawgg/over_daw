@@ -327,3 +327,49 @@ fn save_relativizes_and_open_resolves_sampler_references() {
         "relative sampler path resolves against the project folder"
     );
 }
+
+#[test]
+fn absolute_paths_from_another_os_are_kept_as_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    for reference in [
+        r"C:\Samples\kick.wav",
+        "D:/Samples/snare.wav",
+        r"\\studio\share\hat.wav",
+        "/Users/me/Samples/clap.wav",
+    ] {
+        let (mut p, t) = one_track();
+        let id = p.add_audio_clip(t, "Foreign", reference, 0, 480).unwrap();
+        resolve_paths(&mut p, &dir.path().join("song.json"));
+        assert_eq!(p.audio_clip(t, id).unwrap().file_path, reference, "on load");
+        let saved = prepare_for_save(&p, &other.path().join("copy.json"));
+        assert_eq!(
+            saved.audio_clip(t, id).unwrap().file_path,
+            reference,
+            "after Save As to another folder"
+        );
+    }
+}
+
+#[test]
+fn only_rooted_or_drive_paths_count_as_foreign_absolute() {
+    for yes in [
+        r"C:\a.wav",
+        "c:/a.wav",
+        "C:",
+        "/a.wav",
+        r"\\srv\a.wav",
+        r"\a.wav",
+    ] {
+        assert!(is_foreign_absolute(yes), "{yes}");
+    }
+    for no in [
+        "Media/a.wav",
+        r"Media\a.wav",
+        "a.wav",
+        "ab:c.wav",
+        "1:/a.wav",
+    ] {
+        assert!(!is_foreign_absolute(no), "{no}");
+    }
+}

@@ -26,7 +26,9 @@ pub mod save;
 
 pub use media::collect_media_files;
 pub use paths::{check_destination, relativize_paths, resolve_paths};
-pub use recovery::{ReadSnapshotError, RecoverySnapshot, RecoveryStore, read_snapshot};
+pub use recovery::{
+    ReadSnapshotError, RecoverySnapshot, RecoveryStore, file_modified_nanos, read_snapshot,
+};
 pub use save::{SaveJob, SaveOutcome};
 
 /// The per-user OverDAW data directory (`%LOCALAPPDATA%\OverDAW` on
@@ -41,8 +43,11 @@ pub fn data_dir() -> Option<PathBuf> {
     let root = std::env::var_os("HOME")
         .map(|home| PathBuf::from(home).join("Library/Application Support"));
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    // The XDG spec says to ignore an empty or relative value; using it would
+    // put recovery files under whatever folder OverDAW was started from.
     let root = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
     Some(root?.join("OverDAW"))
 }

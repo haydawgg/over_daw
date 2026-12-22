@@ -119,10 +119,22 @@ pub fn update(
     change: Change<'_>,
     desktop: bool,
 ) -> Result<Journal, String> {
-    // Serialize cooperating writers without following a lock-file symlink.
+    // Serialize cooperating writers with an OS lock, which the system
+    // releases if a writer crashes or is killed. The lock file itself stays
+    // (a leftover file used to block the journal forever). Never follow a
+    // lock-file symlink.
     let lock = sidecar(project).with_extension("lock");
-    let file =
-        fs::File::create_new(&lock).map_err(|e| format!("Journal is busy or locked: {e}"))?;
+    if lock.symlink_metadata().is_ok_and(|m| !m.is_file()) {
+        return Err("Journal lock must be a regular file, not a link".into());
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock)
+        .map_err(|e| format!("Journal is busy or locked: {e}"))?;
+    file.try_lock()
+        .map_err(|_| "Journal is busy. Try again in a moment.".to_owned())?;
     let result = (|| {
         let mut j = read(project, &expected.project_id)?;
         if &j != expected {
@@ -161,13 +173,29 @@ pub fn update(
         if bytes.len() as u64 > LIMIT {
             return Err("Journal would exceed 64 KiB".into());
         }
-        write_atomically(&sidecar(project), &bytes, expected.revision != 0)
-            .map_err(|e| e.to_string())?;
+        // Replace the sidecar if one exists (a portable copy can carry an
+        // empty revision-0 journal); create it without clobbering otherwise.
+        let exists = sidecar(project).symlink_metadata().is_ok();
+        write_atomically(&sidecar(project), &bytes, exists).map_err(|e| e.to_string())?;
         Ok(j)
     })();
-    drop(file);
-    let _ = fs::remove_file(lock);
+    let _ = file.unlock();
     result
+}
+
+/// The identity a readable journal next to `project` already belongs to,
+/// so enabling the journal again (after undoing past the first enable, say)
+/// reuses it instead of stranding the approved decisions.
+#[must_use]
+pub fn existing_identity(project: &Path) -> Option<String> {
+    let path = sidecar(project);
+    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let bytes = read_limited(&path, LIMIT, "journal").ok()?;
+    let journal: Journal = serde_json::from_slice(&bytes).ok()?;
+    validate(&journal, &journal.project_id).ok()?;
+    Some(journal.project_id)
 }
 
 /// A revision is local to one journal. A pending suggested edit must not
@@ -295,5 +323,72 @@ mod tests {
             std::os::unix::fs::symlink(&p, &path).unwrap();
             assert!(read(&p, ID).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+    const OTHER: &str = "fedcba9876543210fedcba9876543210";
+    fn song(id: Option<&str>) -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let p = temp.path().join("Song.overdaw.json");
+        daw_core::Project {
+            journal_id: id.map(Into::into),
+            ..Default::default()
+        }
+        .save_to_file(&p)
+        .unwrap();
+        (temp, p)
+    }
+
+    #[test]
+    fn a_lock_file_left_by_a_crash_does_not_block_the_journal() {
+        let (_dir, p) = song(Some(ID));
+        fs::write(sidecar(&p).with_extension("lock"), b"").unwrap();
+        let j = read(&p, ID).unwrap();
+        let j = update(&p, &j, Change::Add("key", "D minor"), true).unwrap();
+        update(&p, &j, Change::Add("style", "sparse"), true).unwrap();
+        assert_eq!(read(&p, ID).unwrap().entries.len(), 2);
+    }
+
+    #[test]
+    fn a_held_lock_still_refuses_a_second_writer() {
+        let (_dir, p) = song(Some(ID));
+        let held = fs::File::create(sidecar(&p).with_extension("lock")).unwrap();
+        held.lock().unwrap();
+        let j = read(&p, ID).unwrap();
+        assert!(update(&p, &j, Change::Add("key", "D"), true).is_err());
+        held.unlock().unwrap();
+        assert!(update(&p, &j, Change::Add("key", "D"), true).is_ok());
+    }
+
+    #[test]
+    fn an_empty_journal_copied_beside_a_song_can_still_be_edited() {
+        let (_dir, p) = song(Some(ID));
+        let empty = read(&p, ID).unwrap();
+        fs::write(sidecar(&p), serde_json::to_vec_pretty(&empty).unwrap()).unwrap();
+        let j = read(&p, ID).unwrap();
+        assert!(update(&p, &j, Change::Add("key", "D"), true).is_ok());
+    }
+
+    #[test]
+    fn enabling_again_can_reuse_the_identity_of_the_existing_journal() {
+        let (_dir, p) = song(Some(ID));
+        let j = read(&p, ID).unwrap();
+        update(&p, &j, Change::Add("key", "D minor"), true).unwrap();
+        assert_eq!(existing_identity(&p).as_deref(), Some(ID));
+        // Undo past the enable and save: the song loses its identity, the
+        // journal stays. Enabling again adopts the journal's identity.
+        daw_core::Project::default().save_to_file(&p).unwrap();
+        let adopted = existing_identity(&p).unwrap_or_else(|| OTHER.into());
+        daw_core::Project {
+            journal_id: Some(adopted.clone()),
+            ..Default::default()
+        }
+        .save_to_file(&p)
+        .unwrap();
+        assert_eq!(read(&p, &adopted).unwrap().entries.len(), 1);
     }
 }

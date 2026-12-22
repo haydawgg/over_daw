@@ -694,6 +694,28 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_pattern_in_a_file_is_dropped_on_load_and_its_notes_kept() {
+        let mut project = Project::demo_4bar();
+        let t = project.tracks[0].id;
+        let c = project.add_pattern(t, 0).unwrap();
+        let mut json = serde_json::to_value(&project).unwrap();
+        let clips = json["tracks"][0]["clips"].as_array_mut().unwrap();
+        let clip = clips.iter_mut().find(|clip| clip["id"] == c).unwrap();
+        clip["pattern"]["solo"] = serde_json::json!(200);
+        clip["pattern"]["length"] = serde_json::json!(255);
+        let loaded: Project = serde_json::from_value(json).unwrap();
+        let notes = loaded.clip(t, c).unwrap().notes.clone();
+        let (repaired, report) = loaded.sanitized_with_report();
+        let clip = repaired.clip(t, c).unwrap();
+        assert!(clip.pattern.is_none());
+        assert_eq!(clip.notes, notes);
+        assert!(
+            report.iter().any(|note| note.contains("step pattern")),
+            "{report:?}"
+        );
+    }
+
+    #[test]
     fn invalid_patterns_and_outside_note_edits_cannot_replace_midi() {
         let mut project = Project::demo_4bar();
         let t = project.tracks[0].id;
