@@ -42,6 +42,8 @@ pub(crate) struct ClapHosting {
     pub(crate) instances: HashMap<u64, LoadedClapPlugin>,
     pub(crate) mounted: HashMap<ClapSlot, MountedClapRecord>,
     pub(crate) restarting: HashMap<u64, ClapSlot>,
+    /// The last reload of each slot whose plug-in asked for one.
+    pub(crate) retimed: HashMap<ClapSlot, Retimed>,
     pub(crate) inactive: Vec<(ClapSlot, LoadedClapPlugin)>,
     pub(crate) error: Option<String>,
     pub(crate) sync_pending: bool,
@@ -72,6 +74,31 @@ pub(crate) struct ClapHosting {
     pub(crate) preset_saving: bool,
 }
 
+/// A slot reloaded because its plug-in asked for new timing.
+pub(crate) struct Retimed {
+    pub(crate) plugin_id: String,
+    /// The state it was reloaded with.
+    pub(crate) state: std::sync::Arc<[u8]>,
+    /// When, in UI time.
+    pub(crate) at: f64,
+    /// Reloads so far without a calm spell between them.
+    pub(crate) reloads: u32,
+    /// Its own window was open, and opens again once it is mounted.
+    pub(crate) reopen_editor: bool,
+    /// It asked again too soon; reload when the wait is over.
+    pub(crate) waiting: bool,
+}
+
+impl Retimed {
+    /// A request this long after the last reload stands on its own.
+    pub(crate) const CALM_SECS: f64 = 60.0;
+
+    /// How long after a reload the next one may come.
+    pub(crate) fn wait_secs(&self) -> f64 {
+        f64::from(1_u32 << self.reloads.clamp(1, 5)) / 2.0
+    }
+}
+
 impl Default for ClapHosting {
     fn default() -> Self {
         Self {
@@ -87,6 +114,7 @@ impl Default for ClapHosting {
             instances: HashMap::new(),
             mounted: HashMap::new(),
             restarting: HashMap::new(),
+            retimed: HashMap::new(),
             inactive: Vec::new(),
             error: None,
             sync_pending: false,

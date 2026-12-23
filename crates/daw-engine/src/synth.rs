@@ -418,12 +418,26 @@ impl Synth {
     }
 
     /// Releases active sequencer voices unless `keep(voice.note_id, voice.pitch)` returns `true`.
-    pub fn release_sequencer_voices_except(&mut self, mut keep: impl FnMut(u64, u8) -> bool) {
+    pub fn release_sequencer_voices_except(&mut self, keep: impl FnMut(u64, u8) -> bool) {
+        self.release_sequencer_voices(true, keep);
+    }
+
+    /// The same for voices whose note is still held: one that only the
+    /// sustain pedal keeps sounding is left for the pedal.
+    pub(crate) fn release_held_sequencer_voices_except(
+        &mut self,
+        keep: impl FnMut(u64, u8) -> bool,
+    ) {
+        self.release_sequencer_voices(false, keep);
+    }
+
+    fn release_sequencer_voices(&mut self, sustained: bool, mut keep: impl FnMut(u64, u8) -> bool) {
         for v in &mut self.voices {
             if v.active
                 && v.source == NoteSource::Sequencer
                 && v.stage != EnvStage::Release
                 && v.stage != EnvStage::Idle
+                && (sustained || !v.sustained)
                 && !keep(v.note_id, v.pitch)
             {
                 v.sustained = false;

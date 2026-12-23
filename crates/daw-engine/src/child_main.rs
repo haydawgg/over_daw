@@ -28,6 +28,7 @@ pub(crate) struct LoadReport {
 }
 
 pub(crate) type ClapLoadResult = Result<(Box<ClapAudioNode>, LoadReport), String>;
+pub(crate) type ClapRestartResult = Result<Box<ClapAudioNode>, String>;
 #[cfg(target_os = "linux")]
 pub(crate) type Vst3LoadResult = Result<(Box<crate::vst3_host::Vst3Audio>, LoadReport), String>;
 
@@ -38,6 +39,9 @@ pub(crate) enum MainRequest {
     LoadVst3(Box<LoadSpec>, mpsc::Sender<Vst3LoadResult>),
     SaveState(mpsc::Sender<Option<Vec<u8>>>),
     LoadState(Vec<u8>, mpsc::Sender<bool>),
+    /// Restarts the CLAP plug-in: takes its audio half back, and answers
+    /// with the new one.
+    RestartClap(Box<ClapAudioNode>, mpsc::Sender<ClapRestartResult>),
     /// `Some(title)` opens the editor, `None` closes it. No reply: the
     /// shared editor flag reports the outcome.
     Editor(Option<String>),
@@ -54,8 +58,8 @@ pub(crate) struct MainLink {
     waker: Waker,
     /// The editor window is opening or open (reported in BLOCK_OUT).
     pub(crate) editor: Arc<AtomicBool>,
-    /// The plug-in requested a restart on the main thread (reported in
-    /// BLOCK_OUT, cleared once sent).
+    /// The plug-in requested a restart on the main thread. The protocol
+    /// thread restarts it before the next block.
     pub(crate) restart: Arc<AtomicBool>,
 }
 
@@ -214,6 +218,8 @@ struct MainSide {
     editor_flag: Arc<AtomicBool>,
     restart_flag: Arc<AtomicBool>,
     plugin: Option<LoadedClapPlugin>,
+    /// The sample rate and longest block `plugin` was activated with.
+    activation: (u32, usize),
     #[cfg(target_os = "linux")]
     vst3: Option<crate::vst3_host::Vst3Main>,
     #[cfg(target_os = "linux")]
@@ -228,6 +234,7 @@ impl MainSide {
             editor: crate::child_editor::EditorHost::new(Arc::clone(&editor_flag)),
             editor_flag,
             plugin: None,
+            activation: (0, 0),
             #[cfg(target_os = "linux")]
             vst3: None,
         }
@@ -267,6 +274,9 @@ impl MainSide {
                     .is_some_and(|p| p.load_state(&blob).is_ok());
                 let _ = reply.send(ok);
             }
+            MainRequest::RestartClap(node, reply) => {
+                let _ = reply.send(self.restart_clap(node));
+            }
             MainRequest::Editor(title) => self.editor(title),
             #[cfg(all(lv2_host, target_os = "linux"))]
             MainRequest::AttachLv2Ui(spec) => self.editor.attach_lv2(*spec),
@@ -295,7 +305,25 @@ impl MainSide {
             has_editor: Self::clap_has_editor(&mut loaded),
         };
         self.plugin = Some(loaded);
+        self.activation = (spec.sample_rate, spec.max_frames);
         Ok((node, report))
+    }
+
+    /// Deactivates and activates the same instance, as its restart request
+    /// asks: it keeps its state, its editor window and what it has learned
+    /// about its latency, none of which would survive a new process.
+    fn restart_clap(&mut self, node: Box<ClapAudioNode>) -> ClapRestartResult {
+        let plugin = self
+            .plugin
+            .as_mut()
+            .ok_or_else(|| "no plug-in is loaded".to_owned())?;
+        plugin.deactivate_node(node);
+        let restarted = plugin
+            .reactivate(self.activation.0, self.activation.1)
+            .map_err(|err| err.to_string());
+        // This activation is the answer to anything it asked for meanwhile.
+        let _ = plugin.take_restart_requested();
+        restarted
     }
 
     fn clap_has_editor(loaded: &mut LoadedClapPlugin) -> bool {

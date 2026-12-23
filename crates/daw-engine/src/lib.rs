@@ -45,6 +45,7 @@ pub use audio_edit::{
 };
 pub use audio_file::{
     AudioBufferCache, AudioDecodeError, MissingMedia, decode_audio_bytes, decode_audio_file,
+    remove_leftover_decodes,
 };
 pub use audio_input::{
     AudioInput, InputChannelMap, MAX_CAPTURE_CHANNELS, MonitorFeed, demux_interleaved,

@@ -82,6 +82,7 @@ fn synthetic_take(dir: &Path) -> (StoppedTake, FinalizeSettings) {
             start_tick: 1_920,
             offset_ms: 0.0,
             loop_span: None,
+            loop_lead: LoopLead::default(),
             input_counters: None,
             project_path: Some(dir.join("Song.overdaw.json")),
             max_frames: None,

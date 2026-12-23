@@ -13,7 +13,9 @@ pub(crate) enum MediaUse {
     Session,
     Import {
         track_id: u64,
-        tick: u64,
+        /// Where the clip starts. Files imported together share it: each
+        /// moves it to its own end for the next.
+        next_tick: Arc<AtomicU64>,
         destination: std::sync::Weak<()>,
     },
     /// Drop-to-new-track: appends the track and clip atomically (one undo
@@ -263,6 +265,11 @@ impl DawApp {
     }
 
     pub(crate) fn import_audio(&mut self, path: PathBuf, ui_time: f64) {
+        self.import_audio_files(vec![path], ui_time);
+    }
+
+    /// Imports at the playhead, on the selected track.
+    pub(crate) fn import_audio_files(&mut self, paths: Vec<PathBuf>, ui_time: f64) {
         let Some(track_id) = self.active_track_id() else {
             self.set_status("Select a track to import audio", true, ui_time);
             return;
@@ -271,10 +278,15 @@ impl DawApp {
             .project
             .signature_map()
             .floor(self.transport.playhead_tick, self.timeline.snap);
-        self.import_audio_at(path, track_id, tick);
+        self.import_audio_files_at(paths, track_id, tick);
     }
 
     pub(crate) fn import_audio_at(&mut self, path: PathBuf, track_id: u64, tick: u64) {
+        self.import_audio_files_at(vec![path], track_id, tick);
+    }
+
+    /// Imports onto one track, one file after the other from `tick`.
+    pub(crate) fn import_audio_files_at(&mut self, paths: Vec<PathBuf>, track_id: u64, tick: u64) {
         let Some(track) = self.project.track(track_id) else {
             self.set_status(
                 "Import cancelled: track no longer exists",
@@ -297,14 +309,18 @@ impl DawApp {
                 .entry(track_id)
                 .or_default(),
         );
-        self.media_loader.request(
-            path,
-            MediaUse::Import {
-                track_id,
-                tick,
-                destination,
-            },
-        );
+        // Lengths are known once decoded, which happens in this order.
+        let next_tick = Arc::new(AtomicU64::new(tick));
+        for path in paths {
+            self.media_loader.request(
+                path,
+                MediaUse::Import {
+                    track_id,
+                    next_tick: Arc::clone(&next_tick),
+                    destination: destination.clone(),
+                },
+            );
+        }
     }
 
     pub(crate) fn import_audio_new_track(&mut self, path: PathBuf, tick: u64) {
@@ -553,9 +569,10 @@ impl DawApp {
                 MediaUse::Tempo(_) => unreachable!("tempo render handled before media import"),
                 MediaUse::Import {
                     track_id,
-                    tick,
+                    next_tick,
                     destination,
                 } => {
+                    let tick = next_tick.load(Ordering::Relaxed);
                     if destination.upgrade().is_none()
                         || !self
                             .project
@@ -596,6 +613,7 @@ impl DawApp {
                     if !self.commit_edit(&before, crate::edit::Sync::NONE) {
                         continue;
                     }
+                    next_tick.store(tick.saturating_add(length_ticks), Ordering::Relaxed);
                     self.selected_track_id = Some(track_id);
                     self.selected_clip = Some(SelectedClip::Audio(id));
                     self.bottom_tab = crate::BottomTab::PianoRoll;
@@ -1245,6 +1263,78 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("media loader did not drain");
+    }
+
+    #[derive(Debug)]
+    struct Dropped(PathBuf);
+
+    impl eframe::egui::DroppedFile for Dropped {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            std::fs::read(&self.0).map_err(|err| err.to_string())
+        }
+    }
+
+    #[test]
+    fn files_dropped_together_do_not_cover_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        // One, two and three seconds: 1920 ticks each second at 120 BPM.
+        let mut paths: Vec<_> = (1..=3)
+            .map(|secs| {
+                let path = dir.path().join(format!("loop {secs}.wav"));
+                daw_engine::write_recording_wav(&path, 8_000, &vec![0.1; 16_000 * secs]).unwrap();
+                path
+            })
+            .collect();
+        // A file that won't open takes no room.
+        let broken = dir.path().join("broken.wav");
+        std::fs::write(&broken, "not audio").unwrap();
+        paths.insert(1, broken);
+        let drop_on = |target: Option<u64>| {
+            let mut app = DawApp::new();
+            app.project = crate::empty_project();
+            app.project.transport.bpm = 120.0;
+            let track = app.project.tracks[0].id;
+            app.selected_track_id = Some(track);
+            if target.is_some() {
+                app.timeline.file_drop_target = Some((track, 960));
+            } else {
+                app.timeline.file_drop_new_track_tick = Some(960);
+            }
+            let ctx = eframe::egui::Context::default();
+            ctx.input_mut(|input| {
+                input.raw.dropped_files = paths
+                    .iter()
+                    .map(|path| Arc::new(Dropped(path.clone())) as _)
+                    .collect();
+            });
+            app.handle_dropped_files(&ctx, 0.0);
+            drain_imports(&mut app);
+            app
+        };
+        let spans = |track: &daw_core::Track| -> Vec<(u64, u64)> {
+            track
+                .audio_clips
+                .iter()
+                .map(|clip| (clip.start_tick, clip.end_tick()))
+                .collect()
+        };
+
+        let app = drop_on(Some(0));
+        assert_eq!(
+            spans(&app.project.tracks[0]),
+            [(960, 2_880), (2_880, 6_720), (6_720, 12_480)]
+        );
+        // On empty space each gets its own track, side by side.
+        let app = drop_on(None);
+        let new: Vec<_> = app.project.tracks[1..].iter().map(|t| spans(t)).collect();
+        assert_eq!(
+            new,
+            [[(960, 2_880)], [(960, 4_800)], [(960, 6_720)]].map(Vec::from)
+        );
     }
 
     #[test]

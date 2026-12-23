@@ -19,8 +19,6 @@ pub(super) enum PianoDrag {
         anchor_pitch: u8,
         initial_positions: Vec<(u64, u64, u8)>,
         min_start: u64,
-        min_pitch: u8,
-        max_pitch: u8,
         last_delta_ticks: i64,
         last_delta_pitch: i16,
         auditioned_pitch: u8,
@@ -433,17 +431,6 @@ impl PianoRollView {
 
                     if !initial_positions.is_empty() {
                         let min_start = initial_positions.iter().map(|p| p.1).min().unwrap_or(0);
-                        let min_pitch = initial_positions
-                            .iter()
-                            .map(|p| p.2)
-                            .min()
-                            .unwrap_or(MIN_PITCH);
-                        let max_pitch = initial_positions
-                            .iter()
-                            .map(|p| p.2)
-                            .max()
-                            .unwrap_or(MAX_PITCH);
-
                         let anchor_tick = x_to_tick(grid_rect.left(), pos.x, px_per_tick);
                         let anchor_pitch = y_to_pitch(
                             grid_rect.top(),
@@ -459,8 +446,6 @@ impl PianoRollView {
                             anchor_pitch,
                             initial_positions,
                             min_start,
-                            min_pitch,
-                            max_pitch,
                             last_delta_ticks: 0,
                             last_delta_pitch: 0,
                             auditioned_pitch: note.pitch,
@@ -1007,8 +992,6 @@ impl PianoRollView {
                     anchor_pitch,
                     initial_positions,
                     min_start,
-                    min_pitch,
-                    max_pitch,
                     last_delta_ticks,
                     last_delta_pitch,
                     auditioned_pitch,
@@ -1037,15 +1020,26 @@ impl PianoRollView {
                     // Vertical movement is in visible-row space: in Fold /
                     // DrumKit views a semitone delta could land a note on an
                     // invisible pitch (it would vanish mid-drag). Row deltas
-                    // step through `visible_pitches` and clamp to its range;
-                    // in the full piano view this is identical to pitch deltas.
-                    let _ = (*min_pitch, *max_pitch);
+                    // step through `visible_pitches`, which keeps its rows for
+                    // the whole drag. In the full piano view this is identical
+                    // to pitch deltas. The notes stop together when the first
+                    // one reaches the edge, so a chord keeps its shape.
                     let anchor_row = pitch_row(*anchor_pitch, &self.visible_pitches) as i32;
                     let pointer_row = pitch_row(pointer_pitch, &self.visible_pitches) as i32;
-                    let delta_rows = anchor_row - pointer_row;
+                    let row_count = self.visible_pitches.len().max(1);
+                    let row_of = |pitch: u8| {
+                        self.visible_pitches
+                            .iter()
+                            .position(|&p| p == pitch)
+                            .map(|row| row as i32)
+                    };
+                    let rows = || initial_positions.iter().filter_map(|&(_, _, p)| row_of(p));
+                    let top = rows().min().unwrap_or(0);
+                    let bottom = rows().max().unwrap_or(0);
+                    let delta_rows =
+                        (anchor_row - pointer_row).clamp(bottom - (row_count as i32 - 1), top);
                     let delta_pitch =
                         delta_rows.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-                    let row_count = self.visible_pitches.len().max(1);
 
                     if delta_ticks != *last_delta_ticks || delta_pitch != *last_delta_pitch {
                         *last_delta_ticks = delta_ticks;
@@ -1065,7 +1059,14 @@ impl PianoRollView {
                         let mut moves = Vec::new();
                         for &(nid, orig_start, orig_pitch) in initial_positions.iter() {
                             let new_start = (orig_start as i64 + delta_ticks).max(0) as u64;
-                            let orig_row = pitch_row(orig_pitch, &self.visible_pitches) as i32;
+                            // A note with no row here only moves in time.
+                            let Some(orig_row) = row_of(orig_pitch) else {
+                                if project.move_note(track_id, clip_id, nid, new_start, orig_pitch)
+                                {
+                                    out.sequence_dirty = true;
+                                }
+                                continue;
+                            };
                             let target_row =
                                 (orig_row - delta_rows).clamp(0, row_count as i32 - 1) as usize;
                             // Scale Lock snaps every moved note, not just

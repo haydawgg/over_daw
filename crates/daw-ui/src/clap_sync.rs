@@ -10,6 +10,7 @@ use daw_engine::clap_host::{
     ClapPluginGarbage, ClapPluginRole, ClapTrackCommand, LoadedClapPlugin,
 };
 
+use crate::clap_ui::Retimed;
 use crate::{ClapSlot, DawApp, MountedClapRecord};
 
 impl DawApp {
@@ -237,22 +238,44 @@ impl DawApp {
         }
     }
 
-    /// Out-of-process plug-ins can't be reactivated in place. When one
+    /// Some out-of-process plug-ins can't be reactivated in place. When one
     /// announces a new latency or asks for a restart, capture its state and
     /// remount the slot, so delay compensation follows the plug-in.
+    ///
+    /// A reload starts the plug-in from scratch, so one that announces its
+    /// latency only once it runs asks again right after. Reloading it from
+    /// the state it was just reloaded with can't end any differently: stop
+    /// there, and space out the others.
     fn reload_retimed_plugins(&mut self) {
-        let retimed: Vec<_> = self
-            .clap
-            .mounted
-            .iter()
-            .filter(|(_, rec)| {
-                self.clap
-                    .instances
-                    .get_mut(&rec.instance_id)
-                    .is_some_and(|loaded| loaded.take_reload_requested())
-            })
-            .map(|(&slot, _)| slot)
-            .collect();
+        let now = self.last_ui_time;
+        let mut retimed = Vec::new();
+        for (&slot, rec) in &self.clap.mounted {
+            let Some(loaded) = self.clap.instances.get_mut(&rec.instance_id) else {
+                continue;
+            };
+            let asked = loaded.take_reload_requested();
+            let last = self
+                .clap
+                .retimed
+                .get_mut(&slot)
+                .filter(|last| last.plugin_id == rec.config.plugin_id);
+            let Some(last) = last else {
+                if asked {
+                    retimed.push(slot);
+                }
+                continue;
+            };
+            if std::mem::take(&mut last.reopen_editor) {
+                // The window it had before the reload. One that won't open
+                // again leaves the generic controls.
+                let _ = loaded.open_editor(&rec.config.plugin_name);
+            }
+            last.waiting |= asked;
+            if last.waiting && now - last.at >= last.wait_secs() {
+                last.waiting = false;
+                retimed.push(slot);
+            }
+        }
         if retimed.is_empty() {
             return;
         }
@@ -260,6 +283,52 @@ impl DawApp {
         // A failed capture still reloads from the last captured state, the
         // same as a crash reload: the old latency would misalign the mix.
         let _ = self.capture_track_states(&tracks);
+        let mut stuck = None;
+        retimed.retain(|slot| {
+            let Some(rec) = self.clap.mounted.get(slot) else {
+                return false;
+            };
+            let reloads = match self.clap.retimed.get(slot) {
+                Some(last)
+                    if last.plugin_id == rec.config.plugin_id
+                        && now - last.at < Retimed::CALM_SECS =>
+                {
+                    if last.state == rec.config.state_blob {
+                        stuck = Some(rec.config.plugin_name.clone());
+                        return false;
+                    }
+                    last.reloads + 1
+                }
+                _ => 1,
+            };
+            let reopen_editor = self
+                .clap
+                .instances
+                .get(&rec.instance_id)
+                .is_some_and(LoadedClapPlugin::editor_open);
+            self.clap.retimed.insert(
+                *slot,
+                Retimed {
+                    plugin_id: rec.config.plugin_id.clone(),
+                    state: rec.config.state_blob.clone(),
+                    at: now,
+                    reloads,
+                    reopen_editor,
+                    waiting: false,
+                },
+            );
+            true
+        });
+        if let Some(name) = stuck {
+            self.set_status(
+                format!("{name} changes its delay each time it starts, so it may play out of time"),
+                true,
+                now,
+            );
+        }
+        if retimed.is_empty() {
+            return;
+        }
         let Some(ch) = &mut self.audio.engine else {
             return;
         };
@@ -1667,5 +1736,100 @@ mod tests {
                 .as_deref()
                 .is_some_and(|e| e.contains("isolation unavailable"))
         );
+    }
+
+    /// A plug-in that asks for a reload every time it starts gets one, and
+    /// the sound then stays up instead of dropping out for good.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_plugin_that_asks_again_after_every_reload_is_not_reloaded_forever() {
+        use crate::plugin_probe::{PluginProbes, probe_key};
+        const LATE_PORTS: &str = "org.overdaw.test.late-ports";
+        // The helper loads CLAP bundles only from the search folders, so the
+        // test runs again in a process with the fixture's folder among them.
+        const BUNDLE: &str = "OVERDAW_TEST_LATE_LATENCY_CLAP";
+        let Ok(bundle) = std::env::var(BUNDLE) else {
+            let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../daw-engine/tests/fixtures/clap/late_latency.c");
+            let dir = tempfile::tempdir().unwrap();
+            let bundle = dir.path().join("late.clap");
+            let compiler = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+            let built = std::process::Command::new(&compiler)
+                .args(["-shared", "-fPIC", "-O1", "-o"])
+                .arg(&bundle)
+                .arg(source)
+                .status()
+                .is_ok_and(|status| status.success());
+            if !built {
+                eprintln!("skipping: could not compile the CLAP test plug-in with {compiler:?}");
+                return;
+            }
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "clap_sync::tests::a_plugin_that_asks_again_after_every_reload_is_not_reloaded_forever",
+                ])
+                .env("CLAP_PATH", dir.path())
+                .env(BUNDLE, &bundle)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && text.contains("1 passed"),
+                "{text}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let mut app = DawApp::new();
+        app.project = daw_core::Project::demo_4bar();
+        let track_id = app.project.tracks[0].id;
+        app.project.tracks[0]
+            .clap_effects
+            .push(daw_core::ClapPluginConfig {
+                bundle_path: bundle.clone(),
+                plugin_id: LATE_PORTS.to_owned(),
+                plugin_name: "Late Ports".to_owned(),
+                isolated: true,
+                ..Default::default()
+            });
+        app.project.normalize_plugin_refs();
+        let mut engine = crate::edit::tests::attach_engine(&mut app);
+        app.clap.probes = PluginProbes::default();
+        let key = format!("{}|isolated=true", probe_key(&bundle, LATE_PORTS).unwrap());
+        let probed = app.clap.probes.begin_test_probe(key);
+        probed.send(crate::plugin_worker::ProbeOutcome::Ok).unwrap();
+        app.clap.probes.poll();
+        app.sync_clap_plugins_at_rate(48_000, None, false);
+        let slot = (track_id, ClapPluginRole::Effect(0));
+
+        let mut mounts = vec![app.clap.mounted[&slot].instance_id];
+        let mut buffer = [0.0_f32; 512];
+        // Two seconds of sound, in real time: the helper needs it.
+        for block in 0..375 {
+            engine.render_interleaved_f32(&mut buffer, 2);
+            std::thread::sleep(std::time::Duration::from_micros(5_300));
+            if block % 3 != 0 {
+                continue;
+            }
+            app.last_ui_time += 0.016;
+            app.drain_clap_garbage();
+            app.service_clap_instances_at_rate_with(
+                48_000,
+                &mut daw_engine::clap_host::ClapAudioNode::isolate,
+            );
+            if !app.clap.mounted.contains_key(&slot) {
+                app.sync_clap_plugins_at_rate(48_000, None, false);
+            }
+            if let Some(rec) = app.clap.mounted.get(&slot)
+                && !mounts.contains(&rec.instance_id)
+            {
+                mounts.push(rec.instance_id);
+            }
+        }
+        assert_eq!(mounts.len(), 2, "one reload, then it stays: {mounts:?}");
+        assert!(engine.is_clap_node_isolated(slot.0, slot.1));
+        let (status, _) = app.toast_state();
+        assert!(status.is_some_and(|text| text.contains("Late Ports")));
     }
 }

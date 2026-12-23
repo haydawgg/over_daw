@@ -136,6 +136,18 @@ impl DawApp {
                 )
             }
         };
+        // Recorded before the loop's first pass: its own clip, up to the loop.
+        let pickup = (start_tick < clip_start_tick)
+            .then(|| {
+                self.project.add_audio_clip(
+                    track_id,
+                    format!("{track_name} Pickup"),
+                    path.to_string_lossy(),
+                    start_tick,
+                    clip_start_tick - start_tick,
+                )
+            })
+            .flatten();
         let Some(clip_id) = self.project.add_audio_clip(
             track_id,
             format!("{track_name} Take"),
@@ -143,6 +155,9 @@ impl DawApp {
             clip_start_tick,
             length_ticks,
         ) else {
+            if let Some(pickup) = pickup {
+                self.project.delete_audio_clip(track_id, pickup);
+            }
             // The take file exists but the clip could not be placed: hand it
             // back so the caller can park the file instead of leaking it.
             self.set_status(
@@ -170,7 +185,20 @@ impl DawApp {
                 clip.offset_secs = *take_offsets.last().unwrap_or(&0.0);
             }
         }
-        let replaced = replaced_text(self.project.replace_audio_under(track_id, clip_id));
+        let mut replaced = self.project.replace_audio_under(track_id, clip_id);
+        if let Some(pickup) = pickup {
+            if let Some(clip) = self.project.audio_clip_mut(track_id, pickup) {
+                clip.source_window_secs = Some(
+                    tempo.tick_to_seconds(clip_start_tick) - tempo.tick_to_seconds(start_tick),
+                );
+                clip.recording_gaps = gaps.to_vec();
+                clip.recording_errors = stream_errors;
+            }
+            let under = self.project.replace_audio_under(track_id, pickup);
+            replaced.stacked_takes += under.stacked_takes;
+            replaced.muted += under.muted;
+        }
+        let replaced = replaced_text(replaced);
         self.audio_cache.insert(path, decoded);
         self.selected_track_id = Some(track_id);
         self.selected_clip = Some(SelectedClip::Audio(clip_id));

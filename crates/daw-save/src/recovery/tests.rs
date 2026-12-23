@@ -116,7 +116,9 @@ fn snapshots_write_in_the_background_and_round_trip() {
     let origin = dir.path().join("song.overdaw.json");
     assert!(!store.matches(&project));
 
-    store.start_write(Some(origin.clone()), &project).unwrap();
+    store
+        .start_write(Some(origin.clone()), None, &project)
+        .unwrap();
     assert!(store.is_writing());
     assert!(store.has_written());
     assert!(store.reap(true).unwrap().is_ok());
@@ -144,7 +146,7 @@ fn a_failed_snapshot_write_is_reported_and_retried() {
     std::fs::write(&blocker, b"x").unwrap();
     let mut store = RecoveryStore::unlocked(blocker.join("session.json"), None);
     let project = Project::demo_4bar();
-    store.start_write(None, &project).unwrap();
+    store.start_write(None, None, &project).unwrap();
     assert!(store.reap(true).unwrap().is_err());
     assert!(!store.has_written(), "the state is not assumed written");
     assert!(!store.matches(&project));
@@ -156,7 +158,7 @@ fn a_deleted_snapshot_no_longer_matches() {
     let path = dir.path().join("session.json");
     let mut store = RecoveryStore::unlocked(path.clone(), None);
     let project = Project::demo_4bar();
-    store.start_write(None, &project).unwrap();
+    store.start_write(None, None, &project).unwrap();
     store.reap(true).unwrap().unwrap();
     std::fs::remove_file(&path).unwrap();
     assert!(!store.matches(&project));
@@ -174,7 +176,7 @@ fn the_snapshot_timer_and_rewrite_requests() {
     assert!(store.is_due(0.0));
 
     let project = Project::demo_4bar();
-    store.start_write(None, &project).unwrap();
+    store.start_write(None, None, &project).unwrap();
     store.reap(true).unwrap().unwrap();
     store.schedule_next(20.0);
     store.rewrite_at(21.0);
@@ -220,7 +222,7 @@ fn snapshots_sanitize_floats_so_the_file_parses() {
     let mut store = RecoveryStore::unlocked(path.clone(), None);
     let mut project = Project::demo_4bar();
     project.tracks[0].volume = f32::NAN;
-    store.start_write(None, &project).unwrap();
+    store.start_write(None, None, &project).unwrap();
     store.reap(true).unwrap().unwrap();
     // NaN is not JSON: the file must still parse.
     let snapshot = read_snapshot(&path).unwrap();
@@ -233,24 +235,24 @@ fn an_unreaped_snapshot_cannot_be_replaced_or_claimed_as_durable() {
     let path = dir.path().join("session.json");
     let mut store = RecoveryStore::unlocked(path.clone(), None);
     let mut project = Project::demo_4bar();
-    store.start_write(None, &project).unwrap();
+    store.start_write(None, None, &project).unwrap();
     store.reap(true).unwrap().unwrap();
 
     project.name = "Second snapshot".into();
-    store.start_write(None, &project).unwrap();
+    store.start_write(None, None, &project).unwrap();
     assert!(
         !store.matches(&project),
         "the previous file is not proof that the write succeeded"
     );
     let mut later = project.clone();
     later.name = "Third snapshot".into();
-    let err = store.start_write(None, &later).unwrap_err();
+    let err = store.start_write(None, None, &later).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
     store.reap(true).unwrap().unwrap();
     assert!(store.matches(&project));
     assert!(!store.matches(&later));
     assert_eq!(read_snapshot(&path).unwrap().project.name, project.name);
-    store.start_write(None, &later).unwrap();
+    store.start_write(None, None, &later).unwrap();
     store.clear();
     assert!(!path.exists());
     assert!(!store.is_writing());
@@ -304,15 +306,24 @@ fn a_snapshot_knows_when_its_song_was_saved_again_after_it() {
 }
 
 #[test]
-fn written_snapshots_record_the_origin_time() {
+fn written_snapshots_record_when_the_song_was_opened_not_when_they_were_written() {
     let dir = tempfile::tempdir().unwrap();
     let song = dir.path().join("Song.overdaw.json");
     std::fs::write(&song, b"{}").unwrap();
+    let opened = file_modified_nanos(&song).unwrap();
+    // Another window saves the song before this session's next snapshot.
+    std::fs::File::options()
+        .write(true)
+        .open(&song)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+        .unwrap();
     let mut store = RecoveryStore::unlocked(dir.path().join("session-new.json"), None);
     store
-        .start_write(Some(song.clone()), &Project::demo_4bar())
+        .start_write(Some(song.clone()), Some(opened), &Project::demo_4bar())
         .unwrap();
     store.reap(true).unwrap().unwrap();
     let written = read_snapshot(&dir.path().join("session-new.json")).unwrap();
-    assert_eq!(written.origin_modified, file_modified_nanos(&song));
+    assert_eq!(written.origin_modified, Some(opened));
+    assert!(written.origin_changed_on_disk());
 }

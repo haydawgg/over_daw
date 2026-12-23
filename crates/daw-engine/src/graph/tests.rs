@@ -7814,3 +7814,75 @@ fn a_muted_playing_track_and_the_master_mono_blend_settle_on_exact_zero() {
     }
     assert_eq!(engine.master_mono_current, 0.0, "mono blend fully off");
 }
+
+/// A note that began before the track's first Note FX sounds raw, outside
+/// the chain. An edit keeps it while it is still in the song and stops it
+/// once it is gone, on the built-in synth and on a plug-in instrument.
+#[test]
+fn a_note_from_before_note_fx_follows_edits() {
+    use crate::clap_host::LoadedClapPlugin;
+    let sounding = |plugin: bool, delete: bool| {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.tracks[0].clips[0].notes.clear();
+        let clip = project.tracks[0].clips[0].id;
+        let note = project.add_note(track, clip, 60, 110, 0, 7_680).unwrap();
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        let mut loaded = None;
+        if plugin {
+            let (instrument, node) = LoadedClapPlugin::load_from_path(
+                std::path::Path::new(crate::clap_host::BUILTIN_BUNDLE_PATH),
+                "org.overdaw.fm-keys",
+                "",
+                ClapPluginRole::Instrument,
+                48_000,
+                MAX_BLOCK_FRAMES,
+                None,
+            )
+            .unwrap();
+            loaded = Some(instrument);
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetNode {
+                    track_id: track,
+                    role: ClapPluginRole::Instrument,
+                    node: Some(node),
+                })
+                .unwrap();
+        }
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        render_blocks(&mut engine, 20);
+        let mut note_fx = [None; daw_core::MAX_NOTE_FX];
+        note_fx[0] = Some(daw_core::NoteFxConfig::Chord {
+            enabled: true,
+            intervals: [4, 7, 0, 0],
+        });
+        channels
+            .cmd_tx
+            .push(Command::SetTrackNoteFx {
+                track_id: track,
+                note_fx,
+            })
+            .unwrap();
+        render_blocks(&mut engine, 4);
+        if delete {
+            assert_eq!(project.delete_notes(track, clip, &[note]), 1);
+        }
+        channels
+            .cmd_tx
+            .push(Command::SwapPreparedSequence(Box::new(
+                daw_core::PreparedSequence::new(project.compile_sequence()),
+            )))
+            .unwrap();
+        render_blocks(&mut engine, 100);
+        let mut out = vec![0.0_f32; 512 * 2];
+        engine.render_interleaved_f32(&mut out, 2);
+        drop(engine);
+        drop(loaded);
+        out.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()))
+    };
+    for plugin in [false, true] {
+        assert!(sounding(plugin, false) > 1e-3, "plug-in {plugin}: cut off");
+        assert!(sounding(plugin, true) < 1e-4, "plug-in {plugin}: hangs");
+    }
+}

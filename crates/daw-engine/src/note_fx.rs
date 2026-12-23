@@ -220,6 +220,20 @@ impl TrackNoteFxChain {
         self.configs.iter().flatten().any(NoteFxConfig::is_enabled)
     }
 
+    /// Whether the chain is sounding this sequencer voice. A note that was
+    /// already playing when the first Note FX was switched on is not here.
+    pub(crate) fn sounds(&self, voice_id: u64, pitch: u8) -> bool {
+        self.held.iter().flatten().any(|note| {
+            note.source == NoteSource::Sequencer
+                && note.tone_id == Some(voice_id)
+                && note.pitch == pitch
+        }) || self.arp_sounding.iter().flatten().any(|note| {
+            note.source == NoteSource::Sequencer
+                && note.note_id == Some(voice_id)
+                && note.pitch == pitch
+        })
+    }
+
     fn arp_config(&self) -> Option<(GridDivision, ArpMode, u8, f32)> {
         self.configs.iter().flatten().find_map(|cfg| match cfg {
             NoteFxConfig::Arpeggiator {

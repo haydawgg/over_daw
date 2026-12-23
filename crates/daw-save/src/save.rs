@@ -1,11 +1,86 @@
 //! Writing a project file without blocking the caller.
 
+use std::hash::Hasher;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 
 use daw_core::Project;
 
 use crate::paths::{check_destination, prepare_for_save};
+use crate::recovery::file_modified_nanos;
+
+/// What a song file held when this session last read or wrote it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    modified: Option<u64>,
+    len: u64,
+    contents: u64,
+}
+
+impl FileStamp {
+    /// Reads the state of the file at `path`, or `None` when it cannot be
+    /// read. Take it before loading the file: a change made in between then
+    /// counts as somebody else's.
+    #[must_use]
+    pub fn read(path: &Path) -> Option<Self> {
+        let modified = file_modified_nanos(path);
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut hasher = std::hash::DefaultHasher::new();
+        let mut buffer = vec![0_u8; 1 << 16];
+        let mut len = 0;
+        loop {
+            let read = file.read(&mut buffer).ok()?;
+            if read == 0 {
+                break;
+            }
+            hasher.write(&buffer[..read]);
+            len += read as u64;
+        }
+        Some(Self {
+            modified,
+            len,
+            contents: hasher.finish(),
+        })
+    }
+
+    /// The file's modification time in nanoseconds since the Unix epoch.
+    #[must_use]
+    pub fn modified(&self) -> Option<u64> {
+        self.modified
+    }
+
+    /// Whether the file at `path` still holds what this stamp describes. A
+    /// new modification time alone (a sync client touching the file) does
+    /// not count as a change, and neither does a file that is gone.
+    #[must_use]
+    pub fn still_matches(&self, path: &Path) -> bool {
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return !path.exists();
+        };
+        if metadata.len() == self.len
+            && self.modified.is_some()
+            && self.modified == file_modified_nanos(path)
+        {
+            return true;
+        }
+        Self::read(path).is_some_and(|now| (now.len, now.contents) == (self.len, self.contents))
+    }
+}
+
+/// What a save does with a file that is already at the destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Existing {
+    /// Fail.
+    Refuse,
+    /// Write over it.
+    Replace,
+    /// Write over it only if it is still the version this session knows.
+    /// Otherwise nothing is written and [`SaveOutcome::changed_on_disk`] is set.
+    ReplaceKnown(FileStamp),
+    /// Copy it to a new name in the same folder first, then write over it.
+    KeepCopy,
+}
 
 /// A project save whose file write may still be running.
 ///
@@ -30,12 +105,98 @@ pub struct SaveOutcome {
     pub snapshot: Project,
     /// Whether the file was written.
     pub result: std::io::Result<()>,
+    /// The file as written, for the next save's [`Existing::ReplaceKnown`].
+    pub stamp: Option<FileStamp>,
+    /// The save was refused because somebody else changed the file.
+    pub changed_on_disk: bool,
+    /// Where [`Existing::KeepCopy`] put the version that was replaced.
+    pub kept_copy: Option<PathBuf>,
 }
 
+#[derive(Default)]
+struct Written {
+    stamp: Option<FileStamp>,
+    kept_copy: Option<PathBuf>,
+}
+
+/// A failed write, and whether it failed because the file was changed by
+/// somebody else.
+struct WriteError {
+    error: std::io::Error,
+    changed_on_disk: bool,
+}
+
+impl From<std::io::Error> for WriteError {
+    fn from(error: std::io::Error) -> Self {
+        Self {
+            error,
+            changed_on_disk: false,
+        }
+    }
+}
+
+type WriteResult = Result<Written, WriteError>;
+
 enum Writer {
-    Thread(JoinHandle<std::io::Result<()>>),
+    Thread(JoinHandle<WriteResult>),
     /// Written in the foreground (or the thread could not be started).
-    Done(std::io::Result<()>),
+    Done(WriteResult),
+}
+
+fn write_project(project: &Project, path: &Path, existing: Existing) -> WriteResult {
+    let mut kept_copy = None;
+    match existing {
+        Existing::ReplaceKnown(known) if !known.still_matches(path) => {
+            return Err(WriteError {
+                error: std::io::Error::other("the song file changed since it was opened"),
+                changed_on_disk: true,
+            });
+        }
+        Existing::KeepCopy if path.exists() => kept_copy = Some(copy_beside(path)?),
+        _ => {}
+    }
+    project.save_to_file_with_overwrite(path, existing != Existing::Refuse)?;
+    Ok(Written {
+        stamp: FileStamp::read(path),
+        kept_copy,
+    })
+}
+
+/// Copies `path` to the first free "name (other version).ext" beside it.
+fn copy_beside(path: &Path) -> std::io::Result<PathBuf> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let (stem, extension) = match name.find(".overdaw") {
+        Some(at) if at > 0 => name.split_at(at),
+        _ => match name.rfind('.') {
+            Some(at) if at > 0 => name.split_at(at),
+            _ => (name.as_ref(), ""),
+        },
+    };
+    for number in 1..1000 {
+        let suffix = if number == 1 {
+            " (other version)".to_owned()
+        } else {
+            format!(" (other version {number})")
+        };
+        let copy = path.with_file_name(format!("{stem}{suffix}{extension}"));
+        match std::fs::File::create_new(&copy) {
+            Ok(mut file) => {
+                let copied = std::fs::File::open(path)
+                    .and_then(|mut source| std::io::copy(&mut source, &mut file))
+                    .and_then(|_| file.sync_all());
+                if let Err(err) = copied {
+                    let _ = std::fs::remove_file(&copy);
+                    return Err(err);
+                }
+                return Ok(copy);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::other(
+        "too many other versions of this song in its folder",
+    ))
 }
 
 impl SaveJob {
@@ -45,12 +206,28 @@ impl SaveJob {
     /// project itself reads (see [`check_destination`]) is refused.
     #[must_use]
     pub fn start(project: Project, path: PathBuf, overwrite: bool, background: bool) -> Self {
+        let existing = if overwrite {
+            Existing::Replace
+        } else {
+            Existing::Refuse
+        };
+        Self::start_with(project, path, existing, background)
+    }
+
+    /// Like [`Self::start`], choosing what happens to a file already at `path`.
+    #[must_use]
+    pub fn start_with(
+        project: Project,
+        path: PathBuf,
+        existing: Existing,
+        background: bool,
+    ) -> Self {
         let saved = prepare_for_save(&project, &path);
         let checked = project.clone();
         let destination = path.clone();
         let write = move || {
-            check_destination(&checked, &destination, None)
-                .and_then(|()| saved.save_to_file_with_overwrite(&destination, overwrite))
+            check_destination(&checked, &destination, None)?;
+            write_project(&saved, &destination, existing)
         };
         let writer = if background {
             match std::thread::Builder::new()
@@ -58,7 +235,7 @@ impl SaveJob {
                 .spawn(write)
             {
                 Ok(handle) => Writer::Thread(handle),
-                Err(err) => Writer::Done(Err(err)),
+                Err(err) => Writer::Done(Err(err.into())),
             }
         } else {
             Writer::Done(write())
@@ -98,13 +275,20 @@ impl SaveJob {
         let result = match self.writer {
             Writer::Thread(handle) => handle
                 .join()
-                .unwrap_or_else(|_| Err(std::io::Error::other("save writer panicked"))),
+                .unwrap_or_else(|_| Err(std::io::Error::other("save writer panicked").into())),
             Writer::Done(result) => result,
+        };
+        let (result, written, changed_on_disk) = match result {
+            Ok(written) => (Ok(()), written, false),
+            Err(err) => (Err(err.error), Written::default(), err.changed_on_disk),
         };
         SaveOutcome {
             path: self.path,
             snapshot: self.snapshot,
             result,
+            stamp: written.stamp,
+            changed_on_disk,
+            kept_copy: written.kept_copy,
         }
     }
 }

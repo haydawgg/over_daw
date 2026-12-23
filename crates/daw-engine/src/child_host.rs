@@ -50,7 +50,8 @@ use crate::plugin_isolation::{HostProcessor, IsolatedClient, IsolationEvent};
 /// Wire-format version exchanged in the INIT handshake. Bump it whenever
 /// layouts or required behavior changes. V9 must deliver Program Change;
 /// a V8 helper silently ignores it and renders the previous instrument.
-const CHILD_PROTOCOL_VERSION: u32 = 9;
+/// V10 restarts a live CLAP plug-in inside the helper.
+const CHILD_PROTOCOL_VERSION: u32 = 10;
 
 const MSG_INIT: u8 = 1;
 const MSG_BLOCK: u8 = 6; // Includes two sidechain planes, even for a silent key.
@@ -73,9 +74,10 @@ const BLOCK_FLAG_PARAM_OUTPUT: u8 = 0x01;
 const BLOCK_FLAG_PROCESS_FAILED: u8 = 0x02;
 /// The child's editor window is opening or open.
 const BLOCK_FLAG_EDITOR_OPEN: u8 = 0x04;
-/// The plug-in asked for a restart (CLAP `request_restart`, e.g. after a
-/// latency change). A running instance can't be reactivated across the
-/// pipe, so the DAW captures its state and remounts the slot.
+/// The child could not finish a restart its plug-in asked for (CLAP
+/// `request_restart`, e.g. after a latency change): the activation failed,
+/// or the plug-in came back with other ports than INIT_OK described. The
+/// DAW captures its state and remounts the slot.
 const BLOCK_FLAG_RESTART: u8 = 0x08;
 /// INIT_OK capability bit: the child can show the plug-in's own editor.
 const INIT_FLAG_HAS_EDITOR: u8 = 0x01;
@@ -1147,7 +1149,7 @@ pub(crate) fn resolve_host_executable() -> Option<PathBuf> {
     resolve_host_executable_from(&exe)
 }
 
-fn encode_init_message(init: &ChildInit) -> Vec<u8> {
+fn encode_init_message(init: &ChildInit, live: bool) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(
         64 + init.bundle_path.len()
             + init.plugin_id.len()
@@ -1162,7 +1164,7 @@ fn encode_init_message(init: &ChildInit) -> Vec<u8> {
     let _ = bytes.write_all(&[role_to_u8(init.role)]);
     let _ = write_u32(&mut bytes, init.sample_rate);
     let _ = write_u32(&mut bytes, init.max_frames);
-    let _ = bytes.write_all(&[init.midi_channel]);
+    let _ = bytes.write_all(&[init.midi_channel, u8::from(live)]);
     match &init.state {
         Some(blob) => {
             let _ = write_len_prefixed(&mut bytes, blob);
@@ -1319,7 +1321,7 @@ fn spawn_child_from(
             .ok_or_else(|| "plug-in host stdout unavailable".to_owned())?,
     );
     let child_slot = Arc::new(Mutex::new(Some(child)));
-    let init_bytes = encode_init_message(init);
+    let init_bytes = encode_init_message(init, matches!(mode, ChildMode::Live { .. }));
     let kill_child = || {
         if let Ok(mut slot) = child_slot.lock()
             && let Some(mut child) = slot.take()
@@ -1522,6 +1524,9 @@ pub(crate) struct LoadSpec {
     pub(crate) sample_rate: u32,
     pub(crate) max_frames: usize,
     pub(crate) midi_channel: u8,
+    /// Playing in the DAW. An offline render keeps one activation: its
+    /// latency must not move under the file being written.
+    pub(crate) live: bool,
     pub(crate) state: Option<Vec<u8>>,
 }
 
@@ -1529,12 +1534,57 @@ pub(crate) struct LoadSpec {
 /// instance's main half lives on the main thread (`child_main.rs`); an LV2
 /// instance stays here whole, as lilv's world cannot change threads.
 enum Hosted {
-    Clap(Box<ClapAudioNode>),
+    Clap(ClapHosted),
     #[cfg(lv2_host)]
     Lv2(Box<crate::lv2_host::Lv2Instance>),
     /// The block processor; the instance is on the main thread.
     #[cfg(target_os = "linux")]
     Vst3(Box<crate::vst3_host::Vst3Audio>),
+}
+
+/// A CLAP plug-in's audio half, and what a restart has to carry over.
+struct ClapHosted {
+    /// `None` after a failed restart: the slot passes audio through until
+    /// the DAW remounts it.
+    node: Option<Box<ClapAudioNode>>,
+    midi_channel: u8,
+    live: bool,
+    bypassed: bool,
+}
+
+impl ClapHosted {
+    /// Restarts the plug-in in place. Returns whether the DAW must remount
+    /// the slot instead.
+    fn restart(&mut self, main: &MainLink) -> bool {
+        if !self.live {
+            return true;
+        }
+        let Some(mut node) = self.node.take() else {
+            return false;
+        };
+        let ports = node.child_io();
+        node.stop_processing();
+        let restarted = main
+            .call(|reply| MainRequest::RestartClap(node, reply))
+            .unwrap_or_else(|| Err("the plug-in host's main thread stopped".to_owned()));
+        match restarted {
+            Ok(mut node) => {
+                if self.midi_channel != 0 {
+                    node.set_midi_channel(self.midi_channel);
+                }
+                if self.bypassed {
+                    node.set_bypassed(true);
+                }
+                let remount = node.child_io() != ports;
+                self.node = Some(node);
+                remount
+            }
+            Err(err) => {
+                eprintln!("overdaw-plugin-host: restart failed: {err}");
+                true
+            }
+        }
+    }
 }
 
 impl Hosted {
@@ -1570,10 +1620,30 @@ impl Hosted {
             #[cfg(not(lv2_host))]
             return Err("this overdaw-plugin-host was built without LV2 support".to_owned());
         }
+        let (midi_channel, live) = (spec.midi_channel, spec.live);
         let (node, report) = main
             .call(|reply| MainRequest::LoadClap(Box::new(spec), reply))
             .ok_or_else(|| "the plug-in host's main thread stopped".to_owned())??;
-        Ok((Self::Clap(node), report))
+        Ok((
+            Self::Clap(ClapHosted {
+                node: Some(node),
+                midi_channel,
+                live,
+                bypassed: false,
+            }),
+            report,
+        ))
+    }
+
+    /// Restarts a CLAP plug-in that asked for it. Returns whether the DAW
+    /// must remount the slot instead. (VST3 restarts on its main thread;
+    /// LV2 has no such request.)
+    fn restart(&mut self, main: &MainLink) -> bool {
+        match self {
+            Self::Clap(clap) => clap.restart(main),
+            #[cfg(any(lv2_host, target_os = "linux"))]
+            _ => false,
+        }
     }
 
     /// Runs one block. Returns the BLOCK_OUT status flags.
@@ -1590,7 +1660,18 @@ impl Hosted {
         events: &[IsolationEvent],
     ) -> u8 {
         match self {
-            Self::Clap(node) => {
+            Self::Clap(clap) => {
+                for event in events {
+                    if event.kind == crate::plugin_isolation::EVENT_BYPASS {
+                        clap.bypassed = event.a != 0;
+                    }
+                }
+                let Some(node) = &mut clap.node else {
+                    let kept = in_l.len().min(out_l.len()).min(frames);
+                    out_l[..kept].copy_from_slice(&in_l[..kept]);
+                    out_r[..kept].copy_from_slice(&in_r[..kept]);
+                    return 0;
+                };
                 for event in events {
                     apply_event(node, event);
                 }
@@ -1616,12 +1697,12 @@ impl Hosted {
         }
     }
 
-    /// The plug-in's latency now: CLAP's from its activation (a change
-    /// restarts it), LV2's latency port after the last run, VST3's after
+    /// The plug-in's latency now: CLAP's from its last activation (a
+    /// change restarts it), LV2's latency port after the last run, VST3's after
     /// its last restart.
     fn latency(&self) -> u32 {
         match self {
-            Self::Clap(node) => node.plugin_latency(),
+            Self::Clap(clap) => clap.node.as_ref().map_or(0, |node| node.plugin_latency()),
             #[cfg(lv2_host)]
             Self::Lv2(instance) => instance.latency(),
             #[cfg(target_os = "linux")]
@@ -1705,7 +1786,7 @@ fn run_protocol(main: MainLink) -> i32 {
                     .map(|b| String::from_utf8_lossy(&b).into_owned());
                 let plugin_name = read_len_prefixed(&mut input, MAX_STRING_BYTES)
                     .map(|b| String::from_utf8_lossy(&b).into_owned());
-                let (role_raw, sample_rate, max_frames, midi_channel, state_len) = (
+                let (role_raw, sample_rate, max_frames, midi_channel, live, state_len) = (
                     read_exact_vec(&mut input, 1)
                         .ok()
                         .and_then(|v| v.first().copied()),
@@ -1714,6 +1795,7 @@ fn run_protocol(main: MainLink) -> i32 {
                     read_exact_vec(&mut input, 1)
                         .ok()
                         .and_then(|v| v.first().copied()),
+                    read_exact_vec(&mut input, 1).is_ok_and(|v| v == [1]),
                     read_u32(&mut input).ok(),
                 );
                 let parsed = (|| -> Result<(), String> {
@@ -1749,6 +1831,7 @@ fn run_protocol(main: MainLink) -> i32 {
                         max_frames: (max_frames.unwrap_or(4096) as usize)
                             .clamp(1, crate::MAX_BLOCK_FRAMES),
                         midi_channel: midi_channel.unwrap_or(0).min(15),
+                        live,
                         state,
                     };
                     let (new_hosted, report) = Hosted::load(&main, spec)?;
@@ -1816,6 +1899,9 @@ fn run_protocol(main: MainLink) -> i32 {
                 }
                 let mut out_l = vec![0.0_f32; frames];
                 let mut out_r = vec![0.0_f32; frames];
+                // Before this block's events, so none is lost with the old
+                // activation.
+                let remount = main.restart.swap(false, Ordering::AcqRel) && hosted.restart(&main);
                 let mut flags = hosted.process(
                     &in_l,
                     &in_r,
@@ -1831,7 +1917,7 @@ fn run_protocol(main: MainLink) -> i32 {
                 if main.editor.load(Ordering::Acquire) {
                     flags |= BLOCK_FLAG_EDITOR_OPEN;
                 }
-                if main.restart.swap(false, Ordering::AcqRel) {
+                if remount {
                     flags |= BLOCK_FLAG_RESTART;
                 }
                 let latency = hosted.latency();
@@ -1911,7 +1997,9 @@ fn run_protocol(main: MainLink) -> i32 {
             MSG_SHUTDOWN => {
                 // Stop processing here, on the audio thread, before the
                 // main thread deactivates and destroys the plug-in.
-                if let Some(Hosted::Clap(node)) = hosted.as_mut() {
+                if let Some(Hosted::Clap(clap)) = hosted.as_mut()
+                    && let Some(node) = &mut clap.node
+                {
                     node.stop_processing();
                 }
                 return 0;
@@ -2324,7 +2412,7 @@ mod tests {
         let err = run_init_handshake(
             std::io::BufWriter::new(req_w),
             std::io::BufReader::new(resp_r),
-            encode_init_message(&init),
+            encode_init_message(&init, true),
             &init.plugin_id,
             Duration::from_millis(40),
             || {

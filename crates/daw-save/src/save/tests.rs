@@ -72,3 +72,72 @@ fn a_save_never_overwrites_media_the_project_uses() {
     assert!(outcome.result.is_err());
     assert_eq!(std::fs::read(&wav).unwrap(), b"audio");
 }
+
+#[test]
+fn a_save_refuses_a_song_somebody_else_changed_and_can_keep_their_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Song.overdaw.json");
+    let mut project = Project::demo_4bar();
+    project.name = "Mine".to_owned();
+    let first = SaveJob::start(project.clone(), path.clone(), false, false).finish();
+    let known = first.stamp.expect("a finished save knows its file");
+
+    // Saving again over the file this session wrote needs no question.
+    project.name = "Mine, later".to_owned();
+    let second = SaveJob::start_with(
+        project.clone(),
+        path.clone(),
+        Existing::ReplaceKnown(known),
+        true,
+    )
+    .finish();
+    second.result.unwrap();
+    let known = second.stamp.unwrap();
+
+    let mut theirs = Project::demo_4bar();
+    theirs.name = "Theirs".to_owned();
+    theirs.save_to_file(&path).unwrap();
+    for background in [false, true] {
+        let refused = SaveJob::start_with(
+            project.clone(),
+            path.clone(),
+            Existing::ReplaceKnown(known),
+            background,
+        )
+        .finish();
+        assert!(refused.result.is_err() && refused.changed_on_disk);
+        assert_eq!(Project::load_from_file(&path).unwrap().name, "Theirs");
+    }
+
+    // An older copy already kept beside the song is not touched.
+    std::fs::write(dir.path().join("Song (other version).overdaw.json"), b"old").unwrap();
+    let replaced = SaveJob::start_with(project, path.clone(), Existing::KeepCopy, true).finish();
+    replaced.result.unwrap();
+    assert_eq!(Project::load_from_file(&path).unwrap().name, "Mine, later");
+    let kept = replaced.kept_copy.unwrap();
+    assert_eq!(kept, dir.path().join("Song (other version 2).overdaw.json"));
+    assert_eq!(Project::load_from_file(&kept).unwrap().name, "Theirs");
+}
+
+#[test]
+fn a_new_file_time_alone_is_not_a_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Song.json");
+    std::fs::write(&path, b"same").unwrap();
+    let stamp = FileStamp::read(&path).unwrap();
+    let touch = |seconds| {
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(seconds))
+            .unwrap();
+    };
+    touch(5);
+    assert!(stamp.still_matches(&path));
+    std::fs::write(&path, b"diff").unwrap();
+    touch(9);
+    assert!(!stamp.still_matches(&path), "same length, other contents");
+    std::fs::remove_file(&path).unwrap();
+    assert!(stamp.still_matches(&path), "nothing left to replace");
+}

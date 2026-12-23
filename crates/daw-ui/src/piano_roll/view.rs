@@ -111,7 +111,11 @@ impl PianoRollView {
         };
 
         // Refresh visible rows for this clip/mode before any pointer math.
-        self.visible_pitches = self.compute_visible_pitches(project, track_id, clip_id);
+        // Not while notes are being dragged: in the folded views the rows
+        // follow the notes, and would shift under the pointer.
+        if !matches!(self.drag, PianoDrag::Moving { .. }) {
+            self.visible_pitches = self.compute_visible_pitches(project, track_id, clip_id);
+        }
 
         // Live chord-name sources (Feature 2): selected notes, else notes
         // sounding at the playhead during playback, else flashed pitches.

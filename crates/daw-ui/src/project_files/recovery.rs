@@ -78,10 +78,11 @@ impl DawApp {
             return true;
         }
         let origin = self.doc.path.clone();
+        let origin_modified = self.doc.on_disk.and_then(|stamp| stamp.modified());
         let Some(recovery) = self.files.recovery.as_mut() else {
             return false;
         };
-        match recovery.start_write(origin, &self.project) {
+        match recovery.start_write(origin, origin_modified, &self.project) {
             Ok(()) if wait => self.reap_recovery_writer(true, ui_time),
             // Started, but not yet confirmed on disk.
             Ok(()) => false,
@@ -253,7 +254,9 @@ impl DawApp {
         // lands them in safe mode (editing/saving work,
         // playback preparation is withheld).
         let recovered_with_repairs = !repair_notes.is_empty();
+        let on_disk = origin.as_deref().and_then(daw_save::FileStamp::read);
         self.replace_project(sanitized, origin, true, ui_time);
+        self.doc.on_disk = on_disk;
         // Clear `previous` *now*: `write_recovery` early-returns while a
         // previous snapshot is pending, and leaving it set would redraw
         // this modal every frame (an infinite loop). The local `path`

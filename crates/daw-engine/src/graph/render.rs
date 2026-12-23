@@ -312,8 +312,17 @@ impl NoteSink for TrackMixer {
             // A Note FX track's voices carry the transformed pitch (chord
             // tones, scale snaps, arp steps), which the new sequence cannot
             // match by note id and pitch. The chain still holds each note by
-            // its source identity, so it alone decides which voices stop.
-            if !self.channels[index].note_fx.has_enabled() {
+            // its source identity, so it alone decides which of its voices
+            // stop. Notes from before Note FX was switched on sound raw and
+            // are matched like any other.
+            if self.channels[index].note_fx.has_enabled() {
+                let slot = &mut self.channels[index];
+                let chain = &slot.note_fx;
+                slot.synth
+                    .release_held_sequencer_voices_except(|nid, pitch| {
+                        chain.sounds(nid, pitch) || keep(tid, nid, pitch)
+                    });
+            } else {
                 self.channels[index]
                     .synth
                     .release_sequencer_voices_except(|nid, pitch| keep(tid, nid, pitch));
@@ -347,16 +356,19 @@ impl NoteSink for TrackMixer {
                 }
             }
         }
+        // The chain has released its own notes above.
         let channels = &self.channels;
-        let fx_track = |track_id: u64| {
-            channels
-                .iter()
-                .any(|c| c.in_use && c.track_id == track_id && c.note_fx.has_enabled())
+        let chain_sounds = |track_id: u64, nid: u64, pitch: u8| {
+            channels.iter().any(|c| {
+                c.in_use
+                    && c.track_id == track_id
+                    && c.note_fx.has_enabled()
+                    && c.note_fx.sounds(nid, pitch)
+            })
         };
-        // Note FX tracks were released through their chain above.
         self.clap_rack
             .release_sequencer_notes_except(&mut |tid, nid, pitch| {
-                fx_track(tid) || keep(tid, nid, pitch)
+                chain_sounds(tid, nid, pitch) || keep(tid, nid, pitch)
             });
         self.release_edited_hardware_notes(keep);
     }
