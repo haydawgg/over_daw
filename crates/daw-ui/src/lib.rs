@@ -422,6 +422,8 @@ impl DawApp {
     }
 
     fn desktop() -> Self {
+        // Can be many gigabytes; the window doesn't wait for it.
+        std::thread::spawn(daw_engine::remove_leftover_decodes);
         let available_hosts = list_available_hosts();
         let default_host_id = available_hosts.iter().find(|h| h.is_default).map(|h| h.id);
         let available_devices = list_output_devices(default_host_id).unwrap_or_default();
@@ -527,6 +529,7 @@ impl DawApp {
             },
             doc: app_state::Document {
                 path: None,
+                on_disk: None,
                 generation: 0,
                 title_draft: None,
                 recent: settings.recent_projects.clone(),

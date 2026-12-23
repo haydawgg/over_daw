@@ -342,6 +342,9 @@ pub struct TransportBar {
     pub playhead_tick: u64,
     pub sample_rate: u32,
     pending_seek_generation: u64,
+    /// How many times the playhead was moved by hand (ruler, marker,
+    /// command). Tells a jump apart from playback that merely advanced.
+    pub(crate) seeks: u64,
     requested_playing: Option<bool>,
     last_seek_tick: Option<u64>,
     /// Recent tap-tempo presses (`ui` time, seconds).
@@ -382,6 +385,7 @@ impl Default for TransportBar {
             playhead_tick: 0,
             sample_rate: 48_000,
             pending_seek_generation: 0,
+            seeks: 0,
             requested_playing: None,
             last_seek_tick: None,
             taps: Vec::new(),
@@ -761,6 +765,7 @@ impl TransportBar {
         cmd_tx: Option<&mut EngineCommands>,
     ) {
         self.playhead_tick = tick;
+        self.seeks = self.seeks.wrapping_add(1);
         transport.playhead_tick = tick;
         if let Some(tx) = cmd_tx {
             self.pending_seek_generation = self.pending_seek_generation.saturating_add(1);

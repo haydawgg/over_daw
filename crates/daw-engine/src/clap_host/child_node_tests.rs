@@ -1409,3 +1409,124 @@ fn installed_editors_open() {
     eprintln!("{} editors checked", plugins.len());
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// Compiles the CLAP fixture whose latency arrives late and hands its path
+/// to `run`. The helper loads CLAP bundles only from the search folders, so
+/// `test` runs again in a process of its own with the fixture's folder among
+/// them. Skips without a C compiler.
+#[cfg(target_os = "linux")]
+fn with_late_latency_fixture(test: &str, run: impl FnOnce(&str)) {
+    const BUNDLE: &str = "OVERDAW_TEST_LATE_LATENCY_CLAP";
+    if let Ok(bundle) = std::env::var(BUNDLE) {
+        run(&bundle);
+        return;
+    }
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/clap/late_latency.c");
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("late.clap");
+    let compiler = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+    let built = std::process::Command::new(&compiler)
+        .args(["-shared", "-fPIC", "-O1", "-o"])
+        .arg(&bundle)
+        .arg(source)
+        .status()
+        .is_ok_and(|status| status.success());
+    if !built {
+        eprintln!("skipping: could not compile the CLAP test plug-in with {compiler:?}");
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("clap_host::child_node_tests::{test}")])
+        .env("CLAP_PATH", dir.path())
+        .env(BUNDLE, &bundle)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "{text}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The helper restarts the running instance: the new latency reaches the
+/// live node, its settings stay, and the DAW never has to load it again
+/// (a fresh instance would only ask once more).
+#[cfg(target_os = "linux")]
+#[test]
+fn clap_restart_for_a_late_latency_keeps_the_running_instance() {
+    with_late_latency_fixture(
+        "clap_restart_for_a_late_latency_keeps_the_running_instance",
+        |bundle| {
+            let (mut loaded, mut node) = spawn_child_node(
+                bundle,
+                "org.overdaw.test.late",
+                "Late Latency",
+                ClapPluginRole::Effect(0),
+                48_000,
+                256,
+                None,
+                true,
+            )
+            .expect(HOST_REQUIRED);
+            let ring = node.latency();
+            node.queue_param_value(1, 0.5);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            while node.latency() != ring + 512 {
+                render(&mut node, 0.25, 4);
+                assert!(!node.processing_failed());
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "latency remained {}",
+                    node.latency()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            for _ in 0..20 {
+                let (left, _) = render(&mut node, 0.25, 4);
+                assert!(left.iter().all(|s| s.is_finite()));
+                assert!(!loaded.take_reload_requested(), "nothing left to reload");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(node.latency(), ring + 512);
+            let (left, _) = render(&mut node, 0.25, 32);
+            assert!(
+                (left.last().unwrap() - 0.125).abs() < 1e-6,
+                "the gain set before the restart still applies"
+            );
+            let state = loaded.save_state().unwrap();
+            assert_eq!(state, 0.5_f64.to_le_bytes());
+            loaded.deactivate_node(node);
+        },
+    );
+}
+
+/// Other ports than the DAW was told about still need a reload.
+#[cfg(target_os = "linux")]
+#[test]
+fn clap_restart_with_other_ports_asks_for_a_reload() {
+    with_late_latency_fixture(
+        "clap_restart_with_other_ports_asks_for_a_reload",
+        |bundle| {
+            let (mut loaded, mut node) = spawn_child_node(
+                bundle,
+                "org.overdaw.test.late-ports",
+                "Late Ports",
+                ClapPluginRole::Effect(0),
+                48_000,
+                256,
+                None,
+                true,
+            )
+            .expect(HOST_REQUIRED);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            while !loaded.take_reload_requested() {
+                render(&mut node, 0.25, 4);
+                assert!(!node.processing_failed());
+                assert!(std::time::Instant::now() < deadline, "no reload request");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            loaded.deactivate_node(node);
+        },
+    );
+}

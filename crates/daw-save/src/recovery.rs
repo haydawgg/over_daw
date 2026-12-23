@@ -27,21 +27,22 @@ pub const SNAPSHOT_INTERVAL_SECS: f64 = 10.0;
 pub struct RecoverySnapshot {
     pub origin: Option<PathBuf>,
     /// The origin file's modification time (nanoseconds since the Unix
-    /// epoch) when the snapshot was written. A later time at restore means
-    /// another window, machine or sync client changed the song since.
+    /// epoch) when this session last opened or saved it. Another time at
+    /// restore means another window, machine or sync client changed the song.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_modified: Option<u64>,
     pub project: Project,
 }
 
 impl RecoverySnapshot {
-    /// Whether the origin file was changed after this snapshot was taken,
-    /// so restoring over it and saving would replace newer work.
+    /// Whether somebody else changed the origin file since the session that
+    /// wrote this snapshot last read or saved it, so restoring over it and
+    /// saving would replace newer work.
     #[must_use]
     pub fn origin_changed_on_disk(&self) -> bool {
         match (&self.origin, self.origin_modified) {
             (Some(origin), Some(recorded)) => {
-                file_modified_nanos(origin).is_some_and(|now| now > recorded)
+                file_modified_nanos(origin).is_some_and(|now| now != recorded)
             }
             _ => false,
         }
@@ -367,14 +368,16 @@ impl RecoveryStore {
             && self.path.is_file()
     }
 
-    /// Starts writing `project` (opened from or saved to `origin`) as this
-    /// session's snapshot on a worker thread. Returns [`std::io::ErrorKind::WouldBlock`]
+    /// Starts writing `project` (opened from or saved to `origin`, whose
+    /// file was then last modified at `origin_modified`) as this session's
+    /// snapshot on a worker thread. Returns [`std::io::ErrorKind::WouldBlock`]
     /// until the previous write is collected by [`Self::reap`]. If the
     /// thread cannot start, nothing is remembered as written, so the next
     /// attempt retries the same state.
     pub fn start_write(
         &mut self,
         origin: Option<PathBuf>,
+        origin_modified: Option<u64>,
         project: &Project,
     ) -> std::io::Result<()> {
         if self.writer.is_some() {
@@ -386,16 +389,15 @@ impl RecoveryStore {
         self.last_written = Some(project.clone());
         let mut backup_project = project.clone();
         backup_project.sanitize_floats_for_save();
-        let mut backup = RecoverySnapshot {
+        let backup = RecoverySnapshot {
             origin,
-            origin_modified: None,
+            origin_modified,
             project: backup_project,
         };
         let path = self.path.clone();
         let spawned = std::thread::Builder::new()
             .name("overdaw-recovery".into())
             .spawn(move || {
-                backup.origin_modified = backup.origin.as_deref().and_then(file_modified_nanos);
                 if let Some(dir) = path.parent() {
                     std::fs::create_dir_all(dir)?;
                 }

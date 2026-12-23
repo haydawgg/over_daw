@@ -22,7 +22,7 @@ Run from the repository root.
 cargo build -p daw-engine --bin overdaw-plugin-host
 cargo test -p daw-engine --lib pdc_live_engine_matches_offline_rendering
 cargo test -p daw-engine --lib cross_pass_sidechain_impulse_alignment
-cargo test -p daw-ui --bin daw-ui audio_loop_take_offsets_follow_record_latency
+cargo test -p daw-ui --bin daw-ui audio_loop_takes_stay_a_cycle_apart_at_any_record_latency
 ```
 
 ## 1. Recording latency and monitoring

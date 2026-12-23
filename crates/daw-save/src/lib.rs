@@ -29,7 +29,7 @@ pub use paths::{check_destination, relativize_paths, resolve_paths};
 pub use recovery::{
     ReadSnapshotError, RecoverySnapshot, RecoveryStore, file_modified_nanos, read_snapshot,
 };
-pub use save::{SaveJob, SaveOutcome};
+pub use save::{Existing, FileStamp, SaveJob, SaveOutcome};
 
 /// The per-user OverDAW data directory (`%LOCALAPPDATA%\OverDAW` on
 /// Windows, `~/Library/Application Support/OverDAW` on macOS,

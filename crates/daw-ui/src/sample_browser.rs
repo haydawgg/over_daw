@@ -64,6 +64,19 @@ pub(crate) struct SampleBrowser {
     pub(crate) is_scanning: bool,
     scan_session: Arc<AtomicU64>,
     scan_rx: Option<mpsc::Receiver<(u64, Vec<PathBuf>)>>,
+    /// The files the filter lets through, kept until something they depend
+    /// on changes: a big library is far too long to filter every frame.
+    shown: Option<(ShownKey, Arc<[PathBuf]>)>,
+}
+
+/// What [`SampleBrowser::filtered`] was computed from.
+#[derive(PartialEq)]
+struct ShownKey {
+    /// The scanned list itself: a new scan replaces it.
+    files: (*const PathBuf, usize),
+    needle: String,
+    /// The favorites, while only they are shown.
+    favorites: Option<Vec<PathBuf>>,
 }
 
 impl Default for SampleBrowser {
@@ -89,6 +102,7 @@ impl Default for SampleBrowser {
             is_scanning: false,
             scan_session: Arc::new(AtomicU64::new(0)),
             scan_rx: None,
+            shown: None,
         }
     }
 }
@@ -158,6 +172,7 @@ impl SampleBrowser {
         while let Ok((session, files)) = rx.try_recv() {
             if session == self.scan_session.load(Ordering::Relaxed) {
                 self.files = files;
+                self.shown = None;
                 self.is_scanning = false;
             }
         }
@@ -210,21 +225,35 @@ impl SampleBrowser {
         self.refresh();
     }
 
-    fn filtered(&self) -> Vec<PathBuf> {
-        let needle = self.filter.trim().to_lowercase();
-        self.files
+    fn filtered(&mut self) -> Arc<[PathBuf]> {
+        let key = ShownKey {
+            files: (self.files.as_ptr(), self.files.len()),
+            needle: self.filter.trim().to_lowercase(),
+            favorites: self.show_favorites_only.then(|| self.favorites.clone()),
+        };
+        if let Some((shown_for, files)) = &self.shown
+            && *shown_for == key
+        {
+            return files.clone();
+        }
+        let files: Arc<[PathBuf]> = self
+            .files
             .iter()
             .filter(|path| {
-                if self.show_favorites_only && !self.favorites.contains(path) {
+                if let Some(favorites) = &key.favorites
+                    && !favorites.contains(path)
+                {
                     return false;
                 }
-                needle.is_empty()
-                    || path
-                        .file_name()
-                        .is_some_and(|name| name.to_string_lossy().to_lowercase().contains(&needle))
+                key.needle.is_empty()
+                    || path.file_name().is_some_and(|name| {
+                        name.to_string_lossy().to_lowercase().contains(&key.needle)
+                    })
             })
             .cloned()
-            .collect()
+            .collect();
+        self.shown = Some((key, files.clone()));
+        files
     }
 }
 
@@ -1097,7 +1126,7 @@ BrowserTab::Templates => {
 }
                 BrowserTab::Samples => {
                 let files = self.samples.filtered();
-                self.samples.dragging = false;
+                let was_dragging = std::mem::take(&mut self.samples.dragging);
                 // Up/Down steps the selection and auditions immediately,
                 // scoped to when this browser actually owns focus (a press
                 // inside the panel) so arrows elsewhere keep their meaning.
@@ -1140,10 +1169,14 @@ BrowserTab::Templates => {
                         self.toggle_sample_preview(&next);
                     }
                 }
+                // Only the rows in view are laid out, so a library of any
+                // size costs the same.
+                let row_height = ui.spacing().interact_size.y;
+                let mut drawn = 0..0;
                 egui::ScrollArea::vertical()
                     .id_salt("sample_browser_files")
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
+                    .show_rows(ui, row_height, files.len().max(1), |ui, rows| {
                         if files.is_empty() {
                             ui.label(
                                 egui::RichText::new(if self.samples.folders.is_empty() {
@@ -1156,7 +1189,8 @@ BrowserTab::Templates => {
                             );
                             return;
                         }
-                        for path in files {
+                        drawn = rows.start..rows.end.min(files.len());
+                        for path in &files[drawn.clone()] {
                             let is_previewing = self.samples.previewing.as_deref()
                                 == Some(path.as_path())
                                 || self.samples.preview_pending.as_deref() == Some(path.as_path());
@@ -1168,8 +1202,11 @@ BrowserTab::Templates => {
                                     .map(|name| name.to_string_lossy().into_owned())
                                     .unwrap_or_else(|| path.display().to_string())
                             );
-                            let is_favorite = self.samples.favorites.contains(&path);
-                            let resp = ui.horizontal(|ui| {
+                            let is_favorite = self.samples.favorites.contains(path);
+                            let row = egui::vec2(ui.available_width(), row_height);
+                            let layout = egui::Layout::left_to_right(egui::Align::Center);
+                            let resp = ui.allocate_ui_with_layout(row, layout, |ui| {
+                                ui.set_min_height(row_height);
                                 if ui
                                     .add(
                                         theme::Button::new(if is_favorite { "★" } else { "☆" })
@@ -1183,7 +1220,7 @@ BrowserTab::Templates => {
                                     })
                                     .clicked()
                                 {
-                                    self.samples.toggle_favorite(&path);
+                                    self.samples.toggle_favorite(path);
                                 }
                                 ui.add(
                                     egui::Button::selectable(is_selected, label)
@@ -1208,6 +1245,18 @@ BrowserTab::Templates => {
                             }
                         }
                     });
+                // Scrolling can take the dragged row out of view, and with it
+                // the widget that reports the drag. The drag goes on.
+                if was_dragging
+                    && let Some(selected) = &self.samples.selected
+                    && !files[drawn].contains(selected)
+                {
+                    if ui.input(|input| input.pointer.primary_down()) {
+                        self.samples.dragging = true;
+                    } else if self.samples.drop_candidate.is_none() {
+                        self.samples.drop_candidate = Some(selected.clone());
+                    }
+                }
                 }
                 }
             });
@@ -1271,7 +1320,7 @@ mod tests {
         browser.toggle_favorite(&kick);
         assert!(browser.favorites.contains(&kick));
         browser.show_favorites_only = true;
-        assert_eq!(browser.filtered(), vec![kick.clone()]);
+        assert_eq!(browser.filtered().to_vec(), vec![kick.clone()]);
         browser.toggle_favorite(&kick);
         assert!(browser.filtered().is_empty());
 

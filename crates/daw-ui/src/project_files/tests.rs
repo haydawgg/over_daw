@@ -1636,3 +1636,85 @@ fn a_project_named_at_launch_opens_after_the_recovery_prompt_is_answered() {
     assert_eq!(app.doc.path.as_deref(), Some(song.as_path()));
     assert_eq!(app.project.name, "Requested");
 }
+
+/// A song at `path` opened by a session, then saved by somebody else.
+fn song_changed_behind_a_session(dir: &Path) -> (DawApp, PathBuf) {
+    let song = dir.join("Song.overdaw.json");
+    let mut original = empty_project();
+    original.name = "Original".to_owned();
+    original.save_to_file(&song).unwrap();
+    let mut app = DawApp::new();
+    app.files.recovery = None;
+    app.request_project_action(ProjectAction::Open(song.clone()), 0.0);
+    assert_eq!(app.project.name, "Original");
+    let mut theirs = original;
+    theirs.name = "Newer, from the other window".to_owned();
+    theirs.save_to_file(&song).unwrap();
+    app.project.name = "Mine".to_owned();
+    app.update_dirty_state();
+    (app, song)
+}
+
+#[test]
+fn save_asks_before_replacing_a_song_somebody_else_changed() {
+    let name = |path: &Path| Project::load_from_file(path).unwrap().name;
+    for background in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, song) = song_changed_behind_a_session(dir.path());
+        app.files.background_saves = background;
+        app.save_project_or_pick(false, 0.1);
+        app.poll_pending_save(true, 0.2);
+        assert_eq!(name(&song), "Newer, from the other window");
+        assert!(app.edits.is_dirty() && app.files.modal_open());
+
+        // Cancel keeps both, and the next Save asks again.
+        app.resolve_save_conflict(save::ConflictChoice::Cancel, 0.3);
+        assert!(!app.files.modal_open());
+        app.save_project_or_pick(false, 0.4);
+        app.poll_pending_save(true, 0.5);
+        assert!(app.files.modal_open());
+
+        // Replacing keeps the other version beside the song.
+        app.resolve_save_conflict(save::ConflictChoice::Replace, 0.6);
+        app.poll_pending_save(true, 0.7);
+        assert_eq!(name(&song), "Mine");
+        assert_eq!(
+            name(&dir.path().join("Song (other version).overdaw.json")),
+            "Newer, from the other window"
+        );
+        assert!(!app.edits.is_dirty() && !app.files.modal_open());
+        let (status, _) = app.toast_state();
+        assert!(status.is_some_and(|text| text.contains("now “Song (other version)")));
+
+        // The song is this session's again: no more questions.
+        app.project.name = "Mine, later".to_owned();
+        app.update_dirty_state();
+        app.save_project_or_pick(false, 0.8);
+        app.poll_pending_save(true, 0.9);
+        assert_eq!(name(&song), "Mine, later");
+    }
+}
+
+#[test]
+fn closing_with_save_waits_for_the_answer_about_a_changed_song() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, song) = song_changed_behind_a_session(dir.path());
+    app.request_project_action(ProjectAction::New, 0.1);
+    app.apply_project_guard_choice("Save", 0.2);
+    assert_eq!(app.project.name, "Mine", "the project was not replaced yet");
+    app.resolve_save_conflict(save::ConflictChoice::SaveAs, 0.3);
+    assert!(matches!(
+        app.files.picker.take(),
+        Some(FilePicker::SaveProject {
+            before_action: true
+        })
+    ));
+    let copy = dir.path().join("Mine.overdaw.json");
+    app.save_project_as(copy.clone(), false, true, 0.4);
+    assert_eq!(Project::load_from_file(&copy).unwrap().name, "Mine");
+    assert_eq!(
+        Project::load_from_file(&song).unwrap().name,
+        "Newer, from the other window"
+    );
+    assert_ne!(app.project.name, "Mine", "the waiting action went ahead");
+}

@@ -321,13 +321,13 @@ pub(super) enum ParkedSamples {
     Pending {
         tail: Vec<f32>,
         expected: usize,
-        offset_ms: f32,
+        offset_ms: f64,
     },
     /// On-disk take plus the record offset still to apply when it is read
     /// back (`0.0` when the parked file already has the offset applied).
     File {
         path: std::path::PathBuf,
-        offset_ms: f32,
+        offset_ms: f64,
     },
 }
 
@@ -413,13 +413,26 @@ struct RecordingDestination {
     name: String,
 }
 
+/// Where a loop recording began when that was not the loop's first tick.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct LoopLead {
+    /// Began inside the loop: seconds from the loop start to the recording
+    /// start. The first pass is padded with this much silence, so every pass
+    /// lines up with the loop.
+    missing_secs: f64,
+    /// Began before the loop: seconds recorded ahead of its first pass.
+    pickup_secs: f64,
+}
+
 #[derive(Clone)]
 struct FinalizeSettings {
     /// Exclusive punch boundary in input frames, after latency correction.
     max_frames: Option<usize>,
+    /// Song tick of the stored take's first frame.
     start_tick: u64,
     offset_ms: f32,
     loop_span: Option<(u64, u64)>,
+    loop_lead: LoopLead,
     input_counters: Option<(u64, u64)>,
     /// Project file the take belongs to (for the transaction manifest).
     project_path: Option<PathBuf>,

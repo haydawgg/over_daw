@@ -113,6 +113,9 @@ pub(crate) struct AutoWriteSession {
     pub(crate) mode: crate::timeline::AutoWriteMode,
     pub(crate) start_tick: u64,
     pub(crate) last_write_tick: u64,
+    /// [`crate::transport::TransportBar::seeks`] at the last write: another
+    /// count now means the playhead jumped instead of playing on.
+    pub(crate) seeks: u64,
     pub(crate) last_value: f32,
     /// UI time of the last write into this lane (control or heartbeat).
     pub(crate) last_call: f64,
@@ -259,6 +262,7 @@ impl DawApp {
             return;
         }
         let tick = self.transport.playhead_tick;
+        let seeks = self.transport.seeks;
         let restart = existing.is_none();
         let index = if let Some(index) = existing {
             index
@@ -293,6 +297,7 @@ impl DawApp {
                 mode,
                 start_tick: tick,
                 last_write_tick: tick,
+                seeks,
                 last_value: value,
                 last_call: ui_time,
                 last_input: ui_time,
@@ -304,21 +309,26 @@ impl DawApp {
             });
             self.auto_write.sessions.len() - 1
         };
-        // A backward playhead jump (loop wrap or seek) closes the current
-        // write span cleanly: the finished span is thinned in place below
-        // and a new span starts at the jump target, instead of one
-        // segment stretching across the discontinuity.
+        // A playhead jump (loop wrap, or a seek either way) closes the
+        // current write span cleanly: the finished span is thinned in place
+        // below and a new span starts at the jump target, instead of one
+        // segment stretching across the discontinuity. Nothing was played
+        // between the two, so what the lane holds there is kept.
         let mut split_span: Option<(u64, u64)> = None;
         let (from, to) = {
             let session = &mut self.auto_write.sessions[index];
-            if tick < session.last_write_tick {
+            let jumped = tick < session.last_write_tick || seeks != session.seeks;
+            session.seeks = seeks;
+            if jumped {
                 split_span = Some((session.start_tick, session.last_write_tick));
                 session.start_tick = tick;
+                (tick, tick)
+            } else {
+                (session.last_write_tick, tick)
             }
-            (session.last_write_tick.min(tick), tick)
         };
         // Pre-write boundary anchor: when a span begins (fresh session or
-        // after a backward jump), pin the tick just before it to the
+        // after a jump), pin the tick just before it to the
         // underlying (pre-gesture) value, so the span before the gesture
         // keeps sounding exactly as it did — on an existing lane, and
         // just as much on a disabled lane whose stale points are about
@@ -327,8 +337,8 @@ impl DawApp {
         let pre_anchor = if (restart || split_span.is_some()) && tick > 0 {
             let session = &self.auto_write.sessions[index];
             let underlying = if split_span.is_some() {
-                // A backward seek inside an active write must not clobber
-                // the value already written just before the jump.
+                // A seek inside an active write must not clobber the value
+                // the lane holds just before the jump's target.
                 Self::auto_lane_ref(&self.project, track_id, &kind)
                     .and_then(|lane| lane.value_at(tick - 1))
                     .unwrap_or_else(|| Self::auto_underlying_value(session, tick - 1, value))
@@ -1732,5 +1742,68 @@ mod tests {
         assert_eq!(trim_value(&AutoLaneKind::Volume, 1.2, 0.5, 1.0), 1.5);
         assert_eq!(trim_value(&AutoLaneKind::Volume, 0.1, 0.0, 0.2), 0.3);
         assert_eq!(trim_value(&AutoLaneKind::Pan, 0.9, 0.0, 0.5), 1.0);
+    }
+
+    /// A seek while a lane is being written skips the part in between: it
+    /// was never played, so its automation stays.
+    #[test]
+    fn jumping_ahead_keeps_the_automation_that_was_skipped() {
+        let points = [
+            (0, 0.2),
+            (10_000, 0.4),
+            (20_000, 0.9),
+            (30_000, 0.1),
+            (60_000, 0.9),
+        ];
+        for mode in [
+            AutoWriteMode::Touch,
+            AutoWriteMode::Latch,
+            AutoWriteMode::Write,
+        ] {
+            let (mut app, track) = playing_app(mode);
+            app.project.track_mut(track).unwrap().volume_automation = lane(&points);
+            app.transport.playhead_tick = 480;
+            app.note_auto_write(track, AutoLaneKind::Volume, 0.5, 0.0);
+            app.transport.playhead_tick = 960;
+            app.poll_auto_write(0.1, true);
+            // The seek behind the ruler, markers and Go to Bar.
+            app.transport
+                .issue_seek_tick(50_000, &mut app.project.transport, None);
+            app.poll_auto_write(0.2, true);
+            app.transport.playhead_tick = 50_400;
+            app.poll_auto_write(0.3, true);
+            app.finish_auto_write(0.4);
+
+            let lane = &app.project.track(track).unwrap().volume_automation;
+            for (tick, value) in points {
+                assert!(
+                    lane.points
+                        .iter()
+                        .any(|p| p.tick == tick && p.value == value),
+                    "{mode:?} lost the point at {tick}: {:?}",
+                    lane.points
+                );
+            }
+            // Both spans were written, and the second did not start early.
+            for tick in [480, 960, 50_000, 50_400] {
+                assert_eq!(lane.value_at(tick), Some(0.5), "{mode:?} at {tick}");
+            }
+            let before_jump = lane.value_at(49_999).unwrap();
+            assert!(
+                (before_jump - 0.5).abs() > 1e-3,
+                "{mode:?}: the lane before the target kept its own value"
+            );
+            app.perform_undo(1.0);
+            assert_eq!(
+                app.project
+                    .track(track)
+                    .unwrap()
+                    .volume_automation
+                    .points
+                    .len(),
+                points.len(),
+                "{mode:?}: one undo step"
+            );
+        }
     }
 }

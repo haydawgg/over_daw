@@ -132,6 +132,8 @@ pub(crate) struct FileWorkflow {
     active_picker: Option<ActivePicker>,
     /// Project save writing on a background thread.
     saving: Option<PendingSave>,
+    /// A save that found somebody else's version of the song.
+    save_conflict: Option<save::SaveConflict>,
     /// Write project saves on a background thread so serializing and
     /// fsyncing a large project never freezes the UI. Off by default so
     /// tests observe a save as soon as it is requested; the app turns it on.
@@ -210,6 +212,8 @@ impl FileWorkflow {
             .is_some_and(|recovery| recovery.previous().is_some())
         {
             Some("OverDAW is asking whether to recover the last session")
+        } else if self.save_conflict.is_some() {
+            Some("OverDAW is asking about a song file that changed on disk")
         } else if self.pending_action.is_some() {
             Some("OverDAW is asking about unsaved changes")
         } else if self.picker.is_some() || self.active_picker.is_some() {
@@ -894,23 +898,28 @@ impl DawApp {
                 }
                 Err(err) => self.set_status(format!("Could not use setup: {err}"), true, ui_time),
             },
-            ProjectAction::Open(path) => match Project::load_from_file_with_report(&path) {
-                Ok((mut project, repair_notes)) => {
-                    daw_save::resolve_paths(&mut project, &path);
-                    self.doc.remember_recent(&path);
-                    self.replace_project(project, Some(path.clone()), false, ui_time);
-                    if repair_notes.is_empty() {
-                        self.set_status(format!("Opened {}", path.display()), false, ui_time);
-                    } else {
-                        // The file needed automatic repairs: keep the
-                        // original untouched until the user saves, and say
-                        // why the project is dirty.
-                        self.edits.forget_saved();
-                        self.set_status(repair_warning_message(&repair_notes), true, ui_time);
+            ProjectAction::Open(path) => {
+                // Taken before reading, so a change in between is noticed.
+                let on_disk = daw_save::FileStamp::read(&path);
+                match Project::load_from_file_with_report(&path) {
+                    Ok((mut project, repair_notes)) => {
+                        daw_save::resolve_paths(&mut project, &path);
+                        self.doc.remember_recent(&path);
+                        self.replace_project(project, Some(path.clone()), false, ui_time);
+                        self.doc.on_disk = on_disk;
+                        if repair_notes.is_empty() {
+                            self.set_status(format!("Opened {}", path.display()), false, ui_time);
+                        } else {
+                            // The file needed automatic repairs: keep the
+                            // original untouched until the user saves, and say
+                            // why the project is dirty.
+                            self.edits.forget_saved();
+                            self.set_status(repair_warning_message(&repair_notes), true, ui_time);
+                        }
                     }
+                    Err(err) => self.set_status(format!("Open failed: {err}"), true, ui_time),
                 }
-                Err(err) => self.set_status(format!("Open failed: {err}"), true, ui_time),
-            },
+            }
             ProjectAction::Close => {
                 self.clear_recovery();
                 self.files.closing = true;
@@ -946,6 +955,9 @@ impl DawApp {
         self.mixer = Default::default();
         self.submix_prompt = None;
         self.doc.path = path;
+        self.doc.on_disk = None;
+        self.clap.retimed.clear();
+        self.files.save_conflict = None;
         self.edits.reset(&self.project, dirty);
         self.clear_reference();
         self.audio_cache = AudioBufferCache::default();
@@ -1217,16 +1229,21 @@ impl DawApp {
         }
         let target = self.timeline.file_drop_target;
         let new_track_tick = self.timeline.file_drop_new_track_tick;
-        for path in paths {
-            if extension_is(&path, AUDIO_EXTENSIONS) {
-                if let Some((track, tick)) = target {
-                    self.import_audio_at(path, track, tick);
-                } else if let Some(tick) = new_track_tick {
-                    self.import_audio_new_track(path, tick);
-                } else {
-                    self.import_audio(path, ui_time);
-                }
-            } else if extension_is(&path, &["mid", "midi"]) {
+        let (audio, others): (Vec<_>, Vec<_>) = paths
+            .into_iter()
+            .partition(|path| extension_is(path, AUDIO_EXTENSIONS));
+        if let Some((track, tick)) = target {
+            self.import_audio_files_at(audio, track, tick);
+        } else if let Some(tick) = new_track_tick {
+            // One track each, all from the same place.
+            for path in audio {
+                self.import_audio_new_track(path, tick);
+            }
+        } else if !audio.is_empty() {
+            self.import_audio_files(audio, ui_time);
+        }
+        for path in others {
+            if extension_is(&path, &["mid", "midi"]) {
                 self.import_midi(&path, ui_time);
             } else {
                 self.set_status(
@@ -1256,6 +1273,10 @@ impl DawApp {
     }
 
     fn draw_project_guard(&mut self, ctx: &egui::Context, ui_time: f64) {
+        if self.files.save_conflict.is_some() {
+            self.draw_save_conflict(ctx, ui_time);
+            return;
+        }
         if self.files.pending_action.is_none() {
             return;
         }

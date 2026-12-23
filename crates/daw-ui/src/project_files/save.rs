@@ -6,6 +6,25 @@
 //! waited on the save.
 
 use super::*;
+use daw_save::Existing;
+
+const CONFLICT: &str = "Not saved: the song file changed since you opened it";
+
+/// A save that was refused because the song file on disk is not the
+/// version this session opened or saved.
+pub(super) struct SaveConflict {
+    path: PathBuf,
+    generation: u64,
+    before_action: bool,
+    collect: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ConflictChoice {
+    SaveAs,
+    Replace,
+    Cancel,
+}
 
 impl DawApp {
     /// A pending Save As can change the implicit destination. A guarded
@@ -43,10 +62,18 @@ impl DawApp {
         }
         self.flush_midi_learn_gesture();
         if let Some(path) = self.doc.path.clone() {
-            self.finish_save(path, true, before_action, ui_time);
+            self.start_save(path, self.replace_known(), before_action, false, ui_time);
         } else {
             self.files.picker = Some(FilePicker::SaveProject { before_action });
         }
+    }
+
+    /// Replace the open song's file only while it still is the version this
+    /// session opened or saved. Nobody was asked about any other.
+    fn replace_known(&self) -> Existing {
+        self.doc
+            .on_disk
+            .map_or(Existing::Replace, Existing::ReplaceKnown)
     }
 
     /// Saves to a destination chosen in the Save picker. While a stopped
@@ -86,6 +113,22 @@ impl DawApp {
         collect: bool,
         ui_time: f64,
     ) {
+        let existing = if overwrite {
+            Existing::Replace
+        } else {
+            Existing::Refuse
+        };
+        self.start_save(path, existing, before_action, collect, ui_time);
+    }
+
+    fn start_save(
+        &mut self,
+        path: PathBuf,
+        existing: Existing,
+        before_action: bool,
+        collect: bool,
+        ui_time: f64,
+    ) {
         // Explicit Save As and recording finalization also enter here.
         if !self.settle_prior_saves(ui_time) {
             return;
@@ -109,10 +152,10 @@ impl DawApp {
         }
         // Paths are made relative here; the destination check, serializing
         // and fsync run on the writer thread when background saves are on.
-        let job = daw_save::SaveJob::start(
+        let job = daw_save::SaveJob::start_with(
             self.project.clone(),
             path,
-            overwrite,
+            existing,
             self.files.background_saves,
         );
         self.files.saving = Some(PendingSave {
@@ -154,6 +197,9 @@ impl DawApp {
             path,
             snapshot,
             result,
+            stamp,
+            changed_on_disk,
+            kept_copy,
         } = job.finish();
         if result.is_ok() {
             self.recording.release_saved_journals(&snapshot);
@@ -173,19 +219,30 @@ impl DawApp {
         match result {
             Ok(()) => {
                 self.doc.remember_recent(&path);
-                let origin_changed = self.doc.path.as_ref() != Some(&path);
                 self.doc.path = Some(path.clone());
+                self.doc.on_disk = stamp;
                 // Edits made while the file was being written stay dirty.
                 self.edits.mark_saved(snapshot, &self.project);
                 if !self.edits.is_dirty() {
                     self.clear_recovery();
-                } else if origin_changed && let Some(recovery) = &mut self.files.recovery {
-                    // A snapshot taken during Save As can already contain
-                    // these edits but still point at the original song.
+                } else if let Some(recovery) = &mut self.files.recovery {
+                    // A snapshot taken during the save can already contain
+                    // these edits but still point at the original song, or
+                    // at the version of it that was just replaced.
                     // Keep the file until the next poll replaces it atomically.
                     recovery.rewrite_at(ui_time);
                 }
-                self.set_status(format!("Saved {}", path.display()), false, ui_time);
+                self.set_status(
+                    match kept_copy.as_deref().map(media_name) {
+                        Some(copy) => format!(
+                            "Saved {}. The other version is now “{copy}”",
+                            path.display()
+                        ),
+                        None => format!("Saved {}", path.display()),
+                    },
+                    false,
+                    ui_time,
+                );
                 if before_action && self.edits.is_dirty() && self.files.pending_action.is_some() {
                     self.files.action_error =
                         Some("The project changed during saving. Save the new edits first.".into());
@@ -200,6 +257,16 @@ impl DawApp {
                 }
                 true
             }
+            Err(_) if changed_on_disk => {
+                self.files.save_conflict = Some(SaveConflict {
+                    path,
+                    generation,
+                    before_action,
+                    collect,
+                });
+                self.set_status(CONFLICT, true, ui_time);
+                false
+            }
             Err(err) => {
                 let message = format!("Save failed: {err}");
                 if before_action {
@@ -208,6 +275,81 @@ impl DawApp {
                 self.set_status(message, true, ui_time);
                 false
             }
+        }
+    }
+
+    /// Asks what to do when a plain Save found a version of the song that
+    /// this session never saw: another window or a sync client wrote it.
+    pub(super) fn draw_save_conflict(&mut self, ctx: &egui::Context, ui_time: f64) {
+        let Some(conflict) = &self.files.save_conflict else {
+            return;
+        };
+        if conflict.generation != self.doc.generation {
+            self.files.save_conflict = None;
+            return;
+        }
+        let name = media_name(&conflict.path);
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::unique("song_changed_on_disk")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.label(crate::theme::heading("This song was changed somewhere else").size(15.0));
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "“{name}” is not the version you opened. Another window, computer or \
+                     sync app saved it since. Replacing it keeps that version as a copy \
+                     in the same folder."
+                ))
+                .color(crate::theme::palette::TEXT_MUTED),
+            );
+            ui.add_space(12.0);
+            crate::theme::footer(ui, |ui| {
+                use crate::theme::Button;
+                if ui.add(Button::primary("Save As…")).clicked() {
+                    choice = Some(ConflictChoice::SaveAs);
+                }
+                if ui.add(Button::new("Replace and Keep a Copy")).clicked() {
+                    choice = Some(ConflictChoice::Replace);
+                }
+                if ui.add(Button::new("Cancel")).clicked() {
+                    choice = Some(ConflictChoice::Cancel);
+                }
+            });
+        });
+        if choice.is_none()
+            && self
+                .focus
+                .modal_should_close(&modal, crate::modal_focus::Modal::Files)
+        {
+            choice = Some(ConflictChoice::Cancel);
+        }
+        if let Some(choice) = choice {
+            self.resolve_save_conflict(choice, ui_time);
+        }
+    }
+
+    pub(super) fn resolve_save_conflict(&mut self, choice: ConflictChoice, ui_time: f64) {
+        let Some(conflict) = self.files.save_conflict.take() else {
+            return;
+        };
+        if !matches!(choice, ConflictChoice::Cancel) {
+            self.withdraw_error(CONFLICT);
+        }
+        match choice {
+            ConflictChoice::SaveAs => {
+                self.files.picker = Some(FilePicker::SaveProject {
+                    before_action: conflict.before_action,
+                });
+            }
+            ConflictChoice::Replace => self.start_save(
+                conflict.path,
+                Existing::KeepCopy,
+                conflict.before_action,
+                conflict.collect,
+                ui_time,
+            ),
+            // A project action that waited on this save asks again.
+            ConflictChoice::Cancel => {}
         }
     }
 
@@ -322,7 +464,7 @@ impl DawApp {
                 ui_time,
             );
         }
-        self.finish_save(project_path, true, false, ui_time);
+        self.start_save(project_path, self.replace_known(), false, false, ui_time);
         if missing.is_empty() && !self.edits.is_dirty() {
             self.set_status(
                 format!(

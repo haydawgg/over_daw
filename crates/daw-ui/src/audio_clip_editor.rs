@@ -1261,9 +1261,8 @@ impl crate::DawApp {
         };
         let sr = buf.sample_rate.max(1) as f64;
         let tempo = self.project.tempo_map();
-        let window_secs = clip.source_duration_secs(&tempo).max(0.0);
-        let window_start = clip.offset_secs;
-        let window_end = window_start + window_secs;
+        // What the clip plays: once through, or one cycle of its loop.
+        let (window_start, window_end) = clip.heard_source_window(&tempo);
         // Only transients inside the clip's source window become slices.
         let transients: Vec<usize> = daw_engine::detect_transients(&buf, 0.5)
             .into_iter()
@@ -1296,13 +1295,17 @@ impl crate::DawApp {
             );
             return;
         }
-        // Trigger keys run 36..=127 (92 slices); extras are dropped.
+        // Trigger keys run 36..=127.
+        const MAX_SLICES: usize = 92;
         let mut transients: Vec<usize> = transients
             .into_iter()
             .map(|frame| frame.saturating_sub(window_start_frame))
             .filter(|&frame| frame < win_len)
             .collect();
-        transients.truncate(92);
+        let left_out = transients.len().saturating_sub(MAX_SLICES);
+        // The last slice ends where the first one without a key begins.
+        let slices_end = transients.get(MAX_SLICES).copied().unwrap_or(win_len);
+        transients.truncate(MAX_SLICES);
         if transients.is_empty() {
             self.set_status("No transients detected in this clip", true, ui_time);
             return;
@@ -1316,7 +1319,7 @@ impl crate::DawApp {
             .iter()
             .enumerate()
             .map(|(index, &frame)| {
-                let end = transients.get(index + 1).copied().unwrap_or(win_len);
+                let end = transients.get(index + 1).copied().unwrap_or(slices_end);
                 (frame as u32, end as u32)
             })
             .collect();
@@ -1341,32 +1344,36 @@ impl crate::DawApp {
                 ..Default::default()
             });
         }
-        let clip_ticks_for_frame = |frame: usize| -> u64 {
-            // `frame` is rebased to the clip window; restore the file frame.
-            let abs_frame = window_start_frame + frame;
-            let frac = if window_secs > 0.0 {
-                ((abs_frame as f64 / sr - clip.offset_secs) / window_secs).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            clip.start_tick
-                .saturating_add((frac * clip.length_ticks as f64) as u64)
+        // Each hit triggers at the tick where the clip plays it, through its
+        // warp markers and tempo. `frame` is rebased to the clip window;
+        // restore the file frame.
+        let offset_of_frame = |frame: usize| -> u64 {
+            clip.tick_offset_at_source_secs((window_start_frame + frame) as f64 / sr, &tempo)
         };
-        let first_tick = clip_ticks_for_frame(transients[0]);
-        let last_tick = clip_ticks_for_frame(*transients.last().unwrap());
-        let length = (last_tick - first_tick).max(480) + 480;
-        let Some(new_clip) = self
-            .project
-            .add_clip(new_track, "Slices", first_tick, length)
-        else {
+        let first_hit = offset_of_frame(transients[0]);
+        let last_hit = offset_of_frame(*transients.last().unwrap());
+        // A loop's triggers repeat with it, so they keep its cycle.
+        let cycle = clip.looped.then(|| clip.loop_cycle_ticks());
+        let (origin, length) = if cycle.is_some() {
+            (0, clip.length_ticks)
+        } else {
+            (first_hit, (last_hit - first_hit).max(480) + 480)
+        };
+        let Some(new_clip) = self.project.add_clip(
+            new_track,
+            "Slices",
+            clip.start_tick.saturating_add(origin),
+            length,
+        ) else {
             return;
         };
         let mut notes: Vec<daw_core::MidiNote> = Vec::new();
         for (idx, &frame) in transients.iter().enumerate() {
-            let start = clip_ticks_for_frame(frame).saturating_sub(first_tick);
-            let end = transients.get(idx + 1).map_or(start + 480, |&f| {
-                clip_ticks_for_frame(f).saturating_sub(first_tick)
-            });
+            let start = offset_of_frame(frame).saturating_sub(origin);
+            let end = transients.get(idx + 1).map_or_else(
+                || (start + 480).min(cycle.unwrap_or(u64::MAX)),
+                |&f| offset_of_frame(f).saturating_sub(origin),
+            );
             let id = self.project.allocate_id();
             notes.push(daw_core::MidiNote {
                 channel: None,
@@ -1374,21 +1381,32 @@ impl crate::DawApp {
                 pitch: (36 + idx).min(127) as u8,
                 velocity: 110,
                 start_tick: start,
-                duration_ticks: (end - start).max(60),
+                duration_ticks: end.saturating_sub(start).max(60),
             });
         }
         if let Some(c) = self.project.clip_mut(new_track, new_clip) {
             c.notes = notes;
+            c.looped = cycle.is_some();
+            c.loop_length_ticks = cycle;
         }
         self.commit_edit(&before, crate::edit::Sync::NONE);
         self.selected_track_id = Some(new_track);
         self.selected_clip = Some(crate::SelectedClip::Midi(new_clip));
         self.sync_project_to_engine(false, Some(ui_time));
-        self.set_status(
-            format!("Sliced into {} sampler triggers", transients.len()),
-            false,
-            ui_time,
-        );
+        let made = format!("Sliced into {} sampler triggers", transients.len());
+        if left_out == 0 {
+            self.set_status(made, false, ui_time);
+        } else {
+            let hits = if left_out == 1 { "hit" } else { "hits" };
+            self.set_status(
+                format!(
+                    "{made}. The last {left_out} {hits} were left out: a sampler has keys for \
+                     {MAX_SLICES}. Split the clip to slice the rest"
+                ),
+                true,
+                ui_time,
+            );
+        }
     }
 }
 
@@ -1412,6 +1430,121 @@ fn clip_length_label(tempo: &daw_core::TempoMap, start: u64, length: u64) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A clip of `hits` clicks, one every half second, sliced after `setup`.
+    /// Returns each trigger's song tick and the source second it plays, over
+    /// every cycle, plus the status line.
+    fn sliced(hits: usize, setup: impl FnOnce(&mut daw_core::AudioClip)) -> SlicedClip {
+        let rate = 8_000_usize;
+        let mut pcm = vec![0.0_f32; rate / 2 * hits];
+        for hit in 0..hits {
+            for i in 0..400 {
+                let decay = 1.0 - i as f32 / 400.0;
+                pcm[hit * rate / 2 + i] = if i % 2 == 0 { 0.9 } else { -0.9 } * decay;
+            }
+        }
+        let audio = daw_core::DecodedAudio::from_channels(
+            rate as u32,
+            pcm.clone(),
+            pcm,
+            vec![(-0.9, 0.9); 64],
+        );
+        let mut app = crate::DawApp::new();
+        app.project = crate::empty_project();
+        app.project.transport.bpm = 120.0;
+        let track = app.project.tracks[0].id;
+        // Half a second is a beat: 960 ticks.
+        let clip = app
+            .project
+            .add_audio_clip(track, "Loop", "loop.wav", 1_920, 960 * hits as u64)
+            .unwrap();
+        let audio_clip = app.project.audio_clip_mut(track, clip).unwrap();
+        audio_clip.source_window_secs = Some(hits as f64 * 0.5);
+        setup(audio_clip);
+        let source = audio_clip.clone();
+        app.audio_cache
+            .insert("loop.wav", std::sync::Arc::new(audio));
+        app.slice_clip_to_sampler(track, clip, 0.0);
+        let sampler = app.project.tracks.last().unwrap();
+        assert_eq!(sampler.name, "Sliced Sampler");
+        let midi = &sampler.clips[0];
+        let cycle = midi.loop_length_ticks.unwrap_or(midi.length_ticks);
+        let mut triggers = Vec::new();
+        let mut base = midi.start_tick;
+        while base < midi.start_tick + midi.length_ticks {
+            for note in &midi.notes {
+                let tick = base + note.start_tick;
+                if tick < midi.start_tick + midi.length_ticks {
+                    triggers.push((tick, f64::from(note.pitch - 36) * 0.5));
+                    assert!(note.start_tick + note.duration_ticks <= cycle);
+                }
+            }
+            base += cycle;
+        }
+        SlicedClip {
+            source,
+            triggers,
+            tempo: app.project.tempo_map(),
+            status: app.toast_state().0.unwrap_or_default(),
+        }
+    }
+
+    struct SlicedClip {
+        source: daw_core::AudioClip,
+        triggers: Vec<(u64, f64)>,
+        tempo: daw_core::TempoMap,
+        status: String,
+    }
+
+    #[test]
+    fn slices_play_where_the_clip_played_them() {
+        let four = |setup: fn(&mut daw_core::AudioClip)| sliced(4, setup);
+        let plain = four(|_| {});
+        let looped = four(|clip| {
+            clip.looped = true;
+            clip.loop_length_ticks = Some(3_840);
+            clip.length_ticks = 3_840 * 4;
+        });
+        // The third hit, a second in, is pulled a beat early.
+        let warped = four(|clip| {
+            clip.warp_markers = vec![daw_core::WarpMarker {
+                source_secs: 1.0,
+                offset_ticks: 960,
+            }];
+        });
+        let stretched = four(|clip| {
+            clip.follow_tempo = true;
+            clip.length_ticks = 7_680;
+        });
+        for (name, sliced, hits) in [
+            ("plain", plain, 4),
+            ("looped", looped, 16),
+            ("warped", warped, 4),
+            ("stretched", stretched, 4),
+        ] {
+            assert_eq!(sliced.triggers.len(), hits, "{name}");
+            for (tick, plays) in sliced.triggers {
+                let heard = sliced.source.source_secs_at_tick(tick, &sliced.tempo);
+                // Hit detection works in blocks of a few milliseconds.
+                assert!(
+                    (heard - plays).abs() < 0.03,
+                    "{name}: at tick {tick} the clip plays {heard} s, the slice {plays} s"
+                );
+            }
+            assert!(sliced.status.ends_with("4 sampler triggers"), "{name}");
+        }
+    }
+
+    #[test]
+    fn slicing_says_how_many_hits_have_no_key() {
+        let sliced = sliced(100, |_| {});
+        assert_eq!(sliced.triggers.len(), 92);
+        assert!(
+            sliced.status.contains("last 8 hits were left out"),
+            "{}",
+            sliced.status
+        );
+    }
 
     fn test_project() -> (Project, u64, u64) {
         let mut project = crate::empty_project();

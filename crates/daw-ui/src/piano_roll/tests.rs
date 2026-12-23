@@ -2490,3 +2490,80 @@ fn right_click_targets_dot_under_mouse_not_another_channel_at_same_tick() {
         "right click should remove only the upper, positive-bend breakpoint"
     );
 }
+
+/// Drags a chord one row at a time and returns its pitches at the end.
+fn drag_chord(mode: PitchViewMode, pitches: &[u8], extra: &[u8], rows: &[f32]) -> Vec<u8> {
+    let mut e = Editor::new();
+    let ids: Vec<u64> = pitches
+        .iter()
+        .map(|&p| e.project.add_note(e.track, e.clip, p, 100, 0, 960).unwrap())
+        .collect();
+    for &p in extra {
+        e.project
+            .add_note(e.track, e.clip, p, 100, 1_920, 960)
+            .unwrap();
+    }
+    e.view.pitch_view_mode = mode;
+    e.view.tool = NoteTool::Edit;
+    e.frame(vec![]);
+    if mode == PitchViewMode::Piano && pitches[0] > 100 {
+        e.view.pending_scroll.1 = Some(0.0);
+    }
+    e.frame(vec![]);
+    e.frame(vec![]);
+    e.view.selected_notes.clone_from(&ids);
+    let (rect, offset) = e.view.last_viewport.unwrap();
+    let height = e.view.row_height;
+    let row = e.view.row_of_pitch(pitches[1]).unwrap() as f32;
+    let at = |up: f32| {
+        egui::pos2(
+            rect.left() + 20.0,
+            rect.top() - offset.y + (row + 0.5 - up) * height,
+        )
+    };
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    e.frame(vec![egui::Event::PointerMoved(at(0.0))]);
+    e.frame(vec![button(at(0.0), true)]);
+    for &up in rows {
+        e.frame(vec![egui::Event::PointerMoved(at(up))]);
+        // Holding still must not keep moving the notes.
+        e.frame(vec![]);
+        e.frame(vec![]);
+    }
+    e.frame(vec![button(at(*rows.last().unwrap()), false)]);
+    e.frame(vec![]);
+    let clip = e.project.clip(e.track, e.clip).unwrap();
+    ids.iter()
+        .map(|id| clip.notes.iter().find(|n| n.id == *id).unwrap().pitch)
+        .collect()
+}
+
+#[test]
+fn a_dragged_chord_keeps_its_shape_in_every_view() {
+    use PitchViewMode::{FoldUsed, Piano};
+    let chord = [60, 64, 67];
+    // Up and back down is where it started.
+    assert_eq!(drag_chord(Piano, &chord, &[], &[1.0, 0.0]), chord);
+    assert_eq!(drag_chord(FoldUsed, &chord, &[], &[1.0, 0.0]), chord);
+    assert_eq!(drag_chord(FoldUsed, &chord, &[72], &[1.0, 0.0]), chord);
+    // Nothing above its top note to go to: the whole chord stays.
+    assert_eq!(drag_chord(FoldUsed, &chord, &[], &[1.0]), chord);
+    // One row up, and no further than the top row.
+    assert_eq!(drag_chord(FoldUsed, &chord, &[72], &[1.0]), [64, 67, 72]);
+    assert_eq!(
+        drag_chord(FoldUsed, &chord, &[72], &[1.0, 2.0, 3.0]),
+        [64, 67, 72]
+    );
+    // The top of the full keyboard stops it as one, too.
+    assert_eq!(drag_chord(Piano, &[60, 64, 67], &[], &[2.0]), [62, 66, 69]);
+    let top = MAX_PITCH;
+    assert_eq!(
+        drag_chord(Piano, &[top - 8, top - 4, top - 1], &[], &[1.0, 2.0, 3.0]),
+        [top - 7, top - 3, top]
+    );
+}

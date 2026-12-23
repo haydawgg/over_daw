@@ -893,6 +893,53 @@ impl AudioClip {
         segment(last, end, t)
     }
 
+    /// The inverse of the playback mapping: how many ticks into the clip (or
+    /// into one cycle of a looped one) source position `secs` is heard,
+    /// through warp markers and tempo. Clamped to the ends of that window.
+    #[must_use]
+    pub fn tick_offset_at_source_secs(&self, secs: f64, tempo: &TempoMap) -> u64 {
+        let window = self.window_ticks();
+        let end = self.start_tick.saturating_add(window);
+        let source = |offset: u64| {
+            self.source_secs_at_mapped_tick(self.start_tick.saturating_add(offset), end, tempo)
+        };
+        let (mut lo, mut hi) = (0, window);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if source(mid) < secs {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        // `lo` is the first tick at or after `secs`; the one before may be nearer.
+        if lo > 0 && secs - source(lo - 1) < source(lo) - secs {
+            lo - 1
+        } else {
+            lo
+        }
+    }
+
+    /// Source seconds heard from the start to the end of the clip, or of one
+    /// cycle of a looped one.
+    #[must_use]
+    pub fn heard_source_window(&self, tempo: &TempoMap) -> (f64, f64) {
+        let end = self.start_tick.saturating_add(self.window_ticks());
+        (
+            self.source_secs_at_mapped_tick(self.start_tick, end, tempo),
+            self.source_secs_at_mapped_tick(end, end, tempo),
+        )
+    }
+
+    /// Ticks one pass over the source window takes.
+    fn window_ticks(&self) -> u64 {
+        if self.looped {
+            self.loop_cycle_ticks()
+        } else {
+            self.length_ticks.max(1)
+        }
+    }
+
     pub fn set_follow_tempo(&mut self, enabled: bool, tempo: &TempoMap) {
         if enabled == self.follow_tempo {
             return;

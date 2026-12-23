@@ -402,12 +402,16 @@ impl DawApp {
                 let boundary = |take: &AudioTake| {
                     if region.enabled
                         && region.is_valid()
-                        && region.start_tick == *start_tick
+                        && *start_tick < region.end_tick
                         && region.length_ticks() == *loop_len_ticks
                     {
-                        let begin = tempo.tick_to_sample(region.start_tick, take.sample_rate);
-                        let end = tempo.tick_to_sample(region.end_tick, take.sample_rate);
-                        let frames = end.saturating_sub(begin).saturating_mul(*wrap_count);
+                        // The first pass runs from Record, wherever that
+                        // was, to the loop end. Every later one is a cycle.
+                        let at = |tick| tempo.tick_to_sample(tick, take.sample_rate);
+                        let end = at(region.end_tick);
+                        let first = end.saturating_sub(at(*start_tick));
+                        let cycle = end.saturating_sub(at(region.start_tick));
+                        let frames = first.saturating_add(cycle.saturating_mul(*wrap_count - 1));
                         usize::try_from(frames).unwrap_or(usize::MAX)
                     } else {
                         take.captured_frames() as usize

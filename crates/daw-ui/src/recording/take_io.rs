@@ -62,32 +62,41 @@ fn finalize_take_with_manifest_writer(
             (recovery.is_some() && complete.is_none())
                 .then(|| "Recording journal is incomplete".to_owned())
         });
-    let mut offset_ms = settings.offset_ms;
-    let mut offset_frames = (f64::from(offset_ms) * f64::from(sample_rate) / 1000.0).round() as i64;
-    if offset_frames >= total_frames_before as i64 {
+    let mut offset_ms = f64::from(settings.offset_ms);
+    if record_offset_frames(offset_ms, sample_rate) >= total_frames_before as i64 {
         offset_ms = 0.0;
-        offset_frames = 0;
         warning.get_or_insert_with(|| {
             "The record offset exceeded the take length. The original audio was kept.".to_owned()
         });
     }
+    // Silence for the part of the first loop pass that was not recorded is
+    // a negative offset: it goes through the same splice.
+    let to_frames = |secs: f64| (secs * f64::from(sample_rate)).round() as usize;
+    let lead = to_frames(settings.loop_lead.missing_secs);
+    offset_ms -= settings.loop_lead.missing_secs * 1000.0;
+    let offset_frames = record_offset_frames(offset_ms, sample_rate);
     let frames =
         (total_frames_before as i64 - offset_frames.max(0) + (-offset_frames).max(0)) as usize;
-    let limit = settings.max_frames.unwrap_or(usize::MAX);
+    // Punch-out counts from the recording start, the stored take from the lead.
+    let max_frames = settings
+        .max_frames
+        .map(|frames| frames.saturating_add(lead));
+    let limit = max_frames.unwrap_or(usize::MAX);
     let trim_end = frames > limit;
     let frames = frames.min(limit);
     let mut take_offsets = Vec::new();
     if settings.loop_span.is_some() {
         let rate = f64::from(sample_rate.max(1));
-        take_offsets.push(0.0);
+        take_offsets.push(to_frames(settings.loop_lead.pickup_secs) as f64 / rate);
         for frame in pass_frames {
-            // The pass stamp is on the transport clock. Do not turn a
-            // punch exactly at the wrap into a short extra take when
-            // a positive input offset shifts the stored sample index.
+            // The pass stamp counts song time from the recording start. The
+            // record offset has already moved the stored audio onto song
+            // time, so it does not shift the stamp as well.
+            let frame = frame.saturating_add(lead);
+            // Do not turn a punch exactly at the wrap into a short extra take.
             if frame >= limit {
                 break;
             }
-            let frame = (frame as i64 - offset_frames).max(0) as usize;
             let seconds = frame as f64 / rate;
             if frame < frames
                 && take_offsets
@@ -247,7 +256,7 @@ fn finalize_take_with_manifest_writer(
     };
     Some(FinalizedTake {
         take: UnsavedTake {
-            max_frames: settings.max_frames,
+            max_frames,
             track_id,
             start_tick: settings.start_tick,
             source,
@@ -536,10 +545,14 @@ pub(super) fn read_parked_take(path: &std::path::Path) -> Result<Vec<f32>, Strin
     Ok(all)
 }
 
+fn record_offset_frames(offset_ms: f64, sample_rate: u32) -> i64 {
+    (offset_ms * f64::from(sample_rate) / 1000.0).round() as i64
+}
+
 /// Cancels interface latency in an interleaved stereo take: a positive offset drops the
 /// late start, a negative one pads silence in front.
-pub(super) fn apply_record_offset(samples: &mut Vec<f32>, offset_ms: f32, sample_rate: u32) {
-    let offset = (f64::from(offset_ms) * f64::from(sample_rate) / 1000.0).round() as i64;
+pub(super) fn apply_record_offset(samples: &mut Vec<f32>, offset_ms: f64, sample_rate: u32) {
+    let offset = record_offset_frames(offset_ms, sample_rate);
     if offset > 0 {
         samples.drain(..(offset as usize * 2).min(samples.len()));
     } else if offset < 0 {
@@ -576,6 +589,7 @@ mod tests {
                 start_tick: 0,
                 offset_ms: 0.0,
                 loop_span: None,
+                loop_lead: LoopLead::default(),
                 input_counters: None,
                 project_path: app.doc.path.clone(),
                 max_frames: None,

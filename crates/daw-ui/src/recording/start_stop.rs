@@ -295,6 +295,31 @@ impl DawApp {
                 let end = tempo.tick_to_sample(end, take.sample_rate);
                 usize::try_from(end.saturating_sub(start).max(1)).unwrap_or(usize::MAX)
             });
+            // Passes become takes over the loop wherever Record was pressed,
+            // once playback has wrapped. Without a wrap a recording from
+            // elsewhere is one ordinary clip.
+            let region = self.project.transport.loop_region;
+            let wrapped = audio_pass_frames
+                .first()
+                .is_some_and(|&frame| max_frames.is_none_or(|limit| frame < limit));
+            let loop_span = (loop_len_ticks > 0
+                && region.enabled
+                && region.is_valid()
+                && region.length_ticks() == loop_len_ticks
+                && if region.start_tick == start_tick {
+                    punch_limit.is_none_or(|limit| limit >= loop_len_ticks)
+                } else {
+                    wrapped && start_tick < region.end_tick
+                })
+            .then_some((region.start_tick, loop_len_ticks));
+            let loop_lead = loop_span.map_or_else(LoopLead::default, |(loop_start, _)| {
+                let from_start =
+                    tempo.tick_to_seconds(start_tick) - tempo.tick_to_seconds(loop_start);
+                LoopLead {
+                    missing_secs: from_start.max(0.0),
+                    pickup_secs: (-from_start).max(0.0),
+                }
+            });
             // Drain the residual ring (captured since the last poll) once,
             // demuxing it into the primary and every extra take by their
             // own channel maps, so extra tracks keep the final tail.
@@ -311,18 +336,15 @@ impl DawApp {
                     destination: self.recording_destination(track_id),
                 })
                 .collect();
-            let region = self.project.transport.loop_region;
             let settings = FinalizeSettings {
                 max_frames,
-                start_tick,
+                start_tick: match loop_span {
+                    Some((loop_start, _)) => start_tick.min(loop_start),
+                    None => start_tick,
+                },
                 offset_ms: self.recording.offset_ms,
-                loop_span: (loop_len_ticks > 0
-                    && punch_limit.is_none_or(|limit| limit >= loop_len_ticks)
-                    && region.enabled
-                    && region.is_valid()
-                    && region.start_tick == start_tick
-                    && region.length_ticks() == loop_len_ticks)
-                    .then_some((region.start_tick, loop_len_ticks)),
+                loop_span,
+                loop_lead,
                 input_counters,
                 project_path: self.doc.path.clone(),
             };
@@ -361,7 +383,101 @@ impl DawApp {
         landed > 0
     }
 
+    /// A recording started ahead of the loop that then went round it is two
+    /// things: a pickup that ends where the loop starts, and loop passes.
+    /// `None` when it is not such a recording.
+    fn split_loop_pickup(
+        &self,
+        take: &MidiRecording,
+        batch: &StoppedMidi,
+    ) -> Option<(MidiRecording, StoppedMidi, MidiRecording, StoppedMidi)> {
+        let region = self.project.transport.loop_region;
+        let looped = batch.loop_len_ticks > 0
+            && region.enabled
+            && region.length_ticks() == batch.loop_len_ticks
+            && batch.start_tick < region.start_tick
+            && batch.rel_end > region.end_tick - batch.start_tick;
+        if !looped {
+            return None;
+        }
+        let edge = region.start_tick - batch.start_tick;
+        let mut pickup = MidiRecording {
+            track_id: take.track_id,
+            ..Default::default()
+        };
+        let mut passes = MidiRecording {
+            track_id: take.track_id,
+            ..Default::default()
+        };
+        let held = take
+            .active_notes
+            .iter()
+            .map(|(&(source, pitch), &(start, velocity))| MidiNote {
+                id: 0,
+                pitch,
+                velocity: velocity.clamp(1, 127),
+                start_tick: start,
+                duration_ticks: batch.rel_end.saturating_sub(start).max(1),
+                channel: source.channel(),
+            });
+        for note in take.notes.iter().copied().chain(held) {
+            // A note held across the loop start sounds on both sides of it.
+            if note.start_tick < edge {
+                pickup.notes.push(MidiNote {
+                    duration_ticks: note.duration_ticks.min(edge - note.start_tick),
+                    ..note
+                });
+            }
+            if note.end_tick() > edge {
+                let start = note.start_tick.max(edge);
+                passes.notes.push(MidiNote {
+                    start_tick: start - edge,
+                    duration_ticks: note.end_tick() - start,
+                    ..note
+                });
+            }
+        }
+        for point in &take.control_events {
+            if point.tick < edge {
+                pickup.control_events.push(*point);
+            } else {
+                passes.control_events.push(MidiControlPoint {
+                    tick: point.tick - edge,
+                    ..*point
+                });
+            }
+        }
+        let part = |start_tick, rel_end, loop_len_ticks, punch_limit| StoppedMidi {
+            tracks: Vec::new(),
+            start_tick,
+            loop_len_ticks,
+            rel_end,
+            punch_in: batch.punch_in,
+            punch_limit,
+            overdub: batch.overdub,
+        };
+        Some((
+            pickup,
+            // The limit keeps the pickup's clip from being rounded up into the loop.
+            part(batch.start_tick, edge, 0, Some(edge)),
+            passes,
+            part(
+                region.start_tick,
+                batch.rel_end - edge,
+                batch.loop_len_ticks,
+                batch.punch_limit.map(|limit| limit.saturating_sub(edge)),
+            ),
+        ))
+    }
+
     fn land_midi_track(&mut self, take: MidiRecording, batch: &StoppedMidi, ui_time: f64) -> bool {
+        if let Some((pickup, pickup_batch, passes, pass_batch)) =
+            self.split_loop_pickup(&take, batch)
+        {
+            let landed = (!pickup.notes.is_empty() || !pickup.control_events.is_empty())
+                && self.land_midi_track(pickup, &pickup_batch, ui_time);
+            return self.land_midi_track(passes, &pass_batch, ui_time) || landed;
+        }
         let MidiRecording {
             track_id,
             active_notes,

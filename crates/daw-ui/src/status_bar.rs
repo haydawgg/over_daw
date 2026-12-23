@@ -89,6 +89,11 @@ impl DawApp {
         }
     }
 
+    /// Takes back an error that no longer holds.
+    pub(super) fn withdraw_error(&mut self, msg: &str) {
+        self.status_bar.errors.retain(|existing| existing != msg);
+    }
+
     /// Like [`Self::set_status`] for info messages, but the status pill
     /// offers an inline Undo button for this message.
     pub(super) fn set_undoable_status(&mut self, msg: impl Into<String>, ui_time: f64) {

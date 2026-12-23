@@ -827,6 +827,7 @@ fn failed_commit_parks_the_journal_file_not_the_take_buffer() {
             start_tick: 0,
             offset_ms: 0.0,
             loop_span: None,
+            loop_lead: LoopLead::default(),
             input_counters: None,
             project_path: None,
         },
@@ -952,6 +953,7 @@ fn journaled_take_with_offset_publishes_via_splice() {
             start_tick: 0,
             offset_ms: 10.0,
             loop_span: None,
+            loop_lead: LoopLead::default(),
             input_counters: None,
             project_path: app.doc.path.clone(),
         },
@@ -2465,8 +2467,10 @@ fn compensated_midi_across_wrap_survives_reload_and_export() {
 }
 
 #[test]
-fn audio_loop_take_offsets_follow_record_latency() {
-    for (offset_ms, expected) in [(500.0, 0.5), (-500.0, 1.5)] {
+fn audio_loop_takes_stay_a_cycle_apart_at_any_record_latency() {
+    // The stamp is the loop edge in song time, and the offset has already
+    // moved the stored audio onto song time. The passes stay a cycle apart.
+    for (offset_ms, expected) in [(500.0, 1.0), (-500.0, 1.0)] {
         let dir = tempfile::tempdir().unwrap();
         let mut app = DawApp::new();
         app.doc.path = Some(dir.path().join("Song.overdaw.json"));
@@ -2507,7 +2511,7 @@ fn audio_loop_take_offsets_follow_record_latency() {
         assert_eq!(offsets.len(), 2, "latency {offset_ms} ms");
         assert!(
             (offsets[1] - expected).abs() < 1e-9,
-            "{offset_ms} ms latency should shift pass 2 to {expected} s, got {offsets:?}"
+            "with {offset_ms} ms latency pass 2 starts at {expected} s, got {offsets:?}"
         );
     }
 }
@@ -3521,6 +3525,7 @@ fn parked_punch_retry_does_not_adopt_untrimmed_journal() {
         start_tick: 0,
         offset_ms: 0.0,
         loop_span: None,
+        loop_lead: LoopLead::default(),
         input_counters: None,
         project_path: None,
         max_frames: Some(22050),
@@ -3551,6 +3556,7 @@ fn recording_gaps_survive_latency_trim_and_punch_out() {
         start_tick: 0,
         offset_ms: 1.,
         loop_span: None,
+        loop_lead: LoopLead::default(),
         input_counters: Some((24, 0)),
         project_path: None,
     };
@@ -3863,6 +3869,7 @@ fn parked_finalizer_handoff_retains_written_prefix_and_unsent_tail() {
             start_tick: 0,
             offset_ms: 0.0,
             loop_span: None,
+            loop_lead: LoopLead::default(),
             input_counters: None,
             project_path: None,
             max_frames: None,
@@ -4632,4 +4639,192 @@ fn a_track_selected_by_starting_a_drag_is_armed_once_the_drag_ends() {
     app.arm_selected_track();
     assert!(app.project.track(b).unwrap().armed);
     assert!(!app.project.track(a).unwrap().armed);
+}
+
+/// Records over a one-bar loop (ticks 3840 to 7680, 2 s a pass) from
+/// `start_tick`, stopping halfway through the third pass. Sample values
+/// count recorded frames in seconds.
+fn record_round_a_loop(start_tick: u64, offset_ms: f32) -> (DawApp, u64, tempfile::TempDir) {
+    let (mut app, id) = midi_test_app();
+    let dir = tempfile::tempdir().unwrap();
+    app.doc.path = Some(dir.path().join("loop.overdaw.json"));
+    app.recording.offset_ms = offset_ms;
+    app.project.transport.loop_region =
+        daw_core::LoopRegion::bars(1, 1, daw_core::TimeSignature::FOUR_FOUR, true);
+    let latency = (offset_ms * 48.0) as usize;
+    let first_pass = (7_680 - start_tick) as usize * 25;
+    let frames = latency + first_pass + 96_000 + 48_000;
+    let session = app.recording.session.as_mut().unwrap();
+    session.midi.clear();
+    session.phase = RecordPhase::Recording {
+        start_tick,
+        loop_len_ticks: 3_840,
+        wrap_count: 0,
+        last_raw_tick: 7_600,
+        prev_playhead_tick: 7_600,
+        audio_pass_frames: Vec::new(),
+    };
+    session.audio = Some(AudioTake {
+        sample_rate: 48_000,
+        started: true,
+        // Song time in tens of seconds, heard `latency` frames late.
+        samples: (0..frames)
+            .flat_map(|i| [(i as f32 - latency as f32) / 480_000.0; 2])
+            .collect(),
+        ..Default::default()
+    });
+    for _ in 0..2 {
+        app.transport.playhead_tick = 7_600;
+        app.poll_loop_wraps();
+        app.transport.playhead_tick = 3_850;
+        app.poll_loop_wraps();
+    }
+    let _ = app.finish_recording(0.0, true);
+    wait_for_recording(&mut app);
+    assert!(app.recording.unsaved_takes.is_empty());
+    (app, id, dir)
+}
+
+#[test]
+fn loop_recording_from_the_middle_of_the_loop_makes_aligned_takes() {
+    for (start_tick, offset_ms) in [(5_760, 0.0), (5_760, 10.0), (3_840, 10.0)] {
+        let (app, id, _dir) = record_round_a_loop(start_tick, offset_ms);
+        let clips = &app.project.track(id).unwrap().audio_clips;
+        assert_eq!(clips.len(), 1, "from {start_tick}");
+        let clip = &clips[0];
+        assert_eq!((clip.start_tick, clip.length_ticks), (3_840, 3_840));
+        let offsets: Vec<f64> = clip.takes.iter().map(|take| take.offset_secs).collect();
+        assert_eq!(
+            offsets,
+            [0.0, 2.0, 4.0],
+            "from {start_tick} at {offset_ms} ms"
+        );
+        assert_eq!(clip.active_take, 2);
+
+        let audio = app
+            .audio_cache
+            .get_cached(std::path::Path::new(&clip.file_path))
+            .unwrap();
+        let heard = |frame: usize| audio.left_slice()[frame];
+        let missing = (start_tick - 3_840) as usize * 25;
+        if missing > 0 {
+            // Silent until Record, bar the input latency's worth of sound
+            // that was already on its way in.
+            let latency = (offset_ms * 48.0) as usize;
+            assert_eq!(heard(0), 0.0, "nothing was recorded before Record");
+            assert_eq!(heard(missing - latency - 1), 0.0);
+        }
+        // Whatever the input latency, each pass starts with what was played
+        // at the loop's first beat.
+        for pass in 1..3 {
+            let song = (pass * 96_000 - missing) as f32 / 480_000.0;
+            assert!((heard(pass * 96_000) - song).abs() < 1e-4, "pass {pass}");
+        }
+    }
+}
+
+#[test]
+fn loop_recording_started_before_the_loop_keeps_the_pickup_and_the_takes() {
+    let (mut app, id, _dir) = record_round_a_loop(1_920, 0.0);
+    let clips = &app.project.track(id).unwrap().audio_clips;
+    let spans: Vec<(u64, u64, usize)> = clips
+        .iter()
+        .map(|clip| (clip.start_tick, clip.end_tick(), clip.takes.len()))
+        .collect();
+    assert_eq!(spans, [(1_920, 3_840, 0), (3_840, 7_680, 3)]);
+    let offsets: Vec<f64> = clips[1].takes.iter().map(|take| take.offset_secs).collect();
+    assert_eq!(offsets, [1.0, 3.0, 5.0], "the pickup is a second long");
+    assert_eq!(clips[0].offset_secs, 0.0);
+    assert_eq!(clips[0].source_window_secs, Some(1.0));
+    app.perform_undo(1.0);
+    assert!(app.project.track(id).unwrap().audio_clips.is_empty());
+}
+
+#[test]
+fn recording_that_never_goes_round_the_loop_stays_one_clip() {
+    let (mut app, id) = midi_test_app();
+    let dir = tempfile::tempdir().unwrap();
+    app.doc.path = Some(dir.path().join("loop.overdaw.json"));
+    app.project.transport.loop_region =
+        daw_core::LoopRegion::bars(1, 1, daw_core::TimeSignature::FOUR_FOUR, true);
+    let session = app.recording.session.as_mut().unwrap();
+    session.midi.clear();
+    session.phase = RecordPhase::Recording {
+        start_tick: 4_800,
+        loop_len_ticks: 3_840,
+        wrap_count: 0,
+        last_raw_tick: 4_800,
+        prev_playhead_tick: 4_800,
+        audio_pass_frames: Vec::new(),
+    };
+    session.audio = Some(AudioTake {
+        sample_rate: 48_000,
+        started: true,
+        samples: vec![0.125; 48_000],
+        ..Default::default()
+    });
+    app.transport.playhead_tick = 5_760;
+    let _ = app.finish_recording(0.0, true);
+    wait_for_recording(&mut app);
+    let clip = &app.project.track(id).unwrap().audio_clips[0];
+    assert_eq!((clip.start_tick, clip.length_ticks), (4_800, 960));
+    assert!(clip.takes.is_empty());
+}
+
+#[test]
+fn midi_recorded_from_before_the_loop_makes_a_pickup_and_takes() {
+    let mut app = DawApp::new();
+    let id = app.project.tracks[0].id;
+    app.project.tracks[0].armed = true;
+    app.project.tracks[0].clips.clear();
+    app.project.transport.loop_region = daw_core::LoopRegion {
+        enabled: true,
+        start_tick: 3_840,
+        end_tick: 7_680,
+    };
+    app.transport.playhead_tick = 1_920;
+    app.project.transport.playhead_tick = 1_920;
+    app.recording.count_in_bars = 0;
+    app.recording.midi_overdub = false;
+    let _engine = crate::edit::tests::attach_engine(&mut app);
+    app.start_recording(0.0);
+    app.transport.playhead_tick = 2_880;
+    app.record_note_on(48, 100, 0);
+    // Held across the loop start.
+    app.transport.playhead_tick = 4_000;
+    app.record_note_off(48, 0);
+    for pass in 0..3_u8 {
+        app.transport.playhead_tick = 4_320;
+        app.poll_loop_wraps();
+        app.record_note_on(60 + pass, 100, 0);
+        app.transport.playhead_tick = 4_800;
+        app.record_note_off(60 + pass, 0);
+        app.transport.playhead_tick = 7_600;
+        app.poll_loop_wraps();
+    }
+    app.finish_recording_as_edit(1.0);
+
+    let clips = &app.project.track(id).unwrap().clips;
+    let notes = |notes: &[daw_core::MidiNote]| -> Vec<(u8, u64, u64)> {
+        notes
+            .iter()
+            .map(|n| (n.pitch, n.start_tick, n.duration_ticks))
+            .collect()
+    };
+    assert_eq!(clips.len(), 2);
+    let (pickup, passes) = (&clips[0], &clips[1]);
+    assert_eq!((pickup.start_tick, pickup.length_ticks), (0, 3_840));
+    assert_eq!(notes(&pickup.notes), [(48, 2_880, 960)]);
+    assert_eq!((passes.start_tick, passes.length_ticks), (3_840, 3_840));
+    let takes: Vec<_> = passes.takes.iter().map(|take| notes(&take.notes)).collect();
+    assert_eq!(
+        takes,
+        [
+            vec![(48, 0, 160), (60, 480, 480)],
+            vec![(61, 480, 480)],
+            vec![(62, 480, 480)],
+        ]
+    );
+    app.perform_undo(2.0);
+    assert!(app.project.track(id).unwrap().clips.is_empty());
 }

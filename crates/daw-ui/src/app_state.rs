@@ -111,6 +111,9 @@ impl Default for MidiLearnState {
 /// The open project file: where it lives, whether it changed, recent files.
 pub(crate) struct Document {
     pub(crate) path: Option<PathBuf>,
+    /// What the file at `path` held when this session last opened or saved
+    /// it. Save asks before it replaces anything else.
+    pub(crate) on_disk: Option<daw_save::FileStamp>,
     /// Bumped on every project replacement; exports stamp the generation
     /// they started under so a mid-render switch can't inherit stale state.
     pub(crate) generation: u64,
@@ -398,6 +401,7 @@ mod tests {
     fn remembering_a_recent_project_moves_it_to_the_top_without_duplicates() {
         let mut doc = Document {
             path: None,
+            on_disk: None,
             generation: 0,
             title_draft: None,
             recent: vec!["a".into(), "b".into()],
