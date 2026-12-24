@@ -60,17 +60,7 @@ impl DawApp {
                                     .on_hover_text(&track.name)
                                     .clicked()
                                 {
-                                    let first = track
-                                        .clips
-                                        .first()
-                                        .map(|c| SelectedClip::Midi(c.id))
-                                        .or_else(|| {
-                                            track
-                                                .audio_clips
-                                                .first()
-                                                .map(|c| SelectedClip::Audio(c.id))
-                                        });
-                                    select = Some((track.id, first));
+                                    select = Some((track.id, None));
                                 }
                             });
                         });
@@ -106,8 +96,10 @@ impl DawApp {
                             ui.push_id(("bank_clip", clip), |ui| {
                                 // The bar tells a copy from its original:
                                 // both keep the same name.
-                                let bar = signatures.position(start).bar;
-                                let label = format!("{kind}  /  {name}  ·  bar {bar}");
+                                let label = format!(
+                                    "{kind}  /  {}",
+                                    source_label(name, signatures.position(start))
+                                );
                                 if ui
                                     .add(
                                         egui::Button::new(&label)
