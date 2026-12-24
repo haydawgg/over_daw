@@ -41,6 +41,11 @@ struct Render {
 enum RenderResult {
     Finished(ExportSummary),
     Missing(Vec<daw_engine::MissingMedia>),
+    MissingPluginMedia {
+        track_id: u64,
+        plugin_id: String,
+        reason: String,
+    },
     Failed(String),
     /// Cooperative cancellation: the worker exited through the normal
     /// cancel path, which the parent must show as a cancellation (not a
@@ -702,6 +707,15 @@ pub fn run_requested() -> Option<io::Result<()>> {
                 Ok(summary) => RenderResult::Finished(summary),
                 Err(ExportError::Cancelled) => RenderResult::Cancelled,
                 Err(ExportError::MissingMedia(paths)) => RenderResult::Missing(paths),
+                Err(ExportError::MissingPluginMedia {
+                    track_id,
+                    plugin_id,
+                    reason,
+                }) => RenderResult::MissingPluginMedia {
+                    track_id,
+                    plugin_id,
+                    reason,
+                },
                 Err(error) => RenderResult::Failed(error.to_string()),
             };
             serde_json::to_vec(&result)?
@@ -1038,6 +1052,15 @@ fn render_outcome(result: RenderResult) -> Result<ExportSummary, ExportError> {
     match result {
         RenderResult::Finished(summary) => Ok(summary),
         RenderResult::Missing(paths) => Err(ExportError::MissingMedia(paths)),
+        RenderResult::MissingPluginMedia {
+            track_id,
+            plugin_id,
+            reason,
+        } => Err(ExportError::MissingPluginMedia {
+            track_id,
+            plugin_id,
+            reason,
+        }),
         RenderResult::Cancelled => Err(ExportError::Io(io::Error::new(
             io::ErrorKind::Interrupted,
             "export cancelled",

@@ -4,6 +4,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use daw_core::file_io::write_atomically;
 use daw_core::{Project, export_project_to_midi_bytes, import_midi_file};
+use daw_engine::export::RenderOmission;
 use daw_engine::{
     AudioBufferCache, ExportConfig, ExportError, ExportFormat, ExportMetadata, ExportRange,
     ExportSummary, WavFormat,
@@ -15,6 +16,7 @@ use crate::{DawApp, empty_project, first_selected_clip};
 mod collect;
 mod mix_version;
 mod recovery;
+mod relink_folder;
 mod save;
 #[cfg(test)]
 mod soundfont_relink_tests;
@@ -87,6 +89,10 @@ pub(crate) enum FilePicker {
     AudioToMidiAudio,
     ImportMedia,
     RelinkAudio(PathBuf),
+    RelinkFolder {
+        generation: u64,
+        missing: Vec<PathBuf>,
+    },
     ExportWav(ExportFormat),
     /// Choose the output folder for stem exports.
     ExportStemsFolder,
@@ -125,6 +131,7 @@ pub(crate) struct FileWorkflow {
     pub open_after_recovery: Option<PathBuf>,
     pub show_missing_media: bool,
     pub(crate) media_scan: Option<MediaScan>,
+    folder_relink: Option<relink_folder::FolderRelink>,
     /// Second confirmation before discarding parked recordings with the
     /// project's unsaved changes.
     confirm_discard_takes: bool,
@@ -219,6 +226,8 @@ impl FileWorkflow {
             Some("OverDAW is asking about a song file that changed on disk")
         } else if self.pending_action.is_some() {
             Some("OverDAW is asking about unsaved changes")
+        } else if self.folder_relink.is_some() {
+            Some("OverDAW is reviewing missing media folder matches")
         } else if self.picker.is_some() || self.active_picker.is_some() {
             Some("A file dialog is open in OverDAW")
         } else {
@@ -351,6 +360,40 @@ pub(crate) enum ExportState {
     FindingVersion(Receiver<std::io::Result<PathBuf>>),
     Rendering(Receiver<Result<ExportSummary, ExportError>>),
     Finished(Result<ExportSummary, ExportError>),
+}
+
+impl ExportState {
+    fn missing_media_error(&self) -> bool {
+        matches!(
+            self,
+            Self::Finished(Err(
+                ExportError::MissingMedia(_) | ExportError::MissingPluginMedia { .. }
+            ))
+        )
+    }
+    fn has_gaps(&self) -> bool {
+        matches!(self, Self::Finished(Ok(summary)) if !summary.omissions.is_empty())
+    }
+}
+
+fn omission_label(project: &Project, omission: &RenderOmission) -> String {
+    match omission {
+        RenderOmission::Audio(item) => item.to_string(),
+        RenderOmission::Plugin {
+            track_id,
+            plugin_id,
+            reason,
+        } => {
+            let track = if *track_id == daw_core::MASTER_BUS_ID {
+                "Master".into()
+            } else {
+                project
+                    .track(*track_id)
+                    .map_or_else(|| format!("Track {track_id}"), |track| track.name.clone())
+            };
+            format!("{track} · {plugin_id}: {reason}")
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -800,10 +843,7 @@ impl ExportDialog {
 
 impl DawApp {
     pub(crate) fn clear_missing_export_error(&mut self) {
-        if matches!(
-            self.files.export.state,
-            ExportState::Finished(Err(ExportError::MissingMedia(_)))
-        ) {
+        if self.files.export.state.missing_media_error() {
             self.files.export.state = ExportState::Idle;
         }
     }
@@ -952,6 +992,7 @@ impl DawApp {
         self.edits.abandon_param_gesture();
         self.reset_live_views();
         self.doc.generation = self.doc.generation.wrapping_add(1);
+        self.files.folder_relink = None;
         self.files.media_scan = None;
         self.clear_recovery();
         self.release_all_live_inputs();
@@ -1164,9 +1205,19 @@ impl DawApp {
                         Err(ExportError::MissingMedia(_)) => Some(
                             "Export failed: audio media is unavailable (missing media)".to_owned(),
                         ),
+                        Err(err @ ExportError::MissingPluginMedia { .. }) => {
+                            Some(format!("Export failed: missing plug-in media: {err}"))
+                        }
                         Err(err) => Some(format!("Export failed: {err}")),
                     };
-                    let missing_media = matches!(result, Err(ExportError::MissingMedia(_)));
+                    let missing_media = matches!(
+                        result,
+                        Err(ExportError::MissingMedia(_) | ExportError::MissingPluginMedia { .. })
+                    );
+                    let gaps = match &result {
+                        Ok(summary) => summary.omissions.len(),
+                        Err(_) => 0,
+                    };
                     let latency_capped = matches!(&result, Ok(summary) if summary.latency_capped);
                     let stale_origin = self.files.export.bound_generation != self.doc.generation;
                     if self.files.export.mode == ExportMode::MasterMix {
@@ -1190,7 +1241,23 @@ impl DawApp {
                             self.files.export.destination = None;
                             self.files.export.overwrite_mix = false;
                         }
-                        if latency_capped {
+                        self.clear_export_gap_status();
+                        if gaps > 0 {
+                            // A partial export did create files, but must never
+                            // look like a clean success. Reopen the result
+                            // panel, even if the user closed it while rendering.
+                            if !stale_origin {
+                                self.files.export.open = true;
+                            }
+                            let latency = if latency_capped {
+                                "; a plug-in chain also exceeded latency compensation"
+                            } else {
+                                ""
+                            };
+                            self.set_status(format!(
+                                "Exported with gaps: {path_text} ({gaps} missing media notices{latency})"
+                            ), true, ui_time);
+                        } else if latency_capped {
                             self.set_status(
                                 format!(
                                     "Exported {path_text} with a warning: a plug-in chain \
@@ -1607,6 +1674,12 @@ impl DawApp {
                     },
                     Some(format!("OverDAW.{}", format.extension())),
                 ),
+                RelinkFolder { .. } => (
+                    "Locate Missing Media in Folder".to_owned(),
+                    "",
+                    &[][..],
+                    None,
+                ),
                 ExportStemsFolder => ("Export Stems Folder".to_owned(), "", &[][..], None),
                 SaveTakeAs => (
                     "Save Recording".to_owned(),
@@ -1635,7 +1708,10 @@ impl DawApp {
                 ),
             };
             let dialog = dialog.set_title(title);
-            let is_folder = matches!(request, ExportStemsFolder | SampleBrowserFolder);
+            let is_folder = matches!(
+                request,
+                ExportStemsFolder | SampleBrowserFolder | RelinkFolder { .. }
+            );
             let dialog = if is_folder {
                 dialog
             } else {
@@ -1789,6 +1865,14 @@ impl DawApp {
                 self.audio_to_midi.set_file_path(path);
             }
             RelinkAudio(previous) => self.relink_audio(previous, path),
+            RelinkFolder {
+                generation,
+                missing,
+            } => {
+                if self.files.show_missing_media && generation == self.doc.generation {
+                    self.start_folder_relink(path, missing);
+                }
+            }
             ExportWav(_) | ExportStemsFolder => {
                 let export = &mut self.files.export;
                 if export.is_running() || !export.open || !export.matches_picker(&request) {
@@ -1888,6 +1972,7 @@ impl DawApp {
         let mut open = export.open;
         let mut start = None;
         let mut show_folder = false;
+        let mut locate_missing = false;
         let running = export.is_running();
         let finding_version = matches!(export.state, ExportState::FindingVersion(_));
         let waiting = picker_open || export.start_after_pick || finding_version;
@@ -1922,7 +2007,7 @@ impl DawApp {
                 let compact_recovery = pin_mix_recovery && screen.y < 280.;
                 let mut body = |ui: &mut egui::Ui| {
                 let mut settings_changed = false;
-                let missing_audio = matches!(export.state, ExportState::Finished(Err(ExportError::MissingMedia(_))));
+                let missing_audio = export.state.missing_media_error() || export.state.has_gaps();
                 // When a filename collides, keep the destination and its
                 // recovery controls in view even with Advanced settings open.
                 // Short-window body scrolling remains a fallback for tall warnings.
@@ -1946,6 +2031,29 @@ impl DawApp {
                                         }
                                         ui.add(egui::Label::new(media_name(path)).truncate()).on_hover_text(item.to_string());
                                     });
+                                }
+                                ui.separator();
+                            }
+                            if let ExportState::Finished(Ok(summary)) = &export.state
+                                && !summary.omissions.is_empty()
+                            {
+                                ui.strong(if export.mode == ExportMode::Stems {
+                                    "Omissions reported across stems"
+                                } else { "Omitted from this render" });
+                                for omission in &summary.omissions {
+                                    ui.horizontal_wrapped(|ui| {
+                                        if let RenderOmission::Audio(item) = omission
+                                            && ui.add(Button::new("Locate File…").small()).clicked() {
+                                            self.files.picker = Some(FilePicker::RelinkAudio(PathBuf::from(&item.path)));
+                                        }
+                                        ui.label(omission_label(&self.project, omission));
+                                    });
+                                }
+                            }
+                            if missing_audio {
+                                locate_missing |= ui.add(Button::new("Review Missing Media…").small()).clicked();
+                                if export.state.has_gaps() {
+                                    ui.label("Repair sources, then export again. The existing files keep their gaps until you replace them or choose a new destination.");
                                 }
                                 ui.separator();
                             }
@@ -2289,11 +2397,24 @@ impl DawApp {
                             ExportState::Finished(Ok(summary)) => {
                                 let suffix = if stems { " total across stems" } else { "" };
                                 ui.horizontal(|ui| {
-                                    ui.colored_label(role::PLAY, format!("Exported {:.2} s{suffix}", summary.duration_secs));
+                                    if summary.omissions.is_empty() {
+                                        ui.colored_label(role::PLAY, format!("Exported {:.2} s{suffix}", summary.duration_secs));
+                                    } else {
+                                        ui.colored_label(warn, format!("Exported with gaps · {:.2} s{suffix}", summary.duration_secs));
+                                    }
                                     if export.destination.is_some() {
                                         show_folder = ui.add(Button::new("Show in Folder").small()).clicked();
                                     }
                                 });
+                                if summary.latency_capped {
+                                    ui.colored_label(warn, "A plug-in chain exceeded max latency compensation and played late.");
+                                }
+                            }
+                            ExportState::Finished(Err(ExportError::MissingPluginMedia {track_id, plugin_id, reason})) => {
+                                ui.colored_label(warn, omission_label(&self.project, &RenderOmission::Plugin {
+                                    track_id: *track_id, plugin_id: plugin_id.clone(), reason: reason.clone()
+                                }));
+                                ui.label("Review missing media or explicitly allow omitted sources.");
                             }
                             ExportState::Finished(Err(ExportError::MissingMedia(missing))) => {
                                 ui.colored_label(warn, format!("Missing audio: {}. Locate files above or leave gaps silent.", missing.len()));
@@ -2376,9 +2497,9 @@ impl DawApp {
                             }
                         }
                         if !choose_again {
-                            if matches!(export.state, ExportState::Finished(Err(ExportError::MissingMedia(_)))) && !needs_destination
+                            if export.state.missing_media_error() && !needs_destination
                                 && ui.add_enabled(disabled.is_none(), Button::new("Export with silence")
-                                    .tooltip("Missing audio will be silent in the rendered file")).clicked()
+                                    .tooltip("Unavailable media may be omitted; review the gaps before sharing")).clicked()
                             {
                                 start = Some(true);
                             }
@@ -2407,6 +2528,10 @@ impl DawApp {
         if show_folder {
             self.show_export_folder(ctx.input(|input| input.time));
         }
+        if locate_missing {
+            self.files.show_missing_media = true;
+            self.files.media_scan = None;
+        }
         if let Some(allow_missing_media) = start {
             self.start_wav_export(allow_missing_media, ctx.clone());
         }
@@ -2415,8 +2540,10 @@ impl DawApp {
     fn draw_missing_media(&mut self, ctx: &egui::Context) {
         if !self.files.show_missing_media {
             self.files.media_scan = None;
+            self.files.folder_relink = None;
             return;
         }
+        self.poll_folder_relink(ctx);
         let mut references = self
             .project
             .tracks
@@ -2467,14 +2594,32 @@ impl DawApp {
             })
             .cloned()
             .collect::<Vec<_>>();
+        let scan_complete = scan.missing.is_some();
+        let mut open = self.files.show_missing_media;
         egui::Window::new("Missing Media")
             .id(crate::modal_focus::Window::MissingMedia.id())
-            .open(&mut self.files.show_missing_media)
+            .open(&mut open)
             .default_width(400.0)
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(ctx.content_rect().center())
             .collapsible(false)
             .show(ctx, |ui| {
+                if self.draw_folder_relink(ui) {
+                    return;
+                }
+                if !paths.is_empty()
+                    && ui
+                        .add_enabled(scan_complete, crate::theme::Button::new("Locate folder…"))
+                        .on_hover_text(
+                            "Preview exact filename matches in a folder and its subfolders",
+                        )
+                        .clicked()
+                {
+                    self.files.picker = Some(FilePicker::RelinkFolder {
+                        generation: self.doc.generation,
+                        missing: paths.clone(),
+                    });
+                }
                 if let Some(notice) = notice {
                     ui.label(notice);
                 } else if paths.is_empty() {
@@ -2497,6 +2642,10 @@ impl DawApp {
                         }
                     });
             });
+        self.files.show_missing_media = open;
+        if !open {
+            self.files.folder_relink = None;
+        }
     }
 
     pub(crate) fn show_export_folder(&mut self, time: f64) {
