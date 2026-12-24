@@ -25,6 +25,35 @@ pub(super) struct StatusBar {
     overrun_flash: f32,
 }
 
+/// Width a message keeps beside its buttons in a very narrow window.
+const MIN_MESSAGE: f32 = 60.0;
+
+/// A button a status message offers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MessageAction {
+    Undo,
+    ShowInFolder,
+    Locate,
+    SetUpAudio,
+    Dismiss,
+}
+
+impl MessageAction {
+    fn button(self) -> theme::Button {
+        match self {
+            Self::Undo => theme::Button::new("Undo").small(),
+            Self::ShowInFolder => theme::Button::new("Show in Folder").small(),
+            Self::Locate => theme::Button::new("Locate…").small(),
+            Self::SetUpAudio => theme::Button::new("Set Up Audio").small(),
+            Self::Dismiss => theme::Button::icon(theme::Icon::Close)
+                .small()
+                .kind(theme::Kind::Ghost)
+                .accessible_label("Dismiss message")
+                .tooltip("Dismiss message"),
+        }
+    }
+}
+
 impl StatusBar {
     pub(super) fn expire_info(&mut self, ui_time: f64) {
         self.hover_hint = None;
@@ -135,7 +164,9 @@ impl DawApp {
                 // reason for silence is always on screen and showing it never moves
                 // the button that caused it.
                 let solo_label = solo_summary(&self.project);
-                let solo_reserve = if solo_label.is_some() { 150.0 } else { 0.0 };
+                let collecting = self.collect_progress();
+                let reserve = if solo_label.is_some() { 150.0 } else { 0.0 }
+                    + if collecting.is_some() { 150.0 } else { 0.0 };
                 ui.horizontal_centered(|ui| {
                     // Messages live in the status bar so they never cover the editor or mixer.
                     let message = self
@@ -160,83 +191,60 @@ impl DawApp {
                             .corner_radius(egui::CornerRadius::same(9))
                             .inner_margin(egui::Margin::symmetric(8, 1))
                             .show(ui, |ui| {
-                                // Reserve room for the DSP/device readout on the
-                                // right so a long message truncates instead of
-                                // overlapping it. Set on the frame's child ui so
-                                // it cannot shrink the outer row's layout area.
-                                ui.set_max_width(
-                                    (ui.available_width() - 380.0 - solo_reserve)
-                                        .clamp(160.0, 560.0),
-                                );
                                 ui.spacing_mut().button_padding = egui::vec2(6.0, 0.0);
-                                theme::status_dot(
-                                    ui,
-                                    if is_error { role::DANGER } else { role::ACCENT },
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(&message).size(12.0).color(
-                                            if is_error {
-                                                role::ON_DANGER_CONTAINER
-                                            } else {
-                                                palette::TEXT_MUTED
-                                            },
-                                        ),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(&message);
+                                let actions = self.message_actions(ui.ctx(), &message, is_error);
                                 // Unified pill (UX 1.4): multi-error count and
                                 // the Undo affordance for undoable edits live
                                 // here — the transport bar no longer duplicates
                                 // the toast.
                                 let error_count = self.status_bar.errors.len();
-                                if error_count > 1 {
-                                    theme::badge(ui, &format!("{error_count}"), role::DANGER);
-                                }
-                                if !is_error
-                                    && self.status_bar.info_undoable
-                                    && self.edits.can_undo()
-                                    && ui.add(theme::Button::new("Undo").small()).clicked()
-                                {
-                                    self.clear_toast();
-                                    self.perform_undo(ui_time);
-                                }
-                                if message.starts_with("Exported ")
-                                    && ui
-                                        .add(theme::Button::new("Show in Folder").small())
-                                        .clicked()
-                                {
-                                    self.show_export_folder(ui_time);
-                                }
-                                if message.contains("missing")
-                                    && ui.add(theme::Button::new("Locate…").small()).clicked()
-                                {
-                                    self.files.show_missing_media = true;
-                                }
-                                // Route to Audio & MIDI Settings when there is
-                                // no output, or when the input failed to open
-                                // (the error text alone is a dead end).
-                                // The same setup action is always in the header.
-                                if ui.ctx().content_rect().width() >= 560.
-                                    && (self.audio.host.is_none()
-                                        || message.starts_with("Can't open the audio input"))
-                                    && ui.add(theme::Button::new("Set Up Audio").small()).clicked()
-                                {
-                                    self.layout.show_audio_settings = true;
-                                }
-                                if ui
-                                    .add(
-                                        theme::Button::icon(theme::Icon::Close)
-                                            .small()
-                                            .kind(theme::Kind::Ghost)
-                                            .accessible_label("Dismiss message")
-                                            .tooltip("Dismiss message"),
+                                let count = (error_count > 1).then(|| error_count.to_string());
+                                // The message gives way to its own buttons.
+                                let gap = ui.spacing().item_spacing.x;
+                                let tail = actions
+                                    .iter()
+                                    .map(|action| action.button().width(ui) + gap)
+                                    .chain(count.iter().map(|c| theme::badge_width(ui, c) + gap))
+                                    .sum::<f32>();
+                                // Reserve room for the DSP/device readout on the
+                                // right so a long message truncates instead of
+                                // overlapping it. Set on the frame's child ui so
+                                // it cannot shrink the outer row's layout area.
+                                let room = ui.available_width();
+                                ui.set_max_width(
+                                    (room - 380.0 - reserve)
+                                        .clamp(160.0, 560.0)
+                                        .max(tail + MIN_MESSAGE)
+                                        .min(room),
+                                );
+                                theme::status_dot(
+                                    ui,
+                                    if is_error { role::DANGER } else { role::ACCENT },
+                                );
+                                let text_width = (ui.available_width() - tail).max(0.0);
+                                ui.scope(|ui| {
+                                    ui.set_max_width(text_width);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&message).size(12.0).color(
+                                                if is_error {
+                                                    role::ON_DANGER_CONTAINER
+                                                } else {
+                                                    palette::TEXT_MUTED
+                                                },
+                                            ),
+                                        )
+                                        .truncate(),
                                     )
-                                    .clicked()
-                                    && self.status_bar.errors.pop().is_none()
-                                {
-                                    self.status_bar.info = None;
+                                    .on_hover_text(&message);
+                                });
+                                if let Some(count) = &count {
+                                    theme::badge(ui, count, role::DANGER);
+                                }
+                                for action in actions {
+                                    if ui.add(action.button()).clicked() {
+                                        self.run_message_action(action, ui_time);
+                                    }
                                 }
                             });
                     } else if let Some(hint) = self.status_bar.hover_hint {
@@ -249,11 +257,31 @@ impl DawApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // At high zoom reserve the remaining space for controls,
                         // not device text that would paint over Dismiss and Undo.
-                        if ui.available_width() > 280.0 + solo_reserve {
+                        if ui.available_width() > 280.0 + reserve {
                             self.draw_output_detail(ui);
                         }
                         if self.media_loader.is_loading() {
                             ui.spinner().on_hover_text("Loading audio");
+                        }
+                        if let Some(progress) = collecting {
+                            ui.add_space(10.0);
+                            let label = format!("Collecting {:.0}%", progress * 100.0);
+                            if ui
+                                .add(
+                                    theme::Button::new(label)
+                                        .small()
+                                        .pill()
+                                        .with_icon(theme::Icon::Close)
+                                        .accessible_label("Cancel Collect All")
+                                        .tooltip(
+                                            "Copying media into the song's folder. \
+                                             Click to cancel",
+                                        ),
+                                )
+                                .clicked()
+                            {
+                                self.cancel_collecting();
+                            }
                         }
                         if self.files.export.is_running() {
                             let total = self
@@ -343,6 +371,53 @@ impl DawApp {
                     });
                 });
             });
+    }
+
+    /// The buttons a status message offers, in order. Dismiss is always last.
+    fn message_actions(
+        &self,
+        ctx: &egui::Context,
+        message: &str,
+        is_error: bool,
+    ) -> Vec<MessageAction> {
+        // Route to Audio & MIDI Settings when there is no output, or when
+        // the input failed to open (the error text alone is a dead end).
+        // The same setup action is always in the header.
+        let set_up_audio = ctx.content_rect().width() >= 560.
+            && (self.audio.host.is_none() || message.starts_with("Can't open the audio input"));
+        [
+            (
+                MessageAction::Undo,
+                !is_error && self.status_bar.info_undoable && self.edits.can_undo(),
+            ),
+            (
+                MessageAction::ShowInFolder,
+                message.starts_with("Exported "),
+            ),
+            (MessageAction::Locate, message.contains("missing")),
+            (MessageAction::SetUpAudio, set_up_audio),
+            (MessageAction::Dismiss, true),
+        ]
+        .into_iter()
+        .filter_map(|(action, offered)| offered.then_some(action))
+        .collect()
+    }
+
+    fn run_message_action(&mut self, action: MessageAction, ui_time: f64) {
+        match action {
+            MessageAction::Undo => {
+                self.clear_toast();
+                self.perform_undo(ui_time);
+            }
+            MessageAction::ShowInFolder => self.show_export_folder(ui_time),
+            MessageAction::Locate => self.files.show_missing_media = true,
+            MessageAction::SetUpAudio => self.layout.show_audio_settings = true,
+            MessageAction::Dismiss => {
+                if self.status_bar.errors.pop().is_none() {
+                    self.status_bar.info = None;
+                }
+            }
+        }
     }
 
     fn draw_output_detail(&self, ui: &mut egui::Ui) {

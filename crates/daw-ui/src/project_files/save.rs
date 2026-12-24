@@ -70,7 +70,7 @@ impl DawApp {
 
     /// Replace the open song's file only while it still is the version this
     /// session opened or saved. Nobody was asked about any other.
-    fn replace_known(&self) -> Existing {
+    pub(super) fn replace_known(&self) -> Existing {
         self.doc
             .on_disk
             .map_or(Existing::Replace, Existing::ReplaceKnown)
@@ -121,7 +121,7 @@ impl DawApp {
         self.start_save(path, existing, before_action, collect, ui_time);
     }
 
-    fn start_save(
+    pub(super) fn start_save(
         &mut self,
         path: PathBuf,
         existing: Existing,
@@ -350,130 +350,6 @@ impl DawApp {
             ),
             // A project action that waited on this save asks again.
             ConflictChoice::Cancel => {}
-        }
-    }
-
-    /// Copies every referenced audio file into `<project_dir>/Media/`
-    /// (de-duplicated by file name), rewrites the clips to point at the
-    /// copies as one undo step, and saves. For an unsaved project the save
-    /// picker runs first and the collection follows the save.
-    pub(crate) fn collect_all_media(&mut self, ui_time: f64) {
-        if !self.settle_prior_saves(ui_time) {
-            return;
-        }
-        if self.recording.is_finalizing() {
-            self.set_status(
-                "Wait for recording to finish before collecting media",
-                true,
-                ui_time,
-            );
-            return;
-        }
-        let Some(project_path) = self.doc.path.clone() else {
-            // Only this picker can request collection. Cancellation, a bad
-            // suffix or a failed writer no longer arms a later ordinary save.
-            self.files.picker = Some(FilePicker::CollectProject(self.doc.generation));
-            return;
-        };
-        let Some(project_dir) = project_path.parent().map(Path::to_path_buf) else {
-            self.set_status(
-                "Project folder is unknown; save the project first",
-                true,
-                ui_time,
-            );
-            return;
-        };
-        let mut sources: Vec<PathBuf> = Vec::new();
-        for track in &self.project.tracks {
-            for clip in track.media_clips() {
-                for reference in std::iter::once(&clip.file_path)
-                    .chain(clip.takes.iter().map(|take| &take.file_path))
-                {
-                    let path = PathBuf::from(reference);
-                    if !sources.contains(&path) {
-                        sources.push(path);
-                    }
-                }
-            }
-        }
-        // Sampler / drum rack sample files are project media too.
-        for sample in daw_engine::sample_refs::project_sample_paths(&self.project) {
-            let path = PathBuf::from(sample);
-            if !sources.contains(&path) {
-                sources.push(path);
-            }
-        }
-        if sources.is_empty() {
-            self.set_status("This project references no audio files", false, ui_time);
-            return;
-        }
-        let (mapping, missing) = match daw_save::collect_media_files(&project_dir, &sources) {
-            Ok(result) => result,
-            Err(err) => {
-                self.set_status(format!("Collect All failed: {err}"), true, ui_time);
-                return;
-            }
-        };
-        if mapping.is_empty() {
-            self.set_status(
-                "None of the referenced media files exist on disk",
-                true,
-                ui_time,
-            );
-            return;
-        }
-        let before = self.project.clone();
-        let rewrite = |reference: &mut String, mapping: &[(PathBuf, PathBuf)]| {
-            let path = Path::new(reference.as_str());
-            if let Some((_, destination)) = mapping.iter().find(|(source, _)| source == path) {
-                *reference = destination.to_string_lossy().into_owned();
-            }
-        };
-        for track in &mut self.project.tracks {
-            let track = &mut **track;
-            for clip in track.audio_clips.iter_mut().chain(&mut track.frozen) {
-                rewrite(&mut clip.file_path, &mapping);
-                for take in &mut clip.takes {
-                    rewrite(&mut take.file_path, &mapping);
-                }
-            }
-        }
-        daw_engine::sample_refs::remap_project_sample_paths(&mut self.project, |reference| {
-            mapping
-                .iter()
-                .find(|(source, _)| source == Path::new(reference))
-                .map(|(_, destination)| destination.to_string_lossy().into_owned())
-        });
-        self.commit_edit(&before, crate::edit::Sync::CLAP);
-        self.sync_audio_clips_to_engine();
-        // The copy is complete even if the project save is asynchronous.
-        // Errors persist in the status bar across the later "Saved" notice.
-        if let Some(first) = missing.first() {
-            self.set_status(
-                format!(
-                    "Collected {} into Media/, but {} missing (first: {})",
-                    crate::theme::counted(mapping.len(), "media file"),
-                    if missing.len() == 1 {
-                        "1 referenced file is".to_owned()
-                    } else {
-                        format!("{} referenced files are", missing.len())
-                    },
-                    first.display()
-                ),
-                true,
-                ui_time,
-            );
-        }
-        self.start_save(project_path, self.replace_known(), false, false, ui_time);
-        if missing.is_empty() && !self.edits.is_dirty() {
-            self.set_status(
-                format!(
-                    "Collected {} into Media/",
-                    crate::theme::counted(mapping.len(), "media file")
-                ),
-                false,
-                ui_time,
-            );
         }
     }
 }

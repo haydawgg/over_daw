@@ -68,13 +68,15 @@ impl AtomicFile {
             .unwrap_or_else(|| Path::new("."));
         let temp_path = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
         write(&temp_path)?;
-        publish_permissions(&temp_path, destination);
         {
             // Read+write: sync_all on a read-only handle is denied on Windows.
+            // Opened before the destination's permissions apply: replacing a
+            // read-only file would otherwise lock us out of our own staging.
             let staged = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .open(&temp_path)?;
+            publish_permissions(&temp_path, destination);
             staged.sync_all()?;
         }
         if overwrite {
@@ -340,6 +342,25 @@ mod tests {
         AtomicFile::commit_external(&external, false, |staging| std::fs::write(staging, b"ID3"))
             .unwrap();
         assert_eq!(mode(&external), 0o666 & !process_umask());
+    }
+
+    /// Root may write to read-only files, so this only bites as a normal
+    /// user, which is how CI runs it.
+    #[cfg(unix)]
+    #[test]
+    fn external_output_replaces_a_read_only_file_and_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        for (name, mode) in [("song.mp3", 0o444), ("song.ogg", 0o400)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"old").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            AtomicFile::commit_external(&path, true, |staging| std::fs::write(staging, b"new"))
+                .unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+            let kept = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(kept, mode);
+        }
     }
 
     #[test]

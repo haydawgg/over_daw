@@ -524,6 +524,9 @@ pub(crate) struct RecordingState {
     /// Document generation and selection the last follow looked at. A new
     /// document only records its selection, keeping the arming it was saved with.
     pub(crate) followed_selection: Option<(u64, Option<u64>)>,
+    /// Document generation and track that freezing or bouncing in place
+    /// disarmed last, so undoing it can arm the track again.
+    pub(crate) disarmed_by_render: Option<(u64, u64)>,
     pub(crate) input_device: Option<String>,
     /// Which device channels feed the stereo take.
     pub(crate) input_channel_map: daw_engine::InputChannelMap,
@@ -598,6 +601,7 @@ impl RecordingState {
             midi_overdub: settings.midi_overdub,
             arm_follows: settings.arm_follows_selection,
             followed_selection: None,
+            disarmed_by_render: None,
             input_device: settings.input_device.clone(),
             input_channel_map: settings.input_channels,
             offset_ms: settings.record_offset_ms,

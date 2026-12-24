@@ -161,3 +161,53 @@ fn external_media_directory_link_refuses_without_writing_to_external_library() {
     assert!(collect_media_files(&song, &[sample]).is_err());
     assert_eq!(std::fs::read_dir(library).unwrap().count(), 0);
 }
+
+#[test]
+fn a_background_collection_reports_progress_and_can_be_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let sources: Vec<PathBuf> = ["a.wav", "b.wav"]
+        .iter()
+        .map(|name| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, vec![7_u8; 100_000]).unwrap();
+            path
+        })
+        .collect();
+    let song = dir.path().join("song");
+    std::fs::create_dir(&song).unwrap();
+    let names = || {
+        let mut names: Vec<_> = std::fs::read_dir(song.join("Media"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+
+    let job = CollectJob::start(song.clone(), sources.clone(), true);
+    job.cancel();
+    let err = job.finish().unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    if song.join("Media").exists() {
+        assert!(names().is_empty(), "takes its copies back");
+    }
+
+    let job = CollectJob::start(song.clone(), sources.clone(), true);
+    while !job.is_finished() {
+        std::thread::yield_now();
+    }
+    assert_eq!(job.progress(), 1.0);
+    let collected = job.finish().unwrap();
+    assert_eq!(collected.mapping.len(), 2);
+    assert_eq!(names(), ["a.wav", "b.wav"], "not numbered around leftovers");
+    assert_eq!(
+        std::fs::read(song.join("Media/b.wav")).unwrap(),
+        vec![7_u8; 100_000]
+    );
+    // A second collection adds nothing, so it has nothing to take back.
+    CollectJob::start(song.clone(), sources, true)
+        .finish()
+        .unwrap()
+        .discard();
+    assert_eq!(names(), ["a.wav", "b.wav"]);
+}

@@ -4624,6 +4624,39 @@ fn undo_and_redo_leave_the_record_arm_on_the_selected_track() {
 }
 
 #[test]
+fn undo_and_redo_never_arm_a_track_when_none_is_armed() {
+    let (mut app, a, _) = arm_follow_app();
+    app.selected_track_id = Some(a);
+    app.arm_selected_track();
+    app.edit(crate::edit::Sync::NONE, |app| {
+        app.project.track_mut(a).unwrap().name = "Renamed".into();
+    });
+    assert!(app.project.track(a).unwrap().armed);
+    app.project.track_mut(a).unwrap().armed = false;
+    app.accept_followed_arming();
+    let armed = |app: &DawApp| app.project.tracks.iter().any(|t| t.armed);
+    assert!(app.perform_undo(0.0));
+    assert!(!armed(&app), "undo armed a track again");
+    assert!(app.perform_redo(0.0));
+    assert!(!armed(&app), "redo armed a track again");
+    app.jump_history(-1, 0.0);
+    assert!(!armed(&app), "a history jump armed a track again");
+}
+
+#[test]
+fn undoing_a_deletion_brings_the_track_back_armed() {
+    let (mut app, a, _) = arm_follow_app();
+    app.selected_track_id = Some(a);
+    app.arm_selected_track();
+    app.edit(crate::edit::Sync::NONE, |app| {
+        app.project.tracks.retain(|t| t.id != a);
+    });
+    assert!(app.project.tracks.iter().all(|t| !t.armed));
+    assert!(app.perform_undo(0.0));
+    assert!(app.project.track(a).unwrap().armed);
+}
+
+#[test]
 fn a_track_selected_by_starting_a_drag_is_armed_once_the_drag_ends() {
     let (mut app, a, b) = arm_follow_app();
     app.selected_track_id = Some(a);

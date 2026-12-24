@@ -82,6 +82,155 @@ fn record_starter_respects_tested_input() {
     assert!(!t.monitor_input);
 }
 
+fn finish_collecting(app: &mut DawApp) {
+    for _ in 0..2_000 {
+        app.poll_collecting(0.05);
+        if app.collect_progress().is_none() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("Collect All did not finish");
+}
+
+/// A saved song in its own folder that plays `external.wav` from outside
+/// it, with Collect All copying in the background.
+fn collecting_app(dir: &Path) -> (DawApp, u64, PathBuf) {
+    let external = dir.join("external.wav");
+    std::fs::write(&external, b"sample").unwrap();
+    let folder = dir.join("song");
+    std::fs::create_dir(&folder).unwrap();
+    let song = folder.join("Song.overdaw.json");
+    let mut app = DawApp::new();
+    let track = app.project.tracks[0].id;
+    app.project
+        .add_audio_clip(track, "Audio", external.to_string_lossy(), 0, 960)
+        .unwrap();
+    app.save_project_as(song, false, false, 0.0);
+    assert!(!app.edits.is_dirty());
+    app.files.background_saves = true;
+    app.collect_all_media(0.0);
+    assert!(app.collect_progress().is_some(), "copying, window free");
+    (app, track, folder)
+}
+
+#[test]
+fn collect_all_copies_in_the_background_and_keeps_edits_made_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, track, folder) = collecting_app(dir.path());
+    let external = dir.path().join("external.wav");
+    let clip = app.project.track(track).unwrap().audio_clips[0].id;
+    assert_eq!(
+        Path::new(&app.project.audio_clip(track, clip).unwrap().file_path),
+        external,
+        "nothing changes until the copies are there"
+    );
+    // Work goes on: a new name, and another file from outside.
+    let second = dir.path().join("second.wav");
+    std::fs::write(&second, b"more").unwrap();
+    app.edit(crate::edit::Sync::NONE, |app| {
+        app.project.track_mut(track).unwrap().name = "Renamed".into();
+        app.project
+            .add_audio_clip(track, "Late", second.to_string_lossy(), 1_920, 960)
+            .unwrap();
+    });
+    app.collect_all_media(0.01);
+    finish_collecting(&mut app);
+    assert!(app.poll_pending_save(true, 0.1));
+    assert!(!app.edits.is_dirty());
+    let saved = Project::load_from_file(&folder.join("Song.overdaw.json")).unwrap();
+    let saved = saved.track(track).unwrap();
+    assert_eq!(saved.name, "Renamed");
+    let media = folder.join("Media");
+    assert_eq!(
+        std::fs::read(media.join("external.wav")).unwrap(),
+        b"sample"
+    );
+    assert_eq!(std::fs::read(media.join("second.wav")).unwrap(), b"more");
+    assert_eq!(
+        std::fs::read_dir(&media).unwrap().count(),
+        2,
+        "no duplicates"
+    );
+    for clip in &app.project.track(track).unwrap().audio_clips {
+        assert_eq!(Path::new(&clip.file_path).parent(), Some(media.as_path()));
+    }
+}
+
+#[test]
+fn cancelling_collect_all_leaves_the_song_and_its_folder_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _, folder) = collecting_app(dir.path());
+    let before = app.project.clone();
+    app.cancel_collecting();
+    finish_collecting(&mut app);
+    assert_eq!(app.project, before);
+    assert!(!app.edits.is_dirty());
+    assert_eq!(
+        std::fs::read_dir(folder.join("Media")).map_or(0, Iterator::count),
+        0
+    );
+    assert!(
+        app.status_messages_for_test()
+            .contains(&"Collect All cancelled".into())
+    );
+    // And it can be started again.
+    app.collect_all_media(0.2);
+    finish_collecting(&mut app);
+    assert!(folder.join("Media/external.wav").exists());
+}
+
+#[test]
+fn a_song_saved_elsewhere_during_collect_all_is_not_pointed_at_the_old_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, track, folder) = collecting_app(dir.path());
+    app.save_project_as(dir.path().join("Moved.overdaw.json"), false, false, 0.0);
+    app.poll_pending_save(true, 0.0);
+    finish_collecting(&mut app);
+    assert_eq!(
+        Path::new(&app.project.track(track).unwrap().audio_clips[0].file_path),
+        dir.path().join("external.wav")
+    );
+    assert_eq!(std::fs::read_dir(folder.join("Media")).unwrap().count(), 0);
+    assert!(
+        app.status_messages_for_test()
+            .iter()
+            .any(|msg| msg.contains("Choose Collect All again"))
+    );
+}
+
+#[test]
+fn collect_all_holds_off_closing_and_switching_songs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _, _) = collecting_app(dir.path());
+    let before = app.project.clone();
+    app.request_project_action(ProjectAction::New, 0.0);
+    assert_eq!(app.project, before);
+    assert!(app.files.pending_action.is_none());
+    // Hold the finished copies back, as a drag does.
+    let snapshot = app.project.clone();
+    app.edits.begin_frame(Some(snapshot));
+    app.edits.commit_frame(&mut app.project, true, false);
+    let ctx = egui::Context::default();
+    let mut input = egui::RawInput::default();
+    input
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let mut output = ctx.run_ui(input, |ui| app.poll_file_jobs(ui.ctx(), 0.0));
+    output.textures_delta.clear();
+    assert!(
+        output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::CancelClose)
+    );
+    assert!(app.files.pending_action.is_none() && !app.files.closing);
+    app.edits.commit_frame(&mut app.project, false, false);
+    finish_collecting(&mut app);
+}
+
 #[test]
 fn collect_all_reserves_missing_references_and_warns_after_background_save() {
     for external_first in [true, false] {
@@ -111,6 +260,7 @@ fn collect_all_reserves_missing_references_and_warns_after_background_save() {
                 .unwrap();
         }
         app.collect_all_media(0.0);
+        finish_collecting(&mut app);
         app.poll_pending_save(true, 0.1);
         assert!(!missing.exists());
         assert_eq!(
@@ -1615,7 +1765,8 @@ fn a_project_named_at_launch_opens_after_the_recovery_prompt_is_answered() {
         dir.path().join("session-new.json"),
         old_path,
     ));
-    app.files.open_after_recovery = Some(song.clone());
+    app.layout.show_start = true;
+    app.open_at_launch(song.clone(), 0.0);
     let ctx = egui::Context::default();
     ctx.run_ui(egui::RawInput::default(), |ui| {
         app.draw_recovery_dialog(ui.ctx(), 0.0);
@@ -1633,6 +1784,7 @@ fn a_project_named_at_launch_opens_after_the_recovery_prompt_is_answered() {
     .textures_delta
     .clear();
     assert!(app.files.open_after_recovery.is_none());
+    assert!(!app.layout.show_start, "the song is not covered");
     assert_eq!(app.doc.path.as_deref(), Some(song.as_path()));
     assert_eq!(app.project.name, "Requested");
 }

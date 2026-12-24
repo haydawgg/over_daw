@@ -218,6 +218,66 @@ fn a_second_solo_click_in_place_unsolos_in_both_views() {
 }
 
 #[test]
+fn a_long_status_message_never_runs_its_buttons_together() {
+    let long = "Exported /home/someone/Music/A very long album name/01 - A very long song title \
+                that goes on.wav with 2 files missing";
+    for (width, zoom) in [(1920.0, 1.0), (1280.0, 1.0), (960.0, 1.0), (960.0, 1.5)] {
+        let mut window = Window::new(width / zoom, 720.0 / zoom);
+        for errors in [0, 1, 3] {
+            window.app.status_bar = Default::default();
+            for index in 0..errors {
+                window
+                    .app
+                    .set_status(format!("{long} ({index})"), true, window.time);
+            }
+            if errors == 0 {
+                window.app.set_status(long, false, window.time);
+            }
+            window.step(vec![]);
+            window.step(vec![]);
+            let row = [
+                "Show in Folder",
+                "Locate…",
+                "Set Up Audio",
+                "Dismiss message",
+            ]
+            .map(|label| {
+                let bottom = window
+                    .nodes
+                    .iter()
+                    .filter(|(text, role, _)| *role == Role::Button && text == label)
+                    .max_by(|a, b| a.2.top().total_cmp(&b.2.top()));
+                (label, bottom.map(|node| node.2))
+            });
+            let row: Vec<_> = row
+                .into_iter()
+                .filter_map(|(label, rect)| Some((label, rect?)))
+                .filter(|(_, rect)| rect.top() > window.screen.bottom() - 30.0)
+                .collect();
+            let case = format!("{width} wide at {zoom}x, {errors} errors");
+            assert!(row.len() >= 3, "{case}: {row:?}");
+            for pair in row.windows(2) {
+                assert!(
+                    pair[0].1.right() <= pair[1].1.left(),
+                    "{case}: {} covers {} ({pair:?})",
+                    pair[1].0,
+                    pair[0].0
+                );
+            }
+            let offline = window.nodes.iter().find(|(text, role, rect)| {
+                *role == Role::Button
+                    && text.starts_with("Offline")
+                    && rect.top() > window.screen.bottom() - 30.0
+            });
+            if let Some((_, _, rect)) = offline {
+                let last = row.last().unwrap().1;
+                assert!(last.right() <= rect.left(), "{case}: runs into Offline");
+            }
+        }
+    }
+}
+
+#[test]
 fn switching_views_keeps_transport_targets_still() {
     // CR-130: hiding the inline overview in the Mixer used to change the compact
     // breakpoint and move Play, Stop and Record.

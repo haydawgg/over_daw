@@ -825,9 +825,10 @@ impl AtomicTrackPeak {
 /// Number of mono samples in the selected-track oscilloscope snapshot.
 pub const SCOPE_SAMPLES: usize = 128;
 
-/// Capacity of the selected-track analyzer ring (the newest samples feed
-/// the UI spectrum analyzer).
-pub const ANALYZER_SAMPLES: usize = 4096;
+/// Capacity of the selected-track analyzer ring: the newest samples feed
+/// the UI spectrum analyzer and the tuner. The tuner needs 85 ms to hear a
+/// low bass note, which at 192 kHz takes all of it.
+pub const ANALYZER_SAMPLES: usize = 16_384;
 
 /// One writer (the audio callback). The UI may see the newest slot
 /// replaced while copying a full history. Timing is advisory and never

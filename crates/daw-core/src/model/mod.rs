@@ -18,6 +18,7 @@ mod clip;
 mod clip_edit;
 mod comp_expression;
 mod compile;
+mod control_time;
 mod instrument;
 mod note_edit;
 mod persistence;

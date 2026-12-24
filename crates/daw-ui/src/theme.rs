@@ -967,8 +967,13 @@ impl Button {
     }
 }
 
-impl Widget for Button {
-    fn ui(self, ui: &mut Ui) -> Response {
+impl Button {
+    /// The width this button takes, for leaving room before drawing it.
+    pub fn width(&self, ui: &Ui) -> f32 {
+        self.measure(ui).width
+    }
+
+    fn measure(&self, ui: &Ui) -> ButtonMeasure {
         let size = self.size;
         let font = FontId::new(
             size.font(),
@@ -1008,6 +1013,39 @@ impl Widget for Button {
         } else {
             (content_w + 2.0 * size.pad()).max(self.min_width)
         };
+        ButtonMeasure {
+            galley,
+            dot_w,
+            icon_w,
+            gap,
+            content_w,
+            width,
+        }
+    }
+}
+
+struct ButtonMeasure {
+    galley: Option<std::sync::Arc<egui::Galley>>,
+    dot_w: f32,
+    icon_w: f32,
+    /// Space between the dot, icon and text.
+    gap: f32,
+    content_w: f32,
+    /// Content plus padding.
+    width: f32,
+}
+
+impl Widget for Button {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let size = self.size;
+        let ButtonMeasure {
+            galley,
+            dot_w,
+            icon_w,
+            gap,
+            content_w,
+            width,
+        } = self.measure(ui);
         let (rect, response) = ui.allocate_exact_size(vec2(width, size.height()), Sense::click());
         let enabled = ui.is_enabled();
         let label = self.accessible_label.as_deref().unwrap_or_else(|| {
@@ -1364,11 +1402,19 @@ pub fn keycap(ui: &mut Ui, text: &str) {
     );
 }
 
+fn badge_text(ui: &Ui, text: &str) -> std::sync::Arc<egui::Galley> {
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), typography::micro(), Color32::PLACEHOLDER)
+}
+
+/// Width [`badge`] will take for this text.
+pub fn badge_width(ui: &Ui, text: &str) -> f32 {
+    badge_text(ui, text).size().x + 12.0
+}
+
 /// Compact tonal status pill (`MIDI`, `MIC`, `AUTO`, `RETURN`).
 pub fn badge(ui: &mut Ui, text: &str, color: Color32) -> Response {
-    let galley =
-        ui.painter()
-            .layout_no_wrap(text.to_owned(), typography::micro(), Color32::PLACEHOLDER);
+    let galley = badge_text(ui, text);
     let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 12.0, 18.0), Sense::hover());
     let fill = mix(palette::BG2, color, 0.22);
     let ink = mix(palette::TEXT, color, 0.35);

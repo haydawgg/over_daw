@@ -10,7 +10,7 @@ pub(crate) const HEIGHT: f32 = 60.0;
 #[derive(Default)]
 pub(crate) struct TempoLane {
     pub visible: bool,
-    drag: Option<TempoEdit>,
+    drag: Option<TempoDrag>,
     editor: Option<TempoEdit>,
     menu: Option<TempoEdit>,
 }
@@ -19,6 +19,38 @@ pub(crate) struct TempoLane {
 struct TempoEdit {
     previous_tick: Option<u64>,
     point: TempoPoint,
+}
+
+/// How far a drag may stray across its own direction before that counts.
+/// A pixel up or down is over 6 BPM, so a hand moving a point along the
+/// song needs the room.
+const STRAY: f32 = 10.0;
+
+/// A point held by the pointer: it moves with the pointer from where it
+/// was, instead of jumping to it.
+#[derive(Clone, Copy)]
+struct TempoDrag {
+    from: TempoPoint,
+    /// Pointer minus point when it was picked up.
+    grip: egui::Vec2,
+    /// Whether the drag set off along the song, once it is known.
+    sideways: Option<bool>,
+    point: TempoPoint,
+}
+
+impl TempoDrag {
+    /// How far the point follows a pointer that moved by `by`.
+    fn travel(&mut self, by: egui::Vec2) -> egui::Vec2 {
+        if self.sideways.is_none() && by.length() >= 3.0 {
+            self.sideways = Some(by.x.abs() >= by.y.abs());
+        }
+        let past_stray = |d: f32| d.signum() * (d.abs() - STRAY).max(0.0);
+        match self.sideways {
+            None => egui::Vec2::ZERO,
+            Some(true) => egui::vec2(by.x, past_stray(by.y)),
+            Some(false) => egui::vec2(past_stray(by.x), by.y),
+        }
+    }
 }
 
 pub(crate) struct LaneLayout {
@@ -104,18 +136,27 @@ impl TempoLane {
             && let Some(at) = ui.input(|i| i.pointer.press_origin())
             && let Some(point) = hit(at)
         {
-            self.drag = Some(TempoEdit {
-                previous_tick: Some(point.tick),
+            self.drag = Some(TempoDrag {
+                from: point,
+                grip: at - pos(point),
+                sideways: None,
                 point,
             });
         }
         if let Some(drag) = &mut self.drag
             && let Some(at) = ui.input(|i| i.pointer.interact_pos())
         {
-            drag.point.tick = tick_at(at.x);
-            let norm = ((plot.bottom() - at.y) / plot.height()).clamp(0.0, 1.0);
-            let bpm = MIN_BPM + f64::from(norm) * (MAX_BPM - MIN_BPM);
-            drag.point.bpm = (bpm * 10.0).round() / 10.0;
+            let start = pos(drag.from);
+            let travel = drag.travel(at - drag.grip - start);
+            drag.point = drag.from;
+            if travel.x != 0.0 {
+                drag.point.tick = tick_at(start.x + travel.x);
+            }
+            if travel.y != 0.0 {
+                let bpm_per_px = (MAX_BPM - MIN_BPM) / f64::from(plot.height());
+                let bpm = drag.from.bpm - f64::from(travel.y) * bpm_per_px;
+                drag.point.bpm = ((bpm * 10.0).round() / 10.0).clamp(MIN_BPM, MAX_BPM);
+            }
         }
 
         let painter = ui.painter_at(rect);
@@ -146,10 +187,7 @@ impl TempoLane {
             painter.hline(prior.x..=at.x, prior.y, stroke);
             painter.vline(at.x, prior.y.min(at.y)..=prior.y.max(at.y), stroke);
             painter.circle_filled(at, 4.0, role::ACCENT);
-            if self
-                .drag
-                .is_none_or(|drag| drag.previous_tick != Some(point.tick))
-            {
+            if self.drag.is_none_or(|drag| drag.from.tick != point.tick) {
                 label(at, point.bpm);
             }
             prior = at;
@@ -179,8 +217,12 @@ impl TempoLane {
             return false;
         }
         if response.drag_stopped()
-            && let Some(edit) = self.drag.take()
+            && let Some(drag) = self.drag.take()
         {
+            let edit = TempoEdit {
+                previous_tick: Some(drag.from.tick),
+                point: drag.point,
+            };
             changed |= apply_edit(project, edit, false);
         } else if !ui.input(|i| i.pointer.primary_down()) {
             self.drag = None;
@@ -291,6 +333,114 @@ pub(crate) fn ruler_marks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Draws the lane at 0.1 px a tick with a point at tick 7680, 140 BPM,
+    /// drags it from `grip` off its centre through `path`, and returns
+    /// where it ends up.
+    fn drag(grip: egui::Vec2, path: &[egui::Vec2]) -> TempoPoint {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut lane = TempoLane {
+            visible: true,
+            ..Default::default()
+        };
+        let mut project = Project {
+            tempo_points: vec![TempoPoint {
+                tick: 7_680,
+                bpm: 140.0,
+            }],
+            ..Default::default()
+        };
+        let plot = HEIGHT - 16.0;
+        let centre = egui::pos2(
+            768.0,
+            HEIGHT - 8.0 - plot * ((140.0 - MIN_BPM) / (MAX_BPM - MIN_BPM)) as f32,
+        );
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let press = centre + grip;
+        let last = press + path.last().copied().unwrap_or_default();
+        let mut frames = vec![
+            vec![],
+            vec![egui::Event::PointerMoved(press)],
+            vec![button(press, true)],
+        ];
+        frames.extend(
+            path.iter()
+                .map(|&by| vec![egui::Event::PointerMoved(press + by)]),
+        );
+        frames.extend([vec![button(last, false)], vec![]]);
+        for (index, events) in frames.into_iter().enumerate() {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(2_000.0, 200.0),
+                )),
+                time: Some(index as f64 / 60.0),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(2_000.0, HEIGHT));
+                let response = ui.interact(
+                    rect,
+                    egui::Id::unique("lane"),
+                    egui::Sense::click_and_drag(),
+                );
+                let layout = LaneLayout {
+                    locked: false,
+                    origin_x: 0.0,
+                    px_per_tick: 0.1,
+                    end_tick: 20_000,
+                    snap: GridDivision::Beat,
+                };
+                lane.draw(ui, &response, layout, &mut project);
+            })
+            .textures_delta
+            .clear();
+        }
+        assert_eq!(project.tempo_points.len(), 1);
+        project.tempo_points[0]
+    }
+
+    #[test]
+    fn dragging_a_point_along_the_song_keeps_its_tempo() {
+        for grip in [0.0, 4.0, 7.0, -7.0] {
+            // With the wobble of a real hand.
+            let path = [(10.0, 0.0), (40.0, 3.0), (90.0, -6.0), (96.0, 4.0)]
+                .map(|(x, y)| egui::vec2(x, y));
+            let moved = drag(egui::vec2(grip / 2.0, grip), &path);
+            assert_eq!(
+                (moved.tick, moved.bpm),
+                (8_640, 140.0),
+                "gripped {grip} px off"
+            );
+        }
+    }
+
+    #[test]
+    fn dragging_a_point_up_changes_only_its_tempo() {
+        for grip in [0.0, 5.0, -5.0] {
+            let path = [(0.0, -8.0), (4.0, -11.0)].map(|(x, y)| egui::vec2(x, y));
+            let moved = drag(egui::vec2(3.0, grip), &path);
+            // 44 px span 280 BPM: 11 px are 70.
+            assert_eq!(
+                (moved.tick, moved.bpm),
+                (7_680, 210.0),
+                "gripped {grip} px off"
+            );
+        }
+        // Setting off along the song, then clearly up as well.
+        let both = drag(
+            egui::Vec2::ZERO,
+            &[egui::vec2(96.0, 0.0), egui::vec2(96.0, -21.0)],
+        );
+        assert_eq!((both.tick, both.bpm), (8_640, 210.0));
+    }
 
     #[test]
     fn tempo_editor_captures_keys_before_the_timeline_draws() {

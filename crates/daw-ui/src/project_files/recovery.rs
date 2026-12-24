@@ -154,7 +154,7 @@ impl DawApp {
             .and_then(|state| state.previous().map(Path::to_path_buf))
         else {
             if let Some(open) = self.files.open_after_recovery.take() {
-                self.request_project_action(ProjectAction::Open(open), ui_time);
+                self.open_at_launch(open, ui_time);
             }
             return;
         };

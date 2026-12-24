@@ -14,8 +14,8 @@ decides when to save, what to tell the user and how to update its edit log.
 | Paths | `daw-save/src/paths.rs` | `relativize_paths` before a save, `resolve_paths` after an open, and `check_destination`, which refuses to write over the project's own media, plug-in bundles, sampler samples or the open project file. Tracks with nothing to rewrite are not cloned. |
 | `RecoveryStore` | `daw-save/src/recovery.rs` | This session's snapshot file and the one left by a crashed session, if any. Writes snapshots on a background thread named `overdaw-recovery`, skips a write when nothing changed since the last one, and keeps the 10-second timer. |
 | `read_snapshot` | `daw-save/src/recovery.rs` | Reads a snapshot to restore, and refuses one written by a newer OverDAW. |
-| `collect_media_files` | `daw-save/src/media.rs` | Collect All: copies every media file the project uses into the project folder, renaming files whose names clash. |
-| App side | `daw-ui/src/project_files/save.rs`, `recovery.rs` | Starts and polls saves, marks the project saved in the edit log, finalizes recordings, shows status lines and the recovery dialog. |
+| `CollectJob` | `daw-save/src/media.rs` | Collect All: copies every media file the project uses into the project folder on an `overdaw-collect` thread, renaming files whose names clash. Reports progress; when cancelled or failed it takes its copies back. `collect_media_files` does the same on the calling thread. |
+| App side | `daw-ui/src/project_files/save.rs`, `collect.rs`, `recovery.rs` | Starts and polls saves and collections, marks the project saved in the edit log, finalizes recordings, shows status lines and the recovery dialog. |
 
 ## Saving
 

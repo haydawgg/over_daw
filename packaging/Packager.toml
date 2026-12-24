@@ -65,10 +65,14 @@ depends = [
 ]
 section = "sound"
 desktopTemplate = "linux/overdaw.desktop"
+# Song files (*.overdaw.json) open in OverDAW. Only Linux can tell them from
+# other .json files; see "Opening songs" in README.md.
+files = { "linux/overdaw.xml" = "usr/share/mime/packages/overdaw.xml" }
 
 [appimage]
 # Window-system and GL libraries come from the host system (linuxdeploy's
 # exclude list); ALSA and the C++ runtime are bundled.
+files = { "linux/overdaw.xml" = "usr/share/mime/packages/overdaw.xml" }
 
 [macos]
 minimumSystemVersion = "11.0"

@@ -82,16 +82,30 @@ impl DawApp {
         }
         // When the armed track itself goes away (undoing the bounce that
         // created it, say), the restored arming is the best guess left.
-        let kept_armed = self
-            .project
-            .tracks
-            .iter()
-            .any(|t| arming.iter().any(|&(id, armed)| id == t.id && armed));
-        if !kept_armed {
+        let was_armed = |id| arming.iter().any(|&(old, armed)| old == id && armed);
+        let none_armed = !arming.iter().any(|&(_, armed)| armed);
+        if !none_armed && !self.project.tracks.iter().any(|t| was_armed(t.id)) {
             return;
         }
+        // Nothing armed is a choice of its own and stays that way, unless
+        // it was an edit that took the arm: a deleted track comes back
+        // armed, and so does one that was frozen or bounced.
+        let generation = self.doc.generation;
+        let rendered = self.recording.disarmed_by_render;
         for track in &mut self.project.tracks {
-            track.armed = arming.iter().any(|&(id, armed)| id == track.id && armed);
+            let id = track.id;
+            let returned = !arming.iter().any(|&(old, _)| old == id);
+            let unrendered = rendered == Some((generation, id));
+            let handed_back = none_armed && track.armed && (returned || unrendered);
+            if handed_back && unrendered {
+                self.recording.disarmed_by_render = None;
+            }
+            let armed = was_armed(id) || handed_back;
+            if armed && !track.accepts_clips() {
+                // Redone into a frozen track, which cannot record.
+                self.recording.disarmed_by_render = Some((generation, id));
+            }
+            track.armed = armed && track.accepts_clips();
         }
     }
 

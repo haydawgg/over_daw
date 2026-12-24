@@ -12,6 +12,7 @@ use eframe::egui;
 
 use crate::{DawApp, empty_project, first_selected_clip};
 
+mod collect;
 mod mix_version;
 mod recovery;
 mod save;
@@ -132,6 +133,8 @@ pub(crate) struct FileWorkflow {
     active_picker: Option<ActivePicker>,
     /// Project save writing on a background thread.
     saving: Option<PendingSave>,
+    /// Collect All copying on a background thread.
+    collecting: Option<collect::Collecting>,
     /// A save that found somebody else's version of the song.
     save_conflict: Option<save::SaveConflict>,
     /// Write project saves on a background thread so serializing and
@@ -809,6 +812,14 @@ impl DawApp {
     // not a replacement. Cancel is asynchronous: wait for the completion
     // channel, not the button press, before changing the active document.
     fn export_blocks_project_change(&mut self, ui_time: f64) -> bool {
+        if self.files.collecting.is_some() {
+            self.set_status(
+                "Finish or cancel Collect All before switching projects",
+                false,
+                ui_time,
+            );
+            return true;
+        }
         if !self.files.export.is_running() {
             return false;
         }
@@ -966,6 +977,7 @@ impl DawApp {
         self.clap.editor_slot = None;
         self.files.show_missing_media = false;
         self.files.export = ExportDialog::default();
+        self.files.collecting = None;
         self.media_loader.reset();
         self.track_render = None;
         // Transient gesture state belonging to the old project must not
@@ -1103,11 +1115,13 @@ impl DawApp {
         // Closing waits for an in-flight save, so it is judged on the
         // saved state and the write is never cut off by process exit.
         self.poll_pending_save(close_requested, ui_time);
+        self.poll_collecting(ui_time);
         if close_requested
             && !self.files.closing
             && (self.edits.is_dirty()
                 || self.edits.dragging()
                 || self.files.export.is_running()
+                || self.files.collecting.is_some()
                 || self.audio_to_midi.is_running()
                 || self.files.pending_action.is_some()
                 || self.auto_write.writing()
@@ -1119,6 +1133,12 @@ impl DawApp {
             if self.files.export.is_running() {
                 self.set_status(
                     "Wait for the export to finish before closing",
+                    true,
+                    ui_time,
+                );
+            } else if self.files.collecting.is_some() {
+                self.set_status(
+                    "Collect All is still copying. Wait for it or cancel it before closing",
                     true,
                     ui_time,
                 );
