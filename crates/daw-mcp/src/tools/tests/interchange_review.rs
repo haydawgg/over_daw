@@ -36,6 +36,92 @@ fn clip_export_keeps_its_channel_in_the_full_arrangement() {
 }
 
 #[test]
+fn clip_export_rebases_the_conductor_and_excludes_the_next_clip() {
+    use daw_core::{SignaturePoint, TempoPoint, TimeSignature};
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    let t = h.project.add_track("Timing").unwrap();
+    let start = 2_000;
+    let length = 960;
+    let c = h.project.add_clip(t, "Meter test", start, length).unwrap();
+    h.project
+        .add_control_point(t, c, daw_core::MidiControlKind::PitchBend, 123, 384)
+        .unwrap();
+    let sig = |n| TimeSignature {
+        numerator: n,
+        denominator: 8,
+    };
+    let maps = [
+        (1800, 75., 3),
+        (start, 100., 5),
+        (start + 1, 125., 7),
+        (start + length - 1, 150., 9),
+        (start + length, 200., 11),
+        (start + length + 1, 240., 13),
+    ];
+    for (tick, bpm, n) in maps {
+        h.project.tempo_points.push(TempoPoint { tick, bpm });
+        h.project.signature_points.push(SignaturePoint {
+            tick,
+            signature: sig(n),
+        });
+    }
+    for (name, expected_tempo, expected_meter) in [
+        ("on-change", 100., sig(5)),
+        ("between-changes", 75., sig(3)),
+        ("constant", 120., TimeSignature::FOUR_FOUR),
+    ] {
+        if name == "between-changes" {
+            h.project.tempo_points.retain(|p| p.tick != start);
+            h.project.signature_points.retain(|p| p.tick != start);
+        } else if name == "constant" {
+            h.project.tempo_points.clear();
+            h.project.signature_points.clear();
+            h.project.transport.bpm = expected_tempo;
+            h.project.transport.time_signature = expected_meter;
+        }
+        let path = dir.path().join(format!("{name}.mid"));
+        let mut args = json!({"track":t,"clip_id":c,"path":path});
+        let preview = call_tool(&mut h, "export_midi_clip", &args).unwrap();
+        assert!(!path.exists());
+        args["export_id"] = preview["export_id"].clone();
+        call_tool(&mut h, "export_midi_clip", &args).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let imported = daw_core::midi::import_midi_bytes(&bytes).unwrap();
+        assert_eq!(imported.bpm, Some(expected_tempo));
+        assert_eq!(imported.time_signature, Some(expected_meter));
+        let expected = if name == "constant" {
+            &maps[0..0]
+        } else {
+            &maps[2..4]
+        };
+        assert_eq!(
+            imported.tempo_points,
+            expected
+                .iter()
+                .map(|&(tick, bpm, _)| TempoPoint {
+                    tick: tick - start,
+                    bpm
+                })
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            imported.signature_points,
+            expected
+                .iter()
+                .map(|&(tick, _, n)| SignaturePoint {
+                    tick: tick - start,
+                    signature: sig(n)
+                })
+                .collect::<Vec<_>>()
+        );
+        let part = daw_core::midi::clip_sources(&bytes).unwrap();
+        assert_eq!(part.parts[0].1.control_events[0].tick, 123);
+    }
+}
+
+#[test]
 fn repeated_increment_messages_survive_a_single_clip_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("step.mid");

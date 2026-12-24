@@ -52,14 +52,14 @@ fn export(
     let fallback = daw_core::midi::export_channel(p, track).ok_or("Unknown track")?;
     let mut single = p.clone();
     single.tracks.retain(|t| t.id == track);
-    single.tempo_points.clear();
-    single.signature_points.clear();
     let t = single.track_mut(track).ok_or("Unknown track")?;
     if t.is_frozen() {
         return Err("Unfreeze this track before export".into());
     }
     t.clips.retain(|c| c.id == clip && !c.muted);
     let c = t.clips.first_mut().ok_or("Choose an unmuted MIDI clip")?;
+    let start = c.start_tick;
+    let length = c.length_ticks;
     c.start_tick = 0;
     // With the other tracks removed the exporter would choose a different
     // default channel. Pin only the events that followed this track.
@@ -72,9 +72,26 @@ fn export(
     if c.notes.is_empty() && c.control_events.is_empty() {
         return Err("Empty MIDI clip".into());
     }
+    // Use the settings active at the original clip's first tick. Changes
+    // strictly inside become clip-relative; a change at its end is not
+    // part of this clip. Comparing offsets avoids overflowing start + length.
+    single.transport.bpm = p.tempo_map().bpm_at_tick(start);
+    single.transport.time_signature = p.signature_map().at(start);
+    let rebase = |tick: &mut u64| match tick.checked_sub(start) {
+        Some(offset) if offset > 0 && offset < length => {
+            *tick = offset;
+            true
+        }
+        _ => false,
+    };
+    single.tempo_points.retain_mut(|pt| rebase(&mut pt.tick));
+    single
+        .signature_points
+        .retain_mut(|pt| rebase(&mut pt.tick));
+    let conductor = json!({"initial_bpm":single.transport.bpm,"initial_meter":single.transport.time_signature,"tempo_changes":single.tempo_points.len(),"meter_changes":single.signature_points.len()});
     let bytes = daw_core::export_project_to_midi_bytes(&single).map_err(|e| e.to_string())?;
     let id = crate::generate_session_token().map_err(|e| e.to_string())?;
-    let response = json!({"export_id":id,"path":path,"clip_id":clip,"track":track,"type":1,"bytes":bytes.len(),"limitations":LIMITS,"next":"Confirm this new file with the user, then repeat export_midi_clip with export_id. Undo applies only to project edits."});
+    let response = json!({"export_id":id,"path":path,"clip_id":clip,"track":track,"type":1,"bytes":bytes.len(),"conductor":conductor,"limitations":LIMITS,"next":"Confirm this new file with the user, then repeat export_midi_clip with export_id. Undo applies only to project edits."});
     let pending = Export {
         id,
         track,

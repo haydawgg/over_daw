@@ -552,7 +552,7 @@ pub(crate) struct RecordingState {
     /// A Save As destination chosen while a take was finalizing: `(path,
     /// overwrite, before_action)`. Written once the take has landed, so the
     /// file never claims to be saved without the recording.
-    pub(crate) save_as_after_finalization: Option<(PathBuf, bool, bool)>,
+    pub(crate) save_as_after_finalization: Option<(PathBuf, bool, bool, bool)>,
     /// Finished takes that failed to save (one per track of a multi-track
     /// recording); parked until retried or discarded. Every failed take
     /// gets its own slot so a disk-full stop never drops sibling tracks.
