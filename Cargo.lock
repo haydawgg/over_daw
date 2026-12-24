@@ -1182,7 +1182,7 @@ checksum = "0c87e182de0887fd5361989c677c4e8f5000cd9491d6d563161a8f3a5519fc7f"
 
 [[package]]
 name = "daw-core"
-version = "1.1.2"
+version = "1.2.0"
 dependencies = [
  "midly",
  "same-file",
@@ -1193,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "daw-engine"
-version = "1.1.2"
+version = "1.2.0"
 dependencies = [
  "assert_no_alloc",
  "audio-stretch",
@@ -1224,7 +1224,7 @@ dependencies = [
 
 [[package]]
 name = "daw-eval"
-version = "1.1.2"
+version = "1.2.0"
 dependencies = [
  "daw-core",
  "daw-mcp",
@@ -1235,7 +1235,7 @@ dependencies = [
 
 [[package]]
 name = "daw-mcp"
-version = "1.1.2"
+version = "1.2.0"
 dependencies = [
  "daw-core",
  "daw-engine",
@@ -1251,7 +1251,7 @@ dependencies = [
 
 [[package]]
 name = "daw-plugins"
-version = "1.1.2"
+version = "1.2.0"
 dependencies = [
  "assert_no_alloc",
  "clack-extensions",
@@ -1262,7 +1262,7 @@ dependencies = [
 
 [[package]]
 name = "daw-save"
-version = "1.1.2"
+version = "1.2.0"
 dependencies = [
  "daw-core",
  "daw-engine",
@@ -1274,7 +1274,7 @@ dependencies = [
 
 [[package]]
 name = "daw-transcribe"
-version = "1.1.2"
+version = "1.2.0"
 dependencies = [
  "daw-core",
  "daw-engine",
@@ -1292,7 +1292,7 @@ dependencies = [
 
 [[package]]
 name = "daw-ui"
-version = "1.1.2"
+version = "1.2.0"
 dependencies = [
  "daw-core",
  "daw-engine",
@@ -3812,7 +3812,7 @@ dependencies = [
 
 [[package]]
 name = "overdaw-clap"
-version = "1.1.2"
+version = "1.2.0"
 dependencies = [
  "clack-plugin",
  "daw-plugins",
