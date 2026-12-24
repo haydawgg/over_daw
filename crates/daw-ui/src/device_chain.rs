@@ -465,6 +465,14 @@ impl DawApp {
             ui.label("Select a track to view its device chain.");
             return (false, false);
         };
+        if self
+            .project
+            .track(track_id)
+            .is_some_and(|track| track.is_vca())
+        {
+            ui.weak("VCAs control other channels; they do not host inserts.");
+            return (false, false);
+        }
         // Undo only this insertion even if further edits landed since the click.
         if let Some((id, uid, until)) = self.device_chain.insert_notice {
             if ui_time > until || id != track_id {
@@ -510,7 +518,7 @@ impl DawApp {
         let mut discrete_edited = false;
         self.device_chain.auto_eq_claimed = false;
         egui::ScrollArea::both()
-            .id_salt("device_chain_scroll")
+            .id_salt(("device_chain_scroll", track_id))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
@@ -690,20 +698,24 @@ impl DawApp {
                         rack_card(ui, |ui| {
                             ui.set_width(150.0);
                             ui.label(theme::micro_heading("Insert"));
-                            let mut chosen: Option<usize> = None;
-                            theme::Dropdown::new("device_chain_add_fx", "+ Add FX")
-                                .small()
-                                .width(130.0)
-                                .show(ui, |ui| {
-                                    for (idx, plugin) in self.clap.discovered.iter().enumerate() {
-                                        if plugin.is_effect
-                                            && ui.selectable_label(false, &plugin.name).clicked()
-                                        {
-                                            chosen = Some(idx);
-                                            ui.close();
-                                        }
-                                    }
-                                });
+                            let destination = self
+                                .project
+                                .track(track_id)
+                                .map(|t| t.name.clone())
+                                .unwrap_or_default();
+                            let resp =
+                                ui.add(Button::new("+ Add FX").small().menu().min_width(130.0));
+                            let chosen = egui::Popup::menu(&resp)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                .show(|ui| {
+                                    crate::sample_browser::effect_picker(
+                                        ui,
+                                        &self.clap.discovered,
+                                        &mut self.samples,
+                                        &destination,
+                                    )
+                                })
+                                .and_then(|popup| popup.inner);
                             if let Some(idx) = chosen {
                                 request = Some(ChainRequest::AddEffect(idx));
                             }
@@ -785,6 +797,7 @@ impl DawApp {
             },
         );
         if !self.edits.last_edit_rejected() {
+            self.samples.note_recent_plugin(&plugin.id);
             self.set_status(format!("Added {} to Master", plugin.name), false, time);
         }
     }
@@ -830,20 +843,20 @@ impl DawApp {
                         rack_card(ui, |ui| {
                             ui.set_width(150.0);
                             ui.label(theme::micro_heading("Insert"));
-                            let mut chosen: Option<usize> = None;
-                            theme::Dropdown::new("master_device_chain_add_fx", "+ Add FX")
-                                .small()
-                                .width(130.0)
-                                .show(ui, |ui| {
-                                    for (idx, plugin) in self.clap.discovered.iter().enumerate() {
-                                        if plugin.is_effect
-                                            && ui.selectable_label(false, &plugin.name).clicked()
-                                        {
-                                            chosen = Some(idx);
-                                            ui.close();
-                                        }
-                                    }
-                                });
+                            let destination = "Master".to_owned();
+                            let resp =
+                                ui.add(Button::new("+ Add FX").small().menu().min_width(130.0));
+                            let chosen = egui::Popup::menu(&resp)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                .show(|ui| {
+                                    crate::sample_browser::effect_picker(
+                                        ui,
+                                        &self.clap.discovered,
+                                        &mut self.samples,
+                                        &destination,
+                                    )
+                                })
+                                .and_then(|popup| popup.inner);
                             if let Some(idx) = chosen {
                                 request = Some(ChainRequest::AddEffect(idx));
                             }
@@ -3440,11 +3453,16 @@ impl DawApp {
                 let Some(plugin) = self.clap.discovered.get(discovered_idx).cloned() else {
                     return;
                 };
+                let plugin_id = plugin.id.clone();
+                let mut inserted = false;
                 self.snapshot_clap_states_into_project();
                 let before = self.project.clone();
                 if let Some(track) = self.project.track_mut(track_id)
+                    && !track.is_frozen()
+                    && !track.is_vca()
                     && track.clap_effects.len() < MAX_TRACK_EFFECTS
                 {
+                    inserted = true;
                     track.clap_effects.push(ClapPluginConfig {
                         isolated: plugin.default_isolation(),
                         bundle_path: plugin.path.to_string_lossy().into_owned(),
@@ -3457,6 +3475,9 @@ impl DawApp {
                     &before,
                     crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
                 );
+                if inserted && !self.edits.last_edit_rejected() {
+                    self.samples.note_recent_plugin(&plugin_id);
+                }
             }
             ChainRequest::OpenEditor(role_slot) => {
                 self.clap.editor_slot = Some((track_id, role_slot));
