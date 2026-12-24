@@ -931,7 +931,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
     );
     add(
         "export_midi_clip",
-        "Preview a new MIDI file. After approval repeat with the exact path, source and export_id. Never overwrites. Undo does not delete files.",
+        "Preview a new MIDI file with source tempo and meter at the clip start and rebased changes within the clip. After approval repeat with the exact path, source and export_id. Never overwrites. Undo does not delete files.",
         &["path", "track", "clip_id"],
         json!({"path":string,"track":target,"clip_id":id,"export_id":string}),
     );
