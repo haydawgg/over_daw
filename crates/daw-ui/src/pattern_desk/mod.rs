@@ -20,7 +20,8 @@ pub(super) struct Desk {
     pub(super) open: bool,
     pub(super) board: Option<Board>,
     previous: Option<(BottomTab, EditorFocus)>,
-    // No clip or track references survive replacement of the project.
+    // Editor state only; references never survive replacement of the project.
+    last_clips: std::collections::HashMap<u64, SelectedClip>,
     target_bar: Option<u64>,
     first_bar: u64,
     page: u8,
@@ -36,7 +37,14 @@ pub(super) struct Desk {
     lane_plot: Option<(egui::Rect, Vec<egui::Rangef>)>,
 }
 impl Desk {
+    /// Remove deleted clips before Undo/new edits can reuse their IDs.
+    pub(super) fn retain_live_clips(&mut self, project: &Project) {
+        self.last_clips
+            .retain(|tid, clip| clip.bounds(project, *tid).is_some());
+    }
+
     pub(super) fn reset_document(&mut self) {
+        self.last_clips.clear();
         self.pads = Default::default();
         self.target_bar = None;
         self.first_bar = 0;
@@ -44,6 +52,14 @@ impl Desk {
         self.chain_slot = 0;
         self.lane = 0;
         self.press = None;
+    }
+}
+/// Copies keep their source name. Name the bar, or the exact position for an off-grid start.
+fn source_label(name: &str, at: daw_core::MusicalPosition) -> String {
+    if at.beat == 1 && at.tick == 0 {
+        format!("{name}  ·  bar {}", at.bar)
+    } else {
+        format!("{name}  ·  {at}")
     }
 }
 fn caption(ui: &mut Ui, text: impl Into<String>) {
@@ -272,6 +288,9 @@ impl DawApp {
         ui.add_space(5.);
     }
     pub(super) fn draw_pattern_board(&mut self, ui: &mut Ui, time: f64, edits: &mut FrameEdits) {
+        // The native editor and commands such as New Pattern can also select
+        // clips. Remember the selection before processing any board widgets.
+        self.desk_remember_selection();
         let w = ui.available_width();
         if Self::desk_wide(ui) {
             let height = ui.available_height();
@@ -314,13 +333,35 @@ impl DawApp {
             None => {}
         }
     }
-    fn desk_select(&mut self, tid: u64, selected: Option<SelectedClip>) {
-        let Some(track) = self.project.track(tid) else {
+    fn desk_remember_selection(&mut self) {
+        if let Some((tid, clip)) = self.selected_track_id.zip(self.selected_clip)
+            && clip.bounds(&self.project, tid).is_some()
+        {
+            self.desk.last_clips.insert(tid, clip);
+        }
+    }
+
+    /// An explicit bank/playlist clip wins. Selecting just a channel returns to
+    /// its last live clip; first visits and removed clips use the normal default.
+    pub(super) fn desk_select(&mut self, tid: u64, requested: Option<SelectedClip>) {
+        if !self.project.track(tid).is_some_and(Track::accepts_clips) {
             return;
-        };
-        let selected = selected.filter(|clip| clip.bounds(&self.project, tid).is_some());
-        if selected.is_none() && !track.accepts_clips() {
-            return;
+        }
+        self.desk_remember_selection();
+        let selected = requested
+            .filter(|clip| clip.bounds(&self.project, tid).is_some())
+            .or_else(|| {
+                self.desk
+                    .last_clips
+                    .get(&tid)
+                    .copied()
+                    .filter(|clip| clip.bounds(&self.project, tid).is_some())
+            })
+            .or_else(|| first_selected_clip(&self.project, Some(tid)));
+        if let Some(clip) = selected {
+            self.desk.last_clips.insert(tid, clip);
+        } else {
+            self.desk.last_clips.remove(&tid);
         }
         self.timeline.clear_range_selection();
         self.timeline.selection.clear();

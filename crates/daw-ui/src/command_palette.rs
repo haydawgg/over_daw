@@ -225,8 +225,14 @@ impl DawApp {
             PaletteAction::History(steps) => self.jump_history(steps, time),
             PaletteAction::SelectTrack(id) => {
                 if self.selected_track_id != Some(id) {
-                    self.selected_track_id = Some(id);
-                    self.selected_clip = first_selected_clip(&self.project, Some(id));
+                    if self.on_desk_board()
+                        && self.project.track(id).is_some_and(Track::accepts_clips)
+                    {
+                        self.desk_select(id, None);
+                    } else {
+                        self.selected_track_id = Some(id);
+                        self.selected_clip = first_selected_clip(&self.project, Some(id));
+                    }
                 }
                 self.focus.editor = EditorFocus::Timeline;
             }
