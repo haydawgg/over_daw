@@ -265,15 +265,7 @@ fn portable(source: &Path, identity: &str, include: Option<&Journal>) -> Result<
     }
     daw_engine::sample_refs::remap_project_sample_paths(&mut project, remap);
     if let Some(j) = include {
-        if journal::read(source, identity)? != *j {
-            return Err("Journal changed. Reload it first.".into());
-        }
-        daw_core::file_io::write_atomically(
-            &journal::sidecar(&path),
-            &serde_json::to_vec_pretty(j).map_err(|e| e.to_string())?,
-            false,
-        )
-        .map_err(|e| e.to_string())?;
+        journal::write_new_copy(source, identity, j, &path)?;
     } else {
         project.journal_id = None;
     }

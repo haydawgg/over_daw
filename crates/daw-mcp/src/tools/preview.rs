@@ -375,6 +375,18 @@ pub struct SessionMemory {
 }
 
 impl SessionMemory {
+    /// A Save As changes the saved file's scope even when the open document
+    /// and history are unchanged. Tokens must not revive after A → B → A.
+    pub fn invalidate_file_scope(&mut self, active: &mut Option<BatchPreview>) {
+        self.journal_scope = None;
+        self.midi_export = None;
+        self.context.clear();
+        if let Some(preview) = active.take() {
+            self.remember(&preview, "replaced");
+        }
+        self.expire_others();
+    }
+
     fn record(&mut self, id: String, label: String, status: &'static str) {
         self.history.push_front((id, label, status));
         self.history.truncate(24);

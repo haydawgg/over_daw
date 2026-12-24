@@ -222,12 +222,34 @@ impl SaveJob {
         existing: Existing,
         background: bool,
     ) -> Self {
+        Self::start_with_preparation(project, path, existing, background, || Ok(|| {}))
+    }
+
+    /// Like `start_with`, with an optional companion-file transaction.
+    /// After validating the destination, the writer prepares companions.
+    /// The returned callback commits the preparation only after the song
+    /// is published; dropping it without calling it rolls back the preparation.
+    #[must_use]
+    pub fn start_with_preparation<F, C>(
+        project: Project,
+        path: PathBuf,
+        existing: Existing,
+        background: bool,
+        prepare: F,
+    ) -> Self
+    where
+        F: FnOnce() -> std::io::Result<C> + Send + 'static,
+        C: FnOnce(),
+    {
         let saved = prepare_for_save(&project, &path);
         let checked = project.clone();
         let destination = path.clone();
         let write = move || {
             check_destination(&checked, &destination, None)?;
-            write_project(&saved, &destination, existing)
+            let commit_companions = prepare()?;
+            let written = write_project(&saved, &destination, existing)?;
+            commit_companions();
+            Ok(written)
         };
         let writer = if background {
             match std::thread::Builder::new()
