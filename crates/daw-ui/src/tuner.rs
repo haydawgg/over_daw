@@ -7,6 +7,12 @@ use daw_core::{ANALYZER_SAMPLES, SharedTelemetry};
 /// Lowest / highest detectable fundamental.
 const MIN_HZ: f32 = 30.0;
 const MAX_HZ: f32 = 1_500.0;
+/// Samples one detection looks at, at up to [`DETECT_RATE`].
+const DETECT_SAMPLES: usize = 4_096;
+/// Faster audio is thinned out to at most this rate first: the same number
+/// of samples then spans the same time, so low notes stay in reach and the
+/// work stays the same.
+const DETECT_RATE: u32 = 48_000;
 /// YIN absolute threshold on the cumulative-mean-normalized difference.
 const YIN_THRESHOLD: f32 = 0.15;
 /// Below this RMS the input is treated as silence.
@@ -56,6 +62,24 @@ impl TunerReading {
     /// Within ±5 cents.
     pub(crate) fn in_tune(&self) -> bool {
         self.cents.abs() <= 5.0
+    }
+}
+
+/// How many samples of `sample_rate` audio become one before detection.
+fn thinning(sample_rate: u32) -> usize {
+    (sample_rate.div_ceil(DETECT_RATE).max(1) as usize).min(ANALYZER_SAMPLES / DETECT_SAMPLES)
+}
+
+/// Replaces every `step` samples with their average. Averaging silences
+/// exactly the frequencies that would otherwise fold down onto low notes.
+fn thin(samples: &mut Vec<f32>, step: usize) {
+    if step > 1 {
+        let kept = samples.len() / step;
+        for index in 0..kept {
+            let group = &samples[index * step..(index + 1) * step];
+            samples[index] = group.iter().sum::<f32>() / step as f32;
+        }
+        samples.truncate(kept);
     }
 }
 
@@ -133,7 +157,7 @@ impl Default for Tuner {
     fn default() -> Self {
         Self {
             enabled: false,
-            samples: vec![0.0; ANALYZER_SAMPLES],
+            samples: Vec::with_capacity(ANALYZER_SAMPLES),
             last_written: 0,
             last_detect: f64::NEG_INFINITY,
             last_heard: f64::NEG_INFINITY,
@@ -150,12 +174,15 @@ impl Tuner {
             return;
         }
         self.last_detect = now;
+        let step = thinning(sample_rate);
+        self.samples.resize(DETECT_SAMPLES * step, 0.0);
         if let Some((track, written)) = telemetry.read_analyzer(&mut self.samples)
             && written != self.last_written
         {
             self.last_written = written;
-            if let Some(reading) =
-                detect_pitch(&self.samples, sample_rate).and_then(TunerReading::from_freq)
+            thin(&mut self.samples, step);
+            if let Some(reading) = detect_pitch(&self.samples, sample_rate / step as u32)
+                .and_then(TunerReading::from_freq)
             {
                 self.reading = Some((track, reading));
                 self.last_heard = now;
@@ -250,7 +277,7 @@ mod tests {
     use super::*;
 
     fn tone(freq: f32, rate: u32, harmonics: usize) -> Vec<f32> {
-        (0..ANALYZER_SAMPLES)
+        (0..DETECT_SAMPLES * thinning(rate))
             .map(|i| {
                 let t = i as f32 / rate as f32;
                 (1..=harmonics)
@@ -287,8 +314,34 @@ mod tests {
     }
 
     #[test]
+    fn a_low_bass_reads_right_at_every_sample_rate() {
+        // B0, E1 (the open low E of a bass) and A4.
+        for freq in [30.87_f32, 41.2, 440.0] {
+            for rate in [44_100, 48_000, 88_200, 96_000, 176_400, 192_000] {
+                let telemetry = SharedTelemetry::default();
+                let mut tuner = Tuner {
+                    enabled: true,
+                    ..Tuner::default()
+                };
+                for block in tone(freq, rate, 4).chunks(512) {
+                    telemetry.push_analyzer(3, block.iter().copied());
+                }
+                tuner.update(&telemetry, rate, 1.0);
+                let reading = tuner
+                    .reading_for(3)
+                    .unwrap_or_else(|| panic!("{freq} Hz heard at {rate}"));
+                assert!(
+                    cents_between(reading.freq_hz, freq).abs() < 3.0,
+                    "{freq} Hz at {rate}: got {}",
+                    reading.freq_hz
+                );
+            }
+        }
+    }
+
+    #[test]
     fn silence_and_noise_floor_give_no_pitch() {
-        assert_eq!(detect_pitch(&[0.0; ANALYZER_SAMPLES], 48_000), None);
+        assert_eq!(detect_pitch(&[0.0; DETECT_SAMPLES], 48_000), None);
         let quiet: Vec<f32> = tone(440.0, 48_000, 1).iter().map(|s| s * 1e-4).collect();
         assert_eq!(detect_pitch(&quiet, 48_000), None);
     }

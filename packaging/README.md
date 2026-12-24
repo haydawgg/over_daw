@@ -51,6 +51,20 @@ Intel version on an Apple Silicon Mac.
 - **Not included anywhere:** the ONNX Runtime audio-to-MIDI backends (the
   built-in DSP fallbacks are used).
 
+## Opening songs
+
+`overdaw Song.overdaw.json` opens that song.
+
+- **Linux:** the packages register the song file type, so a double-click in
+  the file manager opens it in OverDAW. (The AppImage needs an integration
+  tool such as AppImageLauncher for that.)
+- **Windows and macOS:** no file type is registered. Both go by what follows
+  the last dot, so songs look like any other `.json` file, and claiming those
+  would take every JSON file away from the user's editor. On Windows,
+  *Open with → Choose another app* works. macOS hands files over in an
+  Apple event, which OverDAW does not read yet: use *Open* or drop the song on
+  the window.
+
 ## Signing
 
 Without certificates the builds are unsigned, so the first launch shows a

@@ -12,7 +12,7 @@
 //!   file per running session, and discovery of a crashed session's
 //!   snapshot at the next launch.
 //! - [`media`]: Collect All copies referenced audio into the project's
-//!   `Media` folder.
+//!   `Media` folder, on a background thread when asked.
 //!
 //! The file format itself (versions, migrations, repairs) lives with the
 //! model in `daw_core`. See `docs/saving-and-recovery.md` for the overview.
@@ -24,7 +24,7 @@ pub mod paths;
 pub mod recovery;
 pub mod save;
 
-pub use media::collect_media_files;
+pub use media::{CollectJob, Collected, collect_media_files};
 pub use paths::{check_destination, relativize_paths, resolve_paths};
 pub use recovery::{
     ReadSnapshotError, RecoverySnapshot, RecoveryStore, file_modified_nanos, read_snapshot,

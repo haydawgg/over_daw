@@ -241,7 +241,9 @@ impl DawApp {
             TrackRenderMode::Freeze => {
                 let clip_id = self.project.allocate_id();
                 let track = self.project.track_mut(track_id).expect("checked track");
-                track.armed = false;
+                if std::mem::take(&mut track.armed) {
+                    self.recording.disarmed_by_render = Some((self.doc.generation, track_id));
+                }
                 track.frozen = Some(AudioClip {
                     id: clip_id,
                     name: format!("{name} Frozen"),
@@ -284,7 +286,9 @@ impl DawApp {
                 let track = self.project.track_mut(track_id).expect("checked track");
                 track.clips.clear();
                 track.audio_clips.clear();
-                track.armed = false;
+                if std::mem::take(&mut track.armed) {
+                    self.recording.disarmed_by_render = Some((self.doc.generation, track_id));
+                }
                 // Both filters are in the rendered audio now.
                 track.filter.enabled = false;
                 track.filter.high_pass = false;

@@ -29,6 +29,10 @@ const fn slot_role(slot: u8) -> ClapPluginRole {
     }
 }
 
+const LEARN_FULL: &str = "Not learned: this song already has 256 MIDI mappings. \
+     Remove one in Audio & MIDI Settings first";
+const _: () = assert!(MAX_MIDI_MAPPINGS == 256, "LEARN_FULL names the limit");
+
 /// What a compiled mapping took from the project besides the mapping.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum TargetSignature {
@@ -523,6 +527,17 @@ impl DawApp {
         let Some(target) = self.midi_learn.target.take() else {
             return;
         };
+        let replaces = self
+            .project
+            .midi_mappings
+            .iter()
+            .any(|mapping| mapping.source == source);
+        if !replaces && self.project.midi_mappings.len() >= MAX_MIDI_MAPPINGS {
+            self.sync_midi_learn_armed();
+            self.set_status(LEARN_FULL, true, ui_time);
+            return;
+        }
+        self.withdraw_error(LEARN_FULL);
         let before = self.project.clone();
         self.project
             .midi_mappings
@@ -534,7 +549,6 @@ impl DawApp {
             max: 1.0,
             invert: false,
         });
-        self.project.midi_mappings.truncate(MAX_MIDI_MAPPINGS);
         self.commit_edit(&before, crate::edit::Sync::NONE);
         self.sync_midi_mappings();
         self.sync_midi_learn_armed();
@@ -1073,6 +1087,57 @@ mod tests {
         assert!((undone.track(track).unwrap().volume - 0.8).abs() < 1e-4);
         let undone = app.edits.undo_project(&undone).unwrap();
         assert!(undone.midi_mappings.is_empty(), "mapping removed too");
+    }
+
+    #[test]
+    fn a_full_mapping_table_says_so_instead_of_dropping_the_new_mapping() {
+        let mut app = DawApp::new();
+        app.midi_learn.mode = true;
+        let track_id = app.project.tracks[0].id;
+        let target = MidiLearnTarget::TrackPan { track_id };
+        app.project.midi_mappings = (0..=127)
+            .flat_map(|cc| [(0, cc), (1, cc)])
+            .map(|(channel, cc)| MidiMapping {
+                source: MidiControlSource {
+                    channel,
+                    kind: MidiLearnSourceKind::Cc(cc),
+                },
+                target: target.clone(),
+                min: 0.0,
+                max: 1.0,
+                invert: false,
+            })
+            .collect();
+        assert_eq!(app.project.midi_mappings.len(), MAX_MIDI_MAPPINGS);
+        let full = app.project.clone();
+        let turn = |app: &mut DawApp, channel, cc| {
+            app.arm_midi_learn(MidiLearnTarget::TrackVolume { track_id }, 0.0);
+            app.handle_hardware_midi_control(
+                &TaggedMidiEvent {
+                    port_index: 0,
+                    channel,
+                    event: daw_core::LiveMidiEvent::ControlChange { cc, value: 1 },
+                },
+                0.0,
+            );
+        };
+        turn(&mut app, 2, 7);
+        assert_eq!(app.project, full);
+        assert_eq!(app.toast_state().0.as_deref(), Some(LEARN_FULL));
+        assert!(!app.edits.can_undo(), "nothing to undo");
+        // A knob that is mapped already can still be pointed elsewhere.
+        turn(&mut app, 1, 7);
+        assert_eq!(app.project.midi_mappings.len(), MAX_MIDI_MAPPINGS);
+        assert_eq!(
+            app.toast_state().0.as_deref(),
+            Some("MIDI mapping learned"),
+            "and the old complaint is gone"
+        );
+        let last = app.project.midi_mappings.last().unwrap();
+        assert_eq!(
+            (last.source.channel, last.source.kind),
+            (1, MidiLearnSourceKind::Cc(7))
+        );
     }
 
     #[test]

@@ -146,8 +146,9 @@ impl Project {
         moved
     }
 
-    /// Scale a whole loop from its cycle start (including rests and
-    /// controllers), otherwise scale from the earliest targeted note.
+    /// Scale a whole loop from its cycle start (including rests),
+    /// otherwise scale from the earliest targeted note. Controllers follow
+    /// when every note does; key pressure always follows its note.
     pub fn scale_notes_time(
         &mut self,
         track_id: u64,
@@ -224,13 +225,29 @@ impl Project {
                 );
             }
         }
+        // A pedal release that plays now still has to afterwards.
+        let last_control = clip
+            .control_events
+            .iter()
+            .map(|point| point.tick)
+            .filter(|&tick| {
+                targeted.len() == clip.notes.len() && (anchor..clip.length_ticks).contains(&tick)
+            })
+            .max()
+            .map(|tick| position(tick).saturating_add(1));
+        let moved = control_time::Moved::of(clip, &targeted);
         for &idx in &targeted {
             let note = &mut clip.notes[idx];
             note.start_tick = position(note.start_tick);
             note.duration_ticks = scale(note.duration_ticks, num, den).max(1);
         }
+        control_time::scale(clip, &moved, anchor, |offset| scale(offset, num, den));
         if !clip.looped
-            && let Some(max_end) = targeted.iter().map(|&idx| clip.notes[idx].end_tick()).max()
+            && let Some(max_end) = targeted
+                .iter()
+                .map(|&idx| clip.notes[idx].end_tick())
+                .chain(last_control)
+                .max()
             && max_end > clip.length_ticks
         {
             clip.length_ticks = meter
@@ -243,8 +260,10 @@ impl Project {
         Ok(targeted.len())
     }
 
-    /// Mirror targeted notes' positions within their span. Returns notes moved.
+    /// Mirror targeted notes' positions within their span, controllers
+    /// included when every note is targeted. Returns notes moved.
     pub fn reverse_notes(&mut self, track_id: u64, clip_id: u64, note_ids: &[u64]) -> usize {
+        let mut next_id = self.next_id;
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
             return 0;
         };
@@ -255,10 +274,17 @@ impl Project {
         ) else {
             return 0;
         };
+        let moved = control_time::Moved::of(clip, &targeted);
         for &idx in &targeted {
             let note = &mut clip.notes[idx];
             note.start_tick = span_start + (span_end - note.end_tick());
         }
+        control_time::reverse(clip, &moved, span_start..span_end, &mut || {
+            let id = next_id.max(1);
+            next_id = id.saturating_add(1);
+            id
+        });
+        self.next_id = next_id;
         targeted.len()
     }
 

@@ -1,0 +1,432 @@
+//! How a clip's controllers follow its notes through a time transform.
+//!
+//! A sustain pedal, bend or expression curve belongs to a passage, not to a
+//! single note. When a transform takes every note of the clip the whole
+//! performance moves, controllers included. When it takes some of them, only
+//! key pressure (which names its note) can follow: a pedal or a bend is
+//! shared with the notes that stay.
+
+use super::comp_expression::neutral;
+use super::*;
+use std::collections::{BTreeMap, HashMap};
+
+/// Which notes a transform moved, and where from.
+pub(super) enum Moved {
+    Everything,
+    Some(Vec<MovedNote>),
+}
+
+pub(super) struct MovedNote {
+    old: MidiNote,
+    index: usize,
+}
+
+impl Moved {
+    /// Call before moving the notes.
+    pub(super) fn of(clip: &Clip, targeted: &[usize]) -> Self {
+        if targeted.len() == clip.notes.len() {
+            return Self::Everything;
+        }
+        Self::Some(
+            targeted
+                .iter()
+                .map(|&index| MovedNote {
+                    old: clip.notes[index],
+                    index,
+                })
+                .collect(),
+        )
+    }
+}
+
+/// Bank, program and RPN/NRPN messages set an instrument up. They are
+/// commands sent in order, not a curve that can be played backwards.
+fn is_setup(kind: MidiControlKind) -> bool {
+    matches!(
+        kind,
+        MidiControlKind::ProgramChange | MidiControlKind::ControlChange(0 | 6 | 32 | 38 | 96..=101)
+    )
+}
+
+/// The value a controller rests at when nothing has moved it, if known.
+fn resting(kind: MidiControlKind) -> Option<i16> {
+    match kind {
+        // The pedals and switches next to sustain, breath and foot.
+        MidiControlKind::ControlChange(2 | 4 | 65..=69) => Some(0),
+        _ => neutral(kind),
+    }
+}
+
+/// Stretches controllers about `anchor` like the notes they accompany.
+/// Points before the anchor (a pedal pressed early, a patch) stay.
+pub(super) fn scale(clip: &mut Clip, moved: &Moved, anchor: u64, scaled: impl Fn(u64) -> u64) {
+    match moved {
+        Moved::Everything => {
+            for point in &mut clip.control_events {
+                if point.tick > anchor {
+                    point.tick = anchor.saturating_add(scaled(point.tick - anchor));
+                }
+            }
+        }
+        Moved::Some(notes) => {
+            for (point, note) in owned_pressure(clip, notes) {
+                let start = clip.notes[note.index].start_tick;
+                let offset = clip.control_events[point].tick - note.old.start_tick;
+                clip.control_events[point].tick = start.saturating_add(scaled(offset));
+            }
+            sort(clip);
+        }
+    }
+}
+
+/// Plays controllers backwards over `span` along with the notes in it.
+pub(super) fn reverse(
+    clip: &mut Clip,
+    moved: &Moved,
+    span: std::ops::Range<u64>,
+    allocate: &mut impl FnMut() -> u64,
+) {
+    // Each run of points that reverses together: where it lies, where it
+    // goes, and its points in playing order.
+    let mut runs: Vec<(std::ops::Range<u64>, u64, Vec<usize>)> = Vec::new();
+    match moved {
+        Moved::Everything => {
+            let mut lanes: BTreeMap<_, Vec<usize>> = BTreeMap::new();
+            for (index, point) in clip.control_events.iter().enumerate() {
+                if span.contains(&point.tick) && !is_setup(point.kind) {
+                    lanes
+                        .entry((point.kind.order_key(), point.channel))
+                        .or_default()
+                        .push(index);
+                }
+            }
+            runs.extend(
+                lanes
+                    .into_values()
+                    .map(|points| (span.clone(), span.start, points)),
+            );
+        }
+        Moved::Some(notes) => {
+            let mut lanes: BTreeMap<usize, (std::ops::Range<u64>, Vec<usize>)> = BTreeMap::new();
+            for (point, note) in owned_pressure(clip, notes) {
+                lanes
+                    .entry(note.index)
+                    .or_insert_with(|| (note.old.start_tick..note.old.end_tick(), Vec::new()))
+                    .1
+                    .push(point);
+            }
+            runs.extend(
+                lanes
+                    .into_iter()
+                    .map(|(note, (from, points))| (from, clip.notes[note].start_tick, points)),
+            );
+        }
+    }
+    let mut reversed = Vec::new();
+    let mut taken = HashSet::new();
+    for (from, to, mut points) in runs {
+        points.sort_by_key(|&index| clip.control_events[index].tick);
+        let lane = clip.control_events[points[0]];
+        let first = lane.value;
+        let before = clip
+            .control_events
+            .iter()
+            .filter(|p| p.tick < from.start && p.kind == lane.kind && p.channel == lane.channel)
+            .max_by_key(|p| p.tick)
+            .map(|p| p.value)
+            // Unknown until the first point: take it as already there.
+            .or_else(|| resting(lane.kind))
+            .unwrap_or(first);
+        let curve: Vec<(u64, i16)> = points
+            .iter()
+            .map(|&index| {
+                let point = clip.control_events[index];
+                (point.tick, point.value)
+            })
+            .collect();
+        let mut ids = points.iter().map(|&index| clip.control_events[index].id);
+        for (tick, value) in mirrored(&curve, &from, before, resting(lane.kind)) {
+            reversed.push(MidiControlPoint {
+                id: ids.next().unwrap_or_else(&mut *allocate),
+                tick: to.saturating_add(tick - from.start),
+                value,
+                ..lane
+            });
+        }
+        taken.extend(points);
+    }
+    if taken.is_empty() {
+        return;
+    }
+    let mut index = 0;
+    clip.control_events.retain(|_| {
+        index += 1;
+        !taken.contains(&(index - 1))
+    });
+    clip.control_events.extend(reversed);
+    sort(clip);
+}
+
+/// A controller holds each value until its next point, so playing it
+/// backwards swaps the ends of every held step instead of moving the points.
+fn mirrored(
+    curve: &[(u64, i16)],
+    span: &std::ops::Range<u64>,
+    before: i16,
+    resting: Option<i16>,
+) -> Vec<(u64, i16)> {
+    let Some(&(_, last)) = curve.last() else {
+        return Vec::new();
+    };
+    let mut out: Vec<(u64, i16)> = Vec::with_capacity(curve.len() + 1);
+    let mut put = |tick: u64, value: i16| match out.last_mut() {
+        Some(point) if point.0 == tick => point.1 = value,
+        _ => out.push((tick, value)),
+    };
+    // Already there from before the span: no point needed to say so.
+    if last != before || curve[0].0 == span.start {
+        put(span.start, last);
+    }
+    let mut end = last;
+    for index in (0..curve.len()).rev() {
+        let tick = span.start + (span.end - curve[index].0);
+        if tick == span.end {
+            break;
+        }
+        end = if index == 0 {
+            before
+        } else {
+            curve[index - 1].1
+        };
+        put(tick, end);
+    }
+    // A pedal let go (or a bend centred) by the end is still let go after.
+    if resting == Some(last) && end != last {
+        put(span.end, last);
+    }
+    out
+}
+
+/// Key pressure inside a moved note, paired with that note. Pressure that
+/// another note of the same key could claim is left alone.
+fn owned_pressure<'a>(clip: &Clip, notes: &'a [MovedNote]) -> Vec<(usize, &'a MovedNote)> {
+    if !clip
+        .control_events
+        .iter()
+        .any(|p| matches!(p.kind, MidiControlKind::PolyPressure(_)))
+    {
+        return Vec::new();
+    }
+    /// A note's start and end, and the note itself if it moved.
+    type Span<'a> = (u64, u64, Option<&'a MovedNote>);
+    let mut keys: HashMap<(u8, Option<u8>), Vec<Span>> = HashMap::new();
+    let moved: HashSet<usize> = notes.iter().map(|note| note.index).collect();
+    for note in notes {
+        let old = &note.old;
+        keys.entry((old.pitch, old.channel)).or_default().push((
+            old.start_tick,
+            old.end_tick(),
+            Some(note),
+        ));
+    }
+    for (index, note) in clip.notes.iter().enumerate() {
+        if !moved.contains(&index) {
+            keys.entry((note.pitch, note.channel)).or_default().push((
+                note.start_tick,
+                note.end_tick(),
+                None,
+            ));
+        }
+    }
+    clip.control_events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, point)| {
+            let MidiControlKind::PolyPressure(pitch) = point.kind else {
+                return None;
+            };
+            let mut owners = keys
+                .get(&(pitch, point.channel))?
+                .iter()
+                .filter(|(start, end, _)| (*start..*end).contains(&point.tick));
+            let owner = owners.next()?.2;
+            owners.next().is_none().then_some(())?;
+            Some((index, owner?))
+        })
+        .collect()
+}
+
+fn sort(clip: &mut Clip) {
+    clip.control_events
+        .sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SUSTAIN: MidiControlKind = MidiControlKind::ControlChange(64);
+
+    fn clip() -> (Project, u64, u64) {
+        let mut project = Project::default();
+        project.tracks.clear();
+        let track = project.add_track("Keys").unwrap();
+        let clip = project.add_clip(track, "Song", 0, 7_680).unwrap();
+        (project, track, clip)
+    }
+
+    fn points(project: &Project, track: u64, clip: u64, kind: MidiControlKind) -> Vec<(u64, i16)> {
+        project
+            .clip(track, clip)
+            .unwrap()
+            .control_events
+            .iter()
+            .filter(|p| p.kind == kind)
+            .map(|p| (p.tick, p.value))
+            .collect()
+    }
+
+    /// What a controller reads at `tick` when played.
+    fn value_at(points: &[(u64, i16)], tick: u64, before: i16) -> i16 {
+        points
+            .iter()
+            .rfind(|(at, _)| *at <= tick)
+            .map_or(before, |p| p.1)
+    }
+
+    #[test]
+    fn half_and_double_speed_take_pedal_and_bend_with_the_whole_clip() {
+        let (mut p, t, c) = clip();
+        for start in [480, 1_440, 2_400] {
+            p.add_note(t, c, 60, 100, start, 480).unwrap();
+        }
+        for (kind, tick, value) in [
+            (SUSTAIN, 0, 127), // before the first note: stays
+            (SUSTAIN, 1_440, 0),
+            (SUSTAIN, 1_500, 127),
+            (SUSTAIN, 2_940, 0), // let go just after the last note
+            (MidiControlKind::PitchBend, 1_680, 4_000),
+        ] {
+            p.add_control_point(t, c, kind, tick, value).unwrap();
+        }
+        let before = p.clone();
+        assert_eq!(p.scale_notes_time(t, c, &[], 2, 1), 3);
+        assert_eq!(
+            points(&p, t, c, SUSTAIN),
+            [(0, 127), (2_400, 0), (2_520, 127), (5_400, 0)]
+        );
+        assert_eq!(
+            points(&p, t, c, MidiControlKind::PitchBend),
+            [(2_880, 4_000)]
+        );
+        assert_eq!(p.scale_notes_time(t, c, &[], 1, 2), 3);
+        assert_eq!(p.clip(t, c), before.clip(t, c), "there and back");
+    }
+
+    #[test]
+    fn half_speed_keeps_a_late_pedal_release_inside_the_clip() {
+        let (mut p, t, c) = clip();
+        p.add_note(t, c, 60, 100, 0, 960).unwrap();
+        p.add_control_point(t, c, SUSTAIN, 0, 127).unwrap();
+        p.add_control_point(t, c, SUSTAIN, 5_000, 0).unwrap();
+        p.scale_notes_time(t, c, &[], 2, 1);
+        let clip = p.clip(t, c).unwrap();
+        assert_eq!(points(&p, t, c, SUSTAIN), [(0, 127), (10_000, 0)]);
+        assert!(clip.length_ticks > 10_000, "the release still plays");
+        assert_eq!(p.compile_sequence().control_events.len(), 2);
+    }
+
+    #[test]
+    fn some_notes_leave_the_pedal_and_take_their_own_key_pressure() {
+        let (mut p, t, c) = clip();
+        let low = p.add_note(t, c, 48, 100, 0, 1_920).unwrap();
+        p.add_note(t, c, 60, 100, 0, 1_920).unwrap();
+        for (kind, tick) in [
+            (SUSTAIN, 480),
+            (MidiControlKind::PolyPressure(48), 480),
+            (MidiControlKind::PolyPressure(60), 480),
+        ] {
+            p.add_control_point(t, c, kind, tick, 90).unwrap();
+        }
+        assert_eq!(p.scale_notes_time(t, c, &[low], 1, 2), 1);
+        assert_eq!(points(&p, t, c, SUSTAIN), [(480, 90)]);
+        assert_eq!(
+            points(&p, t, c, MidiControlKind::PolyPressure(48)),
+            [(240, 90)]
+        );
+        assert_eq!(
+            points(&p, t, c, MidiControlKind::PolyPressure(60)),
+            [(480, 90)]
+        );
+        // Reversed inside its note (0..960): silent pressure, then 90.
+        assert_eq!(p.reverse_notes(t, c, &[low]), 1);
+        assert_eq!(
+            points(&p, t, c, MidiControlKind::PolyPressure(48)),
+            [(0, 90), (720, 0)]
+        );
+        assert_eq!(points(&p, t, c, SUSTAIN), [(480, 90)]);
+    }
+
+    #[test]
+    fn reverse_plays_every_controller_backwards_with_the_notes() {
+        let (mut p, t, c) = clip();
+        for start in [480, 960, 1_440, 1_920] {
+            p.add_note(t, c, 60, 100, start, 480).unwrap();
+        }
+        let (from, to) = (480, 2_400);
+        let bend = MidiControlKind::PitchBend;
+        let volume = MidiControlKind::ControlChange(7);
+        for (kind, tick, value) in [
+            (SUSTAIN, 960, 127),
+            (SUSTAIN, 1_440, 0),
+            (bend, 480, 0),
+            (bend, 1_920, 1_000),
+            (bend, 2_160, 2_000),
+            (volume, 1_440, 80),
+            (volume, 1_920, 100),
+            (MidiControlKind::ProgramChange, 960, 5),
+            (SUSTAIN, 3_000, 10), // after the notes: stays
+        ] {
+            p.add_control_point(t, c, kind, tick, value).unwrap();
+        }
+        let old = p.clone();
+        assert_eq!(p.reverse_notes(t, c, &[]), 4);
+        for (kind, before) in [(SUSTAIN, 0), (bend, 0), (volume, 80)] {
+            let (was, now) = (points(&old, t, c, kind), points(&p, t, c, kind));
+            for tick in from..to {
+                assert_eq!(
+                    value_at(&now, tick, before),
+                    value_at(&was, to - 1 - (tick - from), before),
+                    "{kind:?} at {tick}"
+                );
+            }
+        }
+        assert_eq!(
+            points(&p, t, c, SUSTAIN),
+            [(1_440, 127), (1_920, 0), (3_000, 10)],
+            "no needless points"
+        );
+        assert_eq!(points(&p, t, c, MidiControlKind::ProgramChange), [(960, 5)]);
+        let mut ids: Vec<u64> = p
+            .clip(t, c)
+            .unwrap()
+            .control_events
+            .iter()
+            .map(|p| p.id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), p.clip(t, c).unwrap().control_events.len());
+    }
+
+    #[test]
+    fn reversing_a_pedalled_phrase_never_leaves_the_pedal_down() {
+        let (mut p, t, c) = clip();
+        p.add_note(t, c, 60, 100, 0, 960).unwrap();
+        p.add_note(t, c, 64, 100, 960, 960).unwrap();
+        p.add_control_point(t, c, SUSTAIN, 0, 127).unwrap();
+        p.add_control_point(t, c, SUSTAIN, 960, 0).unwrap();
+        p.reverse_notes(t, c, &[]);
+        assert_eq!(points(&p, t, c, SUSTAIN), [(0, 0), (960, 127), (1_920, 0)]);
+    }
+}

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 type Key = (u8, u16);
 type State = BTreeMap<Key, (u64, MidiControlPoint)>;
 
-fn neutral(kind: MidiControlKind) -> Option<i16> {
+pub(super) fn neutral(kind: MidiControlKind) -> Option<i16> {
     match kind {
         MidiControlKind::PitchBend
         | MidiControlKind::ChannelPressure

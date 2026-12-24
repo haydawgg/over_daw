@@ -40,6 +40,7 @@ mod go_to_bar;
 mod guide;
 mod history;
 mod keyboard_input;
+mod launch;
 mod live_views;
 mod media;
 mod midi_input;
@@ -248,26 +249,11 @@ pub fn run() -> eframe::Result {
                     !app.audio.setup_complete || app.audio.host.is_none();
                 app.refresh_track_templates();
                 app.layout.show_start = app.layout.start_at_launch;
-                // Use the normal document loader and its recovery and media checks.
-                if std::env::args_os().nth(1).as_deref()
-                    == Some(std::ffi::OsStr::new("--open-project"))
-                    && let Some(path) = std::env::args_os().nth(2)
-                {
-                    if app
-                        .files
-                        .recovery
-                        .as_ref()
-                        .and_then(|r| r.previous())
-                        .is_none()
-                    {
-                        app.request_project_action(
-                            project_files::ProjectAction::Open(path.into()),
-                            0.,
-                        );
-                    } else {
-                        // Answer the recovery prompt first, then open the file.
-                        app.files.open_after_recovery = Some(path.into());
-                    }
+                if let Some(song) = launch::song_to_open(
+                    std::env::args_os().skip(1),
+                    launch::start_dir().as_deref(),
+                ) {
+                    app.open_at_launch(song, 0.);
                 }
             }
             if std::env::args_os().any(|arg| arg == "--pattern-desk") {
@@ -665,7 +651,9 @@ struct FrameEdits {
 
 impl eframe::App for DawApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        let io_busy = self.files.export.rendering() || self.save_in_progress();
+        let io_busy = self.files.export.rendering()
+            || self.save_in_progress()
+            || self.collect_progress().is_some();
         if let Some(sequence) = self.capture.as_mut().and_then(|c| c.sequence.as_mut()) {
             sequence.input(ctx, input, io_busy, self.transport.playhead_tick);
         }
@@ -761,7 +749,9 @@ impl eframe::App for DawApp {
                 deadline.saturating_duration_since(std::time::Instant::now()),
             );
         }
-        let export_running = self.files.export.is_running() || self.media_loader.is_loading();
+        let export_running = self.files.export.is_running()
+            || self.media_loader.is_loading()
+            || self.collect_progress().is_some();
         let midi_recent = self
             .midi
             .last_activity_time

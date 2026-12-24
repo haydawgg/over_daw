@@ -105,10 +105,15 @@ jobs:
         run: |
           deb=$(ls dist/${{ matrix.target }}/*.deb)
           dpkg-deb --info "$deb"
+          sudo apt-get install -y shared-mime-info desktop-file-utils
           sudo apt-get install -y "./$deb"
           test -x /usr/bin/overdaw
           test -x /usr/bin/overdaw-plugin-host
           ldd /usr/bin/overdaw | tee /dev/stderr | (! grep "not found")
+          # Song files, and only those, are OverDAW's.
+          grep -x "Exec=overdaw %f" /usr/share/applications/overdaw.desktop
+          grep -x "application/x-overdaw-project=overdaw.desktop;" /usr/share/applications/mimeinfo.cache
+          grep -x "60:application/x-overdaw-project:\*.overdaw.json" /usr/share/mime/globs2
           # The plug-in host speaks a binary protocol on stdin; with no
           # input it must exit cleanly rather than crash on load.
           set +e
@@ -123,6 +128,7 @@ jobs:
           "$appimage" --appimage-extract > /dev/null
           test -x squashfs-root/usr/bin/overdaw
           test -x squashfs-root/usr/bin/overdaw-plugin-host
+          test -f squashfs-root/usr/share/mime/packages/overdaw.xml
 
       - name: Smoke-test the macOS app
         if: runner.os == 'macOS'

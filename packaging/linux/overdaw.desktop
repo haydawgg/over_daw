@@ -5,12 +5,10 @@ GenericName=Digital Audio Workstation
 {{#if comment}}
 Comment={{comment}}
 {{/if}}
-Exec={{exec}}{{#if exec_arg}} {{exec_arg}}{{/if}}
+Exec={{exec}} %f
 Icon={{icon}}
 Terminal=false
 Categories={{categories}}
 Keywords=audio;music;midi;recording;daw;mixer;
 StartupWMClass=overdaw
-{{#if mime_type}}
-MimeType={{mime_type}}
-{{/if}}
+MimeType=application/x-overdaw-project;
