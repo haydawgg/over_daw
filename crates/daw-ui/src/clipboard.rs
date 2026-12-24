@@ -399,6 +399,22 @@ pub(crate) fn paste_clips(
     place_clips(project, top, tick, clips, false)
 }
 
+/// Paste an internal range snapshot on exactly the original tracks;
+/// never clamp or reroute rows when duplicating an arrangement range.
+pub(crate) fn paste_clips_exact(
+    project: &mut Project,
+    track: u64,
+    tick: u64,
+    clips: &[CopiedClip],
+) -> Result<Vec<ClipRef>, &'static str> {
+    let top = project
+        .tracks
+        .iter()
+        .position(|t| t.id == track)
+        .ok_or("Select the range again")?;
+    place_clips(project, top, tick, clips, true)
+}
+
 /// Capture every source before inserting any copies. This also handles a drag
 /// onto another source row without rereading automation we just wrote. Never
 /// publish the snapshot to either clipboard.

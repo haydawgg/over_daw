@@ -266,7 +266,7 @@ impl TimelineView {
                 &[(EditMode::Clips, "Clips"), (EditMode::Range, "Range")],
                 &[
                     "Clips: drag clips to move them, or drag empty space to select clips",
-                    "Range: drag across tracks to select a span of time to clear, cut, copy or loop",
+                    "Range: drag across tracks to select a span of time to clear, cut, copy, duplicate or loop",
                 ],
                 theme::Size::Small,
             ) {
@@ -382,7 +382,17 @@ impl TimelineView {
                 theme::menu_button(ui, Button::new(label).small(), |ui| {
                     ui.set_min_width(230.0);
                     let action =
-                        if let (Some(track), Some(clip)) = (*selected_track_id, *selected_clip) {
+                        if let Some((track, tick)) = self.range_paste_destination(project) {
+                            let duplicate = ui
+                                .add_enabled(
+                                    !section_time_locked,
+                                    egui::Button::new("Duplicate Range")
+                                        .shortcut_text(Id::Duplicate.shortcut(ui.ctx())),
+                                )
+                                .clicked();
+                            let paste = paste_menu_item(ui, track, tick, "Paste at Range Start");
+                            duplicate.then_some(ClipAction::Duplicate).or(paste)
+                        } else if let (Some(track), Some(clip)) = (*selected_track_id, *selected_clip) {
                             clip_menu(
                                 ui,
                                 project,
@@ -391,6 +401,7 @@ impl TimelineView {
                                 clip,
                                 playhead_tick,
                                 self.snap,
+                                None,
                                 &group,
                                 section_time_locked,
                             )
@@ -921,10 +932,10 @@ Right-click: set a punch locator or add a marker",
                 }
             }
             // With a range, paste lands at its start on its top track.
-            let paste_at = match self.active_range() {
-                Some(range) => range.tracks.first().map(|&t| (t, range.start)),
-                None => selected_track_id.map(|t| (t, meter.floor(playhead_tick, self.snap))),
-            };
+            let paste_at = self.paste_destination(
+                project,
+                selected_track_id.map(|t| (t, meter.floor(playhead_tick, self.snap))),
+            );
             if let (Some(item), Some((track, tick))) = (edit.paste, paste_at) {
                 actions.push(ClipAction::Paste { track, tick, item });
             }
@@ -932,14 +943,15 @@ Right-click: set a punch locator or add a marker",
         for action in actions {
             // Also covers commands queued from the palette, ruler and clip menu.
             if section_time_locked
-                && matches!(
-                    action,
-                    ClipAction::InsertSilence
-                        | ClipAction::DeleteTime
-                        | ClipAction::DuplicateTime
-                        | ClipAction::LoopSelection
-                        | ClipAction::Repeat(_)
-                )
+                && ((matches!(action, ClipAction::Duplicate) && self.active_range().is_some())
+                    || matches!(
+                        action,
+                        ClipAction::InsertSilence
+                            | ClipAction::DeleteTime
+                            | ClipAction::DuplicateTime
+                            | ClipAction::LoopSelection
+                            | ClipAction::Repeat(_)
+                    ))
             {
                 out.status = Some(
                     if matches!(action, ClipAction::Repeat(_)) {
