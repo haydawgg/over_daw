@@ -385,6 +385,7 @@ impl TimelineView {
                         clip,
                         playhead_tick,
                         self.snap,
+                        self.range_paste_destination(project),
                         &group,
                         frame.section_time_locked,
                     ) {
@@ -403,7 +404,18 @@ impl TimelineView {
                         });
                         ui.close();
                     }
-                    if let Some(action) = paste_menu_item(ui, track_id, tick, "Paste Here") {
+                    let range_destination = self.range_paste_destination(project);
+                    let (paste_track, paste_tick) = range_destination.unwrap_or((track_id, tick));
+                    if let Some(action) = paste_menu_item(
+                        ui,
+                        paste_track,
+                        paste_tick,
+                        if range_destination.is_some() {
+                            "Paste at Range Start"
+                        } else {
+                            "Paste Here"
+                        },
+                    ) {
                         actions.push(action);
                         ui.close();
                     }
