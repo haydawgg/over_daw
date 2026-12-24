@@ -16,6 +16,7 @@ mod collect;
 mod mix_version;
 mod recovery;
 mod save;
+mod relink_folder;
 #[cfg(test)]
 mod soundfont_relink_tests;
 #[cfg(test)]
@@ -88,6 +89,10 @@ pub(crate) enum FilePicker {
     ImportMedia,
     RelinkAudio(PathBuf),
     ExportWav(ExportFormat),
+    RelinkFolder {
+        generation: u64,
+        missing: Vec<PathBuf>,
+    },
     /// Choose the output folder for stem exports.
     ExportStemsFolder,
     /// Save a parked failed take to a chosen WAV destination.
@@ -126,6 +131,7 @@ pub(crate) struct FileWorkflow {
     pub show_missing_media: bool,
     pub(crate) media_scan: Option<MediaScan>,
     /// Second confirmation before discarding parked recordings with the
+    folder_relink: Option<relink_folder::FolderRelink>,
     /// project's unsaved changes.
     confirm_discard_takes: bool,
     last_directory: Option<PathBuf>,
@@ -220,6 +226,8 @@ impl FileWorkflow {
         } else if self.pending_action.is_some() {
             Some("OverDAW is asking about unsaved changes")
         } else if self.picker.is_some() || self.active_picker.is_some() {
+        } else if self.folder_relink.is_some() {
+            Some("OverDAW is reviewing missing media folder matches")
             Some("A file dialog is open in OverDAW")
         } else {
             None
@@ -984,6 +992,7 @@ impl DawApp {
         // leak into the new one (stale `before` snapshots / write targets).
         self.auto_write.discard();
         self.edits.discard_batch();
+        self.files.folder_relink = None;
         self.clip_process = None;
         // The old import belongs to the replaced project: cancel it and clear
         // its panel so it cannot block or attach to the new project.
@@ -1635,7 +1644,10 @@ impl DawApp {
                 ),
             };
             let dialog = dialog.set_title(title);
-            let is_folder = matches!(request, ExportStemsFolder | SampleBrowserFolder);
+            let is_folder = matches!(
+                request,
+                ExportStemsFolder | SampleBrowserFolder | RelinkFolder { .. }
+            );
             let dialog = if is_folder {
                 dialog
             } else {
@@ -1665,6 +1677,12 @@ impl DawApp {
             .poll(&mut std::task::Context::from_waker(&waker))
         else {
             // Some dialog backends never wake the task; keep polling at a low rate as a fallback.
+                RelinkFolder { .. } => (
+                    "Locate Missing Media in Folder".to_owned(),
+                    "",
+                    &[][..],
+                    None,
+                ),
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return;
         };
@@ -1847,6 +1865,14 @@ impl DawApp {
                     let fallback = assign_midi_instruments(
                         &mut self.project,
                         &tracks,
+            RelinkFolder {
+                generation,
+                missing,
+            } => {
+                if self.files.show_missing_media && generation == self.doc.generation {
+                    self.start_folder_relink(path, missing);
+                }
+            }
                         daw_plugins::find_available_soundfont().as_deref(),
                     );
                     if !self.commit_edit(&before, crate::edit::Sync::NONE) {
@@ -2469,7 +2495,7 @@ impl DawApp {
             .collect::<Vec<_>>();
         egui::Window::new("Missing Media")
             .id(crate::modal_focus::Window::MissingMedia.id())
-            .open(&mut self.files.show_missing_media)
+            .open(&mut open)
             .default_width(400.0)
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(ctx.content_rect().center())
@@ -2514,8 +2540,10 @@ impl DawApp {
         };
         if let Some(folder) = folder
             && let Err(err) = open_folder(&folder)
+            self.files.folder_relink = None;
         {
             self.set_status(err.to_string(), true, time);
+        self.poll_folder_relink(ctx);
         }
     }
 
@@ -2566,6 +2594,8 @@ impl DawApp {
         }
         let mut stems = Vec::new();
         let mut approved_stems = BTreeSet::new();
+        let scan_complete = scan.missing.is_some();
+        let mut open = self.files.show_missing_media;
         if stems_mode {
             stems = export.stem_items(&self.project);
             // Includes auto-start after folder selection and retries. Send only
@@ -2574,6 +2604,22 @@ impl DawApp {
                 Ok(approved) => approved,
                 Err(error) => {
                     export.state = ExportState::Finished(Err(error));
+                if self.draw_folder_relink(ui) {
+                    return;
+                }
+                if !paths.is_empty()
+                    && ui
+                        .add_enabled(scan_complete, crate::theme::Button::new("Locate folder…"))
+                        .on_hover_text(
+                            "Preview exact filename matches in a folder and its subfolders",
+                        )
+                        .clicked()
+                {
+                    self.files.picker = Some(FilePicker::RelinkFolder {
+                        generation: self.doc.generation,
+                        missing: paths.clone(),
+                    });
+                }
                     return;
                 }
             };
@@ -2596,6 +2642,10 @@ impl DawApp {
         let project = self.project.clone();
         let origin = self.doc.path.clone();
         let config = self.files.export.config;
+        self.files.show_missing_media = open;
+        if !open {
+            self.files.folder_relink = None;
+        }
         let metadata = self.files.export.metadata.clone();
         self.files.export.bound_generation = self.doc.generation;
         let (tx, rx) = mpsc::channel();
