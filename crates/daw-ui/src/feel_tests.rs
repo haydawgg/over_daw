@@ -8,6 +8,8 @@ mod keyboard_focus;
 mod level_box;
 mod live_views;
 mod pattern_desk;
+mod plugin_learn;
+mod plugin_picker;
 mod sample_library;
 mod section_move;
 mod short_window;

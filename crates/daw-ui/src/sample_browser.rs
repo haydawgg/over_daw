@@ -402,6 +402,151 @@ fn plugin_star(ui: &mut egui::Ui, favorite: bool, name: &str) -> bool {
     response.clicked()
 }
 
+/// Keep Library and contextual effect search in agreement. Individual words can
+/// match different metadata fields (e.g. "acme eq vst3").
+fn plugin_matches(plugin: &daw_engine::DiscoveredClapPlugin, query: &str) -> bool {
+    let fields = [
+        plugin.name.to_lowercase(),
+        plugin.vendor.as_deref().unwrap_or_default().to_lowercase(),
+        plugin.format_name().to_lowercase(),
+        plugin.features.join(" ").to_lowercase(),
+    ];
+    query
+        .to_lowercase()
+        .split_whitespace()
+        .all(|word| fields.iter().any(|field| field.contains(word)))
+}
+
+type PluginHit<'a> = (usize, &'a daw_engine::DiscoveredClapPlugin);
+
+/// Favorites and recent picks are shortcuts; every result remains in the
+/// canonical built-in or third-party group. Keep all formats of an ID.
+fn plugin_groups<'a>(
+    matches: &[PluginHit<'a>],
+    browser: &SampleBrowser,
+) -> [(&'static str, Vec<PluginHit<'a>>); 4] {
+    [
+        (
+            "Favorites",
+            matches
+                .iter()
+                .copied()
+                .filter(|(_, p)| browser.favorite_plugins.contains(&p.id))
+                .collect(),
+        ),
+        (
+            "Recent",
+            browser
+                .recent_plugins
+                .iter()
+                .flat_map(|id| matches.iter().copied().filter(move |(_, p)| &p.id == id))
+                .collect(),
+        ),
+        (
+            "OverDAW Built-in",
+            matches
+                .iter()
+                .copied()
+                .filter(|(_, p)| daw_engine::clap_host::is_builtin_bundle(&p.path))
+                .collect(),
+        ),
+        (
+            "Third-Party",
+            matches
+                .iter()
+                .copied()
+                .filter(|(_, p)| !daw_engine::clap_host::is_builtin_bundle(&p.path))
+                .collect(),
+        ),
+    ]
+}
+
+/// Shared searchable menu for the Mixer, Devices and Inspector add buttons.
+/// This temporary search is scoped to each opener and resets on reopening.
+/// Preferences are the same ones used in the Library, not a second catalog.
+pub(crate) fn effect_picker(
+    ui: &mut egui::Ui,
+    discovered: &[daw_engine::DiscoveredClapPlugin],
+    browser: &mut SampleBrowser,
+    destination: &str,
+) -> Option<usize> {
+    ui.set_width(320.0);
+    ui.label(theme::micro_heading(format!("Insert on {destination}")));
+    let key = ui.scope_id().with("effect_picker_query");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let (last_frame, mut query) = ui.data(|d| d.get_temp::<(u64, String)>(key).unwrap_or_default());
+    let fresh = last_frame == 0 || frame > last_frame + 1;
+    if fresh {
+        query.clear();
+    }
+    let search = ui.add(
+        egui::TextEdit::singleline(&mut query)
+            .id(key.with("field"))
+            .hint_text("Search effects by name, vendor or format")
+            .desired_width(300.0),
+    );
+    if fresh {
+        search.request_focus();
+    }
+    ui.data_mut(|d| d.insert_temp(key, (frame, query.clone())));
+    // Escape never accepts a result or touches the project.
+    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        search.surrender_focus();
+        ui.close();
+        return None;
+    }
+    let matches: Vec<_> = discovered
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.is_effect && plugin_matches(p, &query))
+        .collect();
+    let groups = plugin_groups(&matches, browser);
+    let mut chosen = None;
+    let mut favorite = None;
+    egui::ScrollArea::vertical()
+        .id_salt(("effect_picker", &query))
+        .max_height(330.0)
+        .show(ui, |ui| {
+            if matches.is_empty() {
+                ui.weak("No matching effects. Try another search or Scan in the Library.");
+            }
+            for (heading, items) in &groups {
+                if items.is_empty() {
+                    continue;
+                }
+                ui.label(theme::micro_heading(*heading));
+                for (index, p) in items {
+                    ui.push_id((heading, index), |ui| {
+                        ui.horizontal(|ui| {
+                            if plugin_star(ui, browser.favorite_plugins.contains(&p.id), &p.name) {
+                                favorite = Some(p.id.clone());
+                            }
+                            let vendor = p.vendor.as_deref().unwrap_or("Unknown vendor");
+                            let label = format!("{} · {} [{}]", p.name, vendor, p.format_name());
+                            if ui
+                                .add(
+                                    egui::Button::new(label)
+                                        .wrap()
+                                        .min_size(egui::vec2(ui.available_width(), 22.0)),
+                                )
+                                .on_hover_text(p.path.display().to_string())
+                                .clicked()
+                            {
+                                chosen = Some(*index);
+                                search.surrender_focus();
+                                ui.close();
+                            }
+                        });
+                    });
+                }
+            }
+        });
+    if let Some(id) = favorite {
+        browser.toggle_favorite_plugin(&id);
+    }
+    chosen
+}
+
 impl DawApp {
     fn draw_plugin_library(&mut self, ui: &mut egui::Ui, ui_time: f64) {
         let want_inst = self.samples.tab == BrowserTab::Instruments;
@@ -417,42 +562,11 @@ impl DawApp {
                     p.is_effect
                 }
             })
-            .filter(|p| {
-                needle.is_empty()
-                    || p.name.to_ascii_lowercase().contains(&needle)
-                    || p.vendor
-                        .as_deref()
-                        .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
-                    || p.features
-                        .iter()
-                        .any(|f| f.to_ascii_lowercase().contains(&needle))
-            })
+            .filter(|p| plugin_matches(p, &needle))
             .cloned()
             .collect();
-        // Starred and recently loaded plug-ins come first; they also stay in
-        // their origin group so the full list never reshuffles.
-        let favorites: Vec<_> = plugins
-            .iter()
-            .filter(|p| self.samples.favorite_plugins.contains(&p.id))
-            .cloned()
-            .collect();
-        let recent: Vec<_> = self
-            .samples
-            .recent_plugins
-            .iter()
-            .filter_map(|id| plugins.iter().find(|p| &p.id == id))
-            .cloned()
-            .collect();
-        let (builtin, third_party): (Vec<_>, Vec<_>) = plugins
-            .iter()
-            .cloned()
-            .partition(|p| daw_engine::clap_host::is_builtin_bundle(&p.path));
-        let groups = [
-            ("Favorites", favorites),
-            ("Recent", recent),
-            ("OverDAW Built-in", builtin),
-            ("Third-Party", third_party),
-        ];
+        let matches: Vec<_> = plugins.iter().enumerate().collect();
+        let groups = plugin_groups(&matches, &self.samples);
 
         let mut action = None;
         egui::ScrollArea::vertical()
@@ -478,7 +592,7 @@ impl DawApp {
                     }
                     ui.label(theme::micro_heading(*group_title));
                     ui.add_space(2.0);
-                    for plugin in items {
+                    for (_, plugin) in items {
                         ui.push_id((group_title, &plugin.path, &plugin.id), |ui| {
                             if let Some(row) = self.plugin_row(ui, plugin, want_inst) {
                                 action = Some(row);
