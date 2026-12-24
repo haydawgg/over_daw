@@ -2275,23 +2275,8 @@ impl DawApp {
                 egui::StrokeKind::Inside,
             );
         }
-        if self.midi_learn.mode {
-            let target = daw_core::MidiLearnTarget::ClapParam {
-                track_id,
-                slot,
-                param_id: param.id,
-                plugin_uid: 0,
-            };
-            crate::midi_learn::paint_learn_overlay(
-                ui,
-                resp.rect,
-                self.midi_learn.target.as_ref() == Some(&target),
-                crate::midi_learn::mapping_badge_for(&self.project, &target).as_deref(),
-            );
-            if resp.clicked() {
-                let now = ui.input(|i| i.time);
-                self.arm_midi_learn(target, now);
-            }
+        if self.learn_plugin_control(ui, &resp, track_id, slot, param.id) {
+            return;
         }
         let primary_held =
             resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());

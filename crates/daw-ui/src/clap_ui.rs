@@ -1173,28 +1173,12 @@ impl DawApp {
                                             !p.is_readonly,
                                             egui::Checkbox::without_text(&mut on),
                                         );
-                                        if self.midi_learn.mode {
-                                            let target = daw_core::MidiLearnTarget::ClapParam {
-                                                track_id,
-                                                slot: automation_slot,
-                                                param_id: p.id,
-                                                plugin_uid: 0,
-                                            };
-                                            crate::midi_learn::paint_learn_overlay(
-                                                ui,
-                                                resp.rect,
-                                                self.midi_learn.target.as_ref() == Some(&target),
-                                                crate::midi_learn::mapping_badge_for(
-                                                    &self.project,
-                                                    &target,
-                                                )
-                                                .as_deref(),
-                                            );
-                                            if resp.clicked() {
-                                                midi_learn_param = Some(p.id);
-                                            }
-                                        }
-                                        if resp.changed() {
+                                        resp.widget_info(|| egui::WidgetInfo::selected(
+                                            egui::Role::CheckBox, !p.is_readonly, on, &p.name,
+                                        ));
+                                        if self.learn_plugin_control(ui, &resp, track_id, automation_slot, p.id) {
+                                            false
+                                        } else if resp.changed() {
                                             val = if on { 1.0 } else { 0.0 };
                                             true
                                         } else {
@@ -1225,6 +1209,10 @@ impl DawApp {
                                                 .live_value(Some(live));
                                         }
                                         let resp = ui.add_enabled(!p.is_readonly, slider);
+                                        if self.learn_plugin_control(ui, &resp, track_id, automation_slot, p.id) {
+                                            ui.label(egui::RichText::new(&p.display).small().monospace());
+                                            return;
+                                        }
                                         if !p.is_readonly {
                                             let param_id = p.id;
                                             let default_value = p.default_value;
@@ -1238,27 +1226,6 @@ impl DawApp {
                                                     ui.close();
                                                 }
                                             });
-                                        }
-                                        if self.midi_learn.mode {
-                                            let target = daw_core::MidiLearnTarget::ClapParam {
-                                                track_id,
-                                                slot: automation_slot,
-                                                param_id: p.id,
-                                                plugin_uid: 0,
-                                            };
-                                            crate::midi_learn::paint_learn_overlay(
-                                                ui,
-                                                resp.rect,
-                                                self.midi_learn.target.as_ref() == Some(&target),
-                                                crate::midi_learn::mapping_badge_for(
-                                                    &self.project,
-                                                    &target,
-                                                )
-                                                .as_deref(),
-                                            );
-                                            if resp.clicked() {
-                                                midi_learn_param = Some(p.id);
-                                            }
                                         }
                                         let primary_held = resp.is_pointer_button_down_on()
                                             && ui.input(|i| i.pointer.primary_down());
