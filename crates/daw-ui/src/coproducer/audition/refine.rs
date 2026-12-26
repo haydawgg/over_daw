@@ -5,6 +5,9 @@ use daw_mcp::tools::{MidiVoice, Refinement};
 
 pub(super) struct Pending {
     index: usize,
+    range: [u64; 2],
+    projects: Vec<Project>,
+    briefs: Vec<critique::Brief>,
     revision: Option<Refinement>,
     rx: mpsc::Receiver<Result<Comparison, String>>,
     cancel: Arc<AtomicBool>,
@@ -37,6 +40,14 @@ impl DawApp {
             .filter(|a| a.compare_all)
             .ok_or("Compare all before refining.")?;
         let index = a.index(id).ok_or("Combination expired")?;
+        let has_existing = a
+            .result
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .is_some_and(|c| c.versions.len() == a.ids.len() + 1);
+        if !has_existing {
+            return Err("Compare all directions again.".into());
+        }
         let active = self
             .coproducer
             .preview
@@ -80,7 +91,8 @@ impl DawApp {
             .ok_or("Choose a refinement method.")?;
         let revision = parent.refine(track, voice, [start, end], method, args.get("notes"))?;
         let range = a.range;
-        let mut projects = vec![parent.projects().0.clone()];
+        let base = parent.projects().0.clone();
+        let mut projects = vec![base.clone()];
         let mut briefs = Vec::new();
         for p in choices {
             let target = p.id() == id;
@@ -115,6 +127,10 @@ impl DawApp {
                 },
             });
         }
+        // Only render and verify [original, revised]; untouched siblings keep
+        // their already-verified RenderedVersion entries when splicing below.
+        let worker_projects = vec![base, projects[index].clone()];
+        let worker_briefs = vec![briefs[index - 1].clone()];
         let origin = self.doc.path.clone();
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -124,8 +140,15 @@ impl DawApp {
         std::thread::Builder::new()
             .name("coproducer-refine".into())
             .spawn(move || {
-                let result =
-                    render_comparison(projects, Some(briefs), origin, range, &flag, cache, render);
+                let result = render_comparison(
+                    worker_projects,
+                    Some(worker_briefs),
+                    origin,
+                    range,
+                    &flag,
+                    cache,
+                    render,
+                );
                 let _ = tx.send(result);
                 wake.request_repaint();
             })
@@ -136,6 +159,9 @@ impl DawApp {
         state.report["preview_id"] = json!(id);
         state.pending = Some(Pending {
             index,
+            range,
+            projects,
+            briefs,
             revision: Some(revision),
             rx,
             cancel,
@@ -159,11 +185,68 @@ impl Audition {
             Ok(r) => r,
         };
         let mut job = self.refine.pending.take().unwrap();
-        let installed = result.and_then(|audio| {
-            if let Some(reason) = &audio.versions[job.index].blocked {
+        let installed = result.and_then(|mut revised_cmp| {
+            if let Some(reason) = &revised_cmp.versions[1].blocked {
                 return Err(reason.clone());
             }
+            if !matches!(
+                self.result.as_ref(),
+                Some(Ok(audio)) if audio.versions.len() == job.projects.len()
+            ) {
+                return Err("Compare all directions again.".into());
+            }
             let new = memory.install_refinement(active, job.revision.take().unwrap())?;
+            let Some(Ok(mut audio)) = self.result.take() else {
+                unreachable!();
+            };
+            let revised_ver = revised_cmp.versions.pop().unwrap();
+            let orig_ver = revised_cmp.versions.pop().unwrap();
+            audio.versions[0] = orig_ver;
+            audio.versions[job.index] = revised_ver;
+            // Recompute loudness-matching gains across the spliced set without
+            // re-rendering untouched sibling directions.
+            let audible = |r: &Value| r["rms_dbfs"].as_f64().is_some_and(|x| x > -90.);
+            let metric = if audio
+                .versions
+                .iter()
+                .filter(|v| audible(&v.mix))
+                .all(|v| v.mix["integrated_lufs"].is_number())
+            {
+                "integrated_lufs"
+            } else {
+                "rms_dbfs"
+            };
+            let levels: Vec<_> = audio
+                .versions
+                .iter()
+                .map(|v| v.mix[metric].as_f64().filter(|x| *x > -90.))
+                .collect();
+            let target = levels.iter().flatten().copied().reduce(f64::min);
+            for (v, level) in audio.versions.iter_mut().zip(levels) {
+                let gain_db = match (target, level) {
+                    (Some(t), Some(x)) => t - x,
+                    _ => 0.,
+                };
+                if (v.gain_db - gain_db).abs() > f64::EPSILON {
+                    v.gain_db = gain_db;
+                    v.matched = attenuate(&v.raw, gain_db);
+                }
+            }
+            let phrases: Vec<_> = job
+                .projects
+                .iter()
+                .map(|p| critique::Phrase::read(p, job.range))
+                .collect();
+            critique::review(
+                &mut audio.versions,
+                &phrases,
+                Some(&job.briefs),
+                &job.projects,
+                job.range,
+            );
+            audio.metric = metric;
+            audio.render_stats = revised_cmp.render_stats;
+            audio.media = Arc::new(audio.media.merged(&revised_cmp.media));
             self.ids[job.index - 1] = new.clone();
             self.parts = None;
             self.result = Some(Ok(audio));

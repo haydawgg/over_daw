@@ -11,7 +11,7 @@ use std::{
 
 pub(crate) const STALE: &str =
     "Audition media changed. Prepare and listen to a fresh comparison before applying.";
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Stamp {
     len: u64,
     modified: Option<SystemTime>,
@@ -91,6 +91,7 @@ fn read(path: &Path, cancel: &AtomicBool) -> Result<(Option<DigestBytes>, Option
 #[derive(Default)]
 pub(crate) struct Media {
     entries: Vec<(PathBuf, Option<DigestBytes>)>,
+    stamps: StampSet,
     invalid: AtomicBool,
     changed: std::sync::Mutex<BTreeSet<PathBuf>>,
 }
@@ -128,15 +129,16 @@ impl Media {
                 }
             }
         }
-        let entries = paths
-            .into_iter()
-            .map(|p| {
-                let (digest, _) = read(&p, cancel)?;
-                Ok((p, digest))
-            })
-            .collect::<Result<_, String>>()?;
+        let mut entries = Vec::with_capacity(paths.len());
+        let mut stamps = Vec::with_capacity(paths.len());
+        for p in paths {
+            let (digest, stamp) = read(&p, cancel)?;
+            entries.push((p, digest));
+            stamps.push(stamp);
+        }
         Ok(Self {
             entries,
+            stamps,
             invalid: AtomicBool::new(false),
             changed: Default::default(),
         })
@@ -156,6 +158,28 @@ impl Media {
     }
     pub(super) fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+    pub(super) fn merged(&self, other: &Self) -> Self {
+        let mut by_path = std::collections::BTreeMap::new();
+        for ((p, h), s) in self.entries.iter().zip(&self.stamps) {
+            by_path.insert(p.clone(), (*h, s.clone()));
+        }
+        // Prefer freshly verified entries from the refined render when paths overlap.
+        for ((p, h), s) in other.entries.iter().zip(&other.stamps) {
+            by_path.insert(p.clone(), (*h, s.clone()));
+        }
+        let mut entries = Vec::with_capacity(by_path.len());
+        let mut stamps = Vec::with_capacity(by_path.len());
+        for (p, (h, s)) in by_path {
+            entries.push((p, h));
+            stamps.push(s);
+        }
+        Self {
+            entries,
+            stamps,
+            invalid: AtomicBool::new(self.stale() || other.stale()),
+            changed: Default::default(),
+        }
     }
     pub(super) fn stale(&self) -> bool {
         self.invalid.load(Ordering::Relaxed)
@@ -202,6 +226,12 @@ impl Media {
         }
         Ok(())
     }
+    pub(super) fn check_current_stamps(&self) -> Result<(), String> {
+        if self.stale() {
+            return Err(STALE.into());
+        }
+        self.check_stamps(&self.stamps)
+    }
     pub(super) fn recheck(&self, cancel: &AtomicBool) -> Result<(), String> {
         self.check_stamps(&self.verify(cancel)?)
     }
@@ -215,9 +245,8 @@ pub(crate) enum Request {
 }
 pub(crate) struct Pending {
     request: Request,
-    id: String,
-    media: Arc<Media>,
-    rx: mpsc::Receiver<Result<StampSet, String>>,
+    checks: Vec<(String, Arc<Media>)>,
+    rx: mpsc::Receiver<Result<Vec<StampSet>, String>>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -243,59 +272,115 @@ impl DawApp {
         }
         Ok(())
     }
+    /// Fast metadata-only check for polling and in-place A/B playback switches.
+    /// Committing actions still run full SHA-256 verification via `media_for_rpc`.
+    pub(in crate::coproducer) fn check_stamps_for_rpc(
+        &self,
+        tool: Option<&str>,
+        args: &Value,
+    ) -> Result<(), (String, String)> {
+        let fast = match tool {
+            Some("get_preview_status") => true,
+            Some("audition_preview") => {
+                if args["action"] == "status"
+                    && self.coproducer.audition.as_ref().is_some_and(|a| {
+                        args["preview_id"]
+                            .as_str()
+                            .is_some_and(|id| a.index(id).is_some())
+                            && !matches!(a.result, Some(Ok(_)))
+                    })
+                {
+                    return Ok(());
+                }
+                matches!(
+                    args["action"].as_str(),
+                    Some("status" | "original" | "proposed" | "solo")
+                )
+            }
+            _ => false,
+        };
+        if !fast {
+            return Ok(());
+        }
+        let Some(id) = args["preview_id"].as_str() else {
+            return Ok(());
+        };
+        if let Some(media) = self.coproducer.reviewed_media.get(id)
+            && let Err(e) = media.check_current_stamps()
+        {
+            return Err((id.to_owned(), e));
+        }
+        Ok(())
+    }
     pub(in crate::coproducer) fn media_for_rpc(
         &self,
         tool: Option<&str>,
         args: &Value,
-    ) -> Option<(String, Arc<Media>)> {
-        if tool == Some("audition_preview")
-            && args["action"] == "status"
-            && self.coproducer.audition.as_ref().is_some_and(|a| {
-                args["preview_id"]
-                    .as_str()
-                    .is_some_and(|id| a.index(id).is_some())
-                    && !matches!(a.result, Some(Ok(_)))
-            })
-        {
-            // A new comparison of the same ID is in progress. Preserve the
-            // old receipt for Apply, but let status report the new worker.
-            return None;
-        }
-        let id = match tool? {
-            "apply_preview" | "get_preview_status" => args["preview_id"].as_str()?,
-            "batch" if args.get("preview_id").is_some() => args["preview_id"].as_str()?,
-            "combine_directions" => args["parts"].as_array()?.first()?["preview_id"].as_str()?,
-            "audition_preview"
-                if !matches!(
+    ) -> Vec<(String, Arc<Media>)> {
+        let mut checks: Vec<(String, Arc<Media>)> = Vec::new();
+        let mut push = |id: &str| {
+            if let Some(media) = self.coproducer.reviewed_media.get(id)
+                && !checks.iter().any(|(_, m)| Arc::ptr_eq(m, media))
+            {
+                checks.push((id.to_owned(), media.clone()));
+            }
+        };
+        match tool {
+            Some("apply_preview") => {
+                if let Some(id) = args["preview_id"].as_str() {
+                    push(id);
+                }
+            }
+            Some("batch") if args.get("preview_id").is_some() => {
+                if let Some(id) = args["preview_id"].as_str() {
+                    push(id);
+                }
+            }
+            Some("combine_directions") => {
+                if let Some(parts) = args["parts"].as_array() {
+                    for part in parts {
+                        if let Some(id) = part["preview_id"].as_str() {
+                            push(id);
+                        }
+                    }
+                }
+            }
+            Some("audition_preview")
+                if matches!(
                     args["action"].as_str(),
-                    Some("prepare" | "stop" | "stop_playback")
+                    Some("parts" | "correct" | "refine")
                 ) =>
             {
-                args["preview_id"].as_str()?
+                if let Some(id) = args["preview_id"].as_str() {
+                    push(id);
+                }
             }
-            _ => return None,
-        };
-        self.coproducer
-            .reviewed_media
-            .get(id)
-            .map(|m| (id.to_owned(), m.clone()))
+            _ => {}
+        }
+        checks
     }
     pub(in crate::coproducer) fn start_media_check(
         &mut self,
         ctx: &egui::Context,
-        id: String,
-        media: Arc<Media>,
+        checks: Vec<(String, Arc<Media>)>,
         request: Request,
     ) {
         let (tx, rx) = mpsc::channel();
-        let m = media.clone();
+        let list: Vec<Arc<Media>> = checks.iter().map(|(_, m)| m.clone()).collect();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         let wake = ctx.clone();
         if let Err(e) = std::thread::Builder::new()
             .name("coproducer-check-media".into())
             .spawn(move || {
-                let _ = tx.send(m.verify(&flag));
+                let mut stamps = Vec::with_capacity(list.len());
+                let res = (|| {
+                    for m in &list {
+                        stamps.push(m.verify(&flag)?);
+                    }
+                    Ok(stamps)
+                })();
+                let _ = tx.send(res);
                 wake.request_repaint();
             })
         {
@@ -310,8 +395,7 @@ impl DawApp {
         }
         self.coproducer.media_check = Some(Pending {
             request,
-            id,
-            media,
+            checks,
             rx,
             cancel,
         });
@@ -325,7 +409,12 @@ impl DawApp {
             return false;
         };
         let checked = match pending.rx.try_recv() {
-            Ok(r) => r.and_then(|s| pending.media.check_stamps(&s)),
+            Ok(r) => r.and_then(|stamps| {
+                for ((_, media), s) in pending.checks.iter().zip(&stamps) {
+                    media.check_stamps(s)?;
+                }
+                Ok(())
+            }),
             Err(mpsc::TryRecvError::Empty) => {
                 self.coproducer.media_check = Some(pending);
                 return true;
@@ -333,25 +422,34 @@ impl DawApp {
             Err(_) => Err("Source verification worker stopped".into()),
         };
         let checked = checked.and_then(|_| {
-            if self
-                .coproducer
-                .reviewed_media
-                .get(&pending.id)
-                .is_some_and(|m| Arc::ptr_eq(m, &pending.media))
-            {
+            if pending.checks.iter().all(|(id, media)| {
+                self.coproducer
+                    .reviewed_media
+                    .get(id)
+                    .is_some_and(|m| Arc::ptr_eq(m, media))
+            }) {
                 Ok(())
             } else {
                 Err("Comparison changed. Review the current direction.".into())
             }
         });
-        if checked.is_err()
-            && let Ok(mut paths) = pending.media.changed.lock()
+        if checked.is_err() {
+            for (_, media) in &pending.checks {
+                if let Ok(mut paths) = media.changed.lock() {
+                    self.coproducer.refresh_paths.append(&mut paths);
+                }
+            }
+        }
+        if checked.is_ok()
+            && let Some((_, last)) = pending.checks.last()
         {
-            self.coproducer.refresh_paths.append(&mut paths);
+            self.coproducer.checked_media = Some(last.clone());
         }
-        if checked.is_ok() {
-            self.coproducer.checked_media = Some(pending.media);
-        }
+        let primary_id = pending
+            .checks
+            .first()
+            .map(|(id, _)| id.as_str())
+            .unwrap_or("");
         match pending.request {
             Request::Rpc(env) if env.try_start() => match checked {
                 Ok(()) => self.dispatch_verified_rpc(ctx, env, ui_time),
@@ -362,14 +460,12 @@ impl DawApp {
                 {
                     let _ = env.reply_tx.send(Some(tool_call_response(
                         env.request.id.unwrap_or(Value::Null),
-                        Ok(json!({"status":"stale","preview_id":pending.id,"reason":e})),
+                        Ok(json!({"status":"stale","preview_id":primary_id,"reason":e})),
                     )));
                 }
                 Err(e) => reject(env, e),
             },
             Request::Rpc(_) => {}
-            // Every part of a combination shares the comparison's receipt,
-            // so this one check covers them all.
             Request::Combine(args) => {
                 if let Err(e) = checked.and_then(|()| self.combine_directions(ctx, &args).map(drop))
                 {
@@ -468,10 +564,14 @@ mod tests {
         std::fs::write(&path, b"take-one").unwrap();
         let oldtime = std::fs::metadata(&path).unwrap().modified().unwrap();
         let cancel = AtomicBool::new(false);
-        let fresh = || Media {
-            entries: vec![(path.clone(), read(&path, &cancel).unwrap().0)],
-            invalid: AtomicBool::new(false),
-            changed: Default::default(),
+        let fresh = || {
+            let (digest, stamp) = read(&path, &cancel).unwrap();
+            Media {
+                entries: vec![(path.clone(), digest)],
+                stamps: vec![stamp],
+                invalid: AtomicBool::new(false),
+                changed: Default::default(),
+            }
         };
         let guard = fresh();
         guard.recheck(&cancel).unwrap();
@@ -496,5 +596,32 @@ mod tests {
         let missing = fresh();
         std::fs::write(path, b"restored").unwrap();
         assert!(missing.recheck(&cancel).is_err());
+    }
+
+    #[test]
+    fn media_merged_preserves_both_receipts_and_fast_stamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.wav");
+        let b = dir.path().join("b.wav");
+        std::fs::write(&a, b"alpha").unwrap();
+        std::fs::write(&b, b"bravo").unwrap();
+        let cancel = AtomicBool::new(false);
+        let read_one = |p: &Path| {
+            let (d, s) = read(p, &cancel).unwrap();
+            Media {
+                entries: vec![(p.to_path_buf(), d)],
+                stamps: vec![s],
+                invalid: AtomicBool::new(false),
+                changed: Default::default(),
+            }
+        };
+        let m1 = read_one(&a);
+        let m2 = read_one(&b);
+        let merged = m1.merged(&m2);
+        assert_eq!(merged.entries.len(), 2);
+        merged.check_current_stamps().unwrap();
+        std::fs::write(&b, b"bravo-longer").unwrap();
+        assert!(merged.check_current_stamps().is_err());
+        assert!(merged.stale());
     }
 }

@@ -121,15 +121,23 @@ impl DawApp {
             } else if preview.grouped() {
                 ui.colored_label(theme::role::ONLINE, "Verified · other bars unchanged");
             }
+            let checking = self.coproducer.media_check.is_some();
             ui.horizontal_wrapped(|ui| {
                 apply = ui
                     .add_enabled(
-                        blocked.is_none() && reviewed,
-                        theme::Button::primary(apply_label),
+                        blocked.is_none() && reviewed && !checking,
+                        theme::Button::primary(if checking {
+                            "Checking audio…"
+                        } else {
+                            &apply_label
+                        }),
                     )
                     .clicked();
+                if checking {
+                    ui.spinner();
+                }
                 discard = ui.add(theme::Button::new("Discard")).clicked();
-                if blocked.is_none() {
+                if blocked.is_none() && !checking {
                     ui.weak("One undo step");
                 }
             });
@@ -147,8 +155,7 @@ impl DawApp {
             if let Some(media) = self.coproducer.reviewed_media.get(&id).cloned() {
                 self.start_media_check(
                     ui.ctx(),
-                    id.clone(),
-                    media,
+                    vec![(id.clone(), media)],
                     audition::media::Request::Desktop(id, overrides),
                 );
                 return;

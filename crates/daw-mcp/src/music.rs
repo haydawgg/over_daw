@@ -463,6 +463,51 @@ pub fn resolve_drum_rack_pad(value: &Value) -> Result<usize, String> {
     ))
 }
 
+/// Canonical pitch-class names used across key/chord reporting.
+pub const KEY_NAMES: [&str; 12] = [
+    "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
+];
+
+/// Semitone offsets for a named musical scale or church mode.
+#[must_use]
+pub fn scale_intervals(mode: &str) -> Option<&'static [u8]> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "major" | "ionian" => Some(&[0, 2, 4, 5, 7, 9, 11]),
+        "minor" | "aeolian" | "natural_minor" => Some(&[0, 2, 3, 5, 7, 8, 10]),
+        "harmonic_minor" => Some(&[0, 2, 3, 5, 7, 8, 11]),
+        "melodic_minor" => Some(&[0, 2, 3, 5, 7, 9, 11]),
+        "dorian" => Some(&[0, 2, 3, 5, 7, 9, 10]),
+        "phrygian" => Some(&[0, 1, 3, 5, 7, 8, 10]),
+        "lydian" => Some(&[0, 2, 4, 6, 7, 9, 11]),
+        "mixolydian" => Some(&[0, 2, 4, 5, 7, 9, 10]),
+        "locrian" => Some(&[0, 1, 3, 5, 6, 8, 10]),
+        "pentatonic_major" => Some(&[0, 2, 4, 7, 9]),
+        "pentatonic_minor" => Some(&[0, 3, 5, 7, 10]),
+        "blues" => Some(&[0, 3, 5, 6, 7, 10]),
+        _ => None,
+    }
+}
+
+/// Twelve-element pitch-class membership mask for `root` (`0..12`) and `mode`.
+/// When `allow_raised_7` is true for natural minor, both b7 and #7 are allowed.
+#[must_use]
+pub fn scale_mask(root: u8, mode: &str, allow_raised_7: bool) -> Option<[bool; 12]> {
+    let intervals = scale_intervals(mode)?;
+    let mut allowed = [false; 12];
+    for &d in intervals {
+        allowed[usize::from(root + d) % 12] = true;
+    }
+    if allow_raised_7
+        && matches!(
+            mode.trim().to_ascii_lowercase().as_str(),
+            "minor" | "aeolian"
+        )
+    {
+        allowed[usize::from(root + 11) % 12] = true;
+    }
+    Some(allowed)
+}
+
 /// Parses a compact ASCII step-grid string into `(step_index, Hit)` entries.
 ///
 /// Whitespace and `|` barlines are ignored. Characters:

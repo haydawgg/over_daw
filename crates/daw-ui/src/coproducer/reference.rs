@@ -13,7 +13,7 @@ struct Pair {
     report: Value,
 }
 pub(super) struct Reference {
-    revision: (u64, u64),
+    pub(super) revision: (u64, u64),
     range: [u64; 2],
     cancel: Arc<AtomicBool>,
     rx: mpsc::Receiver<Result<Pair, String>>,
@@ -92,6 +92,7 @@ fn prepare(
     offset: Option<f64>,
     range: [u64; 2],
     cancel: &AtomicBool,
+    cache: Option<audition::Cache>,
 ) -> Result<Pair, String> {
     let (reference, at, count) = reference_window(&project, &path, offset, range, cancel)?;
     let rate = reference.sample_rate;
@@ -104,13 +105,15 @@ fn prepare(
         end_tick: range[1],
     };
     let args = json!({"output_path":output,"format":"float32","range":"loop","sample_rate":rate,"tail_secs":0.0,"analyze_tracks":false});
-    let report = mcp_bounce_controlled(
+    let run = audition::cache::Run::new(cache);
+    let report = run.bounce(
         McpBounce {
             project,
             origin,
             args: args.as_object().unwrap().clone(),
         },
-        Some(cancel),
+        cancel,
+        &|job, flag| mcp_bounce_controlled(job, Some(flag)),
     )?;
     if report["partial"] == true || report["latency_capped"] == true {
         return Err(
@@ -232,6 +235,7 @@ impl DawApp {
             DawAppMcpAdapter { app: self, ui_time }.prepare_preview()?;
             let project = self.project.clone();
             let origin = self.doc.path.clone();
+            let cache = self.coproducer.render_cache.clone();
             let cancel = Arc::new(AtomicBool::new(false));
             let flag = Arc::clone(&cancel);
             let (tx, rx) = mpsc::channel();
@@ -240,7 +244,15 @@ impl DawApp {
             std::thread::Builder::new()
                 .name("coproducer-reference".into())
                 .spawn(move || {
-                    let _ = tx.send(prepare(project, origin, path, offset, range, &flag));
+                    let _ = tx.send(prepare(
+                        project,
+                        origin,
+                        path,
+                        offset,
+                        range,
+                        &flag,
+                        Some(cache),
+                    ));
                     wake.request_repaint();
                 })
                 .map_err(|e| e.to_string())?;
@@ -319,7 +331,7 @@ mod tests {
         app.coproducer.read_only = false;
         let (tx, rx) = mpsc::channel();
         app.coproducer.reference = Some(Reference {
-            revision: (0, 0),
+            revision: (app.doc.generation, app.edits.history().revision()),
             range: [0, 100],
             cancel: Arc::new(AtomicBool::new(false)),
             rx,
@@ -331,6 +343,9 @@ mod tests {
         let r = app.coproducer.reference.as_ref().unwrap();
         assert!(!r.preparing());
         assert!(matches!(r.result.as_ref(),Some(Err(e)) if e=="test result"));
+        app.doc.generation += 1;
+        app.poll_coproducer(&ctx, 11.);
+        assert!(app.coproducer.reference.is_none());
     }
     #[test]
     fn a_reference_longer_than_any_decode_limit_still_compares_its_window() {

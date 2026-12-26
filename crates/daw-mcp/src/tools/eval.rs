@@ -248,16 +248,13 @@ impl Brief {
 /// Share of pitched note time inside the scale of `root` (natural major, or
 /// natural plus harmonic minor).
 fn scale_fit(shapes: &[PartShape], root: u8, minor: bool) -> f64 {
-    let degrees: &[u8] = if minor {
-        &[0, 2, 3, 5, 7, 8, 10, 11]
-    } else {
-        &[0, 2, 4, 5, 7, 9, 11]
-    };
+    let mode = if minor { "minor" } else { "major" };
+    let allowed = crate::music::scale_mask(root, mode, true).unwrap_or([true; 12]);
     let (mut inside, mut total) = (0u64, 0u64);
     for s in shapes.iter().filter(|s| s.role != "drums") {
         for (pc, &t) in s.pitch_time.iter().enumerate() {
             total += t;
-            if degrees.contains(&((pc as u8 + 12 - root) % 12)) {
+            if allowed[pc] {
                 inside += t;
             }
         }

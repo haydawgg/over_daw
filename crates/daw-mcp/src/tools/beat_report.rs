@@ -27,9 +27,7 @@ const MAX_FINDINGS: usize = 48;
 const MAX_LISTED_BARS: usize = 16;
 /// Starts closer than this (an eighth of a beat at 960 PPQ) count as together.
 const TOGETHER: u64 = 120;
-const KEY_NAMES: [&str; 12] = [
-    "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
-];
+use crate::music::KEY_NAMES;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -348,18 +346,9 @@ fn make_part<'a>(t: &'a Track, grid: &Grid, mut events: Vec<Ev>, pitched_rack: b
 
 fn scale_of(key: &str) -> Option<[bool; 12]> {
     let (root, mode) = key.split_once(' ')?;
-    let root = KEY_NAMES.iter().position(|n| *n == root)?;
+    let root = KEY_NAMES.iter().position(|n| *n == root)? as u8;
     // Minor allows the raised seventh (harmonic minor) used by most dark genres.
-    let degrees: &[usize] = if mode == "minor" {
-        &[0, 2, 3, 5, 7, 8, 10, 11]
-    } else {
-        &[0, 2, 4, 5, 7, 9, 11]
-    };
-    let mut allowed = [false; 12];
-    for d in degrees {
-        allowed[(root + d) % 12] = true;
-    }
-    Some(allowed)
+    crate::music::scale_mask(root, mode, true)
 }
 
 /// The whole-song beat_report a bounce carries, so the final bounce also
@@ -445,7 +434,7 @@ pub(super) fn full_report(p: &Project, a: &Map<String, Value>) -> Result<Value, 
         lint_duplicates(&mut r, &grid, part);
         lint_velocity(&mut r, part);
         if part.role == Role::Drums {
-            lint_grid(&mut r, part);
+            lint_grid(&mut r, &grid, part);
         }
         let active = part.bars.iter().filter(|&&b| b != 0).count();
         let distinct = part
@@ -554,7 +543,7 @@ pub(super) fn full_report(p: &Project, a: &Map<String, Value>) -> Result<Value, 
     let stats = parts
         .iter()
         .filter(|p| only.is_none_or(|id| id == p.track.id))
-        .map(|p| part_stats(p))
+        .map(|p| part_stats(p, &grid))
         .collect::<Vec<_>>();
     Ok(json!({
         "window":{"first_bar":grid.number(0),"last_bar":grid.first + count as u64,"bar_count":count,"truncated":truncated_bars},
@@ -571,7 +560,16 @@ pub(super) fn full_report(p: &Project, a: &Map<String, Value>) -> Result<Value, 
     }))
 }
 
-fn part_stats(p: &Part) -> Value {
+fn bar_relative_off_grid(ev: &[Ev], grid: &Grid, step: u64) -> usize {
+    ev.iter()
+        .filter(|e| {
+            let rel = e.start.saturating_sub(grid.starts[grid.index(e.start)]);
+            rel % step != 0
+        })
+        .count()
+}
+
+fn part_stats(p: &Part, grid: &Grid) -> Value {
     let ev = &p.events;
     let mut s = json!({
         "track_id":p.track.id,"track":p.track.name,"role":p.role.label(),"notes":ev.len(),
@@ -586,9 +584,17 @@ fn part_stats(p: &Part) -> Value {
     }
     if p.role == Role::Drums && !ev.is_empty() {
         let lanes = ev.iter().map(|e| e.drum()).collect::<BTreeSet<_>>();
-        let off = ev.iter().filter(|e| e.start % STEP != 0).count();
+        let off_16 = bar_relative_off_grid(ev, grid, STEP);
+        // Check triplet grids (1/8t = 320, 1/16t = 160 at 960 PPQ) so shuffled
+        // or triplet grooves are not misreported as 66% off-grid.
+        let off_8t = bar_relative_off_grid(ev, grid, (STEP * 4) / 3);
+        let off_16t = bar_relative_off_grid(ev, grid, (STEP * 2) / 3);
+        let off = off_16.min(off_8t).min(off_16t);
         s["lanes"] = json!(lanes);
         s["off_grid_pct"] = json!((off * 100 / ev.len()) as u64);
+        if off < off_16 {
+            s["detected_grid"] = json!(if off_8t <= off_16t { "1/8t" } else { "1/16t" });
+        }
     }
     s
 }
@@ -658,16 +664,17 @@ fn lint_velocity(r: &mut Report, part: &Part) {
     }
 }
 
-fn lint_grid(r: &mut Report, part: &Part) {
+fn lint_grid(r: &mut Report, grid: &Grid, part: &Part) {
     let hats = part
         .events
         .iter()
         .filter(|e| e.drum() == "hats")
         .collect::<Vec<_>>();
-    if hats.len() < 16 || hats.iter().any(|e| e.start % STEP != 0) {
+    let rel = |e: &Ev| e.start.saturating_sub(grid.starts[grid.index(e.start)]);
+    if hats.len() < 16 || hats.iter().any(|e| rel(e) % STEP != 0) {
         return;
     }
-    let odd = hats.iter().any(|e| (e.start / STEP) % 2 == 1);
+    let odd = hats.iter().any(|e| (rel(e) / STEP) % 2 == 1);
     r.add(
         "info",
         "rigid_hats",
@@ -1341,18 +1348,20 @@ pub(super) fn rack_pitches(t: &Track) -> RackPitches {
             let track = t.name.to_ascii_lowercase();
             let drum = |text: &str| {
                 [
-                    "kick", "snare", "clap", "rim", "hat", "cymbal", "crash", "ride", "tom",
+                    "kick", "bd", "snare", "sd", "clap", "snap", "rim", "hihat", "hat", "hh", "ch",
+                    "oh", "cymbal", "crash", "ride", "tom", "shaker", "perc", "conga", "bongo",
+                    "cowbell",
                 ]
                 .into_iter()
                 .find_map(|word| {
                     text.split(|c: char| !c.is_alphanumeric())
                         .any(|t| t == word || t.strip_suffix('s') == Some(word))
                         .then_some(match word {
-                            "rim" | "snare" => "snare",
-                            "hat" => "hats",
+                            "rim" | "snare" | "sd" => "snare",
+                            "hihat" | "hat" | "hh" | "ch" | "oh" => "hats",
                             "ride" | "crash" | "cymbal" => "cymbals",
                             "tom" => "toms",
-                            "kick" => "kick",
+                            "kick" | "bd" => "kick",
                             _ => "clap",
                         })
                 })

@@ -191,7 +191,7 @@ fn bounce_with_stem_renderer(
                 .ok_or("true_peak_ceiling_dbtp must be between -24 and 0 dBTP")
         })
         .transpose()?
-        .unwrap_or(0.) as f32;
+        .unwrap_or(-1.) as f32;
     let range = match args.get("range").and_then(Value::as_str) {
         Some(r) if r.eq_ignore_ascii_case("song") || r.eq_ignore_ascii_case("full") => {
             ExportRange::FullSong
@@ -448,7 +448,7 @@ fn bounce_with_stem_renderer(
                     stem_audio.sample_rate,
                     stem_audio.left_slice(),
                     stem_audio.right_slice(),
-                    Some(96),
+                    Some(512),
                 ),
                 silent_warning: !track.muted
                     && has_content_in_range

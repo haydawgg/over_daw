@@ -98,26 +98,42 @@ fn db_ratio(a: f64, b: f64) -> f64 {
 fn rounded(db: f64) -> f64 {
     (db * 10.).round() / 10.
 }
-/// At most one actionable example per audio question. Analysis windows do not cross bounce bounds
-/// and ignore the render tail. Never describe a monitoring approximation as physical listening.
+/// Up to two actionable examples per audio question across distinct track pairs,
+/// using 50%-overlapping four-second windows so boundary clashes are not split.
+/// Analysis windows do not cross bounce bounds and ignore the render tail.
 pub(super) fn listen_cues(p: &Project, bounds: (u64, u64), stems: &[Stem]) -> Vec<Value> {
     let tempo = p.tempo_map();
     let (start, end) = bounds;
-    let mut trans = None::<(f64, Value)>;
-    let mut mask = None::<(f64, Value)>;
+    let hop = SLOTS / 2;
+    let mut trans: Vec<(f64, (u64, u64), Value)> = Vec::new();
+    let mut mask: Vec<(f64, (u64, u64), Value)> = Vec::new();
+    let record =
+        |list: &mut Vec<(f64, (u64, u64), Value)>, pair: (u64, u64), score: f64, value: Value| {
+            if let Some(existing) = list.iter_mut().find(|(_, p, _)| *p == pair) {
+                if score > existing.0 {
+                    *existing = (score, pair, value);
+                }
+                return;
+            }
+            list.push((score, pair, value));
+        };
     for (i, left) in stems.iter().enumerate() {
         for right in stems.iter().skip(i + 1) {
-            for (w, (a, b)) in left
-                .blocks
-                .chunks(SLOTS)
-                .zip(right.blocks.chunks(SLOTS))
-                .enumerate()
-            {
-                if a.len() != b.len() {
-                    continue;
-                }
-                let from = w * SLOTS * left.block_len;
-                let to = (from + a.len() * left.block_len).min(left.frames.min(right.frames));
+            let pair = (left.id.min(right.id), left.id.max(right.id));
+            let total = left.blocks.len().min(right.blocks.len());
+            let mut offset = 0usize;
+            while offset < total {
+                let len = (total - offset).min(SLOTS);
+                let a = &left.blocks[offset..offset + len];
+                let b = &right.blocks[offset..offset + len];
+                let from = offset * left.block_len;
+                let to = (from + len * left.block_len).min(left.frames.min(right.frames));
+                let step_next = offset + hop;
+                offset = if offset + len >= total {
+                    total
+                } else {
+                    step_next
+                };
                 let base = tempo.tick_to_sample(start, left.rate);
                 let ticks = [
                     tempo
@@ -169,33 +185,36 @@ pub(super) fn listen_cues(p: &Project, bounds: (u64, u64), stems: &[Stem]) -> Ve
                 };
                 // Prioritize pairs of prominent co-active stems over barely audible background details.
                 let relevance = x.full.min(y.full) / a.len() as f64;
-                if full.abs() <= 9.
-                    && phone < -3.
-                    && full - phone >= 6.
-                    && trans.as_ref().is_none_or(|v| relevance > v.0)
-                {
-                    trans = Some((
+                if full.abs() <= 9. && phone < -3. && full - phone >= 6. {
+                    record(
+                        &mut trans,
+                        pair,
                         relevance,
                         json!({"code":"mono_translation","source":"rendered_stems","range_ticks":ticks,"song_seconds":ts,"track_ids":ids,
                     "evidence":{"first_minus_second_full_db":rounded(full),"first_minus_second_mono_180hz_7khz_db":rounded(phone),"coactive_blocks":both,"block_ms":125},
                     "listen_for":"Compare on full-range and a small speaker: does the first part lose its identity? Try articulation or upper harmonics before turning up the sub. This filter is a monitor approximation, not a device test."}),
-                    ));
+                    );
                 }
-                if shared >= 4 && mask.as_ref().is_none_or(|v| shared_energy > v.0) {
-                    mask = Some((
+                if shared >= 4 {
+                    record(
+                        &mut mask,
+                        pair,
                         shared_energy,
                         json!({"code":"possible_low_masking","source":"rendered_stems","range_ticks":ticks,"song_seconds":ts,"track_ids":[left.id,right.id],
                     "evidence":{"shared_low_blocks":shared,"coactive_blocks":both,"block_ms":125,"band":"below 180 Hz","max_level_difference_db":9},
                     "listen_for":"Both stems carry low energy at the same times. Can you follow both attacks together? Compare a short spacing or envelope edit against the original. Overlap alone does not prove masking."}),
-                    ));
+                    );
                 }
             }
         }
     }
-    [trans, mask]
+    trans.sort_by(|a, b| b.0.total_cmp(&a.0));
+    mask.sort_by(|a, b| b.0.total_cmp(&a.0));
+    trans
         .into_iter()
-        .flatten()
-        .map(|(_, v)| v)
+        .take(2)
+        .chain(mask.into_iter().take(2))
+        .map(|(_, _, v)| v)
         .collect()
 }
 pub(super) fn report(
@@ -330,5 +349,61 @@ mod tests {
                 .iter()
                 .any(|c| c["source"] == "rendered_stems")
         );
+    }
+
+    #[test]
+    fn overlapping_windows_catch_boundary_clash_and_return_top_two_pairs() {
+        let p = Project::default();
+        let start = 0;
+        let end = 15360;
+        // Build 8-second stems with a low-band clash straddling the 4-second boundary (3.25s..4.75s).
+        let make = |id: u64, hz: f64, lo: f64, hi: f64| {
+            let rate = 16000;
+            let l: Vec<_> = (0..rate * 8)
+                .map(|i| {
+                    let sec = f64::from(i) / f64::from(rate);
+                    if sec >= lo && sec < hi {
+                        (0.25 * (std::f64::consts::TAU * hz * sec).sin()) as f32
+                    } else {
+                        0.
+                    }
+                })
+                .collect();
+            Stem::measure(
+                id,
+                &DecodedAudio::from_channels(rate, l.clone(), l, vec![]),
+                usize::MAX,
+            )
+        };
+        let cues = listen_cues(
+            &p,
+            (start, end),
+            &[
+                make(1, 60., 3.25, 4.75),
+                make(2, 75., 3.25, 4.75),
+                make(3, 65., 0.0, 2.0),
+                make(4, 80., 0.0, 2.0),
+                make(5, 55., 5.0, 7.0),
+                make(6, 70., 5.0, 7.0),
+            ],
+        );
+        let masking: Vec<_> = cues
+            .iter()
+            .filter(|v| v["code"] == "possible_low_masking")
+            .collect();
+        assert_eq!(masking.len(), 2, "{masking:?}");
+        // Distinct track pairs only.
+        assert_ne!(masking[0]["track_ids"], masking[1]["track_ids"]);
+        // Overlapping window covers 2s..6s so a clash straddling 4s is captured intact.
+        let boundary = listen_cues(
+            &p,
+            (start, end),
+            &[make(1, 60., 3.7, 4.3), make(2, 75., 3.7, 4.3)],
+        );
+        let hit = boundary
+            .iter()
+            .find(|v| v["code"] == "possible_low_masking")
+            .expect("boundary clash should be caught by overlapping window");
+        assert!(hit["evidence"]["shared_low_blocks"].as_u64().unwrap() >= 4);
     }
 }

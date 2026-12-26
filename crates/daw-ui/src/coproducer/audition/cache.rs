@@ -1,20 +1,34 @@
 //! Session-local offline WAVs. Never cache approval, role assignments, or
 //! comparison verdicts. Every hit still passes through the normal file checks.
 use super::*;
+use daw_plugins::Kernel;
+use sha2::{Digest, Sha256};
 use std::{
-    fs,
+    fs, io,
     sync::Mutex,
     sync::atomic::AtomicUsize,
     time::{Instant, SystemTime},
 };
 
 const BUDGET: usize = 128 * 1024 * 1024;
+type Key = [u8; 32];
+
+struct DigestWriter(Sha256);
+impl io::Write for DigestWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 #[derive(Clone, Default)]
 pub(in crate::coproducer) struct Cache(Arc<Mutex<VecDeque<Entry>>>);
 
 struct Entry {
-    key: Vec<u8>,
+    key: Key,
     wav: Arc<[u8]>,
     mix: Value,
 }
@@ -24,20 +38,43 @@ impl Entry {
     }
 }
 
+fn is_deterministic_builtin(c: &daw_core::ClapPluginConfig, instrument: bool) -> bool {
+    if c.bundle_path != "builtin:overdaw" || c.isolated {
+        return false;
+    }
+    if instrument {
+        matches!(
+            c.plugin_id.as_str(),
+            id if id == daw_plugins::DRUMS_ID || id == daw_plugins::FmKeys::INFO.id
+        )
+    } else {
+        let id = c.plugin_id.as_str();
+        id == daw_plugins::EQ_ID
+            || id == daw_plugins::COMPRESSOR_ID
+            || id == daw_plugins::LIMITER_ID
+            || id == daw_plugins::DELAY_ID
+            || id == daw_plugins::REVERB_ID
+            || id == daw_plugins::SATURATOR_ID
+            || id == daw_plugins::Chorus::INFO.id
+    }
+}
+
 pub(super) fn reproducible(p: &Project) -> bool {
-    // Drums uses a fixed noise seed. No sample files, external plug-ins,
-    // effects, or isolated processes whose state may change between bounces.
-    p.master_effects.is_empty()
+    // Only pure-DSP built-ins with fixed seeds/state. No sample files, external
+    // plug-ins, or isolated processes whose state may change between bounces.
+    p.master_effects
+        .iter()
+        .all(|c| is_deterministic_builtin(c, false))
         && p.tracks.iter().all(|t| {
             t.audio_clips.is_empty()
                 && t.frozen.is_none()
-                && t.clap_effects.is_empty()
                 && t.legacy_clap_effect.is_none()
-                && t.clap_instrument.as_ref().is_none_or(|c| {
-                    c.bundle_path == "builtin:overdaw"
-                        && c.plugin_id == "org.overdaw.drums"
-                        && !c.isolated
-                })
+                && t.clap_effects
+                    .iter()
+                    .all(|c| is_deterministic_builtin(c, false))
+                && t.clap_instrument
+                    .as_ref()
+                    .is_none_or(|c| is_deterministic_builtin(c, true))
         })
 }
 
@@ -47,15 +84,17 @@ fn engine() -> Option<(PathBuf, u64, SystemTime)> {
     Some((exe, meta.len(), meta.modified().ok()?))
 }
 
-fn key(job: &McpBounce) -> Option<Vec<u8>> {
+fn key(job: &McpBounce) -> Option<Key> {
     if !reproducible(&job.project) {
         return None;
     }
     let mut args = job.args.clone();
     args.remove("output_path");
-    // Compare the actual worker input, including plug-in state and the full
-    // transport. Only the destination in the private temp directory varies.
-    serde_json::to_vec(&(engine()?, &job.project, &job.origin, args)).ok()
+    // Stream the actual worker input (including plug-in state and transport)
+    // straight into SHA-256 so the cache holds 32-byte keys, not full JSON copies.
+    let mut hasher = DigestWriter(Sha256::new());
+    serde_json::to_writer(&mut hasher, &(engine()?, &job.project, &job.origin, args)).ok()?;
+    Some(hasher.0.finalize().into())
 }
 
 impl Cache {
@@ -63,16 +102,16 @@ impl Cache {
         std::ptr::fn_addr_eq(render, offline as Renderer).then(|| self.clone())
     }
 
-    fn get(&self, key: &[u8]) -> Option<(Arc<[u8]>, Value)> {
+    fn get(&self, key: &Key) -> Option<(Arc<[u8]>, Value)> {
         let mut entries = self.0.lock().ok()?;
-        let i = entries.iter().position(|e| e.key == key)?;
+        let i = entries.iter().position(|e| &e.key == key)?;
         let hit = entries.remove(i)?;
         let result = (hit.wav.clone(), hit.mix.clone());
         entries.push_back(hit);
         Some(result)
     }
 
-    fn store(&self, key: Vec<u8>, path: &Path, report: &Value) {
+    fn store(&self, key: Key, path: &Path, report: &Value) {
         if report["partial"] != false
             || report["latency_capped"] != false
             || !report["mix"].is_object()
@@ -115,7 +154,7 @@ impl Cache {
 }
 
 #[derive(Default)]
-pub(super) struct Run {
+pub(in crate::coproducer) struct Run {
     pub cache: Option<Cache>,
     hits: AtomicUsize,
     fresh: AtomicUsize,
@@ -291,5 +330,50 @@ mod tests {
         }
         assert_eq!(run.fresh.load(Ordering::Relaxed), 4);
         assert_eq!(run.hits.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn deterministic_builtins_are_cacheable_with_digest_keys() {
+        let mut p = Project::default();
+        let t = p.add_track("Keys").unwrap();
+        p.track_mut(t).unwrap().clap_instrument = Some(ClapPluginConfig {
+            bundle_path: "builtin:overdaw".into(),
+            plugin_id: daw_plugins::FmKeys::INFO.id.into(),
+            ..Default::default()
+        });
+        for fx in [
+            daw_plugins::EQ_ID,
+            daw_plugins::COMPRESSOR_ID,
+            daw_plugins::REVERB_ID,
+            daw_plugins::Chorus::INFO.id,
+        ] {
+            p.track_mut(t).unwrap().clap_effects.push(ClapPluginConfig {
+                bundle_path: "builtin:overdaw".into(),
+                plugin_id: fx.into(),
+                ..Default::default()
+            });
+        }
+        assert!(reproducible(&p));
+        let job = McpBounce {
+            project: p.clone(),
+            origin: None,
+            args: json!({"range":"song","tail_secs":0.5,"output_path":"/tmp/x.wav"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        };
+        assert_eq!(key(&job).unwrap().len(), 32);
+
+        let mut isolated = p.clone();
+        isolated.track_mut(t).unwrap().clap_effects[0].isolated = true;
+        assert!(!reproducible(&isolated));
+
+        let mut sampler = p;
+        sampler.track_mut(t).unwrap().clap_instrument = Some(ClapPluginConfig {
+            bundle_path: "builtin:overdaw".into(),
+            plugin_id: daw_plugins::SAMPLER_ID.into(),
+            ..Default::default()
+        });
+        assert!(!reproducible(&sampler));
     }
 }

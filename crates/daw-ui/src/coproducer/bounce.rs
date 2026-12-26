@@ -185,7 +185,7 @@ impl DawApp {
 pub(super) fn review_panel(
     ui: &mut egui::Ui,
     report: &Value,
-    preview: Option<(&str, bool)>,
+    preview: Option<(&str, bool, bool)>,
 ) -> Option<Value> {
     let review = &report["musical_review"];
     let cues = review["cues"].as_array()?;
@@ -198,8 +198,11 @@ pub(super) fn review_panel(
             ui.push_id(i,|ui|{
                 ui.strong(format!("{:.1}s · {label}",c["song_seconds"][0].as_f64().unwrap_or_default()));
                 ui.label(c["listen_for"].as_str().unwrap_or(""));
-                if let Some((id,locked))=preview && ui.add(crate::theme::Button::new(if locked {"Prepare A/B in locked range"}else{"Prepare A/B here"}).small()).clicked(){
+                if let Some((id,locked,compare_all))=preview && ui.add(crate::theme::Button::new(if locked {"Prepare A/B in locked range"}else{"Prepare A/B here"}).small()).clicked(){
                     let mut request=if locked {json!({"action":"prepare","matched":true})}else{c["audition"].clone()};
+                    if compare_all {
+                        request["compare_all"] = json!(true);
+                    }
                     request["preview_id"]=json!(id);listen=Some(request);
                 }
             });

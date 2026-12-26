@@ -318,7 +318,9 @@ pub fn accept_reviewed_preview(
     reviewed: &[String],
 ) -> Result<Value, String> {
     let required = find(host, id).ok_or(STALE)?.required_overrides();
-    if required != reviewed {
+    let req_set: std::collections::BTreeSet<&str> = required.iter().map(String::as_str).collect();
+    let rev_set: std::collections::BTreeSet<&str> = reviewed.iter().map(String::as_str).collect();
+    if req_set != rev_set {
         return Err(format!(
             "Review new musical advisories with the user. To override after approval, supply override_codes exactly {required:?} for this preview."
         ));
@@ -562,11 +564,58 @@ impl SessionMemory {
         p.result["remembered_notes"] = json!(p.roles.len());
         p.actions.clear();
         p.skipped.clear();
-        p.warnings.clear();
         p.focus = None;
         p.sync = EditSync::SEQUENCE | EditSync::AUDIO;
         let id = p.id.clone();
         self.record(receipt.0, receipt.1, "repaired");
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::tests::TestHost;
+
+    #[test]
+    fn override_codes_match_as_a_set_and_repairs_keep_warnings() {
+        let mut h = TestHost::default();
+        let t = h.project.tracks[0].id;
+        let c = h.project.add_clip(t, "Beat", 0, 3840).unwrap();
+        let n = h.project.add_note(t, c, 60, 100, 0, 480).unwrap();
+        let preview = call_tool(
+            &mut h,
+            "batch",
+            &json!({"dry_run":true,"block_new_codes":["flat_velocity","static_part"],"actions":[
+                {"tool":"edit_midi_notes","args":{"track":t,"clip_id":c,"note_ids":[n],"velocity":100}}
+            ]}),
+        )
+        .unwrap();
+        let id = preview["preview_id"].as_str().unwrap().to_owned();
+        let mut active = h.preview.take().unwrap();
+        active.warnings.push("Clip loses takes".into());
+        let repair = DirectionRepair {
+            remap: None,
+            id: "repaired-1".into(),
+            project: h.project.clone(),
+            description: "Repaired".into(),
+            changes: vec![],
+            result: json!({
+                "beat_check":{
+                    "coverage":"complete",
+                    "introduced_codes":["flat_velocity","static_part"]
+                }
+            }),
+        };
+        let repaired = h.memory().install_repair(&mut active, &id, repair).unwrap();
+        assert_eq!(active.warnings, vec!["Clip loses takes"]);
+        h.preview = Some(active);
+        assert!(accept_reviewed_preview(&mut h, &repaired, &["flat_velocity".into()]).is_err());
+        accept_reviewed_preview(
+            &mut h,
+            &repaired,
+            &["static_part".into(), "flat_velocity".into()],
+        )
+        .unwrap();
     }
 }

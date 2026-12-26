@@ -1,5 +1,5 @@
 //! Render the original and up to four staged directions offline. Never swap the live project.
-mod cache;
+pub(super) mod cache;
 pub(super) mod media;
 pub(super) use cache::Cache;
 mod combine;
@@ -39,7 +39,7 @@ pub(super) struct Audition {
     refine: refine::State,
     parts: Option<parts::Parts>,
     ids: Vec<String>,
-    compare_all: bool,
+    pub(super) compare_all: bool,
     cancel: Arc<AtomicBool>,
     rx: mpsc::Receiver<Result<Comparison, String>>,
     result: Option<Result<Comparison, String>>,
@@ -74,13 +74,8 @@ fn offline(job: McpBounce, cancel: &AtomicBool) -> Result<Value, String> {
 }
 
 // Keep concurrent native instances bounded, even on high-core machines.
-// A cache hit needs no process and should not contend for the same LRU.
-fn worker_limit(projects: &[Project]) -> usize {
-    if projects.iter().all(cache::reproducible) {
-        1
-    } else {
-        std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).clamp(1, 3))
-    }
+fn worker_limit(_projects: &[Project]) -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).clamp(1, 3))
 }
 
 fn ordered<I: Sync, T: Send>(
@@ -435,8 +430,7 @@ impl DawApp {
                             match self.coproducer.memory.install_repair(active, id, repair) {
                                 Ok(new) => v.replaced_id = Some(std::mem::replace(id, new)),
                                 Err(e) => {
-                                    a.result = Some(Err(e));
-                                    return;
+                                    v.blocked = Some(format!("Repair could not be installed: {e}"));
                                 }
                             }
                         }
@@ -632,21 +626,6 @@ impl DawApp {
                     .collect()
             });
             let projects = versions.cloned().collect();
-            let origin = self.doc.path.clone();
-            let (tx, rx) = mpsc::channel();
-            let cancel = Arc::new(AtomicBool::new(false));
-            let flag = Arc::clone(&cancel);
-            let cache = self.coproducer.render_cache.for_worker(render);
-            let wake = ctx.clone();
-            std::thread::Builder::new()
-                .name("coproducer-audition".into())
-                .spawn(move || {
-                    let result =
-                        render_comparison(projects, briefs, origin, range, &flag, cache, render);
-                    let _ = tx.send(result);
-                    wake.request_repaint();
-                })
-                .map_err(|e| e.to_string())?;
             // In a group, the required request ID only identifies the set.
             if compare_all {
                 // A full-song range check must also gate Apply while the single
@@ -658,7 +637,22 @@ impl DawApp {
             } else {
                 daw_mcp::tools::select_preview(&mut DawAppMcpAdapter { app: self, ui_time }, id)?;
             }
+            let origin = self.doc.path.clone();
+            let (tx, rx) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&cancel);
+            let cache = self.coproducer.render_cache.for_worker(render);
+            let wake = ctx.clone();
             self.cancel_audition();
+            std::thread::Builder::new()
+                .name("coproducer-audition".into())
+                .spawn(move || {
+                    let result =
+                        render_comparison(projects, briefs, origin, range, &flag, cache, render);
+                    let _ = tx.send(result);
+                    wake.request_repaint();
+                })
+                .map_err(|e| e.to_string())?;
             self.coproducer.audition = Some(Audition {
                 refine: Default::default(),
                 parts: None,
@@ -1139,11 +1133,19 @@ impl DawApp {
         if let (Some((ids, audio)), Some(range)) = (ready, range)
             && ids.len() == directions.len()
             && multiple
-            && let Some(parts) =
-                combine::picker(ui, &self.project, &directions, audio, range, enabled)
         {
-            self.request_combination(ui.ctx(), json!({"parts":parts}));
-            return;
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    egui::Id::unique("coproducer_media_checking"),
+                    self.coproducer.media_check.is_some(),
+                );
+            });
+            if let Some(parts) =
+                combine::picker(ui, &self.project, &directions, audio, range, enabled)
+            {
+                self.request_combination(ui.ctx(), json!({"parts":parts}));
+                return;
+            }
         }
         let Some((name, target)) = action else { return };
         let target = target.to_owned();

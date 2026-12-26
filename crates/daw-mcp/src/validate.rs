@@ -242,6 +242,14 @@ fn check(schema: &Value, value: &Value, path: &str, allow_refs: bool) -> Result<
         {
             return Err(format!("{} must be at least {min}, got {value}", at(path)));
         }
+        if let Some(min) = schema.get("exclusiveMinimum").and_then(Value::as_f64)
+            && n <= min
+        {
+            return Err(format!(
+                "{} must be greater than {min}, got {value}",
+                at(path)
+            ));
+        }
         if let Some(max) = schema.get("maximum").and_then(Value::as_f64)
             && n > max
         {
@@ -442,5 +450,34 @@ mod tests {
         )
         .unwrap();
         validate_tool_args("not_a_tool", &args(json!({"x": 1}))).unwrap();
+    }
+
+    #[test]
+    fn exclusive_minimum_rejects_boundary_value() {
+        let err = validate_tool_args(
+            "write_pitch_glide",
+            &args(json!({
+                "track_id": 1,
+                "clip_id": 1,
+                "note_id": 1,
+                "semitones": 2,
+                "duration_ticks": 120,
+                "bend_range_semitones": 0
+            })),
+        )
+        .unwrap_err();
+        assert!(err.contains("greater than 0"), "{err}");
+        validate_tool_args(
+            "write_pitch_glide",
+            &args(json!({
+                "track_id": 1,
+                "clip_id": 1,
+                "note_id": 1,
+                "semitones": 2,
+                "duration_ticks": 120,
+                "bend_range_semitones": 0.5
+            })),
+        )
+        .unwrap();
     }
 }

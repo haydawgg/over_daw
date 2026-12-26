@@ -24,18 +24,11 @@ fn difference(a: &[PhraseNote], b: &[PhraseNote]) -> Vec<PhraseNote> {
         .collect()
 }
 
-fn drum_triggers(t: &daw_core::Track) -> bool {
-    t.clap_instrument.as_ref().is_some_and(|plugin| {
-        !plugin.bypassed
-            && matches!(
-                plugin.plugin_id.as_str(),
-                "org.overdaw.drums" | "org.overdaw.drum-rack"
-            )
-    })
-}
-
 fn crowding(project: &Project, track: u64, end: u64, changes: &[PhraseNote]) -> Option<String> {
-    if project.track(track).is_some_and(drum_triggers) {
+    if project
+        .track(track)
+        .is_some_and(crate::plugins::is_active_drum_track)
+    {
         return None;
     }
     let meter = project.signature_map();
@@ -46,7 +39,7 @@ fn crowding(project: &Project, track: u64, end: u64, changes: &[PhraseNote]) -> 
         let mut skipped = false;
         let until = end.min(n.at.saturating_add(n.length));
         for t in &project.tracks {
-            if drum_triggers(t)
+            if crate::plugins::is_active_drum_track(t)
                 || t.muted
                 || t.is_frozen()
                 || (solo && !daw_core::Track::solo_audible(t, &project.tracks))
@@ -187,14 +180,19 @@ pub fn phrase_feedback(
             .join(", ")
     };
     let label = |pitch| {
-        if project.track(track).is_some_and(drum_triggers) {
+        if project
+            .track(track)
+            .is_some_and(crate::plugins::is_active_drum_track)
+        {
             format!("trigger {pitch}")
         } else {
             format_pitch(pitch)
         }
     };
     let mut cues = Vec::new();
-    let is_drum = project.track(track).is_some_and(drum_triggers);
+    let is_drum = project
+        .track(track)
+        .is_some_and(crate::plugins::is_active_drum_track);
     if !is_drum && !old.is_empty() && new.is_empty() {
         cues.push(format!(
             "This part rests throughout {bars}. Compare the space left for the other parts."

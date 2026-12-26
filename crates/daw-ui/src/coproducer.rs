@@ -69,6 +69,7 @@ pub(crate) struct CoProducerState {
     latest_bounce: Option<(u64, Arc<Value>)>,
     latest_bounce_error: Option<(u64, String)>,
     rpc_rx: Option<mpsc::Receiver<LiveRpcEnvelope>>,
+    deferred_rpcs: VecDeque<LiveRpcEnvelope>,
 }
 
 impl CoProducerState {
@@ -101,6 +102,7 @@ impl CoProducerState {
             latest_bounce: None,
             latest_bounce_error: None,
             rpc_rx: None,
+            deferred_rpcs: VecDeque::new(),
         }
     }
 
@@ -210,6 +212,7 @@ impl DawApp {
         self.coproducer.preview = None;
         self.coproducer.server = None;
         self.coproducer.rpc_rx = None;
+        self.coproducer.deferred_rpcs.clear();
         self.coproducer.samples = None;
         self.coproducer.search = None;
     }
@@ -217,11 +220,13 @@ impl DawApp {
     pub(crate) fn poll_coproducer(&mut self, ctx: &egui::Context, ui_time: f64) {
         self.poll_coproducer_bounce();
         self.poll_audition();
-        if self.coproducer.reference.is_some()
-            && (self.coproducer.read_only
+        let rev = (self.doc.generation, self.edits.history().revision());
+        if self.coproducer.reference.as_ref().is_some_and(|r| {
+            self.coproducer.read_only
                 || self.recording.timing_locked()
-                || self.transport.playing_target(&self.project.transport))
-        {
+                || self.transport.playing_target(&self.project.transport)
+                || r.revision != rev
+        }) {
             self.stop_reference();
         }
         self.ensure_coproducer_server(ctx);
@@ -234,7 +239,25 @@ impl DawApp {
         }
         self.poll_reviewed_reloads();
         self.poll_sample_search();
-        if self.poll_media_check(ctx, ui_time) {
+        let media_checking = self.poll_media_check(ctx, ui_time);
+        if media_checking {
+            if let Some(rx) = self.coproducer.rpc_rx.as_ref() {
+                while self.coproducer.deferred_rpcs.len() < 64
+                    && let Ok(env) = rx.try_recv()
+                {
+                    self.coproducer.deferred_rpcs.push_back(env);
+                }
+            }
+            let Some(pos) = self
+                .coproducer
+                .deferred_rpcs
+                .iter()
+                .position(|env| is_nonblocking_during_media_check(&env.request))
+            else {
+                return;
+            };
+            let env = self.coproducer.deferred_rpcs.remove(pos).unwrap();
+            self.dispatch_single_rpc(ctx, env, ui_time);
             return;
         }
         // Keep requests ordered while the sampler works. A single request per
@@ -254,24 +277,39 @@ impl DawApp {
             }
             match self.coproducer_mutation_guard().and(decoded) {
                 Ok(samples) => {
+                    let mut inserted = Vec::new();
                     for (path, audio) in samples {
+                        if self.audio_cache.get_cached(&path).is_none() {
+                            inserted.push(path.clone());
+                        }
                         self.audio_cache.insert(path, audio);
                     }
-                    self.execute_coproducer(pending.env, ui_time);
+                    let evict = pending.env.request.params["name"] == "batch"
+                        && pending.env.request.params["arguments"]["dry_run"] == true;
+                    let failed = self.execute_coproducer(pending.env, ui_time);
+                    if evict || failed {
+                        for path in inserted {
+                            self.audio_cache.remove(&path);
+                        }
+                    }
                 }
                 Err(err) => reject(pending.env, err),
             }
             return;
         }
 
-        let Some(mut env) = self
-            .coproducer
-            .rpc_rx
-            .as_ref()
-            .and_then(|rx| rx.try_recv().ok())
-        else {
+        let Some(env) = self.coproducer.deferred_rpcs.pop_front().or_else(|| {
+            self.coproducer
+                .rpc_rx
+                .as_ref()
+                .and_then(|rx| rx.try_recv().ok())
+        }) else {
             return;
         };
+        self.dispatch_single_rpc(ctx, env, ui_time);
+    }
+
+    fn dispatch_single_rpc(&mut self, ctx: &egui::Context, mut env: LiveRpcEnvelope, ui_time: f64) {
         ctx.request_repaint();
         if env.is_pending()
             && let Some(label) = presence::request_label(&env.request)
@@ -315,8 +353,12 @@ impl DawApp {
                 return;
             }
             match self.prepare_samples(ctx, name, &env.request.params["arguments"]) {
-                Ok(Some(result)) => {
-                    self.coproducer.samples = Some(PendingSamples { env, result });
+                Ok(Some((result, _cancel))) => {
+                    self.coproducer.samples = Some(PendingSamples {
+                        env,
+                        result,
+                        _cancel,
+                    });
                     return;
                 }
                 Ok(None) => {}
@@ -326,9 +368,30 @@ impl DawApp {
                 }
             }
         }
-        if let Some((id, media)) = self.media_for_rpc(tool, &env.request.params["arguments"]) {
+        if let Err((id, e)) = self.check_stamps_for_rpc(tool, &env.request.params["arguments"]) {
+            if !env.try_start() {
+                return;
+            }
+            if tool == Some("get_preview_status")
+                || (tool == Some("audition_preview")
+                    && env.request.params["arguments"]["action"] == "status")
+            {
+                let _ = env.reply_tx.send(Some(tool_call_response(
+                    env.request.id.unwrap_or(Value::Null),
+                    Ok(json!({"status":"stale","preview_id":id,"reason":e})),
+                )));
+            } else {
+                let _ = env.reply_tx.send(Some(tool_call_response(
+                    env.request.id.unwrap_or(Value::Null),
+                    Err(e),
+                )));
+            }
+            return;
+        }
+        let checks = self.media_for_rpc(tool, &env.request.params["arguments"]);
+        if !checks.is_empty() {
             if env.is_pending() {
-                self.start_media_check(ctx, id, media, audition::media::Request::Rpc(env));
+                self.start_media_check(ctx, checks, audition::media::Request::Rpc(env));
             }
             return;
         }
@@ -364,26 +427,35 @@ impl DawApp {
         }
     }
 
-    fn execute_coproducer(&mut self, env: LiveRpcEnvelope, ui_time: f64) {
+    fn execute_coproducer(&mut self, env: LiveRpcEnvelope, ui_time: f64) -> bool {
         let mut adapter = DawAppMcpAdapter { app: self, ui_time };
-        let is_journal = env.request.params["name"] == "session_journal";
-        let reviewing = env.request.params["name"] == "import_midi_clip"
-            || env.request.params["name"] == "batch"
-                && env.request.params["arguments"]["dry_run"] == true;
+        let is_journal_mutation = env.request.method == "tools/call"
+            && env.request.params["name"] == "session_journal"
+            && env.request.params["arguments"]["operation"].as_str() != Some("read");
+        let is_midi_import =
+            env.request.method == "tools/call" && env.request.params["name"] == "import_midi_clip";
+        let reviewing = is_midi_import
+            || (env.request.method == "tools/call"
+                && env.request.params["name"] == "batch"
+                && env.request.params["arguments"]["dry_run"] == true);
         let resp = handle_request(&mut adapter, env.request);
-        if is_journal {
+        let failed = resp
+            .as_ref()
+            .and_then(|r| r.result.as_ref())
+            .is_none_or(|v| v["isError"] != false);
+        if is_journal_mutation && !failed {
             self.coproducer.journal.loaded = None;
         }
-        if reviewing
-            && resp
-                .as_ref()
-                .and_then(|r| r.result.as_ref())
-                .is_some_and(|v| v["isError"] == false)
-        {
+        if reviewing && !failed {
             self.coproducer.panel_open = true;
-            self.coproducer.record_activity("Batch preview ready");
+            self.coproducer.record_activity(if is_midi_import {
+                "MIDI import preview ready"
+            } else {
+                "Batch preview ready"
+            });
         }
         let _ = env.reply_tx.send(resp);
+        failed
     }
 
     pub(crate) fn draw_coproducer_window(&mut self, ctx: &egui::Context) {
@@ -432,13 +504,57 @@ impl DawApp {
 
                 if let Some(report) = self.latest_coproducer_bounce() {
                     bounce::draw_report(ui, &report);
-                    let chosen=self.coproducer.preview.as_ref().map(|p|(p.id(),p.combined_range().is_some()));
-                    if let Some(args)=bounce::review_panel(ui,&report,chosen) && let Err(reason)=self.audition(ctx,&args){
-                        self.coproducer.last_error=Some(reason);
+                    let compare_all = self
+                        .coproducer
+                        .audition
+                        .as_ref()
+                        .is_some_and(|a| a.compare_all);
+                    let chosen = self
+                        .coproducer
+                        .preview
+                        .as_ref()
+                        .map(|p| (p.id(), p.combined_range().is_some(), compare_all));
+                    if let Some(args) = bounce::review_panel(ui, &report, chosen)
+                        && let Err(reason) = self.audition(ctx, &args)
+                    {
+                        self.coproducer.last_error = Some(reason);
                     }
                 }
-                if let Some(err) = &self.coproducer.last_error {
-                    ui.colored_label(theme::role::DANGER, err);
+                if self
+                    .coproducer
+                    .latest_bounce_error
+                    .as_ref()
+                    .is_some_and(|(generation, _)| *generation == self.doc.generation)
+                {
+                    let mut dismiss_bounce_err = false;
+                    if let Some((_, err)) = &self.coproducer.latest_bounce_error {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(
+                                theme::role::DANGER,
+                                format!("Latest bounce failed: {err}"),
+                            );
+                            if ui.small_button("Dismiss").clicked() {
+                                dismiss_bounce_err = true;
+                            }
+                        });
+                    }
+                    if dismiss_bounce_err {
+                        self.coproducer.latest_bounce_error = None;
+                    }
+                }
+                if self.coproducer.last_error.is_some() {
+                    let mut dismiss_err = false;
+                    if let Some(err) = &self.coproducer.last_error {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(theme::role::DANGER, err);
+                            if ui.small_button("Dismiss").clicked() {
+                                dismiss_err = true;
+                            }
+                        });
+                    }
+                    if dismiss_err {
+                        self.coproducer.last_error = None;
+                    }
                 }
 
                 ui.separator();
@@ -574,6 +690,46 @@ impl DawApp {
     }
 }
 
+fn is_nonblocking_during_media_check(req: &daw_mcp::protocol::JsonRpcRequest) -> bool {
+    if req.method != "tools/call" {
+        return false;
+    }
+    let name = req.params["name"].as_str().unwrap_or("");
+    let action = req.params["arguments"]["action"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or("");
+    matches!(
+        name,
+        "get_live_meters"
+            | "get_session_overview"
+            | "get_overdaw_context"
+            | "get_musical_context"
+            | "list_sections"
+            | "get_clip_detail"
+            | "get_audio_clip_detail"
+            | "list_plugins"
+            | "list_plugin_params"
+            | "get_last_bounce"
+            | "get_recording_status"
+            | "get_preview_status"
+            | "list_clip_takes"
+            | "list_midi_expression"
+            | "get_clip_edit_scope"
+            | "get_scale_tones"
+            | "analyze_harmony"
+            | "beat_report"
+            | "suggest_phrase_contour"
+            | "inspect_midi_file"
+            | "discard_preview"
+    ) || (matches!(name, "audition_preview" | "compare_reference")
+        && (action.eq_ignore_ascii_case("stop")
+            || action.eq_ignore_ascii_case("stop_playback")
+            || action.eq_ignore_ascii_case("status")))
+        || (name == "transport"
+            && (action.eq_ignore_ascii_case("stop") || action.eq_ignore_ascii_case("pause")))
+}
+
 fn reject(env: LiveRpcEnvelope, message: String) {
     let id = env.request.id.unwrap_or(Value::Null);
     let _ = env
@@ -621,7 +777,7 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
 
     fn prepare_preview(&mut self) -> Result<(), String> {
         self.app.coproducer_mutation_guard()?;
-        let failures = self.app.snapshot_clap_states_into_project();
+        let failures = self.app.snapshot_all_clap_states_into_project();
         if let Some(message) = crate::clap_sync::snapshot_abort_message(&failures) {
             return Err(message);
         }
@@ -1464,6 +1620,40 @@ mod tests {
         );
         let result = finish(&mut app, &ctx, client);
         assert_eq!(result["isError"], false, "{result}");
+    }
+
+    #[test]
+    fn nonblocking_predicate_allows_reads_and_cancels_but_blocks_commits() {
+        let req = |name: &str, args: Value| daw_mcp::protocol::JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(1)),
+            method: "tools/call".into(),
+            params: json!({"name": name, "arguments": args}),
+        };
+        assert!(is_nonblocking_during_media_check(&req(
+            "get_live_meters",
+            json!({})
+        )));
+        assert!(is_nonblocking_during_media_check(&req(
+            "discard_preview",
+            json!({"preview_id": "x"})
+        )));
+        assert!(is_nonblocking_during_media_check(&req(
+            "audition_preview",
+            json!({"preview_id": "x", "action": "stop"})
+        )));
+        assert!(!is_nonblocking_during_media_check(&req(
+            "apply_preview",
+            json!({"preview_id": "x"})
+        )));
+        assert!(!is_nonblocking_during_media_check(&req(
+            "combine_directions",
+            json!({"parts": []})
+        )));
+        assert!(!is_nonblocking_during_media_check(&req(
+            "audition_preview",
+            json!({"preview_id": "x", "action": "prepare"})
+        )));
     }
 }
 

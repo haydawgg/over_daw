@@ -4,6 +4,7 @@ use super::*;
 use daw_mcp::tools::{MusicalGoal, MusicalIntent, PhraseNote as Hit, phrase_feedback};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Clone)]
 pub(super) struct Brief {
     pub combination: bool,
     pub focus: Option<Value>,
@@ -214,7 +215,7 @@ fn rhythm_distance(a: &[Hit], b: &[Hit]) -> f64 {
     let (a, b) = (onset_slots(a), onset_slots(b));
     a.symmetric_difference(&b).count() as f64 / (a.len() + b.len()).max(1) as f64
 }
-fn distance(a: &[Hit], b: &[Hit], key: impl Fn(&Hit) -> (u64, u8)) -> f64 {
+fn distance<T: Ord>(a: &[Hit], b: &[Hit], key: impl Fn(&Hit) -> T) -> f64 {
     1. - 2. * overlap(a, b, key) as f64 / (a.len() + b.len()).max(1) as f64
 }
 
@@ -232,10 +233,11 @@ fn percent(x: f64) -> u8 {
     (100. * x.clamp(0., 1.)).round() as u8
 }
 fn envelope(audio: &DecodedAudio) -> Vec<f64> {
+    let chunk = (audio.sample_rate as usize / 40).max(1);
     let mut v: Vec<_> = audio
         .left_slice()
-        .chunks(1200)
-        .zip(audio.right_slice().chunks(1200))
+        .chunks(chunk)
+        .zip(audio.right_slice().chunks(chunk))
         .map(|(l, r)| {
             l.iter()
                 .chain(r)
@@ -280,7 +282,7 @@ pub(super) fn contrast(base: &Phrase, a: &Phrase, b: &Phrase, x: &[f64], y: &[f6
         }
         rhythm += rhythm_distance(a, b) / n;
         melody += distance(a, b, |h| (slot(h.at), h.pitch)) / n;
-        articulation += distance(a, b, |h| (slot(h.length), h.velocity / 16)) / n;
+        articulation += distance(a, b, |h| (slot(h.at), slot(h.length), h.velocity / 16)) / n;
     }
     let arrangement = 1. - left.intersection(&right).count() as f64 / n;
     Contrast {
@@ -360,14 +362,7 @@ fn peer_cue(
     let meter = project.signature_map();
     for id in a.0.changed(b.0) {
         let Some(t) = project.track(id) else { continue };
-        if t.clap_instrument.as_ref().is_some_and(|p| {
-            matches!(
-                p.plugin_id.as_str(),
-                "org.overdaw.drums" | "org.overdaw.drum-rack"
-            )
-        }) {
-            continue;
-        }
+        let is_drum = daw_mcp::plugins::is_active_drum_track(t);
         let (mut x, mut y) = (a.0.hits(id), b.0.hits(id));
         while let Some(at) = x.first().into_iter().chain(y.first()).map(|h| h.at).min() {
             let (left, xs) = x.split_at(x.partition_point(|h| h.at == at));
@@ -389,7 +384,13 @@ fn peer_cue(
                 let mut pitches = hits
                     .iter()
                     .take(4)
-                    .map(|h| daw_mcp::music::format_pitch(h.pitch))
+                    .map(|h| {
+                        if is_drum {
+                            format!("trigger {}", h.pitch)
+                        } else {
+                            daw_mcp::music::format_pitch(h.pitch)
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join(" + ");
                 if hits.len() > 4 {
@@ -653,5 +654,40 @@ mod tests {
         assert_eq!(Phrase::read(&song, [3840, 7680]).hits(track), [hit(0, 65)]);
         song.track_mut(track).unwrap().muted = true;
         assert!(Phrase::read(&song, [3840, 7680]).hits(track).is_empty());
+    }
+
+    #[test]
+    fn envelope_scales_with_sample_rate_and_articulation_tracks_onset_shifts() {
+        let len = 44100;
+        let audio = DecodedAudio::from_channels(44100, vec![0.1; len], vec![0.1; len], vec![]);
+        // 25 ms per chunk at 44.1 kHz = 1102 samples -> 41 chunks (not 1200-sample fixed chunks -> 37).
+        assert_eq!(envelope(&audio).len(), len.div_ceil(44100 / 40));
+        let a = phrase(vec![hit(0, 60), hit(960, 64)]);
+        let b = phrase(vec![hit(480, 60), hit(960, 64)]);
+        let c = contrast(&Phrase::default(), &a, &b, &[], &[]);
+        assert_eq!(c.articulation, Some(50));
+    }
+
+    #[test]
+    fn peer_cue_describes_drum_trigger_changes() {
+        let mut p = Project::default();
+        let track = p.add_track("Kit").unwrap();
+        p.track_mut(track).unwrap().clap_instrument = Some(daw_core::ClapPluginConfig {
+            uid: 0,
+            bundle_path: "builtin:overdaw".into(),
+            plugin_id: daw_plugins::DRUMS_ID.into(),
+            plugin_name: "Drums".into(),
+            bypassed: false,
+            state_blob: Vec::new().into(),
+            sidechain_track_id: None,
+            isolated: false,
+        });
+        let a = Phrase(BTreeMap::from([(track, vec![hit(0, 36)])]));
+        let b = Phrase(BTreeMap::from([(track, vec![hit(0, 38)])]));
+        let cue = peer_cue(&p, 0, (&a, 'A'), (&b, 'B')).unwrap();
+        assert!(
+            cue.contains("trigger 36") && cue.contains("trigger 38"),
+            "{cue}"
+        );
     }
 }

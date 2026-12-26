@@ -89,9 +89,12 @@ impl Job {
         mut self,
         notes: &[PartNote],
         cancel: &AtomicBool,
+        cache: Option<Cache>,
         render: Render,
     ) -> Result<Stems, String> {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let run = cache::Run::new(cache);
+        let cached_render = |job, cancel: &AtomicBool| run.bounce(job, cancel, &render);
         self.project.transport.loop_region = daw_core::LoopRegion {
             enabled: true,
             start_tick: self.range[0],
@@ -106,18 +109,20 @@ impl Job {
                 t.clips.clear();
             }
         }
-        let mut stems = BTreeMap::new();
-        for role in VOICES {
+        let voice_jobs: Vec<_> = VOICES
+            .into_iter()
+            .filter_map(|role| {
+                let ids: BTreeSet<_> = notes
+                    .iter()
+                    .filter(|n| n.role == role)
+                    .map(|n| (n.clip_id, n.note_id))
+                    .collect();
+                (!ids.is_empty()).then_some((role, ids))
+            })
+            .collect();
+        let results = ordered(&voice_jobs, |(role, ids)| {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Solo cancelled".into());
-            }
-            let ids: BTreeSet<_> = notes
-                .iter()
-                .filter(|n| n.role == role)
-                .map(|n| (n.clip_id, n.note_id))
-                .collect();
-            if ids.is_empty() {
-                continue;
             }
             let mut project = self.project.clone();
             let track = project.track_mut(self.track).ok_or("Track unavailable")?;
@@ -127,7 +132,7 @@ impl Job {
             });
             let path = dir.path().join(format!("solo-{role:?}.wav"));
             let args = json!({"output_path":path,"range":"loop","format":"float32","sample_rate":RATE,"tail_secs":0.0,"analyze_tracks":false});
-            let report = render(
+            let report = cached_render(
                 McpBounce {
                     project,
                     origin: self.origin.clone(),
@@ -145,16 +150,16 @@ impl Job {
                     "Solo length differs from the mix. Prepare the comparison again.".into(),
                 );
             }
-            stems.insert(
-                role,
+            Ok((
+                *role,
                 Stem {
                     matched: attenuate(&raw, self.gain),
                     raw,
                     mix: report["mix"].clone(),
                 },
-            );
-        }
-        Ok(stems)
+            ))
+        })?;
+        Ok(results.into_iter().collect())
     }
 }
 
@@ -195,9 +200,6 @@ impl DawApp {
         if !preview.supplies(track) {
             return Err("Choose a track with proposed MIDI changes.".into());
         }
-        if a.parts.as_ref().is_some_and(|parts| parts.result.is_none()) {
-            return Err("Wait for the current solos to finish, or stop the comparison.".into());
-        }
         let mut notes = preview.part_notes(track, range)?;
         if notes.is_empty() {
             return Err("No complete MIDI notes in this range.".into());
@@ -217,25 +219,12 @@ impl DawApp {
         } else {
             vec![]
         };
-        let cancel = Arc::new(AtomicBool::new(false));
-        let flag = cancel.clone();
-        let (tx, rx) = mpsc::channel();
-        let (send, start) = mpsc::channel::<Vec<PartNote>>();
-        let wake = ctx.clone();
-        std::thread::Builder::new()
-            .name("coproducer-parts".into())
-            .spawn(move || {
-                if let Ok(notes) = start.recv() {
-                    let _ = tx.send(job.render(&notes, &flag, render));
-                    wake.request_repaint();
-                }
-            })
-            .map_err(|e| e.to_string())?;
         let was_solo = a
             .parts
             .as_ref()
             .and_then(|p| p.playing(&self.audio.preview_voice))
             .is_some();
+        let cache = state.render_cache.for_worker(render);
         let state = &mut self.coproducer;
         let active = state.preview.as_mut().ok_or("Preview expired")?;
         let next = if correct {
@@ -254,9 +243,28 @@ impl DawApp {
         } else {
             id.to_owned()
         };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        let wake = ctx.clone();
+        let render_notes = notes.clone();
+        std::thread::Builder::new()
+            .name("coproducer-parts".into())
+            .spawn(move || {
+                let _ = tx.send(job.render(&render_notes, &flag, cache, render));
+                wake.request_repaint();
+            })
+            .map_err(|e| e.to_string())?;
         let a = state.audition.as_mut().unwrap();
+        if correct
+            && let Some(Ok(audio)) = a.result.as_mut()
+            && let Some(v) = audio.versions.get_mut(index)
+        {
+            v.replaced_id = Some(id.to_owned());
+        }
         a.ids[index - 1] = next.clone();
-        let _ = send.send(notes.clone());
+        // Dropping any prior in-flight Parts cancels its worker without tearing
+        // down the parent comparison.
         a.parts = Some(Parts {
             id: next.clone(),
             track,

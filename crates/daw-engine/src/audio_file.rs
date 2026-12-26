@@ -983,6 +983,11 @@ impl AudioBufferCache {
         }
     }
 
+    /// Remove a cached decoded buffer for `path`, if present.
+    pub fn remove(&mut self, path: &Path) -> Option<Arc<DecodedAudio>> {
+        self.entries.remove(path).map(|entry| entry.buffer)
+    }
+
     /// The resident-byte budget.
     #[must_use]
     pub fn max_bytes(&self) -> usize {

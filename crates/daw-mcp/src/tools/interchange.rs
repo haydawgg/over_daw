@@ -25,11 +25,9 @@ fn export(
     if let Some(id) = a.get("export_id") {
         let revision = host.edit_revision();
         let before = p.clone();
-        let pending = host
-            .memory()
-            .midi_export
-            .take()
-            .ok_or("Preview the export first")?;
+        let Some(pending) = host.memory().midi_export.as_ref() else {
+            return Err("Preview the export first".into());
+        };
         if pending.id != *id
             || pending.track != track
             || pending.clip != clip
@@ -39,6 +37,7 @@ fn export(
         {
             return Err("Stale or mismatched MIDI export. Preview again.".into());
         }
+        let pending = host.memory().midi_export.take().unwrap();
         write_atomically(path, &pending.bytes, false).map_err(|e| e.to_string())?;
         return Ok(json!({"written":path,"bytes":pending.bytes.len(),"limitations":LIMITS}));
     }

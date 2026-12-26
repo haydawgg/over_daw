@@ -495,3 +495,231 @@ fn dense_harmony_counts_and_classifies_every_active_voice() {
     assert_eq!(seg["notes"].as_array().unwrap().len(), 32);
     assert_eq!(x["partial"], true);
 }
+
+#[test]
+fn export_midi_clip_keeps_pending_token_on_mismatch() {
+    let mut h = TestHost::default();
+    let t = h.project.tracks[0].id;
+    let c = h.project.add_clip(t, "Lead", 0, 1920).unwrap();
+    h.project.add_note(t, c, 60, 100, 0, 480).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lead.mid");
+    let preview = call(
+        &mut h,
+        "export_midi_clip",
+        json!({"track":t,"clip_id":c,"path":path}),
+    );
+    let export_id = preview["export_id"].as_str().unwrap().to_owned();
+    let err = call_tool(
+        &mut h,
+        "export_midi_clip",
+        &json!({"track":t,"clip_id":c,"path":path,"export_id":"wrong"}),
+    )
+    .unwrap_err();
+    assert!(err.contains("mismatched"), "{err}");
+    assert!(h.memory.midi_export.is_some());
+    let done = call(
+        &mut h,
+        "export_midi_clip",
+        json!({"track":t,"clip_id":c,"path":path,"export_id":export_id}),
+    );
+    assert_eq!(done["written"], path.to_string_lossy().as_ref());
+    assert!(path.is_file());
+}
+
+#[test]
+fn is_active_drum_track_respects_bypass_and_channel_10() {
+    let mut p = Project::default();
+    let t = p.add_track("Kit").unwrap();
+    let tr = p.track_mut(t).unwrap();
+    tr.clap_instrument = Some(ClapPluginConfig {
+        uid: 0,
+        bundle_path: "builtin:overdaw".into(),
+        plugin_id: daw_plugins::DRUMS_ID.into(),
+        plugin_name: "Drums".into(),
+        bypassed: false,
+        state_blob: Vec::new().into(),
+        sidechain_track_id: None,
+        isolated: false,
+    });
+    assert!(crate::plugins::is_active_drum_track(tr));
+    tr.clap_instrument.as_mut().unwrap().bypassed = true;
+    assert!(!crate::plugins::is_active_drum_track(tr));
+    tr.midi_output_channel = 9;
+    assert!(crate::plugins::is_active_drum_track(tr));
+}
+
+#[test]
+fn dorian_and_mixolydian_scales_pass_beat_report_without_out_of_key() {
+    for (root, root_pc, mode) in [("D", 2u8, "dorian"), ("G", 7u8, "mixolydian")] {
+        let intervals = crate::music::scale_intervals(mode).unwrap();
+        let mask = crate::music::scale_mask(root_pc, mode, true).unwrap();
+        for &iv in intervals {
+            assert!(
+                mask[usize::from(root_pc + iv) % 12],
+                "{root} {mode} missing interval {iv}"
+            );
+        }
+        let mut h = TestHost::default();
+        h.project.tracks.clear();
+        let t = h.project.add_track("Lead").unwrap();
+        let c = h.project.add_clip(t, "Phrase", 0, 3840).unwrap();
+        for (i, &iv) in intervals.iter().enumerate() {
+            h.project
+                .add_note(t, c, 60 + root_pc + iv, 90, i as u64 * 480, 400)
+                .unwrap();
+        }
+        let report = call(&mut h, "beat_report", json!({"bars":1}));
+        let out_of_key = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "out_of_key");
+        assert!(!out_of_key, "{root} {mode} flagged out_of_key: {report}");
+    }
+}
+
+#[test]
+fn triplet_and_meter_change_hats_align_bar_relatively() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    let drums = call(
+        &mut h,
+        "create_track",
+        json!({"name":"Kit","plugin":"drums"}),
+    )["track_id"]
+        .as_u64()
+        .unwrap();
+    let c = h.project.add_clip(drums, "Triplets", 0, 3840).unwrap();
+    // 1/8t = 320 ticks at 960 PPQ
+    for i in 0..12 {
+        h.project
+            .add_note(drums, c, 42, 85 + (i % 3) as u8 * 10, i * 320, 160)
+            .unwrap();
+    }
+    let triplet = call(&mut h, "beat_report", json!({"bars":1}));
+    let part = &triplet["parts"][0];
+    assert_eq!(part["off_grid_pct"], 0, "{part}");
+    assert_eq!(part["detected_grid"], "1/8t", "{part}");
+
+    // Meter change at bar 2: 7/8 bar = 3360 ticks, then straight 16th hats inside bar 3.
+    let mut h2 = TestHost::default();
+    h2.project.tracks.clear();
+    let drums2 = call(
+        &mut h2,
+        "create_track",
+        json!({"name":"Kit","plugin":"drums"}),
+    )["track_id"]
+        .as_u64()
+        .unwrap();
+    h2.project.signature_points = vec![daw_core::SignaturePoint {
+        tick: 0,
+        signature: TimeSignature {
+            numerator: 7,
+            denominator: 8,
+        },
+    }];
+    let bar2 = h2.project.signature_map().bar_tick(1);
+    let c2 = h2
+        .project
+        .add_clip(drums2, "Mixed", 0, bar2 + 3360)
+        .unwrap();
+    for i in 0..14 {
+        h2.project
+            .add_note(drums2, c2, 42, 90, i * 240, 120)
+            .unwrap();
+        h2.project
+            .add_note(drums2, c2, 42, 90, bar2 + i * 240, 120)
+            .unwrap();
+    }
+    let mixed = call(&mut h2, "beat_report", json!({"bars":2}));
+    assert_eq!(mixed["parts"][0]["off_grid_pct"], 0, "{mixed}");
+    assert!(
+        mixed["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "rigid_hats"),
+        "Straight bar-relative hats in 7/8 should still trigger rigid_hats: {mixed}"
+    );
+}
+
+#[test]
+fn rack_drum_aliases_keep_pitched_808_pad_resolved() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    call(
+        &mut h,
+        "create_track",
+        json!({"name":"Kit","plugin":"drum-rack"}),
+    );
+    call(
+        &mut h,
+        "write_midi_notes",
+        json!({"track":"Kit","notes":[
+            {"start":0,"pitches":[36,37,38,39],"duration":"1/2"}
+        ]}),
+    );
+    let cfg = h.project.tracks[0].clap_instrument.as_mut().unwrap();
+    let mut state = vec![];
+    for (i, name) in ["808 G1", "sd", "hihat", "perc"].into_iter().enumerate() {
+        let meta = daw_plugins::DrumPadMeta {
+            name: name.into(),
+            ..Default::default()
+        };
+        state = daw_plugins::update_pad_in_state(&state, i, &meta, None);
+    }
+    cfg.state_blob = state.into();
+    let harmony = call(&mut h, "analyze_harmony", json!({}));
+    assert_eq!(harmony["segments"][0]["bass"], "G1", "{harmony}");
+    assert_eq!(harmony["segments"][0]["notes_total"], 1, "{harmony}");
+}
+
+#[test]
+fn extended_chords_key_candidates_and_channel_passing_tones() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    let t = h.project.add_track("Keys").unwrap();
+    let c = h.project.add_clip(t, "Ext", 0, 3840).unwrap();
+    // Beat 1: C 5 power chord. Beat 2: C 7b9 (has Bb + C#).
+    for pitch in [60, 67] {
+        h.project.add_note(t, c, pitch, 90, 0, 960).unwrap();
+    }
+    for pitch in [60, 64, 67, 70, 73] {
+        h.project.add_note(t, c, pitch, 90, 960, 960).unwrap();
+    }
+    // Beat 3-4: Two overlapping channels where channel 0 has a stepwise passing tone (D4).
+    for (pitch, at, len, ch) in [
+        (60, 1920, 240, 0),
+        (62, 2160, 240, 0),
+        (64, 2400, 240, 0),
+        (55, 2000, 600, 1),
+    ] {
+        let id = h.project.add_note(t, c, pitch, 90, at, len).unwrap();
+        h.project
+            .clip_mut(t, c)
+            .unwrap()
+            .notes
+            .iter_mut()
+            .find(|n| n.id == id)
+            .unwrap()
+            .channel = Some(ch);
+    }
+    let x = call(&mut h, "analyze_harmony", json!({}));
+    assert_eq!(x["segments"][0]["chord"], "C 5", "{x}");
+    assert_eq!(x["segments"][1]["chord"], "C 7b9", "{x}");
+    let candidates = x["key_candidates"].as_array().unwrap();
+    assert!(!candidates.is_empty() && candidates.len() <= 3, "{x}");
+    assert!(candidates[0]["key"].is_string() && candidates[0]["score"].is_number());
+    let passing = x["segments"].as_array().unwrap().iter().any(|seg| {
+        seg["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["pitch"] == 62 && n["role"] == "passing_candidate")
+    });
+    assert!(
+        passing,
+        "Channel-separated passing tone D4 should still be detected: {x}"
+    );
+}

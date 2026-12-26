@@ -81,7 +81,11 @@ pub fn compare(a: &Value, b: &Value) -> String {
         );
     }
     let share = |s: &Value, code: &str| {
-        let runs = s["results"].as_array().map_or(0, Vec::len).max(1) as f64;
+        let runs = s["scored_runs"]
+            .as_u64()
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| s["results"].as_array().map_or(0, Vec::len) as u64)
+            .max(1) as f64;
         s["warning_runs"][code].as_f64().unwrap_or(0.) / runs * 100.
     };
     let codes: BTreeSet<&String> = a["warning_runs"]
@@ -136,5 +140,18 @@ mod tests {
         );
         assert!(md.contains("| `missing_fill` | 0% | 67% | +67 |"), "{md}");
         assert!(md.contains("likely noise"));
+    }
+
+    #[test]
+    fn warning_share_uses_scored_runs_denominator() {
+        let a = json!({"label":"a","commit":"1","runs_per_case":2,"overall":50.0,
+            "scored_runs":2,"cases":{},"warning_runs":{"flat_velocity":1},"results":[{},{},{},{}]});
+        let b = json!({"label":"b","commit":"2","runs_per_case":2,"overall":50.0,
+            "scored_runs":1,"cases":{},"warning_runs":{"flat_velocity":1},"results":[{},{},{},{}]});
+        let md = compare(&a, &b);
+        assert!(
+            md.contains("| `flat_velocity` | 50% | 100% | +50 |"),
+            "{md}"
+        );
     }
 }

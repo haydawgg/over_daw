@@ -3,12 +3,23 @@
 use super::*;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 type Samples = Vec<(PathBuf, Arc<DecodedAudio>)>;
+pub(super) type PreparedSamples = (mpsc::Receiver<Result<Samples, String>>, CancelGuard);
+
+pub(super) struct CancelGuard(Arc<AtomicBool>);
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
 
 pub(super) struct PendingSamples {
     pub env: LiveRpcEnvelope,
     pub result: mpsc::Receiver<Result<Samples, String>>,
+    pub _cancel: CancelGuard,
 }
 
 fn sample_paths(
@@ -61,9 +72,16 @@ fn sample_paths(
     Ok(paths)
 }
 
-fn decode(paths: BTreeMap<PathBuf, usize>, mut remaining: usize) -> Result<Samples, String> {
+fn decode(
+    paths: BTreeMap<PathBuf, usize>,
+    mut remaining: usize,
+    cancel: &AtomicBool,
+) -> Result<Samples, String> {
     let mut samples = Vec::new();
     for (path, limit) in paths {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Sample decode cancelled".into());
+        }
         if !path.is_file() {
             return Err(format!("Sample is not a regular file: {}", path.display()));
         }
@@ -81,7 +99,7 @@ impl DawApp {
         ctx: &egui::Context,
         name: &str,
         args: &Value,
-    ) -> Result<Option<mpsc::Receiver<Result<Samples, String>>>, String> {
+    ) -> Result<Option<PreparedSamples>, String> {
         self.coproducer_mutation_guard()?;
         if name == "batch" {
             if let Some(actions) = args.get("actions").and_then(Value::as_array)
@@ -131,14 +149,16 @@ impl DawApp {
             return Err("Combined sample frame budget exceeded".into());
         }
         let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
         let wake = ctx.clone();
         std::thread::Builder::new()
             .name("overdaw-mcp-samples".into())
             .spawn(move || {
-                let _ = tx.send(decode(uncached, budget));
+                let _ = tx.send(decode(uncached, budget, &flag));
                 wake.request_repaint();
             })
             .map_err(|err| format!("Could not start sample worker: {err}"))?;
-        Ok(Some(rx))
+        Ok(Some((rx, CancelGuard(cancel))))
     }
 }

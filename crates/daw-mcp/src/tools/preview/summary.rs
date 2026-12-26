@@ -71,6 +71,7 @@ fn plugins(out: &mut Vec<String>, name: &str, a: &[ClapPluginConfig], b: &[ClapP
             new.map_or("Empty", |c| &c.plugin_name),
         );
         if let (Some(x), Some(y)) = (old, new) {
+            delta(out, "Bypass", x.bypassed, y.bypassed);
             delta(
                 out,
                 "Sidechain",
@@ -124,7 +125,7 @@ fn automation(out: &mut Vec<String>, a: &[ParamLane], b: &[ParamLane]) {
     for l in b {
         let old = a
             .iter()
-            .find(|x| x.plugin_uid == l.plugin_uid && x.param_id == l.param_id);
+            .find(|x| x.slot == l.slot && x.plugin_uid == l.plugin_uid && x.param_id == l.param_id);
         lane_changes(
             out,
             &l.name,
@@ -133,9 +134,9 @@ fn automation(out: &mut Vec<String>, a: &[ParamLane], b: &[ParamLane]) {
         );
     }
     for lane in a.iter().filter(|l| l.lane.is_active()) {
-        let matching = b
-            .iter()
-            .find(|l| l.plugin_uid == lane.plugin_uid && l.param_id == lane.param_id);
+        let matching = b.iter().find(|l| {
+            l.slot == lane.slot && l.plugin_uid == lane.plugin_uid && l.param_id == lane.param_id
+        });
         let change = match matching {
             Some(l) if l.lane.is_active() => continue,
             Some(_) => "disabled",
@@ -169,17 +170,29 @@ fn track_details(old: Option<&Track>, new: Option<&Track>) -> Vec<String> {
             out.push("Send routing or levels changed".into());
         }
         for send in &b.send_automation {
-            if let Some(old) = a
+            let old_lane = a
                 .send_automation
                 .iter()
                 .find(|s| s.return_id == send.return_id)
+                .map(|s| &s.lane);
+            lane_changes(
+                &mut out,
+                &format!("Send to return #{}", send.return_id),
+                old_lane.unwrap_or(&Default::default()),
+                &send.lane,
+            );
+        }
+        for send in &a.send_automation {
+            if !b
+                .send_automation
+                .iter()
+                .any(|s| s.return_id == send.return_id)
+                && send.lane.is_active()
             {
-                lane_changes(
-                    &mut out,
-                    &format!("Send to return #{}", send.return_id),
-                    &old.lane,
-                    &send.lane,
-                );
+                out.push(format!(
+                    "Send to return #{} automation removed",
+                    send.return_id
+                ));
             }
         }
         if a.patch != b.patch || a.filter != b.filter {
@@ -600,5 +613,70 @@ mod tests {
         assert_eq!(r["change_count"], 131);
         assert_eq!(r["changes"].as_array().unwrap().len(), 128);
         assert_eq!(host.preview.as_ref().unwrap().changes().len(), 131);
+    }
+
+    #[test]
+    fn summary_reports_bypass_and_send_automation_lifecycle() {
+        let mut before = Project::default();
+        let t = before.add_track("Lead").unwrap();
+        let ret = before.add_return_track("Verb").unwrap();
+        let track = before.track_mut(t).unwrap();
+        track.clap_effects.push(ClapPluginConfig {
+            uid: 0,
+            bundle_path: "builtin:overdaw".into(),
+            plugin_id: daw_plugins::EQ_ID.into(),
+            plugin_name: "EQ".into(),
+            bypassed: false,
+            state_blob: Vec::new().into(),
+            sidechain_track_id: None,
+            isolated: false,
+        });
+        let mut removed_lane = daw_core::AutomationLane {
+            enabled: true,
+            ..Default::default()
+        };
+        removed_lane.insert_point(0, 0.5);
+        track.send_automation.push(daw_core::SendLane {
+            return_id: ret,
+            lane: removed_lane,
+        });
+
+        let mut after = before.clone();
+        let ret2 = after.add_return_track("Delay").unwrap();
+        let track = after.track_mut(t).unwrap();
+        track.clap_effects[0].bypassed = true;
+        track.send_automation.clear();
+        let mut added_lane = daw_core::AutomationLane {
+            enabled: true,
+            ..Default::default()
+        };
+        added_lane.insert_point(0, 0.25);
+        track.send_automation.push(daw_core::SendLane {
+            return_id: ret2,
+            lane: added_lane,
+        });
+
+        let lines = track_details(before.track(t), after.track(t));
+        assert!(
+            lines.iter().any(|l| l.contains("automation removed")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains(&format!("Send to return #{ret2} automation"))),
+            "{lines:?}"
+        );
+        let mut fx_out = Vec::new();
+        plugins(
+            &mut fx_out,
+            "Effect",
+            &before.track(t).unwrap().clap_effects,
+            &after.track(t).unwrap().clap_effects,
+        );
+        assert!(
+            fx_out.iter().any(|l| l == "Bypass false → true"),
+            "{fx_out:?}"
+        );
     }
 }

@@ -31,12 +31,13 @@ fn outside(mut project: Project, [start, end]: [u64; 2]) -> Project {
     project
 }
 
-fn compare_audio(
+fn compare_audio_and_excerpt(
     original: &Path,
     proposed: &Path,
     [start, end]: [u64; 2],
     cancel: &AtomicBool,
-) -> Result<(), String> {
+    capture: Option<&mut Vec<i16>>,
+) -> Result<Option<bool>, String> {
     let open = |path: &Path| {
         let r = hound::WavReader::open(path).map_err(|e| e.to_string())?;
         let spec = r.spec();
@@ -54,10 +55,13 @@ fn compare_audio(
     let frames = a.duration().max(b.duration());
     let mut left = a.samples::<i16>();
     let mut right = b.samples::<i16>();
+    let mut identical_inside = true;
+    let mut capture = capture;
     for frame in 0..u64::from(frames) {
         if frame % 4096 == 0 && cancel.load(Ordering::Relaxed) {
             return Err("Cancelled".into());
         }
+        let inside = (start..end).contains(&frame);
         for _ in 0..2 {
             // Different song lengths are compared against silence beyond EOF.
             let x = left
@@ -70,7 +74,14 @@ fn compare_audio(
                 .transpose()
                 .map_err(|e| e.to_string())?
                 .unwrap_or(0);
-            if x != y && !(start..end).contains(&frame) {
+            if inside {
+                if x != y {
+                    identical_inside = false;
+                }
+                if let Some(buf) = capture.as_deref_mut() {
+                    buf.push(y);
+                }
+            } else if x != y {
                 return Err(format!(
                     "Audio changes {} the selection at {:.3} s. Check note releases, effects and drum tails.",
                     if frame < start { "before" } else { "after" },
@@ -79,7 +90,21 @@ fn compare_audio(
             }
         }
     }
-    Ok(())
+    if let Some(buf) = capture {
+        let target = ((end.saturating_sub(start)) as usize).saturating_mul(2);
+        buf.resize(target, 0);
+        return Ok(Some(identical_inside));
+    }
+    Ok(None)
+}
+
+fn compare_audio(
+    original: &Path,
+    proposed: &Path,
+    range: [u64; 2],
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    compare_audio_and_excerpt(original, proposed, range, cancel, None).map(drop)
 }
 
 #[derive(Default)]
@@ -94,7 +119,7 @@ fn uses_builtin_drums(track: &daw_core::Track) -> bool {
     track
         .clap_instrument
         .as_ref()
-        .is_some_and(|cfg| cfg.plugin_id == "org.overdaw.drums" && !cfg.bypassed)
+        .is_some_and(|cfg| cfg.plugin_id == daw_plugins::DRUMS_ID && !cfg.bypassed)
 }
 
 // Restore the original project, transplanting only selected MIDI events.
@@ -551,20 +576,36 @@ pub(super) fn verify(
         let Some(i) = index else {
             continue;
         };
-        verdicts[i].blocked = compare_audio(&original, &path, samples, cancel).err();
+        let mut pcm = Vec::new();
+        verdicts[i].blocked =
+            compare_audio_and_excerpt(&original, &path, samples, cancel, Some(&mut pcm))
+                .err()
+                .map(|msg| {
+                    if !cache::reproducible(&base) || !cache::reproducible(&projects[i]) {
+                        format!(
+                            "{msg} External or modulated plug-ins (free-running LFOs, reverb noise, analog emulation) can also cause sample differences."
+                        )
+                    } else {
+                        msg
+                    }
+                });
         if let Some((_, edit)) = &briefs[i - 1].locked_parent {
             let previous = dir.join(format!("locked-parent-{i}.wav"));
             let frames = edit.map(|tick| base.tempo_map().tick_to_sample(tick, RATE));
-            if let Err(reason) = compare_audio(&previous, &path, frames, cancel) {
-                verdicts[i].blocked = Some(format!("Locked bars changed. {reason}"));
-            } else if excerpt(&previous, frames)? == excerpt(&path, frames)? {
-                verdicts[i].blocked =
-                    Some("The revision sounds identical inside the selected bars.".into());
+            let mut inside = Vec::new();
+            match compare_audio_and_excerpt(&previous, &path, frames, cancel, Some(&mut inside)) {
+                Err(reason) => {
+                    verdicts[i].blocked = Some(format!("Locked bars changed. {reason}"));
+                }
+                Ok(Some(true)) => {
+                    verdicts[i].blocked =
+                        Some("The revision sounds identical inside the selected bars.".into());
+                }
+                Ok(_) => {}
             }
             let _ = std::fs::remove_file(previous);
         }
         if verdicts[i].blocked.is_none() {
-            let pcm = excerpt(&path, samples)?;
             if pcm.iter().all(|&x| x == 0) || accepted.contains(&pcm) {
                 verdicts[i].blocked =
                     Some("The selected passage is silent or duplicates another version.".into());
@@ -702,11 +743,11 @@ pub(super) fn verify(
         }
         let path = dir.join(format!("contrast-{i}.wav"));
         let captured = bounce(&candidate, &path)?;
-        if compare_audio(&original, &path, samples, cancel).is_err() {
-            continue;
-        }
-        let pcm = excerpt(&path, samples)?;
-        if pcm.iter().all(|&x| x == 0) || accepted.contains(&pcm) {
+        let mut pcm = Vec::new();
+        let passed =
+            compare_audio_and_excerpt(&original, &path, samples, cancel, Some(&mut pcm)).is_ok();
+        let _ = std::fs::remove_file(&path);
+        if !passed || pcm.iter().all(|&x| x == 0) || accepted.contains(&pcm) {
             continue;
         }
         let repair = daw_mcp::tools::DirectionRepair::new(
@@ -973,5 +1014,72 @@ mod tests {
                 (4..8).contains(&i)
             );
         }
+    }
+
+    #[test]
+    fn non_reproducible_audio_mismatch_includes_plugin_diagnostic_hint() {
+        let mut base = Project::default();
+        let t = base.add_track("Synth").unwrap();
+        let c = base.add_clip(t, "Hook", 0, 3840).unwrap();
+        base.add_note(t, c, 64, 88, 0, 480).unwrap();
+        base.track_mut(t).unwrap().clap_instrument = Some(daw_core::ClapPluginConfig {
+            uid: 0,
+            bundle_path: "/tmp/external.clap".into(),
+            plugin_id: "org.example.lfo-synth".into(),
+            plugin_name: "External Synth".into(),
+            bypassed: false,
+            state_blob: Vec::new().into(),
+            sidechain_track_id: None,
+            isolated: false,
+        });
+        assert!(!cache::reproducible(&base));
+        let mut proposed = base.clone();
+        proposed.add_note(t, c, 67, 88, 480, 480).unwrap();
+        let mut projects = vec![base.clone(), proposed.clone()];
+        let dir = tempfile::tempdir().unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let result = verify(
+            &mut projects,
+            &[critique::Brief {
+                focus: None,
+                combination: false,
+                locked_parent: None,
+                exact: true,
+                letter: 'A',
+                goals: vec![],
+                proposal: proposed,
+            }],
+            [0, 3840],
+            None,
+            dir.path(),
+            &AtomicBool::new(false),
+            &|job, _| {
+                let n = calls.fetch_add(1, Ordering::Relaxed);
+                let mut w = hound::WavWriter::create(
+                    job.args["output_path"].as_str().unwrap(),
+                    hound::WavSpec {
+                        channels: 2,
+                        sample_rate: RATE,
+                        bits_per_sample: 16,
+                        sample_format: hound::SampleFormat::Int,
+                    },
+                )
+                .unwrap();
+                let frames = (base.tempo_map().tick_to_sample(3840, RATE) + 200) as usize;
+                for i in 0..frames {
+                    let s = if i == frames - 1 && n > 0 { 1i16 } else { 0i16 };
+                    w.write_sample(s).unwrap();
+                    w.write_sample(s).unwrap();
+                }
+                w.finalize().unwrap();
+                Ok(json!({"partial":false}))
+            },
+        )
+        .unwrap();
+        let blocked = result[1].blocked.as_deref().unwrap();
+        assert!(
+            blocked.contains("External or modulated plug-ins"),
+            "{blocked}"
+        );
     }
 }

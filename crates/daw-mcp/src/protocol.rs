@@ -725,7 +725,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "tail_secs": { "type": "number", "minimum": 0.0, "maximum": 30.0, "default": 0.5, "description": "The renderer caps the configured tail at 10 seconds." },
                     "output_path": { "type": "string", "description": "Optional new .wav file. Existing files cannot be replaced. Defaults to a unique file in the system temp directory." },
                     "overwrite": { "type": "boolean", "description": "Only false is accepted: a bounce never replaces an existing file." },
-                    "true_peak_ceiling_dbtp":{"type":"number","minimum":-24,"maximum":0,"default":0,"description":"Report headroom against this reconstruction ceiling. Does not apply limiting or change audio."},
+                    "true_peak_ceiling_dbtp":{"type":"number","minimum":-24,"maximum":0,"default":-1,"description":"Report headroom against this reconstruction ceiling. Does not apply limiting or change audio."},
                     "allow_missing_media": { "type":"boolean", "default": false, "description": "Explicitly allow an incomplete mix. Inspect partial, omissions and stem_coverage; by default missing media aborts without publishing a WAV." },
                     "musical_review": { "type": "boolean", "default": false, "description": "Return bounded, timecoded listening cues (score timing, chokes, phrase returns and measured stem competition/mono translation). These are hypotheses for preview, not an automatic judgment; raw audio stays local." },
                     "analyze_tracks": { "type": "boolean", "default": true, "description": "Inspect up to 16 source tracks for silence and headroom." }
@@ -1136,6 +1136,50 @@ fn extend_tools(tools: &mut Vec<Value>) {
             t["annotations"] = json!({"readOnlyHint":true});
         }
     }
+    for t in tools.iter_mut() {
+        if t.get("annotations").is_some() {
+            continue;
+        }
+        let name = t["name"].as_str().unwrap_or("");
+        t["annotations"] = match name {
+            "analyze_harmony"
+            | "beat_report"
+            | "get_audio_clip_detail"
+            | "get_clip_detail"
+            | "get_clip_edit_scope"
+            | "get_last_bounce"
+            | "get_live_meters"
+            | "get_musical_context"
+            | "get_overdaw_context"
+            | "get_preview_status"
+            | "get_recording_status"
+            | "get_scale_tones"
+            | "get_session_overview"
+            | "inspect_midi_file"
+            | "list_clip_takes"
+            | "list_midi_expression"
+            | "list_plugin_params"
+            | "list_plugins"
+            | "list_sections"
+            | "search_samples"
+            | "suggest_phrase_contour" => json!({"readOnlyHint": true}),
+            "apply_preview"
+            | "batch"
+            | "delete_track"
+            | "discard_preview"
+            | "edit_arrangement"
+            | "edit_automation"
+            | "edit_midi_expression"
+            | "edit_midi_notes"
+            | "export_midi_clip"
+            | "load_drum_rack_pad"
+            | "load_sampler_instrument"
+            | "mix_snapshot"
+            | "mount_plugin"
+            | "session_journal" => json!({"readOnlyHint": false, "destructiveHint": true}),
+            _ => json!({"readOnlyHint": false, "destructiveHint": false}),
+        };
+    }
     let names = tools
         .iter()
         .filter(|t| crate::tools::supports_batch_action(t["name"].as_str().unwrap()))
@@ -1246,5 +1290,31 @@ mod rpc_edge_tests {
         assert_eq!(no_method.id, serde_json::json!(7));
         let batch = code(r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#);
         assert_eq!(batch.error.as_ref().unwrap().code, -32600);
+    }
+
+    #[test]
+    fn all_tools_declare_mcp_annotations() {
+        let tools = tool_definitions();
+        assert!(!tools.is_empty());
+        for tool in &tools {
+            let name = tool["name"].as_str().unwrap();
+            let ro = tool["annotations"]["readOnlyHint"]
+                .as_bool()
+                .unwrap_or_else(|| panic!("{name} missing readOnlyHint"));
+            if !ro {
+                assert!(
+                    tool["annotations"]["destructiveHint"].is_boolean(),
+                    "{name} missing destructiveHint"
+                );
+            }
+        }
+        let bounce = tools
+            .iter()
+            .find(|t| t["name"] == "bounce_and_analyze")
+            .unwrap();
+        assert_eq!(
+            bounce["inputSchema"]["properties"]["true_peak_ceiling_dbtp"]["default"],
+            -1
+        );
     }
 }

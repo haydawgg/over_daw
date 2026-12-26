@@ -353,6 +353,18 @@ pub fn is_drum_track(track: &daw_core::Track) -> bool {
     }
 }
 
+/// Like [`is_drum_track`], but ignores a bypassed drum instrument plug-in.
+#[must_use]
+pub fn is_active_drum_track(track: &daw_core::Track) -> bool {
+    if track.midi_output_channel == GM_PERCUSSION_CHANNEL {
+        return true;
+    }
+    track
+        .clap_instrument
+        .as_ref()
+        .is_some_and(|cfg| !cfg.bypassed && is_drum_track(track))
+}
+
 /// Whether a note on a pitched track was recorded on GM percussion channel 10.
 #[must_use]
 pub fn is_drum_note(note: &daw_core::MidiNote) -> bool {

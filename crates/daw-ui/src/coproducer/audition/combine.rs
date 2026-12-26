@@ -19,8 +19,9 @@ impl DawApp {
         if self.coproducer.media_check.is_some() {
             return;
         }
-        if let Some((id, media)) = self.media_for_rpc(Some("combine_directions"), &args) {
-            self.start_media_check(ctx, id, media, super::media::Request::Combine(args));
+        let checks = self.media_for_rpc(Some("combine_directions"), &args);
+        if !checks.is_empty() {
+            self.start_media_check(ctx, checks, super::media::Request::Combine(args));
             return;
         }
         if let Err(e) = self.combine_directions(ctx, &args) {
@@ -205,11 +206,31 @@ pub(super) fn picker(
             }
             let different=parts.iter().map(|p|&p.preview_id)
                 .collect::<std::collections::BTreeSet<_>>().len();
-            let button=theme::Button::primary("Preview combination");
-            if ui.add_enabled(enabled && !invalid && different>=2,button)
-                .on_disabled_hover_text("Choose parts from at least two directions.").clicked() {
-                submit=Some(parts);
-            }
+            let checking = ui
+                .ctx()
+                .data(|d| d.get_temp::<bool>(egui::Id::unique("coproducer_media_checking")))
+                .unwrap_or(false);
+            let button = theme::Button::primary(if checking {
+                "Checking audio…"
+            } else {
+                "Preview combination"
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(enabled && !invalid && different >= 2 && !checking, button)
+                    .on_disabled_hover_text(if checking {
+                        "Verifying source audio files before combining."
+                    } else {
+                        "Choose parts from at least two directions."
+                    })
+                    .clicked()
+                {
+                    submit = Some(parts);
+                }
+                if checking {
+                    ui.spinner();
+                }
+            });
             ui.data_mut(|d| d.insert_temp(key, picks));
         });
     submit

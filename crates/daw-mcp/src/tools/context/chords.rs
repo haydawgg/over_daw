@@ -3,6 +3,7 @@ use super::*;
 use std::collections::HashSet;
 
 const SHAPES: &[(&str, &[u8])] = &[
+    ("5", &[0, 7]),
     ("major", &[0, 4, 7]),
     ("minor", &[0, 3, 7]),
     ("diminished", &[0, 3, 6]),
@@ -15,14 +16,23 @@ const SHAPES: &[(&str, &[u8])] = &[
     ("minor major 7", &[0, 3, 7, 11]),
     ("half-diminished 7", &[0, 3, 6, 10]),
     ("diminished 7", &[0, 3, 6, 9]),
+    ("7sus4", &[0, 5, 7, 10]),
+    ("7b5", &[0, 4, 6, 10]),
+    ("7#5", &[0, 4, 8, 10]),
+    ("7b9", &[0, 4, 7, 10, 1]),
+    ("7#9", &[0, 4, 7, 10, 3]),
     ("9", &[0, 4, 7, 10, 2]),
     ("major 9", &[0, 4, 7, 11, 2]),
     ("minor 9", &[0, 3, 7, 10, 2]),
+    ("11", &[0, 4, 7, 10, 2, 5]),
+    ("minor 11", &[0, 3, 7, 10, 2, 5]),
+    ("13", &[0, 4, 7, 10, 2, 9]),
+    ("major 7#11", &[0, 4, 7, 11, 6]),
     ("add9", &[0, 4, 7, 2]),
+    ("minor add9", &[0, 3, 7, 2]),
     ("6", &[0, 4, 7, 9]),
-];
-const NAMES: [&str; 12] = [
-    "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
+    ("minor 6", &[0, 3, 7, 9]),
+    ("6/9", &[0, 4, 7, 9, 2]),
 ];
 const BEAT: u64 = daw_core::PPQ as u64;
 
@@ -31,6 +41,7 @@ struct Note {
     clip: u64,
     id: u64,
     pitch: u8,
+    channel: Option<u8>,
     start: u64,
     end: u64,
     passing: bool,
@@ -43,7 +54,11 @@ struct Reading {
 }
 impl Reading {
     fn label(&self) -> String {
-        format!("{} {}", NAMES[self.root as usize], self.quality)
+        format!(
+            "{} {}",
+            crate::music::KEY_NAMES[self.root as usize],
+            self.quality
+        )
     }
     fn degree(&self, pitch: u8) -> Option<usize> {
         self.tones
@@ -61,6 +76,16 @@ fn segment(notes: &[&Note], notes_total: usize, weight: &[f64; 12], from: u64, t
             continue;
         }
         for &(quality, tones) in SHAPES {
+            if tones.len() >= 5 {
+                let present = |iv: u8| weight[usize::from((iv + root) % 12)] > 0.;
+                if quality == "6/9" {
+                    if !present(9) || !present(2) {
+                        continue;
+                    }
+                } else if !present(tones[3]) {
+                    continue;
+                }
+            }
             let hit = tones
                 .iter()
                 .map(|&x| weight[usize::from((x + root) % 12)])
@@ -221,16 +246,19 @@ pub(in crate::tools) fn harmony(p: &Project, a: &Map<String, Value>) -> Result<V
                     clip: c.id,
                     id: n.id,
                     pitch,
+                    channel: n.channel,
                     start: c.start_tick.saturating_add(x).max(start),
                     end: c.start_tick.saturating_add(y).min(end),
                     passing: false,
                 });
             }
             let line = &mut notes[first..];
-            line.sort_by_key(|n| n.start);
+            line.sort_by_key(|n| (n.channel, n.start));
             for i in 1..line.len().saturating_sub(1) {
                 let (a, b, c) = (&line[i - 1], &line[i], &line[i + 1]);
-                line[i].passing = b.end - b.start <= BEAT / 2
+                line[i].passing = a.channel == b.channel
+                    && b.channel == c.channel
+                    && b.end - b.start <= BEAT / 2
                     && a.end <= b.start
                     && b.end <= c.start
                     && b.start - a.end <= BEAT / 4
@@ -304,7 +332,7 @@ pub(in crate::tools) fn harmony(p: &Project, a: &Map<String, Value>) -> Result<V
         last = at;
     }
     Ok(
-        json!({"key_estimate":estimate(&weights,false),"bars":bars.iter().map(|(bar,w)|json!({"bar":bar,"triad":estimate(w,true)})).collect::<Vec<_>>(),
+        json!({"key_estimate":estimate(&weights,false),"key_candidates":estimate_candidates(&weights,3),"bars":bars.iter().map(|(bar,w)|json!({"bar":bar,"triad":estimate(w,true)})).collect::<Vec<_>>(),
     "segments":segments,"partial":partial,"start_tick":start,"end_tick":end,
     "basis":"MIDI gates and named rack pitches. Static mute, VCA, faders, solo, buses, sends and MIDI output routing; hardware availability is not measured. No audio, pedal, tuning or automation analysis. Inversion 0 means root, null means unknown or non-chord bass. Tension and passing motion are possibilities, not errors."}),
     )

@@ -226,18 +226,10 @@ pub(super) fn suggest(
     }
     let root = parse_pitch(&json!(format!("{key}4")))? % 12;
     let mode = r.mode.as_deref().unwrap_or(mode);
-    let intervals = match mode {
-        "major" | "ionian" => [0, 2, 4, 5, 7, 9, 11],
-        "minor" | "aeolian" => [0, 2, 3, 5, 7, 8, 10],
-        "harmonic_minor" => [0, 2, 3, 5, 7, 8, 11],
-        "dorian" => [0, 2, 3, 5, 7, 9, 10],
-        "phrygian" => [0, 1, 3, 5, 7, 8, 10],
-        "lydian" => [0, 2, 4, 6, 7, 9, 11],
-        "mixolydian" => [0, 2, 4, 5, 7, 9, 10],
-        "locrian" => [0, 1, 3, 5, 6, 8, 10],
-        _ => return Err("Unknown mode".into()),
-    };
-    let scale = intervals.map(|s| (root + s) % 12);
+    let intervals = crate::music::scale_intervals(mode)
+        .filter(|list| list.len() == 7)
+        .ok_or("Unknown mode")?;
+    let scale: [u8; 7] = std::array::from_fn(|i| (root + intervals[i]) % 12);
     let degree = r.chord_degree.unwrap_or(1);
     if !(1..=7).contains(&degree) {
         return Err("chord_degree must be 1..7".into());

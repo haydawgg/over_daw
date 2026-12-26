@@ -266,12 +266,7 @@ pub(super) fn glide(
         .track(q.track_id)
         .filter(|t| t.accepts_clips())
         .ok_or("Choose an unfrozen instrument track")?;
-    if t.clap_instrument.as_ref().is_some_and(|c| {
-        matches!(
-            c.plugin_id.as_str(),
-            daw_plugins::DRUM_RACK_ID | daw_plugins::DRUMS_ID
-        )
-    }) {
+    if crate::plugins::is_drum_track(t) {
         return Err("This percussion instrument does not play pitch bend. Use a bend-capable synth or chromatic Sampler.".into());
     }
     let c = p.clip(q.track_id, q.clip_id).ok_or("No such MIDI clip")?;

@@ -424,11 +424,10 @@ fn handle_http_connection(
             };
 
             let req_id = rpc.id.clone().unwrap_or(Value::Null);
-            let bouncing = rpc.method == "tools/call"
-                && matches!(
-                    rpc.params["name"].as_str(),
-                    Some("bounce_and_analyze" | "analyze_mix")
-                );
+            let tool_name = (rpc.method == "tools/call")
+                .then(|| rpc.params["name"].as_str())
+                .flatten()
+                .map(str::to_owned);
             let (reply_tx, reply_rx) = mpsc::channel();
             let deadline = Instant::now() + dispatch_timeout;
             let claimed = Arc::new(AtomicBool::new(false));
@@ -465,14 +464,29 @@ fn handle_http_connection(
                     // Exactly one of cancellation and try_start can claim the request.
                     // A started edit may finish even if its reply never arrives.
                     let (status, reason, code, message) = if claimed.swap(true, Ordering::AcqRel) {
-                        // A long bounce keeps rendering after this reply; without a
-                        // way back to it, its wav_path and report were lost.
-                        let message = if bouncing {
-                            "The bounce is still rendering in OverDAW. Call get_last_bounce \
-                             for its wav_path and report; do not start another bounce."
-                        } else {
-                            "OverDAW request already started and may still be in progress. \
-                             Outcome unknown. Check the project before retrying."
+                        let message = match tool_name.as_deref() {
+                            Some("bounce_and_analyze" | "analyze_mix") => {
+                                "The bounce is still rendering in OverDAW. Call get_last_bounce \
+                                 for its wav_path and report; do not start another bounce."
+                            }
+                            Some("audition_preview") => {
+                                "The audition request is still running in OverDAW. Poll \
+                                 audition_preview with action \"status\" and the preview_id \
+                                 before retrying."
+                            }
+                            Some("combine_directions") => {
+                                "The combination is still preparing in OverDAW. Call \
+                                 get_preview_status or poll audition_preview with action \
+                                 \"status\" before retrying."
+                            }
+                            Some("compare_reference") => {
+                                "The reference comparison is still preparing in OverDAW. Poll \
+                                 compare_reference with action \"status\" before retrying."
+                            }
+                            _ => {
+                                "OverDAW request already started and may still be in progress. \
+                                 Outcome unknown. Check the project before retrying."
+                            }
                         };
                         (200, "OK", -32003, message)
                     } else if err == mpsc::RecvTimeoutError::Timeout || Instant::now() >= deadline {
@@ -770,18 +784,61 @@ pub fn run_stdio_bridge(discovery_path: Option<&Path>) -> io::Result<()> {
     serve_stdio(discovery_path, io::stdin().lock(), io::stdout().lock())
 }
 
+fn read_bounded_line(reader: &mut impl BufRead, out: &mut Vec<u8>, max: usize) -> io::Result<bool> {
+    out.clear();
+    let mut chunk = reader.take((max + 1) as u64);
+    let read = chunk.read_until(b'\n', out)?;
+    if read == 0 {
+        return Ok(false);
+    }
+    if out.len() > max && !out.ends_with(b"\n") {
+        // Drain the rest of the oversized line so the next frame stays aligned.
+        let mut discard = Vec::new();
+        while reader.read_until(b'\n', &mut discard)? > 0 {
+            let done = discard.ends_with(b"\n");
+            discard.clear();
+            if done {
+                break;
+            }
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "MCP stdio request exceeds 4 MiB limit",
+        ));
+    }
+    Ok(true)
+}
+
 fn serve_stdio(
     discovery_path: Option<&Path>,
     mut reader: impl BufRead,
     mut writer: impl Write,
 ) -> io::Result<()> {
     let mut target = StdioTarget::Unbound;
-    let mut line = String::new();
+    let mut raw = Vec::new();
     loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            break;
+        match read_bounded_line(&mut reader, &mut raw, MAX_HTTP_BODY_BYTES) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                let resp = JsonRpcResponse::err(Value::Null, -32600, err.to_string());
+                serde_json::to_writer(&mut writer, &resp)?;
+                writer.write_all(b"\n")?;
+                writer.flush()?;
+                continue;
+            }
+            Err(err) => return Err(err),
         }
+        let line = match std::str::from_utf8(&raw) {
+            Ok(s) => s,
+            Err(_) => {
+                let resp = JsonRpcResponse::err(Value::Null, -32700, "Invalid UTF-8 in request");
+                serde_json::to_writer(&mut writer, &resp)?;
+                writer.write_all(b"\n")?;
+                writer.flush()?;
+                continue;
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -945,6 +1002,8 @@ fn post_mcp_http_staged(
     })
 }
 
+const MAX_HTTP_RESPONSE_BYTES: usize = MAX_HTTP_BODY_BYTES * 4 + MAX_HTTP_HEADER_BYTES;
+
 fn post_mcp_http_body(
     stream: &mut TcpStream,
     port: u16,
@@ -963,7 +1022,15 @@ fn post_mcp_http_body(
     stream.flush()?;
 
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw)?;
+    stream
+        .take((MAX_HTTP_RESPONSE_BYTES + 1) as u64)
+        .read_to_end(&mut raw)?;
+    if raw.len() > MAX_HTTP_RESPONSE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTTP response from OverDAW exceeded maximum size",
+        ));
+    }
     let sep = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -1552,5 +1619,16 @@ mod tests {
             "the worker must give up, not keep reading"
         );
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn read_bounded_line_rejects_oversized_frame_and_stays_aligned() {
+        let data = b"1234567890abcdef\nok\n";
+        let mut reader = io::BufReader::new(&data[..]);
+        let mut out = Vec::new();
+        let err = read_bounded_line(&mut reader, &mut out, 8).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(read_bounded_line(&mut reader, &mut out, 8).unwrap());
+        assert_eq!(out, b"ok\n");
     }
 }

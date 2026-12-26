@@ -149,60 +149,78 @@ pub(super) fn read(
 }
 
 // Weighted pitch-class profiles for keys, triad coverage for individual bars.
-pub(super) fn estimate(weights: &[f64; 12], chord: bool) -> Option<String> {
+pub(super) fn estimate_candidates(weights: &[f64; 12], limit: usize) -> Vec<Value> {
     if weights.iter().filter(|&&v| v > 0.).count() < 3 {
-        return None;
+        return Vec::new();
     }
-    let mut best = None;
-    let mut score = f64::NEG_INFINITY;
-    for (root, name) in [
-        "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
-    ]
-    .iter()
-    .enumerate()
-    {
-        for (mode, third, profile) in [
+    let mut ranked = Vec::new();
+    for (root, name) in crate::music::KEY_NAMES.iter().enumerate() {
+        for (mode, profile) in [
             (
                 "major",
-                4,
                 [
                     6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
                 ],
             ),
             (
                 "minor",
-                3,
                 [
                     6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17,
                 ],
             ),
         ] {
-            let fit = if chord {
-                let tones = [
-                    weights[root],
-                    weights[(root + third) % 12],
-                    weights[(root + 7) % 12],
-                ];
-                if tones.contains(&0.) {
-                    continue;
-                }
-                tones.iter().sum()
-            } else {
-                let mean = profile.iter().sum::<f64>() / 12.;
-                let norm = profile
-                    .iter()
-                    .map(|x| (x - mean).powi(2))
-                    .sum::<f64>()
-                    .sqrt();
-                profile
-                    .iter()
-                    .enumerate()
-                    .map(|(i, x)| weights[(i + root) % 12] * (x - mean) / norm)
-                    .sum::<f64>()
-            };
+            let mean = profile.iter().sum::<f64>() / 12.;
+            let norm = profile
+                .iter()
+                .map(|x| (x - mean).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            let fit: f64 = profile
+                .iter()
+                .enumerate()
+                .map(|(i, x)| weights[(i + root) % 12] * (x - mean) / norm)
+                .sum();
+            ranked.push((fit, format!("{name} {mode}")));
+        }
+    }
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let w_norm = weights.iter().map(|w| w * w).sum::<f64>().sqrt().max(1e-12);
+    ranked
+        .into_iter()
+        .take(limit)
+        .map(|(fit, key)| {
+            let score = (fit / w_norm * 1000.).round() / 1000.;
+            json!({"key": key, "score": score})
+        })
+        .collect()
+}
+
+pub(super) fn estimate(weights: &[f64; 12], chord: bool) -> Option<String> {
+    if weights.iter().filter(|&&v| v > 0.).count() < 3 {
+        return None;
+    }
+    if !chord {
+        return estimate_candidates(weights, 1)
+            .into_iter()
+            .next()
+            .and_then(|v| v["key"].as_str().map(str::to_owned));
+    }
+    let mut best = None;
+    let mut score = f64::NEG_INFINITY;
+    for (root, name) in crate::music::KEY_NAMES.iter().enumerate() {
+        for (mode, third) in [("major", 4), ("minor", 3)] {
+            let tones = [
+                weights[root],
+                weights[(root + third) % 12],
+                weights[(root + 7) % 12],
+            ];
+            if tones.contains(&0.) {
+                continue;
+            }
+            let fit: f64 = tones.iter().sum();
             if fit > score {
                 score = fit;
-                best = Some(format!("{name} {mode}"))
+                best = Some(format!("{name} {mode}"));
             }
         }
     }
