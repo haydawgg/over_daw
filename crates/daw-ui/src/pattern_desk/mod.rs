@@ -1,6 +1,7 @@
 //! An optional pattern-first shell on top of the *same* document and engine.
 //! There is no alternate song format, shadow pattern store, or second transport.
 mod bank;
+mod gesture;
 mod placement;
 mod playlist;
 mod rack;
@@ -23,6 +24,8 @@ pub(super) struct Desk {
     previous: Option<(BottomTab, EditorFocus)>,
     // No clip or track references survive replacement of the project.
     target_bar: Option<u64>,
+    tool: gesture::Tool,
+    gesture: Option<gesture::Gesture>,
     first_bar: u64,
     page: u8,
     chain_slot: u8,
@@ -39,6 +42,8 @@ pub(super) struct Desk {
 impl Desk {
     pub(super) fn reset_document(&mut self) {
         self.pads = Default::default();
+        self.gesture = None;
+        self.tool = Default::default();
         self.target_bar = None;
         self.first_bar = 0;
         self.page = 0;
@@ -68,6 +73,10 @@ fn region() -> egui::Frame {
 }
 
 impl DawApp {
+    pub(crate) fn cancel_desk_gesture(&mut self) -> bool {
+        self.desk.gesture.take().is_some()
+    }
+
     pub(super) fn on_desk_board(&self) -> bool {
         self.desk.open
             && self.desk.board.is_some()
@@ -78,6 +87,7 @@ impl DawApp {
         if open == self.desk.open {
             return;
         }
+        self.desk.gesture = None;
         self.desk.open = open;
         if open {
             self.desk.previous = Some((self.bottom_tab, self.focus.editor));
@@ -93,9 +103,12 @@ impl DawApp {
         }
         self.bottom_tab = BottomTab::PianoRoll;
         self.focus.editor = EditorFocus::Timeline;
+        self.desk.gesture = None;
+        self.desk.tool = gesture::Tool::Select;
         self.desk.board = Some(board);
     }
     pub(super) fn desk_native(&mut self, tab: BottomTab) {
+        self.desk.gesture = None;
         self.desk.board = None;
         self.bottom_tab = tab;
         self.focus.editor = match tab {

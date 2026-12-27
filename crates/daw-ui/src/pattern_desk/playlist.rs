@@ -1,8 +1,9 @@
 use super::*;
+use gesture::{Stroke, Tool};
 
 #[derive(Copy, Clone)]
 pub(super) struct Block<'a> {
-    sel: SelectedClip,
+    pub(super) sel: SelectedClip,
     name: &'a str,
     pub(super) start: u64,
     pub(super) end: u64,
@@ -29,6 +30,8 @@ impl DawApp {
     pub(super) fn desk_playlist(&mut self, ui: &mut Ui, time: f64) {
         let meter = self.project.signature_map();
         let dest = self.desk.target_bar.unwrap_or_else(|| self.desk_next_bar());
+        let mut cells_on_screen = Vec::new();
+        let mut stroke = None;
         let mut select = None;
         let mut set_dest = None;
         let mut place = false;
@@ -40,6 +43,18 @@ impl DawApp {
             ui.horizontal_wrapped(|ui| {
                 heading(ui, "Playlist");
                 self.pattern_actions(ui, time);
+                ui.separator();
+                for (tool, label, hint) in [
+                    (Tool::Select, "Select", "Click to select or drag a pattern to copy it"),
+                    (Tool::Paint, "Paint", "Drag across free bars to repeat the selected phrase"),
+                    (Tool::Erase, "Erase", "Remove whole MIDI clips touching these bars. Undo restores the stroke"),
+                ] {
+                    if ui.selectable_value(&mut self.desk.tool, tool, label)
+                        .on_hover_text(hint).clicked()
+                    {
+                        self.desk.gesture = None;
+                    }
+                }
             });
             let columns = if ui.available_width() < 380. {
                 2
@@ -210,6 +225,7 @@ impl DawApp {
                                             egui::Button::new(
                                                 RichText::new(label).size(12.0).color(txt),
                                             )
+                                            .sense(egui::Sense::click_and_drag())
                                             .fill(color)
                                             .truncate()
                                             .corner_radius(3),
@@ -237,7 +253,29 @@ impl DawApp {
                                             }
                                         });
                                     }
-                                    if response.clicked() {
+                                    cells_on_screen.push(gesture::Cell {
+                                        row: t.id,
+                                        bar,
+                                        rect: response.rect.intersect(ui.clip_rect()),
+                                    });
+                                    let primary = egui::PointerButton::Primary;
+                                    let stamp = response.clicked_by(primary)
+                                        && self.desk.tool != Tool::Select;
+                                    if response.drag_started_by(primary) || stamp {
+                                        stroke = match self.desk.tool {
+                                            Tool::Select => b.map(|clip| Stroke::Copy((t.id, clip.sel))),
+                                            Tool::Paint => match self.desk_source() {
+                                                Ok(source) if source.0 == t.id => {
+                                                    Some(Stroke::Paint(source, bar))
+                                                }
+                                                _ => {
+                                                    notice = Some("Select a source on this channel first.".into());
+                                                    None
+                                                }
+                                            },
+                                            Tool::Erase => Some(Stroke::Erase(t.id, bar)),
+                                        };
+                                    } else if response.clicked() {
                                         if let Some(c) = b {
                                             select = Some((t.id, Some(c.sel)));
                                         } else if selected_row == Some(t.id) {
@@ -251,6 +289,10 @@ impl DawApp {
                         });
                     }
                 });
+            if let Some(stroke) = stroke {
+                self.begin_stroke(stroke);
+            }
+            self.draw_stroke(ui, &cells_on_screen, time);
             ui.add_space(7.);
             ui.separator();
             caption(ui, "04  /  PLACE AN INDEPENDENT COPY");

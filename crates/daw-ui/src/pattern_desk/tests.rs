@@ -427,3 +427,53 @@ fn variation_respects_target_and_preserves_source_across_undo() {
     assert_eq!(a.project.clip(t, c), Some(&original));
     assert!(a.project.clip(t, copy).is_none());
 }
+
+#[test]
+fn eight_bars_paint_and_erase_are_atomic() {
+    use gesture::Stroke;
+    let (mut a, t, c) = seed();
+    let source = (t, SelectedClip::Midi(c));
+
+    let track_len = |a: &DawApp| a.project.track(t).unwrap().clips.len();
+    let before = track_len(&a);
+    let stride = a.project.clip(t, c).unwrap().length_ticks;
+    let meter = a.project.signature_map();
+    let start = meter.bar_index(stride);
+    let paint = Stroke::Paint(source, start);
+    let last = meter.bar_index(stride * 8);
+    let plan = a.plan_stroke(paint, t, last).unwrap();
+    a.commit_batch(plan).unwrap();
+    assert_eq!(track_len(&a), before + 8);
+    assert!(a.plan_stroke(paint, t, last).is_err());
+    assert!(a.perform_undo(1.));
+    assert_eq!(track_len(&a), before);
+    a.perform_redo(2.);
+    assert_eq!(track_len(&a), before + 8);
+    let plan = a.plan_stroke(Stroke::Erase(t, last), t, start).unwrap();
+    a.commit_batch(plan).unwrap();
+    assert_eq!(track_len(&a), before);
+    assert!(a.perform_undo(3.));
+    assert_eq!(track_len(&a), before + 8);
+}
+
+#[test]
+fn placement_rejects_late_audio_collision_and_over_limit_without_changes() {
+    use gesture::Stroke;
+    let (mut app, t, c) = seed();
+    let src = (t, SelectedClip::Midi(c));
+    let bar = app.desk_next_bar();
+    let len = app.project.clip(t, c).unwrap().length_ticks;
+    assert!(app.placement(src, bar, bar * 66).is_err());
+    let at = app.project.signature_map().bar_tick(bar) + len * 3 + 3;
+    app.project
+        .add_audio_clip(t, "occupied", "audio.wav", at, 240)
+        .unwrap();
+    let before = app.project.clone();
+    assert!(
+        app.plan_stroke(Stroke::Paint(src, bar), t, bar * 5)
+            .is_err()
+    );
+    assert!(app.plan_stroke(Stroke::Erase(t, bar), t, bar * 5).is_err());
+    assert!(app.plan_stroke(Stroke::Copy(src), t + 1, bar).is_err());
+    assert_eq!(before, app.project);
+}

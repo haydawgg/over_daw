@@ -344,6 +344,7 @@ impl DawApp {
             Some(Window::MissingMedia) => self.files.show_missing_media = false,
             // A render in progress is stopped with its own button only.
             Some(Window::Export) => return None,
+            None if self.cancel_desk_gesture() => {}
             None if self.samples.open
                 && self.samples.has_focus
                 && (self.samples.previewing.is_some()

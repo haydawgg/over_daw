@@ -3,6 +3,7 @@ use super::*;
 impl DawApp {
     pub(super) fn desk_bank(&mut self, ui: &mut Ui, time: f64) {
         let mut select = None;
+        let mut drag = None;
         region().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             caption(ui, "01  /  PROJECT BANK");
@@ -108,15 +109,21 @@ impl DawApp {
                                 // both keep the same name.
                                 let bar = signatures.position(start).bar;
                                 let label = format!("{kind}  /  {name}  ·  bar {bar}");
-                                if ui
+                                let response = ui
                                     .add(
                                         egui::Button::new(&label)
+                                            .sense(egui::Sense::click_and_drag())
                                             .truncate()
                                             .selected(self.selected_clip == Some(clip)),
                                     )
-                                    .on_hover_text(label)
-                                    .clicked()
+                                    .on_hover_text(label);
+                                if response.drag_started_by(egui::PointerButton::Primary)
+                                    && self.desk.board == Some(Board::Playlist)
+                                    && matches!(clip, SelectedClip::Midi(_))
                                 {
+                                    drag = Some((track.id, clip));
+                                }
+                                if response.clicked() {
                                     select = Some((track.id, Some(clip)));
                                 }
                             });
@@ -124,6 +131,10 @@ impl DawApp {
                     });
             }
         });
+        if let Some(src) = drag {
+            self.desk.tool = gesture::Tool::Select;
+            self.begin_stroke(gesture::Stroke::Copy(src));
+        }
         if let Some((tid, clip)) = select {
             self.desk_select(tid, clip);
         }

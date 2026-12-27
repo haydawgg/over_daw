@@ -264,6 +264,7 @@ impl DawApp {
             // A parked failed take outranks tips: it is data at risk.
             self.draw_unsaved_take_banner(ui, ui_time);
             self.draw_midi_learn_banner(ui, ui_time);
+            if !self.on_desk_board() { self.cancel_desk_gesture(); }
             if self.desk.open {
                 self.desk_nav(ui);
                 if self.on_desk_board() {
