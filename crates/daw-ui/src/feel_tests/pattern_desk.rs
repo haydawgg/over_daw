@@ -63,3 +63,52 @@ fn zoomed_pattern_desk_keeps_navigation_and_all_step_pages_reachable() {
         .expect("last step");
     assert!(w.screen.contains(pad.2.center()));
 }
+
+#[test]
+fn pattern_desk_paint_cancel_drag_and_erase_with_real_pointer() {
+    use super::browser_drop::{drag, press};
+    let mut w = Window::new(1600., 900.);
+    w.app.set_desk_open(true);
+    w.app.new_drum_track();
+    let (tid, cid) = w.app.pattern_target().unwrap();
+    let bar = w.app.project.signature_map().bar_tick(1);
+    w.app.project.clip_mut(tid, cid).unwrap().length_ticks = bar;
+    w.app.desk_show_board(Board::Playlist);
+    w.settle();
+    let count = |w: &Window| w.app.project.track(tid).unwrap().clips.len();
+    let first = count(&w);
+    let target = |w: &Window, bar| w.find(&format!("Set target to bar {bar} ·")).center();
+    w.click_at(w.find("Paint").center());
+    w.settle();
+    let from = target(&w, 2);
+    let to = target(&w, 4);
+    w.step(vec![egui::Event::PointerMoved(from)]);
+    w.step(vec![press(from, true)]);
+    w.step(vec![egui::Event::PointerMoved(to)]);
+    w.step(key_stroke(egui::Key::Escape));
+    w.step(vec![press(to, false)]);
+    assert_eq!(count(&w), first);
+    drag(&mut w, from, to);
+    assert_eq!(count(&w), first + 3);
+    w.click_at(w.find("Erase").center());
+    w.settle();
+    drag(&mut w, from, to);
+    assert_eq!(count(&w), first);
+    let select = w
+        .nodes
+        .iter()
+        .find(|(text, role, _)| text == "Select" && *role == Role::Button)
+        .unwrap()
+        .2;
+    w.click_at(select.center());
+    w.settle();
+    let bank = w.find("STEP  /").center();
+    drag(&mut w, bank, from);
+    assert_eq!(count(&w), first + 1);
+    drag(&mut w, from, to);
+    assert_eq!(count(&w), first + 2);
+    let current = w.app.pattern_target().unwrap();
+    w.step(modified_key(egui::Key::V, egui::Modifiers::ALT));
+    assert_ne!(w.app.pattern_target().unwrap(), current);
+    assert_eq!(w.app.desk.board, Some(Board::Rack));
+}

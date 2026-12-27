@@ -122,6 +122,10 @@ def check(project_path, wav_path):
         same_notes = first_bar(original, bar) == first_bar(copy, bar)
         report(not (same_pattern or (pattern_cells(original) is None and same_notes)),
                "the copy is different from the original (task step 4)")
+        covered = all(any(c["start_tick"] < (i + 1) * bar
+                          and c["start_tick"] + c["length_ticks"] > i * bar
+                          for c in track["clips"]) for i in range(8))
+        report(covered, "a clip on the beat track covers each of the first eight bars")
         hits = len(first_bar(original, bar))
         note(f"bar 1 plays {hits} note(s); compare it with the step-2 beat in the recording")
 
@@ -131,8 +135,9 @@ def check(project_path, wav_path):
         report(False, f"the export is a readable WAV ({err})")
     else:
         seconds = len(pcm) / channels / rate
-        five_bars = 5 * bar / PPQ * 60 / bpm
-        report(seconds > five_bars, f"the export is longer than 5 bars ({seconds:.2f} s > {five_bars:.2f} s)")
+        eight_bars = 8 * bar / PPQ * 60 / bpm
+        report(seconds + 1 / rate >= eight_bars,
+               f"the export includes eight bars ({seconds:.2f} s >= {eight_bars:.2f} s)")
         level = rms(pcm, scale, channels, rate, 0, seconds)
         report(level > 0.005, f"the export is not silent (RMS {level:.4f})")
         t5 = bar5 / PPQ * 60 / bpm
@@ -178,8 +183,16 @@ def tally(sheet_path):
         rule("INCOMPLETE", "new users' first sound: need 6 new participants with both times")
     else:
         d, c = statistics.median(desk), statistics.median(classic)
-        rule("PASS" if d < 120 and d <= c else "FAIL",
-             f"new users' median first sound: Desk {d:.0f} s (< 120 s, <= Classic {c:.0f} s)")
+        rule("PASS" if d < 60 and d <= c else "FAIL",
+             f"new users' median first sound: Desk {d:.0f} s (< 60 s, <= Classic {c:.0f} s)")
+
+    arranged = [number(r, "eight_bars_desk_s") for r in rows]
+    if not full or None in arranged:
+        rule("INCOMPLETE", "eight bars: need eight_bars_desk_s for all participants")
+    else:
+        seconds = statistics.median(arranged)
+        rule("PASS" if seconds < 180 else "FAIL",
+             f"median time to eight bars with variation: {seconds:.1f} s (< 180 s)")
 
     # 2. Unaided Pattern Desk completion.
     # Rules 2, 3, 4 and 6 report FAIL as soon as the filled rows already

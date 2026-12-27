@@ -4,7 +4,7 @@
 use super::*;
 use crate::sample_browser::{BrowserTab, PluginDragPayload};
 
-fn press(pos: egui::Pos2, pressed: bool) -> egui::Event {
+pub(super) fn press(pos: egui::Pos2, pressed: bool) -> egui::Event {
     egui::Event::PointerButton {
         pos,
         button: egui::PointerButton::Primary,
@@ -13,7 +13,7 @@ fn press(pos: egui::Pos2, pressed: bool) -> egui::Event {
     }
 }
 
-fn drag(w: &mut Window, from: egui::Pos2, to: egui::Pos2) {
+pub(super) fn drag(w: &mut Window, from: egui::Pos2, to: egui::Pos2) {
     w.step(vec![egui::Event::PointerMoved(from)]);
     w.step(vec![press(from, true)]);
     w.step(vec![egui::Event::PointerMoved(from + egui::vec2(6., 4.))]);
