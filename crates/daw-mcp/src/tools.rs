@@ -193,6 +193,10 @@ pub trait LiveHostBackend {
     fn supports_direction_intent(&self) -> bool {
         false
     }
+    /// Desktop render progress, independent of whether the caller can commit.
+    fn preview_verification(&self, _id: &str) -> Option<Value> {
+        None
+    }
     /// Live hosts may require an offline range check before approval.
     fn check_preview_apply(&self, _id: &str) -> Result<(), String> {
         Ok(())

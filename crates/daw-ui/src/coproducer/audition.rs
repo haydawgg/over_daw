@@ -65,8 +65,8 @@ pub(super) fn attenuate(audio: &Arc<DecodedAudio>, db: f64) -> Arc<DecodedAudio>
         Vec::new(),
     ))
 }
-type Renderer = fn(McpBounce, &AtomicBool) -> Result<Value, String>;
-fn offline(job: McpBounce, cancel: &AtomicBool) -> Result<Value, String> {
+pub(super) type Renderer = fn(McpBounce, &AtomicBool) -> Result<Value, String>;
+pub(super) fn offline(job: McpBounce, cancel: &AtomicBool) -> Result<Value, String> {
     if job.args.contains_key("capture_frames") {
         return crate::plugin_worker::comparison_bounce(job, cancel);
     }
@@ -286,7 +286,85 @@ impl Audition {
     }
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case", tag = "state")]
+pub(super) enum Verification {
+    Unchecked,
+    Required,
+    Checking,
+    Verified,
+    Blocked { reason: String },
+}
+
 impl DawApp {
+    pub(super) fn verification(
+        &self,
+        preview: &daw_mcp::tools::BatchPreview,
+        current: bool,
+    ) -> Verification {
+        if !current {
+            return Verification::Blocked {
+                reason: "Song changed. Request a fresh preview.".into(),
+            };
+        }
+        let id = preview.id();
+        let comparison = self
+            .coproducer
+            .audition
+            .as_ref()
+            .filter(|a| a.index(id).is_some());
+        if preview.grouped() {
+            match comparison {
+                None if !preview.outdated_parts()
+                    && !self
+                        .coproducer
+                        .reviewed_media
+                        .get(id)
+                        .is_some_and(|m| m.stale()) =>
+                {
+                    return Verification::Required;
+                }
+                Some(a)
+                    if a.result.is_none()
+                        || (a.refine.pending.is_some() && a.refine.report["parent_id"] == id) =>
+                {
+                    return Verification::Checking;
+                }
+                _ => {}
+            }
+        }
+        match self.check_direction(id) {
+            Err(reason) => Verification::Blocked { reason },
+            Ok(()) if preview.grouped() => Verification::Verified,
+            Ok(()) => Verification::Unchecked,
+        }
+    }
+
+    pub(super) fn verification_status(&self, id: &str) -> Option<Value> {
+        let preview = self
+            .coproducer
+            .preview
+            .iter()
+            .chain(self.coproducer.memory.alternatives())
+            .find(|p| p.id() == id)?;
+        let current = preview.is_current(
+            (self.doc.generation, self.edits.history().revision()),
+            &self.project,
+        );
+        let mut status = json!(self.verification(preview, current));
+        status["required"] = json!(preview.grouped());
+        if let Some(a) = self
+            .coproducer
+            .audition
+            .as_ref()
+            .filter(|a| a.index(id).is_some())
+        {
+            status["range"] = json!(a.range);
+            status["musical_range"] = musical_range(&self.project, a.range);
+        }
+        Some(status)
+    }
+
     pub(super) fn poll_reviewed_reloads(&mut self) {
         if self.media_loader.is_loading() {
             return;
@@ -508,7 +586,7 @@ impl DawApp {
         self.audition_with(ctx, args, offline)
     }
 
-    fn audition_with(
+    pub(super) fn audition_with(
         &mut self,
         ctx: &egui::Context,
         args: &Value,
@@ -594,7 +672,10 @@ impl DawApp {
             if lr.enabled && args.get("start").is_none() && args.get("bars").is_none() {
                 end = end.min(lr.end_tick)
             }
-            let locked = directions.iter().find_map(|p| p.combined_range());
+            let locked = directions
+                .iter()
+                .find_map(|p| p.combined_range())
+                .or(self.coproducer.endings.range());
             let [start, end] = if let Some(range) = locked {
                 if (args.get("start").is_some() || args.get("bars").is_some())
                     && [start, end] != range
@@ -624,7 +705,9 @@ impl DawApp {
                         focus: p.part_feedback().cloned(),
                         combination: p.combined_range().is_some(),
                         locked_parent: p.locked_parent().cloned(),
-                        exact: locked.is_some(),
+                        // Locked ranges include local ending trials. A client in
+                        // Propose only must also leave every existing ID intact.
+                        exact: locked.is_some() || self.coproducer.propose_only,
                         letter: p.direction(),
                         goals: p.intent().to_vec(),
                         proposal: p.original_proposal().clone(),
@@ -867,6 +950,7 @@ impl DawApp {
         let enabled = self.coproducer_mutation_guard().is_ok()
             && !self.transport.playing_target(&self.project.transport);
         let mut action = None;
+        let mut verify = multiple || active.grouped();
         let mut matched = true;
         ui.separator();
         ui.label(theme::micro_heading(if multiple {
@@ -874,6 +958,27 @@ impl DawApp {
         } else {
             "Listen before applying"
         }));
+        if directions.len() == 4 {
+            ui.colored_label(
+                theme::role::SOLO,
+                "4 of 4 · Discard one to try another or combine directions.",
+            );
+        }
+        let mut tracks = active.changes().iter().filter_map(|c| c.track_id);
+        if let Some(first) = tracks.next() {
+            let name = active
+                .projects()
+                .1
+                .track(first)
+                .or_else(|| self.project.track(first))
+                .map_or("Track", |t| t.name.as_str());
+            let more = if tracks.any(|t| t != first) {
+                " and other tracks"
+            } else {
+                ""
+            };
+            ui.small(format!("{name} · #{first}{more}"));
+        }
         let meter = self.project.signature_map();
         let lr = self.project.transport.loop_region;
         let first_edit = directions.iter().filter_map(|p| p.listen_tick()).min();
@@ -888,9 +993,11 @@ impl DawApp {
         let (mut bar, mut bars) = ui
             .data(|d| d.get_temp::<(u64, u64)>(key))
             .unwrap_or((default_bar, 2));
-        let locked = directions.iter().any(|p| p.combined_range().is_some());
+        let trial = self.coproducer.endings.active();
+        let locked = trial || directions.iter().any(|p| p.combined_range().is_some());
         if self.coproducer.audition.is_none() && !locked {
             let initial = (bar, bars);
+            let manual = ui.data(|d| d.get_temp::<(u64, u64)>(key)).is_some();
             ui.horizontal_wrapped(|ui| {
                 ui.label("Listen from");
                 ui.add(
@@ -917,6 +1024,23 @@ impl DawApp {
             });
             if (bar, bars) != initial {
                 ui.data_mut(|d| d.insert_temp(key, (bar, bars)));
+            }
+            let source = if manual || initial != (bar, bars) {
+                "Custom range"
+            } else if lr.enabled {
+                "From active loop"
+            } else if first_edit.is_some() {
+                "From first edit"
+            } else {
+                "From playhead"
+            };
+            ui.small(format!("{source} · bars {bar}–{}", bar + bars - 1));
+            if !enabled {
+                ui.small(
+                    self.coproducer_mutation_guard()
+                        .err()
+                        .unwrap_or_else(|| "Pause playback to compare.".into()),
+                );
             }
         }
         let playing = self.playing_direction();
@@ -955,7 +1079,7 @@ impl DawApp {
                     None => {
                         ui.spinner();
                         ui.label(if active.grouped() {
-                            "Checking the song and repairing blocked directions…"
+                            "Checking the song outside the selected bars…"
                         } else {
                             "Rendering comparison…"
                         });
@@ -976,7 +1100,18 @@ impl DawApp {
                                 meter.bar_index(a.range[1].saturating_sub(1)) + 1
                             ));
                         } else {
-                            ui.weak(format!("From {}", meter.position(a.range[0])));
+                            ui.weak(format!(
+                                "Bars {}–{} · other bars unchecked",
+                                meter.bar_index(a.range[0]) + 1,
+                                meter.bar_index(a.range[1].saturating_sub(1)) + 1
+                            ));
+                            if ui.add_enabled(enabled, egui::Button::new("Verify other bars"))
+                                .on_hover_text("Check the full song outside this passage. Edit mode may repair and replace the preview.")
+                                .clicked()
+                            {
+                                verify = true;
+                                action = Some(("prepare", id));
+                            }
                         }
                         if playing.is_some()
                             && ui
@@ -993,19 +1128,23 @@ impl DawApp {
                 if ui.button("Stop & clear").clicked() {
                     action = Some(("stop", a.ids[0].as_str()))
                 }
-            } else if ui
-                .add_enabled(
-                    enabled,
-                    egui::Button::new(if multiple {
-                        "Compare all"
-                    } else {
-                        "Hear changes"
-                    }),
-                )
-                .on_hover_text("Pause playback to render the same passage for each version.")
-                .clicked()
-            {
-                action = Some(("prepare", id))
+            } else {
+                if !verify && ui.add_enabled(enabled, egui::Button::new("Quick listen"))
+                    .on_hover_text("Hear this passage without checking the rest of the song.")
+                    .clicked()
+                {
+                    action = Some(("prepare", id));
+                }
+                let label = if multiple { "Compare all" } else { "Verify other bars" };
+                if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                    verify = true;
+                    action = Some(("prepare", id));
+                }
+                ui.small(if trial || self.coproducer.propose_only {
+                    "Verification renders the full song. Blocked versions stay unchanged."
+                } else {
+                    "Verification renders the full song and takes longer. Review any repaired version before applying."
+                });
             }
         });
         if let Some((_, audio)) = ready {
@@ -1084,7 +1223,8 @@ impl DawApp {
                 }
             });
         }
-        if let (Some((ids, _)), Some(range)) = (ready, range)
+        if !trial
+            && let (Some((ids, _)), Some(range)) = (ready, range)
             && ids.iter().any(|x| x == id)
             && !active.outdated_parts()
         {
@@ -1136,7 +1276,8 @@ impl DawApp {
                 return;
             }
         }
-        if let (Some((ids, audio)), Some(range)) = (ready, range)
+        if !trial
+            && let (Some((ids, audio)), Some(range)) = (ready, range)
             && ids.len() == directions.len()
             && multiple
             && let Some(parts) =
@@ -1166,8 +1307,23 @@ impl DawApp {
             return;
         }
         let mut args =
-            json!({"action":name,"matched":matched,"preview_id":target,"compare_all":multiple});
-        if !locked {
+            json!({"action":name,"matched":matched,"preview_id":target,"compare_all":verify});
+        if name == "prepare"
+            && let Some(range) = range
+        {
+            // A quick listen may have been requested by a client at a sub-bar start.
+            args["start"] = json!({"ticks":range[0]});
+            let count = (1..=8).find(|&n| meter.shift_bars(range[0], n) == range[1]);
+            let Some(count) = count else {
+                self.set_status(
+                    "Clear the comparison and select full bars to verify.",
+                    true,
+                    self.last_ui_time,
+                );
+                return;
+            };
+            args["bars"] = json!(count);
+        } else if !locked {
             args["start"] = json!({"bar":bar});
             args["bars"] = json!(bars);
         }
@@ -1358,6 +1514,10 @@ mod tests {
                 assert_eq!(status["status"], "ready", "{status}");
                 let d = &status["comparison"]["directions"][0];
                 assert_eq!(d["outside_range_checked"], false);
+                assert_eq!(
+                    app.verification_status(id.as_str().unwrap()).unwrap()["state"],
+                    "unchecked"
+                );
                 assert!(d["apply_blocker"].is_null());
                 let changes = d["musical_changes"].as_array().unwrap();
                 assert_eq!(changes.len(), 1, "{d}");
@@ -1418,6 +1578,14 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
         let row = &status["comparison"]["directions"][0];
+        let report = call(
+            &mut app,
+            "get_preview_status",
+            json!({"preview_id":row["preview_id"]}),
+        )
+        .unwrap();
+        assert_eq!(report["verification"]["state"], "verified");
+        assert_eq!(report["verification"]["musical_range"]["first_bar"], 2);
         assert_eq!(row["outside_range_checked"], true, "{status}");
         assert!(row["apply_blocker"].is_null(), "{row}");
         assert_eq!(&row["replaces_preview_id"], old, "{row}");

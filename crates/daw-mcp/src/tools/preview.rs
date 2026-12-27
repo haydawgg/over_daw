@@ -170,6 +170,24 @@ pub(super) fn stage(
         &mut Roles,
     ) -> Result<Value, String>,
 ) -> Result<Value, String> {
+    // Check before taking the selected preview or changing any receipts.
+    if alternative && host.memory().others.len() >= 3 {
+        let mut occupied: Vec<_> = host
+            .memory()
+            .others
+            .iter()
+            .map(|p| (p.direction(), p.id().to_owned()))
+            .collect();
+        if let Some(p) = host.batch_preview() {
+            occupied.push((p.direction(), p.id().to_owned()));
+        }
+        occupied.sort_unstable();
+        return Err(json!({
+            "code":"preview_capacity",
+            "message":"All four directions are in use. Discard one before staging another.",
+            "occupied":occupied.into_iter().map(|(direction,preview_id)|json!({ "direction":direction,"preview_id":preview_id })).collect::<Vec<_>>()
+        }).to_string());
+    }
     let before = host.project().clone();
     let mut after = before.clone();
     let mut focus = None;
@@ -241,15 +259,11 @@ pub(super) fn stage(
             old.grouped = true;
             m.others.push(old);
             m.others.sort_unstable_by_key(|p| p.order);
-            if m.others.len() > 3 {
-                let removed = m.others.remove(0);
-                m.remember(&removed, "replaced");
-            }
         } else {
             host.memory().remember(&old, "replaced");
         }
     }
-    // Keep surviving letters stable after discard or eviction. Only the ID
+    // Keep surviving letters stable after discard. Only the ID
     // authorizes a commit, since a new proposal may reuse a vacant letter.
     let others = &host.memory().others;
     let grouped = !others.is_empty() || !brief.intent.is_empty();
@@ -477,6 +491,9 @@ pub(super) fn status(
                     .take(limit)
                     .collect::<Vec<_>>()
             );
+            if let Some(check) = host.preview_verification(id) {
+                row["verification"] = check;
+            }
             return Ok(row);
         }
         let (_, label, state) = host
@@ -490,6 +507,13 @@ pub(super) fn status(
     let mut pending: Vec<_> = host.batch_preview().iter().map(describe).collect();
     pending.extend(host.memory().others.iter().map(describe));
     pending.sort_by(|a, b| a["direction"].as_str().cmp(&b["direction"].as_str()));
+    for row in &mut pending {
+        if let Some(id) = row["preview_id"].as_str()
+            && let Some(check) = host.preview_verification(id)
+        {
+            row["verification"] = check;
+        }
+    }
     Ok(json!({"previews":pending,"selected_preview_id":selected}))
 }
 

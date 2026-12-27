@@ -64,18 +64,36 @@ pub(super) fn read(host: &impl LiveHostBackend) -> Value {
         append_track(&mut slots, t);
     }
     let access = host.session_access();
+    let mode = access["mode"]
+        .as_str()
+        .unwrap_or(if access["read_only"] == true {
+            "read_only"
+        } else {
+            "edit"
+        });
+    let blocker = host.edit_blocker();
+    let available = blocker.is_none();
+    let workflow = match mode {
+        "propose_only" => {
+            "Stage batch dry_run:true with keep_previous:true. Audition, then let the user apply or discard in OverDAW."
+        }
+        "read_only" => "Inspect only. Ask the user before switching access in OverDAW.",
+        _ => "Preview with batch dry_run:true; apply_preview only after approval.",
+    };
     json!({
         "app": {"name":"OverDAW","version":crate::SERVER_VERSION,
             "capabilities":["audio and MIDI editing","arrangement","instruments and effects","mixing and offline bounce"]},
         "project": {"name":label(&p.name),"document_generation":host.edit_revision().0,"track_count":p.tracks.len()},
         "selection": {"track_id":track_id,"track_name":focus.and_then(|t| label(&t.name)),"clip_id":clip_id},
-        "access": {"read_only":access["read_only"].as_bool(),"recording":access["recording"].as_bool(),
-            "finalizing":access["finalizing"].as_bool(),"write_blocker":host.edit_blocker()},
+        "access": {"mode":mode,"can_stage":available && mode!="read_only",
+            "can_apply":available && mode=="edit","can_edit_directly":available && mode=="edit",
+            "read_only":access["read_only"].as_bool(),"recording":access["recording"].as_bool(),
+            "finalizing":access["finalizing"].as_bool(),"write_blocker":blocker},
         "song_plugin_slots":{"count":total,"truncated":total>slots.len(),"items":slots},
         "installed_catalog":{"scan":host.plugin_scan_status().label(),"lookup":"list_plugins"},
         "guide_uri": crate::protocol::GUIDE_URI,
         "beat_guide_uri": crate::protocol::BEATS_URI,
         "next":{"near_selection":"get_musical_context","all_tracks_and_routing":"get_session_overview","plugin_parameters":"list_plugin_params",
-            "midi_expression":"list_midi_expression","beat_quality":"beat_report","section_development":"list_sections with marker_id and compare_to","arrangement_placement":"get_clip_edit_scope","edit_workflow":"Preview with batch dry_run:true; apply_preview only after approval."}
+            "midi_expression":"list_midi_expression","beat_quality":"beat_report","section_development":"list_sections with marker_id and compare_to","arrangement_placement":"get_clip_edit_scope","edit_workflow":workflow}
     })
 }

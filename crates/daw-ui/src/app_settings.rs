@@ -82,6 +82,7 @@ pub(crate) struct AppSettings {
     /// Auto-select tracks and clips modified by the Co-Producer agent.
     pub coproducer_follow_ai: bool,
     pub coproducer_read_only: bool,
+    pub coproducer_propose_only: bool,
     /// View > Reduce Motion: no eased glides or pulsing indicators.
     #[serde(default)]
     pub reduce_motion: bool,
@@ -159,6 +160,7 @@ impl Default for AppSettings {
             coproducer_enabled: false,
             coproducer_follow_ai: true,
             coproducer_read_only: false,
+            coproducer_propose_only: false,
             reduce_motion: false,
             devices_under_editor: false,
             devices_under_height: DEVICES_UNDER_DEFAULT_HEIGHT,
@@ -303,6 +305,7 @@ mod tests {
             coproducer_enabled: false,
             coproducer_follow_ai: false,
             coproducer_read_only: true,
+            coproducer_propose_only: true,
             reduce_motion: true,
             devices_under_editor: true,
             devices_under_height: 300.0,

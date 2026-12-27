@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc;
 
+mod access;
 mod audition;
 mod bounce;
 mod presence;
@@ -34,6 +35,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{BottomTab, DawApp, SelectedClip, edit, theme};
 
+mod endings;
 mod journal;
 mod preview;
 mod reference;
@@ -42,9 +44,11 @@ const MAX_ACTIVITY_LOG: usize = 25;
 
 pub(crate) struct CoProducerState {
     journal: journal::View,
+    endings: endings::Endings,
     pub(crate) enabled: bool,
     pub(crate) follow_ai: bool,
     pub(crate) read_only: bool,
+    pub(crate) propose_only: bool,
     pub(crate) panel_open: bool,
     pub(crate) last_error: Option<String>,
     pub(crate) activity_log: VecDeque<String>,
@@ -75,9 +79,11 @@ impl CoProducerState {
     pub(crate) fn from_settings(settings: &crate::app_settings::AppSettings) -> Self {
         Self {
             journal: Default::default(),
+            endings: Default::default(),
             enabled: settings.coproducer_enabled,
             follow_ai: settings.coproducer_follow_ai,
             read_only: settings.coproducer_read_only,
+            propose_only: settings.coproducer_propose_only,
             panel_open: false,
             last_error: None,
             activity_log: VecDeque::new(),
@@ -166,16 +172,16 @@ impl DawApp {
         ctx: &egui::Context,
         discovery: impl FnOnce() -> Option<std::path::PathBuf>,
     ) {
-        if !self.coproducer.enabled {
-            self.stop_coproducer_server();
-            return;
-        }
         // Endpoint credentials belong to one open project. A switched document
         // cannot receive an earlier client's requests, including prepared edits.
-        if self.coproducer.generation != self.doc.generation {
+        if self.coproducer.generation != self.doc.generation
+            || (!self.coproducer.enabled && self.coproducer.is_running())
+        {
             self.stop_coproducer_server();
+            self.coproducer.generation = self.doc.generation;
         }
-        if self.coproducer.server.is_some() {
+        // Local phrase trials work with the network endpoint disabled.
+        if !self.coproducer.enabled || self.coproducer.server.is_some() {
             return;
         }
         let (tx, rx) = mpsc::channel();
@@ -200,6 +206,7 @@ impl DawApp {
         self.stop_reference();
         self.coproducer.highlight = None;
         self.coproducer.recent_request = None;
+        self.coproducer.endings = Default::default();
         self.coproducer.memory = Default::default();
         self.coproducer.render_cache = Default::default();
         self.coproducer.reviewed_media.clear();
@@ -225,18 +232,16 @@ impl DawApp {
             self.stop_reference();
         }
         self.ensure_coproducer_server(ctx);
-        if !self.coproducer.is_running() {
+        self.expire_endings();
+        self.poll_reviewed_reloads();
+        if self.poll_media_check(ctx, ui_time) || !self.coproducer.is_running() {
             return;
         }
 
         if let Some(reference) = self.coproducer.reference.as_mut() {
             reference.poll();
         }
-        self.poll_reviewed_reloads();
         self.poll_sample_search();
-        if self.poll_media_check(ctx, ui_time) {
-            return;
-        }
         // Keep requests ordered while the sampler works. A single request per
         // frame bounds dispatch and lets the DAW service input and recording.
         if let Some(pending) = self.coproducer.samples.take() {
@@ -252,7 +257,12 @@ impl DawApp {
             if !pending.env.try_start() {
                 return;
             }
-            match self.coproducer_mutation_guard().and(decoded) {
+            match self
+                .coproducer
+                .authorize_client(&pending.env.request)
+                .and_then(|_| self.coproducer_mutation_guard())
+                .and(decoded)
+            {
                 Ok(samples) => {
                     for (path, audio) in samples {
                         self.audio_cache.insert(path, audio);
@@ -300,6 +310,10 @@ impl DawApp {
         {
             env.request.params["arguments"] = Value::Object(canonical);
         }
+        if let Err(reason) = self.coproducer.authorize_client(&env.request) {
+            reject(env, reason);
+            return;
+        }
         if tool == Some("search_samples") {
             self.start_sample_search(env, ctx);
             return;
@@ -338,6 +352,11 @@ impl DawApp {
         self.dispatch_verified_rpc(ctx, env, ui_time);
     }
     fn dispatch_verified_rpc(&mut self, ctx: &egui::Context, env: LiveRpcEnvelope, ui_time: f64) {
+        // The access mode or pending choices may have changed during media checks.
+        if let Err(reason) = self.coproducer.authorize_client(&env.request) {
+            reject(env, reason);
+            return;
+        }
         let tool = (env.request.method == "tools/call")
             .then(|| env.request.params["name"].as_str())
             .flatten();
@@ -367,9 +386,18 @@ impl DawApp {
     fn execute_coproducer(&mut self, env: LiveRpcEnvelope, ui_time: f64) {
         let mut adapter = DawAppMcpAdapter { app: self, ui_time };
         let is_journal = env.request.params["name"] == "session_journal";
-        let reviewing = env.request.params["name"] == "import_midi_clip"
-            || env.request.params["name"] == "batch"
-                && env.request.params["arguments"]["dry_run"] == true;
+        let reviewing = matches!(
+            env.request.params["name"].as_str(),
+            Some(
+                "import_midi_clip"
+                    | "choose_clip_take"
+                    | "edit_midi_expression"
+                    | "write_pitch_glide"
+                    | "load_sampler_instrument"
+                    | "place_arrangement_clips"
+            )
+        ) || env.request.params["name"] == "batch"
+            && env.request.params["arguments"]["dry_run"] == true;
         let resp = handle_request(&mut adapter, env.request);
         if is_journal {
             self.coproducer.journal.loaded = None;
@@ -399,7 +427,10 @@ impl DawApp {
             .id(crate::modal_focus::Window::CoProducer.id())
             .open(&mut open)
             .default_width(width)
-            .default_pos(egui::pos2(screen.right() - width - 16.0, screen.top() + 104.0))
+            .default_pos(egui::pos2(
+                screen.right() - width - 16.0,
+                screen.top() + 104.0,
+            ))
             .max_height((screen.height() - 140.0).max(240.0))
             .vscroll(true)
             .resizable(true)
@@ -412,6 +443,8 @@ impl DawApp {
                         ("Error", theme::role::DANGER)
                     } else if self.coproducer.read_only {
                         ("Read-Only", theme::role::SOLO)
+                    } else if self.coproducer.propose_only {
+                        ("Propose only", theme::role::SOLO)
                     } else {
                         ("Available", theme::role::ONLINE)
                     };
@@ -432,9 +465,16 @@ impl DawApp {
 
                 if let Some(report) = self.latest_coproducer_bounce() {
                     bounce::draw_report(ui, &report);
-                    let chosen=self.coproducer.preview.as_ref().map(|p|(p.id(),p.combined_range().is_some()));
-                    if let Some(args)=bounce::review_panel(ui,&report,chosen) && let Err(reason)=self.audition(ctx,&args){
-                        self.coproducer.last_error=Some(reason);
+                    let chosen = self
+                        .coproducer
+                        .preview
+                        .as_ref()
+                        .filter(|_| !self.coproducer.endings.active())
+                        .map(|p| (p.id(), p.combined_range().is_some()));
+                    if let Some(args) = bounce::review_panel(ui, &report, chosen)
+                        && let Err(reason) = self.audition(ctx, &args)
+                    {
+                        self.coproducer.last_error = Some(reason);
                     }
                 }
                 if let Some(err) = &self.coproducer.last_error {
@@ -442,24 +482,27 @@ impl DawApp {
                 }
 
                 ui.separator();
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.coproducer.read_only, "Read-Only Lock")
-                        .on_hover_text("Block AI edits, transport and renders. Keep meters and overview readable.");
-                    ui.checkbox(&mut self.coproducer.follow_ai, "Follow AI")
-                        .on_hover_text("Select the tracks and clips edited by Co-Producer.");
-                });
+                self.draw_client_access(ui);
 
-                ui.collapsing("Creative journal",|ui|self.draw_journal(ui));
+                ui.collapsing("Creative journal", |ui| self.draw_journal(ui));
                 self.draw_production_status(ui);
+                self.draw_endings(ui);
                 self.draw_batch_preview(ui);
-                if self.coproducer.memory.history().any(|r|r.2=="applied"){
-                    ui.collapsing("Accepted proposals",|ui|{
-                        for (_,label,_) in self.coproducer.memory.history().filter(|r|r.2=="applied"){
+                if self.coproducer.memory.history().any(|r| r.2 == "applied") {
+                    ui.collapsing("Accepted proposals", |ui| {
+                        for (_, label, _) in self
+                            .coproducer
+                            .memory
+                            .history()
+                            .filter(|r| r.2 == "applied")
+                        {
                             ui.small(label.trim_start_matches("Co-Producer: "));
                         }
                     });
                 }
-                ui.collapsing("Connect an AI client (MCP)", |ui| self.draw_mcp_connection(ui, ctx));
+                ui.collapsing("Connect an AI client (MCP)", |ui| {
+                    self.draw_mcp_connection(ui, ctx)
+                });
                 ui.separator();
                 ui.label(theme::micro_heading("Recent Co-Producer Activity"));
                 if self.coproducer.activity_log.is_empty() {
@@ -595,13 +638,20 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
         &mut self.app.coproducer.memory
     }
     fn session_access(&self) -> Value {
-        json!({"read_only":self.app.coproducer.read_only,"recording":self.app.recording.session.is_some(),"finalizing":self.app.recording.is_finalizing(),"follow_ai":self.app.coproducer.follow_ai})
+        let state = &self.app.coproducer;
+        json!({"mode":state.access_mode(),"read_only":state.read_only,"recording":self.app.recording.session.is_some(),"finalizing":self.app.recording.is_finalizing(),"follow_ai":self.app.coproducer.follow_ai})
     }
     fn recording_status(&self, offset: usize, limit: usize) -> Result<Value, String> {
         Ok(self.app.mcp_recording_status(offset, limit))
     }
     fn edit_blocker(&self) -> Option<String> {
-        self.app.coproducer_mutation_guard().err()
+        self.app.coproducer_mutation_guard().err().or_else(|| {
+            self.app
+                .coproducer
+                .endings
+                .active()
+                .then(|| "Finish the local ending comparison in OverDAW first.".to_owned())
+        })
     }
     fn batch_preview(&mut self) -> &mut Option<daw_mcp::tools::BatchPreview> {
         &mut self.app.coproducer.preview
@@ -613,6 +663,9 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
 
     fn supports_direction_intent(&self) -> bool {
         true
+    }
+    fn preview_verification(&self, id: &str) -> Option<Value> {
+        self.app.verification_status(id)
     }
     fn check_preview_apply(&self, id: &str) -> Result<(), String> {
         self.app.check_direction(id)?;
@@ -1436,6 +1489,13 @@ mod tests {
         assert_eq!(app.project, before);
         assert!(app.audio_cache.get_cached(&snare).is_none());
         app.coproducer.read_only = false;
+        let client = submit(&app, "batch", batch.clone());
+        pump_until(&mut app, &ctx, |app| app.coproducer.samples.is_some());
+        app.coproducer.propose_only = true;
+        assert_eq!(finish(&mut app, &ctx, client)["isError"], true);
+        assert_eq!(app.project, before);
+        assert!(app.audio_cache.get_cached(&snare).is_none());
+        app.coproducer.propose_only = false;
         let old = app.coproducer.token().unwrap().to_owned();
         let client = submit(&app, "batch", batch.clone());
         pump_until(&mut app, &ctx, |app| app.coproducer.samples.is_some());

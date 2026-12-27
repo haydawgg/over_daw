@@ -360,9 +360,13 @@ impl DawApp {
                         || (env.request.params["name"] == "audition_preview"
                             && env.request.params["arguments"]["action"] == "status") =>
                 {
+                    let mut stale = json!({"status":"stale","preview_id":pending.id,"reason":e});
+                    if env.request.params["name"] == "get_preview_status" {
+                        stale["verification"] = json!({"state":"blocked","reason":e});
+                    }
                     let _ = env.reply_tx.send(Some(tool_call_response(
                         env.request.id.unwrap_or(Value::Null),
-                        Ok(json!({"status":"stale","preview_id":pending.id,"reason":e})),
+                        Ok(stale),
                     )));
                 }
                 Err(e) => reject(env, e),

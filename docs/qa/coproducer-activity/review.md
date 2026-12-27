@@ -1,0 +1,19 @@
+# Co-Producer review and ending trial
+
+Use a disposable copy of [Glass Transit](../../live-views/glass-transit.overdaw.json), plus an eight-bar, single-line MIDI clip with a clear final attack in bar 8. Use built-in sounds, with no loop, takes or drum pattern on the lead. Record the build, OS, audio settings and display scale. Never record the HTTP token.
+
+## Desktop checks
+
+1. With AI clients disabled, select the lead, pause and open **View → Co-Producer**. Check that **Try another ending** names the clip and bars 7–8. Listen to Original and both proposals. Switch in the middle of the phrase. Choose **Keep Original**. The project and Undo history should match the baseline.
+2. Repeat, apply one version and inspect the clip. Only the final note should differ. Undo once. Try a chord, a looping clip, a silent part and an edit during rendering. No blocked or expired choice should commit.
+3. On Glass Transit, choose **Propose only**, enable clients and read `get_overdaw_context`. Stage a pan change for Glass using a dry-run batch. Check that direct edits, client Apply, Discard and exports fail. Quick listen should show unchecked bars. Verify one bar. A global pan change can affect other bars and must stay blocked if it does. Cancel and check that Apply still requires verification.
+4. After discarding the pan change locally, stage four separate MIDI choices with `keep_previous:true`. Compare them, select A, then request a fifth. Check that the selected ID and all four letters still match the prior status and the comparison still plays. Discard B locally and retry. Only B should get a new ID.
+5. Repeat at 175% scale in a compact window and navigate with the keyboard. Confirm that the mode, target, range, progress, blockers, Keep Original and Apply can be reached and read. Disable clients after the rehearsal.
+
+## Six-musician pilot
+
+This is a protocol. No participant results have been collected. Give each musician the baseline build at `ed633e3` and the candidate in alternating order. Provide equivalent lead clips, the same listening equipment and a configured client on the baseline. Start each run with the clip selected and the transport paused.
+
+> Try two different endings. Leave the rest of the song alone. Listen to both, tell me which part of the song OverDAW checked and keep whichever version you prefer, including the original.
+
+Start timing at the end of the prompt and stop at the first audible alternative. Separately record render time, requests for help, incorrect edits, the participant's explanation of verification and the reason for the final choice. Use the same render settings. Report incomplete trials alongside paired completion times. Explore whether at least five of six finish unaided and the median time falls by 25%. A participant keeping the original is a successful decision. Investigate any lost choice, unexpected write or change outside a verified range before wider rollout.
