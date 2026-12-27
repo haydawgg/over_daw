@@ -426,6 +426,7 @@ pub(crate) fn drag_copy_clips(
     place_clips(project, top, first_tick, &copied, true)
 }
 
+pub(crate) const MAX_REPEATS: u64 = 64;
 pub(crate) const REPEAT_TEMPO_MISMATCH: &str =
     "Audio changes length here · enable Follow Project Tempo to repeat";
 

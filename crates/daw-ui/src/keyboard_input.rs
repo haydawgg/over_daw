@@ -62,6 +62,7 @@ impl DawApp {
             Id::MuteTrack,
             Id::SoloTrack,
             Id::ArmTrack,
+            Id::MakeVariation,
         ] {
             if id.consume(ctx) {
                 self.run_command(id, ctx, ui_time);
