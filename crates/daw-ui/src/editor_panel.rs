@@ -121,7 +121,7 @@ impl DawApp {
     /// Tabs for the pane under the arrangement: the clip editor or the selected
     /// track's devices, with the track or clip they show beside them.
     fn draw_pane_tabs(&mut self, ui: &mut egui::Ui, ui_time: f64) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let ctx = ui.ctx().clone();
             let mut tab = self.bottom_tab;
             if theme::segmented_with_tips(
@@ -165,7 +165,7 @@ impl DawApp {
                     self.play_from_take(clip.start_tick, &ctx, ui_time);
                 }
             }
-            if self.bottom_tab == BottomTab::PianoRoll {
+            if self.bottom_tab == BottomTab::PianoRoll && !self.desk.open {
                 ui.add_space(6.0);
                 self.draw_target_chips(ui);
             }

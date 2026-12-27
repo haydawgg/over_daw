@@ -348,3 +348,26 @@ fn rack_velocity_lane_draws_a_contour_on_the_chosen_voice_in_one_undo() {
     assert!(!edits.discrete);
     a.finish_recording(1.5, false);
 }
+
+#[test]
+fn targets_describe_same_track_multiple_arms_and_live_take() {
+    let (mut app, t, _) = seed();
+    let other = app.project.add_track("Keys").unwrap();
+    for track in &mut app.project.tracks {
+        track.armed = track.id == t;
+    }
+    let (name, detail) = app.editing_target().unwrap();
+    assert_eq!(detail.unwrap().0, 1);
+    assert_eq!(app.recording_target(), Some(name.clone()));
+    app.project.track_mut(other).unwrap().armed = true;
+    assert_eq!(app.recording_target(), Some(format!("{name} +1")));
+    app.project.track_mut(other).unwrap().armed = false;
+    let _engine = crate::edit::tests::attach_engine(&mut app);
+    app.start_recording(1.);
+    app.project.track_mut(t).unwrap().armed = false;
+    app.project.track_mut(other).unwrap().armed = true;
+    assert_eq!(app.recording_target(), Some(name));
+    app.finish_recording(1.5, false);
+    app.project.track_mut(other).unwrap().armed = false;
+    assert_eq!(app.recording_target(), None);
+}
