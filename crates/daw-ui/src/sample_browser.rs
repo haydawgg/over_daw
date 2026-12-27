@@ -1,6 +1,9 @@
 //! Docked sample browser: browse configured folders, audition files through
 //! the engine preview path, insert at the playhead, or drag onto the timeline.
 
+mod presets;
+pub(crate) use presets::PresetSettings;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,6 +31,8 @@ pub(crate) enum BrowserTab {
 
 pub(crate) struct SampleBrowser {
     pub(crate) tab: BrowserTab,
+    pub(crate) preset_settings: PresetSettings,
+    presets: presets::Presets,
     /// Audition gain for sample previews (0.5 = -6 dB), sent to the engine
     /// as [`Command::SetPreviewGain`].
     pub(crate) preview_gain: f32,
@@ -83,6 +88,8 @@ impl Default for SampleBrowser {
     fn default() -> Self {
         Self {
             tab: BrowserTab::default(),
+            preset_settings: Default::default(),
+            presets: Default::default(),
             preview_gain: 0.5,
             open: false,
             folders: Vec::new(),
@@ -383,7 +390,7 @@ fn plugin_star(ui: &mut egui::Ui, favorite: bool, name: &str) -> bool {
     let response = response.on_hover_text(if favorite {
         "Remove from favorites"
     } else {
-        "Add to favorites (listed first)"
+        "Add to favorites"
     });
     let color = if favorite {
         theme::role::ACCENT
@@ -600,24 +607,21 @@ impl DawApp {
                 instrument: true,
                 preset: preset(index),
             };
-            let params = payload.preset.map(|(_, params)| params);
+
             if is_builtin
                 && matches!(
                     plugin.id.as_str(),
                     "org.overdaw.fm-keys" | daw_plugins::DRUMS_ID
                 )
                 && ui
-                    .add(crate::theme::Button::new("Preview").small())
+                    .add_enabled(
+                        !self.recording.timing_locked(),
+                        crate::theme::Button::new("Preview").small(),
+                    )
                     .on_hover_text("Hear this instrument and preset")
                     .clicked()
             {
-                let audio = if plugin.id == daw_plugins::DRUMS_ID {
-                    patch_preview::<daw_plugins::Drums>(36, params.unwrap_or_default())
-                } else {
-                    patch_preview::<daw_plugins::FmKeys>(60, params.unwrap_or_default())
-                };
-                self.stop_sample_preview();
-                self.send_command(Command::PreviewAudio(Some(Arc::new(audio))));
+                self.request_preset(payload.clone());
             }
             if let Some(t) = self.active_track_id().and_then(|id| self.project.track(id))
                 && t.accepts_clips()
@@ -646,6 +650,7 @@ impl DawApp {
         payload: &PluginDragPayload,
         ui_time: f64,
     ) -> bool {
+        self.stop_sample_preview();
         let plugin = &payload.plugin;
         if self.project.tracks.len() >= daw_core::MAX_TRACKS {
             self.set_status("Maximum tracks reached", true, ui_time);
@@ -664,7 +669,7 @@ impl DawApp {
         if self.edits.last_edit_rejected() {
             return false;
         }
-        self.samples.note_recent_plugin(&plugin.id);
+        self.samples.loaded_plugin(payload);
         self.reveal_devices();
         self.set_status(
             format!("Created track with {}", plugin.name),
@@ -682,13 +687,14 @@ impl DawApp {
         payload: &PluginDragPayload,
         ui_time: f64,
     ) -> bool {
+        self.stop_sample_preview();
         let plugin = &payload.plugin;
         if self.master_selected() && !payload.instrument {
             let before = self.project.master_effects.len();
             self.insert_master_effect(plugin.clone(), ui_time);
             let mounted = self.project.master_effects.len() > before;
             if mounted {
-                self.samples.note_recent_plugin(&plugin.id);
+                self.samples.loaded_plugin(payload);
             }
             return mounted;
         }
@@ -722,7 +728,7 @@ impl DawApp {
             self.set_status("Selected track cannot accept that plug-in", true, ui_time);
             return false;
         }
-        self.samples.note_recent_plugin(&plugin.id);
+        self.samples.loaded_plugin(payload);
         self.reveal_devices();
         if !instrument
             && let Some(t) = self.project.track(tid)
@@ -810,7 +816,8 @@ impl DawApp {
 
     /// Stops any browser audition (engine preview) and clears preview state.
     pub(crate) fn stop_sample_preview(&mut self) {
-        if self.samples.previewing.is_some() || self.samples.preview_pending.is_some() {
+        if self.samples.preview_active() {
+            self.samples.presets.cancel();
             self.send_command(Command::PreviewAudio(None));
         }
         self.samples.previewing = None;
@@ -904,6 +911,7 @@ impl DawApp {
                     });
                 });
                 ui.add_space(2.0);
+                let old_tab = self.samples.tab;
                 theme::segmented(
                     ui,
                     "library_browser_tab",
@@ -916,6 +924,18 @@ impl DawApp {
                     ],
                     theme::Size::Small,
                 );
+                let instruments = self.samples.tab == BrowserTab::Instruments;
+                let view_changed = instruments && theme::segmented(
+                    ui,
+                    "inst_view",
+                    &mut self.samples.presets.show,
+                    &[(false, "Plug-ins"), (true, "Presets")],
+                    theme::Size::Small,
+                );
+                if old_tab != self.samples.tab || view_changed {
+                    self.stop_sample_preview();
+                }
+                let presets = instruments && self.samples.presets.show;
                 if matches!(self.samples.tab, BrowserTab::Samples) {
                     ui.add_space(2.0);
                     ui.label(
@@ -992,6 +1012,7 @@ ui.horizontal(|ui| {
         egui::TextEdit::singleline(&mut self.samples.filter)
             .hint_text(match self.samples.tab {
                 BrowserTab::Samples => "Search samples…",
+                BrowserTab::Instruments if presets => "Search presets…",
                 BrowserTab::Instruments => "Search instruments…",
                 BrowserTab::Effects => "Search effects…",
                 BrowserTab::Templates => "Search templates…",
@@ -1015,7 +1036,7 @@ ui.horizontal(|ui| {
     }
 });
 ui.add_space(4.0);
-                if matches!(self.samples.tab, BrowserTab::Samples) {
+                if presets || matches!(self.samples.tab, BrowserTab::Samples) {
 ui.horizontal(|ui| {
     theme::caption(ui, "Vol");
     let mut gain = self.samples.preview_gain;
@@ -1026,7 +1047,7 @@ ui.horizontal(|ui| {
                 .width(100.0)
                 .label("Preview volume"),
         )
-        .on_hover_text("Audition volume for sample previews (double-click = -6 dB)");
+        .on_hover_text("Audition volume for previews (double-click = -6 dB)");
     if resp.changed() {
         self.samples.preview_gain = gain;
         self.send_command(Command::SetPreviewGain(gain));
@@ -1068,6 +1089,7 @@ ui.horizontal(|ui| {
 
                 }
                 match self.samples.tab {
+BrowserTab::Instruments if presets => self.draw_presets(ui, ui_time),
 BrowserTab::Instruments | BrowserTab::Effects => {
 self.draw_plugin_library(ui,ui_time);
 }
@@ -1266,6 +1288,7 @@ BrowserTab::Templates => {
         if !open {
             self.set_sample_browser_open(false);
         }
+        self.poll_preset(ui.ctx(), ui_time);
         self.draw_plugin_drag_preview(ui.ctx());
         self.draw_template_drag_preview(ui.ctx());
         // The timeline (drawn later this frame) highlights its drop lane

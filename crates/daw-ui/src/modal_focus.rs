@@ -347,8 +347,7 @@ impl DawApp {
             None if self.cancel_desk_gesture() => {}
             None if self.samples.open
                 && self.samples.has_focus
-                && (self.samples.previewing.is_some()
-                    || self.samples.preview_pending.is_some()) =>
+                && self.samples.preview_active() =>
             {
                 self.stop_sample_preview()
             }

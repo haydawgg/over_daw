@@ -487,6 +487,7 @@ impl DawApp {
                 settings.sample_browser_open,
                 settings.favorite_samples.clone(),
             )
+            .with_preset_settings(settings.presets.clone())
             .with_plugin_lists(
                 settings.favorite_plugins.clone(),
                 settings.recent_plugins.clone(),

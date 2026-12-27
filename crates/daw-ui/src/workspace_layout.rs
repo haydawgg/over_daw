@@ -140,6 +140,7 @@ impl DawApp {
             devices_under_height: self.layout.devices_under_height,
             favorite_plugins: self.samples.favorite_plugins.clone(),
             recent_plugins: self.samples.recent_plugins.clone(),
+            presets: self.samples.preset_settings.clone(),
             show_start_screen: self.layout.start_at_launch,
         }
     }
