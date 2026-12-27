@@ -108,7 +108,7 @@ impl DawApp {
                                 // The bar tells a copy from its original:
                                 // both keep the same name.
                                 let bar = signatures.position(start).bar;
-                                let label = format!("{kind}  /  {name}  ·  bar {bar}");
+                                let label = format!("{kind}  /  bar {bar}  ·  {name}");
                                 let response = ui
                                     .add(
                                         egui::Button::new(&label)

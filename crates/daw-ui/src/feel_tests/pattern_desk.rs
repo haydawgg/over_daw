@@ -108,7 +108,19 @@ fn pattern_desk_paint_cancel_drag_and_erase_with_real_pointer() {
     drag(&mut w, from, to);
     assert_eq!(count(&w), first + 2);
     let current = w.app.pattern_target().unwrap();
+    let toggle = w.find("Classic view");
     w.step(modified_key(egui::Key::V, egui::Modifiers::ALT));
+    w.settle();
+    assert_eq!(
+        toggle,
+        w.find("Classic view"),
+        "long clip names should not move navigation"
+    );
+    assert!(
+        w.nodes.iter().any(
+            |(name, _, _)| name.starts_with("EDITING bar 5 · ") && name.contains("Variation 1")
+        )
+    );
     assert_ne!(w.app.pattern_target().unwrap(), current);
     assert_eq!(w.app.desk.board, Some(Board::Rack));
 }
