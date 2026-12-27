@@ -485,13 +485,7 @@ impl DawApp {
                         timeline_status = Some(message);
                     }
                     if t_out.loop_changed {
-                        self.send_command(Command::SetLoopEnabled(
-                            self.project.transport.loop_region.enabled,
-                        ));
-                        self.send_command(Command::SetLoopRange {
-                            start_tick: self.project.transport.loop_region.start_tick,
-                            end_tick: self.project.transport.loop_region.end_tick,
-                        });
+                        self.sync_loop_to_engine();
                     }
                     edits.gesture |= t_out.gesture_active;
                     edits.discrete |= t_out.discrete_edited;
@@ -835,13 +829,7 @@ impl DawApp {
                                     .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
                             }
                             if p_out.loop_changed {
-                                self.send_command(Command::SetLoopEnabled(
-                                    self.project.transport.loop_region.enabled,
-                                ));
-                                self.send_command(Command::SetLoopRange {
-                                    start_tick: self.project.transport.loop_region.start_tick,
-                                    end_tick: self.project.transport.loop_region.end_tick,
-                                });
+                                self.sync_loop_to_engine();
                             }
 
                             if timeline_dirty || p_out.sequence_dirty {

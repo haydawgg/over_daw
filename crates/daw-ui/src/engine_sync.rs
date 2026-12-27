@@ -109,6 +109,15 @@ impl DawApp {
         }
     }
 
+    pub(crate) fn sync_loop_to_engine(&mut self) {
+        let region = self.project.transport.loop_region;
+        self.send_command(Command::SetLoopRange {
+            start_tick: region.start_tick,
+            end_tick: region.end_tick,
+        });
+        self.send_command(Command::SetLoopEnabled(region.enabled));
+    }
+
     pub(crate) fn sync_project_to_engine(&mut self, stop_and_rewind: bool, ui_time: Option<f64>) {
         // Undo can rewind the UID allocator. Forget removed targets before
         // a new edit can reuse the old track and device IDs.
@@ -220,13 +229,7 @@ impl DawApp {
         }
 
         self.sync_tempo_to_engine();
-        self.send_command(Command::SetLoopEnabled(
-            self.project.transport.loop_region.enabled,
-        ));
-        self.send_command(Command::SetLoopRange {
-            start_tick: self.project.transport.loop_region.start_tick,
-            end_tick: self.project.transport.loop_region.end_tick,
-        });
+        self.sync_loop_to_engine();
         self.send_command(Command::SetMasterVolume(self.project.master_volume));
         self.send_command(Command::SetMasterMono(self.project.master_mono));
         self.sync_sequence_to_engine();

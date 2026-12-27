@@ -115,6 +115,68 @@ impl DawApp {
             _ => {}
         }
     }
+    fn pattern_span(&self) -> Option<(u64, u64)> {
+        let (start, len) = self
+            .selected_clip?
+            .bounds(&self.project, self.selected_track_id?)?;
+        (len > 0).then_some((start, start.checked_add(len)?))
+    }
+
+    pub(super) fn can_loop_pattern(&self) -> bool {
+        self.desk_edit_lock().is_none()
+            && self.pattern_span().is_some()
+            && self.playback_over_budget.is_none()
+    }
+
+    fn pattern_playing(&self) -> bool {
+        let transport = &self.project.transport;
+        let region = transport.loop_region;
+        self.transport.playing_target(transport)
+            && region.enabled
+            && self.pattern_span() == Some((region.start_tick, region.end_tick))
+    }
+
+    pub(super) fn loop_pattern(&mut self, ctx: &egui::Context, time: f64) {
+        let Some((start, end)) = self.pattern_span() else {
+            return;
+        };
+        if !self.can_loop_pattern() || self.playback_blocked_over_budget() {
+            return;
+        }
+        if self.pattern_playing() {
+            self.run_command(CommandId::ToggleLoop, ctx, time);
+            return;
+        }
+        self.edit(edit::Sync::NONE, |app| {
+            let region = &mut app.project.transport.loop_region;
+            region.enabled = true;
+            region.start_tick = start;
+            region.end_tick = end;
+        });
+        if !self.edits.last_edit_rejected() {
+            self.sync_loop_to_engine();
+            self.desk_listen(ctx, time);
+        }
+    }
+
+    fn pattern_actions(&mut self, ui: &mut Ui, time: f64) {
+        let active = self.pattern_playing();
+        if ui
+            .add_enabled(
+                self.can_loop_pattern(),
+                egui::Button::new("Loop Pattern").selected(active),
+            )
+            .on_hover_text(if active {
+                "Disable looping and keep playing"
+            } else {
+                "Play this clip’s range with the full mix"
+            })
+            .clicked()
+        {
+            self.run_command(CommandId::LoopPattern, ui.ctx(), time);
+        }
+    }
+
     // The transport is shared. Listening here plays the song at the selected clip;
     // it never secretly solos a channel or substitutes an unsaved audio graph.
     pub(super) fn desk_listen(&mut self, ctx: &egui::Context, time: f64) {

@@ -98,7 +98,10 @@ impl DawApp {
         region().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             caption(ui, "03  /  SONG MAP");
-            heading(ui, "Playlist");
+            ui.horizontal_wrapped(|ui| {
+                heading(ui, "Playlist");
+                self.pattern_actions(ui, time);
+            });
             let columns = if ui.available_width() < 380. {
                 2
             } else if ui.available_width() < 690. {
@@ -154,10 +157,19 @@ impl DawApp {
                 );
                 for bar in first..first + columns {
                     if ui
-                        .add_sized(
-                            [cell_w, 22.],
-                            egui::Button::new(format!("{:02}", bar + 1)).selected(bar == dest),
-                        )
+                        .add_sized([cell_w, 22.], {
+                            let region = self.project.transport.loop_region;
+                            let looping = region.enabled
+                                && meter.bar_tick(bar) < region.end_tick
+                                && meter.bar_tick(bar + 1) > region.start_tick;
+                            let header =
+                                egui::Button::new(format!("{:02}", bar + 1)).selected(bar == dest);
+                            if looping {
+                                header.stroke(egui::Stroke::new(1.5, BRASS))
+                            } else {
+                                header
+                            }
+                        })
                         .on_hover_text(format!("Choose bar {} for placement", bar + 1))
                         .clicked()
                     {

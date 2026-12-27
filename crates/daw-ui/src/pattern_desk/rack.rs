@@ -162,6 +162,7 @@ impl DawApp {
                 {
                     listen = true;
                 }
+                self.pattern_actions(ui, time);
                 if chip(ui, "Arrange →", false, "Place this clip in the playlist").clicked() {
                     to_playlist = true;
                 }
