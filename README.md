@@ -128,6 +128,22 @@ and breakdowns use the same plain MIDI restrictions as repeated phrases.
 The scan can use a drum loop or step pattern for a fill. Review each option
 against Original, then apply one verified edit or choose **Keep Original**.
 
+Open **View → Co-Producer arrangement → Energy** to see how activity
+changes across the song. Click or drag across the graph to inspect a bar.
+Amber marks drops of at least 20% from the previous bar. The panel starts
+at the largest drop into an active bar, then prefers a steady stretch of
+four or more bars, then the busiest bar. A dip may be intentional.
+**Compare lifts** previews an opening accent or a build against Original.
+Only the selected bar is edited. When possible, the preview includes the
+next bar so you can hear how the change lands.
+
+Each active track counts once per bar. MIDI note starts add their velocity
+divided by 100 and by the duration of the bar in seconds. A steady stretch
+stays within 5% of its starting score. The graph reflects clip placement
+for audio and frozen tracks and includes held notes and MIDI repeats.
+It estimates arrangement activity without measuring loudness. Scans cover
+up to 4,096 bars and hide the estimate if the event budget runs out.
+
 To explore different endings, select an unlooped single-line
 MIDI clip, pause playback and click **Try another ending**. Leave Key blank for
 an estimate or enter a tonic and choose Major or Minor. Compare the original

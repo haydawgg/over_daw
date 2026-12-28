@@ -83,8 +83,13 @@ pub(crate) struct CoProducerState {
 }
 
 impl CoProducerState {
-    pub(crate) fn show_transitions(&mut self, show: bool) {
-        self.arrangement.show_transitions = show;
+    pub(crate) fn capture_arrangement(&mut self, scenario: crate::capture::Scenario) {
+        use crate::capture::Scenario;
+        self.arrangement.tab = match scenario {
+            Scenario::Transitions => arrangement::Tab::Transitions,
+            Scenario::Energy => arrangement::Tab::Energy,
+            _ => arrangement::Tab::Repeats,
+        };
     }
     pub(crate) fn from_settings(settings: &crate::app_settings::AppSettings) -> Self {
         Self {

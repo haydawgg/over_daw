@@ -64,7 +64,7 @@ pub(super) fn suggest(
     }
 }
 
-fn batch(label: &str, track: &Track, detail: &str, actions: Vec<Value>) -> Value {
+pub(super) fn batch(label: &str, track: &Track, detail: &str, actions: Vec<Value>) -> Value {
     json!({"label":label,"description":format!("{} · {detail}",track.name),"actions":actions})
 }
 
@@ -155,11 +155,11 @@ fn fill(
     )))
 }
 
-fn edit(track: &Track, bar: &Bar, ids: Vec<u64>, key: &str, value: Value) -> Value {
+pub(super) fn edit(track: &Track, bar: &Bar, ids: Vec<u64>, key: &str, value: Value) -> Value {
     json!({"tool":"edit_midi_notes","args":{"track":track.id,"clip_id":bar.clip,"note_ids":ids,(key):value}})
 }
 
-fn build(track: &Track, bar: &Bar, end: u64, beat: u64) -> Option<Value> {
+pub(super) fn build(track: &Track, bar: &Bar, end: u64, beat: u64) -> Option<Value> {
     if bar.notes.iter().all(|n| n.end_tick() <= end - beat) {
         return None;
     }

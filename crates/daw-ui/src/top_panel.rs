@@ -1023,6 +1023,41 @@ mod tests {
     }
 
     #[test]
+    fn coproducer_energy_focuses_the_drop_and_browses_without_edits() {
+        let mut header = Header::new(1280.);
+        let song = Project::from_json(include_str!(
+            "../../../docs/live-views/glass-transit.overdaw.json"
+        ))
+        .unwrap();
+        header.app.project = song.clone();
+        header.click("View");
+        header.click("Co-Producer arrangement");
+        header.click("Energy");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !header.labels().contains(&"Compare lifts") {
+            assert!(std::time::Instant::now() < until, "{:?}", header.labels());
+            header.frame(vec![]);
+        }
+        header.frame(vec![]);
+        assert!(
+            header.labels().contains(&"Bar 3 · Fold"),
+            "{:?}",
+            header.labels()
+        );
+        assert!(
+            header.labels().contains(&"Activity -23% from bar 2"),
+            "{:?}",
+            header.labels()
+        );
+        header.click("›");
+        assert!(header.labels().contains(&"Bar 4 · Rush"));
+        header.click("‹");
+        assert!(header.labels().contains(&"Bar 3 · Fold"));
+        assert_eq!(header.app.project, song);
+        assert_eq!(header.app.edits.undo_len(), 0);
+    }
+
+    #[test]
     fn coproducer_transitions_follow_the_chosen_section() {
         let mut header = Header::new(1280.);
         let song = crate::demo::Starter::Song.project();

@@ -1,13 +1,23 @@
 //! Local arrangement review. Scanning never stages edits, starts a renderer,
 //! or depends on a selection. At most one scan runs per window.
 use super::*;
+mod energy;
 mod scan;
+
+#[derive(Default, PartialEq)]
+pub(super) enum Tab {
+    #[default]
+    Repeats,
+    Transitions,
+    Energy,
+}
 
 type Revision = (u64, u64);
 
 enum Request {
     Variation(usize),
     Transition(usize),
+    Energy(usize),
 }
 
 #[derive(Default)]
@@ -16,7 +26,7 @@ pub(super) struct View {
     ready: Option<(Revision, scan::Report)>,
     hidden: Vec<u64>,
     request: Option<(Revision, Request)>,
-    pub(super) show_transitions: bool,
+    pub(super) tab: Tab,
     boundary: usize,
     error: Option<String>,
 }
@@ -49,7 +59,7 @@ impl View {
         let snapshot = project.clone();
         let wake = ctx.clone();
         match std::thread::Builder::new()
-            .name("coproducer-repeats".into())
+            .name("coproducer-arrangement".into())
             .spawn(move || {
                 let report = scan::scan(&snapshot);
                 if tx.send((revision, report)).is_ok() {
@@ -70,8 +80,9 @@ impl View {
     ) {
         self.update(ui.ctx(), project, revision);
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.show_transitions, false, "Repeats");
-            ui.selectable_value(&mut self.show_transitions, true, "Transitions");
+            ui.selectable_value(&mut self.tab, Tab::Repeats, "Repeats");
+            ui.selectable_value(&mut self.tab, Tab::Transitions, "Transitions");
+            ui.selectable_value(&mut self.tab, Tab::Energy, "Energy");
         });
         ui.add_space(8.);
         if let Some(reason) = &self.error {
@@ -87,7 +98,13 @@ impl View {
         if report.limited {
             ui.label("Partial results. This arrangement exceeded the scan limit.");
         }
-        if self.show_transitions {
+        if self.tab == Tab::Energy {
+            if energy::panel(ui, &mut report.energy, &report.snapshot, blocked) {
+                self.request = Some((revision, Request::Energy(report.energy.selected)));
+            }
+            return;
+        }
+        if self.tab == Tab::Transitions {
             if transition_panel(ui, &report.transitions, &mut self.boundary, blocked) {
                 self.request = Some((revision, Request::Transition(self.boundary)));
             }
@@ -276,6 +293,20 @@ impl DawApp {
                     format!("{} · {} repeats {}", row.name, target.label, row.source),
                     (target.start, row.bars),
                     row.batches.clone(),
+                )
+            }
+            Request::Energy(index) => {
+                let flow = &report.energy;
+                let p = flow
+                    .points
+                    .get(index)
+                    .filter(|_| !flow.incomplete)
+                    .ok_or(stale)?;
+                (
+                    endings::Kind::Energy,
+                    format!("Energy · bar {}", index + 1),
+                    (p.tick, if index + 1 < flow.points.len() { 2 } else { 1 }),
+                    p.choices(&report.snapshot),
                 )
             }
             Request::Transition(index) => {

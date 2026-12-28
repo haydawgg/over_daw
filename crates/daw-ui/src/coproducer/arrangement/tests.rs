@@ -485,3 +485,126 @@ fn transitions_turn_falling_velocities_into_a_ramp_and_skip_quiet_endings() {
         .collect();
     assert_eq!(levels, vec![65, 81, 97]);
 }
+
+#[test]
+fn energy_counts_playback_layers_once_and_only_offers_plain_midi() {
+    let (mut app, _, track, target) = fixture();
+    let p = &mut app.project;
+    let source = p.tracks[0].clips[0].id;
+    let clip = p.clip_mut(track, source).unwrap();
+    clip.length_ticks = 2 * BAR;
+    clip.notes[1].duration_ticks = BAR;
+    let clip = p.clip_mut(track, target).unwrap();
+    clip.looped = true;
+    clip.loop_length_ticks = Some(BAR / 2);
+    p.add_audio_clip(track, "Bed", "unused.wav", 0, BAR)
+        .unwrap();
+    let extra = p.add_track("Audio").unwrap();
+    p.add_audio_clip(extra, "Stem", "unused.wav", BAR, BAR)
+        .unwrap();
+    let points = scan::scan(p).energy.points;
+    assert_eq!(
+        points
+            .iter()
+            .map(|p| (p.layers, p.attacks))
+            .collect::<Vec<_>>(),
+        [(1, 2), (2, 0), (1, 4)]
+    );
+    assert!(points.iter().all(|point| point.choices(p).is_empty()));
+    p.track_mut(extra).unwrap().solo = true;
+    let points = scan::scan(p).energy.points;
+    assert_eq!(
+        points.iter().map(|p| p.layers).collect::<Vec<_>>(),
+        [0, 1, 0]
+    );
+    p.track_mut(extra).unwrap().muted = true;
+    p.track_mut(extra).unwrap().solo = false;
+    let t = p.track_mut(track).unwrap();
+    t.frozen = Some(t.audio_clips[0].clone());
+    let points = scan::scan(p).energy.points;
+    assert_eq!(
+        points
+            .iter()
+            .map(|p| (p.layers, p.attacks))
+            .collect::<Vec<_>>(),
+        [(1, 0), (0, 0), (0, 0)]
+    );
+}
+
+#[test]
+fn energy_tracks_steady_runs_meter_and_scan_limits() {
+    let (mut app, _, track, target) = fixture();
+    let p = &mut app.project;
+    p.tracks[0].clips.clear();
+    assert!(scan::scan(p).energy.points.is_empty());
+    let clip = p.add_clip(track, "Loop", 0, BAR * 8).unwrap();
+    assert_ne!(target, clip);
+    p.add_note(track, clip, 60, 90, 0, 120).unwrap();
+    let c = p.clip_mut(track, clip).unwrap();
+    c.looped = true;
+    c.loop_length_ticks = Some(BAR);
+    let flow = scan::scan(p).energy;
+    assert_eq!(flow.points[flow.selected].steady, 8);
+    p.signature_points.push(daw_core::SignaturePoint {
+        tick: BAR * 4,
+        signature: daw_core::TimeSignature {
+            numerator: 2,
+            denominator: 4,
+        },
+    });
+    let flow = scan::scan(p).energy;
+    assert_eq!(flow.points.len(), 12);
+    assert!(flow.points[4].score > flow.points[3].score);
+    assert_eq!(flow.points[5].score, 0.);
+    let c = p.clip_mut(track, clip).unwrap();
+    c.length_ticks = BAR * 5000;
+    c.loop_length_ticks = Some(1);
+    let flow = scan::scan(p).energy;
+    assert!(flow.truncated && flow.incomplete);
+    assert_eq!(flow.points.len(), 4096);
+}
+
+#[test]
+fn energy_accent_requires_approval_and_undo_restores_exact_song() {
+    let (mut app, ctx, track, target) = fixture();
+    let before = app.project.clone();
+    let key = cache(&mut app);
+    let render: audition::Renderer =
+        |job, _| daw_mcp::analysis::bounce_and_analyze_project(&job.project, None, &job.args);
+    app.coproducer.read_only = true;
+    assert!(
+        app.try_arrangement(&ctx, key, Request::Energy(2), render)
+            .is_err()
+    );
+    app.coproducer.read_only = false;
+    app.try_arrangement(&ctx, key, Request::Energy(2), render)
+        .unwrap();
+    assert_eq!(
+        app.coproducer.trial.as_ref().unwrap().range,
+        [2 * BAR, 3 * BAR]
+    );
+    let id = app.coproducer.preview.as_ref().unwrap().id().to_owned();
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        app.poll_coproducer(&ctx, 0.);
+        let status = app.verification_status(&id).unwrap();
+        if status["state"] != "checking" {
+            assert_eq!(status["state"], "verified", "{status}");
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(app.project, before);
+    let mut expected = before.clone();
+    expected.clip_mut(track, target).unwrap().notes[0].velocity += 16;
+    let mut host = DawAppMcpAdapter {
+        app: &mut app,
+        ui_time: 0.,
+    };
+    accept_preview(&mut host, &id).unwrap();
+    assert_eq!(host.app.project, expected);
+    assert_eq!(host.app.edits.undo_len(), 1);
+    host.undo().unwrap();
+    assert_eq!(app.project, before);
+}

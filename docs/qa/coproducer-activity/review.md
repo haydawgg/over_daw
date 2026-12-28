@@ -31,6 +31,13 @@ Use a disposable copy of [Glass Transit](../../live-views/glass-transit.overdaw.
 3. Choose **Keep Original**. Confirm the whole project and Undo history are unchanged. Repeat the comparison and apply a verified direction. Undo once. Check the drum loop source, every other repetition and the section markers.
 4. Test a 6/8 bar leading to 4/4 with one drum hit already on the last beat. Check the spacing uses the outgoing beat length and preserves existing hits. Check a mid-bar marker, a muted track, Read-Only Lock and an edit during comparison.
 
+## Energy flow
+
+1. Open `docs/live-views/glass-transit.overdaw.json` and choose **View → Co-Producer arrangement → Energy**. Expect **Bar 3 · Fold** and a drop of 23% from Climb. Four tracks remain active while note starts fall from 17 to 11.
+2. Drag across the graph and use the arrows to inspect each bar. Verify that the playhead, clip selection and Undo history stay unchanged. Check that Read-Only Lock allows inspection and blocks **Compare lifts**.
+3. With the lock off and playback paused, return to Fold and compare the Rim accent and Kick build against Original. Listen through Rush. Choose **Keep Original** and verify that no edit was committed. Repeat, apply a verified choice and Undo once. Check that only bar 3 changed before Undo.
+4. Try a sustained chord under a MIDI loop, then mute and solo each track. Check the active track count, including bars with no fresh note starts. Verify that a loop contributes to the graph without being offered for a direct edit.
+
 ## Six-musician pilot
 
 This is a protocol. No participant results have been collected. Give each musician the baseline build at `ed633e3` and the candidate in alternating order. Provide equivalent lead clips, the same listening equipment and a configured client on the baseline. Start each run with the clip selected and the transport paused.

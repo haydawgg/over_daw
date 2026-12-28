@@ -32,6 +32,7 @@ pub(crate) enum Scenario {
     ClipIdeas,
     ArrangementIdeas,
     Transitions,
+    Energy,
     SoundField,
     CueDesk,
     /// Four bars of the demo inside a sixteen-bar loop.
@@ -101,6 +102,7 @@ impl Capture {
             Ok("empty") => Scenario::Empty,
             Ok("start") => Scenario::Start,
             Ok("sections") => Scenario::Sections,
+            Ok("energy") => Scenario::Energy,
             Ok("transitions") => Scenario::Transitions,
             Ok("arrangement-ideas") => Scenario::ArrangementIdeas,
             Ok("clip-ideas") => Scenario::ClipIdeas,
@@ -247,6 +249,7 @@ impl DawApp {
                 | Scenario::LiveBaseline
                 | Scenario::ClipIdeas
                 | Scenario::ArrangementIdeas
+                | Scenario::Energy
                 | Scenario::Transitions
                 | Scenario::SoundField
                 | Scenario::CueDesk
@@ -273,9 +276,8 @@ impl DawApp {
                 self.timeline.pixels_per_beat = 10.0;
             }
             match scenario {
-                Scenario::ArrangementIdeas | Scenario::Transitions => {
-                    self.coproducer
-                        .show_transitions(scenario == Scenario::Transitions);
+                Scenario::ArrangementIdeas | Scenario::Energy | Scenario::Transitions => {
+                    self.coproducer.capture_arrangement(scenario);
                     self.coproducer.ideas_open = true;
                     self.coproducer.arrangement_open = true;
                 }
@@ -295,6 +297,7 @@ impl DawApp {
             | Scenario::LiveBaseline
             | Scenario::ClipIdeas
             | Scenario::ArrangementIdeas
+            | Scenario::Energy
             | Scenario::Transitions
             | Scenario::SoundField
             | Scenario::CueDesk => unreachable!(),

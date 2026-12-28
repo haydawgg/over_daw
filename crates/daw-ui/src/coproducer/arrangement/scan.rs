@@ -1,11 +1,13 @@
 //! Compare musical events rather than names, clip IDs or serialized projects.
 //! Index occupied bars only, so a distant clip never creates a huge timeline.
 use super::*;
+pub(super) mod energy;
 mod transitions;
 use daw_core::{MidiNote, SignatureMap, Track};
 use std::collections::{BTreeMap, HashMap};
 
 pub(super) struct Report {
+    pub energy: energy::Flow,
     pub snapshot: Project,
     pub rows: Vec<Repeat>,
     pub transitions: Vec<Transition>,
@@ -56,6 +58,7 @@ pub(super) fn scan(project: &Project) -> Report {
     let meter = project.signature_map();
     let (transitions, limited) = transitions::boundaries(project, &meter);
     let mut report = Report {
+        energy: energy::Flow::new(project, &meter),
         snapshot: project.clone(),
         rows: Vec::new(),
         transitions,
@@ -64,26 +67,35 @@ pub(super) fn scan(project: &Project) -> Report {
     let mut fill_budget = 400_000;
     let mut budget = 200_000;
     for track in &project.tracks {
-        if track.clips.is_empty() {
+        if track.clips.is_empty() && track.playback_audio_clips().is_empty() {
             continue;
         }
-        let work = track
-            .clips
-            .iter()
-            .fold(track.clips.len(), |n, c| n.saturating_add(c.notes.len()));
+        let work = if track.is_frozen() {
+            0
+        } else {
+            track
+                .clips
+                .iter()
+                .fold(track.clips.len(), |n, c| n.saturating_add(c.notes.len()))
+        };
         if work > 50_000 || work > budget {
             report.limited = true;
+            report.energy.incomplete = true;
             continue;
         }
         budget -= work;
-        if !track.accepts_clips()
-            || !daw_mcp::tools::master_path(project, track)
+        if !daw_mcp::tools::master_path(project, track)
             || (project.tracks.iter().any(|t| t.solo && !t.is_return())
                 && !Track::solo_audible(track, &project.tracks))
         {
             continue;
         }
+        report.energy.count(track, &meter);
+        if !track.accepts_clips() || track.clips.is_empty() {
+            continue;
+        }
         let bars = index(track, &meter);
+        report.energy.offer(track, &bars, &meter);
         for boundary in &mut report.transitions {
             if !transitions::suggest(boundary, track, &bars, &meter, &mut fill_budget) {
                 report.limited = true;
@@ -93,6 +105,7 @@ pub(super) fn scan(project: &Project) -> Report {
             report.rows.push(row);
         }
     }
+    report.energy.finish();
     report
 }
 

@@ -15,6 +15,7 @@ pub(super) enum Kind {
     Ending,
     Variation,
     Transition,
+    Energy,
 }
 
 pub(super) struct Trial {
@@ -201,7 +202,7 @@ impl DawApp {
                     self.coproducer.endings.message =
                         Some("Song changed. Try the ending again on the current clip.".into())
                 }
-                Kind::Variation | Kind::Transition => self.set_status(
+                Kind::Variation | Kind::Transition | Kind::Energy => self.set_status(
                     "Song changed. Choose a fresh arrangement idea.",
                     true,
                     self.last_ui_time,
@@ -216,6 +217,7 @@ impl DawApp {
             ui.label(theme::micro_heading(match trial.kind {
                 Kind::Ending => "Choose an ending",
                 Kind::Variation => "Choose a variation",
+                Kind::Energy => "Compare energy ideas",
                 Kind::Transition => "Choose a transition",
             }));
             ui.label(&trial.label);
