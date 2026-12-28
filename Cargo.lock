@@ -258,7 +258,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot 0.12.5",
  "percent-encoding",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
  "wl-clipboard-rs",
  "x11rb",
 ]
@@ -1182,7 +1182,7 @@ checksum = "0c87e182de0887fd5361989c677c4e8f5000cd9491d6d563161a8f3a5519fc7f"
 
 [[package]]
 name = "daw-core"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "midly",
  "same-file",
@@ -1193,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "daw-engine"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "assert_no_alloc",
  "audio-stretch",
@@ -1224,7 +1224,7 @@ dependencies = [
 
 [[package]]
 name = "daw-eval"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "daw-core",
  "daw-mcp",
@@ -1235,7 +1235,7 @@ dependencies = [
 
 [[package]]
 name = "daw-mcp"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "daw-core",
  "daw-engine",
@@ -1251,7 +1251,7 @@ dependencies = [
 
 [[package]]
 name = "daw-plugins"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "assert_no_alloc",
  "clack-extensions",
@@ -1262,7 +1262,7 @@ dependencies = [
 
 [[package]]
 name = "daw-save"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "daw-core",
  "daw-engine",
@@ -1274,7 +1274,7 @@ dependencies = [
 
 [[package]]
 name = "daw-transcribe"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "daw-core",
  "daw-engine",
@@ -1292,7 +1292,7 @@ dependencies = [
 
 [[package]]
 name = "daw-ui"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "daw-core",
  "daw-engine",
@@ -1369,7 +1369,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1707,7 +1707,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3807,12 +3807,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54a351c59c9045dfd196da7bc84279dbe6d891c2fc0bb19b988de169dd60f1c9"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "overdaw-clap"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "clack-plugin",
  "daw-plugins",
@@ -4596,7 +4596,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5258,7 +5258,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6233,7 +6233,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
