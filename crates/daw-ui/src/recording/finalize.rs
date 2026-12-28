@@ -172,8 +172,18 @@ impl DawApp {
                     if self.recording.unsaved_takes.is_empty() {
                         self.finish_auto_write(ui_time);
                         match (save_as, save) {
-                            (Some((path, overwrite, before_action)), _) => {
-                                self.finish_save(path, overwrite, before_action, ui_time);
+                            (Some((path, overwrite, before_action, copy_journal)), _) => {
+                                if copy_journal {
+                                    self.finish_save_with_journal(
+                                        path,
+                                        overwrite,
+                                        before_action,
+                                        true,
+                                        ui_time,
+                                    );
+                                } else {
+                                    self.finish_save(path, overwrite, before_action, ui_time);
+                                }
                             }
                             (None, Some(before_action)) => {
                                 self.save_project_or_pick(before_action, ui_time);

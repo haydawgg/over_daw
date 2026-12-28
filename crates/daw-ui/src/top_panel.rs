@@ -156,6 +156,17 @@ impl DawApp {
                             self.coproducer.panel_open = !self.coproducer.panel_open;
                             ui.close();
                         }
+                        for (arrange, label) in [(false, "Co-Producer clip ideas"), (true, "Co-Producer arrangement")] {
+                            let active = self.coproducer.ideas_open && self.coproducer.arrangement_open == arrange;
+                            if ui.selectable_label(active, label).clicked() {
+                                self.coproducer.ideas_open = !active;
+                                self.coproducer.arrangement_open = arrange;
+                                if !active {
+                                    self.coproducer.panel_open = false;
+                                }
+                                ui.close();
+                            }
+                        }
                         self.command_toggle(ui, Id::Overview, self.transport.show_overview, ui_time);
                         self.command_toggle(ui, Id::ClockTime, self.transport.show_clock, ui_time);
                         self.command_toggle(ui, Id::SampleBrowser, self.samples.open, ui_time);
@@ -850,6 +861,7 @@ mod tests {
                 |ui| {
                     let mut edits = FrameEdits::default();
                     app.draw_top_panel(ui, 0.0, false, 8, &mut edits);
+                    app.draw_clip_ideas(ui);
                 },
             );
             output.textures_delta.clear();
@@ -944,6 +956,128 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn coproducer_clip_ideas_open_dismiss_restore_and_close_without_a_connection() {
+        let mut header = Header::new(1280.);
+        header.app.project = Project::from_json(include_str!(
+            "../../../docs/live-views/glass-transit.overdaw.json"
+        ))
+        .unwrap();
+        header.app.selected_track_id = Some(43);
+        header.app.selected_clip = Some(SelectedClip::Midi(44));
+        header.click("View");
+        header.click("Co-Producer clip ideas");
+        assert!(header.app.coproducer.ideas_open);
+        header.frame(vec![]);
+        let count = |h: &Header| {
+            h.labels()
+                .iter()
+                .filter(|&&label| label == "Dismiss")
+                .count()
+        };
+        assert_eq!(count(&header), 2);
+        header.click("Dismiss");
+        assert_eq!(count(&header), 1, "{:?}", header.labels());
+        header.click("Restore dismissed ideas");
+        assert_eq!(count(&header), 2);
+        header.click("×");
+        assert!(!header.app.coproducer.ideas_open);
+        assert!(!header.app.coproducer.enabled);
+    }
+
+    #[test]
+    fn coproducer_arrangement_picker_switches_returns_without_editing() {
+        let mut header = Header::new(1280.);
+        let song = crate::demo::Starter::Song.project();
+        header.app.project = song.clone();
+        header.click("View");
+        header.click("Co-Producer arrangement");
+        assert!(header.app.coproducer.arrangement_open);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !header.labels().contains(&"Try variation") {
+            assert!(std::time::Instant::now() < until, "{:?}", header.labels());
+            header.frame(vec![]);
+        }
+        header.frame(vec![]);
+        header.click("Bars 17–20 · Chorus");
+        assert!(!header.labels().contains(&"Bars 1–4 · Intro"));
+        header.click("Bars 5–8 · Verse");
+        assert!(
+            header
+                .labels()
+                .iter()
+                .any(|text| text.starts_with("Bar 7 ·")),
+            "{:?}",
+            header.labels()
+        );
+        header.click("Dismiss");
+        assert!(!header.labels().contains(&"Try variation"));
+        header.click("Restore dismissed phrases");
+        assert!(header.labels().contains(&"Try variation"));
+        assert_eq!(header.app.project, song);
+        assert_eq!(header.app.edits.undo_len(), 0);
+    }
+
+    #[test]
+    fn coproducer_energy_focuses_the_drop_and_browses_without_edits() {
+        let mut header = Header::new(1280.);
+        let song = Project::from_json(include_str!(
+            "../../../docs/live-views/glass-transit.overdaw.json"
+        ))
+        .unwrap();
+        header.app.project = song.clone();
+        header.click("View");
+        header.click("Co-Producer arrangement");
+        header.click("Energy");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !header.labels().contains(&"Compare lifts") {
+            assert!(std::time::Instant::now() < until, "{:?}", header.labels());
+            header.frame(vec![]);
+        }
+        header.frame(vec![]);
+        assert!(
+            header.labels().contains(&"Bar 3 · Fold"),
+            "{:?}",
+            header.labels()
+        );
+        assert!(
+            header.labels().contains(&"Activity -23% from bar 2"),
+            "{:?}",
+            header.labels()
+        );
+        header.click("›");
+        assert!(header.labels().contains(&"Bar 4 · Rush"));
+        header.click("‹");
+        assert!(header.labels().contains(&"Bar 3 · Fold"));
+        assert_eq!(header.app.project, song);
+        assert_eq!(header.app.edits.undo_len(), 0);
+    }
+
+    #[test]
+    fn coproducer_transitions_follow_the_chosen_section() {
+        let mut header = Header::new(1280.);
+        let song = crate::demo::Starter::Song.project();
+        header.app.project = song.clone();
+        header.click("View");
+        header.click("Co-Producer arrangement");
+        header.click("Transitions");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !header.labels().contains(&"Compare transitions") {
+            assert!(std::time::Instant::now() < until, "{:?}", header.labels());
+            header.frame(vec![]);
+        }
+        header.frame(vec![]);
+        assert!(header.labels().contains(&"A · Drum fill"));
+        header.click("Verse → Chorus · Bar 13");
+        header.click("Intro → Verse · Bar 5");
+        assert!(!header.labels().contains(&"A · Drum fill"));
+        assert!(header.labels().contains(&"A · Build"));
+        header.click("Repeats");
+        assert!(header.labels().contains(&"Try variation"));
+        assert_eq!(header.app.project, song);
+        assert_eq!(header.app.edits.undo_len(), 0);
     }
 
     #[test]

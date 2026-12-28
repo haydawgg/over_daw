@@ -107,8 +107,21 @@ impl TimelineView {
                 out.status.get_or_insert(format!("Deleted {label}"));
             }
             ClipAction::Paste { track, tick, item } => {
+                // The context menus carry their ordinary destination,
+                // but a highlighted range overrides them as well.
+                let Some((track, tick)) = self.paste_destination(project, Some((track, tick)))
+                else {
+                    out.status = Some("Select the range again".into());
+                    return;
+                };
                 if project.track(track).is_some_and(daw_core::Track::is_frozen) {
                     out.status = Some("Unfreeze the track before pasting clips".to_owned());
+                    return;
+                }
+                if self.active_range().is_some()
+                    && project.track(track).is_none_or(|t| !t.accepts_clips())
+                {
+                    out.status = Some("The top track of the range cannot accept clips".into());
                     return;
                 }
                 let ClipboardItem::Clips(clips) = item else {
@@ -456,7 +469,7 @@ impl TimelineView {
                                 format!("Inserted {what} length of silence")
                             }
                             ClipAction::DeleteTime => format!("Deleted {what} time (ripple)"),
-                            _ => format!("Duplicated {what} section"),
+                            _ => format!("Duplicated {what} time (ripple all tracks)"),
                         });
                         if from_range {
                             self.clear_range_selection();
@@ -678,8 +691,8 @@ impl TimelineView {
                 .iter()
                 .any(|t| !t.clips.is_empty() || !t.audio_clips.is_empty()),
             Id::Paste => {
-                track
-                    .and_then(|tid| project.track(tid))
+                self.paste_destination(project, track.map(|t| (t, playhead)))
+                    .and_then(|(tid, _)| project.track(tid))
                     .is_some_and(|t| t.accepts_clips() && !t.is_frozen())
                     && matches!(
                         clipboard::shared_item(ctx).as_deref(),
@@ -691,7 +704,7 @@ impl TimelineView {
                     || (project.transport.loop_region.enabled
                         && project.transport.loop_region.is_valid())
             }
-            Id::Copy | Id::Cut | Id::Delete | Id::LoopSelection
+            Id::Copy | Id::Cut | Id::Delete | Id::Duplicate | Id::LoopSelection
                 if self.active_range().is_some() =>
             {
                 true
@@ -750,11 +763,17 @@ impl TimelineView {
             Id::Cut => ClipAction::Cut,
             Id::Duplicate => ClipAction::Duplicate,
             Id::Delete => ClipAction::Delete,
-            Id::Paste => ClipAction::Paste {
-                track: track?,
-                tick: project.signature_map().floor(playhead, self.snap),
-                item: clipboard::in_app(ctx)?,
-            },
+            Id::Paste => {
+                let (track, tick) = self.paste_destination(
+                    project,
+                    track.map(|t| (t, project.signature_map().floor(playhead, self.snap))),
+                )?;
+                ClipAction::Paste {
+                    track,
+                    tick,
+                    item: clipboard::in_app(ctx)?,
+                }
+            }
             Id::EditClip => ClipAction::Edit,
             Id::Rename if self.selection.len() == 1 => ClipAction::Rename,
             Id::Rename | Id::RenameTrack => {

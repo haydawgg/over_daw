@@ -260,6 +260,7 @@ fn sketches_use_local_ticks_and_stage_without_mutation() {
         );
         let candidates = result["candidates"].as_array().unwrap();
         assert_ne!(candidates[0]["notes"], candidates[1]["notes"]);
+        let mut previews = Vec::new();
         for idea in candidates {
             let notes = idea["notes"].as_array().unwrap();
             assert_eq!(notes.len(), 6);
@@ -276,6 +277,11 @@ fn sketches_use_local_ticks_and_stage_without_mutation() {
                 staged["listen_tick"],
                 3840 + notes[0]["start"]["ticks"].as_u64().unwrap()
             );
+            previews.push(staged["preview_id"].clone());
+        }
+        // Each role is its own comparison. Finish it before staging the next set.
+        for id in previews {
+            call_tool(&mut h, "discard_preview", &json!({"preview_id":id})).unwrap();
         }
     }
     assert_eq!(h.project, before);
@@ -570,5 +576,25 @@ fn new_sketches_follow_local_meter_and_do_not_cross_a_short_bar() {
             c["batch"]["actions"][0]["args"]["clip_length"]["ticks"],
             6720
         );
+    }
+}
+
+#[test]
+fn straight_sketches_start_every_note_on_a_sixteenth() {
+    let (mut h, t, _, _) = setup();
+    for role in ["hook", "bass", "counter_melody"] {
+        for density in 1..=16 {
+            let args = json!({"track":t,"role":role,"key":"A","mode":"minor","density":density,"bars":2,"start":"2.1.1","seed":3,"pocket":"straight"});
+            let ideas = call_tool(&mut h, "suggest_phrase_contour", &args).unwrap();
+            for idea in ideas["candidates"].as_array().unwrap() {
+                let mut last_end = 0;
+                for n in idea["notes"].as_array().unwrap() {
+                    let at = n["start"]["ticks"].as_u64().unwrap();
+                    assert_eq!(at % 240, 0, "{role} {density} {idea:#}");
+                    assert!(at >= last_end, "{role} {density} {idea:#}");
+                    last_end = at + n["duration"]["ticks"].as_u64().unwrap();
+                }
+            }
+        }
     }
 }

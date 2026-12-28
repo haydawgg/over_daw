@@ -1182,7 +1182,7 @@ checksum = "0c87e182de0887fd5361989c677c4e8f5000cd9491d6d563161a8f3a5519fc7f"
 
 [[package]]
 name = "daw-core"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "midly",
  "same-file",
@@ -1193,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "daw-engine"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "assert_no_alloc",
  "audio-stretch",
@@ -1224,7 +1224,7 @@ dependencies = [
 
 [[package]]
 name = "daw-eval"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "daw-core",
  "daw-mcp",
@@ -1235,7 +1235,7 @@ dependencies = [
 
 [[package]]
 name = "daw-mcp"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "daw-core",
  "daw-engine",
@@ -1251,7 +1251,7 @@ dependencies = [
 
 [[package]]
 name = "daw-plugins"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "assert_no_alloc",
  "clack-extensions",
@@ -1262,7 +1262,7 @@ dependencies = [
 
 [[package]]
 name = "daw-save"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "daw-core",
  "daw-engine",
@@ -1274,7 +1274,7 @@ dependencies = [
 
 [[package]]
 name = "daw-transcribe"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "daw-core",
  "daw-engine",
@@ -1292,7 +1292,7 @@ dependencies = [
 
 [[package]]
 name = "daw-ui"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "daw-core",
  "daw-engine",
@@ -3812,7 +3812,7 @@ dependencies = [
 
 [[package]]
 name = "overdaw-clap"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "clack-plugin",
  "daw-plugins",
@@ -6642,9 +6642,9 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "5.19.0"
+version = "5.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5db4be7c075cb421e4b7ee645541604239bd243ba7c357511f4ff3a74b555907"
+checksum = "2da099b19fd41254aef284ef9072100ec53f8f456bad64bd819155c333253b0b"
 dependencies = [
  "async-broadcast",
  "async-executor",
@@ -6701,9 +6701,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "5.19.0"
+version = "5.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2990635d09ade6df1868f72f8cac69a876a90981e8bd3c40b1be413f8dc88f40"
+checksum = "6dc816465340e04d4ee24d162b2884cc783a034fa2ab235a7542a6cc6250abdb"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",

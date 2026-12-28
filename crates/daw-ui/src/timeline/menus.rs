@@ -229,6 +229,7 @@ pub(super) fn clip_menu(
     clip: SelectedClip,
     playhead: u64,
     division: GridDivision,
+    range_paste: Option<(u64, u64)>,
     group: &[ClipRef],
     recording: bool,
 ) -> Option<ClipAction> {
@@ -298,19 +299,29 @@ pub(super) fn clip_menu(
     {
         action = Some(ClipAction::Copy);
     }
+    let (paste_track, paste_tick) =
+        range_paste.unwrap_or((track, project.signature_map().floor(playhead, division)));
     if let Some(paste) = paste_menu_item(
         ui,
-        track,
-        project.signature_map().floor(playhead, division),
-        "Paste at Playhead",
+        paste_track,
+        paste_tick,
+        if range_paste.is_some() {
+            "Paste at Range Start"
+        } else {
+            "Paste at Playhead"
+        },
     ) {
         action = Some(paste);
     }
     ui.separator();
     if ui
         .add(
-            egui::Button::new(label(Id::Duplicate.menu_label()))
-                .shortcut_text(Id::Duplicate.shortcut(&ctx)),
+            egui::Button::new(if range_paste.is_some() {
+                "Duplicate Range".to_owned()
+            } else {
+                label(Id::Duplicate.menu_label())
+            })
+            .shortcut_text(Id::Duplicate.shortcut(&ctx)),
         )
         .clicked()
     {
