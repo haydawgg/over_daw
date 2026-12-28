@@ -17,6 +17,11 @@ impl CoProducerState {
     // New tools are denied in Propose only until their effects have been reviewed.
     pub(super) fn authorize_client(&self, req: &JsonRpcRequest) -> Result<(), String> {
         let trial = self.trial.is_some();
+        // The tools check the lock before they write to the song. Pending
+        // proposals are the musician's to keep or discard while it is on.
+        if self.read_only && req.method == "tools/call" && req.params["name"] == "discard_preview" {
+            return Err("Co-Producer is currently in Read-Only Lock mode. Only the musician can discard a proposal in OverDAW.".into());
+        }
         if !(self.propose_only || trial) || req.method != "tools/call" {
             return Ok(());
         }
@@ -224,5 +229,60 @@ mod tests {
         assert_eq!(adapter.app.edits.undo_len(), 1);
         adapter.undo().unwrap();
         assert_eq!(app.project, before);
+    }
+
+    #[test]
+    fn read_only_keeps_pending_proposals_out_of_reach_of_clients() {
+        let mut app = DawApp::new();
+        let ctx = egui::Context::default();
+        app.coproducer.enabled = true;
+        app.coproducer.read_only = false;
+        app.ensure_coproducer_at(&ctx, || None);
+        let batch = json!({"dry_run":true,"keep_previous":true,"actions":[{"tool":"create_track","args":{"name":"Chorus"}}]});
+        let first = rpc(&mut app, &ctx, "batch", batch.clone()).unwrap()["preview_id"].clone();
+        let second = rpc(&mut app, &ctx, "batch", batch.clone()).unwrap()["preview_id"].clone();
+        app.coproducer.read_only = true;
+        let before = app.project.clone();
+        let pending = |app: &DawApp| {
+            let active = app.coproducer.preview.as_ref().unwrap();
+            let all = app.coproducer.memory.directions(active);
+            (
+                active.id().to_owned(),
+                all.iter().map(|p| p.id().to_owned()).collect::<Vec<_>>(),
+            )
+        };
+        let kept = pending(&app);
+        assert_eq!(kept.1.len(), 2);
+        for (tool, args) in [
+            ("discard_preview", json!({"preview_id":first})),
+            ("discard_preview", json!({"preview_id":second})),
+            ("apply_preview", json!({"preview_id":first})),
+            ("batch", batch.clone()),
+            (
+                "batch",
+                json!({"dry_run":true,"actions":[{"tool":"create_track","args":{"name":"Bridge"}}]}),
+            ),
+            (
+                "batch",
+                json!({"dry_run":true,"preview_id":first,"actions":[{"tool":"create_track","args":{"name":"Bridge"}}]}),
+            ),
+            (
+                "audition_preview",
+                json!({"preview_id":first,"action":"prepare","bars":1}),
+            ),
+        ] {
+            let error = rpc(&mut app, &ctx, tool, args.clone()).unwrap_err();
+            assert_eq!(pending(&app), kept, "{tool} {args}");
+            assert!(error.contains("Read-Only"), "{tool} {args}: {error}");
+        }
+        assert_eq!(app.project, before);
+        assert_eq!(app.edits.undo_len(), 0);
+        // The musician still decides.
+        let mut desktop = DawAppMcpAdapter {
+            app: &mut app,
+            ui_time: 1.,
+        };
+        daw_mcp::tools::discard_preview(&mut desktop, first.as_str().unwrap()).unwrap();
+        assert_eq!(pending(&app).1, [second.as_str().unwrap()]);
     }
 }

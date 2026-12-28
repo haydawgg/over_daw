@@ -226,6 +226,15 @@ pub(in crate::coproducer) fn cancel_pending(p: &mut Option<Pending>) {
         p.cancel.store(true, Ordering::Relaxed);
     }
 }
+/// Drops a check that a disconnected client asked for. One started on the
+/// desktop goes on.
+pub(in crate::coproducer) fn cancel_client(p: &mut Option<Pending>) {
+    if p.as_ref()
+        .is_some_and(|p| matches!(p.request, Request::Rpc(_)))
+    {
+        cancel_pending(p);
+    }
+}
 impl DawApp {
     pub(in crate::coproducer) fn verify_apply_media(&self, id: &str) -> Result<(), String> {
         if let Some(media) = self.coproducer.reviewed_media.get(id) {
