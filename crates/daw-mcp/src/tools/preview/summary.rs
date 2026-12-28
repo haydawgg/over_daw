@@ -77,19 +77,28 @@ fn plugins(out: &mut Vec<String>, name: &str, a: &[ClapPluginConfig], b: &[ClapP
                 route(x.sidechain_track_id),
                 route(y.sidechain_track_id),
             );
-            if x.plugin_id == y.plugin_id
-                && x.state_blob != y.state_blob
-                && let (Some(before), Some(after)) = (
+            if x.plugin_id == y.plugin_id && x.state_blob != y.state_blob {
+                let old_sample = crate::plugins::builtin_sample_label(&x.plugin_id, &x.state_blob);
+                let new_sample = crate::plugins::builtin_sample_label(&y.plugin_id, &y.state_blob);
+                if old_sample != new_sample {
+                    out.push(format!(
+                        "{} · Sample {} → {}",
+                        y.plugin_name,
+                        old_sample.as_deref().unwrap_or("None"),
+                        new_sample.as_deref().unwrap_or("None"),
+                    ));
+                }
+                if let (Some(before), Some(after)) = (
                     inspect_builtin_params(&x.plugin_id, &x.state_blob),
                     inspect_builtin_params(&y.plugin_id, &y.state_blob),
-                )
-            {
-                for (l, r) in before.iter().zip(after) {
-                    if l.value != r.value {
-                        out.push(format!(
-                            "{} · {} {} → {}",
-                            y.plugin_name, r.name, l.display, r.display
-                        ));
+                ) {
+                    for (l, r) in before.iter().zip(after) {
+                        if l.value != r.value {
+                            out.push(format!(
+                                "{} · {} {} → {}",
+                                y.plugin_name, r.name, l.display, r.display
+                            ));
+                        }
                     }
                 }
             }
@@ -193,6 +202,45 @@ fn track_details(old: Option<&Track>, new: Option<&Track>) -> Vec<String> {
         );
         lane_changes(&mut out, "Pan", &a.pan_automation, &b.pan_automation);
         automation(&mut out, &a.param_automation, &b.param_automation);
+    } else if let Some(b) = new {
+        if !matches!(b.kind, daw_core::TrackKind::Instrument) {
+            out.push(format!("Kind {}", b.kind.label()));
+        }
+        out.push(format!("Volume {}", b.volume));
+        out.push(format!("Pan {}", b.pan));
+        if b.muted {
+            out.push("Muted".into());
+        }
+        if b.solo {
+            out.push("Solo".into());
+        }
+        if (b.stereo_width - 1.0).abs() > f32::EPSILON {
+            out.push(format!("Width {}", b.stereo_width));
+        }
+        if b.input_trim_db.abs() > f32::EPSILON {
+            out.push(format!("Trim (dB) {}", b.input_trim_db));
+        }
+        if b.output_bus.is_some() || b.hardware_output.is_some() {
+            out.push(format!("Output {}", crate::tools::output_destination(b)));
+        }
+        if !b.folder.is_empty() {
+            out.push(format!("Folder {}", b.folder));
+        }
+        if !b.sends.is_empty() {
+            out.push(format!("Sends {}", b.sends.len()));
+        }
+        if b.volume_automation.is_active() {
+            out.push(format!(
+                "Volume automation · {} points",
+                b.volume_automation.points.len()
+            ));
+        }
+        if b.pan_automation.is_active() {
+            out.push(format!(
+                "Pan automation · {} points",
+                b.pan_automation.points.len()
+            ));
+        }
     }
     plugins(
         &mut out,
@@ -289,6 +337,45 @@ fn midi_details(a: Option<&Clip>, b: Option<&Clip>) -> (Vec<String>, Option<u64>
                 counts[1],
                 counts[2]
             ));
+        }
+        if (x.looped || y.looped)
+            && (x.notes != y.notes
+                || x.looped != y.looped
+                || x.loop_length_ticks != y.loop_length_ticks
+                || x.length_ticks != y.length_ticks)
+        {
+            let cycle = y.loop_cycle_ticks().max(1);
+            let repeats = y.length_ticks / cycle;
+            let tail = y.length_ticks % cycle;
+            if y.looped && (repeats > 1 || (repeats >= 1 && tail > 0)) {
+                if tail > 0 {
+                    out.push(format!(
+                        "Shared loop source: applies to {repeats} full repeat(s) plus a {tail}-tick partial ending"
+                    ));
+                } else {
+                    out.push(format!(
+                        "Shared loop source: applies to all {repeats} repeats"
+                    ));
+                }
+            }
+            if tail > 0 && y.looped {
+                let tail_local_start = repeats.saturating_mul(cycle);
+                let before_occ: std::collections::BTreeSet<(u8, u64)> = x
+                    .note_occurrences_in(tail_local_start, y.length_ticks)
+                    .map(|(n, s, _)| (n.pitch, s))
+                    .collect();
+                let after_occ: std::collections::BTreeSet<(u8, u64)> = y
+                    .note_occurrences_in(tail_local_start, y.length_ticks)
+                    .map(|(n, s, _)| (n.pitch, s))
+                    .collect();
+                if before_occ != after_occ {
+                    let added = after_occ.difference(&before_occ).count();
+                    let removed = before_occ.difference(&after_occ).count();
+                    out.push(format!(
+                        "Partial last repeat occurrences changed ({added} added, {removed} removed)"
+                    ));
+                }
+            }
         }
         if x.pattern != y.pattern {
             out.push("Step pattern changed".into());
@@ -484,12 +571,25 @@ pub(crate) fn changes(before: &Project, after: &Project) -> Vec<PreviewChange> {
                     clip.end_tick()
                 ));
             }
+            let audio_listen_tick = match (x, y) {
+                (Some(l), Some(r))
+                    if l.start_tick == r.start_tick
+                        && l.length_ticks == r.length_ticks
+                        && l.gain == r.gain
+                        && l.fade_in_ticks == r.fade_in_ticks
+                        && l.fade_out_ticks != r.fade_out_ticks =>
+                {
+                    let tail = l.fade_out_ticks.max(r.fade_out_ticks);
+                    Some(r.end_tick().saturating_sub(tail))
+                }
+                _ => x.into_iter().chain(y).map(|c| c.start_tick).min(),
+            };
             rows.push(PreviewChange {
                 kind,
                 track_id,
                 clip_id: Some(cid),
                 name: format!("Audio · {}", clip.name),
-                listen_tick: x.into_iter().chain(y).map(|c| c.start_tick).min(),
+                listen_tick: audio_listen_tick,
                 details,
             });
         }
@@ -560,6 +660,96 @@ mod tests {
     }
 
     #[test]
+    fn new_track_summaries_include_volume_and_pan() {
+        let mut host = TestHost::default();
+        let a = call_tool(
+            &mut host,
+            "batch",
+            &json!({"dry_run":true,"actions":[
+                {"tool":"create_track","args":{"name":"FM Keys","volume":0.05,"pan":-0.95}}
+            ]}),
+        )
+        .unwrap();
+        let b = call_tool(
+            &mut host,
+            "batch",
+            &json!({"dry_run":true,"actions":[
+                {"tool":"create_track","args":{"name":"FM Keys","volume":1.4,"pan":0.95}}
+            ]}),
+        )
+        .unwrap();
+        let da = a["changes"][0]["details"].to_string();
+        let db = b["changes"][0]["details"].to_string();
+        assert_ne!(da, db);
+        assert!(da.contains("0.05") && da.contains("-0.95"), "{da}");
+        assert!(db.contains("1.4") && db.contains("0.95"), "{db}");
+    }
+
+    #[test]
+    fn noop_batch_with_keep_previous_false_preserves_existing_choices() {
+        let mut host = TestHost::default();
+        let tid = host.project.tracks[0].id;
+        let cid = host.project.tracks[0].clips[0].id;
+        let a = call_tool(
+            &mut host,
+            "batch",
+            &json!({"dry_run":true,"keep_previous":true,"actions":[
+                {"tool":"set_track_mix","args":{"track":tid,"volume":0.4}}
+            ]}),
+        )
+        .unwrap();
+        let b = call_tool(
+            &mut host,
+            "batch",
+            &json!({"dry_run":true,"keep_previous":true,"actions":[
+                {"tool":"set_track_mix","args":{"track":tid,"volume":0.5}}
+            ]}),
+        )
+        .unwrap();
+        let noop = call_tool(
+            &mut host,
+            "batch",
+            &json!({"dry_run":true,"keep_previous":false,"actions":[
+                {"tool":"edit_midi_notes","args":{"track":tid,"clip_id":cid,"pitch_filter":"C8","velocity":100}}
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(noop["change_count"], 0, "{noop:#}");
+        assert_eq!(noop["staged"], false);
+        assert!(noop["preview_id"].is_null());
+        let status = call_tool(&mut host, "get_preview_status", &json!({})).unwrap();
+        let pending_ids: Vec<&str> = status["previews"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["preview_id"].as_str())
+            .collect();
+        assert!(pending_ids.contains(&a["preview_id"].as_str().unwrap()));
+        assert!(pending_ids.contains(&b["preview_id"].as_str().unwrap()));
+    }
+
+    #[test]
+    fn transport_play_honors_position_and_stop_rejects_position() {
+        let mut host = TestHost::default();
+        let r = call_tool(
+            &mut host,
+            "transport",
+            &json!({"action":"play","position":"2.1.1"}),
+        )
+        .unwrap();
+        assert_eq!(r["playhead_tick"], 3_840);
+        assert_eq!(r["playing"], true);
+        assert!(
+            call_tool(
+                &mut host,
+                "transport",
+                &json!({"action":"stop","position":"2.1.1"}),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn preview_summarizes_net_mix_and_note_changes_and_exposes_all_targets() {
         let mut host = TestHost::default();
         let t = &host.project.tracks[0];
@@ -602,5 +792,36 @@ mod tests {
         assert_eq!(r["change_count"], 131);
         assert_eq!(r["changes"].as_array().unwrap().len(), 128);
         assert_eq!(host.preview.as_ref().unwrap().changes().len(), 131);
+    }
+
+    #[test]
+    fn loop_tail_disclosure_reports_shared_repeats_and_partial_ending() {
+        let mut before = Project::default();
+        let tid = before.add_track("Lead").unwrap();
+        let cid = before.add_clip(tid, "Loop", 0, 2_400).unwrap();
+        before.add_note(tid, cid, 60, 100, 0, 240).unwrap();
+        before.add_note(tid, cid, 64, 100, 600, 240).unwrap();
+        {
+            let c = before.clip_mut(tid, cid).unwrap();
+            c.looped = true;
+            c.loop_length_ticks = Some(960); // 2 full repeats + 480-tick partial ending
+        }
+        let mut after = before.clone();
+        let c = after.clip_mut(tid, cid).unwrap();
+        c.notes[0].pitch = 64;
+        c.notes[1].pitch = 60;
+        let ch = changes(&before, &after);
+        let text = ch
+            .iter()
+            .flat_map(|item| item.details.iter())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(text.contains("2 full repeat(s)"), "{text}");
+        assert!(text.contains("480-tick partial ending"), "{text}");
+        assert!(
+            text.contains("Partial last repeat occurrences changed"),
+            "{text}"
+        );
     }
 }

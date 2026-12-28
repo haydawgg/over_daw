@@ -311,3 +311,35 @@ fn sample_layer_must_not_orphan_the_existing_linked_pair() {
         );
     }
 }
+
+#[test]
+fn apply_preview_rejects_place_audio_sample_when_wav_changes_after_dry_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("Loop.wav");
+    write_test_stereo_wav(&wav, 48_000, &vec![0.1; 12_000], &vec![0.1; 12_000]);
+    let mut h = TestHost::default();
+    let track = h.project.tracks[0].id;
+    call(&mut h, "search_samples", json!({"folder": dir.path()})).unwrap();
+    let dry = call(
+        &mut h,
+        "batch",
+        json!({
+            "dry_run": true,
+            "actions": [{
+                "tool": "place_audio_sample",
+                "args": {"track_id": track, "start_tick": 0, "sample_path": wav}
+            }]
+        }),
+    )
+    .unwrap();
+    // Mutate the file on disk before Apply.
+    write_test_stereo_wav(&wav, 48_000, &vec![0.25; 24_000], &vec![0.25; 24_000]);
+    let err = call(
+        &mut h,
+        "apply_preview",
+        json!({"preview_id": dry["preview_id"]}),
+    )
+    .unwrap_err();
+    assert!(err.contains("Source audio changed"), "{err}");
+    assert!(h.project.track(track).unwrap().audio_clips.is_empty());
+}

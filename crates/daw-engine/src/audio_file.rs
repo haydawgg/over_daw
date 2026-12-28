@@ -1546,6 +1546,12 @@ impl AudioBufferCache {
                                     }
                                 }
                             };
+                            let in_off = clip
+                                .fade_in_offset_ticks
+                                .saturating_add(start_tick.saturating_sub(clip.start_tick));
+                            let out_off = clip
+                                .fade_out_offset_ticks
+                                .saturating_add(clip.end_tick().saturating_sub(end_tick));
                             clips.push(ScheduledAudioClip {
                                 joins_previous: false,
                                 joins_next: false,
@@ -1555,17 +1561,23 @@ impl AudioBufferCache {
                                 end_tick,
                                 offset_secs,
                                 gain: clip.gain,
-                                fade_in_offset_ticks: start_tick - clip.start_tick,
-                                fade_out_offset_ticks: clip.end_tick() - end_tick,
-                                fade_in_ticks: if start_tick - clip.start_tick < clip.fade_in_ticks
-                                {
-                                    clip.fade_in_ticks.min(clip.length_ticks)
+                                fade_in_offset_ticks: in_off,
+                                fade_out_offset_ticks: out_off,
+                                fade_in_ticks: if in_off < clip.fade_in_ticks {
+                                    if clip.fade_in_offset_ticks > 0 || clip.fade_in_sliced {
+                                        clip.fade_in_ticks
+                                    } else {
+                                        clip.fade_in_ticks.min(clip.length_ticks)
+                                    }
                                 } else {
                                     0
                                 },
-                                fade_out_ticks: if clip.end_tick() - end_tick < clip.fade_out_ticks
-                                {
-                                    clip.fade_out_ticks.min(clip.length_ticks)
+                                fade_out_ticks: if out_off < clip.fade_out_ticks {
+                                    if clip.fade_out_offset_ticks > 0 || clip.fade_out_sliced {
+                                        clip.fade_out_ticks
+                                    } else {
+                                        clip.fade_out_ticks.min(clip.length_ticks)
+                                    }
                                 } else {
                                     0
                                 },

@@ -311,7 +311,8 @@ fn recorded_takes_invalid_inputs_stale_state_and_already_active_are_non_destruct
     no_op["end_tick"] = json!(200);
     let same = select(&mut h, no_op);
     assert_eq!(same["results"][0]["result"]["changed"], false);
-    apply(&mut h, &same);
+    assert_eq!(same["staged"], false);
+    assert!(same["preview_id"].is_null());
     assert_eq!(h.edits.undo_len(), 0);
     assert_eq!(h.project, initial);
     let proposal = select(&mut h, args);

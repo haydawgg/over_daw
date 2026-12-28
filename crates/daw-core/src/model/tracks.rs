@@ -203,6 +203,17 @@ impl Project {
     /// silently lose an enabled journal's link to its decisions on re-save.
     #[must_use]
     pub fn required_format_version(&self) -> u32 {
+        let has_fade_offsets = self.tracks.iter().any(|t| {
+            t.audio_clips.iter().chain(t.frozen.iter()).any(|c| {
+                c.fade_in_offset_ticks > 0
+                    || c.fade_out_offset_ticks > 0
+                    || c.fade_in_sliced
+                    || c.fade_out_sliced
+            })
+        });
+        if has_fade_offsets {
+            return 8;
+        }
         if self.journal_id.is_some() {
             return 7;
         }

@@ -1220,8 +1220,32 @@ fn section_ops_allocate_unique_nonzero_ids_and_split_audio_durations() {
     let (left, right) = (&track_ref.audio_clips[0], &track_ref.audio_clips[1]);
     assert_eq!(left.length_ticks, 960);
     assert_eq!(right.length_ticks, 2_880);
-    assert!(left.fade_in_ticks <= left.length_ticks);
-    assert!(right.fade_out_ticks <= right.length_ticks);
+    // Split halves preserve the original 3000-tick fade curves via offsets/sliced flags
+    // instead of compressing them to the shorter piece lengths.
+    assert_eq!(
+        (
+            left.fade_in_ticks,
+            left.fade_in_offset_ticks,
+            left.fade_in_sliced
+        ),
+        (3_000, 0, true)
+    );
+    assert_eq!(
+        (
+            right.fade_in_ticks,
+            right.fade_in_offset_ticks,
+            right.fade_in_sliced
+        ),
+        (3_000, 960, true)
+    );
+    assert_eq!(
+        (
+            right.fade_out_ticks,
+            right.fade_out_offset_ticks,
+            right.fade_out_sliced
+        ),
+        (3_000, 0, true)
+    );
     let halves: f64 = [left.source_window_secs, right.source_window_secs]
         .iter()
         .filter_map(|d| *d)
@@ -3035,6 +3059,34 @@ fn materialize_loop_refuses_an_over_cap_expansion_without_mutating() {
     assert_eq!(clip.notes.len(), 300, "refusal must not consume the notes");
     assert!(clip.looped, "refusal must leave the clip looped");
     assert_eq!(clip.length_ticks, cycle * 1_000);
+
+    // Even if the destination is clear, snapshotting the source would
+    // require expanding this loop. The entire edit must be refused.
+    let before = project.clone();
+    assert!(!project.copy_time_to(0, cycle, cycle * 2_000));
+    assert_eq!(project, before);
+}
+
+#[test]
+fn copy_time_outside_frozen_render_makes_the_copied_audio_audible() {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    let id = project
+        .add_audio_clip(track, "Source", "source.wav", 0, 960)
+        .unwrap();
+    let mut frozen = project.audio_clip(track, id).unwrap().clone();
+    frozen.id = project.allocate_id();
+    project.track_mut(track).unwrap().frozen = Some(frozen);
+
+    assert!(project.copy_time_to(0, 960, 3_840));
+    let track = project.track(track).unwrap();
+    assert!(!track.is_frozen());
+    assert!(
+        track
+            .playback_audio_clips()
+            .iter()
+            .any(|c| c.start_tick == 3_840)
+    );
 }
 
 #[test]
@@ -6379,6 +6431,283 @@ fn duplicated_automation_keeps_a_curved_ramp_that_crosses_the_span_start() {
             "{tick}: {original} vs {copied}"
         );
     }
+}
+
+#[test]
+fn splitting_audio_inside_fades_projects_offsets_and_bumps_format_version() {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    let clip = project
+        .add_audio_clip(track, "Pad", "pad.wav", 0, 4_000)
+        .unwrap();
+    let ac = project.audio_clip_mut(track, clip).unwrap();
+    ac.fade_in_ticks = 1_600;
+    ac.fade_out_ticks = 1_600;
+    assert_eq!(
+        project.required_format_version(),
+        7.min(project.required_format_version())
+    );
+    let base_ver = project.required_format_version();
+
+    // Split halfway through fade-out: left keeps fade-in + projected fade-out,
+    // right keeps full fade-out anchor via fade_out_offset_ticks.
+    let ids = project.split_audio_clip(track, clip, 3_200).unwrap();
+    assert_eq!(ids.len(), 2);
+    let left = project.audio_clip(track, ids[0]).unwrap();
+    let right = project.audio_clip(track, ids[1]).unwrap();
+    assert_eq!((left.fade_in_ticks, left.fade_in_offset_ticks), (1_600, 0));
+    assert_eq!(
+        (left.fade_out_ticks, left.fade_out_offset_ticks),
+        (1_600, 800)
+    );
+    assert_eq!((right.fade_in_ticks, right.fade_in_offset_ticks), (0, 0));
+    assert_eq!(
+        (right.fade_out_ticks, right.fade_out_offset_ticks),
+        (1_600, 0)
+    );
+    assert_eq!(project.required_format_version(), 8);
+    assert!(base_ver < 8);
+
+    // Split halfway through fade-in on left piece too (double split).
+    let ids2 = project.split_audio_clip(track, ids[0], 800).unwrap();
+    let first = project.audio_clip(track, ids2[0]).unwrap();
+    let mid = project.audio_clip(track, ids2[1]).unwrap();
+    assert_eq!(
+        (first.fade_in_ticks, first.fade_in_offset_ticks),
+        (1_600, 0)
+    );
+    assert_eq!((mid.fade_in_ticks, mid.fade_in_offset_ticks), (1_600, 800));
+    assert_eq!(
+        (mid.fade_out_ticks, mid.fade_out_offset_ticks),
+        (1_600, 800)
+    );
+
+    // When fade_in + fade_out == length, clamp_fades must not truncate right.fade_out_ticks.
+    let clip2 = project
+        .add_audio_clip(track, "Full", "full.wav", 8_000, 1_000)
+        .unwrap();
+    let ac2 = project.audio_clip_mut(track, clip2).unwrap();
+    ac2.fade_in_ticks = 600;
+    ac2.fade_out_ticks = 400;
+    let ids3 = project.split_audio_clip(track, clip2, 8_300).unwrap();
+    let right2 = project.audio_clip(track, ids3[1]).unwrap();
+    assert_eq!(
+        (right2.fade_in_ticks, right2.fade_in_offset_ticks),
+        (600, 300)
+    );
+    assert_eq!(
+        (right2.fade_out_ticks, right2.fade_out_offset_ticks),
+        (400, 0)
+    );
+}
+
+#[test]
+fn splitting_midi_carries_inherited_sustain_and_pitch_bend_when_copied() {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    let clip = project.add_clip(track, "Lead", 0, 7_680).unwrap();
+    let c = project.clip_mut(track, clip).unwrap();
+    c.notes.clear();
+    c.notes.push(MidiNote {
+        id: 100,
+        pitch: 64,
+        start_tick: 3_840,
+        duration_ticks: 960,
+        velocity: 100,
+        channel: None,
+    });
+    c.control_events.push(MidiControlPoint {
+        id: 101,
+        tick: 1_920,
+        kind: MidiControlKind::ControlChange(64),
+        value: 127,
+        channel: None,
+    });
+    c.control_events.push(MidiControlPoint {
+        id: 102,
+        tick: 2_400,
+        kind: MidiControlKind::PitchBend,
+        value: 4_096,
+        channel: None,
+    });
+    c.control_events.push(MidiControlPoint {
+        id: 103,
+        tick: 4_800,
+        kind: MidiControlKind::ControlChange(64),
+        value: 0,
+        channel: None,
+    });
+    c.control_events.push(MidiControlPoint {
+        id: 104,
+        tick: 4_800,
+        kind: MidiControlKind::PitchBend,
+        value: 0,
+        channel: None,
+    });
+    let right_id = project.split_midi_clip(track, clip, 3_840).unwrap();
+    let copied_id = project
+        .place_timeline_clip(
+            track,
+            TimelineClip::Midi(right_id),
+            track,
+            15_360,
+            ClipPlacement::Copy,
+        )
+        .unwrap();
+    let copied = project.clip(track, copied_id).unwrap();
+    assert!(
+        copied
+            .control_events
+            .iter()
+            .any(|p| p.tick == 0 && p.kind == MidiControlKind::ControlChange(64) && p.value == 127)
+    );
+    assert!(
+        copied
+            .control_events
+            .iter()
+            .any(|p| p.tick == 0 && p.kind == MidiControlKind::PitchBend && p.value == 4_096)
+    );
+}
+
+#[test]
+fn copy_section_to_preserves_notes_crossing_the_source_boundary() {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    project.tracks[0].clips.clear();
+    let clip = project.add_clip(track, "Phrase", 0, 20_000).unwrap();
+    let note_id = project.allocate_id();
+    project.clip_mut(track, clip).unwrap().notes.push(MidiNote {
+        id: note_id,
+        pitch: 60,
+        start_tick: 14_400,
+        duration_ticks: 2_400,
+        velocity: 100,
+        channel: None,
+    });
+    let marker_a = project.add_marker(7_680);
+    project.add_marker(15_360);
+    project.copy_section_to(marker_a, 23_040).unwrap();
+    let orig = project
+        .track(track)
+        .unwrap()
+        .clips
+        .iter()
+        .flat_map(|c| {
+            c.notes
+                .iter()
+                .map(move |n| (c.start_tick + n.start_tick, n.duration_ticks))
+        })
+        .find(|&(start, _)| start == 14_400)
+        .unwrap();
+    assert_eq!(
+        orig.1, 2_400,
+        "source held note must not be split or shortened"
+    );
+    assert!(
+        !project
+            .track(track)
+            .unwrap()
+            .clips
+            .iter()
+            .flat_map(|c| c.notes.iter().map(move |n| c.start_tick + n.start_tick))
+            .any(|start| start == 15_360),
+        "source note must not retrigger at boundary"
+    );
+}
+
+#[test]
+fn humanize_zero_strength_and_nonzero_never_clamp_hidden_notes() {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    let clip = project.add_clip(track, "Hidden", 0, 7_680).unwrap();
+    let c = project.clip_mut(track, clip).unwrap();
+    c.notes = vec![
+        MidiNote {
+            id: 1,
+            pitch: 60,
+            start_tick: 960,
+            duration_ticks: 240,
+            velocity: 90,
+            channel: None,
+        },
+        MidiNote {
+            id: 2,
+            pitch: 64,
+            start_tick: 4_800,
+            duration_ticks: 240,
+            velocity: 90,
+            channel: None,
+        },
+        MidiNote {
+            id: 3,
+            pitch: 67,
+            start_tick: 7_200,
+            duration_ticks: 240,
+            velocity: 90,
+            channel: None,
+        },
+    ];
+    project.resize_clip(track, clip, 3_840);
+    assert_eq!(project.humanize_notes(track, clip, &[], 0, 0, 16), 0);
+    let after_zero = project.clip(track, clip).unwrap();
+    assert_eq!(after_zero.notes[1].start_tick, 4_800);
+    assert_eq!(after_zero.notes[2].start_tick, 7_200);
+    project.humanize_notes(track, clip, &[], 120, 10, 16);
+    let after_nz = project.clip(track, clip).unwrap();
+    assert_eq!(
+        (after_nz.notes[1].start_tick, after_nz.notes[1].velocity),
+        (4_800, 90)
+    );
+    assert_eq!(
+        (after_nz.notes[2].start_tick, after_nz.notes[2].velocity),
+        (7_200, 90)
+    );
+}
+
+#[test]
+fn humanize_and_quantize_respect_cropped_last_loop_repeat_boundary() {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    let clip = project.add_clip(track, "Loop", 0, 5_760).unwrap();
+    let c = project.clip_mut(track, clip).unwrap();
+    c.looped = true;
+    c.loop_length_ticks = Some(3_840);
+    // Partial last repeat tail = 1920 ticks.
+    c.notes = vec![
+        MidiNote {
+            id: 10,
+            pitch: 64,
+            start_tick: 1_880,
+            duration_ticks: 100,
+            velocity: 100,
+            channel: None,
+        },
+        MidiNote {
+            id: 11,
+            pitch: 73,
+            start_tick: 1_960,
+            duration_ticks: 100,
+            velocity: 100,
+            channel: None,
+        },
+    ];
+    for seed in 0..16 {
+        let mut p = project.clone();
+        p.humanize_notes(track, clip, &[], 200, 0, seed);
+        let c = p.clip(track, clip).unwrap();
+        assert!(
+            c.notes[0].start_tick < 1_920,
+            "audible note crossed tail on seed {seed}"
+        );
+        assert!(
+            c.notes[1].start_tick >= 1_920,
+            "post-tail note entered cropped repeat on seed {seed}"
+        );
+    }
+    assert!(
+        !project.quantize_note_to(track, clip, 11, 1_900),
+        "quantize must not pull post-tail note into cropped repeat"
+    );
 }
 
 #[test]

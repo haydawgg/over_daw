@@ -7886,3 +7886,156 @@ fn a_note_from_before_note_fx_follows_edits() {
         assert!(sounding(plugin, true) < 1e-4, "plug-in {plugin}: hangs");
     }
 }
+
+#[test]
+fn split_audio_through_fade_out_preserves_gain_envelope_for_all_curves() {
+    use daw_core::ScheduledAudioClip;
+    let tempo = TempoMap::constant(120.0); // 25 samples/tick @ 48 kHz
+    let sr = 48_000u32;
+    let buf = Arc::new(daw_core::DecodedAudio::from_channels(
+        sr,
+        vec![0.5_f32; sr as usize * 3],
+        vec![0.5_f32; sr as usize * 3],
+        Vec::new(),
+    ));
+    for curve in [
+        daw_core::FadeCurve::EqualPower,
+        daw_core::FadeCurve::Linear,
+        daw_core::FadeCurve::SmoothS,
+    ] {
+        let mut p = Project::default();
+        let track = p.add_track("DC").unwrap();
+        let cid = p.add_audio_clip(track, "DC", "dc.wav", 0, 4_000).unwrap();
+        let ac = p.audio_clip_mut(track, cid).unwrap();
+        ac.fade_out_ticks = 1_600;
+        ac.fade_out_curve = curve;
+        let orig = p.audio_clip(track, cid).unwrap().clone();
+        let render = |clips: &[daw_core::AudioClip]| -> Vec<f32> {
+            let sched = AudioClips::Legacy(Box::new(AudioClipSchedule {
+                clips: clips
+                    .iter()
+                    .map(|c| ScheduledAudioClip {
+                        track_id: track,
+                        clip_id: c.id,
+                        start_tick: c.start_tick,
+                        end_tick: c.end_tick(),
+                        offset_secs: c.offset_secs,
+                        gain: c.gain,
+                        fade_in_offset_ticks: c.fade_in_offset_ticks,
+                        fade_out_offset_ticks: c.fade_out_offset_ticks,
+                        fade_in_ticks: c.fade_in_ticks,
+                        fade_out_ticks: c.fade_out_ticks,
+                        fade_in_curve: c.fade_in_curve,
+                        fade_out_curve: c.fade_out_curve,
+                        playback_rate: 1.0,
+                        buffer: Arc::clone(&buf),
+                        joins_previous: false,
+                        joins_next: false,
+                    })
+                    .collect(),
+            }));
+            let frames = (4_000 * 25) as usize;
+            let (mut l, mut r) = (vec![0.0_f32; frames], vec![0.0_f32; frames]);
+            let ctx = AudioRenderContext {
+                loop_wrapped: false,
+                start_sample: 0,
+                playing: true,
+                loop_region: LoopRegion::default(),
+                tempo_map: &tempo,
+                sample_rate: sr,
+            };
+            render_track_audio_clips(&sched, track, &mut l, &mut r, frames, ctx);
+            l
+        };
+        let baseline = render(std::slice::from_ref(&orig));
+        p.split_audio_clip(track, cid, 3_200).unwrap();
+        let split = render(&p.track(track).unwrap().audio_clips);
+        let cut = 3_200 * 25;
+        let declick = 120; // > 2 ms @ 48 kHz
+        for (i, (&a, &b)) in baseline.iter().zip(&split).enumerate() {
+            if i + declick >= cut && i <= cut + declick {
+                continue;
+            }
+            assert!(
+                (a - b).abs() < 1e-4,
+                "{curve:?} frame {i}: orig={a}, split={b}"
+            );
+        }
+    }
+}
+
+#[test]
+fn split_sine_at_fractional_tempo_has_no_one_sample_phase_shift() {
+    use daw_core::ScheduledAudioClip;
+    let tempo = TempoMap::constant(123.456);
+    let sr = 44_100u32;
+    let total_frames = sr as usize * 4;
+    let freq = 440.0_f64;
+    let wave: Vec<f32> = (0..total_frames)
+        .map(|i| (2.0 * std::f64::consts::PI * freq * i as f64 / f64::from(sr)).sin() as f32 * 0.5)
+        .collect();
+    let buf = Arc::new(daw_core::DecodedAudio::from_channels(
+        sr,
+        wave.clone(),
+        wave,
+        Vec::new(),
+    ));
+    let mut p = Project::default();
+    p.transport.bpm = 123.456;
+    let track = p.add_track("Sine").unwrap();
+    let cid = p
+        .add_audio_clip(track, "Sine", "sine.wav", 0, 3_840)
+        .unwrap();
+    let orig = p.audio_clip(track, cid).unwrap().clone();
+    let frames = tempo.tick_to_sample(3_840, sr) as usize;
+    let render = |clips: &[daw_core::AudioClip]| -> Vec<f32> {
+        let sched = AudioClips::Legacy(Box::new(AudioClipSchedule {
+            clips: clips
+                .iter()
+                .map(|c| ScheduledAudioClip {
+                    track_id: track,
+                    clip_id: c.id,
+                    start_tick: c.start_tick,
+                    end_tick: c.end_tick(),
+                    offset_secs: c.offset_secs,
+                    gain: c.gain,
+                    fade_in_offset_ticks: c.fade_in_offset_ticks,
+                    fade_out_offset_ticks: c.fade_out_offset_ticks,
+                    fade_in_ticks: c.fade_in_ticks,
+                    fade_out_ticks: c.fade_out_ticks,
+                    fade_in_curve: c.fade_in_curve,
+                    fade_out_curve: c.fade_out_curve,
+                    playback_rate: 1.0,
+                    buffer: Arc::clone(&buf),
+                    joins_previous: false,
+                    joins_next: false,
+                })
+                .collect(),
+        }));
+        let (mut l, mut r) = (vec![0.0_f32; frames], vec![0.0_f32; frames]);
+        let ctx = AudioRenderContext {
+            loop_wrapped: false,
+            start_sample: 0,
+            playing: true,
+            loop_region: LoopRegion::default(),
+            tempo_map: &tempo,
+            sample_rate: sr,
+        };
+        render_track_audio_clips(&sched, track, &mut l, &mut r, frames, ctx);
+        l
+    };
+    let baseline = render(std::slice::from_ref(&orig));
+    p.split_audio_clip(track, cid, 1_237).unwrap();
+    let split = render(&p.track(track).unwrap().audio_clips);
+    let cut = tempo.tick_to_sample(1_237, sr) as usize;
+    let declick = 120;
+    for (i, (&a, &b)) in baseline.iter().zip(&split).enumerate() {
+        if i + declick >= cut && i <= cut + declick {
+            continue;
+        }
+        assert!(
+            (a - b).abs() < 1e-3,
+            "frame {i}: orig={a}, split={b} (phase shift detected)"
+        );
+    }
+}

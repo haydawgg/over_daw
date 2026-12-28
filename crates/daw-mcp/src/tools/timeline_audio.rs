@@ -130,6 +130,7 @@ pub(super) fn inspect(project: &Project, args: &Map<String, Value>) -> Result<Va
         "source_offset_secs":clip.offset_secs,"source_window_secs":clip.source_duration_secs(&tempo),
         "follow_tempo":clip.follow_tempo,"gain":clip.gain,"muted":clip.muted,
         "fade_in_ticks":clip.fade_in_ticks,"fade_out_ticks":clip.fade_out_ticks,
+        "fade_in_offset_ticks":clip.fade_in_offset_ticks,"fade_out_offset_ticks":clip.fade_out_offset_ticks,
         "fade_in_curve":clip.fade_in_curve,"fade_out_curve":clip.fade_out_curve,
         "looped":clip.looped,"loop_length_ticks":clip.looped.then(|| clip.loop_cycle_ticks()),
         "warp_marker_count":clip.warp_markers.len(),"pitch_semitones":clip.pitch_semitones,

@@ -565,6 +565,38 @@ fn energy_tracks_steady_runs_meter_and_scan_limits() {
 }
 
 #[test]
+fn dense_muted_midi_track_does_not_blank_energy_graph() {
+    let (mut app, _, track, _) = fixture();
+    let p = &mut app.project;
+    let muted = p.add_track("Dense Muted").unwrap();
+    let big = p.add_clip(muted, "Huge", 0, BAR * 4).unwrap();
+    {
+        let c = p.clip_mut(muted, big).unwrap();
+        c.notes.reserve(55_000);
+        for i in 0..55_000u64 {
+            c.notes.push(daw_core::MidiNote {
+                id: 100_000 + i,
+                pitch: 60,
+                start_tick: i % (BAR * 4),
+                duration_ticks: 60,
+                velocity: 80,
+                channel: None,
+            });
+        }
+    }
+    p.track_mut(muted).unwrap().muted = true;
+    let audible_clip = p.add_clip(track, "Play", 0, BAR * 2).unwrap();
+    p.add_note(track, audible_clip, 60, 100, 0, 240).unwrap();
+    let report = scan::scan(p);
+    assert!(!report.limited, "muted track must not trip scan limit");
+    assert!(
+        !report.energy.incomplete,
+        "muted track must not blank Energy graph"
+    );
+    assert!(report.energy.points.iter().any(|pt| pt.score > 0.0));
+}
+
+#[test]
 fn energy_accent_requires_approval_and_undo_restores_exact_song() {
     let (mut app, ctx, track, target) = fixture();
     let before = app.project.clone();

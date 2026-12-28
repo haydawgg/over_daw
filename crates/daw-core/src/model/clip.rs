@@ -687,6 +687,10 @@ fn is_zero_f32(value: &f32) -> bool {
     *value == 0.0
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 /// An audio sample clip placed on a track timeline, referencing an audio file on disk.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioClip {
@@ -717,12 +721,26 @@ pub struct AudioClip {
     pub offset_secs: f64,
     #[serde(default = "default_audio_clip_gain")]
     pub gain: f32,
-    /// Fade-in length from the clip start, in ticks.
+    /// Fade-in length from the original fade-in anchor, in ticks.
     #[serde(default)]
     pub fade_in_ticks: u64,
-    /// Fade-out length before the clip end, in ticks.
+    /// Fade-out length before the original fade-out anchor, in ticks.
     #[serde(default)]
     pub fade_out_ticks: u64,
+    /// Distance from `start_tick` back to the original fade-in anchor (0 for edge-anchored fades).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub fade_in_offset_ticks: u64,
+    /// Distance from `end_tick` forward to the original fade-out anchor (0 for edge-anchored fades).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub fade_out_offset_ticks: u64,
+    /// True when this clip's fade-in was sliced by a split/trim and must not be
+    /// compressed to the piece length by `clamp_fades`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fade_in_sliced: bool,
+    /// True when this clip's fade-out was sliced by a split/trim and must not be
+    /// compressed to the piece length by `clamp_fades`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fade_out_sliced: bool,
     /// Fade-in curve shape.
     #[serde(default)]
     pub fade_in_curve: FadeCurve,
@@ -1130,21 +1148,42 @@ impl AudioClip {
             let fade_out = (u128::from(self.fade_out_ticks) * u128::from(new_length)
                 + u128::from(old_length) / 2)
                 / u128::from(old_length);
+            let fade_in_off = (u128::from(self.fade_in_offset_ticks) * u128::from(new_length)
+                + u128::from(old_length) / 2)
+                / u128::from(old_length);
+            let fade_out_off = (u128::from(self.fade_out_offset_ticks) * u128::from(new_length)
+                + u128::from(old_length) / 2)
+                / u128::from(old_length);
             self.start_tick = start_tick;
             self.loop_length_ticks = Some(new_cycle);
             self.length_ticks = new_length;
             self.source_window_secs = Some(geometry.source_secs);
             self.fade_in_ticks = u64::try_from(fade_in).unwrap_or(u64::MAX);
             self.fade_out_ticks = u64::try_from(fade_out).unwrap_or(u64::MAX);
+            self.fade_in_offset_ticks = u64::try_from(fade_in_off).unwrap_or(u64::MAX);
+            self.fade_out_offset_ticks = u64::try_from(fade_out_off).unwrap_or(u64::MAX);
             self.clamp_fades();
             return;
         }
         let start = before.tick_to_seconds(self.start_tick);
         let end = before.tick_to_seconds(self.end_tick());
-        let fade_in =
-            before.tick_to_seconds(self.start_tick.saturating_add(self.fade_in_ticks)) - start;
-        let fade_out =
-            end - before.tick_to_seconds(self.end_tick().saturating_sub(self.fade_out_ticks));
+        let vis_in = self.fade_in_ticks.saturating_sub(self.fade_in_offset_ticks);
+        let vis_out = self
+            .fade_out_ticks
+            .saturating_sub(self.fade_out_offset_ticks);
+        let fade_in = before.tick_to_seconds(self.start_tick.saturating_add(vis_in)) - start;
+        let fade_in_off = if self.fade_in_offset_ticks > 0 {
+            start
+                - before.tick_to_seconds(self.start_tick.saturating_sub(self.fade_in_offset_ticks))
+        } else {
+            0.0
+        };
+        let fade_out = end - before.tick_to_seconds(self.end_tick().saturating_sub(vis_out));
+        let fade_out_off = if self.fade_out_offset_ticks > 0 {
+            before.tick_to_seconds(self.end_tick().saturating_add(self.fade_out_offset_ticks)) - end
+        } else {
+            0.0
+        };
         let duration = geometry.source_secs;
         let new_start = geometry.start_secs;
         let new_end = geometry.end_tick;
@@ -1168,20 +1207,86 @@ impl AudioClip {
             self.dedup_warp_markers();
         }
         self.source_window_secs = Some(duration);
-        self.fade_in_ticks = after
+        let new_vis_in = after
             .seconds_to_tick(new_start + fade_in)
             .saturating_sub(start_tick);
-        self.fade_out_ticks =
+        let new_in_off = if self.fade_in_offset_ticks > 0 {
+            start_tick.saturating_sub(after.seconds_to_tick((new_start - fade_in_off).max(0.0)))
+        } else {
+            0
+        };
+        let new_vis_out =
             new_end.saturating_sub(after.seconds_to_tick(new_start + duration - fade_out));
+        let new_out_off = if self.fade_out_offset_ticks > 0 {
+            after
+                .seconds_to_tick(new_start + duration + fade_out_off)
+                .saturating_sub(new_end)
+        } else {
+            0
+        };
+        self.fade_in_offset_ticks = new_in_off;
+        self.fade_in_ticks = new_vis_in.saturating_add(new_in_off);
+        self.fade_out_offset_ticks = new_out_off;
+        self.fade_out_ticks = new_vis_out.saturating_add(new_out_off);
         self.clamp_fades();
     }
 
-    /// Keeps both fades inside the clip without overlapping.
+    /// Projects this clip's fade windows and offsets from `[orig_start, orig_end)`
+    /// onto a slice `[from, to)` without altering the underlying gain curve.
+    pub fn project_fades_to(&mut self, orig_start: u64, orig_end: u64, from: u64, to: u64) {
+        let len = to.saturating_sub(from);
+        let new_in_off = self
+            .fade_in_offset_ticks
+            .saturating_add(from.saturating_sub(orig_start));
+        if new_in_off < self.fade_in_ticks {
+            self.fade_in_offset_ticks = new_in_off;
+            if new_in_off > 0 || self.fade_in_ticks > len {
+                self.fade_in_sliced = true;
+            }
+        } else {
+            self.fade_in_ticks = 0;
+            self.fade_in_offset_ticks = 0;
+            self.fade_in_sliced = false;
+        }
+        let new_out_off = self
+            .fade_out_offset_ticks
+            .saturating_add(orig_end.saturating_sub(to));
+        if new_out_off < self.fade_out_ticks {
+            self.fade_out_offset_ticks = new_out_off;
+            if new_out_off > 0 || self.fade_out_ticks > len {
+                self.fade_out_sliced = true;
+            }
+        } else {
+            self.fade_out_ticks = 0;
+            self.fade_out_offset_ticks = 0;
+            self.fade_out_sliced = false;
+        }
+    }
+
+    /// Keeps both fades inside the clip without overlapping. Fades sliced by
+    /// a split or trim preserve their full anchor span unless their visible
+    /// portion has collapsed to zero.
     pub fn clamp_fades(&mut self) {
-        self.fade_in_ticks = self.fade_in_ticks.min(self.length_ticks);
-        self.fade_out_ticks = self
-            .fade_out_ticks
-            .min(self.length_ticks.saturating_sub(self.fade_in_ticks));
+        if self.fade_in_offset_ticks >= self.fade_in_ticks {
+            self.fade_in_ticks = 0;
+            self.fade_in_offset_ticks = 0;
+            self.fade_in_sliced = false;
+        } else if self.fade_in_offset_ticks == 0 && !self.fade_in_sliced {
+            self.fade_in_ticks = self.fade_in_ticks.min(self.length_ticks);
+        }
+        let vis_in = self
+            .fade_in_ticks
+            .saturating_sub(self.fade_in_offset_ticks)
+            .min(self.length_ticks);
+        if self.fade_out_offset_ticks >= self.fade_out_ticks {
+            self.fade_out_ticks = 0;
+            self.fade_out_offset_ticks = 0;
+            self.fade_out_sliced = false;
+        } else if self.fade_out_offset_ticks == 0 && !self.fade_out_sliced {
+            self.fade_out_ticks = self
+                .fade_out_ticks
+                .min(self.length_ticks.saturating_sub(vis_in));
+        }
     }
 }
 

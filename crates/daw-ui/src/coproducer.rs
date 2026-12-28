@@ -229,6 +229,13 @@ impl DawApp {
         self.coproducer.journal = Default::default();
     }
 
+    pub(crate) fn sync_coproducer_followed_arming(&mut self) {
+        if let Some(preview) = &mut self.coproducer.preview {
+            preview.sync_followed_arming(&self.project);
+        }
+        self.coproducer.memory.sync_followed_arming(&self.project);
+    }
+
     /// Disconnects AI clients. Everything that waits for the musician stays:
     /// the proposals, what was rendered to compare them, the phrase ideas and
     /// the running comparison all work without a client.

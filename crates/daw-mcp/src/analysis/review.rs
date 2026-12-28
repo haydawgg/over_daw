@@ -117,34 +117,22 @@ pub(super) fn listen_cues(p: &Project, bounds: (u64, u64), stems: &[Stem]) -> Ve
                     continue;
                 }
                 let from = w * SLOTS * left.block_len;
-                let to = (from + a.len() * left.block_len).min(left.frames.min(right.frames));
-                let base = tempo.tick_to_sample(start, left.rate);
-                let ticks = [
-                    tempo
-                        .sample_to_tick(base + from as u64, left.rate)
-                        .clamp(start, end),
-                    tempo
-                        .sample_to_tick(base + to as u64, left.rate)
-                        .clamp(start, end),
-                ];
-                if ticks[0] >= ticks[1] {
-                    continue;
-                }
-                let ts = [
-                    tempo.tick_to_seconds(start) + from as f64 / f64::from(left.rate),
-                    (tempo.tick_to_seconds(start) + to as f64 / f64::from(left.rate))
-                        .min(tempo.tick_to_seconds(end)),
-                ];
                 let mut x = Power::default();
                 let mut y = Power::default();
                 let (mut both, mut shared) = (0, 0);
                 let mut shared_energy = 0.;
-                for (v, z) in a.iter().zip(b) {
+                let mut both_span: Option<(usize, usize)> = None;
+                let mut shared_span: Option<(usize, usize)> = None;
+                for (slot, (v, z)) in a.iter().zip(b).enumerate() {
                     // -55 dBFS activity floor. Never compare the coloration of digital silence.
                     if v.full < 3.1623e-6 || z.full < 3.1623e-6 {
                         continue;
                     }
                     both += 1;
+                    both_span = Some(match both_span {
+                        Some((first, _)) => (first, slot),
+                        None => (slot, slot),
+                    });
                     x.full += v.full;
                     x.phone += v.phone;
                     y.full += z.full;
@@ -155,11 +143,35 @@ pub(super) fn listen_cues(p: &Project, bounds: (u64, u64), stems: &[Stem]) -> Ve
                     {
                         shared += 1;
                         shared_energy += v.low.min(z.low);
+                        shared_span = Some(match shared_span {
+                            Some((first, _)) => (first, slot),
+                            None => (slot, slot),
+                        });
                     }
                 }
                 if both < 4 {
                     continue;
                 }
+                let span_bounds = |(first_slot, last_slot): (usize, usize)| {
+                    let s_from = from + first_slot * left.block_len;
+                    let s_to = (from + (last_slot + 1) * left.block_len)
+                        .min(left.frames.min(right.frames));
+                    let base = tempo.tick_to_sample(start, left.rate);
+                    let ticks = [
+                        tempo
+                            .sample_to_tick(base + s_from as u64, left.rate)
+                            .clamp(start, end),
+                        tempo
+                            .sample_to_tick(base + s_to as u64, left.rate)
+                            .clamp(start, end),
+                    ];
+                    let ts = [
+                        tempo.tick_to_seconds(start) + s_from as f64 / f64::from(left.rate),
+                        (tempo.tick_to_seconds(start) + s_to as f64 / f64::from(left.rate))
+                            .min(tempo.tick_to_seconds(end)),
+                    ];
+                    (ticks, ts)
+                };
                 let ratio = db_ratio(x.full, y.full);
                 let filtered = db_ratio(x.phone, y.phone);
                 let (ids, full, phone) = if filtered < ratio {
@@ -173,21 +185,31 @@ pub(super) fn listen_cues(p: &Project, bounds: (u64, u64), stems: &[Stem]) -> Ve
                     && phone < -3.
                     && full - phone >= 6.
                     && trans.as_ref().is_none_or(|v| relevance > v.0)
+                    && let Some(bs) = both_span
                 {
-                    trans = Some((
-                        relevance,
-                        json!({"code":"mono_translation","source":"rendered_stems","range_ticks":ticks,"song_seconds":ts,"track_ids":ids,
-                    "evidence":{"first_minus_second_full_db":rounded(full),"first_minus_second_mono_180hz_7khz_db":rounded(phone),"coactive_blocks":both,"block_ms":125},
-                    "listen_for":"Compare on full-range and a small speaker: does the first part lose its identity? Try articulation or upper harmonics before turning up the sub. This filter is a monitor approximation, not a device test."}),
-                    ));
+                    let (ticks, ts) = span_bounds(bs);
+                    if ticks[0] < ticks[1] {
+                        trans = Some((
+                            relevance,
+                            json!({"code":"mono_translation","source":"rendered_stems","range_ticks":ticks,"song_seconds":ts,"track_ids":ids,
+                        "evidence":{"first_minus_second_full_db":rounded(full),"first_minus_second_mono_180hz_7khz_db":rounded(phone),"coactive_blocks":both,"block_ms":125},
+                        "listen_for":"Compare on full-range and a small speaker: does the first part lose its identity? Try articulation or upper harmonics before turning up the sub. This filter is a monitor approximation, not a device test."}),
+                        ));
+                    }
                 }
-                if shared >= 4 && mask.as_ref().is_none_or(|v| shared_energy > v.0) {
-                    mask = Some((
-                        shared_energy,
-                        json!({"code":"possible_low_masking","source":"rendered_stems","range_ticks":ticks,"song_seconds":ts,"track_ids":[left.id,right.id],
-                    "evidence":{"shared_low_blocks":shared,"coactive_blocks":both,"block_ms":125,"band":"below 180 Hz","max_level_difference_db":9},
-                    "listen_for":"Both stems carry low energy at the same times. Can you follow both attacks together? Compare a short spacing or envelope edit against the original. Overlap alone does not prove masking."}),
-                    ));
+                if shared >= 4
+                    && mask.as_ref().is_none_or(|v| shared_energy > v.0)
+                    && let Some(ss) = shared_span
+                {
+                    let (ticks, ts) = span_bounds(ss);
+                    if ticks[0] < ticks[1] {
+                        mask = Some((
+                            shared_energy,
+                            json!({"code":"possible_low_masking","source":"rendered_stems","range_ticks":ticks,"song_seconds":ts,"track_ids":[left.id,right.id],
+                        "evidence":{"shared_low_blocks":shared,"coactive_blocks":both,"block_ms":125,"band":"below 180 Hz","max_level_difference_db":9},
+                        "listen_for":"Both stems carry low energy at the same times. Can you follow both attacks together? Compare a short spacing or envelope edit against the original. Overlap alone does not prove masking."}),
+                        ));
+                    }
                 }
             }
         }
@@ -215,23 +237,34 @@ pub(super) fn report(
         ) else {
             continue;
         };
-        // Put the accent in context (don't start a player the instant the accent ends).
-        // A repeated phrase is tested at its ending; comparing a 12-bar identical opening hides the relevant choice.
-        let anchor = if cue["code"] == "return_phrase" {
-            b.saturating_sub(1)
-        } else {
-            a
-        };
-        let begin = meter
-            .bar_tick(meter.bar_index(anchor).saturating_sub(1))
-            .max(bounds.0);
         cue["confidence"] = if cue["source"] == "project_events" {
             json!({"observation":"counted score events; instrument roles may be inferred","musical_verdict":"unrated"})
         } else {
             json!({"observation":"measured from the listed rendered stems","musical_verdict":"unrated"})
         };
+        // Keep a pre-computed arrangement cue audition (e.g. section_return).
+        if cue.get("audition").is_some_and(|v| !v.is_null()) {
+            continue;
+        }
+        // A repeated phrase is tested at its ending; other cues must cover [a, b].
+        let (begin, bars) = if cue["code"] == "return_phrase" {
+            let anchor = b.saturating_sub(1);
+            let begin = meter
+                .bar_tick(meter.bar_index(anchor).saturating_sub(1))
+                .max(bounds.0);
+            (begin, 2u64)
+        } else {
+            let first_bar = meter.bar_index(a);
+            let last_bar = meter.bar_index(b.saturating_sub(1).max(a));
+            let begin = meter.bar_tick(first_bar).max(bounds.0);
+            let mut bars = (last_bar.saturating_sub(first_bar) + 1).clamp(1, 8);
+            if meter.shift_bars(begin, bars as i64) < b && bars < 8 {
+                bars += 1;
+            }
+            (begin, bars)
+        };
         cue["audition"] =
-            json!({"action":"prepare","start":format!("{begin}t"),"bars":2,"matched":true});
+            json!({"action":"prepare","start":format!("{begin}t"),"bars":bars,"matched":true});
     }
     let duration =
         p.tempo_map().tick_to_seconds(bounds.1) - p.tempo_map().tick_to_seconds(bounds.0);
@@ -329,6 +362,61 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|c| c["source"] == "rendered_stems")
+        );
+    }
+
+    #[test]
+    fn review_audition_covers_flagged_switchglass_interval() {
+        let mut p = Project::default();
+        p.transport.bpm = 113.0;
+        let t1 = p.add_track("Drums").unwrap();
+        let t2 = p.add_track("Bass").unwrap();
+        let end = p.tempo_map().seconds_to_tick(13.0);
+        let rate = 48_000u32;
+        let frames = (13.0 * f64::from(rate)) as usize;
+        let make = |id: u64, freq: f64, enter_secs: f64| {
+            let enter = (enter_secs * f64::from(rate)) as usize;
+            let sig: Vec<f32> = (0..frames)
+                .map(|i| {
+                    if i < enter {
+                        0.0
+                    } else {
+                        (2.0 * std::f64::consts::PI * freq * i as f64 / f64::from(rate)).sin()
+                            as f32
+                            * 0.3
+                    }
+                })
+                .collect();
+            let audio = DecodedAudio::from_channels(rate, sig.clone(), sig, vec![]);
+            Stem::measure(id, &audio, frames)
+        };
+        let stems = vec![make(t1, 60.0, 0.0), make(t2, 80.0, 8.761)];
+        let rep = report(&p, (0, end), &stems, 2, false);
+        let cue = rep["cues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["code"] == "possible_low_masking")
+            .expect("expected low masking cue");
+        let a = cue["range_ticks"][0].as_u64().unwrap();
+        let b = cue["range_ticks"][1].as_u64().unwrap();
+        let aud_start = cue["audition"]["start"]
+            .as_str()
+            .unwrap()
+            .trim_end_matches('t')
+            .parse::<u64>()
+            .unwrap();
+        let aud_bars = cue["audition"]["bars"].as_i64().unwrap();
+        let aud_end = p.signature_map().shift_bars(aud_start, aud_bars);
+        assert!(
+            aud_start <= a,
+            "audition starts after cue: {aud_start} > {a}"
+        );
+        assert!(aud_end >= b, "audition ends before cue: {aud_end} < {b}");
+        let edit_tick = p.tempo_map().seconds_to_tick(9.431);
+        assert!(
+            (aud_start..aud_end).contains(&edit_tick),
+            "edit at 9.431s ({edit_tick}) outside [{aud_start}, {aud_end})"
         );
     }
 }

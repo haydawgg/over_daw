@@ -402,7 +402,7 @@ impl Project {
                     continue;
                 }
                 if clip.start_tick < start_tick {
-                    let mut pieces = Self::audio_slice_pieces(
+                    let pieces = Self::audio_slice_pieces(
                         &mut allocate,
                         &clip,
                         clip.start_tick,
@@ -410,9 +410,6 @@ impl Project {
                         &tempo,
                         clip.id,
                     );
-                    if let Some(last) = pieces.last_mut() {
-                        last.fade_out_ticks = 0;
-                    }
                     audio.extend(pieces);
                 }
                 if clip_end > end_tick {
@@ -432,9 +429,6 @@ impl Project {
                     for piece in &mut pieces {
                         let new_start = piece.start_tick - removed;
                         piece.retime(&tempo, &after_tempo, new_start);
-                    }
-                    if let Some(first) = pieces.first_mut() {
-                        first.fade_in_ticks = 0;
                     }
                     audio.extend(pieces);
                 }
@@ -544,29 +538,41 @@ impl Project {
     /// `end_tick` and copies the section (clips sliced to the range, markers,
     /// tempo points, automation) into the inserted space.
     pub fn duplicate_time(&mut self, start_tick: u64, end_tick: u64) -> bool {
+        self.copy_time_to(start_tick, end_tick, end_tick)
+    }
+
+    /// Snapshots `[start_tick, end_tick)`, inserts space at `dest_tick`, and
+    /// pastes the snapshot directly at `dest_tick` so notes/clips straddling
+    /// the source section boundary are never split when `dest_tick != end_tick`.
+    pub fn copy_time_to(&mut self, start_tick: u64, end_tick: u64, dest_tick: u64) -> bool {
         if end_tick <= start_tick {
             return true;
         }
-        if self.loop_edit_refused(start_tick, end_tick) {
+        if self.loop_edit_refused(start_tick, end_tick)
+            || self.loop_edit_refused(dest_tick, dest_tick)
+        {
             return false;
         }
-        // The copy takes only breakpoints inside the section: pin its first
-        // and last ticks so it plays exactly what the section plays, and the
-        // tick after it so the music that follows keeps its automation.
-        self.anchor_automation_for_edit(
-            start_tick,
-            end_tick,
-            &[start_tick, end_tick - 1, end_tick],
-        );
+        // Pin the section boundaries so the copy plays exactly what the
+        // source plays; when inserting directly at `end_tick`, also pin
+        // `end_tick` so following automation keeps its value.
+        let mut anchors = vec![start_tick, end_tick - 1];
+        if dest_tick == end_tick {
+            anchors.push(end_tick);
+        }
+        self.anchor_automation_for_edit(start_tick, end_tick, &anchors);
         let len = end_tick - start_tick;
         let tempo = self.tempo_map();
+        let meter = self.signature_map();
+        let dest_bpm = tempo.bpm_at_tick(dest_tick);
+        let dest_meter = meter.at(dest_tick);
+        let shift = |tick: u64| tick.saturating_sub(start_tick).saturating_add(dest_tick);
 
         // Snapshot the section (IDs are placeholders, reassigned on insert).
         let mut midi_copies: Vec<(usize, Clip)> = Vec::new();
         let mut audio_copies: Vec<(usize, AudioClip)> = Vec::new();
-        // Tracks whose frozen render overlaps the section: the baked file
-        // gains no duplicated audio in the inserted space, so the freeze
-        // is dropped (source clips duplicate in lockstep below).
+        // The baked file cannot play copies made from the source range.
+        // insert_time separately drops freezes straddling the destination.
         let mut frozen_invalidated: Vec<usize> = Vec::new();
         let mut auto_copies: Vec<(usize, u8, Option<usize>, AutomationPoint)> = Vec::new();
         let mut send_auto_copies: Vec<(usize, u64, AutomationPoint)> = Vec::new();
@@ -593,17 +599,27 @@ impl Project {
                     continue;
                 }
                 copy.id = 0;
-                copy.start_tick = from.saturating_add(len);
+                copy.start_tick = shift(from);
                 copy.length_ticks = to - from;
                 copy.notes = Self::notes_in_range(
                     &copy.notes.clone(),
                     from - clip.start_tick,
                     to - clip.start_tick,
                 );
+                let full_controls = copy.control_events.clone();
                 copy.control_events = Self::controls_in_range(
-                    &copy.control_events.clone(),
+                    &full_controls,
                     from - clip.start_tick,
                     to - clip.start_tick,
+                );
+                comp_expression::carry_at_split(
+                    Some(track),
+                    clip,
+                    &full_controls,
+                    from - clip.start_tick,
+                    &copy.notes,
+                    &mut copy.control_events,
+                    &mut || 0,
                 );
                 copy.trimmed_notes.clear();
                 copy.trimmed_control_events.clear();
@@ -611,18 +627,31 @@ impl Project {
                 copy.takes = copy
                     .takes
                     .iter()
-                    .map(|take| MidiTake {
-                        name: take.name.clone(),
-                        notes: Self::notes_in_range(
+                    .map(|take| {
+                        let notes = Self::notes_in_range(
                             &take.notes,
                             from - clip.start_tick,
                             to - clip.start_tick,
-                        ),
-                        control_events: Self::controls_in_range(
+                        );
+                        let mut control_events = Self::controls_in_range(
                             &take.control_events,
                             from - clip.start_tick,
                             to - clip.start_tick,
-                        ),
+                        );
+                        comp_expression::carry_at_split(
+                            Some(track),
+                            clip,
+                            &take.control_events,
+                            from - clip.start_tick,
+                            &notes,
+                            &mut control_events,
+                            &mut || 0,
+                        );
+                        MidiTake {
+                            name: take.name.clone(),
+                            notes,
+                            control_events,
+                        }
                     })
                     .collect();
                 copy.active_take = if copy.takes.is_empty() {
@@ -643,16 +672,9 @@ impl Project {
                     continue;
                 }
                 let pieces = Self::audio_slice_pieces(&mut || 0, clip, from, to, &tempo, 0);
-                let piece_count = pieces.len();
-                for (piece_index, mut piece) in pieces.into_iter().enumerate() {
+                for mut piece in pieces {
                     piece.id = 0;
-                    piece.start_tick = piece.start_tick.saturating_add(len);
-                    if piece_index == 0 && from != clip.start_tick {
-                        piece.fade_in_ticks = 0;
-                    }
-                    if piece_index + 1 == piece_count && to != clip_end {
-                        piece.fade_out_ticks = 0;
-                    }
+                    piece.start_tick = shift(piece.start_tick);
                     audio_copies.push((index, piece));
                 }
             }
@@ -670,7 +692,7 @@ impl Project {
                         slot,
                         None,
                         AutomationPoint {
-                            tick: point.tick.saturating_add(len),
+                            tick: shift(point.tick),
                             ..*point
                         },
                     ));
@@ -688,7 +710,7 @@ impl Project {
                         2,
                         Some(param_index),
                         AutomationPoint {
-                            tick: point.tick.saturating_add(len),
+                            tick: shift(point.tick),
                             ..*point
                         },
                     ));
@@ -705,7 +727,7 @@ impl Project {
                         index,
                         send.return_id,
                         AutomationPoint {
-                            tick: point.tick.saturating_add(len),
+                            tick: shift(point.tick),
                             ..*point
                         },
                     ));
@@ -718,7 +740,7 @@ impl Project {
                 .iter()
                 .filter(|p| (start_tick..end_tick).contains(&p.tick))
                 .map(|point| AutomationPoint {
-                    tick: point.tick.saturating_add(len),
+                    tick: shift(point.tick),
                     ..*point
                 }),
         );
@@ -732,7 +754,7 @@ impl Project {
                 master_param_copies.push((
                     param_index,
                     AutomationPoint {
-                        tick: point.tick.saturating_add(len),
+                        tick: shift(point.tick),
                         ..*point
                     },
                 ));
@@ -743,17 +765,16 @@ impl Project {
             .iter()
             .filter(|m| (start_tick..end_tick).contains(&m.tick))
             .map(|m| Marker {
-                tick: m.tick.saturating_add(len),
+                tick: shift(m.tick),
                 ..m.clone()
             })
             .collect();
-        let meter = self.signature_map();
         let signature_copies: Vec<_> = self
             .signature_points
             .iter()
             .filter(|p| (start_tick..end_tick).contains(&p.tick))
             .map(|p| crate::SignaturePoint {
-                tick: p.tick.saturating_add(len),
+                tick: shift(p.tick),
                 ..*p
             })
             .collect();
@@ -762,12 +783,12 @@ impl Project {
             .iter()
             .filter(|p| (start_tick..end_tick).contains(&p.tick))
             .map(|p| TempoPoint {
-                tick: p.tick.saturating_add(len),
+                tick: shift(p.tick),
                 ..*p
             })
             .collect();
 
-        if !self.insert_time(end_tick, len) {
+        if !self.insert_time(dest_tick, len) {
             return false;
         }
         for index in frozen_invalidated {
@@ -853,24 +874,36 @@ impl Project {
             self.markers.push(marker);
         }
         self.markers.sort_by_key(|m| m.tick);
-        // The copy must start at the tempo the section started at. Without
-        // a point at the copy's start the copy would inherit the tempo the
-        // section *ended* on, so its fixed-tempo audio (seconds-based
-        // length) and its MIDI would drift against the original — the
-        // same timing `delete_time` preserves by retiming. A point the
-        // section has at its own start is copied to the same tick below
-        // and wins (later points replace earlier ones at one tick).
+        // The copy must start at the tempo/meter the section started at, and
+        // the music after the inserted copy must resume at `dest_tick`'s
+        // original tempo/meter.
         let start_bpm = tempo.bpm_at_tick(start_tick);
-        if (start_bpm - tempo.bpm_at_tick(end_tick - 1)).abs() > f64::EPSILON {
+        let end_bpm = tempo.bpm_at_tick(end_tick - 1);
+        if (start_bpm - dest_bpm).abs() > f64::EPSILON || (start_bpm - end_bpm).abs() > f64::EPSILON
+        {
             self.tempo_points.push(TempoPoint {
-                tick: end_tick,
+                tick: dest_tick,
                 bpm: start_bpm,
             });
         }
-        if meter.at(start_tick) != meter.at(end_tick - 1) {
+        if (dest_bpm - end_bpm).abs() > f64::EPSILON {
+            self.tempo_points.push(TempoPoint {
+                tick: dest_tick.saturating_add(len),
+                bpm: dest_bpm,
+            });
+        }
+        let start_meter = meter.at(start_tick);
+        let end_meter = meter.at(end_tick - 1);
+        if start_meter != dest_meter || start_meter != end_meter {
             self.signature_points.push(crate::SignaturePoint {
-                tick: end_tick,
-                signature: meter.at(start_tick),
+                tick: dest_tick,
+                signature: start_meter,
+            });
+        }
+        if dest_meter != end_meter {
+            self.signature_points.push(crate::SignaturePoint {
+                tick: dest_tick.saturating_add(len),
+                signature: dest_meter,
             });
         }
         self.signature_points.extend(signature_copies);

@@ -744,7 +744,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["play", "stop", "pause", "toggle", "seek", "toggle_play"] },
-                    "position": { "description": "Seek position (e.g. \"1.1.1\" or \"3 bars\")." },
+                    "position": { "description": "Target position for `seek` or `play` (e.g. \"1.1.1\" or \"3 bars\"); cannot be combined with stop/pause/toggle." },
                     "loop_enabled": { "type": "boolean" },
                     "metronome_enabled": { "type": "boolean" },
                     "metronome_gain": { "type": "number", "minimum": 0.0, "maximum": 1.0 }

@@ -1040,11 +1040,17 @@ fn summarize_track(track: &Track, meter: &daw_core::SignatureMap) -> Value {
             "level": s.level,
             "pre_fader": s.pre_fader,
         })).collect::<Vec<_>>(),
-        "instrument": track.clap_instrument.as_ref().map(|cfg| json!({
-            "plugin_id": cfg.plugin_id,
-            "name": cfg.plugin_name,
-            "bypassed": cfg.bypassed,
-        })),
+        "instrument": track.clap_instrument.as_ref().map(|cfg| {
+            let mut obj = json!({
+                "plugin_id": cfg.plugin_id,
+                "name": cfg.plugin_name,
+                "bypassed": cfg.bypassed,
+            });
+            if let Some(sample) = crate::plugins::inspect_builtin_sample(&cfg.plugin_id, &cfg.state_blob) {
+                obj["sample"] = sample;
+            }
+            obj
+        }),
         "builtin_synth": {
             "waveform": track.patch.waveform.label(),
             "gain": track.patch.gain,
@@ -1320,6 +1326,18 @@ fn list_plugin_params(
         "returned": params.len(),
         "params": params,
     });
+    if let Some(track) = host.project().track(track_id) {
+        let cfg = match role {
+            ClapPluginRole::Instrument => track.clap_instrument.as_ref(),
+            ClapPluginRole::Effect(idx) => track.clap_effects.get(usize::from(idx)),
+        };
+        if let Some(cfg) = cfg
+            && let Some(sample) =
+                crate::plugins::inspect_builtin_sample(&cfg.plugin_id, &cfg.state_blob)
+        {
+            out["sample"] = sample;
+        }
+    }
     if offset.saturating_add(limit) < total {
         out["next_offset"] = json!(offset.saturating_add(limit));
     }
@@ -1475,11 +1493,27 @@ fn handle_transport(
     args: &Map<String, Value>,
 ) -> Result<Value, String> {
     if let Some(action) = args.get("action").and_then(Value::as_str) {
-        let cmd = match action.trim().to_ascii_lowercase().as_str() {
-            "play" => TransportCommand::Play,
-            "stop" => TransportCommand::Stop,
-            "pause" => TransportCommand::Pause,
-            "toggle" | "toggle_play" => TransportCommand::TogglePlay,
+        let normalized = action.trim().to_ascii_lowercase();
+        let cmd = match normalized.as_str() {
+            "play" => {
+                if let Some(pos) = args.get("position") {
+                    let tick = parse_position(pos, &host.project().signature_map())?;
+                    host.run_transport(TransportCommand::SeekTick(tick))?;
+                }
+                TransportCommand::Play
+            }
+            "stop" | "pause" | "toggle" | "toggle_play" => {
+                if args.get("position").is_some() {
+                    return Err(format!(
+                        "transport action {normalized:?} cannot be combined with `position`; use \"play\" or \"seek\""
+                    ));
+                }
+                match normalized.as_str() {
+                    "stop" => TransportCommand::Stop,
+                    "pause" => TransportCommand::Pause,
+                    _ => TransportCommand::TogglePlay,
+                }
+            }
             "seek" => {
                 let pos = args
                     .get("position")
@@ -3198,7 +3232,9 @@ fn action_edit_midi_notes(
             updated += 1;
         }
     }
-    if let Some(clip) = project.clip_mut(track_id, clip_id) {
+    if updated > 0
+        && let Some(clip) = project.clip_mut(track_id, clip_id)
+    {
         clip.notes.sort_by_key(|n| (n.start_tick, n.pitch));
     }
     *focus = Some((track_id, Some(clip_id)));

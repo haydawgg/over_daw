@@ -115,6 +115,19 @@ fn publish_locked(path: &Path, parent: &Path, info: &DiscoveryInfo) -> std::io::
     }
     temp.as_file_mut().write_all(json.as_bytes())?;
     temp.as_file().sync_all()?;
+    // A Windows reader can briefly block atomic replacement of the
+    // previous publication. Keep the writer lock and the same staged file.
+    #[cfg(windows)]
+    for delay_ms in [5, 15, 30, 50] {
+        match temp.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(err) if matches!(err.error.raw_os_error(), Some(5 | 32)) => {
+                temp = err.file;
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            Err(err) => return Err(err.error),
+        }
+    }
     temp.persist(path).map_err(|err| err.error)?;
     daw_core::file_io::sync_parent_dir(path);
     Ok(())

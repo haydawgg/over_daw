@@ -293,12 +293,171 @@ pub(super) fn glide(
         return Err("Choose a glide duration of at least two ticks within the held note.".into());
     }
     let start = off - q.duration_ticks;
-    if c.notes.iter().any(|other| {
-        other.id != n.id
-            && other.start_tick <= off
-            && other.start_tick.saturating_add(other.duration_ticks) > start
-    }) {
-        return Err("Pitch bend is channel-wide: another note overlaps this glide/reset. Isolate the note on a separate track.".into());
+    // Build track-wide CC64 state transitions up to `abs_off` (matching
+    // `sequencer.rs`: same-tick controllers dispatch before NoteOff, and both
+    // `synth.rs` and `framework.rs` treat CC64 >= 64 as track-wide damper).
+    let abs_start = c.start_tick.saturating_add(start);
+    let abs_off = c.start_tick.saturating_add(off);
+    let mut sustain_events: Vec<(u64, bool)> = Vec::new();
+    let mut push_sustain_from_clip = |clip: &daw_core::Clip, max_abs: u64| {
+        if clip.muted || clip.length_ticks == 0 || clip.start_tick > max_abs {
+            return;
+        }
+        let eff = clip.editable_midi_ticks();
+        let cycle = if clip.looped {
+            clip.loop_cycle_ticks().max(1)
+        } else {
+            eff.max(1)
+        };
+        let end_abs = clip
+            .start_tick
+            .saturating_add(clip.length_ticks)
+            .min(max_abs.saturating_add(1));
+        for e in &clip.control_events {
+            if e.kind != K::ControlChange(64) || e.tick >= eff {
+                continue;
+            }
+            let down = e.value >= 64;
+            if clip.looped {
+                // Only inspect the last two cycles reaching `max_abs` to avoid expanding long loops.
+                let span = end_abs.saturating_sub(clip.start_tick);
+                let max_k = span.saturating_sub(1).saturating_sub(e.tick) / cycle;
+                let first_k = max_k.saturating_sub(1);
+                for k in first_k..=max_k {
+                    let abs = clip.start_tick.saturating_add(e.tick + k * cycle);
+                    if abs <= max_abs {
+                        sustain_events.push((abs, down));
+                    }
+                }
+            } else {
+                let abs = clip.start_tick.saturating_add(e.tick);
+                if abs <= max_abs {
+                    sustain_events.push((abs, down));
+                }
+            }
+        }
+    };
+    for other in &t.clips {
+        if other.id != c.id
+            && !other.muted
+            && other.length_ticks > 0
+            && other.start_tick.saturating_add(other.length_ticks) <= c.start_tick
+        {
+            push_sustain_from_clip(other, abs_off);
+        }
+    }
+    // Include target clip's sustain transitions (including previous loop cycle if looped).
+    push_sustain_from_clip(c, abs_off);
+    // Keep same-tick ordering deterministic: if multiple CC64 events share a
+    // tick, the last one wins (so later entries overwrite earlier ones).
+    sustain_events.sort_by_key(|(tick, _)| *tick);
+    let sustain_down_at = |tick: u64| -> bool {
+        let mut down = false;
+        for &(ev_tick, ev_down) in &sustain_events {
+            if ev_tick > tick {
+                break;
+            }
+            down = ev_down;
+        }
+        down
+    };
+    let effective_end_tick = |note_end: u64| -> u64 {
+        if !sustain_down_at(note_end) {
+            return note_end;
+        }
+        // Damper stays latched until the first CC64 < 64 strictly after note-off.
+        sustain_events
+            .iter()
+            .find(|&&(ev_tick, ev_down)| ev_tick > note_end && !ev_down)
+            .map_or(u64::MAX, |&(ev_tick, _)| ev_tick)
+    };
+    let sustained_overlap = |other_start: u64, other_end: u64| -> (bool, bool) {
+        let nominal = other_start <= abs_off && other_end > abs_start;
+        if nominal {
+            return (true, false);
+        }
+        let eff_end = effective_end_tick(other_end);
+        (other_start <= abs_off && eff_end > abs_start, true)
+    };
+    for other in &c.notes {
+        if other.id == n.id {
+            continue;
+        }
+        let o_start = c.start_tick.saturating_add(other.start_tick);
+        let o_end = o_start.saturating_add(other.duration_ticks);
+        let (hits, via_sustain) = sustained_overlap(o_start, o_end);
+        if hits {
+            return Err(if via_sustain {
+                "Pitch bend is channel-wide: another note is still sounding under the sustain pedal during this glide/reset. Isolate the note on a separate track."
+            } else {
+                "Pitch bend is channel-wide: another note overlaps this glide/reset. Isolate the note on a separate track."
+            }.into());
+        }
+    }
+    // Check looped previous cycle of target clip (including target note's prior repeat).
+    if c.looped {
+        let cycle = c.loop_cycle_ticks().max(1);
+        if c.length_ticks > cycle {
+            for other in &c.notes {
+                if other.start_tick >= span {
+                    continue;
+                }
+                let prev_start = c.start_tick.saturating_add(other.start_tick);
+                let prev_end = prev_start
+                    .saturating_add(other.duration_ticks)
+                    .min(c.start_tick.saturating_add(cycle));
+                // Check whether the previous repeat stays sounding across the
+                // cycle seam into the next repeat's glide window.
+                let next_abs_start = abs_start.saturating_add(cycle);
+                let next_abs_off = abs_off.saturating_add(cycle);
+                let prev_eff_end = effective_end_tick(prev_end);
+                if prev_start <= next_abs_off && prev_eff_end > next_abs_start {
+                    return Err("Pitch bend is channel-wide: a sustained note from the previous loop repeat overlaps this glide/reset. Isolate the note on a separate track.".into());
+                }
+            }
+        }
+    }
+    // Check notes from preceding unmuted clips held into this glide via sustain.
+    for other_clip in &t.clips {
+        if other_clip.id == c.id
+            || other_clip.muted
+            || other_clip.length_ticks == 0
+            || other_clip
+                .start_tick
+                .saturating_add(other_clip.length_ticks)
+                > c.start_tick
+        {
+            continue;
+        }
+        let eff = other_clip.editable_midi_ticks();
+        let cycle = if other_clip.looped {
+            other_clip.loop_cycle_ticks().max(1)
+        } else {
+            eff.max(1)
+        };
+        let clip_end = other_clip
+            .start_tick
+            .saturating_add(other_clip.length_ticks);
+        for other in &other_clip.notes {
+            if other.start_tick >= eff {
+                continue;
+            }
+            let last_start = if other_clip.looped {
+                let span = other_clip.length_ticks;
+                let k = span.saturating_sub(1).saturating_sub(other.start_tick) / cycle;
+                other_clip
+                    .start_tick
+                    .saturating_add(other.start_tick + k * cycle)
+            } else {
+                other_clip.start_tick.saturating_add(other.start_tick)
+            };
+            let last_end = last_start
+                .saturating_add(other.duration_ticks)
+                .min(clip_end);
+            if last_start <= abs_off && effective_end_tick(last_end) > abs_start {
+                return Err("Pitch bend is channel-wide: a note from a preceding clip is still sounding under the sustain pedal during this glide/reset. Isolate the note on a separate track.".into());
+            }
+        }
     }
     if t.clips.iter().any(|other| {
         other.id != c.id

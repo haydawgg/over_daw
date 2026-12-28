@@ -114,7 +114,7 @@ impl ParamSpec {
         if self.stepped { value.round() } else { value }
     }
 
-    fn format(&self, value: f64, out: &mut impl std::fmt::Write) -> std::fmt::Result {
+    pub fn format(&self, value: f64, out: &mut impl std::fmt::Write) -> std::fmt::Result {
         match self.unit {
             Unit::Percent => write!(out, "{:.0} %", value * 100.0),
             Unit::Decibels => write!(out, "{value:+.1} dB"),

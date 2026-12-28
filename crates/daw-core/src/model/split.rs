@@ -58,11 +58,14 @@ impl Project {
         tempo: &TempoMap,
         id: u64,
     ) -> AudioClip {
+        let orig_start = clip.start_tick;
+        let orig_end = clip.end_tick();
         let mut piece = clip.clone();
         piece.id = id;
         piece.start_tick = from;
         piece.looped = false;
         piece.loop_length_ticks = None;
+        piece.project_fades_to(orig_start, orig_end, from, to);
         piece.set_length_ticks(to.saturating_sub(from).max(1));
         piece.offset_secs = clip.source_secs_at_tick(from, tempo);
         let delta = piece.offset_secs - clip.offset_secs;
@@ -94,11 +97,14 @@ impl Project {
     /// window restarts at `from`, first-cycle warp pins shift with it.
     fn audio_looped_piece(clip: &AudioClip, from: u64, to: u64, id: u64) -> AudioClip {
         let cycle = clip.loop_cycle_ticks();
+        let orig_start = clip.start_tick;
+        let orig_end = clip.end_tick();
         let mut piece = clip.clone();
         piece.id = id;
         piece.start_tick = from;
         piece.looped = true;
         piece.loop_length_ticks = Some(cycle);
+        piece.project_fades_to(orig_start, orig_end, from, to);
         piece.set_length_ticks(to.saturating_sub(from).max(1));
         piece.offset_secs = clip.offset_secs;
         piece.active_take = if piece.takes.is_empty() {
@@ -113,10 +119,8 @@ impl Project {
         piece
     }
 
-    /// Slices `[from, to)` of `clip` into pieces that preserve repetitions:
-    /// a leading partial phase becomes an unlooped slice, and the remainder
-    /// (starting on a cycle boundary) stays looped. Inner piece boundaries
-    /// get no fades; outer fades stay with the first/last piece.
+    /// Slices `[from, to)` of `clip` into pieces that preserve repetitions
+    /// and the original clip's fade envelopes via offset projection.
     pub(super) fn audio_slice_pieces(
         allocate: &mut impl FnMut() -> u64,
         clip: &AudioClip,
@@ -128,7 +132,7 @@ impl Project {
         if from >= to {
             return Vec::new();
         }
-        let mut pieces = if !clip.looped {
+        if !clip.looped {
             vec![Self::audio_unlooped_slice(clip, from, to, tempo, first_id)]
         } else {
             let cycle = clip.loop_cycle_ticks();
@@ -149,17 +153,7 @@ impl Project {
                 }
                 out
             }
-        };
-        let piece_count = pieces.len();
-        for (index, piece) in pieces.iter_mut().enumerate() {
-            if index > 0 {
-                piece.fade_in_ticks = 0;
-            }
-            if index + 1 < piece_count {
-                piece.fade_out_ticks = 0;
-            }
         }
-        pieces
     }
 
     /// Splits a MIDI clip at clip-local `cut`: left keeps IDs, right gets
@@ -167,6 +161,17 @@ impl Project {
     /// survives; takes are sliced with their halves.
     pub(super) fn split_midi_at(
         allocate: &mut impl FnMut() -> u64,
+        clip: &Clip,
+        cut: u64,
+    ) -> Option<(Clip, Clip)> {
+        Self::split_midi_at_with_track(allocate, None, clip, cut)
+    }
+
+    /// Like [`Self::split_midi_at`], also considering preceding unmuted clips
+    /// on `prior_track` when computing inherited controller state at `cut`.
+    pub(super) fn split_midi_at_with_track(
+        allocate: &mut impl FnMut() -> u64,
+        prior_track: Option<&Track>,
         clip: &Clip,
         cut: u64,
     ) -> Option<(Clip, Clip)> {
@@ -204,6 +209,9 @@ impl Project {
         left.looped = false;
         left.loop_length_ticks = None;
 
+        let full_controls = full.control_events.clone();
+        let full_takes = full.takes.clone();
+
         let mut right = full;
         right.id = allocate();
         right.start_tick = clip.start_tick.saturating_add(cut);
@@ -212,18 +220,39 @@ impl Project {
         for note in &mut right.notes {
             note.id = allocate();
         }
-        right.control_events =
-            Self::controls_in_range(&right.control_events.clone(), cut, original_length);
+        right.control_events = Self::controls_in_range(&full_controls, cut, original_length);
         for point in &mut right.control_events {
             point.id = allocate();
         }
-        right.takes = right
-            .takes
+        comp_expression::carry_at_split(
+            prior_track,
+            clip,
+            &full_controls,
+            cut,
+            &right.notes,
+            &mut right.control_events,
+            allocate,
+        );
+        right.takes = full_takes
             .iter()
-            .map(|take| MidiTake {
-                name: take.name.clone(),
-                notes: Self::notes_in_range(&take.notes, cut, original_length),
-                control_events: Self::controls_in_range(&take.control_events, cut, original_length),
+            .map(|take| {
+                let notes = Self::notes_in_range(&take.notes, cut, original_length);
+                let mut control_events =
+                    Self::controls_in_range(&take.control_events, cut, original_length);
+                comp_expression::carry_at_split(
+                    prior_track,
+                    clip,
+                    &take.control_events,
+                    cut,
+                    &notes,
+                    &mut control_events,
+                    allocate,
+                );
+                MidiTake {
+                    name: take.name.clone(),
+                    notes,
+                    control_events,
+                }
             })
             .collect();
         for take in &mut right.takes {
@@ -249,7 +278,7 @@ impl Project {
     }
 
     /// Splits an audio clip at absolute `cut_tick` into pieces that preserve
-    /// loop repetitions. The leftmost piece keeps the clip ID.
+    /// loop repetitions and fade envelopes. The leftmost piece keeps the clip ID.
     pub(super) fn split_audio_at(
         allocate: &mut impl FnMut() -> u64,
         clip: &AudioClip,
@@ -262,15 +291,6 @@ impl Project {
         let mut rest =
             Self::audio_slice_pieces(allocate, clip, cut, clip.end_tick(), tempo, rest_first_id);
         pieces.append(&mut rest);
-        let piece_count = pieces.len();
-        for (index, piece) in pieces.iter_mut().enumerate() {
-            if index > 0 {
-                piece.fade_in_ticks = 0;
-            }
-            if index + 1 < piece_count {
-                piece.fade_out_ticks = 0;
-            }
-        }
         pieces
     }
 
@@ -279,7 +299,8 @@ impl Project {
     /// materialised so both halves keep exactly what was audible, and takes
     /// are sliced with their halves so each can comp independently.
     pub fn split_midi_clip(&mut self, track_id: u64, clip_id: u64, cut_tick: u64) -> Option<u64> {
-        let clip = self.clip(track_id, clip_id)?.clone();
+        let prior_track = self.track(track_id).filter(|t| !t.is_frozen())?.clone();
+        let clip = prior_track.clips.iter().find(|c| c.id == clip_id)?.clone();
         let cut = cut_tick.checked_sub(clip.start_tick)?;
         if cut == 0 || cut >= clip.length_ticks {
             return None;
@@ -290,7 +311,8 @@ impl Project {
             next_id = next_id.saturating_add(1);
             id
         };
-        let (left, right) = Self::split_midi_at(&mut allocate, &clip, cut)?;
+        let (left, right) =
+            Self::split_midi_at_with_track(&mut allocate, Some(&prior_track), &clip, cut)?;
         let right_id = right.id;
         let track = self.track_mut(track_id).filter(|t| !t.is_frozen())?;
         let pos = track.clips.iter().position(|c| c.id == clip_id)?;
@@ -379,11 +401,15 @@ impl Project {
                 && let Some(first) = slice.first_mut()
             {
                 first.fade_in_ticks = 0;
+                first.fade_in_offset_ticks = 0;
+                first.fade_in_sliced = false;
             }
             if range.end < end
                 && let Some(last) = slice.last_mut()
             {
                 last.fade_out_ticks = 0;
+                last.fade_out_offset_ticks = 0;
+                last.fade_out_sliced = false;
             }
             pieces.append(&mut slice);
         }
@@ -437,14 +463,8 @@ impl Project {
         };
 
         if clip.looped && next_start > start {
-            let mut pieces =
+            let pieces =
                 Self::audio_slice_pieces(&mut allocate, &clip, next_start, end, &tempo, clip.id);
-            // The original fade-in is trimmed away with the removed audio;
-            // inner boundaries already have their fades zeroed by slicing.
-            if let Some(first) = pieces.first_mut() {
-                let elapsed = next_start.saturating_sub(start);
-                first.fade_in_ticks = first.fade_in_ticks.saturating_sub(elapsed);
-            }
             let first_id = pieces.first().map(|piece| piece.id)?;
             let track = self.track_mut(track_id)?;
             let pos = track.audio_clips.iter().position(|c| c.id == clip_id)?;
@@ -538,6 +558,7 @@ impl Project {
         let track = self.track_mut(track_id)?;
         let target = track.audio_clips.iter_mut().find(|c| c.id == clip_id)?;
         target.start_tick = next_start;
+        target.project_fades_to(start, end, next_start, end);
         target.set_length_ticks(end.saturating_sub(next_start).max(1));
         target.offset_secs = new_offset;
         for take in &mut target.takes {
