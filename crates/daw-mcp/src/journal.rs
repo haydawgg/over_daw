@@ -153,6 +153,17 @@ pub fn write_new_copy(
     Ok(bytes)
 }
 
+/// Refuses a Save As onto a song that has a journal of its own. The saved
+/// song would sit beside that journal, and its decisions belong to the song
+/// that is being replaced.
+pub fn refuse_occupied(destination: &Path) -> Result<(), String> {
+    match sidecar(destination).symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+        Ok(_) => Err("The destination already has a Creative Journal. Choose a different project filename; nothing was replaced.".into()),
+    }
+}
+
 /// Holds the destination against cooperating journal writers until Save As
 /// finishes. On normal failure, only the bytes created here are rolled back.
 pub struct ForkGuard {
@@ -185,16 +196,9 @@ impl ForkGuard {
         }
         let dst = sidecar(destination);
         // Refuse before taking the lock, then recheck once it is acquired.
-        let check_empty = || {
-            match dst.symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.to_string()),
-            Ok(_) => Err("The destination already has a Creative Journal. Choose a different project filename; nothing was replaced.".into()),
-        }
-        };
-        check_empty()?;
+        refuse_occupied(destination)?;
         let lock = writer_lock(destination)?;
-        check_empty()?;
+        refuse_occupied(destination)?;
         let rollback = if include {
             let current = read(source, identity)?;
             Some((

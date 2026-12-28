@@ -268,4 +268,49 @@ mod tests {
         assert_eq!(std::fs::read(&original).unwrap(), original_bytes);
         assert_eq!(journal::read(&original, &id).unwrap(), before);
     }
+
+    #[test]
+    fn saving_over_a_song_with_a_journal_never_exposes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut owner = DawApp::new();
+        let (theirs, id, journal) = source(&mut owner, dir.path());
+        let song = std::fs::read(&theirs).unwrap();
+        let untouched = |app: &DawApp| {
+            assert_ne!(app.doc.path.as_ref(), Some(&theirs));
+            assert_eq!(std::fs::read(&theirs).unwrap(), song);
+            assert_eq!(journal::read(&theirs, &id).unwrap(), journal);
+            let shown = app.status_messages_for_test();
+            assert!(
+                shown
+                    .iter()
+                    .any(|m| m.contains("already has a Creative Journal")),
+                "{shown:?}"
+            );
+        };
+        // A new song without a journal. Enabling one later would find theirs.
+        let mut app = DawApp::new();
+        app.choose_save_journal(theirs.clone(), true, false, 1.);
+        untouched(&app);
+        // The same song once it has a file of its own.
+        let own = dir.path().join("own.overdaw.json");
+        app.choose_save_journal(own.clone(), false, false, 2.);
+        assert_eq!(app.doc.path.as_ref(), Some(&own));
+        app.choose_save_journal(theirs.clone(), true, false, 3.);
+        assert_eq!(app.doc.path.as_ref(), Some(&own));
+        untouched(&app);
+        // An untitled recovery of a sibling copy shares the journal identity,
+        // so it would open their journal at once.
+        let mut recovered = DawApp::new();
+        recovered.project.journal_id = Some(id.clone());
+        recovered.choose_save_journal(theirs.clone(), true, false, 4.);
+        untouched(&recovered);
+        // Saving a song onto its own file is not a Save As.
+        let undone = journal::sidecar(&own);
+        std::fs::copy(journal::sidecar(&theirs), &undone).unwrap();
+        app.edit(daw_core::EditSync::NONE, |app| {
+            app.project.transport.bpm = 81.
+        });
+        app.save_project_or_pick(false, 5.);
+        assert!(!app.edits.is_dirty());
+    }
 }
