@@ -425,6 +425,13 @@ pair. Individual faders, inserts, sends and automation stay in place.
 The mixer reveals the new fader, and **Undo** restores the prior routes
 and removes the bus together. Stop playback or recording before creating it.
 
+### Pattern Desk and sounds
+
+- **Alt+V** or **Clip → Make Variation** opens an independent copy of the selected MIDI or step clip for editing. Pick the destination in Playlist or use the next bar boundary after the clip.
+- **Clip → Loop Pattern** plays the full mix over the selected clip. Press it again while that range plays to turn looping off. **Ctrl+L** (**⌘L** on Mac) still sets the loop from the selection.
+- In **View → Pattern Desk → Playlist**, drag a clip to copy it, **Paint** to repeat, or **Erase** to remove whole MIDI clips. **Esc** cancels a drag. One Undo reverses a whole stroke.
+- **Sounds → Inst → Presets** lists factory patches for Drums and FM Keys. **↑/↓** auditions, **Esc** stops preview, and **Replace** or **+ Track** applies the selected sound.
+
 ## Tracks, takes and shortcuts
 
 - **Track → Add Audio Track** (**Ctrl+Shift+T**) makes a track that records

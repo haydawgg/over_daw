@@ -350,7 +350,6 @@ impl DawApp {
                     {
                         self.record_into_timeline(self.last_ui_time);
                     }
-                    self.draw_target_chips(ui);
                     if bank_toggle
                         && chip(
                             ui,
@@ -372,6 +371,7 @@ impl DawApp {
                     {
                         self.set_desk_open(false);
                     }
+                    self.draw_target_chips(ui);
                 });
             });
         ui.add_space(5.);

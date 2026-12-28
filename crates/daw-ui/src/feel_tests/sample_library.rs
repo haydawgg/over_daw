@@ -63,3 +63,32 @@ fn a_large_library_lays_out_only_the_rows_in_view() {
     assert_eq!(found.len(), 10);
     assert_eq!(found[0].0, "Loop 12340.wav");
 }
+
+#[test]
+fn presets_audition_only_in_browser_and_require_explicit_load() {
+    let mut w = Window::new(1280., 720.);
+    w.app.set_sample_browser_open(true);
+    w.app.samples.tab = crate::sample_browser::BrowserTab::Instruments;
+    w.settle();
+    let control = |w: &Window, label: &str| {
+        w.nodes
+            .iter()
+            .find(|(name, _, _)| name == label)
+            .unwrap_or_else(|| panic!("Missing {label}"))
+            .2
+            .center()
+    };
+    w.click_at(control(&w, "Presets"));
+    w.settle();
+    let history = w.app.edits.undo_len();
+    w.step(key_stroke(egui::Key::ArrowDown));
+    assert!(w.app.samples.preview_active());
+    w.step(key_stroke(egui::Key::Escape));
+    assert!(!w.app.samples.preview_active());
+    w.click_at(control(&w, "Auto preview"));
+    w.step(key_stroke(egui::Key::ArrowDown));
+    assert!(!w.app.samples.preview_active());
+    assert_eq!(history, w.app.edits.undo_len());
+    w.click_at(w.find("Replace").center());
+    assert_eq!(history + 1, w.app.edits.undo_len());
+}

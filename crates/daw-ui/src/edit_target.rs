@@ -101,11 +101,23 @@ impl DawApp {
         let region = &self.project.transport.loop_region;
         if region.enabled && region.is_valid() {
             let meter = self.project.signature_map();
-            let range = format!(
-                "{}–{}",
-                meter.position(region.start_tick),
-                meter.position(region.end_tick)
-            );
+            let first = meter.bar_index(region.start_tick);
+            let end = meter.bar_index(region.end_tick);
+            let range = if meter.bar_tick(first) == region.start_tick
+                && meter.bar_tick(end) == region.end_tick
+            {
+                if first + 1 == end {
+                    format!("bar {end}")
+                } else {
+                    format!("bars {}–{end}", first + 1)
+                }
+            } else {
+                format!(
+                    "{}–{}",
+                    meter.position(region.start_tick),
+                    meter.position(region.end_tick)
+                )
+            };
             target_chip(ui, "LOOP", &range, role::ACCENT, false, None);
         }
     }
@@ -131,9 +143,12 @@ fn target_chip(
         ui.painter()
             .layout_no_wrap(caption.to_owned(), caption_font, caption_color);
     let max_name = (ui.max_rect().width() * 0.16).clamp(90., 230.);
-    let name_galley = ui
-        .painter()
-        .layout(name.to_owned(), name_font, name_color, f32::INFINITY);
+    let mut job = egui::text::LayoutJob::single_section(
+        name.to_owned(),
+        egui::TextFormat::simple(name_font, name_color),
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_name);
+    let name_galley = ui.painter().layout_job(job);
     let name_w = name_galley.size().x.min(max_name);
     let size = egui::vec2(
         caption_galley.size().x + name_w + 22.0,

@@ -1,6 +1,6 @@
 # Beat-to-export study
 
-**Status:** protocol, not yet run. **Gates:** making Pattern Desk the default workspace. It does not gate OverDAW 1.0, which ships with Classic as the default and Pattern Desk opt-in (View › Pattern Desk, or `--pattern-desk`).
+**Status:** protocol, not yet run. **Gates:** making Pattern Desk the default workspace. The 1.3 workflow study compares against 1.2.0. Classic remains the default and Pattern Desk stays opt-in (View › Pattern Desk, or `--pattern-desk`).
 
 The 1.0 design review asked for OverDAW to be *pattern-fast, not pattern-only*: one transport, one Undo history, one project. Before Pattern Desk becomes the first thing people see, we need evidence from real musicians that it gets them to a finished, exported idea faster than Classic, without editing the wrong thing.
 
@@ -23,15 +23,15 @@ Two of each group do the keyboard-only session (below). Recruit at least one par
 
 ## Setup
 
-- **Build:** the published OverDAW 1.0 installer for the participant's platform, not a dev build. Record the version and OS.
+- **Build:** use the 1.2.0 installer and a packaged 1.3 candidate on the same platform. Use separate profiles and score sheets per build. Counterbalance build order within each group and record OS, version and order.
 - **Displays:** half of each group at 1600×900 at 100%, half at 1920×1080 with 150% display scaling (1280×720 logical).
 - **Audio:** the platform's default output. Headphones.
-- **Fresh profile:** delete the OverDAW settings folder first so the start screen and the default layout appear.
+- **Fresh profile:** use a fresh test account so the start screen and the default layout appear.
 - **Recording:** screen and audio capture, plus think-aloud. Keep each session's saved project file.
 
 ## Conditions
 
-Each participant does the task twice, once in **Classic** and once in **Pattern Desk**, with the order counterbalanced (half start in each). Between conditions, start a new project.
+On each build, each participant does the task twice, once in **Classic** and once in **Pattern Desk**, with the order counterbalanced (half start in each). Between conditions, start a new project.
 
 ## The task
 
@@ -42,9 +42,10 @@ Read this aloud. Don't name buttons or menus.
 > 3. Put a copy of it at bar 5.
 > 4. Change the copy so it's different (a fill, an extra snare, anything). Leave the first one as it was.
 > 5. Undo your last change to the copy, then redo it.
-> 6. Export the song to a WAV file on the desktop.
+> 6. Fill out eight bars using the beat and its variation. Leave the first and fifth bars as you made them.
+> 7. Export the song to a WAV file on the desktop.
 
-**Recording-first variant** (Pattern Desk condition only, at the end): "Now record a short idea on the Lead Synth into the song." This checks that **● Record into timeline** and the armed track (named on the transport's recording button, and in an **ARMED** chip when it isn't the selected track) lead people out of the desk correctly.
+**Recording-first variant** (Pattern Desk condition only, at the end): "Now record a short idea on the Lead Synth into the song." This checks that **● Record into timeline** and the armed track (named on the transport's recording button, and in an **ARMED** chip even when it is the selected track) lead people out of the desk correctly.
 
 ## Moderator rules
 
@@ -58,10 +59,10 @@ Read this aloud. Don't name buttons or menus.
 | --- | --- |
 | Time to first sound | From the first frame of the app window to the first playback of a pattern the participant changed (from the recording). |
 | Step times | Start and end of each task step. |
-| Unaided completion | All six steps with no assist. |
-| Wrong-track edits | Any edit to the original pattern while the participant was working on the copy, or to a track other than the selected one (named in the **EDITING** chip when another track is armed). Count them from the recording, then confirm in the saved project: the bar-1 clip's pattern must match what they made in step 2. |
+| Unaided completion | All seven steps with no assist. |
+| Wrong-track edits | Any edit to the original pattern while the participant was working on the copy, or to a track other than the selected one (named in the **EDITING** chip beside the recording target). Count them from the recording, then confirm in the saved project: the bar-1 clip's pattern must match what they made in step 2. |
 | Undo restores | After step 5's Undo, the copy matches its state before the last edit and the original is unchanged. |
-| Export | The WAV exists, is longer than 5 bars, and is not silent. |
+| Export | The WAV contains at least eight bars and audible output at bar 5. |
 | Recording target | In the variant: the take lands on Lead Synth, and they could say where it would go before pressing Record. |
 | Layout problems | Clipped or unreadable controls, anything they had to scroll to find (150% sessions especially). |
 | Confidence | After each condition: "How sure were you about which clip you were changing?" (1–5). |
@@ -74,7 +75,8 @@ Unplug the mouse. Use only what OverDAW shows: Tab, arrows, Enter, F7 for the st
 
 Make Pattern Desk the default only if **all** of these hold:
 
-- New users' median time to first sound in Pattern Desk is under 2 minutes and no slower than Classic.
+- New users' median time to first sound in Pattern Desk is under 60 seconds and no slower than Classic.
+- Median time from launch through step 6 in Pattern Desk is under 180 seconds across all 12 participants.
 - At least 10 of 12 participants finish Pattern Desk without help.
 - No more than 1 wrong-track edit in total across Pattern Desk sessions, and Undo recovered it.
 - Undo restores correctly in every session.
@@ -86,7 +88,7 @@ If Pattern Desk fails any item, file each finding as an issue, fix, and rerun th
 ## Data sheet
 
 Record each participant in [`beat-to-export-study-sheet.csv`](beat-to-export-study-sheet.csv), one row each:
-- **Times:** seconds.
+- **Times:** seconds from launch. Record step 6 as `eight_bars_desk_s`. Confirm eight arranged bars in the project before entering the time.
 - **Yes/no columns:** `yes` or `no`.
 - **`group`:** `new` or `experienced`.
 - **`display`:** `1600x900` or `1080p150`.
@@ -101,7 +103,7 @@ Record each participant in [`beat-to-export-study-sheet.csv`](beat-to-export-stu
   scripts/beat-study.py check P01-desk.overdaw.json P01-desk.wav
   ```
 
-  It finds the beat at bar 1 and the copy at bar 5. It checks that the copy was changed, and that the WAV is longer than 5 bars, isn't silent, and plays bar 5. It prints how many notes bar 1 plays, so you can compare it with the step-2 beat in the recording.
+  It finds the beat at bar 1 and the copy at bar 5. It checks that the copy was changed, and that the beat track and WAV cover at least eight bars, with audible output at bar 5. It prints how many notes bar 1 plays, so you can compare it with the step-2 beat in the recording.
 - **Any time:** score the sheet against the decision rule:
 
   ```bash
