@@ -99,6 +99,7 @@ pub(crate) struct AppSettings {
     /// Plug-ins most recently loaded from the browser, newest first.
     #[serde(default)]
     pub recent_plugins: Vec<String>,
+    pub presets: crate::sample_browser::PresetSettings,
     /// Open the start screen at launch.
     pub show_start_screen: bool,
 }
@@ -166,6 +167,7 @@ impl Default for AppSettings {
             devices_under_height: DEVICES_UNDER_DEFAULT_HEIGHT,
             favorite_plugins: Vec::new(),
             recent_plugins: Vec::new(),
+            presets: Default::default(),
             show_start_screen: true,
         }
     }
@@ -311,6 +313,7 @@ mod tests {
             devices_under_height: 300.0,
             favorite_plugins: vec!["org.overdaw.eq".to_owned()],
             recent_plugins: vec!["org.overdaw.fm-keys".to_owned()],
+            presets: serde_json::from_str(r#"{"auto_preview":false,"favorites":[{"plugin":"org.overdaw.drums","name":"Studio Kit"}],"recent":[{"plugin":"org.overdaw.fm-keys","name":"Warm Tine"}]}"#).unwrap(),
             show_start_screen: false,
         };
         saved.save_to(&path).unwrap();
