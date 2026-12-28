@@ -41,15 +41,24 @@ impl DawApp {
             ui.spacing_mut().item_spacing.y = 1.;
             ui.spacing_mut().interact_size.y = 16.;
         }
-        let choice = grid_picker(
-            ui,
-            instance_id,
-            division,
-            millis,
-            bpm,
-            compact.then_some(reduction),
-        );
-        if choice != division
+        let learning = self.midi_learn.mode;
+        let picker = ui.scope(|ui| {
+            if learning {
+                ui.disable();
+            }
+            grid_picker(
+                ui,
+                instance_id,
+                division,
+                millis,
+                bpm,
+                compact.then_some(reduction),
+            )
+        });
+        let choice = picker.inner;
+        if learning {
+            self.learn_over(ui, picker.response.rect, track_id, role_slot, delay::SYNC);
+        } else if choice != division
             && let Some(param) = parameter(delay::SYNC)
         {
             self.auto_write

@@ -726,6 +726,9 @@ pub fn score(project: &Project, brief: &Brief, evidence: &Evidence<'_>) -> Value
                 .or_else(|| s["beat_report_calls"].as_u64())
                 .unwrap_or(0);
             let pending = s["pending_preview"].as_bool().unwrap_or(false);
+            // A failed apply can use up the preview, so nothing is left
+            // staged although the change never reached the song.
+            let apply_failed = s["preview_apply_failed"].as_bool().unwrap_or(false);
             card.add(
                 "process",
                 "checked_work",
@@ -737,9 +740,15 @@ pub fn score(project: &Project, brief: &Brief, evidence: &Evidence<'_>) -> Value
                 "process",
                 "applied_previews",
                 3.,
-                Some(if pending || calls == 0 { 0. } else { 3. }),
+                Some(if pending || apply_failed || calls == 0 {
+                    0.
+                } else {
+                    3.
+                }),
                 if pending {
                     "a staged preview was never applied".into()
+                } else if apply_failed {
+                    "the last apply_preview failed, so its change is not in the song".into()
                 } else {
                     "nothing left staged".into()
                 },
