@@ -77,13 +77,78 @@ Optional features, passed to `daw-ui`:
 
 ## Live Co-Producer
 
-Open **View → Co-Producer MCP** and choose **Enable Server**. The server
-starts disabled on a fresh install. Open **MCP client connection** and
+Open **View → Co-Producer** and choose **Allow AI clients**. The server
+starts disabled on a fresh install. Open **Connect an AI client (MCP)** and
 choose **Copy stdio MCP config** to connect
 a local MCP client, or copy the loopback HTTP URL and bearer token. Keep the
 token private. The stdio bridge connects to the most recently published window
 on its first live request. Reconnect and inspect the project again after
 switching windows or opening another project.
+
+Choose **Read-Only Lock** to inspect a song, **Propose only** to let a client
+stage and audition ideas while you control Apply and Discard, or **Edit** to
+allow direct edits, transport control and exports. The choice is saved for
+future sessions. Changing modes does not retract an export already started.
+
+For local suggestions, open **View → Co-Producer clip ideas** or choose
+**Open clip ideas** in Co-Producer. Select a MIDI or audio clip. The sidebar
+uses the closing one or two bars, meter and section markers to suggest a
+specific change. Pause and click **Preview** for a matched comparison.
+Use **Verify other bars** to check the rest of the song before applying.
+**Discard** leaves the song alone. **Allow AI clients** can stay off.
+
+For repeated phrases, open **View → Co-Producer arrangement**. Choose a
+return under **Vary this repeat**, pause and click **Try variation**.
+Compare Original with up to two changes to timing, note length or dynamics.
+OverDAW checks the full song before allowing Apply. Keep Original discards
+the trial. Applying one version creates one Undo step.
+
+The local scan shows one recurring phrase per eligible track. It compares
+1–8 consecutive, occupied bars of plain MIDI by meter, pitch, start, length,
+velocity and channel. The first occurrence stays untouched. Loops, step
+patterns, takes, trimmed starts, clips with controller events, overlapping
+clips and notes held across bar lines are excluded. Dense projects can
+produce partial results. No AI connection or section markers are needed.
+
+For a section transition, open **View → Co-Producer arrangement**, choose
+**Transitions**, then pick a section boundary. Pause and click **Compare
+transitions**. The comparison covers the outgoing bar and the first bar of
+the next section. Only the outgoing bar receives MIDI edits. Available
+options depend on the notes in that bar.
+
+- **Drum fill** adds hits in free subdivisions of the last beat using a drum
+  sound already present. A separate one-beat clip keeps loop sources intact.
+- **Build** raises velocity across recent attacks or pulses a held chord
+  on its original pitches and channels.
+- **Breakdown** clears the last beat on one track by shortening held notes
+  and dropping attacks on that beat.
+
+Transitions need a marker on a bar line and a full bar before it. Builds
+and breakdowns use the same plain MIDI restrictions as repeated phrases.
+The scan can use a drum loop or step pattern for a fill. Review each option
+against Original, then apply one verified edit or choose **Keep Original**.
+
+Open **View → Co-Producer arrangement → Energy** to see how activity
+changes across the song. Click or drag across the graph to inspect a bar.
+Amber marks drops of at least 20% from the previous bar. The panel starts
+at the largest drop into an active bar, then prefers a steady stretch of
+four or more bars, then the busiest bar. A dip may be intentional.
+**Compare lifts** previews an opening accent or a build against Original.
+Only the selected bar is edited. When possible, the preview includes the
+next bar so you can hear how the change lands.
+
+Each active track counts once per bar. MIDI note starts add their velocity
+divided by 100 and by the duration of the bar in seconds. A steady stretch
+stays within 5% of its starting score. The graph reflects clip placement
+for audio and frozen tracks and includes held notes and MIDI repeats.
+It estimates arrangement activity without measuring loudness. Scans cover
+up to 4,096 bars and hide the estimate if the event budget runs out.
+
+To explore different endings, select an unlooped single-line
+MIDI clip, pause playback and click **Try another ending**. Leave Key blank for
+an estimate or enter a tonic and choose Major or Minor. Compare the original
+with up to two changes to the last note. **Keep Original** drops the trial.
+Apply one verified ending to commit it in a single Undo step.
 
 ### Inspect the song
 
@@ -199,12 +264,17 @@ A top-level action argument can reference a numeric result of an earlier
 action. For example, `{"from_action": "1/track_id"}` selects the track
 created by the first action. Paths start with a one-based action number and
 use zero-based array indexes. Failed edits report the action, tool and argument path. Each new
-successful dry run replaces prior proposals by default. Set `keep_previous`
-to true to keep up to four alternatives based on the current project.
+successful dry run in Edit mode replaces prior proposals by default. Use
+`keep_previous:true` to retain up to four alternatives. A fifth retained
+preview returns `preview_capacity` with the occupied slots. Discard a choice
+before trying another. In Propose only, clients must retain pending proposals.
 
-Pause playback and choose **Hear changes** to prepare a comparison.
-Choose a start bar and 1–8 bars, up to 30 seconds per render. Compare
-**A · Original** and **B · Proposed** with optional loudness matching.
+Pause playback and choose a start bar and 1–8 bars, up to 30 seconds per
+excerpt. **Quick listen** compares one ordinary proposal with Original.
+**Verify other bars** also checks the rest of the song. Use **Compare all**
+for multiple proposals. Verification stays required once requested, even
+after cancellation. Compare **Original** and **Proposed** or A–D with
+optional loudness matching.
 OverDAW attenuates the louder version using integrated LUFS or an RMS
 fallback. The project and history stay unchanged during audition.
 **Stop & clear** cancels the render or releases the prepared audio.
@@ -220,14 +290,14 @@ proposal expires the others. The legacy exact-action replay still works.
 Use `get_preview_status` without an ID to list proposals, or with an ID to
 read changes or check a recent outcome. The last 24 outcomes are kept until
 the server stops or the document changes. Re-preview after edits, Undo or
-Redo. Playback alone leaves the proposal valid. Direct batches still work
-when no proposal is pending.
+Redo. Playback alone leaves the proposal valid. Direct batches work in Edit
+mode when no proposal is pending.
 
 A successful dry run opens **Pending edit** in the Co-Producer window.
 Review the track and clip IDs, before and after values, and skipped actions.
 Choose **Apply** to commit the preview locally or **Discard** to invalidate
-its ID. Closing the window keeps the preview. A client can also apply it
-using the ID. The MCP response includes up to 128 rows in `changes` and
+its ID. Closing the window keeps the preview. In Edit mode a client can also
+apply it using the ID. The MCP response includes up to 128 rows in `changes` and
 the total in `change_count`. The window shows the full list. Invalid actions
 reject the whole batch.
 

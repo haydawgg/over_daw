@@ -13,7 +13,8 @@ This is a workflow inventory of the creation tools, not a certification of the e
 | Work with a sample library | **Partial** | Search the local index, favorites or supplied folder; load a Drum Rack pad or place eligible local audio on the timeline. No MCP library organization, long timeline-media ingest above the bounds, or change to ownership of the source file. |
 | Check a draft beat for production problems | **Full for MIDI and clip layout** | `beat_report` flags flat velocity, rigid hats, static parts, unchanging loops, missing fills, kicks under sustained bass, out-of-key or sub-C1 notes, duplicate notes and a flat arrangement. It does not hear plug-in sound or recorded audio; `bounce_and_analyze` measures the render. |
 | Read musical context | **Partial** | Song/track overview, selected region, sections, note/hit details, chord analysis, meter and tempo. No complete event-by-event project transcript: audio detail reads the project, not disk availability or what a live plug-in sounds like. |
-| Exchange MIDI files or transcribe a source to MIDI | **Absent as direct MCP workflows** | The desktop MIDI importer/exporter and audio-to-MIDI workflow exist. Offline WAV bounce and writing equivalent note lists are not the same feature. |
+| Exchange MIDI files | **Partial** | [Inspect a MIDI file, stage one clip or export a clip](midi-and-journal.md) with `inspect_midi_file`, `import_midi_clip` and `export_midi_clip`. Full arrangement exchange remains a desktop workflow. |
+| Transcribe audio to MIDI | **Absent as a direct MCP workflow** | Use the desktop audio-to-MIDI workflow. |
 
 ## A practical sample-to-arrangement pass
 

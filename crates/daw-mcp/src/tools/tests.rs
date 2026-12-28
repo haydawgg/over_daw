@@ -1537,6 +1537,38 @@ fn focused_read_and_delta_stay_small_and_never_scan() {
 }
 
 #[test]
+fn a_full_set_of_directions_never_evicts_the_selected_or_oldest_preview() {
+    let mut host = TestHost::default();
+    let args = json!({"dry_run":true,"keep_previous":true,"actions":[{"tool":"create_track","args":{"name":"Idea"}}]});
+    let mut ids = vec![];
+    for _ in 0..4 {
+        ids.push(call_tool(&mut host, "batch", &args).unwrap()["preview_id"].clone());
+    }
+    select_preview(&mut host, ids[0].as_str().unwrap()).unwrap();
+    let before = call_tool(&mut host, "get_preview_status", &json!({})).unwrap();
+    let err = call_tool(&mut host, "batch", &args).unwrap_err();
+    let response = crate::protocol::tool_call_response(json!(1), Err(err))
+        .result
+        .unwrap();
+    let error = &response["structuredContent"];
+    assert_eq!(error["code"], "preview_capacity");
+    for (row, id) in error["occupied"].as_array().unwrap().iter().zip(&ids) {
+        assert_eq!(&row["preview_id"], id);
+    }
+    assert_eq!(error["occupied"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        before,
+        call_tool(&mut host, "get_preview_status", &json!({})).unwrap()
+    );
+    assert_eq!(host.memory().history().count(), 0);
+    assert_eq!(host.edits.undo_len(), 0);
+    call_tool(&mut host, "discard_preview", &json!({"preview_id":ids[1]})).unwrap();
+    let next = call_tool(&mut host, "batch", &args).unwrap();
+    assert_eq!(next["direction"], "B");
+    assert_ne!(next["preview_id"], ids[1]);
+}
+
+#[test]
 fn one_proposal_can_be_approved_by_id_and_other_ids_expire() {
     let mut h = TestHost::default();
     let before = h.project.clone();

@@ -260,6 +260,7 @@ fn sketches_use_local_ticks_and_stage_without_mutation() {
         );
         let candidates = result["candidates"].as_array().unwrap();
         assert_ne!(candidates[0]["notes"], candidates[1]["notes"]);
+        let mut previews = Vec::new();
         for idea in candidates {
             let notes = idea["notes"].as_array().unwrap();
             assert_eq!(notes.len(), 6);
@@ -276,6 +277,11 @@ fn sketches_use_local_ticks_and_stage_without_mutation() {
                 staged["listen_tick"],
                 3840 + notes[0]["start"]["ticks"].as_u64().unwrap()
             );
+            previews.push(staged["preview_id"].clone());
+        }
+        // Each role is its own comparison. Finish it before staging the next set.
+        for id in previews {
+            call_tool(&mut h, "discard_preview", &json!({"preview_id":id})).unwrap();
         }
     }
     assert_eq!(h.project, before);
