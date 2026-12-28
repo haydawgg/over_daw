@@ -3059,6 +3059,34 @@ fn materialize_loop_refuses_an_over_cap_expansion_without_mutating() {
     assert_eq!(clip.notes.len(), 300, "refusal must not consume the notes");
     assert!(clip.looped, "refusal must leave the clip looped");
     assert_eq!(clip.length_ticks, cycle * 1_000);
+
+    // Even if the destination is clear, snapshotting the source would
+    // require expanding this loop. The entire edit must be refused.
+    let before = project.clone();
+    assert!(!project.copy_time_to(0, cycle, cycle * 2_000));
+    assert_eq!(project, before);
+}
+
+#[test]
+fn copy_time_outside_frozen_render_makes_the_copied_audio_audible() {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    let id = project
+        .add_audio_clip(track, "Source", "source.wav", 0, 960)
+        .unwrap();
+    let mut frozen = project.audio_clip(track, id).unwrap().clone();
+    frozen.id = project.allocate_id();
+    project.track_mut(track).unwrap().frozen = Some(frozen);
+
+    assert!(project.copy_time_to(0, 960, 3_840));
+    let track = project.track(track).unwrap();
+    assert!(!track.is_frozen());
+    assert!(
+        track
+            .playback_audio_clips()
+            .iter()
+            .any(|c| c.start_tick == 3_840)
+    );
 }
 
 #[test]

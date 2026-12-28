@@ -133,8 +133,8 @@ impl Project {
         self.duplicate_time(section.start_tick, section.end_tick)
     }
 
-    /// Copy to an original boundary. Duplicate and rotate on a draft so a
-    /// refused move (for example, a frozen track) leaves no extra bars.
+    /// Copy directly to an original boundary on a draft so a refused edit
+    /// leaves no extra bars.
     pub fn copy_section_to(&mut self, marker_id: u64, before: u64) -> Result<u64, &'static str> {
         let section = self
             .section(marker_id)
@@ -143,6 +143,9 @@ impl Project {
         if (start..end).contains(&before) && before != start {
             return Err("Choose a section boundary");
         }
+        before
+            .checked_add(section.length_ticks())
+            .ok_or("Song too long")?;
         let mut draft = self.clone();
         if !draft.copy_time_to(start, end, before) {
             return Err("This section would expand a loop beyond the project limit");

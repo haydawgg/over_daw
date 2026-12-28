@@ -70,7 +70,7 @@ pub struct BatchPreview {
     skipped: Vec<String>,
     description: String,
     warnings: Vec<String>,
-    media_receipt: Vec<(String, Option<u128>)>,
+    media_receipt: MediaReceipt,
 }
 
 fn classify(result: &mut Value, policy: &Policy) {
@@ -176,46 +176,53 @@ impl BatchPreview {
     }
 }
 
-fn file_digest(path: &str) -> Option<u128> {
-    let bytes = std::fs::read(path).ok()?;
-    let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
-    for &b in &bytes {
-        hash ^= u128::from(b);
-        hash = hash.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+type MediaReceipt = Vec<(std::path::PathBuf, Option<[u8; 32]>)>;
+
+fn file_digest(path: &std::path::Path) -> Result<Option<[u8; 32]>, String> {
+    use sha2::{Digest, Sha256};
+    let error =
+        || "Could not verify source audio. Check the file and stage a new preview.".to_owned();
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        _ => return Err(error()),
     }
-    Some(hash ^ (bytes.len() as u128))
+    // Stream large recordings instead of allocating the entire file on Apply.
+    let mut file = std::fs::File::open(path).map_err(|_| error())?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash).map_err(|_| error())?;
+    Ok(Some(hash.finalize().into()))
 }
 
-fn capture_new_media_receipt(before: &Project, after: &Project) -> Vec<(String, Option<u128>)> {
+fn capture_new_media_receipt(
+    before: &Project,
+    after: &Project,
+    origin: Option<&std::path::Path>,
+) -> Result<MediaReceipt, String> {
+    let root = origin
+        .and_then(std::path::Path::parent)
+        .unwrap_or(std::path::Path::new("."));
     let collect = |p: &Project| {
-        let mut set = std::collections::BTreeSet::new();
-        for t in &p.tracks {
-            for c in &t.audio_clips {
-                if !c.file_path.is_empty() {
-                    set.insert(c.file_path.clone());
-                }
-            }
-            for cfg in t.clap_instrument.iter().chain(&t.clap_effects) {
-                if let Some(r) = daw_engine::sample_refs::sampler_sample_ref(&cfg.state_blob)
-                    && !r.path.is_empty()
-                {
-                    set.insert(r.path);
-                }
-            }
-        }
-        set
+        p.tracks
+            .iter()
+            .flat_map(|t| t.audio_clips.iter().chain(&t.frozen))
+            .map(|c| c.file_path.clone())
+            .chain(daw_engine::sample_refs::project_sample_paths(p))
+            .filter(|path| !path.is_empty())
+            .map(|path| root.join(path))
+            .collect::<std::collections::BTreeSet<_>>()
     };
     let old_paths = collect(before);
     let new_paths = collect(after);
     new_paths
         .difference(&old_paths)
-        .map(|p| (p.clone(), file_digest(p)))
+        .map(|p| Ok((p.clone(), file_digest(p)?)))
         .collect()
 }
 
-fn verify_media_receipt(receipt: &[(String, Option<u128>)]) -> Result<(), String> {
+fn verify_media_receipt(receipt: &MediaReceipt) -> Result<(), String> {
     for (path, expected) in receipt {
-        if file_digest(path) != *expected {
+        if file_digest(path)? != *expected {
             return Err(
                 "Source audio changed since this preview was staged. Run a new dry run to pick up the updated file.".into(),
             );
@@ -337,7 +344,7 @@ pub(super) fn stage(
         result["preview_id"] = Value::Null;
         return Ok(result);
     }
-    let media_receipt = capture_new_media_receipt(&before, &after);
+    let media_receipt = capture_new_media_receipt(&before, &after, host.project_path())?;
     if !alternative {
         host.memory().expire_others();
     }

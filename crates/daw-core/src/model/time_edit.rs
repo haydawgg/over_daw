@@ -548,7 +548,9 @@ impl Project {
         if end_tick <= start_tick {
             return true;
         }
-        if self.loop_edit_refused(dest_tick, dest_tick) {
+        if self.loop_edit_refused(start_tick, end_tick)
+            || self.loop_edit_refused(dest_tick, dest_tick)
+        {
             return false;
         }
         // Pin the section boundaries so the copy plays exactly what the
@@ -569,9 +571,8 @@ impl Project {
         // Snapshot the section (IDs are placeholders, reassigned on insert).
         let mut midi_copies: Vec<(usize, Clip)> = Vec::new();
         let mut audio_copies: Vec<(usize, AudioClip)> = Vec::new();
-        // Tracks whose frozen render overlaps the destination: the baked file
-        // gains no duplicated audio in the inserted space, so the freeze
-        // is dropped (source clips duplicate in lockstep below).
+        // The baked file cannot play copies made from the source range.
+        // insert_time separately drops freezes straddling the destination.
         let mut frozen_invalidated: Vec<usize> = Vec::new();
         let mut auto_copies: Vec<(usize, u8, Option<usize>, AutomationPoint)> = Vec::new();
         let mut send_auto_copies: Vec<(usize, u64, AutomationPoint)> = Vec::new();
@@ -580,8 +581,8 @@ impl Project {
         for (index, track) in self.tracks.iter().enumerate() {
             let track = &**track;
             if let Some(frozen) = &track.frozen
-                && frozen.start_tick < dest_tick
-                && frozen.end_tick() > dest_tick
+                && frozen.start_tick < end_tick
+                && frozen.end_tick() > start_tick
             {
                 frozen_invalidated.push(index);
             }
