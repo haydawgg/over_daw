@@ -106,15 +106,12 @@ impl Project {
         points
     }
 
-    /// Removes points in `[start_tick, end_tick]` from a named destination
-    /// lane (duplicate follow overwrites the copied clip's span).
-    fn clear_automation_span_for_key(
-        track: &mut Track,
+    /// A track's existing lane for `key`.
+    fn automation_lane_for_key<'a>(
+        track: &'a mut Track,
         key: &AutoLaneKey,
-        start_tick: u64,
-        end_tick: u64,
-    ) {
-        let lane = match key {
+    ) -> Option<&'a mut AutomationLane> {
+        match key {
             AutoLaneKey::Volume => Some(&mut track.volume_automation),
             AutoLaneKey::Pan => Some(&mut track.pan_automation),
             AutoLaneKey::Send { return_id } => track
@@ -127,10 +124,57 @@ impl Project {
                 .iter_mut()
                 .find(|param| param.slot == *slot && param.param_id == *param_id)
                 .map(|param| &mut param.lane),
+        }
+    }
+
+    /// After a copy landed on its own lane, restores what the lane played
+    /// before and after the copied span. The copy's first point would
+    /// otherwise pull the original phrase's last segment toward it, and its
+    /// last point would bend the way to the next one. `before` is the lane
+    /// without the copy.
+    fn keep_automation_around_copy(
+        lane: &mut AutomationLane,
+        before: &AutomationLane,
+        span_start: u64,
+        span_end: u64,
+        delta_ticks: i64,
+    ) {
+        let start = span_start.saturating_add_signed(delta_ticks);
+        let end = span_end.saturating_add_signed(delta_ticks);
+        let (Some(first), Some(tail)) = (before.value_at(span_start), before.value_at(end)) else {
+            return;
         };
-        if let Some(lane) = lane {
-            lane.points
-                .retain(|point| point.tick < start_tick || point.tick > end_tick);
+        let differs = |lane: &AutomationLane, tick: u64, value: f32| {
+            lane.value_at(tick)
+                .is_some_and(|now| (now - value).abs() > 1e-6)
+        };
+        let set = |lane: &mut AutomationLane, tick: u64, value: f32, curve: f32| {
+            let index = lane.insert_point(tick, value);
+            lane.points[index].curve = curve;
+        };
+        let missing = |lane: &AutomationLane, tick: u64| {
+            lane.points.binary_search_by_key(&tick, |p| p.tick).is_err()
+        };
+        // The two values meet as a step, one tick wide.
+        if let Some(edge) = start.checked_sub(1)
+            && let Some(held) = before.value_at(edge)
+        {
+            if missing(lane, start) && (differs(lane, start, first) || differs(lane, edge, held)) {
+                set(lane, start, first, before.split_curve_at(span_start));
+            }
+            if missing(lane, edge) && differs(lane, edge, held) {
+                set(lane, edge, held, 0.0);
+            }
+        }
+        if differs(lane, end, tail) {
+            let edge = end - 1;
+            if edge > start
+                && missing(lane, edge)
+                && let Some(last) = lane.value_at(edge)
+            {
+                set(lane, edge, last, 0.0);
+            }
+            set(lane, end, tail, before.split_curve_at(end));
         }
     }
 
@@ -379,12 +423,31 @@ impl Project {
                 keys.push(transfer.key.clone());
             }
         }
+        let mut before = Vec::new();
         if let Some(track) = self.track_mut(to_track) {
-            for key in &keys {
-                Self::clear_automation_span_for_key(track, key, dest_start, dest_end);
+            for key in keys {
+                if let Some(lane) = Self::automation_lane_for_key(track, &key) {
+                    let original = (from_track == to_track).then(|| lane.clone());
+                    lane.points
+                        .retain(|point| point.tick < dest_start || point.tick > dest_end);
+                    before.extend(original.map(|lane| (key, lane)));
+                }
             }
         }
         self.insert_automation_points(to_track, copied);
+        if let Some(track) = self.track_mut(to_track).filter(|_| !before.is_empty()) {
+            for (key, original) in before {
+                if let Some(lane) = Self::automation_lane_for_key(track, &key) {
+                    Self::keep_automation_around_copy(
+                        lane,
+                        &original,
+                        span_start,
+                        span_end,
+                        delta_ticks,
+                    );
+                }
+            }
+        }
     }
 
     /// Removes automation points inside `[span_start, span_end)` on a track
