@@ -226,9 +226,19 @@ pub(super) fn clips(
             if !a.contains_key("fade_in") && !a.contains_key("fade_out") {
                 return Err("Specify fade_in or fade_out".into());
             }
-            for (key, dest) in [
-                ("fade_in", &mut c.fade_in_ticks),
-                ("fade_out", &mut c.fade_out_ticks),
+            for (key, dest, off, sliced) in [
+                (
+                    "fade_in",
+                    &mut c.fade_in_ticks,
+                    &mut c.fade_in_offset_ticks,
+                    &mut c.fade_in_sliced,
+                ),
+                (
+                    "fade_out",
+                    &mut c.fade_out_ticks,
+                    &mut c.fade_out_offset_ticks,
+                    &mut c.fade_out_sliced,
+                ),
             ] {
                 if let Some(v) = a.get(key) {
                     *dest = if v == 0 {
@@ -236,9 +246,13 @@ pub(super) fn clips(
                     } else {
                         parse_duration(v, &meter, start)?
                     };
+                    *off = 0;
+                    *sliced = false;
                 }
             }
-            if c.fade_in_ticks.saturating_add(c.fade_out_ticks) > len {
+            let vis_in = c.fade_in_ticks.saturating_sub(c.fade_in_offset_ticks);
+            let vis_out = c.fade_out_ticks.saturating_sub(c.fade_out_offset_ticks);
+            if vis_in.saturating_add(vis_out) > len {
                 return Err("Fades exceed clip length".into());
             }
             c.clamp_fades();

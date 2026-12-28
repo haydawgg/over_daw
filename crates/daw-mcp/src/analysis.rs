@@ -71,6 +71,8 @@ pub struct TrackAnalysisDto {
     pub track_id: u64,
     pub name: String,
     pub muted: bool,
+    pub audible_in_mix: bool,
+    pub wet_only: bool,
     pub has_content: bool,
     /// An unmuted playback clip overlaps the musical range, excluding the tail.
     pub has_content_in_range: bool,
@@ -376,7 +378,14 @@ fn bounce_with_stem_renderer(
     let mut track_reports = Vec::new();
     let mut stem_failures = Vec::new();
     if analyze_tracks {
+        // Render every stem over the exact same tick bounds as the mix bounce
+        // so FullSong stems never shrink to an individual track's last clip
+        // and skew RMS/FFT hop/listen_cues.
+        let mut stem_project = project.clone();
+        stem_project.transport.loop_region.start_tick = start_tick;
+        stem_project.transport.loop_region.end_tick = end_tick;
         let stem_cfg = ExportConfig {
+            range: ExportRange::LoopRegion,
             format: WavFormat::Float32,
             ..config
         };
@@ -389,7 +398,7 @@ fn bounce_with_stem_renderer(
                 })
             };
             let stem_summary = match render_stem(
-                project,
+                &stem_project,
                 &stem_path,
                 stem_cfg,
                 ExportOptions {
@@ -425,7 +434,8 @@ fn bounce_with_stem_renderer(
             };
             let has_content = !track.clips.is_empty() || !track.playback_audio_clips().is_empty();
             let has_content_in_range = in_range(track);
-            if musical_review && !audible(track) {
+            let is_audible = audible(track);
+            if musical_review && !is_audible {
                 inaudible_skipped.push(track.id);
             } else if musical_review {
                 review_stems.push(review::Stem::measure(
@@ -436,10 +446,35 @@ fn bounce_with_stem_renderer(
             }
             let (peak_amp, rms_amp) = peak_and_rms(&stem_audio);
             let peak = stem_summary.peak_amplitude.max(peak_amp);
+            let dry_silent = peak < SILENCE_PEAK_THRESHOLD;
+            let has_live_send_to_master = track.sends.iter().any(|s| {
+                s.level > 0.0
+                    && s.pre_fader
+                    && project
+                        .track(s.return_id)
+                        .is_some_and(|ret| crate::tools::master_path(project, ret))
+            }) || track.send_automation.iter().any(|lane| {
+                lane.lane.is_active()
+                    && track
+                        .sends
+                        .iter()
+                        .any(|s| s.return_id == lane.return_id && s.pre_fader)
+                    && project
+                        .track(lane.return_id)
+                        .is_some_and(|ret| crate::tools::master_path(project, ret))
+            });
+            let wet_only = is_audible
+                && has_content_in_range
+                && dry_silent
+                && track.volume <= 0.0
+                && !track.volume_automation.is_active()
+                && has_live_send_to_master;
             track_reports.push(TrackAnalysisDto {
                 track_id: track.id,
                 name: track.name.clone(),
                 muted: track.muted,
+                audible_in_mix: is_audible,
+                wet_only,
                 has_content,
                 has_content_in_range,
                 peak_dbfs: amp_to_db(peak),
@@ -450,9 +485,7 @@ fn bounce_with_stem_renderer(
                     stem_audio.right_slice(),
                     Some(96),
                 ),
-                silent_warning: !track.muted
-                    && has_content_in_range
-                    && peak < SILENCE_PEAK_THRESHOLD,
+                silent_warning: is_audible && has_content_in_range && dry_silent && !wet_only,
             });
         }
     }
@@ -513,6 +546,11 @@ fn bounce_with_stem_renderer(
                 "Track {:?} (id {}) has clips and is unmuted, but rendered silent (check instrument/SoundFont/notes).",
                 tr.name, tr.track_id
             ));
+        } else if tr.wet_only {
+            diagnostics.push(format!(
+                "Track {:?} (id {}) is wet-only (volume 0 with active pre-fader send to a return); its isolated dry stem is silent.",
+                tr.name, tr.track_id
+            ));
         }
     }
 
@@ -529,7 +567,11 @@ fn bounce_with_stem_renderer(
         ]
     };
     for (i, left) in track_reports.iter().enumerate() {
-        if left.muted || !left.has_content_in_range || left.silent_warning {
+        if !left.audible_in_mix
+            || !left.has_content_in_range
+            || left.silent_warning
+            || left.wet_only
+        {
             continue;
         }
         if left.rms_dbfs < mix.rms_dbfs - 30. {
@@ -539,9 +581,10 @@ fn bounce_with_stem_renderer(
             ));
         }
         for right in &track_reports[..i] {
-            if right.muted
+            if !right.audible_in_mix
                 || !right.has_content_in_range
                 || right.silent_warning
+                || right.wet_only
                 || (left.rms_dbfs - right.rms_dbfs).abs() > 12.
             {
                 continue;
@@ -1402,6 +1445,79 @@ mod tests {
         );
         assert!(render(1., "invalid.wav").unwrap_err().contains("ceiling"));
         assert!(!dir.path().join("invalid.wav").exists());
+    }
+
+    #[test]
+    fn solo_masked_wet_only_and_song_vs_loop_stem_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut project = short_loop();
+        // Keep only the first track with notes inside [0, 480) so song and loop share exact bounds.
+        let keep = project.tracks[0].id;
+        project.tracks.truncate(1);
+        project.tracks[0].clips.truncate(1);
+        project.tracks[0].clips[0].start_tick = 0;
+        project.tracks[0].clips[0].length_ticks = 480;
+        project.transport.loop_region.start_tick = 0;
+        project.transport.loop_region.end_tick = 480;
+
+        let masked = project.add_track("Masked").unwrap();
+        project.add_clip(masked, "Muted by solo", 0, 480).unwrap();
+        let wet = project.add_track("WetOnly").unwrap();
+        project.add_clip(wet, "Send only", 0, 480).unwrap();
+        let ret = project.add_return_track("Verb").unwrap();
+        project.track_mut(wet).unwrap().volume = 0.0;
+        assert!(project.set_send_level_and_tap(wet, ret, 0.8, Some(true)));
+        project.track_mut(keep).unwrap().solo = true;
+
+        let args_loop = json!({
+            "output_path": dir.path().join("loop.wav"),
+            "range": "loop",
+            "tail_secs": 0.0,
+        });
+        let args_song = json!({
+            "output_path": dir.path().join("song.wav"),
+            "range": "song",
+            "tail_secs": 0.0,
+        });
+        let loop_rep =
+            bounce_and_analyze_project(&project, None, args_loop.as_object().unwrap()).unwrap();
+        let song_rep =
+            bounce_and_analyze_project(&project, None, args_song.as_object().unwrap()).unwrap();
+
+        let find = |rep: &Value, id: u64| {
+            rep["tracks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["track_id"] == id)
+                .unwrap()
+                .clone()
+        };
+        let loop_keep = find(&loop_rep, keep);
+        let song_keep = find(&song_rep, keep);
+        assert!(
+            (loop_keep["rms_dbfs"].as_f64().unwrap() - song_keep["rms_dbfs"].as_f64().unwrap())
+                .abs()
+                < 0.05,
+            "loop={loop_keep} song={song_keep}"
+        );
+        let masked_tr = find(&loop_rep, masked);
+        assert_eq!(masked_tr["audible_in_mix"], false);
+        assert_eq!(masked_tr["silent_warning"], false);
+
+        // Now clear solo so the wet-only track is audible in the mix via its pre-fader send.
+        project.track_mut(keep).unwrap().solo = false;
+        let args_wet = json!({
+            "output_path": dir.path().join("wet.wav"),
+            "range": "loop",
+            "tail_secs": 0.0,
+        });
+        let wet_rep =
+            bounce_and_analyze_project(&project, None, args_wet.as_object().unwrap()).unwrap();
+        let wet_tr = find(&wet_rep, wet);
+        assert_eq!(wet_tr["audible_in_mix"], true);
+        assert_eq!(wet_tr["wet_only"], true, "{wet_tr}");
+        assert_eq!(wet_tr["silent_warning"], false, "{wet_tr}");
     }
 }
 

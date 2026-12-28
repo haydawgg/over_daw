@@ -167,6 +167,10 @@ impl Project {
             gain: default_audio_clip_gain(),
             fade_in_ticks: 0,
             fade_out_ticks: 0,
+            fade_in_offset_ticks: 0,
+            fade_out_offset_ticks: 0,
+            fade_in_sliced: false,
+            fade_out_sliced: false,
             fade_in_curve: FadeCurve::EqualPower,
             fade_out_curve: FadeCurve::EqualPower,
             looped: false,
@@ -650,15 +654,6 @@ impl Project {
                     let start_tick = piece.start_tick;
                     pieces.push((piece, start_tick));
                 }
-            }
-        }
-        let piece_count = pieces.len();
-        for (index, (piece, _)) in pieces.iter_mut().enumerate() {
-            if index > 0 {
-                piece.fade_in_ticks = 0;
-            }
-            if index + 1 < piece_count {
-                piece.fade_out_ticks = 0;
             }
         }
         let orig_active = original.active_take;

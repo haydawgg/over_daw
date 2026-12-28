@@ -512,21 +512,32 @@ impl TimelineView {
                         .iter()
                         .filter_map(|&(t, id)| project.audio_clip(t, id))
                         .fold(requested, |n, c| {
-                            n.min(c.length_ticks.saturating_sub(if fade_out {
-                                c.fade_in_ticks
+                            let opposite = if fade_out {
+                                c.fade_in_ticks.saturating_sub(c.fade_in_offset_ticks)
                             } else {
-                                c.fade_out_ticks
-                            }))
+                                c.fade_out_ticks.saturating_sub(c.fade_out_offset_ticks)
+                            };
+                            n.min(c.length_ticks.saturating_sub(opposite))
                         });
                     for (t, id) in ids {
                         let c = project.audio_clip_mut(t, id).unwrap();
-                        let value = if fade_out {
-                            &mut c.fade_out_ticks
+                        let (value, off, sliced) = if fade_out {
+                            (
+                                &mut c.fade_out_ticks,
+                                &mut c.fade_out_offset_ticks,
+                                &mut c.fade_out_sliced,
+                            )
                         } else {
-                            &mut c.fade_in_ticks
+                            (
+                                &mut c.fade_in_ticks,
+                                &mut c.fade_in_offset_ticks,
+                                &mut c.fade_in_sliced,
+                            )
                         };
-                        out.audio_clips_dirty |= *value != amount;
+                        out.audio_clips_dirty |= *value != amount || *off != 0 || *sliced;
                         *value = amount;
+                        *off = 0;
+                        *sliced = false;
                     }
                     let (from, to) = if fade_out {
                         (end.saturating_sub(amount), end)

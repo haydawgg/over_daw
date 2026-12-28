@@ -229,6 +229,13 @@ impl DawApp {
         self.coproducer.journal = Default::default();
     }
 
+    pub(crate) fn sync_coproducer_followed_arming(&mut self) {
+        if let Some(preview) = &mut self.coproducer.preview {
+            preview.sync_followed_arming(&self.project);
+        }
+        self.coproducer.memory.sync_followed_arming(&self.project);
+    }
+
     pub(crate) fn stop_coproducer_server(&mut self) {
         self.cancel_audition();
         self.stop_reference();

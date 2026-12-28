@@ -418,15 +418,85 @@ pub fn resolve_param_updates(
         if spec.readonly {
             return Err(format!("parameter {:?} is read-only", spec.name));
         }
-        let clamped = num.clamp(spec.min, spec.max);
-        let final_val = if spec.stepped {
-            clamped.round()
-        } else {
-            clamped
-        };
+        if num < spec.min || num > spec.max {
+            let hint = if spec.unit == "%" && num > spec.max && num <= 100.0 {
+                format!("; use {:.4} for {num}%", num / 100.0)
+            } else {
+                String::new()
+            };
+            return Err(format!(
+                "parameter {:?} expects {}..={} (got {num}{hint})",
+                spec.name, spec.min, spec.max
+            ));
+        }
+        let final_val = if spec.stepped { num.round() } else { num };
         resolved.push((spec.id, final_val));
     }
     Ok(resolved)
+}
+
+/// Short FNV-1a 64-bit fingerprint for distinguishing inline PCM blobs with no path.
+fn fnv1a_64(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Returns effective sample identity metadata for a built-in Sampler `state_blob`.
+#[must_use]
+pub fn inspect_builtin_sample(plugin_id: &str, state_blob: &[u8]) -> Option<Value> {
+    if plugin_id != daw_plugins::SAMPLER_ID {
+        return None;
+    }
+    if let Some(sample_ref) = daw_engine::sample_refs::sampler_sample_ref(state_blob) {
+        let name = std::path::Path::new(&sample_ref.path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&sample_ref.path)
+            .to_owned();
+        return Some(serde_json::json!({
+            "kind": "file",
+            "name": name,
+            "path": sample_ref.path,
+            "start_frame": sample_ref.start_frame,
+            "frames": sample_ref.frames,
+        }));
+    }
+    let odx1_pos = state_blob.windows(4).position(|w| w == b"ODX1")?;
+    let payload = &state_blob[odx1_pos..];
+    if payload.len() <= 8 {
+        return None;
+    }
+    Some(serde_json::json!({
+        "kind": "inline",
+        "fingerprint": fnv1a_64(payload),
+        "bytes": payload.len(),
+    }))
+}
+
+/// Human-readable sample identity label for preview summaries.
+#[must_use]
+pub fn builtin_sample_label(plugin_id: &str, state_blob: &[u8]) -> Option<String> {
+    let info = inspect_builtin_sample(plugin_id, state_blob)?;
+    if info["kind"] == "file" {
+        let name = info["name"].as_str().unwrap_or("sample");
+        let start = info["start_frame"].as_u64().unwrap_or(0);
+        let frames = info["frames"].as_u64().unwrap_or(0);
+        if start > 0 || frames > 0 {
+            Some(format!(
+                "{name} [{start}..{}]",
+                start.saturating_add(frames)
+            ))
+        } else {
+            Some(name.to_owned())
+        }
+    } else {
+        let fp = info["fingerprint"].as_str().unwrap_or("?");
+        Some(format!("inline PCM ({})", &fp[..fp.len().min(8)]))
+    }
 }
 
 /// Rebuilds a built-in `ODP1` state blob with `updates` merged over `existing_blob`, preserving `ODX1` payloads.
@@ -490,6 +560,8 @@ fn param_dto_from_spec(spec: &ParamSpec, value: f64) -> ParamDto {
         Unit::DelayDivision => "division",
         Unit::Plain => "",
     };
+    let mut display = String::new();
+    let _ = spec.format(final_val, &mut display);
     ParamDto {
         id: spec.id,
         name: spec.name.to_owned(),
@@ -500,13 +572,7 @@ fn param_dto_from_spec(spec: &ParamSpec, value: f64) -> ParamDto {
         stepped: spec.stepped,
         readonly: false,
         unit: unit.to_owned(),
-        display: if spec.unit == Unit::DelayDivision {
-            daw_plugins::host_api::delay::DIVISIONS[final_val as usize]
-                .0
-                .to_owned()
-        } else {
-            format!("{final_val:.2} {unit}").trim().to_owned()
-        },
+        display,
     }
 }
 
@@ -560,5 +626,18 @@ mod tests {
         let after = inspect_builtin_params(&cfg.plugin_id, &updated_blob).unwrap();
         assert!((after.iter().find(|p| p.name == "Kick Tune").unwrap().value - 48.0).abs() < 1e-6);
         assert!((after.iter().find(|p| p.name == "Drive").unwrap().value - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn percent_params_format_and_reject_out_of_range() {
+        let cfg = resolve_plugin_config("reverb", &[], Some(false)).unwrap();
+        let params = inspect_builtin_params(&cfg.plugin_id, &cfg.state_blob).unwrap();
+        let mix = params.iter().find(|p| p.name == "Mix").unwrap();
+        assert_eq!(mix.display, "30 %");
+        let mut bad = Map::new();
+        bad.insert("Mix".to_owned(), Value::from(25.0));
+        let err = resolve_param_updates(&params, &bad).unwrap_err();
+        assert!(err.contains("0..=1"), "{err}");
+        assert!(err.contains("0.2500"), "{err}");
     }
 }

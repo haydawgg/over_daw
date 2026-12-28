@@ -144,29 +144,16 @@ impl Project {
             return Err("Choose a section boundary");
         }
         let mut draft = self.clone();
-        let copy_end = end
-            .checked_add(section.length_ticks())
-            .ok_or("Song too long")?;
-        if !draft.duplicate_time(start, end) {
+        if !draft.copy_time_to(start, end, before) {
             return Err("This section would expand a loop beyond the project limit");
         }
         let id = draft
             .markers
             .iter()
             .rev()
-            .find(|m| m.tick == end)
+            .find(|m| m.tick == before)
             .ok_or("Could not copy the section marker")?
             .id;
-        if before != end {
-            let target = if before > end {
-                before
-                    .checked_add(section.length_ticks())
-                    .ok_or("Song too long")?
-            } else {
-                before
-            };
-            draft.move_section(end, copy_end, target)?;
-        }
         *self = draft;
         Ok(id)
     }

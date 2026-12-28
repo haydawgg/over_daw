@@ -66,17 +66,26 @@ pub(super) fn scan(project: &Project) -> Report {
     };
     let mut fill_budget = 400_000;
     let mut budget = 200_000;
+    let solo_active = project.tracks.iter().any(|t| t.solo && !t.is_return());
     for track in &project.tracks {
         if track.clips.is_empty() && track.playback_audio_clips().is_empty() {
+            continue;
+        }
+        if !daw_mcp::tools::master_path(project, track)
+            || (solo_active && !Track::solo_audible(track, &project.tracks))
+        {
             continue;
         }
         let work = if track.is_frozen() {
             0
         } else {
-            track
-                .clips
-                .iter()
-                .fold(track.clips.len(), |n, c| n.saturating_add(c.notes.len()))
+            track.clips.iter().fold(track.clips.len(), |n, c| {
+                if c.muted {
+                    n
+                } else {
+                    n.saturating_add(c.notes.len())
+                }
+            })
         };
         if work > 50_000 || work > budget {
             report.limited = true;
@@ -84,12 +93,6 @@ pub(super) fn scan(project: &Project) -> Report {
             continue;
         }
         budget -= work;
-        if !daw_mcp::tools::master_path(project, track)
-            || (project.tracks.iter().any(|t| t.solo && !t.is_return())
-                && !Track::solo_audible(track, &project.tracks))
-        {
-            continue;
-        }
         report.energy.count(track, &meter);
         if !track.accepts_clips() || track.clips.is_empty() {
             continue;

@@ -287,6 +287,51 @@ fn two_section_arrangements_warn() {
 }
 
 #[test]
+fn aba_and_audio_only_breakdowns_do_not_report_two_sections() {
+    // 12-bar A-B-A with hook -> audio-only breakdown -> hook.
+    let mut h = empty();
+    let drums = h.project.add_track("Drums").unwrap();
+    let audio = h.project.add_track("Break").unwrap();
+    let hook1 = h.project.add_clip(drums, "Hook A", 0, 4 * 3_840).unwrap();
+    h.project.add_note(drums, hook1, 36, 100, 0, 120).unwrap();
+    h.project
+        .add_note(drums, hook1, 36, 100, 3_840, 120)
+        .unwrap();
+    h.project
+        .add_note(drums, hook1, 36, 100, 2 * 3_840, 120)
+        .unwrap();
+    h.project
+        .add_note(drums, hook1, 36, 100, 3 * 3_840, 120)
+        .unwrap();
+    h.project
+        .add_audio_clip(audio, "Audio Break", "break.wav", 4 * 3_840, 4 * 3_840)
+        .unwrap();
+    let hook2 = h
+        .project
+        .add_clip(drums, "Hook A2", 8 * 3_840, 4 * 3_840)
+        .unwrap();
+    h.project.add_note(drums, hook2, 36, 100, 0, 120).unwrap();
+    h.project
+        .add_note(drums, hook2, 36, 100, 3_840, 120)
+        .unwrap();
+    h.project
+        .add_note(drums, hook2, 36, 100, 2 * 3_840, 120)
+        .unwrap();
+    h.project
+        .add_note(drums, hook2, 36, 100, 3 * 3_840, 120)
+        .unwrap();
+    let report = run(&mut h, "beat_report", json!({}));
+    assert!(
+        !codes(&report, "warn").contains("two_section_arrangement"),
+        "{report:#}"
+    );
+    assert!(
+        !codes(&report, "warn").contains("flat_arrangement"),
+        "{report:#}"
+    );
+}
+
+#[test]
 fn window_arguments_are_validated_and_bounded() {
     let mut h = empty();
     let r = run(&mut h, "beat_report", json!({}));

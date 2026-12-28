@@ -955,18 +955,22 @@ fn section_layout(shapes: &[PartShape], bars: usize) -> Vec<String> {
 /// Arrangement, development and melody: what separates a finished song from
 /// a loop that passes beat_report.
 fn craft_checks(card: &mut Card, shapes: &[PartShape], bars: usize, brief: &Brief) {
-    // Sections: distinct combinations of playing parts that last 2+ bars.
+    // Sections: contiguous passages of playing parts that last 2+ bars.
     if bars >= 8 {
-        let mut counts: HashMap<Vec<usize>, usize> = HashMap::new();
+        let mut runs: Vec<(usize, usize, Vec<usize>)> = Vec::new();
         for bar in 0..bars {
             let set: Vec<usize> = (0..shapes.len())
                 .filter(|&i| shapes[i].bars.get(bar).is_some_and(|&b| b != 0))
                 .collect();
-            if !set.is_empty() {
-                *counts.entry(set).or_default() += 1;
+            match runs.last_mut() {
+                Some((_, end, last)) if *last == set => *end = bar,
+                _ => runs.push((bar, bar, set)),
             }
         }
-        let sections = counts.values().filter(|&&n| n >= 2).count();
+        let sections = runs
+            .iter()
+            .filter(|(a, b, set)| !set.is_empty() && b - a + 1 >= 2)
+            .count();
         card.add(
             "craft",
             "sections",
@@ -977,7 +981,7 @@ fn craft_checks(card: &mut Card, shapes: &[PartShape], bars: usize, brief: &Brie
                 _ => 8.,
             }),
             format!(
-                "{sections} section(s) with different parts playing (3+ for full points): {}",
+                "{sections} section passage(s) (3+ for full points): {}",
                 section_layout(shapes, bars).join("; ")
             ),
         );
@@ -1122,7 +1126,11 @@ fn balance(card: &mut Card, audio: &Value) {
         .into_iter()
         .flatten()
         .filter(|t| {
-            t["has_content_in_range"] == true && t["muted"] != true && t["silent_warning"] != true
+            t["has_content_in_range"] == true
+                && t["muted"] != true
+                && t["audible_in_mix"] != false
+                && t["wet_only"] != true
+                && t["silent_warning"] != true
         })
         .filter_map(|t| Some((t["name"].as_str()?, t["peak_dbfs"].as_f64()?)))
         .filter(|(_, peak)| peak.is_finite())

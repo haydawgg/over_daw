@@ -78,20 +78,20 @@ pub(super) fn fade_handle_centers(
 ) -> [(bool, egui::Pos2); 2] {
     let y = (cr.top() + CLIP_HEADER_HEIGHT + 5.0).min(cr.bottom() - 4.0);
     let inner = (cr.left() + 6.0)..=(cr.right() - 6.0).max(cr.left() + 6.0);
+    let vis_in = ac.fade_in_ticks.saturating_sub(ac.fade_in_offset_ticks);
+    let vis_out = ac.fade_out_ticks.saturating_sub(ac.fade_out_offset_ticks);
     [
         (
             false,
             egui::pos2(
-                (cr.left() + ac.fade_in_ticks as f32 * px_per_tick)
-                    .clamp(*inner.start(), *inner.end()),
+                (cr.left() + vis_in as f32 * px_per_tick).clamp(*inner.start(), *inner.end()),
                 y,
             ),
         ),
         (
             true,
             egui::pos2(
-                (cr.right() - ac.fade_out_ticks as f32 * px_per_tick)
-                    .clamp(*inner.start(), *inner.end()),
+                (cr.right() - vis_out as f32 * px_per_tick).clamp(*inner.start(), *inner.end()),
                 y,
             ),
         ),

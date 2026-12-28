@@ -240,7 +240,10 @@ fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut EventBudget) -> Vec<Part<
     let (ws, we) = (grid.begin(), grid.end());
     let mut events = Vec::new();
     for c in t.clips.iter().filter(|c| {
-        !c.muted && c.start_tick < we && c.start_tick.saturating_add(c.length_ticks) > ws
+        !t.is_frozen()
+            && !c.muted
+            && c.start_tick < we
+            && c.start_tick.saturating_add(c.length_ticks) > ws
     }) {
         for (n, x, y) in c.note_occurrences_in(ws.saturating_sub(c.start_tick), we - c.start_tick) {
             let start = c.start_tick.saturating_add(x);
@@ -281,7 +284,7 @@ fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut EventBudget) -> Vec<Part<
     if !pitched.is_empty() {
         parts.push(make_part(t, grid, pitched, true));
     }
-    if !events.is_empty() || !t.audio_clips.is_empty() {
+    if !events.is_empty() || !t.playback_audio_clips().is_empty() {
         parts.push(make_part(t, grid, events, false));
     }
     parts
@@ -296,7 +299,11 @@ fn make_part<'a>(t: &'a Track, grid: &Grid, mut events: Vec<Ev>, pitched_rack: b
         midi[bar].push((e.pitch, e.start - grid.starts[bar], e.velocity));
     }
     let mut audio = vec![Vec::new(); grid.count()];
-    for c in t.audio_clips.iter().filter(|c| !c.muted && !pitched_rack) {
+    for c in t
+        .playback_audio_clips()
+        .iter()
+        .filter(|c| !c.muted && !pitched_rack)
+    {
         let (s, e) = (c.start_tick, c.start_tick.saturating_add(c.length_ticks));
         if s >= we || e <= ws {
             continue;
@@ -422,10 +429,6 @@ pub(super) fn full_report(p: &Project, a: &Map<String, Value>) -> Result<Value, 
         for t in &p.tracks {
             if t.muted {
                 skipped.push(json!({"track_id":t.id,"track":t.name,"reason":"muted"}));
-                continue;
-            }
-            if t.is_frozen() {
-                skipped.push(json!({"track_id":t.id,"track":t.name,"reason":"frozen; its rendered audio is not analyzed"}));
                 continue;
             }
             parts.extend(
@@ -922,12 +925,27 @@ fn lint_arrangement(r: &mut Report, grid: &Grid, parts: &[Part], mix: &[u64]) {
             Value::Null,
         );
     }
-    // Sections: distinct sets of playing parts that last 2+ bars in all.
-    let mut bars_per_set: HashMap<&Vec<u64>, usize> = HashMap::new();
-    for s in sets.iter().filter(|s| !s.is_empty()) {
-        *bars_per_set.entry(s).or_default() += 1;
+    // Sections: contiguous non-empty passages lasting 2+ bars so A-B-A counts as 3.
+    let deduped: Vec<Vec<u64>> = sets
+        .iter()
+        .map(|s| {
+            let mut v = s.clone();
+            v.dedup();
+            v
+        })
+        .collect();
+    let mut runs: Vec<(usize, usize, &Vec<u64>)> = Vec::new();
+    for (i, s) in deduped.iter().enumerate() {
+        match runs.last_mut() {
+            Some((_, end, last)) if *last == s => *end = i,
+            _ => runs.push((i, i, s)),
+        }
     }
-    let sections = bars_per_set.values().filter(|&&n| n >= 2).count();
+    let long_non_empty: Vec<_> = runs
+        .iter()
+        .filter(|&&(a, b, s)| !s.is_empty() && b - a + 1 >= 2)
+        .collect();
+    let sections = long_non_empty.len();
     if count >= 8 && sections == 2 {
         let name = |id: &u64| {
             parts
@@ -935,13 +953,6 @@ fn lint_arrangement(r: &mut Report, grid: &Grid, parts: &[Part], mix: &[u64]) {
                 .find(|p| p.track.id == *id)
                 .map_or("?", |p| p.track.name.as_str())
         };
-        let mut runs: Vec<(usize, usize, &Vec<u64>)> = Vec::new();
-        for (i, s) in sets.iter().enumerate() {
-            match runs.last_mut() {
-                Some((_, end, last)) if *last == s => *end = i,
-                _ => runs.push((i, i, s)),
-            }
-        }
         let layout = runs
             .iter()
             .map(|&(a, b, s)| {
@@ -958,12 +969,24 @@ fn lint_arrangement(r: &mut Report, grid: &Grid, parts: &[Part], mix: &[u64]) {
             })
             .collect::<Vec<_>>()
             .join("; ");
+        let builds_to_all = long_non_empty[0].2.len() < long_non_empty[1].2.len()
+            && long_non_empty[0]
+                .2
+                .iter()
+                .all(|id| long_non_empty[1].2.contains(id));
+        let detail = if builds_to_all {
+            format!(
+                "Only two sections ({layout}). An intro and then every part to the end still sounds like a loop."
+            )
+        } else {
+            format!("Only two sections ({layout}).")
+        };
         r.add(
             "warn",
             "two_section_arrangement",
             None,
             &[],
-            format!("Only two sections ({layout}). An intro and then every part to the end still sounds like a loop."),
+            detail,
             "Add a third section with a different set of parts, e.g. a breakdown with the drums out, a verse without the melody, or an outro stripped to one or two parts. Shorten clips with edit_clips (split, then delete) so each part plays only its sections.",
             json!({"sections":2}),
         );

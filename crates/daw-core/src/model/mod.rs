@@ -130,9 +130,10 @@ impl Default for TransportState {
 /// per-note/controller channels and pressure, MPE zones, mix snapshots,
 /// folders/edit groups and recording gap metadata; format 6 adds VCA faders
 /// and the Write/Trim automation modes. Format 7 preserves an enabled creative
-/// journal's identity. Songs without that feature are still written as format
-/// 5 or 6, depending on which features they use (see [`Project::required_format_version`]).
-pub const CURRENT_FORMAT_VERSION: u32 = 7;
+/// journal's identity. Format 8 preserves fade offsets on audio clips split
+/// inside a fade. Songs without newer features are still written as format
+/// 5, 6, or 7 (see [`Project::required_format_version`]).
+pub const CURRENT_FORMAT_VERSION: u32 = 8;
 
 /// A device card operation on the active and inactive sounds.
 #[derive(Clone, Copy)]

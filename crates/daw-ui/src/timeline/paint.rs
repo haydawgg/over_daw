@@ -364,8 +364,15 @@ pub(super) fn paint_fades(
     if height < 4.0 {
         return;
     }
-    for (fade_out, ticks) in [(false, ac.fade_in_ticks), (true, ac.fade_out_ticks)] {
-        let width = (ticks as f32 * px_per_tick).min(cr.width());
+    for (fade_out, ticks, offset) in [
+        (false, ac.fade_in_ticks, ac.fade_in_offset_ticks),
+        (true, ac.fade_out_ticks, ac.fade_out_offset_ticks),
+    ] {
+        let visible = ticks.saturating_sub(offset);
+        if visible == 0 || ticks == 0 {
+            continue;
+        }
+        let width = (visible as f32 * px_per_tick).min(cr.width());
         if width < 1.0 {
             continue;
         }
@@ -376,22 +383,26 @@ pub(super) fn paint_fades(
         } else {
             ac.fade_in_curve
         };
-        let y_at = |t: f32| cr.bottom() - height * curve.eval(t);
+        let shown_ticks = (width / px_per_tick.max(f32::EPSILON)).min(visible as f32);
+        let t_start = offset as f32 / ticks as f32;
+        let t_span = shown_ticks / ticks as f32;
+        let y_at =
+            |u: f32| cr.bottom() - height * curve.eval((t_start + t_span * u).clamp(0.0, 1.0));
         let steps = (width / 3.0).ceil().max(1.0) as usize;
         for i in 0..steps {
-            let t0 = i as f32 / steps as f32;
-            let t1 = (i + 1) as f32 / steps as f32;
-            let (x0, x1) = (edge + dir * width * t0, edge + dir * width * t1);
+            let u0 = i as f32 / steps as f32;
+            let u1 = (i + 1) as f32 / steps as f32;
+            let (x0, x1) = (edge + dir * width * u0, edge + dir * width * u1);
             painter.rect_filled(
-                egui::Rect::from_x_y_ranges(x0.min(x1)..=x0.max(x1), top..=y_at((t0 + t1) / 2.0)),
+                egui::Rect::from_x_y_ranges(x0.min(x1)..=x0.max(x1), top..=y_at((u0 + u1) / 2.0)),
                 0.0,
                 theme::alpha(theme::palette::SHADOW, 90),
             );
         }
         let curve: Vec<egui::Pos2> = (0..=24)
             .map(|i| {
-                let t = i as f32 / 24.0;
-                egui::pos2(edge + dir * width * t, y_at(t))
+                let u = i as f32 / 24.0;
+                egui::pos2(edge + dir * width * u, y_at(u))
             })
             .collect();
         painter.add(egui::Shape::line(

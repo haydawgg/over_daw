@@ -91,3 +91,50 @@ fn timeline_sample_uses_offthread_decode_guard_and_one_native_undo() {
     app.coproducer.enabled = false;
     app.stop_coproducer_server();
 }
+
+#[test]
+fn arm_follows_track_selection_preserves_pending_coproducer_preview() {
+    let ctx = egui::Context::default();
+    let mut app = DawApp::new();
+    let a = app.project.tracks[0].id;
+    let b = app.project.add_track("Second").unwrap();
+    app.recording.arm_follows = true;
+    app.selected_track_id = Some(a);
+    app.arm_selected_track();
+    app.coproducer.enabled = true;
+    app.coproducer.read_only = false;
+    app.coproducer.follow_ai = true;
+    app.ensure_coproducer_at(&ctx, || None);
+
+    let dry = call(
+        &mut app,
+        &ctx,
+        "batch",
+        json!({
+            "dry_run": true,
+            "actions": [{"tool": "set_track_mix", "args": {"track": a, "volume": 0.42}}]
+        }),
+    )
+    .unwrap();
+    // Simulate selecting another track header while arm follows selection.
+    app.selected_track_id = Some(b);
+    app.arm_selected_track();
+    app.accept_followed_arming();
+    assert!(app.project.track(b).unwrap().armed);
+    assert!(!app.project.track(a).unwrap().armed);
+
+    call(
+        &mut app,
+        &ctx,
+        "apply_preview",
+        json!({"preview_id": dry["preview_id"]}),
+    )
+    .unwrap();
+    assert!((app.project.track(a).unwrap().volume - 0.42).abs() < 1e-4);
+    assert!(
+        app.project.track(b).unwrap().armed,
+        "Apply must keep the newly selected track armed"
+    );
+    app.coproducer.enabled = false;
+    app.stop_coproducer_server();
+}

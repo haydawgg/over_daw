@@ -137,10 +137,12 @@ pub(super) fn render_track_audio_clips(
         // lookup is a dynamic call, which adds up at every sample.
         let (left, right) = (clip.buffer.left_slice(), clip.buffer.right_slice());
 
+        let clip_start_sample_f =
+            ctx.tempo_map.tick_to_seconds(clip.start_tick) * f64::from(eng_sr);
         for k in 0..count {
             let i = start_idx + k;
             let s = overlap_start + (k as u64);
-            let src_pos = offset_samples + ((s - clip_start_sample) as f64) * ratio;
+            let src_pos = offset_samples + (s as f64 - clip_start_sample_f) * ratio;
             if !src_pos.is_finite() || src_pos < 0.0 {
                 continue;
             }

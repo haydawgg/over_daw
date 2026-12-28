@@ -127,6 +127,7 @@ impl DawApp {
                 }
             }
         });
+        self.sync_coproducer_followed_arming();
     }
 
     pub(crate) fn sync_armed_track(&mut self) {

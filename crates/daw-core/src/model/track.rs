@@ -641,7 +641,7 @@ impl Track {
                         || source
                             .send_automation
                             .iter()
-                            .any(|lane| lane.return_id == track.id && !lane.lane.points.is_empty())
+                            .any(|lane| lane.return_id == track.id && lane.lane.is_active())
                 });
                 if ancestor_of_audible || fed_by_audible {
                     audible[index] = true;

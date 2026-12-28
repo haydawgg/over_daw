@@ -95,6 +95,51 @@ fn note_tick_aliases_do_not_multiply_by_ppq_and_glide_is_atomic() {
 }
 
 #[test]
+fn write_pitch_glide_rejects_notes_sustained_by_cc64_and_allows_released_ones() {
+    let mut h = empty();
+    let t = h.project.add_track("Lead").unwrap();
+    let c = h.project.add_clip(t, "Phrase", 0, 7_680).unwrap();
+    h.project.clip_mut(t, c).unwrap().notes.clear();
+    let _c4 = h.project.add_note(t, c, 60, 90, 0, 960).unwrap();
+    let a4 = h.project.add_note(t, c, 69, 90, 1_920, 2_880).unwrap();
+    // Sustain down from tick 0 until after A4 ends.
+    let pedal_hold = call(
+        &mut h,
+        "edit_midi_expression",
+        json!({"track_id":t,"clip_id":c,"edits":[
+            {"op":"add","lane":{"cc":64},"channel":"track","tick":0,"value":127},
+            {"op":"add","lane":{"cc":64},"channel":"track","tick":5040,"value":0}
+        ]}),
+    )
+    .unwrap();
+    apply(&mut h, &pedal_hold);
+    let glide_args = json!({
+        "track_id": t,
+        "clip_id": c,
+        "note_id": a4,
+        "semitones": 2.0,
+        "duration_ticks": 1440,
+        "steps": 8
+    });
+    let err = call(&mut h, "write_pitch_glide", glide_args.clone()).unwrap_err();
+    assert!(err.contains("sustain"), "unexpected error: {err}");
+
+    // Releasing pedal at C4's note-off (tick 960) frees A4 to glide.
+    h.project.clip_mut(t, c).unwrap().control_events.clear();
+    let pedal_release = call(
+        &mut h,
+        "edit_midi_expression",
+        json!({"track_id":t,"clip_id":c,"edits":[
+            {"op":"add","lane":{"cc":64},"channel":"track","tick":0,"value":127},
+            {"op":"add","lane":{"cc":64},"channel":"track","tick":960,"value":0}
+        ]}),
+    )
+    .unwrap();
+    apply(&mut h, &pedal_release);
+    assert!(call(&mut h, "write_pitch_glide", glide_args).is_ok());
+}
+
+#[test]
 fn physical_hz_matches_stored_normalized_automation_and_rejects_incompatible_units() {
     let mut h = empty();
     let t = h.project.add_track("Hooks").unwrap();
@@ -230,4 +275,58 @@ fn searched_chromatic_sample_roundtrips_and_undo_restores_instrument() {
     assert_eq!(vals.iter().find(|p| p.id == 5).unwrap().value, 0.);
     call(&mut h, "undo", json!({})).unwrap();
     assert_eq!(h.project, before);
+}
+
+#[test]
+fn sampler_swap_names_both_samples_and_readback_surfaces_identity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wav_a = tmp.path().join("GlassA.wav");
+    let wav_b = tmp.path().join("GlassB.wav");
+    let tone: Vec<_> = (0..22_050)
+        .map(|i| 0.35 * (i as f32 * std::f32::consts::TAU * 110. / 22_050.).sin())
+        .collect();
+    write_test_stereo_wav(&wav_a, 22_050, &tone, &tone);
+    write_test_stereo_wav(&wav_b, 22_050, &tone, &tone);
+    let mut h = empty();
+    let t = call(
+        &mut h,
+        "create_track",
+        json!({"name": "Sampler", "plugin": "sampler"}),
+    )
+    .unwrap()["track_id"]
+        .as_u64()
+        .unwrap();
+    call(
+        &mut h,
+        "search_samples",
+        json!({"folder": tmp.path(), "query": "Glass", "describe": false}),
+    )
+    .unwrap();
+    let first = call(
+        &mut h,
+        "load_sampler_instrument",
+        json!({"track_id": t, "sample_path": wav_a, "root_note": "A2", "play_mode": "gated"}),
+    )
+    .unwrap();
+    apply(&mut h, &first);
+    let params = call(&mut h, "list_plugin_params", json!({"track": t})).unwrap();
+    assert_eq!(params["sample"]["name"], "GlassA.wav", "{params:#}");
+    let swap = call(
+        &mut h,
+        "load_sampler_instrument",
+        json!({"track_id": t, "sample_path": wav_b, "root_note": "A2", "play_mode": "gated"}),
+    )
+    .unwrap();
+    let details = swap["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|c| c["details"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        details.contains("GlassA.wav") && details.contains("GlassB.wav"),
+        "{details}"
+    );
 }

@@ -683,10 +683,18 @@ impl AudioClipEditor {
         }
 
         let length = clip.length_ticks.max(1);
-        let fade_in_x = x_of_tick(clip.start_tick.saturating_add(clip.fade_in_ticks));
+        let vis_in = clip
+            .fade_in_ticks
+            .saturating_sub(clip.fade_in_offset_ticks)
+            .min(length);
+        let vis_out = clip
+            .fade_out_ticks
+            .saturating_sub(clip.fade_out_offset_ticks)
+            .min(length);
+        let fade_in_x = x_of_tick(clip.start_tick.saturating_add(vis_in));
         let fade_out_x = x_of_tick(
             clip.start_tick
-                .saturating_add(length.saturating_sub(clip.fade_out_ticks)),
+                .saturating_add(length.saturating_sub(vis_out)),
         );
         let clip_left_x = x_of_tick(clip.start_tick);
         let clip_right_x = x_of_tick(clip.end_tick());
@@ -694,50 +702,83 @@ impl AudioClipEditor {
             && (vis_tick_start..=vis_tick_end).contains(&clip.end_tick());
 
         // Fade shading: translucent mask over the faded-away part + curve line.
-        let shade_fade =
-            |from_x: f32, to_x: f32, curve: FadeCurve, fade_in: bool, wp: &egui::Painter| {
-                if to_x <= from_x || to_x < wave_rect.left() || from_x > wave_rect.right() {
-                    return;
-                }
-                let top = wave_rect.top() + 16.0;
-                let bottom = wave_rect.bottom() - 6.0;
-                let mut points = Vec::new();
-                let steps = 24;
-                for i in 0..=steps {
-                    let u = i as f64 / steps as f64;
-                    let x = from_x + (to_x - from_x) * u as f32;
-                    // Fade-out mirrors the engine: gain falls eval(1-u) from
-                    // full at the left to zero at the right, attenuation above.
-                    let gain = crate::audio_clip_editor::eval_fade_gain(
-                        if fade_in { u as f32 } else { 1.0 - u as f32 },
-                        curve,
-                    );
-                    let y = top + (1.0 - gain) * (bottom - top);
-                    points.push(egui::pos2(x, y));
-                }
-                // Mask above the curve (the attenuated region) for both fades.
-                // A whole fade mask can be concave. Fill one convex strip per segment.
-                let mut mesh = egui::Mesh::default();
-                let mask = theme::alpha(theme::palette::SCRIM, 110);
-                for pair in points.windows(2) {
-                    let base = mesh.vertices.len() as u32;
-                    mesh.colored_vertex(egui::pos2(pair[0].x, top), mask);
-                    mesh.colored_vertex(egui::pos2(pair[1].x, top), mask);
-                    mesh.colored_vertex(pair[1], mask);
-                    mesh.colored_vertex(pair[0], mask);
-                    mesh.add_triangle(base, base + 1, base + 2);
-                    mesh.add_triangle(base, base + 2, base + 3);
-                }
-                wp.add(egui::Shape::mesh(mesh));
-                for pair in points.windows(2) {
-                    wp.line_segment(
-                        [pair[0], pair[1]],
-                        egui::Stroke::new(1.5, theme::alpha(theme::palette::HIGHLIGHT, 200)),
-                    );
-                }
-            };
-        shade_fade(clip_left_x, fade_in_x, clip.fade_in_curve, true, &wp);
-        shade_fade(fade_out_x, clip_right_x, clip.fade_out_curve, false, &wp);
+        let shade_fade = |from_x: f32,
+                          to_x: f32,
+                          curve: FadeCurve,
+                          fade_in: bool,
+                          total_ticks: u64,
+                          offset_ticks: u64,
+                          visible_ticks: u64,
+                          wp: &egui::Painter| {
+            if total_ticks == 0
+                || visible_ticks == 0
+                || to_x <= from_x
+                || to_x < wave_rect.left()
+                || from_x > wave_rect.right()
+            {
+                return;
+            }
+            let top = wave_rect.top() + 16.0;
+            let bottom = wave_rect.bottom() - 6.0;
+            let t_start = offset_ticks as f32 / total_ticks as f32;
+            let t_span = visible_ticks as f32 / total_ticks as f32;
+            let mut points = Vec::new();
+            let steps = 24;
+            for i in 0..=steps {
+                let u = i as f32 / steps as f32;
+                let x = from_x + (to_x - from_x) * u;
+                // Fade-out mirrors the engine: gain falls eval(1 - t) from
+                // the original fade start to zero at the original anchor.
+                let t = if fade_in {
+                    (t_start + t_span * u).clamp(0.0, 1.0)
+                } else {
+                    (t_start + t_span * (1.0 - u)).clamp(0.0, 1.0)
+                };
+                let gain = crate::audio_clip_editor::eval_fade_gain(t, curve);
+                let y = top + (1.0 - gain) * (bottom - top);
+                points.push(egui::pos2(x, y));
+            }
+            // Mask above the curve (the attenuated region) for both fades.
+            // A whole fade mask can be concave. Fill one convex strip per segment.
+            let mut mesh = egui::Mesh::default();
+            let mask = theme::alpha(theme::palette::SCRIM, 110);
+            for pair in points.windows(2) {
+                let base = mesh.vertices.len() as u32;
+                mesh.colored_vertex(egui::pos2(pair[0].x, top), mask);
+                mesh.colored_vertex(egui::pos2(pair[1].x, top), mask);
+                mesh.colored_vertex(pair[1], mask);
+                mesh.colored_vertex(pair[0], mask);
+                mesh.add_triangle(base, base + 1, base + 2);
+                mesh.add_triangle(base, base + 2, base + 3);
+            }
+            wp.add(egui::Shape::mesh(mesh));
+            for pair in points.windows(2) {
+                wp.line_segment(
+                    [pair[0], pair[1]],
+                    egui::Stroke::new(1.5, theme::alpha(theme::palette::HIGHLIGHT, 200)),
+                );
+            }
+        };
+        shade_fade(
+            clip_left_x,
+            fade_in_x,
+            clip.fade_in_curve,
+            true,
+            clip.fade_in_ticks,
+            clip.fade_in_offset_ticks,
+            vis_in,
+            &wp,
+        );
+        shade_fade(
+            fade_out_x,
+            clip_right_x,
+            clip.fade_out_curve,
+            false,
+            clip.fade_out_ticks,
+            clip.fade_out_offset_ticks,
+            vis_out,
+            &wp,
+        );
 
         // Fade handles.
         for x in [Some(fade_in_x), fade_out_end_visible.then_some(fade_out_x)]
@@ -1010,14 +1051,29 @@ impl AudioClipEditor {
                     // on the tick axis directly.
                     let at_tick = tick_at_x(pos.x).saturating_sub(clip.start_tick).min(length);
                     if let Some(ac) = project.audio_clip_mut(track_id, clip_id) {
-                        let before = (ac.fade_in_ticks, ac.fade_out_ticks);
+                        let before = (
+                            ac.fade_in_ticks,
+                            ac.fade_out_ticks,
+                            ac.fade_in_offset_ticks,
+                            ac.fade_out_offset_ticks,
+                        );
                         if self.drag == AudioEditorDrag::FadeIn {
                             ac.fade_in_ticks = at_tick;
+                            ac.fade_in_offset_ticks = 0;
+                            ac.fade_in_sliced = false;
                         } else {
                             ac.fade_out_ticks = length.saturating_sub(at_tick.min(length));
+                            ac.fade_out_offset_ticks = 0;
+                            ac.fade_out_sliced = false;
                         }
                         ac.clamp_fades();
-                        if (ac.fade_in_ticks, ac.fade_out_ticks) != before {
+                        if (
+                            ac.fade_in_ticks,
+                            ac.fade_out_ticks,
+                            ac.fade_in_offset_ticks,
+                            ac.fade_out_offset_ticks,
+                        ) != before
+                        {
                             out.audio_clips_dirty = true;
                         }
                     }

@@ -70,6 +70,7 @@ pub struct BatchPreview {
     skipped: Vec<String>,
     description: String,
     warnings: Vec<String>,
+    media_receipt: Vec<(String, Option<u128>)>,
 }
 
 fn classify(result: &mut Value, policy: &Policy) {
@@ -155,6 +156,72 @@ impl BatchPreview {
     pub fn is_current(&self, revision: (u64, u64), project: &Project) -> bool {
         self.revision == revision && !daw_core::edit::undoable_change(&self.before, project)
     }
+
+    /// Sync auto-followed Record Arm flags so selecting another track header
+    /// does not falsely mark a pending preview stale or revert the armed track on Apply.
+    pub fn sync_followed_arming(&mut self, live: &Project) {
+        for track in &live.tracks {
+            if let Some(t) = self.before.tracks.iter_mut().find(|t| t.id == track.id) {
+                t.armed = track.armed;
+            }
+            if let Some(t) = self.after.tracks.iter_mut().find(|t| t.id == track.id) {
+                t.armed = track.armed;
+            }
+            if let Some((parent, _)) = &mut self.locked_parent
+                && let Some(t) = parent.tracks.iter_mut().find(|t| t.id == track.id)
+            {
+                t.armed = track.armed;
+            }
+        }
+    }
+}
+
+fn file_digest(path: &str) -> Option<u128> {
+    let bytes = std::fs::read(path).ok()?;
+    let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    for &b in &bytes {
+        hash ^= u128::from(b);
+        hash = hash.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+    }
+    Some(hash ^ (bytes.len() as u128))
+}
+
+fn capture_new_media_receipt(before: &Project, after: &Project) -> Vec<(String, Option<u128>)> {
+    let collect = |p: &Project| {
+        let mut set = std::collections::BTreeSet::new();
+        for t in &p.tracks {
+            for c in &t.audio_clips {
+                if !c.file_path.is_empty() {
+                    set.insert(c.file_path.clone());
+                }
+            }
+            for cfg in t.clap_instrument.iter().chain(&t.clap_effects) {
+                if let Some(r) = daw_engine::sample_refs::sampler_sample_ref(&cfg.state_blob)
+                    && !r.path.is_empty()
+                {
+                    set.insert(r.path);
+                }
+            }
+        }
+        set
+    };
+    let old_paths = collect(before);
+    let new_paths = collect(after);
+    new_paths
+        .difference(&old_paths)
+        .map(|p| (p.clone(), file_digest(p)))
+        .collect()
+}
+
+fn verify_media_receipt(receipt: &[(String, Option<u128>)]) -> Result<(), String> {
+    for (path, expected) in receipt {
+        if file_digest(path) != *expected {
+            return Err(
+                "Source audio changed since this preview was staged. Run a new dry run to pick up the updated file.".into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn stage(
@@ -193,6 +260,18 @@ pub(super) fn stage(
     let mut focus = None;
     let mut roles = Roles::default();
     let mut result = execute(&mut after, &mut focus, &mut roles)?;
+    if !daw_core::edit::undoable_change(&before, &after) {
+        result["listen_tick"] = Value::Null;
+        result["warnings"] = json!([]);
+        result["description"] = json!(brief.description);
+        result["intent"] = json!(brief.intent);
+        result["change_count"] = json!(0);
+        result["changes"] = json!([]);
+        result["dry_run"] = json!(true);
+        result["staged"] = json!(false);
+        result["preview_id"] = Value::Null;
+        return Ok(result);
+    }
     after.normalize_derived_state();
     roles.prune(&after);
     result["remembered_notes"] = json!(roles.len());
@@ -250,6 +329,15 @@ pub(super) fn stage(
     // of clips. The desktop keeps the full list.
     result["change_count"] = json!(changes.len());
     result["changes"] = json!(changes.iter().take(MAX_BATCH_ACTIONS).collect::<Vec<_>>());
+    // A valid no-op batch must not erase previously staged directions or
+    // occupy a choice slot with an un-applicable preview.
+    if changes.is_empty() && !daw_core::edit::undoable_change(&before, &after) {
+        result["dry_run"] = json!(true);
+        result["staged"] = json!(false);
+        result["preview_id"] = Value::Null;
+        return Ok(result);
+    }
+    let media_receipt = capture_new_media_receipt(&before, &after);
     if !alternative {
         host.memory().expire_others();
     }
@@ -289,6 +377,7 @@ pub(super) fn stage(
         original_proposal: None,
         warnings,
         skipped,
+        media_receipt,
         id: id.clone(),
         revision: host.edit_revision(),
         before,
@@ -331,7 +420,10 @@ pub fn accept_reviewed_preview(
     id: &str,
     reviewed: &[String],
 ) -> Result<Value, String> {
-    let required = find(host, id).ok_or(STALE)?.required_overrides();
+    let (required, receipt) = {
+        let p = find(host, id).ok_or(STALE)?;
+        (p.required_overrides(), p.media_receipt.clone())
+    };
     if required != reviewed {
         return Err(format!(
             "Review new musical advisories with the user. To override after approval, supply override_codes exactly {required:?} for this preview."
@@ -339,6 +431,7 @@ pub fn accept_reviewed_preview(
     }
     host.prepare_preview()?;
     host.check_preview_apply(id)?;
+    verify_media_receipt(&receipt)?;
     select_preview(host, id)?;
     let revision = host.edit_revision();
     let mut preview = host.batch_preview().take().ok_or(STALE)?;
@@ -399,6 +492,13 @@ impl SessionMemory {
             self.remember(&preview, "replaced");
         }
         self.expire_others();
+    }
+
+    /// Sync auto-followed Record Arm flags across retained pending alternatives.
+    pub fn sync_followed_arming(&mut self, live: &Project) {
+        for p in &mut self.others {
+            p.sync_followed_arming(live);
+        }
     }
 
     fn record(&mut self, id: String, label: String, status: &'static str) {

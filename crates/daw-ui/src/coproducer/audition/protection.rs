@@ -8,8 +8,41 @@ fn outside(mut project: Project, [start, end]: [u64; 2]) -> Project {
     project.next_id = 0;
     let inside = |at: u64, len: u64| at >= start && at < end && at.saturating_add(len) <= end;
     for t in &mut project.tracks {
-        t.audio_clips
-            .retain(|c| !inside(c.start_tick, c.length_ticks));
+        t.audio_clips.retain_mut(|c| {
+            if inside(c.start_tick, c.length_ticks) {
+                return false;
+            }
+            // Strip strictly in-range fade-in/fade-out on unlooped spanning
+            // audio clips (mirroring note/CC stripping on spanning MIDI clips).
+            // `compare_audio()` still enforces PCM identity outside the selection.
+            if !c.looped && c.start_tick < end && c.end_tick() > start {
+                if c.end_tick() <= end
+                    && c.fade_out_ticks > 0
+                    && c.end_tick()
+                        .saturating_add(c.fade_out_offset_ticks)
+                        .saturating_sub(c.fade_out_ticks)
+                        >= start
+                {
+                    c.fade_out_ticks = 0;
+                    c.fade_out_offset_ticks = 0;
+                    c.fade_out_sliced = false;
+                    c.fade_out_curve = Default::default();
+                }
+                if c.start_tick >= start
+                    && c.fade_in_ticks > 0
+                    && c.start_tick
+                        .saturating_sub(c.fade_in_offset_ticks)
+                        .saturating_add(c.fade_in_ticks)
+                        <= end
+                {
+                    c.fade_in_ticks = 0;
+                    c.fade_in_offset_ticks = 0;
+                    c.fade_in_sliced = false;
+                    c.fade_in_curve = Default::default();
+                }
+            }
+            true
+        });
         t.clips.retain_mut(|c| {
             if inside(c.start_tick, c.length_ticks) {
                 return false;
@@ -34,7 +67,17 @@ fn outside(mut project: Project, [start, end]: [u64; 2]) -> Project {
 fn compare_audio(
     original: &Path,
     proposed: &Path,
+    range: [u64; 2],
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    compare_audio_within(original, proposed, range, None, cancel)
+}
+
+fn compare_audio_within(
+    original: &Path,
+    proposed: &Path,
     [start, end]: [u64; 2],
+    frame_limit: Option<u64>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     let open = |path: &Path| {
@@ -51,10 +94,11 @@ fn compare_audio(
     };
     let mut a = open(original)?;
     let mut b = open(proposed)?;
-    let frames = a.duration().max(b.duration());
+    let frames = u64::from(a.duration().max(b.duration()));
+    let limit = frame_limit.map_or(frames, |l| frames.min(l));
     let mut left = a.samples::<i16>();
     let mut right = b.samples::<i16>();
-    for frame in 0..u64::from(frames) {
+    for frame in 0..limit {
         if frame % 4096 == 0 && cancel.load(Ordering::Relaxed) {
             return Err("Cancelled".into());
         }
@@ -546,16 +590,30 @@ pub(super) fn verify(
             }
         }
     }
+    let song_end_limit = |a: &Project, b: &Project, sel_end_tick: u64| -> Option<u64> {
+        let end_tick = daw_engine::ExportRange::FullSong
+            .bounds(a)
+            .1
+            .max(daw_engine::ExportRange::FullSong.bounds(b).1);
+        (end_tick > 0 && sel_end_tick >= end_tick).then(|| {
+            a.tempo_map()
+                .tick_to_sample(end_tick, RATE)
+                .max(b.tempo_map().tick_to_sample(end_tick, RATE))
+        })
+    };
     let mut accepted = vec![excerpt(&original, samples)?];
     for (index, _, path) in jobs.into_iter().skip(1) {
         let Some(i) = index else {
             continue;
         };
-        verdicts[i].blocked = compare_audio(&original, &path, samples, cancel).err();
-        if let Some((_, edit)) = &briefs[i - 1].locked_parent {
+        let limit = song_end_limit(&base, &projects[i], range[1]);
+        verdicts[i].blocked = compare_audio_within(&original, &path, samples, limit, cancel).err();
+        if let Some((parent, edit)) = &briefs[i - 1].locked_parent {
             let previous = dir.join(format!("locked-parent-{i}.wav"));
             let frames = edit.map(|tick| base.tempo_map().tick_to_sample(tick, RATE));
-            if let Err(reason) = compare_audio(&previous, &path, frames, cancel) {
+            let edit_limit = song_end_limit(parent, &projects[i], edit[1]);
+            if let Err(reason) = compare_audio_within(&previous, &path, frames, edit_limit, cancel)
+            {
                 verdicts[i].blocked = Some(format!("Locked bars changed. {reason}"));
             } else if excerpt(&previous, frames)? == excerpt(&path, frames)? {
                 verdicts[i].blocked =
@@ -579,6 +637,20 @@ pub(super) fn verify(
             continue;
         };
         if briefs[i - 1].exact || verdicts[i].intent["preserved"] == false {
+            continue;
+        }
+        // Never fabricate an unrelated MIDI edit when repairing an audio-only proposal.
+        let midi_changed = base.tracks.iter().any(|t| {
+            projects[i]
+                .track(t.id)
+                .is_some_and(|other| other.clips != t.clips)
+        });
+        let audio_changed = base.tracks.iter().any(|t| {
+            projects[i]
+                .track(t.id)
+                .is_some_and(|other| other.audio_clips != t.audio_clips)
+        });
+        if audio_changed && !midi_changed {
             continue;
         }
         let changed_kit = base.tracks.iter().any(|t| {
@@ -637,7 +709,8 @@ pub(super) fn verify(
             }
             let path = dir.join(format!("repair-{i}-{attempt}.wav"));
             let captured = bounce(&candidate, &path)?;
-            if compare_audio(&original, &path, samples, cancel).is_err() {
+            let repair_limit = song_end_limit(&base, &candidate, range[1]);
+            if compare_audio_within(&original, &path, samples, repair_limit, cancel).is_err() {
                 let _ = std::fs::remove_file(path);
                 continue;
             }
@@ -973,5 +1046,104 @@ mod tests {
                 (4..8).contains(&i)
             );
         }
+    }
+
+    #[test]
+    fn spanning_audio_clip_allows_strictly_in_range_fade_out_only() {
+        let mut p = Project::default();
+        let t = p.add_track("Audio").unwrap();
+        let c = p.add_audio_clip(t, "Stem", "stem.wav", 0, 15_360).unwrap();
+        let range = [7_680, 15_360];
+        let mut edited = p.clone();
+        edited.audio_clip_mut(t, c).unwrap().fade_out_ticks = 960;
+        assert_eq!(outside(p.clone(), range), outside(edited.clone(), range));
+
+        // Out-of-range fade-out (extends before bar 3) is still blocked.
+        let mut bad = p.clone();
+        bad.audio_clip_mut(t, c).unwrap().fade_out_ticks = 10_000;
+        assert_ne!(outside(p, range), outside(bad, range));
+    }
+
+    #[test]
+    fn audio_guard_ignores_post_song_tail_only_at_song_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, changed_frame: usize| {
+            let path = dir.path().join(name);
+            let mut w = hound::WavWriter::create(
+                &path,
+                hound::WavSpec {
+                    channels: 2,
+                    sample_rate: RATE,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .unwrap();
+            for i in 0..10 {
+                let s = i16::from(i == changed_frame);
+                w.write_sample(s).unwrap();
+                w.write_sample(s).unwrap();
+            }
+            w.finalize().unwrap();
+            path
+        };
+        let a = write("a.wav", 99);
+        let b = write("b.wav", 8); // changed past song end frame 6
+        assert!(compare_audio_within(&a, &b, [2, 6], Some(6), &AtomicBool::new(false)).is_ok());
+        assert!(compare_audio_within(&a, &b, [2, 6], None, &AtomicBool::new(false)).is_err());
+    }
+
+    #[test]
+    fn blocked_audio_only_edit_never_offers_unrelated_midi_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut base = Project::default();
+        let mt = base.add_track("Keys").unwrap();
+        let mc = base.add_clip(mt, "Verse", 0, 3_840).unwrap();
+        base.add_note(mt, mc, 60, 90, 0, 480).unwrap();
+        let at = base.add_track("Audio").unwrap();
+        let ac = base.add_audio_clip(at, "Pad", "pad.wav", 0, 3_840).unwrap();
+        let mut proposed = base.clone();
+        proposed.audio_clip_mut(at, ac).unwrap().fade_out_ticks = 960;
+        let mut projects = vec![base.clone(), proposed.clone()];
+        let briefs = vec![critique::Brief {
+            combination: false,
+            focus: None,
+            locked_parent: None,
+            exact: false,
+            letter: 'A',
+            goals: Vec::new(),
+            proposal: proposed,
+        }];
+        let verdicts = verify(
+            &mut projects,
+            &briefs,
+            [0, 3_840],
+            None,
+            dir.path(),
+            &AtomicBool::new(false),
+            &|job, _| {
+                let path = job.args["output_path"].as_str().unwrap();
+                let mut w = hound::WavWriter::create(
+                    path,
+                    hound::WavSpec {
+                        channels: 2,
+                        sample_rate: RATE,
+                        bits_per_sample: 16,
+                        sample_format: hound::SampleFormat::Int,
+                    },
+                )
+                .unwrap();
+                w.write_sample(0i16).unwrap();
+                w.write_sample(0i16).unwrap();
+                w.finalize().unwrap();
+                Ok(json!({"partial":false}))
+            },
+        )
+        .unwrap();
+        assert!(verdicts[1].blocked.is_some());
+        assert!(
+            verdicts[1].repair.is_none(),
+            "must not synthesize an unrelated MIDI edit for an audio-only proposal"
+        );
     }
 }

@@ -413,6 +413,9 @@ impl Project {
         if note.start_tick == target || note.start_tick >= end || target >= end {
             return false;
         };
+        if tail > 0 && tail < end && note.start_tick >= tail && target < tail {
+            return false;
+        }
         for boundary in [end, tail] {
             let audible = boundary
                 .saturating_sub(note.start_tick)
@@ -813,21 +816,30 @@ impl Project {
         velocity: u8,
         seed: u64,
     ) -> usize {
+        if timing_ticks == 0 && velocity == 0 {
+            return 0;
+        }
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
             return 0;
         };
         let source_end = clip.editable_midi_ticks();
+        let tail = if clip.looped {
+            clip.length_ticks % clip.loop_cycle_ticks()
+        } else {
+            0
+        };
         let mut changed = 0;
         for note in &mut clip.notes {
             if !note_ids.is_empty() && !note_ids.contains(&note.id) {
                 continue;
             }
-            let last_start = if clip.looped {
-                if note.start_tick >= source_end {
-                    // The arranged window may end before the first cycle.
-                    // Don't pull a currently hidden note into every repeat.
-                    continue;
-                }
+            if note.start_tick >= source_end {
+                // Hidden notes beyond the arranged end (or cycle) must not be
+                // clamped or altered by humanize.
+                continue;
+            }
+            let mut first_start = 0u64;
+            let mut last_start = if clip.looped {
                 let remaining = source_end - note.start_tick;
                 if note.duration_ticks.max(1) < remaining {
                     // Delay a short hit only as far as it can keep its whole
@@ -842,6 +854,21 @@ impl Project {
             } else {
                 source_end.saturating_sub(1)
             };
+            if tail > 0 && tail < source_end {
+                if note.start_tick < tail {
+                    // Keep hits audible in the cropped last repeat from dropping out.
+                    let remaining = tail - note.start_tick;
+                    let tail_cap = if note.duration_ticks.max(1) < remaining {
+                        tail - note.duration_ticks.max(1)
+                    } else {
+                        tail.saturating_sub(1)
+                    };
+                    last_start = last_start.min(tail_cap);
+                } else {
+                    // Keep hits after the cropped repeat from sneaking into it.
+                    first_start = tail;
+                }
+            }
             let mut rng = splitmix64(seed ^ note.id.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let mut offset = |range: u64| -> i64 {
                 rng = splitmix64(rng);
@@ -851,7 +878,7 @@ impl Project {
             let start = note
                 .start_tick
                 .saturating_add_signed(offset(timing_ticks))
-                .min(last_start);
+                .clamp(first_start, last_start);
             let vel = (i64::from(note.velocity) + offset(u64::from(velocity))).clamp(1, 127) as u8;
             if (start, vel) != (note.start_tick, note.velocity) {
                 note.start_tick = start;
