@@ -623,6 +623,12 @@ impl DawApp {
                     if !references(&self.project, &previous) {
                         continue;
                     }
+                    let short = daw_engine::sample_refs::short_refs(
+                        &self.project,
+                        &previous,
+                        buffer.frame_count(),
+                    );
+                    let note = short_sample_note(short, path != previous);
                     if path != previous {
                         if self.edits.dragging() {
                             self.edits.end_drag(&self.project);
@@ -639,6 +645,14 @@ impl DawApp {
                             buffer.duration_secs(),
                             buffer.frame_count(),
                         );
+                        if self.project == before {
+                            self.set_status(
+                                format!("Not relinked to {}{note}", path.display()),
+                                true,
+                                ui_time,
+                            );
+                            continue;
+                        }
                         // Cache the replacement before the CLAP resync so
                         // expansion reuses this decode instead of
                         // synchronously re-decoding the file on the UI
@@ -686,13 +700,25 @@ impl DawApp {
                         if failed {
                             self.audio_cache
                                 .record_failure(path.clone(), "Instrument reload failed".into());
-                            self.set_status("The file was found but an instrument could not reload it. Retry Locate File.",true,ui_time);
+                            self.set_status(
+                                if short.silent > 0 {
+                                    format!("Found {}{note}", path.display())
+                                } else {
+                                    "The file was found but an instrument could not reload it. Retry Locate File.".into()
+                                },
+                                true,
+                                ui_time,
+                            );
                             continue;
                         }
                     }
                     self.files.media_scan = None;
                     self.clear_missing_export_error();
-                    self.set_status(format!("Loaded {}", path.display()), false, ui_time);
+                    self.set_status(
+                        format!("Loaded {}{note}", path.display()),
+                        short.silent > 0,
+                        ui_time,
+                    );
                 }
             }
             self.audio_cache.insert(path, buffer);
@@ -746,15 +772,38 @@ pub(crate) fn relink_pcm_paths(
             }
         }
     }
-    // Sampler / drum rack references point at the same
-    // missing file: relink them too. Drum pads store the
-    // file length, so refresh their frame window to the
-    // replacement's actual length.
-    // Clamp to the pad limit: expansion truncates PCM to
-    // MAX_PAD_FRAMES, so storing more would over-count
-    // the rack's total-frame cap in `pad_sample_frames`.
-    let pad_frames = u32::try_from(frames.min(daw_plugins::MAX_PAD_FRAMES)).unwrap_or(u32::MAX);
-    daw_engine::sample_refs::relink_project_pcm(project, previous, path, pad_frames)
+    // Sampler / drum rack references point at the same missing file: relink
+    // them too.
+    daw_engine::sample_refs::relink_project_pcm(project, previous, path, frames)
+}
+
+/// What to add to a status line when a file is too short for the parts that
+/// samplers and drum pads play. `relinked`: the ones it can't serve were left
+/// on their missing file. Empty when it fits all of them.
+pub(crate) fn short_sample_note(
+    short: daw_engine::sample_refs::ShortRefs,
+    relinked: bool,
+) -> String {
+    let parts = |n: usize| match n {
+        1 => "1 sampler or drum pad".to_owned(),
+        n => format!("{n} samplers or drum pads"),
+    };
+    let mut note = String::new();
+    if short.silent > 0 {
+        note += &format!(
+            ". Too short for {}: {}",
+            parts(short.silent),
+            if relinked {
+                "still linked to the missing file"
+            } else {
+                "silent until you locate a longer file"
+            }
+        );
+    }
+    if short.cut > 0 {
+        note += &format!(". Shorter than before: cuts off {}", parts(short.cut));
+    }
+    note
 }
 
 fn uses_soundfont(cfg: &daw_core::ClapPluginConfig, path: &Path) -> bool {
@@ -1193,6 +1242,107 @@ mod tests {
             "relink must refresh the drum pad's stored frame length"
         );
         assert!(!references(&app.project, &missing));
+    }
+
+    fn instrument(app: &mut crate::DawApp, plugin_id: &str, state: Vec<u8>) -> u64 {
+        let track = app.project.add_track("Device").unwrap();
+        app.project.track_mut(track).unwrap().clap_instrument = Some(daw_core::ClapPluginConfig {
+            plugin_id: plugin_id.to_owned(),
+            state_blob: state.into(),
+            ..Default::default()
+        });
+        track
+    }
+
+    fn window(path: &Path, start_frame: u32, frames: u32) -> daw_engine::sample_refs::SampleRef {
+        daw_engine::sample_refs::SampleRef {
+            path: path.to_string_lossy().into_owned(),
+            start_frame,
+            frames,
+        }
+    }
+
+    fn relink_and_wait(app: &mut crate::DawApp, missing: &Path, replacement: &Path) {
+        app.relink_audio(missing.to_owned(), replacement.to_owned());
+        drain_imports(app);
+    }
+
+    #[test]
+    fn relinking_an_identical_file_keeps_every_drum_slice() {
+        let dir = tempfile::tempdir().unwrap();
+        let replacement = dir.path().join("loop.wav");
+        let missing = dir.path().join("gone").join("loop.wav");
+        daw_engine::write_recording_wav(&replacement, 8_000, &[0.1; 16_000]).unwrap();
+        let mut app = crate::DawApp::new();
+        let slices = [(0, 3_000), (3_000, 1_000), (4_000, 4_000)];
+        let mut state = Vec::new();
+        for (pad, &(start, frames)) in slices.iter().enumerate() {
+            let meta = daw_plugins::DrumPadMeta {
+                name: format!("Slice {}", pad + 1),
+                ..Default::default()
+            };
+            state = daw_engine::sample_refs::set_pad_sample_ref(
+                &state,
+                pad,
+                &meta,
+                window(&missing, start, frames),
+            );
+        }
+        let track = instrument(&mut app, daw_plugins::DRUM_RACK_ID, state);
+        relink_and_wait(&mut app, &missing, &replacement);
+        let cfg = app.project.track(track).unwrap().clap_instrument.clone();
+        for (pad, &(start, frames)) in slices.iter().enumerate() {
+            assert_eq!(
+                daw_engine::sample_refs::pad_sample_ref(&cfg.as_ref().unwrap().state_blob, pad),
+                Some(window(&replacement, start, frames)),
+                "pad {pad}"
+            );
+        }
+        assert_eq!(
+            app.status_messages_for_test().last().unwrap().as_str(),
+            format!("Loaded {}", replacement.display())
+        );
+    }
+
+    #[test]
+    fn a_replacement_too_short_for_the_sampler_is_refused_with_a_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let replacement = dir.path().join("short.wav");
+        let missing = dir.path().join("loop.wav");
+        daw_engine::write_recording_wav(&replacement, 8_000, &[0.1; 4_000]).unwrap();
+        let mut app = crate::DawApp::new();
+        let state = daw_engine::sample_refs::pack_sampler_ref_state(
+            &[],
+            &window(&missing, 2_000, 1_000),
+            Some((36, &[(0, 1_000)])),
+        );
+        let track = instrument(&mut app, daw_plugins::SAMPLER_ID, state);
+        let before = app.project.clone();
+        let undo = app.edits.undo_len();
+        relink_and_wait(&mut app, &missing, &replacement);
+        assert_eq!(app.project, before);
+        assert_eq!(app.edits.undo_len(), undo);
+        let statuses = app.status_messages_for_test();
+        let status = statuses.last().unwrap();
+        assert!(status.starts_with("Not relinked to "), "{status}");
+        assert!(status.contains("Too short for 1 sampler"), "{status}");
+
+        // A clip of the same file can still use it. The sampler stays missing.
+        let clip = app
+            .project
+            .add_audio_clip(track, "Loop", missing.to_string_lossy(), 0, 960)
+            .unwrap();
+        relink_and_wait(&mut app, &missing, &replacement);
+        let clip = app.project.audio_clip(track, clip).unwrap();
+        assert_eq!(Path::new(&clip.file_path), replacement);
+        assert!(references(&app.project, &missing));
+        let statuses = app.status_messages_for_test();
+        let status = statuses.last().unwrap();
+        assert!(status.starts_with("Loaded "), "{status}");
+        assert!(
+            status.contains("still linked to the missing file"),
+            "{status}"
+        );
     }
 
     #[test]

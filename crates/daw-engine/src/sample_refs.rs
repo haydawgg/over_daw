@@ -45,9 +45,9 @@ pub struct SampleRef {
     pub frames: u32,
 }
 
-/// Relink map: replacement path plus an optional replacement drum-pad frame
-/// count (sampler windows keep their own length).
-type RelinkMap<'a> = dyn FnMut(&str) -> Option<(String, Option<u32>)> + 'a;
+/// Edits one reference and returns whether it changed. The flag says that the
+/// reference is a drum pad playing its whole file.
+type RefEdit<'a> = dyn FnMut(&mut SampleRef, bool) -> bool + 'a;
 
 impl SampleRef {
     /// The whole file.
@@ -84,6 +84,18 @@ impl SampleRef {
             start_frame,
             frames,
         })
+    }
+
+    /// Whether the window begins after the last of `file_frames` frames, so
+    /// nothing of it can sound.
+    fn starts_past(&self, file_frames: usize) -> bool {
+        self.start_frame > 0 && self.start_frame as usize >= file_frames
+    }
+
+    /// Whether a fixed window ends after the last of `file_frames` frames.
+    fn is_cut_by(&self, file_frames: usize) -> bool {
+        self.frames > 0
+            && (self.start_frame as usize).saturating_add(self.frames as usize) > file_frames
     }
 
     /// The referenced window of `audio` as `(rate, left, right)`.
@@ -263,26 +275,43 @@ pub fn remap_sample_ref_paths(
     blob: &[u8],
     mut map: impl FnMut(&str) -> Option<String>,
 ) -> Option<Vec<u8>> {
-    remap_sample_ref_paths_with_frames(plugin_id, blob, &mut |path| {
-        map(path).map(|path| (path, None))
+    edit_sample_refs(plugin_id, blob, &mut |sample, _| {
+        map(&sample.path).is_some_and(|path| {
+            sample.path = path;
+            true
+        })
     })
 }
 
-/// Rewrites sample paths and optionally refreshes each drum pad's stored
-/// frame count (a relink to a longer/shorter file must not keep the old
-/// truncation). Sampler references keep their own window length.
-fn remap_sample_ref_paths_with_frames(
-    plugin_id: &str,
-    blob: &[u8],
-    map: &mut RelinkMap<'_>,
-) -> Option<Vec<u8>> {
+/// Whether drum pad `at` plays its whole file. A pad stores the length it was
+/// loaded with either way, so tell a slice by its start, by other pads of the
+/// rack playing other parts of the same file, or by the name it was given.
+fn pad_plays_whole_file(refs: &[(usize, SampleRef)], at: usize, name: &str) -> bool {
+    let sample = &refs[at].1;
+    let named_slice = name
+        .strip_prefix("Slice ")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    sample.start_frame == 0
+        && (sample.frames == 0
+            || !named_slice
+                && refs.iter().all(|(_, other)| {
+                    other.path != sample.path
+                        || (other.start_frame == 0
+                            && (other.frames == 0 || other.frames == sample.frames))
+                }))
+}
+
+/// Runs `edit` on every reference of a state and returns the new state, or
+/// `None` when nothing changed.
+fn edit_sample_refs(plugin_id: &str, blob: &[u8], edit: &mut RefEdit<'_>) -> Option<Vec<u8>> {
     let (params, Some(extra)) = split_state(blob)? else {
         return None;
     };
     if is_sampler(plugin_id) {
         let (mut sample, tail) = parse_sampler_ref(extra)?;
-        let (path, _) = map(&sample.path)?;
-        sample.path = path;
+        if !edit(&mut sample, false) {
+            return None;
+        }
         let mut new_extra = Vec::new();
         new_extra.extend_from_slice(SAMPLER_REF_MAGIC);
         new_extra.push(REF_VERSION);
@@ -292,28 +321,26 @@ fn remap_sample_ref_paths_with_frames(
     }
     if is_drum_rack(plugin_id) {
         let (rack, mut refs) = parse_pad_refs(extra)?;
+        let metas = daw_plugins::parse_pad_metas(&join_state(params, rack));
+        // Decide for every pad before the first one changes.
+        let whole: Vec<bool> = (0..refs.len())
+            .map(|at| pad_plays_whole_file(&refs, at, &metas[refs[at].0].name))
+            .collect();
         let mut changed = false;
-        for (_, sample) in &mut refs {
-            if let Some((path, frames)) = map(&sample.path) {
-                sample.path = path;
-                if let Some(frames) = frames {
-                    sample.frames = frames;
-                }
-                changed = true;
-            }
+        for ((_, sample), whole) in refs.iter_mut().zip(whole) {
+            changed |= edit(sample, whole);
         }
-        if !changed {
-            return None;
-        }
-        return Some(join_state(params, &pad_ref_extra(rack, &refs)));
+        return changed.then(|| join_state(params, &pad_ref_extra(rack, &refs)));
     }
     if is_gm_player(plugin_id) {
-        let path = daw_plugins::parse_soundfont_path(extra)?;
-        let (new_path, _) = map(&path)?;
+        let mut bank = SampleRef::whole(daw_plugins::parse_soundfont_path(extra)?);
+        if !edit(&mut bank, false) {
+            return None;
+        }
         let mut new_extra = Vec::new();
         new_extra.extend_from_slice(daw_plugins::gm_player::SOUNDFONT_MAGIC);
-        new_extra.extend_from_slice(&(new_path.len() as u32).to_le_bytes());
-        new_extra.extend_from_slice(new_path.as_bytes());
+        new_extra.extend_from_slice(&(bank.path.len() as u32).to_le_bytes());
+        new_extra.extend_from_slice(bank.path.as_bytes());
         return Some(join_state(params, &new_extra));
     }
     None
@@ -397,6 +424,9 @@ fn with_pad_refs(state: &[u8], refs: &[(usize, SampleRef)]) -> Vec<u8> {
     }
 }
 
+/// A window that starts after its file ends would load as silence.
+const ENDS_EARLY: &str = "the file ends before the part that should play";
+
 /// Error from [`expand_sample_refs`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SampleRefError(pub String);
@@ -441,6 +471,12 @@ pub fn expand_sample_refs_reporting(
         };
         let audio = load(&sample.path)
             .map_err(|err| SampleRefError(format!("sample {}: {err}", sample.path)))?;
+        if sample.starts_past(audio.frame_count()) {
+            return Err(SampleRefError(format!(
+                "sample {}: {ENDS_EARLY}",
+                sample.path
+            )));
+        }
         let (rate, left, right) = sample.window(&audio);
         if left.len() > daw_plugins::sampler::MAX_SAMPLE_FRAMES {
             return Err(SampleRefError(format!(
@@ -479,6 +515,10 @@ pub fn expand_sample_refs_reporting(
                     continue;
                 }
             };
+            if sample.starts_past(audio.frame_count()) {
+                warnings.push(format!("pad {}: {}: {ENDS_EARLY}", pad + 1, sample.path));
+                continue;
+            }
             let (rate, left, right) = sample.window(&audio);
             let frames = left.len().min(daw_plugins::MAX_PAD_FRAMES);
             if total_frames.saturating_add(frames) > daw_plugins::MAX_RACK_TOTAL_FRAMES {
@@ -680,8 +720,11 @@ pub fn remap_project_sample_paths(
     project: &mut daw_core::Project,
     mut map: impl FnMut(&str) -> Option<String>,
 ) -> usize {
-    remap_project_sample_paths_inner(project, |_| true, &mut |path| {
-        map(path).map(|path| (path, None))
+    edit_project_sample_refs(project, |_| true, &mut |sample, _| {
+        map(&sample.path).is_some_and(|path| {
+            sample.path = path;
+            true
+        })
     })
 }
 
@@ -691,44 +734,87 @@ pub fn relink_project_soundfont(
     previous: &Path,
     replacement: &Path,
 ) {
-    remap_project_sample_paths_inner(project, is_gm_player, &mut |path| {
-        (Path::new(path) == previous).then(|| (replacement.to_string_lossy().into_owned(), None))
+    edit_project_sample_refs(project, is_gm_player, &mut |bank, _| {
+        let found = Path::new(&bank.path) == previous;
+        if found {
+            bank.path = replacement.to_string_lossy().into_owned();
+        }
+        found
     });
 }
 
-/// Like [`remap_project_sample_paths`], but the map also returns the new
-/// drum-pad frame count for a relinked file. Sampler references keep their
-/// stored window (a whole-file reference remains `frames: 0`).
-pub fn remap_project_sample_paths_with_frames(
-    project: &mut daw_core::Project,
-    mut map: impl FnMut(&str) -> Option<(String, Option<u32>)>,
-) -> usize {
-    remap_project_sample_paths_inner(project, |_| true, &mut map)
+/// Sampler and drum pad references that a file is too short for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShortRefs {
+    /// The part they play starts after the end of the file.
+    pub silent: usize,
+    /// The part they play starts inside the file and ends after it. A drum
+    /// pad playing its whole file is not one: it plays the new length.
+    pub cut: usize,
 }
 
-/// A decoded audio file can replace sampler and drum references, but never a GM bank.
+/// How a file of `file_frames` frames would shorten the samplers and drum
+/// pads that play `path`.
+#[must_use]
+pub fn short_refs(project: &daw_core::Project, path: &Path, file_frames: usize) -> ShortRefs {
+    let mut short = ShortRefs::default();
+    for cfg in project
+        .tracks
+        .iter()
+        .flat_map(|track| track.clap_instrument.iter().chain(&track.clap_effects))
+        .chain(&project.master_effects)
+        .filter(|cfg| !is_gm_player(&cfg.plugin_id))
+    {
+        let _ = edit_sample_refs(&cfg.plugin_id, &cfg.state_blob, &mut |sample, whole| {
+            if Path::new(&sample.path) == path {
+                if sample.starts_past(file_frames) {
+                    short.silent += 1;
+                } else if !whole && sample.is_cut_by(file_frames) {
+                    short.cut += 1;
+                }
+            }
+            false
+        });
+    }
+    short
+}
+
+/// A decoded audio file can replace sampler and drum references, but never a
+/// GM bank. Slices and sampler windows keep the part they play. A drum pad
+/// playing its whole file takes the length of the new one. A reference whose
+/// part starts after the replacement ends keeps the old path, so it is still
+/// reported as missing instead of playing silence (see [`short_refs`]).
 pub fn relink_project_pcm(
     project: &mut daw_core::Project,
     previous: &Path,
     replacement: &Path,
-    pad_frames: u32,
+    file_frames: usize,
 ) -> usize {
-    remap_project_sample_paths_inner(project, |id| !is_gm_player(id), &mut |path| {
-        (Path::new(path) == previous)
-            .then(|| (replacement.to_string_lossy().into_owned(), Some(pad_frames)))
+    // Expansion truncates a pad to MAX_PAD_FRAMES. Storing more would
+    // over-count the rack's total in `pad_sample_frames`.
+    let pad_frames =
+        u32::try_from(file_frames.min(daw_plugins::MAX_PAD_FRAMES)).unwrap_or(u32::MAX);
+    edit_project_sample_refs(project, |id| !is_gm_player(id), &mut |sample, whole| {
+        if Path::new(&sample.path) != previous || sample.starts_past(file_frames) {
+            return false;
+        }
+        sample.path = replacement.to_string_lossy().into_owned();
+        if whole {
+            sample.frames = pad_frames;
+        }
+        true
     })
 }
 
-fn remap_project_sample_paths_inner(
+fn edit_project_sample_refs(
     project: &mut daw_core::Project,
     include: impl Fn(&str) -> bool,
-    map: &mut RelinkMap<'_>,
+    edit: &mut RefEdit<'_>,
 ) -> usize {
     let mut changed = 0;
-    let apply = |cfg: &mut daw_core::ClapPluginConfig, map: &mut RelinkMap<'_>| {
+    let apply = |cfg: &mut daw_core::ClapPluginConfig, edit: &mut RefEdit<'_>| {
         if include(&cfg.plugin_id)
-            && let Some(blob) =
-                remap_sample_ref_paths_with_frames(&cfg.plugin_id, &cfg.state_blob, map)
+            && let Some(blob) = edit_sample_refs(&cfg.plugin_id, &cfg.state_blob, edit)
         {
             cfg.state_blob = blob.into();
             true
@@ -751,11 +837,11 @@ fn remap_project_sample_paths_inner(
             .iter_mut()
             .chain(track.clap_effects.iter_mut())
         {
-            changed += usize::from(apply(cfg, map));
+            changed += usize::from(apply(cfg, edit));
         }
     }
     for cfg in &mut project.master_effects {
-        changed += usize::from(apply(cfg, map));
+        changed += usize::from(apply(cfg, edit));
     }
     changed
 }
@@ -846,6 +932,163 @@ mod tests {
             left.iter().map(|s| -s).collect(),
             Vec::new(),
         ))
+    }
+
+    fn rack(pads: &[(&str, &str, u32, u32)]) -> Vec<u8> {
+        let mut state = Vec::new();
+        for (pad, &(name, path, start_frame, frames)) in pads.iter().enumerate() {
+            let meta = daw_plugins::DrumPadMeta {
+                name: name.into(),
+                ..Default::default()
+            };
+            let sample = SampleRef {
+                path: path.into(),
+                start_frame,
+                frames,
+            };
+            state = set_pad_sample_ref(&state, pad, &meta, sample);
+        }
+        state
+    }
+
+    fn song(plugin_id: &str, state: Vec<u8>) -> daw_core::Project {
+        let mut project = daw_core::Project::demo_4bar();
+        let track = project.add_track("Track").unwrap();
+        project.track_mut(track).unwrap().clap_instrument = Some(daw_core::ClapPluginConfig {
+            plugin_id: plugin_id.into(),
+            state_blob: state.into(),
+            ..Default::default()
+        });
+        project
+    }
+
+    fn state(project: &daw_core::Project) -> &[u8] {
+        let track = project.tracks.last().unwrap();
+        &track.clap_instrument.as_ref().unwrap().state_blob
+    }
+
+    fn pads(project: &daw_core::Project, count: usize) -> Vec<(String, u32, u32)> {
+        (0..count)
+            .map(|pad| pad_sample_ref(state(project), pad).unwrap())
+            .map(|sample| (sample.path, sample.start_frame, sample.frames))
+            .collect()
+    }
+
+    #[test]
+    fn relinking_keeps_slices_and_refreshes_whole_pads() {
+        // Renamed slices, one untouched lone first slice, two whole pads.
+        let pads_before = [
+            ("Kick", "loop.wav", 0, 1000),
+            ("Slice 2", "loop.wav", 1000, 1500),
+            ("Tail", "loop.wav", 2500, 500),
+        ];
+        let mut sliced = song(daw_plugins::DRUM_RACK_ID, rack(&pads_before));
+        let (old, new) = (Path::new("loop.wav"), Path::new("moved/loop.wav"));
+        assert_eq!(short_refs(&sliced, old, 3000), ShortRefs::default());
+        assert_eq!(relink_project_pcm(&mut sliced, old, new, 3000), 1);
+        let expected = |path: &str| -> Vec<_> {
+            pads_before
+                .iter()
+                .map(|&(_, _, start, frames)| (path.to_owned(), start, frames))
+                .collect()
+        };
+        assert_eq!(pads(&sliced, 3), expected("moved/loop.wav"));
+
+        let mut alone = song(
+            daw_plugins::DRUM_RACK_ID,
+            rack(&[("Slice 1", "loop.wav", 0, 1000)]),
+        );
+        relink_project_pcm(&mut alone, old, new, 3000);
+        assert_eq!(pads(&alone, 1), [("moved/loop.wav".to_owned(), 0, 1000)]);
+
+        // The same one-shot twice, next to a slice of another file.
+        let mut whole = song(
+            daw_plugins::DRUM_RACK_ID,
+            rack(&[
+                ("Snare", "loop.wav", 0, 800),
+                ("Snare low", "loop.wav", 0, 800),
+                ("Slice 2", "other.wav", 40, 90),
+            ]),
+        );
+        assert_eq!(short_refs(&whole, old, 400), ShortRefs::default());
+        relink_project_pcm(&mut whole, old, new, 3000);
+        assert_eq!(
+            pads(&whole, 3),
+            [
+                ("moved/loop.wav".to_owned(), 0, 3000),
+                ("moved/loop.wav".to_owned(), 0, 3000),
+                ("other.wav".to_owned(), 40, 90),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_reference_the_replacement_is_too_short_for_stays_missing() {
+        let (old, new) = (Path::new("loop.wav"), Path::new("short.wav"));
+        let mut sliced = song(
+            daw_plugins::DRUM_RACK_ID,
+            rack(&[
+                ("Slice 1", "loop.wav", 0, 1000),
+                ("Slice 2", "loop.wav", 1000, 1500),
+                ("Slice 3", "loop.wav", 2500, 500),
+            ]),
+        );
+        let short = short_refs(&sliced, old, 2000);
+        assert_eq!(short, ShortRefs { silent: 1, cut: 1 });
+        relink_project_pcm(&mut sliced, old, new, 2000);
+        assert_eq!(
+            pads(&sliced, 3),
+            [
+                ("short.wav".to_owned(), 0, 1000),
+                ("short.wav".to_owned(), 1000, 1500),
+                ("loop.wav".to_owned(), 2500, 500),
+            ]
+        );
+
+        let window = SampleRef {
+            path: "loop.wav".into(),
+            start_frame: 2000,
+            frames: 600,
+        };
+        let sampler = pack_sampler_ref_state(&[], &window, Some((36, &[(0, 300), (300, 600)])));
+        let mut sampler = song(daw_plugins::SAMPLER_ID, sampler);
+        let before = sampler.clone();
+        assert_eq!(
+            short_refs(&sampler, old, 2000),
+            ShortRefs { silent: 1, cut: 0 }
+        );
+        assert_eq!(relink_project_pcm(&mut sampler, old, new, 2000), 0);
+        assert_eq!(sampler, before);
+        // One frame more and it can play again.
+        assert_eq!(relink_project_pcm(&mut sampler, old, new, 2001), 1);
+        let relinked = sampler_sample_ref(state(&sampler)).unwrap();
+        assert_eq!((relinked.start_frame, relinked.frames), (2000, 600));
+    }
+
+    #[test]
+    fn a_window_past_the_end_of_its_file_is_an_error_not_silence() {
+        let sample = SampleRef {
+            path: "loop.wav".into(),
+            start_frame: 500,
+            frames: 100,
+        };
+        let sampler = pack_sampler_ref_state(&[], &sample, None);
+        let expand = |id: &str, state: &[u8], frames: usize| {
+            expand_sample_refs_reporting(id, state, |_| Ok(audio(frames)))
+        };
+        let error = expand(daw_plugins::SAMPLER_ID, &sampler, 500).unwrap_err();
+        assert!(error.0.contains("ends before"), "{error}");
+        assert!(expand(daw_plugins::SAMPLER_ID, &sampler, 501).is_ok());
+
+        let kit = rack(&[
+            ("Slice 1", "loop.wav", 0, 100),
+            ("Slice 2", "loop.wav", 500, 100),
+        ]);
+        let expanded = expand(daw_plugins::DRUM_RACK_ID, &kit, 500).unwrap();
+        assert_eq!(expanded.warnings.len(), 1);
+        assert!(expanded.warnings[0].starts_with("pad 2: loop.wav: the file ends before"));
+        let metas = daw_plugins::parse_pad_metas(&expanded.state.unwrap());
+        assert_eq!((metas[0].frame_count, metas[1].frame_count), (100, 0));
     }
 
     #[test]
