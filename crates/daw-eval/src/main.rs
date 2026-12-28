@@ -50,8 +50,10 @@ SCORE OPTIONS
   --no-audio                 Skip the bounce and the mix checks
 
 SERVE OPTIONS
-  --project FILE          Where the project is saved after every edit
-  --start empty|demo|FILE Starting project (default empty)
+  --project FILE          Where the project is saved after every edit. A song
+                          already there is opened and continued
+  --start empty|demo|FILE Starting project for a new --project FILE (default
+                          empty). Refused if FILE already holds another song
   --samples DIR           Sample folder for search_samples (repeatable)
   --log FILE              One JSON line per tool call
   --session FILE          Session summary, rewritten after every call
@@ -332,12 +334,7 @@ fn cmd_serve(argv: &[String]) -> Result<(), String> {
         &[],
     )?;
     let path = PathBuf::from(a.get("project").ok_or("serve needs --project FILE")?);
-    let project = match a.get("start").unwrap_or("empty") {
-        "empty" => HeadlessHost::empty_project(),
-        "demo" => Project::demo_4bar(),
-        file => Project::load_from_file(Path::new(file))
-            .map_err(|e| format!("could not load --start {file}: {e}"))?,
-    };
+    let project = open_session(&path, a.get("start"))?;
     // Bounces stay in the run folder beside the project, whatever path the
     // model asks for.
     let bounce_dir = match path.parent() {
@@ -354,6 +351,44 @@ fn cmd_serve(argv: &[String]) -> Result<(), String> {
     serve::serve(&mut host, stdin.lock(), std::io::stdout().lock(), &outputs)
         .map_err(|e| format!("stdio failed: {e}"))?;
     Ok(())
+}
+
+/// The project a `serve` session works on, already on disk at `path`.
+///
+/// The session saves over `path` after every edit, so a song that was there
+/// first is only ever continued, never replaced by a different start.
+fn open_session(path: &Path, start: Option<&str>) -> Result<Project, String> {
+    let load = |file: &Path, what: &str| {
+        Project::load_from_file(file)
+            .map_err(|e| format!("could not load {what} {}: {e}", file.display()))
+    };
+    // A dangling link counts as taken too: saving would write through it.
+    if path.symlink_metadata().is_ok() {
+        let same = |file: &str| {
+            daw_core::file_io::paths_refer_to_same_file(path, Path::new(file)).unwrap_or(false)
+        };
+        return match start {
+            None => load(path, "--project"),
+            Some(file) if !matches!(file, "empty" | "demo") && same(file) => {
+                load(path, "--project")
+            }
+            Some(other) => Err(format!(
+                "{} already holds a song, and --start {other} would replace it. Leave out --start to continue that song, or choose a new --project file",
+                path.display()
+            )),
+        };
+    }
+    let project = match start.unwrap_or("empty") {
+        "empty" => HeadlessHost::empty_project(),
+        "demo" => Project::demo_4bar(),
+        file => load(Path::new(file), "--start")?,
+    };
+    // Claim the name without replacing: a file that appeared since the check
+    // above is somebody's song too.
+    project
+        .save_to_file_with_overwrite(path, false)
+        .map_err(|e| format!("could not create {}: {e}", path.display()))?;
+    Ok(project)
 }
 
 #[cfg(test)]
@@ -391,5 +426,39 @@ mod tests {
         assert!(Args::parse(&argv(&["--case"]), &["case"], &[]).is_err());
         let zero = Args::parse(&argv(&["--runs", "0"]), &["runs"], &[]).unwrap();
         assert!(zero.number("runs", 1, 1..=100).is_err());
+    }
+
+    #[test]
+    fn serve_continues_an_existing_song_and_never_replaces_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let song = dir.path().join("song.overdaw.json");
+        let mut kept = HeadlessHost::empty_project();
+        kept.name = "Keep me".into();
+        kept.save_to_file(&song).unwrap();
+        let bytes = std::fs::read(&song).unwrap();
+
+        assert_eq!(open_session(&song, None).unwrap().name, "Keep me");
+        let own = song.display().to_string();
+        assert_eq!(open_session(&song, Some(&own)).unwrap().name, "Keep me");
+        let other = dir.path().join("other.overdaw.json");
+        HeadlessHost::empty_project().save_to_file(&other).unwrap();
+        for start in ["empty", "demo", other.to_str().unwrap()] {
+            let err = open_session(&song, Some(start)).unwrap_err();
+            assert!(err.contains("already holds a song"), "{start}: {err}");
+        }
+        assert_eq!(std::fs::read(&song).unwrap(), bytes);
+
+        // Something that is not a song is left alone as well.
+        let notes = dir.path().join("notes.txt");
+        std::fs::write(&notes, "keep these notes").unwrap();
+        assert!(open_session(&notes, None).is_err());
+        assert_eq!(std::fs::read(&notes).unwrap(), b"keep these notes");
+
+        // A new name starts as asked and is on disk at once.
+        let new = dir.path().join("new.overdaw.json");
+        let demo = open_session(&new, Some("demo")).unwrap();
+        assert_eq!(demo.tracks, Project::demo_4bar().tracks);
+        assert!(!demo.tracks[0].clips.is_empty());
+        assert!(new.is_file());
     }
 }

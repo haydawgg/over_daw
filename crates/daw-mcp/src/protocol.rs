@@ -879,7 +879,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
     let bars = json!({"type":"integer","minimum":1,"maximum":64,"default":1});
     add(
         "get_musical_context",
-        "Inspect the music near the selected clip or playhead bar, nearby sections, tracks, note IDs, write blocker and pending preview. Use since with a recent cursor for changes only. Page tracks or changes with offset and notes with note_offset.",
+        "Inspect the music near the selected clip or playhead bar, nearby sections, tracks, note IDs, write blocker and pending preview. Use since with a recent cursor for changes only. Page tracks or changes with offset and notes with note_offset. While a change list has a next_offset, keep the same since; its cursor moves on with the last page. Muted clips are listed as muted, and their notes are left out.",
         &[],
         json!({"track":target,"start":position,"bars":bars,"since":string,"offset":id,"note_offset":id,"limit":id}),
     );
@@ -959,6 +959,8 @@ fn extend_tools(tools: &mut Vec<Value>) {
             "resize",
             "split",
             "trim_start",
+            "mute",
+            "unmute",
             "delete",
         ];
         if audio {
@@ -977,9 +979,9 @@ fn extend_tools(tools: &mut Vec<Value>) {
                 "edit_clips"
             },
             if audio {
-                "Edit an audio clip. Linked audio moves apply to all aligned group members; other linked edits require the timeline. Stretch preserves source duration on unlooped clips without warp pins. Move, duplicate, trim_start and split take timeline position."
+                "Edit an audio clip. Linked audio moves and mutes apply to all aligned group members; other linked edits require the timeline. Mute silences the clip without removing anything. Stretch preserves source duration on unlooped clips without warp pins. Move, duplicate, trim_start and split take timeline position."
             } else {
-                "Edit a MIDI clip. Move, duplicate, trim_start and split take timeline position. Split returns right clip_id."
+                "Edit a MIDI clip. Move, duplicate, trim_start and split take timeline position. Split returns right clip_id. Mute silences the clip without removing anything."
             },
             &["track", "clip_id", "operation"],
             props,

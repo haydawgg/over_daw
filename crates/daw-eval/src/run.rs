@@ -82,6 +82,22 @@ pub fn run(opts: &RunOptions) -> Result<Value, String> {
             root.display()
         ));
     }
+    // An eval that was cut short leaves songs but no summary. The server
+    // would open and continue them, so those runs would not start empty.
+    for case in &cases {
+        for n in 1..=opts.runs {
+            let left = root
+                .join(&case.id)
+                .join(format!("run-{n}"))
+                .join(PROJECT_FILE);
+            if left.symlink_metadata().is_ok() {
+                return Err(format!(
+                    "{} is left from an unfinished eval; pick another --label or --out",
+                    left.display()
+                ));
+            }
+        }
+    }
     std::fs::create_dir_all(&root)
         .map_err(|e| format!("could not create {}: {e}", root.display()))?;
     let root = root

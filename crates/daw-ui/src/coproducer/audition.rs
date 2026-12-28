@@ -14,7 +14,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const RATE: u32 = 48000;
-const MAX_FRAMES: usize = RATE as usize * 30;
+/// Eight bars of 4/4 last 96 seconds at the slowest tempo a song can have.
+const MAX_SECS: u32 = 120;
+const MAX_FRAMES: usize = (RATE * MAX_SECS) as usize;
 struct RenderedVersion {
     review: critique::Review,
     raw: Arc<DecodedAudio>,
@@ -696,7 +698,7 @@ impl DawApp {
                     .tick_to_sample(end, RATE)
                     .saturating_sub(tempo.tick_to_sample(start, RATE));
                 if frames == 0 || frames > MAX_FRAMES as u64 {
-                    return Err("Choose a range of up to 30 seconds".into());
+                    return Err(format!("Choose a range of up to {} minutes", MAX_SECS / 60));
                 }
             }
             let range = [start, end];
@@ -1450,6 +1452,33 @@ mod tests {
         app.poll_audition();
         assert!(app.coproducer.audition.is_none());
         assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn eight_bars_fit_at_every_tempo_and_much_longer_ranges_do_not() {
+        let mut app = DawApp::new();
+        app.coproducer.read_only = false;
+        let ctx = egui::Context::default();
+        let render: Renderer = |_, _| Err("Cancelled".into());
+        let mut prepare = |bpm: f64, numerator: u8| {
+            app.project.transport.bpm = bpm;
+            app.project.transport.time_signature.numerator = numerator;
+            let staged = call_tool_with_discovery(
+                &mut DawAppMcpAdapter { app: &mut app, ui_time: 1. },
+                "batch",
+                &json!({"dry_run":true,"actions":[{"tool":"create_track","args":{"name":"Choir"}}]}),
+            )
+            .unwrap();
+            let args = json!({"action":"prepare","preview_id":staged["preview_id"],"start":{"bar":1},"bars":8});
+            let result = app.audition_with(&ctx, &args, render);
+            app.cancel_audition();
+            result
+        };
+        for bpm in [120., 60., 40., daw_core::MIN_BPM] {
+            prepare(bpm, 4).unwrap_or_else(|e| panic!("{bpm}: {e}"));
+        }
+        let error = prepare(daw_core::MIN_BPM, 12).unwrap_err();
+        assert!(error.contains("up to 2 minutes"), "{error}");
     }
 
     #[test]

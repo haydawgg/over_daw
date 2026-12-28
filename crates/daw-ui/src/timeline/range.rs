@@ -531,7 +531,14 @@ mod range_duplicate_tests {
                 .iter()
                 .map(|p| (p.tick, p.value))
                 .collect::<Vec<_>>(),
-            [(1000, 0.2), (2200, 0.7), (3000, 0.2), (4200, 0.7)]
+            // The original phrase holds 0.7 to its end, then the copy starts.
+            [
+                (1000, 0.2),
+                (2200, 0.7),
+                (2999, 0.7),
+                (3000, 0.2),
+                (4200, 0.7)
+            ]
         );
         p = before;
         p.track_mut(t)

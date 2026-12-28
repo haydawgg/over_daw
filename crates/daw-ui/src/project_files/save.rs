@@ -216,6 +216,13 @@ impl DawApp {
                             "Choose a new project path with a saved Creative Journal.",
                         ));
                     }
+                    // A new or recovered song has no path yet, and most songs
+                    // have no journal. Neither may take over another song's.
+                    (source, _) if source.as_ref() != Some(&destination) => {
+                        daw_mcp::journal::refuse_occupied(&destination)
+                            .map_err(std::io::Error::other)?;
+                        None
+                    }
                     _ => None,
                 };
                 Ok(move || {

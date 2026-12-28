@@ -265,6 +265,7 @@ fn midi_details(a: Option<&Clip>, b: Option<&Clip>) -> (Vec<String>, Option<u64>
     if let (Some(x), Some(y)) = (a, b) {
         delta(&mut out, "Start (ticks)", x.start_tick, y.start_tick);
         delta(&mut out, "Length (ticks)", x.length_ticks, y.length_ticks);
+        delta(&mut out, "Mute", x.muted, y.muted);
         delta(
             &mut out,
             "Controllers",
@@ -551,6 +552,7 @@ pub(crate) fn changes(before: &Project, after: &Project) -> Vec<PreviewChange> {
                     l.active_take + 1,
                     r.active_take + 1,
                 );
+                delta(&mut details, "Mute", l.muted, r.muted);
                 delta(&mut details, "Gain", l.gain, r.gain);
                 delta(&mut details, "Fade in", l.fade_in_ticks, r.fade_in_ticks);
                 delta(&mut details, "Fade out", l.fade_out_ticks, r.fade_out_ticks);
