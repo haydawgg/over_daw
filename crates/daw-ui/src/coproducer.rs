@@ -195,6 +195,14 @@ impl DawApp {
         }
     }
 
+    pub(crate) fn invalidate_coproducer_file_scope(&mut self) {
+        self.cancel_audition();
+        self.coproducer
+            .memory
+            .invalidate_file_scope(&mut self.coproducer.preview);
+        self.coproducer.journal = Default::default();
+    }
+
     pub(crate) fn stop_coproducer_server(&mut self) {
         self.cancel_audition();
         self.stop_reference();
@@ -529,6 +537,9 @@ impl DawApp {
         }
         if self.edits.dragging() || self.edits.param_gesture().is_some() {
             return Err("User is actively dragging a control; retry in a moment".to_owned());
+        }
+        if self.save_path_change_pending() {
+            return Err("A Save As is in progress; wait for the new project filename.".into());
         }
         if let Some(reason) = self.files.modal_reason() {
             return Err(format!(

@@ -87,12 +87,24 @@ impl DawApp {
         before_action: bool,
         ui_time: f64,
     ) {
+        self.save_project_as_with_journal(path, overwrite, before_action, false, ui_time);
+    }
+
+    pub(crate) fn save_project_as_with_journal(
+        &mut self,
+        path: PathBuf,
+        overwrite: bool,
+        before_action: bool,
+        copy_journal: bool,
+        ui_time: f64,
+    ) {
         if self.recording.is_finalizing() {
-            self.recording.save_as_after_finalization = Some((path, overwrite, before_action));
+            self.recording.save_as_after_finalization =
+                Some((path, overwrite, before_action, copy_journal));
             self.set_status("Finalizing recording before saving…", false, ui_time);
             return;
         }
-        self.finish_save(path, overwrite, before_action, ui_time);
+        self.finish_save_with_journal(path, overwrite, before_action, copy_journal, ui_time);
     }
 
     pub(crate) fn finish_save(
@@ -102,7 +114,23 @@ impl DawApp {
         before_action: bool,
         ui_time: f64,
     ) {
-        self.finish_save_with_collection(path, overwrite, before_action, false, ui_time);
+        self.finish_save_with_journal(path, overwrite, before_action, false, ui_time);
+    }
+
+    pub(crate) fn finish_save_with_journal(
+        &mut self,
+        path: PathBuf,
+        overwrite: bool,
+        before_action: bool,
+        copy_journal: bool,
+        ui_time: f64,
+    ) {
+        let existing = if overwrite {
+            Existing::Replace
+        } else {
+            Existing::Refuse
+        };
+        self.start_save_with_journal(path, existing, before_action, false, copy_journal, ui_time);
     }
 
     pub(super) fn finish_save_with_collection(
@@ -129,6 +157,18 @@ impl DawApp {
         collect: bool,
         ui_time: f64,
     ) {
+        self.start_save_with_journal(path, existing, before_action, collect, false, ui_time);
+    }
+
+    fn start_save_with_journal(
+        &mut self,
+        path: PathBuf,
+        existing: Existing,
+        before_action: bool,
+        collect: bool,
+        copy_journal: bool,
+        ui_time: f64,
+    ) {
         // Explicit Save As and recording finalization also enter here.
         if !self.settle_prior_saves(ui_time) {
             return;
@@ -152,11 +192,38 @@ impl DawApp {
         }
         // Paths are made relative here; the destination check, serializing
         // and fsync run on the writer thread when background saves are on.
-        let job = daw_save::SaveJob::start_with(
+        let source = self.doc.path.clone();
+        let identity = self.project.journal_id.clone();
+        let destination = path.clone();
+        let job = daw_save::SaveJob::start_with_preparation(
             self.project.clone(),
             path,
             existing,
             self.files.background_saves,
+            move || {
+                let guard = match (source, identity) {
+                    (Some(source), Some(id)) if source != destination => Some(
+                        daw_mcp::journal::ForkGuard::prepare(
+                            &source,
+                            &id,
+                            &destination,
+                            copy_journal,
+                        )
+                        .map_err(std::io::Error::other)?,
+                    ),
+                    _ if copy_journal => {
+                        return Err(std::io::Error::other(
+                            "Choose a new project path with a saved Creative Journal.",
+                        ));
+                    }
+                    _ => None,
+                };
+                Ok(move || {
+                    if let Some(guard) = guard {
+                        guard.commit();
+                    }
+                })
+            },
         );
         self.files.saving = Some(PendingSave {
             job,
@@ -169,6 +236,15 @@ impl DawApp {
         } else {
             self.poll_pending_save(true, ui_time);
         }
+    }
+
+    /// Do not apply file-scoped agent edits to the source while a Save As
+    /// is on its writer thread. The destination becomes live on completion.
+    pub(crate) fn save_path_change_pending(&self) -> bool {
+        self.files.saving.as_ref().is_some_and(|pending| {
+            pending.generation == self.doc.generation
+                && Some(pending.job.path()) != self.doc.path.as_deref()
+        })
     }
 
     /// Whether a project save is still being written.
@@ -219,6 +295,9 @@ impl DawApp {
         match result {
             Ok(()) => {
                 self.doc.remember_recent(&path);
+                if self.doc.path.as_ref() != Some(&path) {
+                    self.invalidate_coproducer_file_scope();
+                }
                 self.doc.path = Some(path.clone());
                 self.doc.on_disk = stamp;
                 // Edits made while the file was being written stay dirty.

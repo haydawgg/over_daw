@@ -16,6 +16,7 @@ mod collect;
 mod mix_version;
 mod recovery;
 mod save;
+mod save_journal;
 #[cfg(test)]
 mod soundfont_relink_tests;
 #[cfg(test)]
@@ -137,6 +138,7 @@ pub(crate) struct FileWorkflow {
     collecting: Option<collect::Collecting>,
     /// A save that found somebody else's version of the song.
     save_conflict: Option<save::SaveConflict>,
+    save_journal: Option<save_journal::SaveJournalChoice>,
     /// Write project saves on a background thread so serializing and
     /// fsyncing a large project never freezes the UI. Off by default so
     /// tests observe a save as soon as it is requested; the app turns it on.
@@ -215,6 +217,8 @@ impl FileWorkflow {
             .is_some_and(|recovery| recovery.previous().is_some())
         {
             Some("OverDAW is asking whether to recover the last session")
+        } else if self.save_journal.is_some() {
+            Some("OverDAW is asking whether to copy the Creative Journal")
         } else if self.save_conflict.is_some() {
             Some("OverDAW is asking about a song file that changed on disk")
         } else if self.pending_action.is_some() {
@@ -969,6 +973,7 @@ impl DawApp {
         self.doc.on_disk = None;
         self.clap.retimed.clear();
         self.files.save_conflict = None;
+        self.files.save_journal = None;
         self.edits.reset(&self.project, dirty);
         self.clear_reference();
         self.audio_cache = AudioBufferCache::default();
@@ -1293,6 +1298,10 @@ impl DawApp {
     }
 
     fn draw_project_guard(&mut self, ctx: &egui::Context, ui_time: f64) {
+        if self.files.save_journal.is_some() {
+            self.draw_save_journal(ctx, ui_time);
+            return;
+        }
         if self.files.save_conflict.is_some() {
             self.draw_save_conflict(ctx, ui_time);
             return;
@@ -1747,7 +1756,7 @@ impl DawApp {
                 }
             }
             SaveProject { before_action } => {
-                self.save_project_as(path, overwrite, before_action, ui_time)
+                self.choose_save_journal(path, overwrite, before_action, ui_time)
             }
             ImportMidi => self.import_midi(&path, ui_time),
             Diagnostics(bytes) => {

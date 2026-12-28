@@ -113,12 +113,7 @@ pub enum Change<'a> {
     Remove(u64),
 }
 
-pub fn update(
-    project: &Path,
-    expected: &Journal,
-    change: Change<'_>,
-    desktop: bool,
-) -> Result<Journal, String> {
+fn writer_lock(project: &Path) -> Result<fs::File, String> {
     // Serialize cooperating writers with an OS lock, which the system
     // releases if a writer crashes or is killed. The lock file itself stays
     // (a leftover file used to block the journal forever). Never follow a
@@ -135,6 +130,112 @@ pub fn update(
         .map_err(|e| format!("Journal is busy or locked: {e}"))?;
     file.try_lock()
         .map_err(|_| "Journal is busy. Try again in a moment.".to_owned())?;
+    Ok(file)
+}
+
+/// Publish a fresh journal beside a copied project. Validate the source
+/// snapshot and never replace an existing destination. Portable export
+/// and Save As both publish the associated project only after this succeeds.
+pub fn write_new_copy(
+    source: &Path,
+    identity: &str,
+    expected: &Journal,
+    destination: &Path,
+) -> Result<Vec<u8>, String> {
+    if read(source, identity)? != *expected {
+        return Err("Journal changed. Reload it first.".into());
+    }
+    let bytes = serde_json::to_vec_pretty(expected).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > LIMIT {
+        return Err("Journal would exceed 64 KiB".into());
+    }
+    write_atomically(&sidecar(destination), &bytes, false).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+/// Holds the destination against cooperating journal writers until Save As
+/// finishes. On normal failure, only the bytes created here are rolled back.
+pub struct ForkGuard {
+    _lock: fs::File,
+    rollback: Option<(PathBuf, Vec<u8>)>,
+}
+
+impl ForkGuard {
+    pub fn prepare(
+        source: &Path,
+        identity: &str,
+        destination: &Path,
+        include: bool,
+    ) -> Result<Self, String> {
+        // Choose a genuinely different project path. Do not replace a
+        // source journal or its lock if a user chose that .json filename.
+        for protected in [
+            source.to_owned(),
+            sidecar(source),
+            sidecar(source).with_extension("lock"),
+        ] {
+            if daw_core::file_io::paths_refer_to_same_file(destination, &protected)
+                .map_err(|e| e.to_string())?
+            {
+                return Err(
+                    "Choose a different project filename, not the source song or its journal."
+                        .into(),
+                );
+            }
+        }
+        let dst = sidecar(destination);
+        // Refuse before taking the lock, then recheck once it is acquired.
+        let check_empty = || {
+            match dst.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+            Ok(_) => Err("The destination already has a Creative Journal. Choose a different project filename; nothing was replaced.".into()),
+        }
+        };
+        check_empty()?;
+        let lock = writer_lock(destination)?;
+        check_empty()?;
+        let rollback = if include {
+            let current = read(source, identity)?;
+            Some((
+                dst,
+                write_new_copy(source, identity, &current, destination)?,
+            ))
+        } else {
+            None
+        };
+        Ok(Self {
+            _lock: lock,
+            rollback,
+        })
+    }
+
+    pub fn commit(mut self) {
+        self.rollback = None;
+    }
+}
+
+impl Drop for ForkGuard {
+    fn drop(&mut self) {
+        if let Some((dest, bytes)) = self.rollback.take() {
+            // Never remove a link or a file visibly replaced by another writer.
+            if dest.symlink_metadata().is_ok_and(|m| m.is_file())
+                && read_limited(&dest, LIMIT, "journal").is_ok_and(|current| current == bytes)
+            {
+                let _ = fs::remove_file(&dest);
+                daw_core::file_io::sync_parent_dir(&dest);
+            }
+        }
+    }
+}
+
+pub fn update(
+    project: &Path,
+    expected: &Journal,
+    change: Change<'_>,
+    desktop: bool,
+) -> Result<Journal, String> {
+    let file = writer_lock(project)?;
     let result = (|| {
         let mut j = read(project, &expected.project_id)?;
         if &j != expected {
