@@ -201,10 +201,7 @@ impl DawApp {
                                     .on_hover_text(&t.name)
                                     .clicked()
                                 {
-                                    select = Some((
-                                        t.id,
-                                        first_selected_clip(&self.project, Some(t.id)),
-                                    ));
+                                    select = Some((t.id, None));
                                 }
                                 for col in 0..columns as usize {
                                     let bar = first + col as u64;
@@ -293,7 +290,10 @@ impl DawApp {
                         None
                     }
                 })
-                .map_or("No MIDI phrase selected", |c| c.name.as_str());
+                .map_or_else(
+                    || "No MIDI phrase selected".to_owned(),
+                    |c| source_label(&c.name, meter.position(c.start_tick)),
+                );
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(name).strong().color(PAPER));
                 ui.label(format!("→  bar {}", dest.saturating_add(1)));

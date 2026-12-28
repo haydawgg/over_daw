@@ -348,3 +348,95 @@ fn rack_velocity_lane_draws_a_contour_on_the_chosen_voice_in_one_undo() {
     assert!(!edits.discrete);
     a.finish_recording(1.5, false);
 }
+
+#[test]
+fn channel_focus_remembers_live_midi_and_audio_by_id() {
+    let (mut a, t, c) = seed();
+    let other = a.project.add_track("Audio").unwrap();
+    let first_audio = a
+        .project
+        .add_audio_clip(other, "A", "a.wav", 0, 100)
+        .unwrap();
+    let second_audio = a
+        .project
+        .add_audio_clip(other, "B", "b.wav", 200, 100)
+        .unwrap();
+    a.desk_place(4).unwrap();
+    let (_, copy) = a.pattern_target().unwrap();
+    assert_ne!(copy, c);
+    let before = a.project.clone();
+    let undo_count = a.edits.undo_len();
+
+    a.desk_select(other, None);
+    assert_eq!(a.selected_clip, Some(SelectedClip::Audio(first_audio)));
+    a.desk_select(other, Some(SelectedClip::Audio(second_audio)));
+    a.desk_select(t, None);
+    assert_eq!(a.pattern_target(), Some((t, copy)));
+    a.desk_select(other, None);
+    assert_eq!(a.selected_clip, Some(SelectedClip::Audio(second_audio)));
+
+    // Explicit clip/cell choices override the remembered channel focus.
+    a.desk_select(t, Some(SelectedClip::Midi(c)));
+    a.desk_select(other, None);
+    a.desk_select(t, None);
+    assert_eq!(a.pattern_target(), Some((t, c)));
+    assert_eq!(a.timeline.selection, vec![(t, SelectedClip::Midi(c))]);
+    assert_eq!(a.project, before);
+    assert_eq!(a.edits.undo_len(), undo_count);
+}
+
+#[test]
+fn deleted_variation_falls_back_and_reopened_document_forgets_selection() {
+    let (mut a, t, c) = seed();
+    let other = a.project.add_track("Other").unwrap();
+    a.desk_place(4).unwrap();
+    let (_, copy) = a.pattern_target().unwrap();
+    a.desk_select(other, None);
+    assert_eq!(a.selected_clip, None, "empty channels remain empty");
+
+    a.edit(edit::Sync::SEQUENCE, |app| {
+        assert!(app.project.delete_clip(t, copy));
+    });
+    assert!(
+        !a.desk
+            .last_clips
+            .values()
+            .any(|&clip| clip == SelectedClip::Midi(copy))
+    );
+    a.desk_select(t, None);
+    assert_eq!(a.pattern_target(), Some((t, c)));
+    // Undo restores the clip, not discarded transient focus.
+    assert!(a.perform_undo(1.));
+    a.desk_select(other, None);
+    a.desk_select(t, None);
+    assert_eq!(a.pattern_target(), Some((t, c)));
+
+    // A replacement with the same valid track and clip IDs must not inherit
+    // the current document's selection.
+    a.desk_select(t, Some(SelectedClip::Midi(copy)));
+    a.desk_select(other, None);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("other.overdaw.json");
+    a.project.save_to_file(&path).unwrap();
+    a.edits.mark_clean();
+    a.edits.mark_saved(a.project.clone(), &a.project);
+    a.request_project_action(ProjectAction::Open(path), 2.);
+    assert!(a.project.clip(t, copy).is_some());
+    assert!(a.desk.last_clips.is_empty());
+    a.desk_select(t, None);
+    assert_eq!(a.pattern_target(), Some((t, c)));
+}
+
+#[test]
+fn pattern_source_label_includes_musical_position() {
+    let (mut a, t, c) = seed();
+    a.desk_place(4).unwrap();
+    let (_, copy) = a.pattern_target().unwrap();
+    let meter = a.project.signature_map();
+    for (id, expected) in [(c, "bar 1"), (copy, "bar 5")] {
+        let clip = a.project.clip(t, id).unwrap();
+        let label = source_label(&clip.name, meter.position(clip.start_tick));
+        assert!(label.ends_with(expected), "{label}");
+    }
+    assert!(source_label("Same name", meter.position(meter.bar_tick(4) + 1)).ends_with("05:1:001"));
+}
