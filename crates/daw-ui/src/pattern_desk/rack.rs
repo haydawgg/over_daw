@@ -168,6 +168,10 @@ impl DawApp {
             });
             if let Some((tid, cid)) = target {
                 let clip = self.project.clip(tid, cid).expect("live pattern target");
+                let source = source_label(
+                    &clip.name,
+                    self.project.signature_map().position(clip.start_tick),
+                );
                 let p = clip.pattern.as_deref().unwrap();
                 let bank = if p.chain.is_empty() {
                     p.solo
@@ -189,7 +193,7 @@ impl DawApp {
                         .unwrap_or(LANES[index])
                 };
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(&clip.name).strong().color(PAPER));
+                    ui.label(RichText::new(source).strong().color(PAPER));
                     caption(
                         ui,
                         format!("{} STEPS   /   BANK {}", p.length, (b'A' + bank) as char),
@@ -478,12 +482,22 @@ impl DawApp {
             (self.selected_track_id, self.selected_clip)
             && let Some(clip) = self.project.clip(track, cid)
         {
-            ui.label(RichText::new(&clip.name).strong().color(PAPER));
+            let source = source_label(
+                &clip.name,
+                self.project.signature_map().position(clip.start_tick),
+            );
+            ui.label(RichText::new(source).strong().color(PAPER));
             caption(ui, format!("NOTE PHRASE  /  {} NOTES", clip.notes.len()));
             note_strip(ui, clip, 74.);
             ui.weak("This is a MIDI phrase. Edit its notes in the piano roll or place a copy in the playlist.");
-        } else if matches!(self.selected_clip, Some(SelectedClip::Audio(_))) {
-            ui.label("Audio clip selected");
+        } else if let (Some(track), Some(SelectedClip::Audio(cid))) =
+            (self.selected_track_id, self.selected_clip)
+            && let Some(clip) = self.project.audio_clip(track, cid)
+        {
+            ui.label(source_label(
+                &clip.name,
+                self.project.signature_map().position(clip.start_tick),
+            ));
             ui.weak("Open the audio editor for the waveform, or pick a drum pattern in Channels.");
         } else {
             ui.label("Start with a beat");

@@ -54,6 +54,23 @@ fn apply(h: &mut TestHost, p: &Value) -> Value {
 }
 
 #[test]
+fn standalone_take_respects_the_same_four_slot_limit() {
+    let (mut h, t, c) = fixture();
+    let args = json!({"kind":"midi","track_id":t,"clip_id":c,"take":2});
+    for _ in 0..4 {
+        select(&mut h, args.clone());
+    }
+    let before = call(&mut h, "get_preview_status", json!({})).unwrap();
+    let err = call(&mut h, "choose_clip_take", args).unwrap_err();
+    assert!(err.contains("preview_capacity"));
+    assert_eq!(
+        before,
+        call(&mut h, "get_preview_status", json!({})).unwrap()
+    );
+    assert_eq!(h.edits.undo_len(), 0);
+}
+
+#[test]
 fn recorded_takes_midi_phrase_matches_real_midi_after_save_and_undo() {
     let (mut h, t, c) = fixture();
     let target = json!({"kind":"midi","track_id":t,"clip_id":c});

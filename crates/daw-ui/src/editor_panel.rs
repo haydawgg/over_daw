@@ -932,6 +932,7 @@ impl DawApp {
                         &mut self.selected_track_id,
                         compact,
                         &self.clap.discovered,
+                        &mut self.samples,
                         &gr_levels,
                         &master_windows,
                     );
@@ -1040,14 +1041,21 @@ impl DawApp {
                         });
                     }
                     if let Some((track_id, config)) = m_out.fx_add_request {
+                        let plugin_id = config.plugin_id.clone();
+                        let mut inserted = false;
                         self.edit(edit::Sync::CLAP | edit::Sync::SEQUENCE, |app| {
                             if let Some(track) = app.project.track_mut(track_id)
                                 && !track.is_frozen()
+                                && !track.is_vca()
                                 && track.clap_effects.len() < daw_core::MAX_TRACK_EFFECTS
                             {
                                 track.clap_effects.push(config);
+                                inserted = true;
                             }
                         });
+                        if inserted && !self.edits.last_edit_rejected() {
+                            self.samples.note_recent_plugin(&plugin_id);
+                        }
                     }
                     if let Some((src_track, src_idx, dst_track, dst_idx, clone)) =
                         m_out.fx_drop_request
@@ -1061,6 +1069,7 @@ impl DawApp {
                         || m_out.master_fx_bypass_request.is_some()
                         || m_out.master_fx_add_request.is_some()
                     {
+                        let mut inserted_plugin = None;
                         self.edit(edit::Sync::PLUGINS, |app| {
                             if let Some(index) = m_out.master_fx_remove_request
                                 && index < app.project.master_effects.len()
@@ -1075,9 +1084,15 @@ impl DawApp {
                             if let Some(cfg) = m_out.master_fx_add_request.clone()
                                 && app.project.master_effects.len() < daw_core::MAX_TRACK_EFFECTS
                             {
+                                inserted_plugin = Some(cfg.plugin_id.clone());
                                 app.project.master_effects.push(cfg);
                             }
                         });
+                        if let Some(id) = inserted_plugin
+                            && !self.edits.last_edit_rejected()
+                        {
+                            self.samples.note_recent_plugin(&id);
+                        }
                     }
                     if m_out.master_effects_changed {
                         self.edits.queue_sync(edit::Sync::PLUGINS);

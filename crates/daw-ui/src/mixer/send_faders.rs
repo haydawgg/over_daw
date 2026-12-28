@@ -377,6 +377,7 @@ mod tests {
                         &mut self.selected,
                         self.compact,
                         &[],
+                        &mut crate::sample_browser::SampleBrowser::default(),
                         &[],
                         &[],
                     );

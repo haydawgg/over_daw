@@ -124,6 +124,55 @@ fn estimate_budget(p: &Project, track: Option<u64>, start: u64, end: u64) -> boo
     true
 }
 
+/// Where a bar's attacks fall, in ticks from the barline.
+///
+/// Every attack starts on the coarsest grid that holds them all, counted in
+/// the bar's own beats: three attacks in 4/4 land on beats, five on eighths.
+/// An even split would put them between the lines. A counter melody answers
+/// up to half a slot late, in whole sixteenths. Only the pocket leaves the grid.
+fn onsets(len: u64, beat: u64, count: u64, answers: bool, pocket: i32) -> Vec<u64> {
+    let mut grid = beat.max(1);
+    while len / grid < count && grid.is_multiple_of(2) {
+        grid /= 2;
+    }
+    let slots = len / grid;
+    let base: Vec<u64> = (0..count)
+        .map(|i| {
+            if slots >= count && len.is_multiple_of(grid) {
+                (2 * i * slots + count) / (2 * count) * grid
+            } else {
+                i * len / count
+            }
+        })
+        .collect();
+    let gap = base
+        .iter()
+        .skip(1)
+        .chain([&len])
+        .zip(&base)
+        .map(|(next, tick)| next - tick)
+        .min()
+        .unwrap_or(len);
+    let sixteenth = u64::from(daw_core::PPQ) / 4;
+    let delay = if answers {
+        gap / 2 / sixteenth * sixteenth
+    } else {
+        0
+    };
+    (0u64..)
+        .zip(base)
+        .map(|(i, tick)| {
+            let tick = tick + delay;
+            match pocket {
+                1 => tick + gap / 14,
+                -1 if i > 0 => tick - gap / 12,
+                2 if i % 2 == 1 => tick + gap / 6,
+                _ => tick,
+            }
+        })
+        .collect()
+}
+
 pub(super) fn suggest(
     p: &Project,
     args: &Map<String, Value>,
@@ -362,7 +411,12 @@ pub(super) fn suggest(
                 .filter(|&l| l >= count * 8)
                 .ok_or("Bar too short")?;
             let step = len / count;
-            for i in 0..count {
+            let beat = u64::from(daw_core::PPQ) * 4 / u64::from(meter.at(at).denominator.max(1));
+            let onsets = onsets(len, beat, count, role == "counter_melody", pocket)
+                .into_iter()
+                .map(|tick| at - start + tick)
+                .collect::<Vec<_>>();
+            for (i, &onset) in (0..count).zip(&onsets) {
                 let voice = if role == "bass" { "bass" } else { "melody" };
                 let slot = if count == 1 {
                     0
@@ -387,20 +441,6 @@ pub(super) fn suggest(
                 if r.chromatic && i + 2 == count {
                     pitch = (i16::from(pitches[anchor]) - 1).clamp(low.into(), high.into()) as u8;
                 }
-                let delay = if role == "counter_melody" {
-                    step / 3
-                } else if idx == 1 && i % 2 == 1 {
-                    step / 5
-                } else {
-                    0
-                };
-                let shift = match pocket {
-                    1 => step / 14,
-                    2 if i % 2 == 1 => step / 6,
-                    _ => 0,
-                };
-                let push = if pocket == -1 && i > 0 { step / 12 } else { 0 };
-                let onset = at - start + i * len / count + delay + shift - push;
                 let gate = if role == "bass" {
                     6
                 } else if idx == 2 {
@@ -409,7 +449,13 @@ pub(super) fn suggest(
                     5
                 };
                 let duration = (step * gate / 8)
-                    .min(at - start + (i + 1) * len / count - onset)
+                    .min(
+                        onsets
+                            .get(i as usize + 1)
+                            .copied()
+                            .unwrap_or(at - start + len)
+                            - onset,
+                    )
                     .max(1);
                 let velocity = if i == 0 {
                     96
@@ -429,4 +475,47 @@ pub(super) fn suggest(
         "Choose a free destination track. Stage preferred candidates with batch, add the resulting preview_id to audition_preview, poll status, check for new IDs after repairs, and ask before applying. Keep the original when preferred. Chromatic notes and repetition are welcome."
     );
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::onsets;
+
+    #[test]
+    fn attacks_stay_in_order_inside_the_bar_in_every_meter() {
+        for denominator in [1u64, 2, 4, 8, 16, 32] {
+            for numerator in 1..=16 {
+                let beat = 3840 / denominator;
+                let len = beat * numerator;
+                for count in (1..=16).filter(|n| len >= n * 8) {
+                    for answers in [false, true] {
+                        for pocket in [0, 1, -1, 2] {
+                            let ticks = onsets(len, beat, count, answers, pocket);
+                            let what =
+                                format!("{numerator}/{denominator} {count} {answers} {pocket}");
+                            assert_eq!(ticks.len() as u64, count, "{what}");
+                            assert!(ticks.windows(2).all(|w| w[0] < w[1]), "{what} {ticks:?}");
+                            assert!(ticks.last().is_some_and(|&t| t < len), "{what} {ticks:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_straight_pocket_lands_on_the_grid() {
+        let bar = |beats, beat, count, answers| onsets(beats * beat, beat, count, answers, 0);
+        assert_eq!(bar(4, 960, 3, false), [0, 960, 2880]);
+        assert_eq!(bar(4, 960, 4, false), [0, 960, 1920, 2880]);
+        assert_eq!(bar(4, 960, 5, false), [0, 960, 1440, 2400, 2880]);
+        assert_eq!(bar(3, 960, 4, false), [0, 960, 1440, 2400]);
+        assert_eq!(bar(6, 480, 3, false), [0, 960, 1920]);
+        assert_eq!(bar(4, 960, 4, true), [480, 1440, 2400, 3360]);
+        for count in 1..=16 {
+            for answers in [false, true] {
+                assert!(bar(4, 960, count, answers).iter().all(|t| t % 240 == 0));
+            }
+        }
+    }
 }
