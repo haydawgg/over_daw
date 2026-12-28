@@ -17,6 +17,13 @@ Use a disposable copy of [Glass Transit](../../live-views/glass-transit.overdaw.
 3. Try a clip with no fade out and some fade in. Preview the tail change and check the attack stays intact. Switch clips during review. **Review edit** should still lead to the original proposal and a second preview should be unavailable.
 4. Check the narrow floating layout with the sample browser open. Lock edits and confirm that preview is disabled while ideas remain readable. Close the sidebar, then reopen it from Co-Producer.
 
+## Arrangement variations
+
+1. Create **Sketch a song** with AI clients off and open **View → Co-Producer arrangement**. Expect five appearances of the four-bar Keys phrase. The looped drum pattern should stay out of the results.
+2. Choose bars 5–8 in the Verse instead of the default bars 17–20. The descriptions should now point to bar 7. With playback paused, click **Try variation**. Compare Original, Leave space and Soft answer. Check the comparison covers bars 5–8. Reject any option whose audio changes outside that range.
+3. Choose **Keep Original** and check the notes and Undo history. Repeat and apply a verified option. Only the chord in bar 7 should change. Undo once. Confirm the first occurrence is never a target.
+4. Try a project without markers and two matching clips with different names. Change one note during review and check the old choices expire. Try Read-Only Lock and a pending client preview. Neither should allow a new trial.
+
 ## Six-musician pilot
 
 This is a protocol. No participant results have been collected. Give each musician the baseline build at `ed633e3` and the candidate in alternating order. Provide equivalent lead clips, the same listening equipment and a configured client on the baseline. Start each run with the clip selected and the transport paused.

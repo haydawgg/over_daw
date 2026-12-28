@@ -30,6 +30,7 @@ pub(crate) enum Scenario {
     /// Same native project as Sound Field and Cue Desk, in normal Arrange.
     LiveBaseline,
     ClipIdeas,
+    ArrangementIdeas,
     SoundField,
     CueDesk,
     /// Four bars of the demo inside a sixteen-bar loop.
@@ -99,6 +100,7 @@ impl Capture {
             Ok("empty") => Scenario::Empty,
             Ok("start") => Scenario::Start,
             Ok("sections") => Scenario::Sections,
+            Ok("arrangement-ideas") => Scenario::ArrangementIdeas,
             Ok("clip-ideas") => Scenario::ClipIdeas,
             Ok("live-baseline") => Scenario::LiveBaseline,
             Ok("sound-field") => Scenario::SoundField,
@@ -242,6 +244,7 @@ impl DawApp {
             Scenario::Sections
                 | Scenario::LiveBaseline
                 | Scenario::ClipIdeas
+                | Scenario::ArrangementIdeas
                 | Scenario::SoundField
                 | Scenario::CueDesk
         ) {
@@ -267,6 +270,10 @@ impl DawApp {
                 self.timeline.pixels_per_beat = 10.0;
             }
             match scenario {
+                Scenario::ArrangementIdeas => {
+                    self.coproducer.ideas_open = true;
+                    self.coproducer.arrangement_open = true;
+                }
                 Scenario::ClipIdeas => self.coproducer.ideas_open = true,
                 Scenario::SoundField => self.open_live_view(crate::live_views::View::Field),
                 Scenario::CueDesk => {
@@ -282,6 +289,7 @@ impl DawApp {
             Scenario::Sections
             | Scenario::LiveBaseline
             | Scenario::ClipIdeas
+            | Scenario::ArrangementIdeas
             | Scenario::SoundField
             | Scenario::CueDesk => unreachable!(),
             Scenario::Repeat => {

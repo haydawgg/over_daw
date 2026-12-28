@@ -5,25 +5,22 @@ use daw_mcp::tools::{call_tool, discard_preview};
 
 #[derive(Default)]
 pub(super) struct Endings {
-    trial: Option<Trial>,
     tonic: String,
     minor: bool,
     message: Option<String>,
 }
 
-struct Trial {
-    ids: Vec<String>,
-    range: [u64; 2],
-    label: String,
+#[derive(Clone, Copy)]
+pub(super) enum Kind {
+    Ending,
+    Variation,
 }
 
-impl Endings {
-    pub(super) fn active(&self) -> bool {
-        self.trial.is_some()
-    }
-    pub(super) fn range(&self) -> Option<[u64; 2]> {
-        self.trial.as_ref().map(|t| t.range)
-    }
+pub(super) struct Trial {
+    ids: Vec<String>,
+    pub(super) range: [u64; 2],
+    label: String,
+    kind: Kind,
 }
 
 struct Target {
@@ -104,16 +101,40 @@ impl DawApp {
             .as_array()
             .filter(|v| !v.is_empty())
             .ok_or("No distinct endings available. Try another clip or key.")?;
+        self.compare_local(
+            ctx,
+            render,
+            Kind::Ending,
+            target.label,
+            (target.start, target.bars),
+            candidates.iter().map(|c| &c["batch"]),
+        )
+    }
+
+    // Local comparisons reserve the empty set together. Every direction must
+    // pass the full-song check without automatic repair before it can be kept.
+    pub(super) fn compare_local<'a>(
+        &mut self,
+        ctx: &egui::Context,
+        render: audition::Renderer,
+        kind: Kind,
+        label: String,
+        (start, bars): (u64, u64),
+        batches: impl Iterator<Item = &'a Value>,
+    ) -> Result<(), String> {
+        self.idea_guard()?;
         let range = [
-            target.start,
-            host.app
-                .project
-                .signature_map()
-                .shift_bars(target.start, target.bars as i64),
+            start,
+            self.project.signature_map().shift_bars(start, bars as i64),
         ];
+        let ui_time = self.last_ui_time;
+        let mut host = DawAppMcpAdapter { app: self, ui_time };
         let mut ids = Vec::new();
-        for candidate in candidates.iter().take(2) {
-            match call_tool(&mut host, "batch", &candidate["batch"]) {
+        for batch in batches.take(2) {
+            let mut batch = batch.clone();
+            batch["dry_run"] = json!(true);
+            batch["keep_previous"] = json!(true);
+            match call_tool(&mut host, "batch", &batch) {
                 Ok(result) => {
                     let id = result["preview_id"].as_str().expect("dry-run batch ID");
                     ids.push(id.to_owned());
@@ -129,12 +150,14 @@ impl DawApp {
                 }
             }
         }
-        let mut args = ideas["audition_preview"].clone();
-        args["preview_id"] = json!(ids[0]);
-        self.coproducer.endings.trial = Some(Trial {
+        let id = ids.first().ok_or("No distinct alternatives available.")?;
+        let args = json!({"action":"prepare","preview_id":id,"compare_all":true,
+            "matched":true,"start":{"ticks":start},"bars":bars});
+        self.coproducer.trial = Some(Trial {
             ids,
             range,
-            label: target.label,
+            label,
+            kind,
         });
         if let Err(reason) = self.audition_with(ctx, &args, render) {
             self.keep_original();
@@ -143,8 +166,8 @@ impl DawApp {
         Ok(())
     }
 
-    fn keep_original(&mut self) {
-        let Some(trial) = self.coproducer.endings.trial.take() else {
+    pub(super) fn keep_original(&mut self) {
+        let Some(trial) = self.coproducer.trial.take() else {
             return;
         };
         self.cancel_audition();
@@ -155,12 +178,12 @@ impl DawApp {
         }
     }
 
-    pub(super) fn expire_endings(&mut self) {
-        if !self.coproducer.endings.active() {
+    pub(super) fn expire_trial(&mut self) {
+        let Some(kind) = self.coproducer.trial.as_ref().map(|trial| trial.kind) else {
             return;
-        }
+        };
         let Some(p) = self.coproducer.preview.as_ref() else {
-            self.coproducer.endings.trial = None;
+            self.coproducer.trial = None;
             return;
         };
         if !p.is_current(
@@ -168,17 +191,29 @@ impl DawApp {
             &self.project,
         ) {
             self.keep_original();
-            self.coproducer.endings.message =
-                Some("Song changed. Try the ending again on the current clip.".into());
+            match kind {
+                Kind::Ending => {
+                    self.coproducer.endings.message =
+                        Some("Song changed. Try the ending again on the current clip.".into())
+                }
+                Kind::Variation => self.set_status(
+                    "Song changed. Choose a fresh variation.",
+                    true,
+                    self.last_ui_time,
+                ),
+            }
         }
     }
 
     pub(super) fn draw_endings(&mut self, ui: &mut egui::Ui) {
-        if let Some(trial) = &self.coproducer.endings.trial {
+        if let Some(trial) = &self.coproducer.trial {
             ui.separator();
-            ui.label(theme::micro_heading("Choose an ending"));
+            ui.label(theme::micro_heading(match trial.kind {
+                Kind::Ending => "Choose an ending",
+                Kind::Variation => "Choose a variation",
+            }));
             ui.label(&trial.label);
-            ui.small("Compare with Original at matched volume. Apply one ending or keep the original phrase.");
+            ui.small("Compare at matched volume. Apply one verified version or keep the original phrase.");
             if ui
                 .add_enabled(
                     self.coproducer.media_check.is_none(),
@@ -271,7 +306,7 @@ mod tests {
         })
         .unwrap();
         assert!(!app.coproducer.is_running());
-        let trial = app.coproducer.endings.trial.as_ref().unwrap();
+        let trial = app.coproducer.trial.as_ref().unwrap();
         let ids = trial.ids.clone();
         assert_eq!(ids.len(), 2);
         assert_eq!(trial.range, [0, 3840]);
@@ -311,7 +346,7 @@ mod tests {
         host.undo().unwrap();
         assert_eq!(app.project, before);
         app.poll_coproducer(&ctx, 0.);
-        assert!(!app.coproducer.endings.active());
+        assert!(app.coproducer.trial.is_none());
     }
 
     #[test]

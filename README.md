@@ -97,6 +97,19 @@ specific change. Pause and click **Preview** for a matched comparison.
 Use **Verify other bars** to check the rest of the song before applying.
 **Discard** leaves the song alone. **Allow AI clients** can stay off.
 
+For repeated phrases, open **View → Co-Producer arrangement**. Choose a
+return under **Vary this repeat**, pause and click **Try variation**.
+Compare Original with up to two changes to timing, note length or dynamics.
+OverDAW checks the full song before allowing Apply. Keep Original discards
+the trial. Applying one version creates one Undo step.
+
+The local scan shows one recurring phrase per eligible track. It compares
+1–8 consecutive, occupied bars of plain MIDI by meter, pitch, start, length,
+velocity and channel. The first occurrence stays untouched. Loops, step
+patterns, takes, trimmed starts, clips with controller events, overlapping
+clips and notes held across bar lines are excluded. Dense projects can
+produce partial results. No AI connection or section markers are needed.
+
 To explore different endings, select an unlooped single-line
 MIDI clip, pause playback and click **Try another ending**. Leave Key blank for
 an estimate or enter a tonic and choose Major or Minor. Compare the original

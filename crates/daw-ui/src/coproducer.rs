@@ -35,6 +35,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{BottomTab, DawApp, SelectedClip, edit, theme};
 
+mod arrangement;
 mod endings;
 mod ideas;
 mod journal;
@@ -46,6 +47,9 @@ const MAX_ACTIVITY_LOG: usize = 25;
 pub(crate) struct CoProducerState {
     journal: journal::View,
     endings: endings::Endings,
+    trial: Option<endings::Trial>,
+    arrangement: arrangement::View,
+    pub(crate) arrangement_open: bool,
     ideas: ideas::Sidebar,
     pub(crate) ideas_open: bool,
     pub(crate) enabled: bool,
@@ -83,6 +87,9 @@ impl CoProducerState {
         Self {
             journal: Default::default(),
             endings: Default::default(),
+            trial: None,
+            arrangement: Default::default(),
+            arrangement_open: false,
             ideas: Default::default(),
             ideas_open: false,
             enabled: settings.coproducer_enabled,
@@ -212,6 +219,7 @@ impl DawApp {
         self.coproducer.highlight = None;
         self.coproducer.recent_request = None;
         self.coproducer.endings = Default::default();
+        self.coproducer.trial = None;
         self.coproducer.memory = Default::default();
         self.coproducer.render_cache = Default::default();
         self.coproducer.reviewed_media.clear();
@@ -237,7 +245,7 @@ impl DawApp {
             self.stop_reference();
         }
         self.ensure_coproducer_server(ctx);
-        self.expire_endings();
+        self.expire_trial();
         self.poll_reviewed_reloads();
         if self.poll_media_check(ctx, ui_time) || !self.coproducer.is_running() {
             return;
@@ -475,7 +483,7 @@ impl DawApp {
                         .coproducer
                         .preview
                         .as_ref()
-                        .filter(|_| !self.coproducer.endings.active())
+                        .filter(|_| self.coproducer.trial.is_none())
                         .map(|p| (p.id(), p.combined_range().is_some()));
                     if let Some(args) = bounce::review_panel(ui, &report, chosen)
                         && let Err(reason) = self.audition(ctx, &args)
@@ -496,6 +504,7 @@ impl DawApp {
                     .clicked()
                 {
                     self.coproducer.ideas_open = true;
+                    self.coproducer.arrangement_open = false;
                     open_ideas = true;
                 }
                 self.draw_client_access(ui);
@@ -664,9 +673,9 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
         self.app.coproducer_mutation_guard().err().or_else(|| {
             self.app
                 .coproducer
-                .endings
-                .active()
-                .then(|| "Finish the local ending comparison in OverDAW first.".to_owned())
+                .trial
+                .is_some()
+                .then(|| "Finish the local comparison in OverDAW first.".to_owned())
         })
     }
     fn batch_preview(&mut self) -> &mut Option<daw_mcp::tools::BatchPreview> {

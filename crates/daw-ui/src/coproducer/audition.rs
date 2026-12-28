@@ -672,15 +672,18 @@ impl DawApp {
             if lr.enabled && args.get("start").is_none() && args.get("bars").is_none() {
                 end = end.min(lr.end_tick)
             }
-            let locked = directions
-                .iter()
-                .find_map(|p| p.combined_range())
-                .or(self.coproducer.endings.range());
+            let locked = directions.iter().find_map(|p| p.combined_range()).or(self
+                .coproducer
+                .trial
+                .as_ref()
+                .map(|t| t.range));
             let [start, end] = if let Some(range) = locked {
                 if (args.get("start").is_some() || args.get("bars").is_some())
                     && [start, end] != range
                 {
-                    return Err("Combined directions use the original comparison range. Discard the combination to change bars.".into());
+                    return Err(
+                        "This comparison uses a fixed range. Discard it to change bars.".into(),
+                    );
                 }
                 range
             } else {
@@ -705,7 +708,7 @@ impl DawApp {
                         focus: p.part_feedback().cloned(),
                         combination: p.combined_range().is_some(),
                         locked_parent: p.locked_parent().cloned(),
-                        // Locked ranges include local ending trials. A client in
+                        // Locked ranges include local trials. A client in
                         // Propose only must also leave every existing ID intact.
                         exact: locked.is_some() || self.coproducer.propose_only,
                         letter: p.direction(),
@@ -993,7 +996,7 @@ impl DawApp {
         let (mut bar, mut bars) = ui
             .data(|d| d.get_temp::<(u64, u64)>(key))
             .unwrap_or((default_bar, 2));
-        let trial = self.coproducer.endings.active();
+        let trial = self.coproducer.trial.is_some();
         let locked = trial || directions.iter().any(|p| p.combined_range().is_some());
         if self.coproducer.audition.is_none() && !locked {
             let initial = (bar, bars);

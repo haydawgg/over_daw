@@ -16,7 +16,7 @@ impl CoProducerState {
 
     // New tools are denied in Propose only until their effects have been reviewed.
     pub(super) fn authorize_client(&self, req: &JsonRpcRequest) -> Result<(), String> {
-        let trial = self.endings.active();
+        let trial = self.trial.is_some();
         if !(self.propose_only || trial) || req.method != "tools/call" {
             return Ok(());
         }
@@ -82,7 +82,7 @@ impl CoProducerState {
         if allowed {
             Ok(())
         } else if trial {
-            Err("Finish the local ending comparison in OverDAW first.".into())
+            Err("Finish the local comparison in OverDAW first.".into())
         } else {
             Err("Propose only · use a dry-run batch with keep_previous:true for edits. The musician controls Apply, Discard, transport and file writes in OverDAW.".into())
         }

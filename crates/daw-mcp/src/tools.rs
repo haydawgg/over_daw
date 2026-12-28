@@ -38,7 +38,7 @@ use crate::plugins::{
 };
 
 mod arrangement;
-pub(crate) use arrangement::master_path;
+pub use arrangement::master_path;
 mod beat_report;
 pub(crate) use beat_report::review::score_cues;
 pub(crate) use beat_report::{WARNING_CODES, for_bounce as beat_report_for_bounce};

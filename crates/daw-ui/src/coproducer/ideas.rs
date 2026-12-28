@@ -275,7 +275,7 @@ impl DawApp {
         }
     }
 
-    fn idea_guard(&self) -> Result<(), String> {
+    pub(super) fn idea_guard(&self) -> Result<(), String> {
         self.coproducer_mutation_guard()?;
         if self.transport.playing_target(&self.project.transport) {
             return Err("Pause playback to preview an idea.".into());
@@ -283,7 +283,7 @@ impl DawApp {
         if self.coproducer.preview.is_some()
             || self.coproducer.media_check.is_some()
             || self.coproducer.samples.is_some()
-            || self.coproducer.endings.active()
+            || self.coproducer.trial.is_some()
         {
             return Err("Finish the current review before previewing another idea.".into());
         }
@@ -327,7 +327,25 @@ impl DawApp {
                         });
                     });
                     ui.add_space(8.);
-                    sidebar.draw(ui, blocked.as_deref());
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.coproducer.arrangement_open, false, "Clip");
+                        ui.selectable_value(
+                            &mut self.coproducer.arrangement_open,
+                            true,
+                            "Arrangement",
+                        );
+                    });
+                    ui.add_space(8.);
+                    if self.coproducer.arrangement_open {
+                        self.coproducer.arrangement.draw(
+                            ui,
+                            &self.project,
+                            (focus.document, focus.revision),
+                            blocked.as_deref(),
+                        );
+                    } else {
+                        sidebar.draw(ui, blocked.as_deref());
+                    }
                     ui.add_space(10.);
                     ui.separator();
                     ui.weak("Ideas are generated locally. Only Apply changes the song.");
@@ -342,14 +360,14 @@ impl DawApp {
                 .max_size(380_f32.min(available - 420.))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(theme::heading("Clip ideas"));
+                        ui.label(theme::heading("Production ideas"));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add(
                                     theme::Button::new("×")
                                         .small()
                                         .kind(theme::Kind::Ghost)
-                                        .tooltip("Close clip ideas"),
+                                        .tooltip("Close production ideas"),
                                 )
                                 .clicked()
                             {
@@ -360,7 +378,7 @@ impl DawApp {
                     content(ui);
                 });
         } else if !self.coproducer.panel_open {
-            egui::Window::new("Clip ideas")
+            egui::Window::new("Production ideas")
                 .open(&mut open)
                 .default_width(280.)
                 .default_pos(egui::pos2(
@@ -375,6 +393,7 @@ impl DawApp {
     }
 
     pub(crate) fn preview_requested_idea(&mut self, ctx: &egui::Context) {
+        self.preview_requested_variations(ctx);
         if let Some((focus, index)) = self.coproducer.ideas.request.take() {
             self.coproducer.ideas.error =
                 self.stage_idea(ctx, focus, index, audition::offline).err();
