@@ -148,6 +148,26 @@ fn run_scores_a_scripted_session_and_compare_and_score_read_it() {
     ]);
     assert!(!ok && stderr.contains("already holds"), "{stderr}");
 
+    // Nor are the songs of an eval that stopped before its summary.
+    std::fs::create_dir_all(out.join("cut/house/run-1")).unwrap();
+    std::fs::write(
+        out.join("cut/house/run-1/project.overdaw.json"),
+        "half a song",
+    )
+    .unwrap();
+    let (ok, _, stderr) = eval(&[
+        "run",
+        "--cases",
+        &cases,
+        "--agent-cmd",
+        &agent,
+        "--out",
+        out.to_str().unwrap(),
+        "--label",
+        "cut",
+    ]);
+    assert!(!ok && stderr.contains("unfinished eval"), "{stderr}");
+
     // A model that never finishes is stopped and scores what it left.
     let started = Instant::now();
     let (ok, _, stderr) = eval(&[
@@ -202,6 +222,27 @@ fn run_scores_a_scripted_session_and_compare_and_score_read_it() {
         0.0,
         "124 BPM is far below drum & bass"
     );
+}
+
+/// The server as a script starts it: `serve --project` on a song that is
+/// already there used to save an empty project over it at once.
+#[test]
+fn serve_keeps_a_song_that_is_already_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let song = dir.path().join("song.overdaw.json");
+    let mut p = daw_core::Project::demo_4bar();
+    p.name = "My song".into();
+    p.save_to_file(&song).unwrap();
+    let bytes = std::fs::read(&song).unwrap();
+    let path = song.to_str().unwrap();
+    let (ok, _, stderr) = eval(&["serve", "--project", path]);
+    assert!(ok, "{stderr}");
+    assert_eq!(std::fs::read(&song).unwrap(), bytes);
+    for start in ["empty", "demo"] {
+        let (ok, _, stderr) = eval(&["serve", "--project", path, "--start", start]);
+        assert!(!ok && stderr.contains("already holds a song"), "{stderr}");
+        assert_eq!(std::fs::read(&song).unwrap(), bytes);
+    }
 }
 
 #[test]
