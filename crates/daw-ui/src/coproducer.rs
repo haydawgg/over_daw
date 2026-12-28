@@ -36,6 +36,7 @@ use serde_json::{Map, Value, json};
 use crate::{BottomTab, DawApp, SelectedClip, edit, theme};
 
 mod endings;
+mod ideas;
 mod journal;
 mod preview;
 mod reference;
@@ -45,6 +46,8 @@ const MAX_ACTIVITY_LOG: usize = 25;
 pub(crate) struct CoProducerState {
     journal: journal::View,
     endings: endings::Endings,
+    ideas: ideas::Sidebar,
+    pub(crate) ideas_open: bool,
     pub(crate) enabled: bool,
     pub(crate) follow_ai: bool,
     pub(crate) read_only: bool,
@@ -80,6 +83,8 @@ impl CoProducerState {
         Self {
             journal: Default::default(),
             endings: Default::default(),
+            ideas: Default::default(),
+            ideas_open: false,
             enabled: settings.coproducer_enabled,
             follow_ai: settings.coproducer_follow_ai,
             read_only: settings.coproducer_read_only,
@@ -419,6 +424,7 @@ impl DawApp {
             return;
         }
         let mut open = true;
+        let mut open_ideas = false;
         // Open beside the AI button (top right, under the transport), not over the
         // menu bar, and only as tall as its contents until the user resizes it.
         let screen = ctx.content_rect();
@@ -482,6 +488,16 @@ impl DawApp {
                 }
 
                 ui.separator();
+                if ui
+                    .add(
+                        theme::Button::new("Open clip ideas")
+                            .tooltip("Show local suggestions for the selected clip in a sidebar"),
+                    )
+                    .clicked()
+                {
+                    self.coproducer.ideas_open = true;
+                    open_ideas = true;
+                }
                 self.draw_client_access(ui);
 
                 ui.collapsing("Creative journal", |ui| self.draw_journal(ui));
@@ -517,7 +533,7 @@ impl DawApp {
                         });
                 }
             });
-        self.coproducer.panel_open = open;
+        self.coproducer.panel_open = open && !open_ideas;
     }
 
     fn draw_mcp_connection(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {

@@ -156,6 +156,13 @@ impl DawApp {
                             self.coproducer.panel_open = !self.coproducer.panel_open;
                             ui.close();
                         }
+                        if ui.selectable_label(self.coproducer.ideas_open, "Co-Producer clip ideas").clicked() {
+                            self.coproducer.ideas_open = !self.coproducer.ideas_open;
+                            if self.coproducer.ideas_open {
+                                self.coproducer.panel_open = false;
+                            }
+                            ui.close();
+                        }
                         self.command_toggle(ui, Id::Overview, self.transport.show_overview, ui_time);
                         self.command_toggle(ui, Id::ClockTime, self.transport.show_clock, ui_time);
                         self.command_toggle(ui, Id::SampleBrowser, self.samples.open, ui_time);
@@ -852,6 +859,7 @@ mod tests {
                 |ui| {
                     let mut edits = FrameEdits::default();
                     app.draw_top_panel(ui, 0.0, false, 8, &mut edits);
+                    app.draw_clip_ideas(ui);
                 },
             );
             output.textures_delta.clear();
@@ -946,6 +954,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn coproducer_clip_ideas_open_dismiss_restore_and_close_without_a_connection() {
+        let mut header = Header::new(1280.);
+        header.app.project = Project::from_json(include_str!(
+            "../../../docs/live-views/glass-transit.overdaw.json"
+        ))
+        .unwrap();
+        header.app.selected_track_id = Some(43);
+        header.app.selected_clip = Some(SelectedClip::Midi(44));
+        header.click("View");
+        header.click("Co-Producer clip ideas");
+        assert!(header.app.coproducer.ideas_open);
+        header.frame(vec![]);
+        let count = |h: &Header| {
+            h.labels()
+                .iter()
+                .filter(|&&label| label == "Dismiss")
+                .count()
+        };
+        assert_eq!(count(&header), 2);
+        header.click("Dismiss");
+        assert_eq!(count(&header), 1, "{:?}", header.labels());
+        header.click("Restore dismissed ideas");
+        assert_eq!(count(&header), 2);
+        header.click("×");
+        assert!(!header.app.coproducer.ideas_open);
+        assert!(!header.app.coproducer.enabled);
     }
 
     #[test]

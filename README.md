@@ -90,7 +90,14 @@ stage and audition ideas while you control Apply and Discard, or **Edit** to
 allow direct edits, transport control and exports. The choice is saved for
 future sessions. Changing modes does not retract an export already started.
 
-To work locally, leave **Allow AI clients** off, select an unlooped single-line
+For local suggestions, open **View → Co-Producer clip ideas** or choose
+**Open clip ideas** in Co-Producer. Select a MIDI or audio clip. The sidebar
+uses the closing one or two bars, meter and section markers to suggest a
+specific change. Pause and click **Preview** for a matched comparison.
+Use **Verify other bars** to check the rest of the song before applying.
+**Discard** leaves the song alone. **Allow AI clients** can stay off.
+
+To explore different endings, select an unlooped single-line
 MIDI clip, pause playback and click **Try another ending**. Leave Key blank for
 an estimate or enter a tonic and choose Major or Minor. Compare the original
 with up to two changes to the last note. **Keep Original** drops the trial.

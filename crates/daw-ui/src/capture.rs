@@ -29,6 +29,7 @@ pub(crate) enum Scenario {
     Sections,
     /// Same native project as Sound Field and Cue Desk, in normal Arrange.
     LiveBaseline,
+    ClipIdeas,
     SoundField,
     CueDesk,
     /// Four bars of the demo inside a sixteen-bar loop.
@@ -98,6 +99,7 @@ impl Capture {
             Ok("empty") => Scenario::Empty,
             Ok("start") => Scenario::Start,
             Ok("sections") => Scenario::Sections,
+            Ok("clip-ideas") => Scenario::ClipIdeas,
             Ok("live-baseline") => Scenario::LiveBaseline,
             Ok("sound-field") => Scenario::SoundField,
             Ok("cue-desk") => Scenario::CueDesk,
@@ -237,7 +239,11 @@ impl DawApp {
         }
         if matches!(
             scenario,
-            Scenario::Sections | Scenario::LiveBaseline | Scenario::SoundField | Scenario::CueDesk
+            Scenario::Sections
+                | Scenario::LiveBaseline
+                | Scenario::ClipIdeas
+                | Scenario::SoundField
+                | Scenario::CueDesk
         ) {
             let review_path = (scenario != Scenario::Sections)
                 .then(|| std::env::var_os("OVERDAW_CAPTURE_PROJECT"))
@@ -261,6 +267,7 @@ impl DawApp {
                 self.timeline.pixels_per_beat = 10.0;
             }
             match scenario {
+                Scenario::ClipIdeas => self.coproducer.ideas_open = true,
                 Scenario::SoundField => self.open_live_view(crate::live_views::View::Field),
                 Scenario::CueDesk => {
                     self.open_live_view(crate::live_views::View::Desk);
@@ -274,6 +281,7 @@ impl DawApp {
         match scenario {
             Scenario::Sections
             | Scenario::LiveBaseline
+            | Scenario::ClipIdeas
             | Scenario::SoundField
             | Scenario::CueDesk => unreachable!(),
             Scenario::Repeat => {

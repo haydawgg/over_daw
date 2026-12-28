@@ -10,6 +10,13 @@ Use a disposable copy of [Glass Transit](../../live-views/glass-transit.overdaw.
 4. After discarding the pan change locally, stage four separate MIDI choices with `keep_previous:true`. Compare them, select A, then request a fifth. Check that the selected ID and all four letters still match the prior status and the comparison still plays. Discard B locally and retry. Only B should get a new ID.
 5. Repeat at 175% scale in a compact window and navigate with the keyboard. Confirm that the mode, target, range, progress, blockers, Keep Original and Apply can be reached and read. Disable clients after the rehearsal.
 
+## Clip ideas sidebar
+
+1. Open Glass Transit with clients off. In **View → Co-Producer clip ideas**, select **Kick · Wake**. Expect bar 1, three notes and a pickup into Climb. Dismiss and restore the pickup. Select **Kick · Climb** and check the bar and destination update.
+2. Return to Wake and preview **Lift the pickup**. Compare Original and the proposed version at matched volume. Only the last velocity should change, from 72 to 84. Use **Verify other bars**, then Apply and Undo once. Preview **Anticipate the final note** and discard it. Check the original note still starts at tick 2880.
+3. Try a clip with no fade out and some fade in. Preview the tail change and check the attack stays intact. Switch clips during review. **Review edit** should still lead to the original proposal and a second preview should be unavailable.
+4. Check the narrow floating layout with the sample browser open. Lock edits and confirm that preview is disabled while ideas remain readable. Close the sidebar, then reopen it from Co-Producer.
+
 ## Six-musician pilot
 
 This is a protocol. No participant results have been collected. Give each musician the baseline build at `ed633e3` and the candidate in alternating order. Provide equivalent lead clips, the same listening equipment and a configured client on the baseline. Start each run with the clip selected and the transport paused.
