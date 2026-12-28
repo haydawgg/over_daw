@@ -578,3 +578,23 @@ fn new_sketches_follow_local_meter_and_do_not_cross_a_short_bar() {
         );
     }
 }
+
+#[test]
+fn straight_sketches_start_every_note_on_a_sixteenth() {
+    let (mut h, t, _, _) = setup();
+    for role in ["hook", "bass", "counter_melody"] {
+        for density in 1..=16 {
+            let args = json!({"track":t,"role":role,"key":"A","mode":"minor","density":density,"bars":2,"start":"2.1.1","seed":3,"pocket":"straight"});
+            let ideas = call_tool(&mut h, "suggest_phrase_contour", &args).unwrap();
+            for idea in ideas["candidates"].as_array().unwrap() {
+                let mut last_end = 0;
+                for n in idea["notes"].as_array().unwrap() {
+                    let at = n["start"]["ticks"].as_u64().unwrap();
+                    assert_eq!(at % 240, 0, "{role} {density} {idea:#}");
+                    assert!(at >= last_end, "{role} {density} {idea:#}");
+                    last_end = at + n["duration"]["ticks"].as_u64().unwrap();
+                }
+            }
+        }
+    }
+}

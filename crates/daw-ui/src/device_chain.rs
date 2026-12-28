@@ -2303,6 +2303,28 @@ impl DawApp {
         }
     }
 
+    /// In Learn mode, makes everything drawn in `rect` one target for a
+    /// parameter. For widgets that react to a press before a click is known.
+    fn learn_over(
+        &mut self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        track_id: u64,
+        role_slot: ClapPluginRole,
+        param_id: u32,
+    ) {
+        let slot = match role_slot {
+            ClapPluginRole::Instrument => 0,
+            ClapPluginRole::Effect(i) => i + 1,
+        };
+        let cover = ui.interact(
+            rect,
+            ui.scope_id().with(("learn-over", param_id)),
+            egui::Sense::click_and_drag(),
+        );
+        self.learn_plugin_control(ui, &cover, track_id, slot, param_id);
+    }
+
     fn eq_face(
         &mut self,
         ui: &mut egui::Ui,
@@ -2324,10 +2346,14 @@ impl DawApp {
             .as_ref()
             .map_or(48_000., |host| host.sample_rate as f32);
         let expanded = ui.available_width() >= 350.;
+        // A handle stands for several parameters, so while learning the graph
+        // only shows them and the buttons below it choose one.
+        let learning = self.midi_learn.mode;
         let size = if expanded {
             egui::vec2(
                 ui.available_width(),
-                (ui.clip_rect().bottom() - ui.cursor().top() - 54.).clamp(105., 520.),
+                (ui.clip_rect().bottom() - ui.cursor().top() - if learning { 80. } else { 54. })
+                    .clamp(105., 520.),
             )
         } else {
             egui::vec2(210., 92.)
@@ -2425,7 +2451,8 @@ impl DawApp {
         for (freq_id, gain_id, q_id, freq_fb, q_fb) in handles {
             let center = handle_pos(by_id(freq_id, freq_fb) as f32, by_id(gain_id, 0.0) as f32);
             painter.circle_filled(center, 4.5, role::ACCENT);
-            if resp.hovered()
+            if !learning
+                && resp.hovered()
                 && let Some(pos) = resp.hover_pos()
                 && pos.distance(center) < 9.0
             {
@@ -2445,7 +2472,8 @@ impl DawApp {
         // Lock onto the grabbed handle for the whole drag: re-picking the
         // nearest handle per frame lets the band switch (and edits stop)
         // when the pointer outruns the handle's current position.
-        if resp.drag_started()
+        if !learning
+            && resp.drag_started()
             && let Some(pos) = ui
                 .input(|i| i.pointer.press_origin())
                 .or_else(|| resp.interact_pointer_pos())
@@ -2466,7 +2494,8 @@ impl DawApp {
                 _ => None,
             };
         }
-        if !ui.input(|i| i.pointer.primary_down())
+        if learning
+            || !ui.input(|i| i.pointer.primary_down())
             || self
                 .device_chain
                 .eq_drag
@@ -2474,7 +2503,8 @@ impl DawApp {
         {
             self.device_chain.eq_drag = None;
         }
-        if resp.dragged()
+        if !learning
+            && resp.dragged()
             && let Some(pos) = resp.interact_pointer_pos()
         {
             *held = true;
@@ -2505,7 +2535,19 @@ impl DawApp {
             let gain_db = eq_response_db(params, freq_hz, sr) as f32;
             crate::spectrum::paint_eq_crosshair(&painter, rect, pos, freq_hz, gain_db);
         }
-        ui.weak("Drag a band handle: freq/gain · wheel on a handle: Q");
+        if !learning {
+            ui.weak("Drag a band handle: freq/gain · wheel on a handle: Q");
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(3., 2.);
+            for id in handles.iter().flat_map(|h| [h.0, h.1, h.2]) {
+                if let Some(param) = params.iter().find(|p| p.id == id) {
+                    let button = ui.add(Button::new(param.name.as_str()).small());
+                    self.learn_over(ui, button.rect, track_id, role_slot, id);
+                }
+            }
+        });
     }
 
     /// Rolling gain-reduction ribbon: filled area + line over the last
@@ -2966,7 +3008,13 @@ impl DawApp {
                     });
                 }
             });
-            ui.separator();
+            // As tall as the pads. A plain separator takes all the height
+            // there is, which in this scrolled row grows on every frame and
+            // carried the sliders below out of reach.
+            ui.add_sized(
+                egui::vec2(6.0, 4.0 * 44.0 + 3.0 * ui.spacing().item_spacing.y),
+                egui::Separator::default().vertical(),
+            );
             ui.vertical(|ui| {
                 ui.set_width(230.0);
                 // Flush an uncommitted draft when switching pads or when
@@ -2995,6 +3043,15 @@ impl DawApp {
                     selected + 1,
                     drum_pad_key_label(selected)
                 ));
+                // The pad's own settings are part of its sample, not
+                // parameters a controller can move. Only its level is.
+                if self.midi_learn.mode {
+                    if let Some(level) = params.iter().find(|p| p.id as usize == selected) {
+                        let button = ui.add(Button::new(level.name.as_str()).small());
+                        self.learn_over(ui, button.rect, track_id, role_slot, level.id);
+                    }
+                    ui.disable();
+                }
                 let peaks = self.drum_pad_peaks_for(instance_id, cfg, selected);
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(220.0, 48.0), egui::Sense::hover());
@@ -3093,6 +3150,10 @@ impl DawApp {
                     )
                     .text(&param.name),
                 );
+                if self.midi_learn.mode {
+                    self.learn_over(ui, resp.rect, track_id, role_slot, id);
+                    continue;
+                }
                 let value = if resp.changed() {
                     f64::from(shown)
                 } else {

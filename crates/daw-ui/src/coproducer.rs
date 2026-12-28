@@ -194,11 +194,11 @@ impl DawApp {
     ) {
         // Endpoint credentials belong to one open project. A switched document
         // cannot receive an earlier client's requests, including prepared edits.
-        if self.coproducer.generation != self.doc.generation
-            || (!self.coproducer.enabled && self.coproducer.is_running())
-        {
-            self.stop_coproducer_server();
+        if self.coproducer.generation != self.doc.generation {
+            self.reset_coproducer();
             self.coproducer.generation = self.doc.generation;
+        } else if !self.coproducer.enabled && self.coproducer.is_running() {
+            self.stop_coproducer_server();
         }
         // Local phrase trials work with the network endpoint disabled.
         if !self.coproducer.enabled || self.coproducer.server.is_some() {
@@ -229,11 +229,25 @@ impl DawApp {
         self.coproducer.journal = Default::default();
     }
 
+    /// Disconnects AI clients. Everything that waits for the musician stays:
+    /// the proposals, what was rendered to compare them, the phrase ideas and
+    /// the running comparison all work without a client.
     pub(crate) fn stop_coproducer_server(&mut self) {
-        self.cancel_audition();
         self.stop_reference();
-        self.coproducer.highlight = None;
         self.coproducer.recent_request = None;
+        self.coproducer.memory.forget_client();
+        audition::media::cancel_client(&mut self.coproducer.media_check);
+        self.coproducer.server = None;
+        self.coproducer.rpc_rx = None;
+        self.coproducer.samples = None;
+        self.coproducer.search = None;
+    }
+
+    /// Another song is open: nothing prepared for the last one applies to it.
+    fn reset_coproducer(&mut self) {
+        self.stop_coproducer_server();
+        self.cancel_audition();
+        self.coproducer.highlight = None;
         self.coproducer.endings = Default::default();
         self.coproducer.trial = None;
         self.coproducer.memory = Default::default();
@@ -244,10 +258,6 @@ impl DawApp {
         audition::media::cancel_pending(&mut self.coproducer.media_check);
         self.coproducer.checked_media = None;
         self.coproducer.preview = None;
-        self.coproducer.server = None;
-        self.coproducer.rpc_rx = None;
-        self.coproducer.samples = None;
-        self.coproducer.search = None;
     }
 
     pub(crate) fn poll_coproducer(&mut self, ctx: &egui::Context, ui_time: f64) {

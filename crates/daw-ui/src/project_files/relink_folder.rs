@@ -358,9 +358,15 @@ impl DawApp {
             );
         }
         let before = self.project.clone();
-        let count = validated.prepared.len();
+        let mut count = 0;
+        let mut short = daw_engine::sample_refs::ShortRefs::default();
         for item in validated.prepared {
+            let prior = self.project.clone();
             if let Some(info) = item.audio {
+                let item_short =
+                    daw_engine::sample_refs::short_refs(&self.project, &item.source, info.frames);
+                short.silent += item_short.silent;
+                short.cut += item_short.cut;
                 crate::media::relink_pcm_paths(
                     &mut self.project,
                     &item.source,
@@ -378,6 +384,11 @@ impl DawApp {
                     &item.destination.path,
                 );
             }
+            count += usize::from(self.project != prior);
+        }
+        let note = crate::media::short_sample_note(short, true);
+        if count == 0 {
+            return Err(format!("Nothing relinked{note}."));
         }
         if !self.commit_labeled_edit(
             &before,
@@ -390,10 +401,10 @@ impl DawApp {
         self.clear_missing_export_error();
         self.set_status(
             format!(
-                "Relinked {}. Undo restores the previous paths.",
+                "Relinked {}{note}. Undo restores the previous paths.",
                 crate::theme::counted(count, "source")
             ),
-            false,
+            short.silent > 0,
             self.last_ui_time,
         );
         Ok(())

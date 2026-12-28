@@ -392,4 +392,48 @@ mod tests {
             staged["preview_id"]
         );
     }
+
+    #[test]
+    fn disconnecting_ai_clients_keeps_the_choices_and_another_song_clears_them() {
+        let (mut app, ctx, _, _) = fixture();
+        let render: audition::Renderer = |_, _| Err("Cancelled".into());
+        // A local comparison is open while a client is connected.
+        app.coproducer.enabled = true;
+        app.ensure_coproducer_at(&ctx, || None);
+        app.try_endings(&ctx, render).unwrap();
+        let ids = |app: &DawApp| -> Vec<String> {
+            let Some(active) = app.coproducer.preview.as_ref() else {
+                return Vec::new();
+            };
+            let all = app.coproducer.memory.directions(active);
+            all.iter().map(|p| p.id().to_owned()).collect()
+        };
+        let kept = ids(&app);
+        assert_eq!(kept.len(), 2);
+        let token = app.coproducer.token().unwrap().to_owned();
+        // "Allow AI clients" is unticked, then the desktop keeps running.
+        app.coproducer.enabled = false;
+        app.stop_coproducer_server();
+        app.poll_coproducer(&ctx, 1.);
+        assert!(!app.coproducer.is_running());
+        assert_eq!(ids(&app), kept);
+        assert!(app.coproducer.trial.is_some());
+        assert!(app.coproducer.audition.is_some());
+        assert_eq!(app.coproducer.endings.tonic, "C");
+        // Reconnecting gives new credentials and still finds them.
+        app.coproducer.enabled = true;
+        app.ensure_coproducer_at(&ctx, || None);
+        assert_ne!(app.coproducer.token().unwrap(), token);
+        assert_eq!(ids(&app), kept);
+        // The setting changed elsewhere: the next frame disconnects too.
+        app.coproducer.enabled = false;
+        app.poll_coproducer(&ctx, 2.);
+        assert!(!app.coproducer.is_running());
+        assert_eq!(ids(&app), kept);
+        app.doc.generation += 1;
+        app.poll_coproducer(&ctx, 3.);
+        assert!(ids(&app).is_empty());
+        assert!(app.coproducer.trial.is_none());
+        assert!(app.coproducer.audition.is_none());
+    }
 }
