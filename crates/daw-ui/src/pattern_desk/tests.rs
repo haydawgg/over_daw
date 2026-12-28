@@ -463,3 +463,37 @@ fn targets_describe_same_track_multiple_arms_and_live_take() {
     app.project.track_mut(other).unwrap().armed = false;
     assert_eq!(app.recording_target(), None);
 }
+
+#[test]
+fn loop_pattern_wraps_then_switches_only_on_command() {
+    let (mut app, t, c) = seed();
+    app.desk_hit(t, c, hit(0, 0, false));
+    app.project.clip_mut(t, c).unwrap().length_ticks = 480;
+    let mut engine = crate::edit::tests::attach_engine(&mut app);
+    let ctx = egui::Context::default();
+    app.run_command(CommandId::LoopPattern, &ctx, 0.);
+    let mut peaks = [0.0_f32; 2];
+    for block in 0..190 {
+        let mut out = [0.; 512];
+        engine.render_interleaved_f32(&mut out, 2);
+        app.drain_engine_queues(256. / 48000.);
+        for s in out {
+            let peak = &mut peaks[block / 95];
+            *peak = peak.max(s.abs());
+        }
+    }
+    assert!(peaks.iter().all(|&p| p > 0.001), "{peaks:?}");
+    assert!(app.transport.playhead_tick < 480);
+    let region = app.project.transport.loop_region;
+    assert!(region.enabled && region.end_tick == 480);
+    app.desk_place(4).unwrap();
+    assert_eq!(app.project.transport.loop_region, region);
+    app.run_command(CommandId::LoopPattern, &ctx, 1.);
+    assert_eq!(
+        app.project.transport.loop_region.start_tick,
+        app.project.signature_map().bar_tick(4)
+    );
+    app.run_command(CommandId::LoopPattern, &ctx, 2.);
+    assert!(!app.project.transport.loop_region.enabled);
+    assert!(app.transport.playing_target(&app.project.transport));
+}

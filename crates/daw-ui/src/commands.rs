@@ -167,6 +167,7 @@ commands! {
     Rename, Arrangement, "Rename Clip or Track", plain(Key::F2);
     EditClip, Arrangement, "Edit Clip", plain(Key::Enter);
     RepeatToLoopEnd, Arrangement, "Repeat Clips to Loop End";
+    LoopPattern, Arrangement, "Loop Pattern";
     LoopSelection, Arrangement, "Loop Selection", cmd(Key::L);
     Split, Arrangement, "Split at Playhead", cmd(Key::E);
     Join, Arrangement, "Join MIDI Clips", cmd(Key::J);
@@ -487,6 +488,7 @@ impl DawApp {
                 )
             }
             // The loop button is locked while recording; so is its key.
+            LoopPattern => self.can_loop_pattern(),
             ToggleLoop => !self.recording.timing_locked(),
             _ => match id.spec().group {
                 Group::General | Group::Computer => true,
@@ -676,6 +678,7 @@ impl DawApp {
             TogglePunch | PunchSelection | PunchInPlayhead | PunchOutPlayhead => {
                 self.run_punch_command(id, time);
             }
+            LoopPattern => self.loop_pattern(ctx, time),
             ToggleLoop => {
                 let enabled = !self.project.transport.loop_region.enabled;
                 self.edit(edit::Sync::NONE, |app| {

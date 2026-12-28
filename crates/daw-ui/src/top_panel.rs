@@ -258,6 +258,7 @@ impl DawApp {
                             ui_time,
                         );
                         self.command_item(ui, Id::LoopSelection, ui_time);
+                        self.command_item(ui, Id::LoopPattern, ui_time);
                         ui.menu_button("Auto Punch", |ui| {
                             self.command_toggle(
                                 ui,
