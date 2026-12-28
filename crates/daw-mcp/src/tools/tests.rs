@@ -1537,6 +1537,168 @@ fn focused_read_and_delta_stay_small_and_never_scan() {
 }
 
 #[test]
+fn context_leaves_muted_clips_out_of_the_notes_and_the_key() {
+    let mut h = TestHost::default();
+    let t = h.project.add_track("Keys").unwrap();
+    let heard = h.project.add_clip(t, "Heard", 0, 3840).unwrap();
+    let muted = h.project.add_clip(t, "Muted", 0, 3840).unwrap();
+    for i in 0..8u8 {
+        let at = u64::from(i) * 480;
+        let c_major = [60, 64, 67, 72, 65, 69, 71, 60][usize::from(i)];
+        let f_sharp = [66, 70, 73, 78, 71, 75, 77, 66][usize::from(i)];
+        h.project.add_note(t, heard, c_major, 100, at, 480).unwrap();
+        for _ in 0..3 {
+            h.project.add_note(t, muted, f_sharp, 127, at, 480).unwrap();
+        }
+    }
+    let args = json!({"track":t,"start":"1.1.1","bars":1});
+    h.project.clip_mut(t, muted).unwrap().muted = true;
+    let q = call_tool(&mut h, "get_musical_context", &args).unwrap();
+    assert_eq!(q["notes"].as_array().unwrap().len(), 8, "{q:#}");
+    assert!(
+        q["key_estimate"].as_str().unwrap().starts_with("C "),
+        "{q:#}"
+    );
+    let row = q["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == t)
+        .unwrap();
+    assert_eq!(q["clip_columns"][4], "muted");
+    let flags: Vec<_> = row["clips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c[0].as_u64().unwrap(), c[4].as_bool().unwrap()))
+        .collect();
+    assert_eq!(flags, [(heard, false), (muted, true)]);
+}
+
+#[test]
+fn a_paged_change_list_never_skips_a_change() {
+    let mut h = TestHost::default();
+    for i in 0..6 {
+        h.project.add_track(format!("T{i}")).unwrap();
+    }
+    let ids: Vec<u64> = h.project.tracks.iter().map(|t| t.id).collect();
+    let read = |h: &mut TestHost, args: Value| call_tool(h, "get_musical_context", &args);
+    let start = read(&mut h, json!({})).unwrap()["cursor"].clone();
+    for &id in &ids {
+        h.project.track_mut(id).unwrap().pan = 0.5;
+    }
+    let seen = |page: &Value| -> Vec<u64> {
+        page["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["track_id"].as_u64().unwrap())
+            .collect()
+    };
+    let mut since = start.clone();
+    let first = read(&mut h, json!({"since":since,"limit":4})).unwrap();
+    let mut all = seen(&first);
+    assert_eq!(first["next_offset"], 4);
+    // Following the returned cursor is what an agent does.
+    since = first["cursor"].clone();
+    // An edit between two pages waits for the next read. It must not shift
+    // this list or disappear.
+    h.project.track_mut(ids[0]).unwrap().volume = 0.25;
+    let mut offset = first["next_offset"].clone();
+    while !offset.is_null() {
+        let page = read(&mut h, json!({"since":since,"offset":offset,"limit":4})).unwrap();
+        assert_eq!(page["total"], first["total"]);
+        all.extend(seen(&page));
+        since = page["cursor"].clone();
+        offset = page["next_offset"].clone();
+    }
+    assert_eq!(all, ids);
+    assert_ne!(since, start);
+    let later = read(&mut h, json!({"since":since})).unwrap();
+    assert_eq!(seen(&later), [ids[0]]);
+    // The next list starts from here, so there is nothing to continue yet.
+    let error = read(&mut h, json!({"since":later["cursor"],"offset":4})).unwrap_err();
+    assert!(error.contains("Omit offset"), "{error}");
+}
+
+#[test]
+fn a_change_made_between_two_context_pages_is_reported_later() {
+    let mut h = TestHost::default();
+    for i in 0..6 {
+        h.project.add_track(format!("T{i}")).unwrap();
+    }
+    let edited = h.project.tracks[0].id;
+    let first = call_tool(&mut h, "get_musical_context", &json!({"limit":2})).unwrap();
+    // The first page already showed this track as it was.
+    h.project.track_mut(edited).unwrap().muted = true;
+    let second = call_tool(
+        &mut h,
+        "get_musical_context",
+        &json!({"limit":2,"offset":2}),
+    )
+    .unwrap();
+    assert_eq!(second["cursor"], first["cursor"]);
+    let changes = call_tool(
+        &mut h,
+        "get_musical_context",
+        &json!({"since":second["cursor"]}),
+    )
+    .unwrap();
+    assert_eq!(changes["changes"][0]["track_id"], edited);
+}
+
+#[test]
+fn clips_mute_and_unmute_without_losing_anything() {
+    let mut h = TestHost::default();
+    let t = h.project.add_track("Keys").unwrap();
+    let c = h.project.add_clip(t, "Verse", 0, 3840).unwrap();
+    h.project.add_note(t, c, 60, 100, 0, 480).unwrap();
+    let a = h
+        .project
+        .add_audio_clip(t, "Take", "a.wav", 0, 960)
+        .unwrap();
+    let before = h.project.clone();
+    for (tool, clip) in [("edit_clips", c), ("edit_audio_clips", a)] {
+        let args = json!({"track":t,"clip_id":clip,"operation":"mute"});
+        let staged = call_tool(
+            &mut h,
+            "batch",
+            &json!({"dry_run":true,"actions":[{"tool":tool,"args":args}]}),
+        )
+        .unwrap();
+        assert_eq!(h.project, before);
+        assert!(
+            staged["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["clip_id"] == clip && row["details"].to_string().contains("Mute")),
+            "{staged:#}"
+        );
+        call_tool(
+            &mut h,
+            "apply_preview",
+            &json!({"preview_id":staged["preview_id"]}),
+        )
+        .unwrap();
+        let mut expected = before.clone();
+        if clip == c {
+            expected.clip_mut(t, c).unwrap().muted = true;
+        } else {
+            expected.audio_clip_mut(t, a).unwrap().muted = true;
+        }
+        assert_eq!(h.project, expected);
+        let args = json!({"track":t,"clip_id":clip,"operation":"unmute"});
+        assert_eq!(call_tool(&mut h, tool, &args).unwrap()["muted"], false);
+        assert_eq!(h.project, before);
+        h.undo().unwrap();
+        assert_eq!(h.project, expected);
+        h.undo().unwrap();
+        assert_eq!(h.project, before);
+    }
+}
+
+#[test]
 fn a_full_set_of_directions_never_evicts_the_selected_or_oldest_preview() {
     let mut host = TestHost::default();
     let args = json!({"dry_run":true,"keep_previous":true,"actions":[{"tool":"create_track","args":{"name":"Idea"}}]});
@@ -1824,6 +1986,12 @@ fn linked_audio_move_previews_and_moves_both_mics_or_changes_neither() {
         .unwrap()
         .audio_clips
         .retain(|c| c.id != blocker);
+    // Muting one mic alone would leave the other sounding, so both follow.
+    let mute = json!({"track":a,"clip_id":x,"operation":"mute"});
+    call_tool(&mut h, "edit_audio_clips", &mute).unwrap();
+    assert!(h.project.audio_clip(a, x).unwrap().muted);
+    assert!(h.project.audio_clip(b, y).unwrap().muted);
+    h.undo().unwrap();
     // Unsupported operations on a linked pair must not edit just one side.
     let before = h.project.clone();
     let resize = json!({"track":a,"clip_id":x,"operation":"resize","length":{"ticks":480}});

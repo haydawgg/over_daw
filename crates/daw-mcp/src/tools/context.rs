@@ -6,6 +6,20 @@ pub(super) fn sections(p: &Project) -> Value {
     json!(p.sections().iter().map(|s|json!({"marker_id":s.marker_id,"name":s.name,"start_tick":s.start_tick,"end_tick":s.end_tick,"position":meter.position(s.start_tick).to_string()})).collect::<Vec<_>>())
 }
 
+/// The song as one `cursor` saw it.
+pub(super) struct Snapshot {
+    cursor: String,
+    project: Project,
+    /// What a first page asked for, so its later pages find it again.
+    query: Option<Value>,
+    /// The version a paged change list started from this cursor runs up to.
+    /// Every page reads the same list even if the song changes meanwhile.
+    pages_to: Option<Box<(String, Project)>>,
+}
+
+/// Snapshots kept per session. The oldest cursor expires first.
+const SNAPSHOTS: usize = 4;
+
 fn window(p: &Project, a: &Map<String, Value>, at: u64) -> Result<(u64, u64), String> {
     let meter = p.signature_map();
     let start = a
@@ -59,16 +73,49 @@ pub(super) fn read(
     let meter = p.signature_map();
     let sig = meter.at(start);
     let region = p.transport.loop_region;
-    let cursor = crate::generate_session_token().map_err(|e| e.to_string())?;
+    let fresh = crate::generate_session_token().map_err(|e| e.to_string())?;
     let m = &mut host.memory().context;
+    let cursor;
     let mut result = if let Some(since) = a.get("since") {
-        let (_, old) = m
+        let i = m
             .iter()
-            .find(|(k, _)| since == k)
+            .position(|s| *since == s.cursor)
             .ok_or("Context expired. Omit since to refresh.")?;
-        let changes = preview::summary::changes(old, &p);
+        let mut old = m.remove(i).ok_or("Context expired.")?;
         let (offset, limit) = page_args(a, 16, 128);
-        json!({"changes":changes.iter().skip(offset).take(limit).collect::<Vec<_>>(),"total":changes.len(),"next_offset":(offset.saturating_add(limit)<changes.len()).then_some(offset.saturating_add(limit))})
+        if offset == 0 {
+            old.pages_to = Some(Box::new((fresh, p.clone())));
+        }
+        let Some(target) = old.pages_to.take() else {
+            m.insert(i, old);
+            return Err("offset continues a change list that has more pages. Omit offset to start from the first page.".into());
+        };
+        let changes = preview::summary::changes(&old.project, &target.1);
+        let next = offset.saturating_add(limit);
+        let more = next < changes.len();
+        let page = json!({"changes":changes.iter().skip(offset).take(limit).collect::<Vec<_>>(),"total":changes.len(),"next_offset":more.then_some(next)});
+        // A cursor stands for everything read so far. Hand out the new one
+        // only with the last page: before that it would skip the rest.
+        cursor = if more {
+            old.cursor.clone()
+        } else {
+            target.0.clone()
+        };
+        let reached = (!more).then(|| Snapshot {
+            cursor: target.0.clone(),
+            project: target.1.clone(),
+            query: None,
+            pages_to: None,
+        });
+        // Keep the list open after its last page too, so a page can be reread.
+        old.pages_to = Some(target);
+        m.push_front(old);
+        if let Some(s) = reached
+            && !m.iter().any(|kept| kept.cursor == s.cursor)
+        {
+            m.push_front(s);
+        }
+        page
     } else {
         let (offset, limit) = page_args(a, 8, 64);
         let mut tracks = Vec::new();
@@ -84,14 +131,15 @@ pub(super) fn read(
                         c.start_tick,
                         c.length_ticks,
                         if c.pattern.is_some() { "drums" } else { "midi" },
+                        c.muted,
                     )
                 })
                 .chain(
                     t.audio_clips
                         .iter()
-                        .map(|c| (c.id, c.start_tick, c.length_ticks, "audio")),
+                        .map(|c| (c.id, c.start_tick, c.length_ticks, "audio", c.muted)),
                 )
-                .filter(|(_, s, len, _)| *s < end && s.saturating_add(*len) > start);
+                .filter(|(_, s, len, _, _)| *s < end && s.saturating_add(*len) > start);
             let spans = clips.by_ref().take(3).collect::<Vec<_>>();
             tracks.push(json!({"id":t.id,"name":t.name,"muted":t.muted,"solo":t.solo,"clips":spans,"more":clips.next().is_some()}));
         }
@@ -103,8 +151,11 @@ pub(super) fn read(
             // Drum note numbers name sounds, not pitches; counting a kick on 36
             // as a C used to pull the key estimate toward C.
             let drums = crate::plugins::is_drum_track(tr);
+            // A muted clip is not part of the music around the playhead.
             for c in tr.clips.iter().filter(|c| {
-                c.start_tick < end && c.start_tick.saturating_add(c.length_ticks) > start
+                !c.muted
+                    && c.start_tick < end
+                    && c.start_tick.saturating_add(c.length_ticks) > start
             }) {
                 for (n, x, y) in c.note_occurrences_in(
                     start.saturating_sub(c.start_tick),
@@ -125,26 +176,37 @@ pub(super) fn read(
                 }
             }
         }
+        // Later pages keep the cursor of the first one. A new cursor would
+        // hide an edit made between two pages from the pages already read.
+        let mut query = Value::Object(a.clone());
+        if let Some(q) = query.as_object_mut() {
+            q.remove("offset");
+            q.remove("note_offset");
+        }
+        let first = (offset > 0 || note_offset > 0)
+            .then(|| m.iter().position(|s| s.query.as_ref() == Some(&query)))
+            .flatten()
+            .and_then(|i| m.remove(i));
+        let snapshot = first.unwrap_or_else(|| Snapshot {
+            cursor: fresh,
+            project: p.clone(),
+            query: Some(query),
+            pages_to: None,
+        });
+        cursor = snapshot.cursor.clone();
+        m.push_front(snapshot);
         let sections = p.sections();
         let index = sections
             .partition_point(|s| s.start_tick <= start)
             .saturating_sub(1);
         json!({"tracks":tracks,"track_count":p.tracks.len(),"next_offset":(offset.saturating_add(limit)<p.tracks.len()).then_some(offset.saturating_add(limit)),
-            "clip_columns":["id","start_tick","length_ticks","kind"],"note_track":tid,
+            "clip_columns":["id","start_tick","length_ticks","kind","muted"],"note_track":tid,
             "note_columns":["clip_id","note_id","pitch","velocity","start_tick","end_tick"],"notes":notes,"next_note_offset":(note_offset.saturating_add(notes.len())<total).then_some(note_offset.saturating_add(notes.len())),
             "key_estimate":estimate(&pitches,false),"nearby_sections":sections.iter().skip(index.saturating_sub(1)).take(3).map(|s|(s.marker_id,&s.name,s.start_tick,s.end_tick)).collect::<Vec<_>>(),
             "mix_slots":p.mixes.each_ref().map(Option::is_some)})
     };
     result.as_object_mut().unwrap().extend(json!({"cursor":cursor,"revision":revision,"project":p.name,"bpm":p.tempo_map().bpm_at_tick(start),"meter":format!("{}/{}",sig.numerator,sig.denominator),"window_ticks":[start,end],"loop":[region.enabled,region.start_tick,region.end_tick],"selection":{"track_id":selected,"clip_id":clip},"playhead":runtime.playhead_pos,"playing":runtime.playing,"audio_online":runtime.audio_online,"access":access,"write_blocker":blocker,"pending_preview":pending}).as_object().unwrap().clone());
-    if let Some(i) = m
-        .iter()
-        .position(|(id, _)| a.get("since") == Some(&Value::String(id.clone())))
-        && let Some(previous) = m.remove(i)
-    {
-        m.push_front(previous);
-    }
-    m.push_front((cursor, p));
-    m.truncate(4);
+    m.truncate(SNAPSHOTS);
     Ok(result)
 }
 

@@ -382,7 +382,7 @@ pub struct SessionMemory {
     pub(super) midi_export: Option<super::interchange::Export>,
     pub(crate) journal_scope: Option<crate::journal::Scope>,
     pub(super) sample_paths: std::collections::VecDeque<String>,
-    pub(super) context: std::collections::VecDeque<(String, Project)>,
+    pub(super) context: std::collections::VecDeque<super::context::Snapshot>,
     next_order: u64,
     others: Vec<BatchPreview>,
     history: std::collections::VecDeque<(String, String, &'static str)>,
@@ -399,6 +399,15 @@ impl SessionMemory {
             self.remember(&preview, "replaced");
         }
         self.expire_others();
+    }
+
+    /// Drops the tokens and cursors a client was given. Proposals stay: they
+    /// wait for the musician, not for the client that made them.
+    pub fn forget_client(&mut self) {
+        self.journal_scope = None;
+        self.midi_export = None;
+        self.context.clear();
+        self.sample_paths.clear();
     }
 
     fn record(&mut self, id: String, label: String, status: &'static str) {

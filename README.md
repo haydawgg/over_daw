@@ -167,7 +167,9 @@ focused MIDI track. The compact arrays include column names in the response.
 Pass `track`, `start` and `bars` to change the focus. Use `offset` to page tracks
 and `note_offset` to page notes. For subsequent requests, pass the returned
 `cursor` as `since` to get a summary of changes, with `offset` and `limit` for
-paging. Four recent project baselines are retained in memory. Refresh without
+paging. While there is a `next_offset`, keep the same `since`: the `cursor` moves
+on only with the last page, so no change is skipped. Muted clips are flagged, and
+their notes and key are left out. Four recent project baselines are retained in memory. Refresh without
 `since` if a cursor expires. Use `get_session_overview` for the full project.
 
 `get_clip_detail` accepts clip-local `start` and `bars`, plus `offset` and
@@ -220,7 +222,7 @@ or trimmed data requires `discard_clip_data: true` to erase that material.
 | Tool | Use |
 |---|---|
 | `list_sections`, `edit_arrangement`, `duplicate_section` | Read marker IDs and add, rename, move, copy, duplicate or delete whole sections. Deletion removes music and closes the gap. |
-| `edit_clips`, `edit_audio_clips` | Move, duplicate, trim the start, resize, split or delete by track and clip ID. Audio also supports gain, fades and stretch. Stretch preserves the source duration and requires an unlooped clip without warp pins. |
+| `edit_clips`, `edit_audio_clips` | Move, duplicate, trim the start, resize, split, mute, unmute or delete by track and clip ID. Muting silences a clip and keeps everything in it. Audio also supports gain, fades and stretch. Stretch preserves the source duration and requires an unlooped clip without warp pins. |
 | `edit_automation` | Merge timeline points for volume, pan or a plug-in parameter. Parameter values are normalized from 0 to 1. Create third-party lanes in the desktop first. Passing `replace: true` replaces the lane's points. |
 | `edit_drum_hits` | Change individual zero-based steps in a synchronized pattern, retaining unspecified attributes. Steps count on each lane's own grid. |
 | `apply_groove` | Align target MIDI starts to the nearest source notes. Choose `source_track`, `source_clip`, optional `source_pitch`, `window_ticks` and `strength`. Repetitions share the edited source. |
@@ -269,7 +271,7 @@ successful dry run in Edit mode replaces prior proposals by default. Use
 preview returns `preview_capacity` with the occupied slots. Discard a choice
 before trying another. In Propose only, clients must retain pending proposals.
 
-Pause playback and choose a start bar and 1–8 bars, up to 30 seconds per
+Pause playback and choose a start bar and 1–8 bars, up to two minutes per
 excerpt. **Quick listen** compares one ordinary proposal with Original.
 **Verify other bars** also checks the rest of the song. Use **Compare all**
 for multiple proposals. Verification stays required once requested, even
