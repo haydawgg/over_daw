@@ -28,6 +28,7 @@ impl DawApp {
                 return;
             }
         };
+        self.cancel_desk_gesture();
         self.clear_live_cues();
         let meter = self.project.signature_map();
         let punch = self.project.transport.punch_region;
