@@ -6380,3 +6380,81 @@ fn duplicated_automation_keeps_a_curved_ramp_that_crosses_the_span_start() {
         );
     }
 }
+
+#[test]
+fn duplicating_a_span_leaves_the_lane_around_the_copy_alone() {
+    let point = |tick, value, curve| AutomationPoint { tick, value, curve };
+    // (points, span start, span end), each copied to right after itself.
+    let cases = [
+        // A held tail, with nothing after it.
+        (
+            vec![point(960, 0.2, 0.0), point(1_920, 0.7, 0.0)],
+            960,
+            3_840,
+        ),
+        // The phrase starts on a hold, so the copy has no point of its own there.
+        (
+            vec![
+                point(960, 0.2, 0.0),
+                point(1_920, 0.2, 0.0),
+                point(2_880, 0.9, 0.0),
+            ],
+            960,
+            3_840,
+        ),
+        // A bent ramp runs through the whole copy to a later point.
+        (
+            vec![
+                point(960, 0.2, 0.0),
+                point(1_920, 0.9, 0.6),
+                point(15_360, 0.1, 0.0),
+            ],
+            960,
+            3_840,
+        ),
+        // The lane only starts moving inside the phrase.
+        (
+            vec![point(2_880, 0.4, -0.5), point(9_600, 1.0, 0.0)],
+            1_920,
+            3_840,
+        ),
+    ];
+    for (points, start, end) in cases {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let before = AutomationLane {
+            enabled: true,
+            points,
+        };
+        project.track_mut(track).unwrap().volume_automation = before.clone();
+        let length = end - start;
+        let mut spans = 1;
+        let mut from = start;
+        // Repeat while the desktop would: a copy onto existing points is refused.
+        while spans < 4
+            && !project.copied_automation_conflicts(track, from, from + length, length as i64)
+        {
+            project.duplicate_automation_in_span(track, track, from, from + length, length as i64);
+            from += length;
+            spans += 1;
+        }
+        assert!(spans > 1);
+        let lane = &project.track(track).unwrap().volume_automation;
+        let copies_end = start + spans * length;
+        for tick in (0..20_000).step_by(37).chain([end - 1, copies_end]) {
+            let original = if tick < end || tick >= copies_end {
+                tick
+            } else {
+                start + (tick - start) % length
+            };
+            let expected = before.value_at(original).unwrap();
+            let now = lane.value_at(tick).unwrap();
+            // One tick at each join is the step itself.
+            assert!(
+                (now - expected).abs() < 0.02,
+                "{tick}: {now} instead of {expected} in {:?}",
+                lane.points
+            );
+        }
+    }
+}

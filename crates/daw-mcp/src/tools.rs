@@ -38,7 +38,7 @@ use crate::plugins::{
 };
 
 mod arrangement;
-pub(crate) use arrangement::master_path;
+pub use arrangement::master_path;
 mod beat_report;
 pub(crate) use beat_report::review::score_cues;
 pub(crate) use beat_report::{WARNING_CODES, for_bounce as beat_report_for_bounce};
@@ -192,6 +192,10 @@ pub trait LiveHostBackend {
     fn batch_preview(&mut self) -> &mut Option<BatchPreview>;
     fn supports_direction_intent(&self) -> bool {
         false
+    }
+    /// Desktop render progress, independent of whether the caller can commit.
+    fn preview_verification(&self, _id: &str) -> Option<Value> {
+        None
     }
     /// Live hosts may require an offline range check before approval.
     fn check_preview_apply(&self, _id: &str) -> Result<(), String> {

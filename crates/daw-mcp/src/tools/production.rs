@@ -106,13 +106,13 @@ pub(super) fn clips(
     };
     // The desktop resolves grouped audio clips by unique matching bounds.
     // Do not let an MCP operation silently break a linked mic performance.
-    let linked_move = if audio && track.edit_group != 0 {
+    let linked = if audio && track.edit_group != 0 {
         let members = p
             .linked_audio_members(t, id)
             .ok_or("Linked audio needs one matching, unfrozen clip on every group track")?;
-        if members.len() > 1 && op(a)? != "move" {
+        if members.len() > 1 && !matches!(op(a)?, "move" | "mute" | "unmute") {
             return Err(
-                "Use the timeline for this linked audio edit; Co-Producer supports linked moves"
+                "Use the timeline for this linked audio edit; Co-Producer supports linked moves and mutes"
                     .into(),
             );
         }
@@ -140,7 +140,7 @@ pub(super) fn clips(
                 }
             }
             if audio {
-                if let Some(members) = &linked_move
+                if let Some(members) = &linked
                     && op(a)? == "move"
                 {
                     for &(member_track, member_clip) in members {
@@ -250,6 +250,21 @@ pub(super) fn clips(
                 .filter(|g| (0.0..=2.0).contains(g))
                 .ok_or("gain must be 0..2")?;
             p.set_audio_clip_gain(t, id, gain as f32);
+        }
+        // Silences the clip in place. Its notes, audio and position stay.
+        kind @ ("mute" | "unmute") => {
+            let muted = kind == "mute";
+            if audio {
+                for (member_track, member_clip) in linked.unwrap_or_else(|| vec![(t, id)]) {
+                    p.audio_clip_mut(member_track, member_clip)
+                        .ok_or("Unknown audio clip on track")?
+                        .muted = muted;
+                }
+            } else {
+                p.clip_mut(t, id).ok_or("Unknown MIDI clip on track")?.muted = muted;
+            }
+            *focus = Some((t, Some(id)));
+            return Ok(json!({"track_id":t,"clip_id":id,"muted":muted}));
         }
         "delete" => {
             if audio {

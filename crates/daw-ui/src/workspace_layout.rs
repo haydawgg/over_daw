@@ -135,6 +135,7 @@ impl DawApp {
             coproducer_enabled: self.coproducer.enabled,
             coproducer_follow_ai: self.coproducer.follow_ai,
             coproducer_read_only: self.coproducer.read_only,
+            coproducer_propose_only: self.coproducer.propose_only,
             reduce_motion: self.layout.reduce_motion,
             devices_under_editor: self.layout.devices_under,
             devices_under_height: self.layout.devices_under_height,

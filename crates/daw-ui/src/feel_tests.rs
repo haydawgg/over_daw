@@ -2,12 +2,15 @@
 //! the same control, and switching views never moves the transport or slides the
 //! console sideways.
 
+mod arrangement_range;
 mod browser_drop;
 mod devices_under;
 mod keyboard_focus;
 mod level_box;
 mod live_views;
 mod pattern_desk;
+mod plugin_learn;
+mod plugin_picker;
 mod sample_library;
 mod section_move;
 mod short_window;

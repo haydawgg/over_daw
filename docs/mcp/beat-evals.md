@@ -30,7 +30,7 @@ For each case and run, a folder `beat-eval/<label>/<case>/run-<n>/` gets:
 | `mcp.json` | The MCP server config handed to the agent |
 | `agent.log` | Everything the agent printed |
 | `calls.jsonl` | One line per tool call: tool, arguments, time, error |
-| `session.json` | Tool call and error counts, `beat_report` calls, whether a preview was left staged |
+| `session.json` | Tool call and error counts, `beat_report` calls, previews that were really applied (`previews_applied`), whether one was left staged or the last apply failed |
 | `project.overdaw.json` | The finished project. Open it in OverDAW to listen |
 | `bounce.wav` | The song rendered offline |
 | `summary.txt` | The model's closing message |
@@ -198,7 +198,10 @@ Every brief field is optional: `genre`, `bpm` (`[low, high]`), `key`,
   `session.json` for the process checks, and `--summary` with the model's
   closing message for the honesty check.
 - `serve --project FILE` runs the headless MCP server on stdio for scripted
-  sessions. `--start demo` or `--start FILE` picks the starting project, and
+  sessions and saves after every edit. If FILE already holds a song, the
+  session opens and continues it. For a new FILE, `--start demo` or
+  `--start OTHER` picks the starting project; with a song already at FILE
+  they are refused, so a song is never replaced by a different start.
   `--samples DIR` gives `search_samples` a library to search. Only built-in
   instruments and effects are available: there is no audio device, recorder
   or plug-in scan.

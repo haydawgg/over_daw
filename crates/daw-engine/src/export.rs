@@ -396,6 +396,11 @@ pub enum ExportError {
     ProtectedDestination,
     DestinationExists,
     MissingMedia(Vec<crate::MissingMedia>),
+    MissingPluginMedia {
+        track_id: u64,
+        plugin_id: String,
+        reason: String,
+    },
     LatencyChanged,
     Io(std::io::Error),
     Wav(hound::Error),
@@ -428,6 +433,16 @@ impl fmt::Display for ExportError {
             Self::MissingMedia(missing) => {
                 let list: Vec<String> = missing.iter().map(ToString::to_string).collect();
                 write!(f, "audio media is unavailable: {}", list.join("; "))
+            }
+            Self::MissingPluginMedia {
+                track_id,
+                plugin_id,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "media unavailable for {plugin_id} on track {track_id}: {reason}"
+                )
             }
             Self::LatencyChanged => write!(
                 f,
@@ -1382,10 +1397,20 @@ fn render_to_wav_inner(
                     std::borrow::Cow::Borrowed(cfg.state_blob.as_ref()),
                     vec![err.to_string()],
                 ),
-                Err(err) => return Err(plugin_error(ClapHostError::State(err.to_string()))),
+                Err(err) => {
+                    return Err(ExportError::MissingPluginMedia {
+                        track_id: track.id,
+                        plugin_id: cfg.plugin_id.clone(),
+                        reason: err.to_string(),
+                    });
+                }
             };
             if !warnings.is_empty() && !options.allow_missing_media {
-                return Err(plugin_error(ClapHostError::State(warnings.join("; "))));
+                return Err(ExportError::MissingPluginMedia {
+                    track_id: track.id,
+                    plugin_id: cfg.plugin_id.clone(),
+                    reason: warnings.join("; "),
+                });
             }
             omissions.extend(warnings.into_iter().map(|reason| RenderOmission::Plugin {
                 track_id: track.id,
@@ -1440,10 +1465,20 @@ fn render_to_wav_inner(
                     std::borrow::Cow::Borrowed(cfg.state_blob.as_ref()),
                     vec![err.to_string()],
                 ),
-                Err(err) => return Err(plugin_error(ClapHostError::State(err.to_string()))),
+                Err(err) => {
+                    return Err(ExportError::MissingPluginMedia {
+                        track_id: daw_core::MASTER_BUS_ID,
+                        plugin_id: cfg.plugin_id.clone(),
+                        reason: err.to_string(),
+                    });
+                }
             };
             if !warnings.is_empty() && !options.allow_missing_media {
-                return Err(plugin_error(ClapHostError::State(warnings.join("; "))));
+                return Err(ExportError::MissingPluginMedia {
+                    track_id: daw_core::MASTER_BUS_ID,
+                    plugin_id: cfg.plugin_id.clone(),
+                    reason: warnings.join("; "),
+                });
             }
             omissions.extend(warnings.into_iter().map(|reason| RenderOmission::Plugin {
                 track_id: daw_core::MASTER_BUS_ID,
