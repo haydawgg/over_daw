@@ -627,57 +627,17 @@ impl DawApp {
                         if self.edits.dragging() {
                             self.edits.end_drag(&self.project);
                         }
-                        let before = self.project.clone();
-                        let new_path = path.to_string_lossy().into_owned();
-                        let new_duration = buffer.duration_secs();
-                        for clip in self
-                            .project
-                            .tracks
-                            .iter_mut()
-                            .filter(|track| {
-                                track
-                                    .all_media_paths()
-                                    .any(|media| Path::new(media) == previous)
-                            })
-                            .flat_map(|track| {
-                                let track = &mut **track;
-                                track.audio_clips.iter_mut().chain(&mut track.frozen)
-                            })
-                        {
-                            if Path::new(&clip.file_path) == previous {
-                                clip.file_path = new_path.clone();
-                                // Refresh a stale/absent duration against
-                                // the newly linked file's actual length.
-                                let refresh = match clip.source_window_secs {
-                                    None => true,
-                                    Some(duration) => clip.offset_secs + duration > new_duration,
-                                };
-                                if refresh {
-                                    clip.source_window_secs =
-                                        Some((new_duration - clip.offset_secs).max(0.0));
-                                }
-                            }
-                            for take in &mut clip.takes {
-                                if Path::new(&take.file_path) == previous {
-                                    take.file_path = new_path.clone();
-                                }
-                            }
+                        let failures = self.snapshot_clap_states_into_project();
+                        if self.poll_snapshot_failed(&failures) {
+                            continue;
                         }
-                        // Sampler / drum rack references point at the same
-                        // missing file: relink them too. Drum pads store the
-                        // file length, so refresh their frame window to the
-                        // replacement's actual length.
-                        // Clamp to the pad limit: expansion truncates PCM to
-                        // MAX_PAD_FRAMES, so storing more would over-count
-                        // the rack's total-frame cap in `pad_sample_frames`.
-                        let pad_frames =
-                            u32::try_from(buffer.frame_count().min(daw_plugins::MAX_PAD_FRAMES))
-                                .unwrap_or(u32::MAX);
-                        let relinked_samples = daw_engine::sample_refs::relink_project_pcm(
+                        let before = self.project.clone();
+                        let relinked_samples = relink_pcm_paths(
                             &mut self.project,
                             &previous,
                             &path,
-                            pad_frames,
+                            buffer.duration_secs(),
+                            buffer.frame_count(),
                         );
                         // Cache the replacement before the CLAP resync so
                         // expansion reuses this decode instead of
@@ -742,6 +702,59 @@ impl DawApp {
             self.sync_audio_clips_to_engine();
         }
     }
+}
+
+/// Shared path rewrite: single-file and folder repair preserve clip placement,
+/// active take and device settings, only updating obsolete media windows.
+pub(crate) fn relink_pcm_paths(
+    project: &mut Project,
+    previous: &Path,
+    path: &Path,
+    new_duration: f64,
+    frames: usize,
+) -> usize {
+    let new_path = path.to_string_lossy().into_owned();
+
+    for clip in project
+        .tracks
+        .iter_mut()
+        .filter(|track| {
+            track
+                .all_media_paths()
+                .any(|media| Path::new(media) == previous)
+        })
+        .flat_map(|track| {
+            let track = &mut **track;
+            track.audio_clips.iter_mut().chain(&mut track.frozen)
+        })
+    {
+        if Path::new(&clip.file_path) == previous {
+            clip.file_path = new_path.clone();
+            // Refresh a stale/absent duration against
+            // the newly linked file's actual length.
+            let refresh = match clip.source_window_secs {
+                None => true,
+                Some(duration) => clip.offset_secs + duration > new_duration,
+            };
+            if refresh {
+                clip.source_window_secs = Some((new_duration - clip.offset_secs).max(0.0));
+            }
+        }
+        for take in &mut clip.takes {
+            if Path::new(&take.file_path) == previous {
+                take.file_path = new_path.clone();
+            }
+        }
+    }
+    // Sampler / drum rack references point at the same
+    // missing file: relink them too. Drum pads store the
+    // file length, so refresh their frame window to the
+    // replacement's actual length.
+    // Clamp to the pad limit: expansion truncates PCM to
+    // MAX_PAD_FRAMES, so storing more would over-count
+    // the rack's total-frame cap in `pad_sample_frames`.
+    let pad_frames = u32::try_from(frames.min(daw_plugins::MAX_PAD_FRAMES)).unwrap_or(u32::MAX);
+    daw_engine::sample_refs::relink_project_pcm(project, previous, path, pad_frames)
 }
 
 fn uses_soundfont(cfg: &daw_core::ClapPluginConfig, path: &Path) -> bool {
