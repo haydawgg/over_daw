@@ -175,7 +175,7 @@ commands! {
     NextMarker, Arrangement, "Next Marker", cmd(Key::ArrowRight);
     InsertSilence, Arrangement, "Insert Loop Length as Silence";
     DeleteTime, Arrangement, "Delete Loop Time (Ripple)";
-    DuplicateTime, Arrangement, "Duplicate Loop Section";
+    DuplicateTime, Arrangement, "Duplicate Time (Ripple All Tracks)";
     LoopClip, Arrangement, "Toggle Clip Looping";
     ExpandTakes, Arrangement, "Expand Takes";
     FlattenTake, Arrangement, "Flatten Active Take";
