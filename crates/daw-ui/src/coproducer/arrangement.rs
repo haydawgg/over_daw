@@ -5,12 +5,19 @@ mod scan;
 
 type Revision = (u64, u64);
 
+enum Request {
+    Variation(usize),
+    Transition(usize),
+}
+
 #[derive(Default)]
 pub(super) struct View {
     pending: Option<mpsc::Receiver<(Revision, scan::Report)>>,
     ready: Option<(Revision, scan::Report)>,
     hidden: Vec<u64>,
-    request: Option<(Revision, usize)>,
+    request: Option<(Revision, Request)>,
+    pub(super) show_transitions: bool,
+    boundary: usize,
     error: Option<String>,
 }
 
@@ -25,6 +32,11 @@ impl View {
             match rx.try_recv() {
                 Ok((key, report)) if key == revision => {
                     self.pending = None;
+                    self.boundary = report
+                        .transitions
+                        .iter()
+                        .rposition(|t| t.choices.iter().any(Option::is_some))
+                        .unwrap_or(0);
                     self.ready = Some((key, report));
                     self.error = None;
                     return;
@@ -57,8 +69,10 @@ impl View {
         blocked: Option<&str>,
     ) {
         self.update(ui.ctx(), project, revision);
-        ui.label(theme::heading("Repeated phrases"));
-        ui.small("Exact MIDI matches within each track · 1–8 bars");
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.show_transitions, false, "Repeats");
+            ui.selectable_value(&mut self.show_transitions, true, "Transitions");
+        });
         ui.add_space(8.);
         if let Some(reason) = &self.error {
             ui.colored_label(theme::role::DANGER, reason);
@@ -71,8 +85,17 @@ impl View {
             return;
         };
         if report.limited {
-            ui.label("Some dense tracks exceeded the scan limit.");
+            ui.label("Partial results. This arrangement exceeded the scan limit.");
         }
+        if self.show_transitions {
+            if transition_panel(ui, &report.transitions, &mut self.boundary, blocked) {
+                self.request = Some((revision, Request::Transition(self.boundary)));
+            }
+            return;
+        }
+        ui.label(theme::heading("Repeated phrases"));
+        ui.small("Exact MIDI matches within each track · 1–8 bars");
+        ui.add_space(8.);
         if report.rows.is_empty() {
             ui.label("No matching phrases found in eligible bars.");
         } else if let Some(reason) = blocked {
@@ -127,22 +150,14 @@ impl View {
                         if selected != row.selected {
                             row.select(selected, &report.snapshot.signature_map());
                         }
-                        for (letter, batch) in ["A", "B"].into_iter().zip(&row.batches) {
-                            ui.add_space(8.);
-                            let title = batch["label"].as_str().unwrap();
-                            ui.label(
-                                theme::heading(format!("{letter} · {title}"))
-                                    .color(theme::role::ACCENT),
-                            );
-                            ui.label(batch["description"].as_str().unwrap());
-                        }
+                        choices(ui, row.batches.iter());
                         ui.add_space(10.);
                         ui.horizontal_wrapped(|ui| {
                             let preview = theme::Button::primary("Try variation").tooltip(
                                 "Compare with Original at matched volume and verify the other bars",
                             );
                             if ui.add_enabled(blocked.is_none(), preview).clicked() {
-                                self.request = Some((revision, i));
+                                self.request = Some((revision, Request::Variation(i)));
                             }
                             if ui
                                 .add(theme::Button::new("Dismiss").kind(theme::Kind::Ghost))
@@ -162,24 +177,82 @@ impl View {
     }
 }
 
+fn choices<'a>(ui: &mut egui::Ui, batches: impl Iterator<Item = &'a Value>) {
+    for (letter, batch) in ["A", "B", "C"].into_iter().zip(batches) {
+        ui.add_space(8.);
+        let title = batch["label"].as_str().unwrap();
+        ui.label(theme::heading(format!("{letter} · {title}")).color(theme::role::ACCENT));
+        ui.label(batch["description"].as_str().unwrap());
+    }
+}
+
+fn transition_panel(
+    ui: &mut egui::Ui,
+    boundaries: &[scan::Transition],
+    selected: &mut usize,
+    blocked: Option<&str>,
+) -> bool {
+    ui.label(theme::heading("Section transitions"));
+    if boundaries.is_empty() {
+        ui.weak("Place a section marker at the start of a bar with music before and after it.");
+        return false;
+    }
+    ui.add_space(6.);
+    let label = |i: usize| format!("{} · Bar {}", boundaries[i].name, boundaries[i].bar + 2);
+    egui::ComboBox::from_id_salt("section-transition")
+        .width(ui.available_width())
+        .truncate()
+        .show_index(ui, selected, boundaries.len(), label);
+    let boundary = &boundaries[*selected];
+    ui.add_space(8.);
+    let mut compare = false;
+    egui::Frame::new()
+        .fill(theme::palette::CARD)
+        .corner_radius(9)
+        .inner_margin(12)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(theme::micro_heading(format!(
+                "Preview bars {}–{}",boundary.bar+1,boundary.bar+2
+            )));
+            if boundary.choices.iter().all(Option::is_none) {
+                ui.weak("No safe change found here. Try another section or a plain MIDI clip that covers the outgoing bar.");
+                return;
+            }
+            ui.label(format!(
+                "Only bar {} changes. Listen through the first bar of the next section.",boundary.bar+1
+            ));
+            choices(ui, boundary.choices.iter().flatten());
+            ui.add_space(12.);
+            if let Some(reason)=blocked {
+                ui.label(reason);
+            }
+            let button = theme::Button::primary("Compare transitions");
+            compare=ui.add_enabled(blocked.is_none(),button).clicked();
+        });
+    ui.add_space(6.);
+    ui.weak("Compare each option with Original. OverDAW checks the rest of the song before you can apply one.");
+    compare
+}
+
 impl DawApp {
-    pub(super) fn preview_requested_variations(&mut self, ctx: &egui::Context) {
+    pub(super) fn preview_requested_arrangement(&mut self, ctx: &egui::Context) {
         if let Some((revision, i)) = self.coproducer.arrangement.request.take() {
             self.coproducer.arrangement.error = self
-                .try_variations(ctx, revision, i, audition::offline)
+                .try_arrangement(ctx, revision, i, audition::offline)
                 .err();
         }
     }
 
-    fn try_variations(
+    fn try_arrangement(
         &mut self,
         ctx: &egui::Context,
         revision: Revision,
-        index: usize,
+        request: Request,
         render: audition::Renderer,
     ) -> Result<(), String> {
         self.idea_guard()?;
-        let stale = "Song changed. Choose a fresh variation.";
+        let stale = "Song changed. Choose a fresh arrangement idea.";
         if revision != (self.doc.generation, self.edits.history().revision()) {
             return Err(stale.into());
         }
@@ -194,19 +267,28 @@ impl DawApp {
             self.coproducer.arrangement.ready = None;
             return Err(stale.into());
         }
-        let row = report.rows.get(index).ok_or(stale)?;
-        let target = &row.returns[row.selected];
-        let range = (target.start, row.bars);
-        let label = format!("{} · {} repeats {}", row.name, target.label, row.source);
-        let batches = row.batches.clone();
-        self.compare_local(
-            ctx,
-            render,
-            endings::Kind::Variation,
-            label,
-            range,
-            batches.iter(),
-        )?;
+        let (kind, label, range, batches) = match request {
+            Request::Variation(index) => {
+                let row = report.rows.get(index).ok_or(stale)?;
+                let target = &row.returns[row.selected];
+                (
+                    endings::Kind::Variation,
+                    format!("{} · {} repeats {}", row.name, target.label, row.source),
+                    (target.start, row.bars),
+                    row.batches.clone(),
+                )
+            }
+            Request::Transition(index) => {
+                let t = report.transitions.get(index).ok_or(stale)?;
+                (
+                    endings::Kind::Transition,
+                    format!("{} · bars {}–{}", t.name, t.bar + 1, t.bar + 2),
+                    (t.start, 2),
+                    t.choices.iter().flatten().cloned().collect(),
+                )
+            }
+        };
+        self.compare_local(ctx, render, kind, label, range, batches.iter())?;
         self.coproducer.panel_open = true;
         Ok(())
     }

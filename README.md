@@ -110,6 +110,24 @@ patterns, takes, trimmed starts, clips with controller events, overlapping
 clips and notes held across bar lines are excluded. Dense projects can
 produce partial results. No AI connection or section markers are needed.
 
+For a section transition, open **View → Co-Producer arrangement**, choose
+**Transitions**, then pick a section boundary. Pause and click **Compare
+transitions**. The comparison covers the outgoing bar and the first bar of
+the next section. Only the outgoing bar receives MIDI edits. Available
+options depend on the notes in that bar.
+
+- **Drum fill** adds hits in free subdivisions of the last beat using a drum
+  sound already present. A separate one-beat clip keeps loop sources intact.
+- **Build** raises velocity across recent attacks or pulses a held chord
+  on its original pitches and channels.
+- **Breakdown** clears the last beat on one track by shortening held notes
+  and dropping attacks on that beat.
+
+Transitions need a marker on a bar line and a full bar before it. Builds
+and breakdowns use the same plain MIDI restrictions as repeated phrases.
+The scan can use a drum loop or step pattern for a fill. Review each option
+against Original, then apply one verified edit or choose **Keep Original**.
+
 To explore different endings, select an unlooped single-line
 MIDI clip, pause playback and click **Try another ending**. Leave Key blank for
 an estimate or enter a tonic and choose Major or Minor. Compare the original

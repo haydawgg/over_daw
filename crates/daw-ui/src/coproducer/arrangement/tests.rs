@@ -125,7 +125,7 @@ fn variations_verify_only_the_return_and_apply_once_with_undo() {
     let (mut app, ctx, track, target) = fixture();
     let before = app.project.clone();
     let key = cache(&mut app);
-    app.try_variations(&ctx, key, 0, |job, _| {
+    app.try_arrangement(&ctx, key, Request::Variation(0), |job, _| {
         daw_mcp::analysis::bounce_and_analyze_project(&job.project, None, &job.args)
     })
     .unwrap();
@@ -190,20 +190,30 @@ fn stale_results_lock_and_keep_original_never_change_a_song() {
     let key = cache(&mut app);
     let render: audition::Renderer = |_, _| Err("Cancelled".into());
     app.coproducer.read_only = true;
-    assert!(app.try_variations(&ctx, key, 0, render).is_err());
-    app.coproducer.read_only = false;
     assert!(
-        app.try_variations(&ctx, (key.0 + 1, key.1), 0, render)
+        app.try_arrangement(&ctx, key, Request::Variation(0), render)
             .is_err()
     );
-    app.try_variations(&ctx, key, 0, render).unwrap();
-    assert!(app.try_variations(&ctx, key, 0, render).is_err());
+    app.coproducer.read_only = false;
+    assert!(
+        app.try_arrangement(&ctx, (key.0 + 1, key.1), Request::Variation(0), render)
+            .is_err()
+    );
+    app.try_arrangement(&ctx, key, Request::Variation(0), render)
+        .unwrap();
+    assert!(
+        app.try_arrangement(&ctx, key, Request::Variation(0), render)
+            .is_err()
+    );
     app.keep_original();
     assert!(app.coproducer.preview.is_none());
     assert!(app.coproducer.memory.alternatives().is_empty());
     assert_eq!(app.project, before);
     app.project.clip_mut(track, target).unwrap().notes[0].pitch += 1;
-    assert!(app.try_variations(&ctx, key, 0, render).is_err());
+    assert!(
+        app.try_arrangement(&ctx, key, Request::Variation(0), render)
+            .is_err()
+    );
     assert!(app.coproducer.preview.is_none());
     assert_eq!(app.edits.undo_len(), 0);
 }
@@ -217,8 +227,10 @@ fn selected_return_targets_its_own_chord_and_cleanup_handles_a_changed_project()
     let row = &mut app.coproducer.arrangement.ready.as_mut().unwrap().1.rows[0];
     row.select(0, &app.project.signature_map());
     let id = row.track;
-    app.try_variations(&ctx, key, 0, |_, _| Err("Cancelled".into()))
-        .unwrap();
+    app.try_arrangement(&ctx, key, Request::Variation(0), |_, _| {
+        Err("Cancelled".into())
+    })
+    .unwrap();
     assert_eq!(
         app.coproducer.trial.as_ref().unwrap().range,
         [4 * BAR, 8 * BAR]
@@ -263,4 +275,213 @@ fn stale_background_result_is_dropped_even_when_track_ids_match() {
     let (key, report) = view.ready.as_ref().unwrap();
     assert_eq!(*key, (2, 0));
     assert!(report.rows.is_empty());
+}
+
+#[test]
+fn transitions_preserve_the_source_loop_and_target_only_the_outgoing_chord() {
+    let (mut app, ctx, _, _) = fixture();
+    app.project = crate::demo::Starter::Song.project();
+    let before = app.project.clone();
+    let key = cache(&mut app);
+    let rows = &app
+        .coproducer
+        .arrangement
+        .ready
+        .as_ref()
+        .unwrap()
+        .1
+        .transitions;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].name, "Intro → Verse");
+    assert!(rows[0].choices[0].is_none());
+    assert_eq!(rows[1].name, "Verse → Chorus");
+    assert!(rows[1].choices.iter().all(Option::is_some));
+    let render: audition::Renderer = |_, _| Err("Cancelled".into());
+    app.coproducer.read_only = true;
+    assert!(
+        app.try_arrangement(&ctx, key, Request::Transition(1), render)
+            .is_err()
+    );
+    app.coproducer.read_only = false;
+    app.try_arrangement(&ctx, key, Request::Transition(1), render)
+        .unwrap();
+    assert_eq!(
+        app.coproducer.trial.as_ref().unwrap().range,
+        [11 * BAR, 13 * BAR]
+    );
+    let choices = app
+        .coproducer
+        .memory
+        .directions(app.coproducer.preview.as_ref().unwrap());
+    assert_eq!(choices.len(), 3);
+    let keys = before.tracks[0].id;
+    let drums = before.tracks.iter().find(|t| t.name == "Drums").unwrap().id;
+    for p in choices {
+        let result = p.projects().1;
+        let kit = result.track(drums).unwrap();
+        assert_eq!(kit.clips[0], before.track(drums).unwrap().clips[0]);
+        let a = &before.track(keys).unwrap().clips[0].notes;
+        let b = &result.track(keys).unwrap().clips[0].notes;
+        for n in a.iter().filter(|n| n.start_tick != 11 * BAR) {
+            assert!(b.contains(n));
+        }
+        match p.direction() {
+            'A' => {
+                assert_eq!(a, b);
+                let fill = &kit.clips[1];
+                assert_eq!((fill.start_tick, fill.length_ticks), (12 * BAR - 960, 960));
+                assert_eq!(fill.notes.len(), 3);
+                assert!(
+                    fill.notes
+                        .iter()
+                        .all(|n| n.pitch == 38 && n.end_tick() <= 960)
+                );
+            }
+            'B' => {
+                assert_eq!(b.len(), a.len() + 9);
+                for n in b
+                    .iter()
+                    .filter(|n| n.start_tick > 11 * BAR && n.start_tick < 12 * BAR)
+                {
+                    assert!(n.end_tick() <= 12 * BAR);
+                    assert!(a.iter().any(|old| old.start_tick == 11 * BAR
+                        && n.pitch == old.pitch
+                        && n.channel == old.channel));
+                }
+            }
+            'C' => {
+                assert_eq!(b.len(), a.len());
+                assert!(
+                    b.iter()
+                        .filter(|n| n.start_tick == 11 * BAR)
+                        .all(|n| n.duration_ticks == BAR - 960)
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+    app.keep_original();
+    assert_eq!(app.project, before);
+    assert!(app.coproducer.preview.is_none());
+    assert!(app.coproducer.memory.alternatives().is_empty());
+    assert_eq!(app.edits.undo_len(), 0);
+}
+
+#[test]
+fn transitions_use_outgoing_meter_skip_occupied_hits_and_ignore_mid_bar_markers() {
+    let (mut app, _, track, _) = fixture();
+    let p = &mut app.project;
+    p.transport.time_signature = daw_core::TimeSignature {
+        numerator: 6,
+        denominator: 8,
+    };
+    let clip = p.tracks[0].clips[0].id;
+    p.clip_mut(track, clip).unwrap().length_ticks = 2880;
+    p.add_section(0, "A");
+    p.add_section(2880, "B");
+    p.add_section(3180, "Mid");
+    p.signature_points.push(daw_core::SignaturePoint {
+        tick: 2880,
+        signature: daw_core::TimeSignature::FOUR_FOUR,
+    });
+    p.add_note_with_channel(track, clip, 38, 80, 2520, 110, Some(9))
+        .unwrap();
+    let report = scan::scan(p);
+    assert_eq!(report.transitions.len(), 1);
+    let row = &report.transitions[0];
+    let fill = &row.choices[0].as_ref().unwrap()["actions"][0]["args"];
+    assert_eq!(fill["clip_start"]["ticks"], 2400);
+    assert_eq!(fill["clip_length"]["ticks"], 480);
+    assert_eq!(fill["notes"][0]["start"]["ticks"], 240);
+    assert_eq!(fill["notes"][1]["start"]["ticks"], 360);
+    assert_eq!(fill["notes"][0]["channel"], 9);
+    p.add_note_with_channel(track, clip, 38, 80, 2640, 110, Some(9))
+        .unwrap();
+    assert!(scan::scan(p).transitions[0].choices[0].is_none());
+}
+
+#[test]
+fn transitions_render_three_directions_apply_and_undo() {
+    let (mut app, ctx, track, target) = fixture();
+    app.project.add_section(0, "Start");
+    app.project.add_section(2 * BAR, "Return");
+    let outgoing = app.project.add_clip(track, "Phrase", BAR, BAR).unwrap();
+    app.project
+        .add_note(track, outgoing, 60, 70, 0, 240)
+        .unwrap();
+    app.project
+        .add_note_with_channel(track, outgoing, 38, 90, 960, 180, Some(9))
+        .unwrap();
+    app.project
+        .add_note(track, outgoing, 64, 80, 2880, 240)
+        .unwrap();
+    let before = app.project.clone();
+    let key = cache(&mut app);
+    app.try_arrangement(&ctx, key, Request::Transition(0), |job, _| {
+        daw_mcp::analysis::bounce_and_analyze_project(&job.project, None, &job.args)
+    })
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let id = app.coproducer.preview.as_ref().unwrap().id().to_owned();
+    loop {
+        app.poll_coproducer(&ctx, 0.);
+        let status = app.verification_status(&id).unwrap();
+        if status["state"] != "checking" {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let choices = app
+        .coproducer
+        .memory
+        .directions(app.coproducer.preview.as_ref().unwrap());
+    assert_eq!(choices.len(), 3);
+    for p in &choices {
+        let status = app.verification_status(p.id()).unwrap();
+        assert_eq!(status["state"], "verified", "{status}");
+        assert_eq!(
+            p.projects().1.clip(track, target),
+            before.clip(track, target)
+        );
+    }
+    let breakdown = choices[2].id().to_owned();
+    assert_eq!(app.project, before);
+    let mut host = DawAppMcpAdapter {
+        app: &mut app,
+        ui_time: 0.,
+    };
+    accept_preview(&mut host, &breakdown).unwrap();
+    assert_eq!(
+        host.app.project.clip(track, outgoing).unwrap().notes.len(),
+        2
+    );
+    assert_eq!(host.app.edits.undo_len(), 1);
+    host.undo().unwrap();
+    assert_eq!(app.project, before);
+}
+
+#[test]
+fn transitions_turn_falling_velocities_into_a_ramp_and_skip_quiet_endings() {
+    let (mut app, _, track, _) = fixture();
+    let p = &mut app.project;
+    p.add_section(BAR, "Arrival");
+    let clip = p.tracks[0].clips[0].id;
+    assert!(
+        scan::scan(p).transitions[0]
+            .choices
+            .iter()
+            .all(Option::is_none)
+    );
+    p.clip_mut(track, clip).unwrap().notes[0].velocity = 115;
+    p.add_note(track, clip, 64, 40, 2880, 240).unwrap();
+    let report = scan::scan(p);
+    let build = report.transitions[0].choices[1].as_ref().unwrap();
+    let levels: Vec<_> = build["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["args"]["velocity"].as_u64().unwrap())
+        .collect();
+    assert_eq!(levels, vec![65, 81, 97]);
 }

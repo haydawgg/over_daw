@@ -393,7 +393,7 @@ impl DawApp {
     }
 
     pub(crate) fn preview_requested_idea(&mut self, ctx: &egui::Context) {
-        self.preview_requested_variations(ctx);
+        self.preview_requested_arrangement(ctx);
         if let Some((focus, index)) = self.coproducer.ideas.request.take() {
             self.coproducer.ideas.error =
                 self.stage_idea(ctx, focus, index, audition::offline).err();

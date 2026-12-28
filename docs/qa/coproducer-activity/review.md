@@ -24,6 +24,13 @@ Use a disposable copy of [Glass Transit](../../live-views/glass-transit.overdaw.
 3. Choose **Keep Original** and check the notes and Undo history. Repeat and apply a verified option. Only the chord in bar 7 should change. Undo once. Confirm the first occurrence is never a target.
 4. Try a project without markers and two matching clips with different names. Change one note during review and check the old choices expire. Try Read-Only Lock and a pending client preview. Neither should allow a new trial.
 
+## Section transitions
+
+1. Start **Sketch a song** and open **View → Co-Producer arrangement → Transitions**. Select **Verse → Chorus**. Expect the drum fill, build and breakdown for bar 12. Select **Intro → Verse**. The fill should disappear because the drums have not entered yet.
+2. Return to **Verse → Chorus** and press **Compare transitions**. Listen through bars 12–13, switching between Original and each version. The fill should add three hits in a separate clip. The build should pulse the Keys chord. The breakdown should clear the last beat on Keys. Check that bar 13 has no MIDI edits.
+3. Choose **Keep Original**. Confirm the whole project and Undo history are unchanged. Repeat the comparison and apply a verified direction. Undo once. Check the drum loop source, every other repetition and the section markers.
+4. Test a 6/8 bar leading to 4/4 with one drum hit already on the last beat. Check the spacing uses the outgoing beat length and preserves existing hits. Check a mid-bar marker, a muted track, Read-Only Lock and an edit during comparison.
+
 ## Six-musician pilot
 
 This is a protocol. No participant results have been collected. Give each musician the baseline build at `ed633e3` and the candidate in alternating order. Provide equivalent lead clips, the same listening equipment and a configured client on the baseline. Start each run with the clip selected and the transport paused.

@@ -14,6 +14,7 @@ pub(super) struct Endings {
 pub(super) enum Kind {
     Ending,
     Variation,
+    Transition,
 }
 
 pub(super) struct Trial {
@@ -130,7 +131,11 @@ impl DawApp {
         let ui_time = self.last_ui_time;
         let mut host = DawAppMcpAdapter { app: self, ui_time };
         let mut ids = Vec::new();
-        for batch in batches.take(2) {
+        for batch in batches.take(if matches!(kind, Kind::Transition) {
+            3
+        } else {
+            2
+        }) {
             let mut batch = batch.clone();
             batch["dry_run"] = json!(true);
             batch["keep_previous"] = json!(true);
@@ -196,8 +201,8 @@ impl DawApp {
                     self.coproducer.endings.message =
                         Some("Song changed. Try the ending again on the current clip.".into())
                 }
-                Kind::Variation => self.set_status(
-                    "Song changed. Choose a fresh variation.",
+                Kind::Variation | Kind::Transition => self.set_status(
+                    "Song changed. Choose a fresh arrangement idea.",
                     true,
                     self.last_ui_time,
                 ),
@@ -211,6 +216,7 @@ impl DawApp {
             ui.label(theme::micro_heading(match trial.kind {
                 Kind::Ending => "Choose an ending",
                 Kind::Variation => "Choose a variation",
+                Kind::Transition => "Choose a transition",
             }));
             ui.label(&trial.label);
             ui.small("Compare at matched volume. Apply one verified version or keep the original phrase.");

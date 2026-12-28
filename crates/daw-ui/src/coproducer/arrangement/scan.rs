@@ -1,13 +1,22 @@
 //! Compare musical events rather than names, clip IDs or serialized projects.
 //! Index occupied bars only, so a distant clip never creates a huge timeline.
 use super::*;
+mod transitions;
 use daw_core::{MidiNote, SignatureMap, Track};
 use std::collections::{BTreeMap, HashMap};
 
 pub(super) struct Report {
     pub snapshot: Project,
     pub rows: Vec<Repeat>,
+    pub transitions: Vec<Transition>,
     pub limited: bool,
+}
+
+pub(super) struct Transition {
+    pub name: String,
+    pub bar: u64,
+    pub start: u64,
+    pub choices: [Option<Value>; 3],
 }
 
 pub(super) struct Repeat {
@@ -38,17 +47,21 @@ impl Repeat {
 struct Bar {
     number: u64,
     clip: u64,
+    local_start: u64,
     notes: Vec<MidiNote>,
     pattern: usize,
 }
 
 pub(super) fn scan(project: &Project) -> Report {
+    let meter = project.signature_map();
+    let (transitions, limited) = transitions::boundaries(project, &meter);
     let mut report = Report {
         snapshot: project.clone(),
         rows: Vec::new(),
-        limited: false,
+        transitions,
+        limited,
     };
-    let meter = project.signature_map();
+    let mut fill_budget = 400_000;
     let mut budget = 200_000;
     for track in &project.tracks {
         if track.clips.is_empty() {
@@ -63,23 +76,28 @@ pub(super) fn scan(project: &Project) -> Report {
             continue;
         }
         budget -= work;
-        if let Some(row) = find(project, track, &meter) {
+        if !track.accepts_clips()
+            || !daw_mcp::tools::master_path(project, track)
+            || (project.tracks.iter().any(|t| t.solo && !t.is_return())
+                && !Track::solo_audible(track, &project.tracks))
+        {
+            continue;
+        }
+        let bars = index(track, &meter);
+        for boundary in &mut report.transitions {
+            if !transitions::suggest(boundary, track, &bars, &meter, &mut fill_budget) {
+                report.limited = true;
+            }
+        }
+        if let Some(row) = find(project, track, &meter, &bars) {
             report.rows.push(row);
         }
     }
     report
 }
 
-fn find(project: &Project, track: &Track, meter: &SignatureMap) -> Option<Repeat> {
-    if !track.accepts_clips()
-        || !daw_mcp::tools::master_path(project, track)
-        || (project.tracks.iter().any(|t| t.solo && !t.is_return())
-            && !Track::solo_audible(track, &project.tracks))
-    {
-        return None;
-    }
-    let bars = index(track, meter);
-    let (source, length) = best_phrase(&bars)?;
+fn find(project: &Project, track: &Track, meter: &SignatureMap, bars: &[Bar]) -> Option<Repeat> {
+    let (source, length) = best_phrase(bars)?;
     let first = bars[source].number;
     let location = |bar: u64| {
         let tick = meter.bar_tick(bar);
@@ -200,6 +218,7 @@ fn index(track: &Track, meter: &SignatureMap) -> Vec<Bar> {
             bars.push(Bar {
                 number,
                 clip: clip.id,
+                local_start: start - clip.start_tick,
                 notes,
                 pattern,
             });

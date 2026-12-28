@@ -83,6 +83,9 @@ pub(crate) struct CoProducerState {
 }
 
 impl CoProducerState {
+    pub(crate) fn show_transitions(&mut self, show: bool) {
+        self.arrangement.show_transitions = show;
+    }
     pub(crate) fn from_settings(settings: &crate::app_settings::AppSettings) -> Self {
         Self {
             journal: Default::default(),
