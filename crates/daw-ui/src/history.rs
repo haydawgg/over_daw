@@ -8,6 +8,7 @@ impl DawApp {
         // Edits, Undo, Redo and history jumps all pass through here. Retire
         // pending imports as soon as their destination leaves the project.
         self.media_loader.retain_import_targets(&self.project);
+        self.desk.retain_live_clips(&self.project);
         if self.edits.refresh_dirty(&self.project) {
             self.clear_recovery();
         }

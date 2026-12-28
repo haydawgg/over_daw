@@ -237,6 +237,20 @@ fn empty_projects_score_zero_and_process_and_mix_evidence_count() {
             .unwrap()
             .contains("Keys")
     );
+    // The failed apply used up the preview: nothing is staged any more, and
+    // nothing of it is in the song either.
+    let failed = json!({"tool_calls":20,"errors":1,"beat_report_calls":2,"pending_preview":false,"preview_apply_failed":true});
+    let card = score(
+        &good.project,
+        &Brief::default(),
+        &Evidence {
+            session: Some(&failed),
+            ..Evidence::default()
+        },
+    );
+    let applied = check(&card, "applied_previews");
+    assert_eq!(applied["earned"], 0.0);
+    assert!(applied["detail"].as_str().unwrap().contains("failed"));
     let hot =
         Ok(json!({"mix":{"integrated_lufs":-3.0,"peak_dbfs":0.0,"clipped":true},"tracks":[]}));
     let card = score(

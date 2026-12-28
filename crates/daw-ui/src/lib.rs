@@ -841,6 +841,7 @@ impl eframe::App for DawApp {
         self.capture_new_dialogs(&ctx);
         edits.discrete |= self.draw_sample_browser(ui, ui_time);
 
+        self.draw_clip_ideas(ui);
         self.draw_keyboard_panel(ui, compact);
         // Drop targets are rebuilt by whichever views draw this frame.
         self.timeline.header_drop_rects.clear();
@@ -866,6 +867,7 @@ impl eframe::App for DawApp {
         #[cfg(feature = "youtube")]
         self.draw_youtube_import(&ctx, ui_time);
         self.draw_reliability(&ctx);
+        self.preview_requested_idea(&ctx);
         self.draw_coproducer_window(&ctx);
         self.draw_audio_settings(&ctx, ui_time);
         if !self.layout.show_audio_settings {

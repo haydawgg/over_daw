@@ -118,6 +118,14 @@ impl DawApp {
         }
     }
 
+    /// Export messages refer to the latest completed export only. Its
+    /// result replaces the previous export warning, not unrelated notices.
+    pub(super) fn clear_export_gap_status(&mut self) {
+        self.status_bar
+            .errors
+            .retain(|message| !message.starts_with("Exported with gaps:"));
+    }
+
     /// Takes back an error that no longer holds.
     pub(super) fn withdraw_error(&mut self, msg: &str) {
         self.status_bar.errors.retain(|existing| existing != msg);
@@ -177,13 +185,19 @@ impl DawApp {
                         .or_else(|| self.status_bar.info.as_ref().map(|entry| entry.0.clone()));
                     if let Some(message) = message {
                         let is_error = !self.status_bar.errors.is_empty();
+                        let is_warning = is_error && message.starts_with("Exported with gaps:");
+                        let warning = ui.visuals().warn_fg_color;
                         egui::Frame::new()
-                            .fill(if is_error {
+                            .fill(if is_warning {
+                                palette::BG2
+                            } else if is_error {
                                 role::DANGER_CONTAINER
                             } else {
                                 palette::BG2
                             })
-                            .stroke(if is_error {
+                            .stroke(if is_warning {
+                                egui::Stroke::new(1.0, warning.gamma_multiply(0.5))
+                            } else if is_error {
                                 egui::Stroke::new(1.0, role::DANGER.gamma_multiply(0.5))
                             } else {
                                 egui::Stroke::NONE
@@ -219,7 +233,13 @@ impl DawApp {
                                 );
                                 theme::status_dot(
                                     ui,
-                                    if is_error { role::DANGER } else { role::ACCENT },
+                                    if is_warning {
+                                        warning
+                                    } else if is_error {
+                                        role::DANGER
+                                    } else {
+                                        role::ACCENT
+                                    },
                                 );
                                 let text_width = (ui.available_width() - tail).max(0.0);
                                 ui.scope(|ui| {
@@ -227,7 +247,9 @@ impl DawApp {
                                     ui.add(
                                         egui::Label::new(
                                             egui::RichText::new(&message).size(12.0).color(
-                                                if is_error {
+                                                if is_warning {
+                                                    warning
+                                                } else if is_error {
                                                     role::ON_DANGER_CONTAINER
                                                 } else {
                                                     palette::TEXT_MUTED

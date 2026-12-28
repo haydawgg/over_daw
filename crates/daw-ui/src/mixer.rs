@@ -298,6 +298,7 @@ impl MixerView {
         selected_track_id: &mut Option<u64>,
         compact: bool,
         discovered: &[daw_engine::DiscoveredClapPlugin],
+        browser: &mut crate::sample_browser::SampleBrowser,
         gr_levels: &[(u64, f32)],
         master_windows: &[(u64, bool, bool)],
     ) -> MixerOutput {
@@ -976,12 +977,14 @@ impl MixerView {
                                                             .add(
                                                                 Button::new("+ FX")
                                                                     .small()
-                                                                    .tooltip("Add an effect to this track"),
+                                                                    .tooltip("Add an effect to this track")
+                                                                    .accessible_label(format!("+ FX {}", track.name)),
                                                             );
                                                         let mut picked = None;
-                                                        egui::Popup::menu(&add_fx).show(|ui| {
-                                                            ui.set_min_width(220.0);
-                                                            picked = effect_choices(ui, discovered);
+                                                        egui::Popup::menu(&add_fx)
+                                                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                                        .show(|ui| {
+                                                            picked = effect_choices(ui, discovered, browser, &track.name);
                                                             ui.separator();
                                                             if ui
                                                                 .button("Browse in Inspector…")
@@ -2664,9 +2667,10 @@ for (text, name, tip, on) in [
                                     if project.master_effects.len() < daw_core::MAX_TRACK_EFFECTS {
                                         let add_resp = theme::dashed_button(ui, "Add Master Effect…");
                                         let mut picked: Option<daw_core::ClapPluginConfig> = None;
-                                        egui::Popup::menu(&add_resp).show(|ui| {
-                                            ui.set_min_width(220.0);
-                                            picked = effect_choices(ui, discovered);
+                                        egui::Popup::menu(&add_resp)
+                                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                        .show(|ui| {
+                                            picked = effect_choices(ui, discovered, browser, "Master");
                                         });
                                         if let Some(config) = picked {
                                             out.master_fx_add_request = Some(config);
@@ -3297,42 +3301,18 @@ pub(crate) fn level_position(db: f32) -> f32 {
 fn effect_choices(
     ui: &mut egui::Ui,
     discovered: &[daw_engine::DiscoveredClapPlugin],
+    browser: &mut crate::sample_browser::SampleBrowser,
+    target: &str,
 ) -> Option<daw_core::ClapPluginConfig> {
-    let mut picked = None;
-    let mut any = false;
-    egui::ScrollArea::vertical()
-        .max_height(360.0)
-        .show(ui, |ui| {
-            for plugin in discovered.iter().filter(|p| p.is_effect) {
-                any = true;
-                let tip = if daw_engine::clap_host::is_builtin_bundle(&plugin.path) {
-                    format!(
-                        "Built into OverDAW. {}",
-                        plugin.description.as_deref().unwrap_or_default()
-                    )
-                } else {
-                    plugin.path.display().to_string()
-                };
-                if ui
-                    .selectable_label(false, &plugin.name)
-                    .on_hover_text(tip)
-                    .clicked()
-                {
-                    picked = Some(daw_core::ClapPluginConfig {
-                        isolated: plugin.default_isolation(),
-                        bundle_path: plugin.path.to_string_lossy().into_owned(),
-                        plugin_id: plugin.id.clone(),
-                        plugin_name: plugin.name.clone(),
-                        ..Default::default()
-                    });
-                    ui.close();
-                }
-            }
-        });
-    if !any {
-        ui.weak("No effects listed. Scan in the Inspector to search the plug-in folders.");
-    }
-    picked
+    let index = crate::sample_browser::effect_picker(ui, discovered, browser, target)?;
+    let plugin = &discovered[index];
+    Some(daw_core::ClapPluginConfig {
+        isolated: plugin.default_isolation(),
+        bundle_path: plugin.path.to_string_lossy().into_owned(),
+        plugin_id: plugin.id.clone(),
+        plugin_name: plugin.name.clone(),
+        ..Default::default()
+    })
 }
 
 fn plugin_slot(

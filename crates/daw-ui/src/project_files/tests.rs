@@ -1870,3 +1870,133 @@ fn closing_with_save_waits_for_the_answer_about_a_changed_song() {
     );
     assert_ne!(app.project.name, "Mine", "the waiting action went ahead");
 }
+
+#[test]
+fn partial_export_result_reports_both_gaps_and_latency_and_offers_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = DawApp::new();
+    let path = dir.path().join("partial.wav");
+    app.files.export.destination = Some(path);
+    app.files.export.bound_generation = app.doc.generation;
+    let (tx, rx) = mpsc::channel();
+    app.files.export.state = ExportState::Rendering(rx);
+    tx.send(Ok(ExportSummary {
+        frames_written: 48000,
+        duration_secs: 1.,
+        peak_amplitude: 0.,
+        latency_capped: true,
+        omissions: vec![
+            RenderOmission::Audio(daw_engine::MissingMedia {
+                path: "missing-take.wav".into(),
+                reason: "File not found".into(),
+                clips: vec![],
+            }),
+            RenderOmission::Plugin {
+                track_id: daw_core::MASTER_BUS_ID,
+                plugin_id: "sampler".into(),
+                reason: "missing sample.wav".into(),
+            },
+        ],
+    }))
+    .unwrap();
+    let ctx = egui::Context::default();
+    app.poll_file_jobs(&ctx, 0.);
+    assert!(app.files.export.open && app.files.export.state.has_gaps());
+    let status = app.status_messages_for_test();
+    assert!(
+        status
+            .iter()
+            .any(|m| m.contains("Exported with gaps") && m.contains("latency compensation"))
+    );
+    export_control(&mut app, &ctx, "Exported with gaps", false);
+    export_control(&mut app, &ctx, "played late", false);
+    export_control(&mut app, &ctx, "missing-take.wav", false);
+    export_control(&mut app, &ctx, "missing sample.wav", false);
+    export_control(&mut app, &ctx, "Review Missing Media…", true);
+    assert!(app.files.show_missing_media);
+    assert!(
+        app.files.export.state.has_gaps(),
+        "reviewing sources does not change the file already produced"
+    );
+    assert!(!app.files.export.overwrite_mix);
+}
+
+#[test]
+fn partial_export_repair_and_new_complete_render_keep_strict_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = DawApp::new();
+    app.project.tracks.clear();
+    let track = app.project.add_track("Source").unwrap();
+    let source = dir.path().join("missing.wav");
+    let id = app
+        .project
+        .add_audio_clip(track, "Take", source.to_string_lossy(), 0, 480)
+        .unwrap();
+    let path = dir.path().join("partial.wav");
+    let config = ExportConfig {
+        tail_secs: 0.,
+        dither: false,
+        ..Default::default()
+    };
+    let ctx = egui::Context::default();
+    let blocked =
+        daw_engine::export_project_to_audio(&app.project, &path, config, Default::default());
+    assert!(matches!(blocked, Err(ExportError::MissingMedia(_))));
+    assert!(!path.exists());
+    let partial = daw_engine::export_project_to_audio(
+        &app.project,
+        &path,
+        config,
+        daw_engine::ExportOptions {
+            allow_missing_media: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!partial.omissions.is_empty());
+    app.files.export.destination = Some(path.clone());
+    app.files.export.bound_generation = app.doc.generation;
+    let (tx, rx) = mpsc::channel();
+    app.files.export.state = ExportState::Rendering(rx);
+    tx.send(Ok(partial)).unwrap();
+    app.poll_file_jobs(&ctx, 0.);
+    let replacement = dir.path().join("restored.wav");
+    daw_engine::write_recording_wav(&replacement, 8_000, &[0.; 16000]).unwrap();
+    app.relink_audio(source, replacement.clone());
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        app.poll_media(1.);
+        if Path::new(&app.project.audio_clip(track, id).unwrap().file_path) == replacement {
+            break;
+        }
+        assert!(std::time::Instant::now() < limit);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(
+        app.files.export.state.has_gaps(),
+        "old output remains partial even when source is repaired"
+    );
+    // A normal Retry must never reuse explicit permission to skip media or
+    // replace a file from the previous render.
+    app.start_wav_export(false, ctx.clone());
+    assert!(matches!(
+        app.files.export.state,
+        ExportState::Finished(Err(ExportError::DestinationExists))
+    ));
+    let full_path = dir.path().join("complete.wav");
+    let full =
+        daw_engine::export_project_to_audio(&app.project, &full_path, config, Default::default())
+            .unwrap();
+    assert!(full.omissions.is_empty());
+    app.files.export.destination = Some(full_path);
+    let (tx, rx) = mpsc::channel();
+    app.files.export.state = ExportState::Rendering(rx);
+    tx.send(Ok(full)).unwrap();
+    app.poll_file_jobs(&ctx, 2.);
+    assert!(!app.files.export.state.has_gaps());
+    assert!(
+        app.status_messages_for_test()
+            .iter()
+            .all(|m| !m.starts_with("Exported with gaps"))
+    );
+}

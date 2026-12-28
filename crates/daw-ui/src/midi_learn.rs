@@ -471,6 +471,37 @@ impl DawApp {
     }
 
     /// Arms `target`; the next incoming CC or note creates a mapping.
+    /// In Learn mode a plug-in parameter widget selects a target, never edits a value.
+    /// Consume the whole press/drag/release, not just the final click.
+    pub(crate) fn learn_plugin_control(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        track_id: u64,
+        slot: u8,
+        param_id: u32,
+    ) -> bool {
+        if !self.midi_learn.mode || !response.enabled() {
+            return false;
+        }
+        let target = MidiLearnTarget::ClapParam {
+            track_id,
+            slot,
+            param_id,
+            plugin_uid: 0,
+        };
+        paint_learn_overlay(
+            ui,
+            response.rect,
+            self.midi_learn.target.as_ref() == Some(&target),
+            mapping_badge_for(&self.project, &target).as_deref(),
+        );
+        if response.clicked() {
+            self.arm_midi_learn(target, ui.input(|i| i.time));
+        }
+        true
+    }
+
     pub(crate) fn arm_midi_learn(&mut self, target: MidiLearnTarget, ui_time: f64) {
         self.midi_learn.target = Some(target);
         self.sync_midi_learn_armed();
