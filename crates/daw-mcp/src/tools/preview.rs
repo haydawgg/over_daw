@@ -170,6 +170,24 @@ pub(super) fn stage(
         &mut Roles,
     ) -> Result<Value, String>,
 ) -> Result<Value, String> {
+    // Check before taking the selected preview or changing any receipts.
+    if alternative && host.memory().others.len() >= 3 {
+        let mut occupied: Vec<_> = host
+            .memory()
+            .others
+            .iter()
+            .map(|p| (p.direction(), p.id().to_owned()))
+            .collect();
+        if let Some(p) = host.batch_preview() {
+            occupied.push((p.direction(), p.id().to_owned()));
+        }
+        occupied.sort_unstable();
+        return Err(json!({
+            "code":"preview_capacity",
+            "message":"All four directions are in use. Discard one before staging another.",
+            "occupied":occupied.into_iter().map(|(direction,preview_id)|json!({ "direction":direction,"preview_id":preview_id })).collect::<Vec<_>>()
+        }).to_string());
+    }
     let before = host.project().clone();
     let mut after = before.clone();
     let mut focus = None;
@@ -241,15 +259,11 @@ pub(super) fn stage(
             old.grouped = true;
             m.others.push(old);
             m.others.sort_unstable_by_key(|p| p.order);
-            if m.others.len() > 3 {
-                let removed = m.others.remove(0);
-                m.remember(&removed, "replaced");
-            }
         } else {
             host.memory().remember(&old, "replaced");
         }
     }
-    // Keep surviving letters stable after discard or eviction. Only the ID
+    // Keep surviving letters stable after discard. Only the ID
     // authorizes a commit, since a new proposal may reuse a vacant letter.
     let others = &host.memory().others;
     let grouped = !others.is_empty() || !brief.intent.is_empty();
@@ -368,13 +382,34 @@ pub struct SessionMemory {
     pub(super) midi_export: Option<super::interchange::Export>,
     pub(crate) journal_scope: Option<crate::journal::Scope>,
     pub(super) sample_paths: std::collections::VecDeque<String>,
-    pub(super) context: std::collections::VecDeque<(String, Project)>,
+    pub(super) context: std::collections::VecDeque<super::context::Snapshot>,
     next_order: u64,
     others: Vec<BatchPreview>,
     history: std::collections::VecDeque<(String, String, &'static str)>,
 }
 
 impl SessionMemory {
+    /// A Save As changes the saved file's scope even when the open document
+    /// and history are unchanged. Tokens must not revive after A → B → A.
+    pub fn invalidate_file_scope(&mut self, active: &mut Option<BatchPreview>) {
+        self.journal_scope = None;
+        self.midi_export = None;
+        self.context.clear();
+        if let Some(preview) = active.take() {
+            self.remember(&preview, "replaced");
+        }
+        self.expire_others();
+    }
+
+    /// Drops the tokens and cursors a client was given. Proposals stay: they
+    /// wait for the musician, not for the client that made them.
+    pub fn forget_client(&mut self) {
+        self.journal_scope = None;
+        self.midi_export = None;
+        self.context.clear();
+        self.sample_paths.clear();
+    }
+
     fn record(&mut self, id: String, label: String, status: &'static str) {
         self.history.push_front((id, label, status));
         self.history.truncate(24);
@@ -477,6 +512,9 @@ pub(super) fn status(
                     .take(limit)
                     .collect::<Vec<_>>()
             );
+            if let Some(check) = host.preview_verification(id) {
+                row["verification"] = check;
+            }
             return Ok(row);
         }
         let (_, label, state) = host
@@ -490,6 +528,13 @@ pub(super) fn status(
     let mut pending: Vec<_> = host.batch_preview().iter().map(describe).collect();
     pending.extend(host.memory().others.iter().map(describe));
     pending.sort_by(|a, b| a["direction"].as_str().cmp(&b["direction"].as_str()));
+    for row in &mut pending {
+        if let Some(id) = row["preview_id"].as_str()
+            && let Some(check) = host.preview_verification(id)
+        {
+            row["verification"] = check;
+        }
+    }
     Ok(json!({"previews":pending,"selected_preview_id":selected}))
 }
 

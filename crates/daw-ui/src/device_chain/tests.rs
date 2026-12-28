@@ -631,3 +631,95 @@ fn macro_bindings_follow_picker_and_removal_after_reload() {
     app.perform_undo(0.1);
     assert_eq!(app.project.midi_mappings.len(), 2);
 }
+
+#[test]
+fn eq_handles_move_a_band_only_outside_learn_mode() {
+    let params: Vec<_> = [
+        (4, "Low-Mid Freq", 100., 3000., 400.),
+        (5, "Low-Mid Gain", -18., 18., 0.),
+        (6, "Low-Mid Q", 0.3, 8., 1.),
+        (7, "High-Mid Freq", 500., 10_000., 2500.),
+        (8, "High-Mid Gain", -18., 18., 0.),
+        (9, "High-Mid Q", 0.3, 8., 1.),
+    ]
+    .into_iter()
+    .map(|(id, name, min_value, max_value, value)| ClapParamInfo {
+        id,
+        name: String::from(name),
+        module: String::new(),
+        min_value,
+        max_value,
+        default_value: value,
+        value,
+        display: String::new(),
+        is_stepped: false,
+        is_readonly: false,
+    })
+    .collect();
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for learning in [false, true] {
+        for (hz, ids) in [(400., [4, 5, 6]), (2500., [7, 8, 9])] {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            let mut app = DawApp::new();
+            app.midi_learn.mode = learning;
+            let track = app.project.tracks[0].id;
+            let mut edited = Vec::new();
+            let mut held = false;
+            let mut graph = egui::Rect::NOTHING;
+            let mut frame = |app: &mut DawApp, events: Vec<egui::Event>| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(260., 260.),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    // The compact card's graph.
+                    graph = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(210., 92.));
+                    app.eq_face(
+                        ui,
+                        track,
+                        &params,
+                        &mut edited,
+                        &mut held,
+                        ClapPluginRole::Effect(0),
+                    );
+                });
+                output.textures_delta.clear();
+                graph
+            };
+            let at = eq_position(frame(&mut app, vec![]), hz, 0.);
+            frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+            let wheel = egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0., 30.),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(&mut app, vec![wheel]);
+            frame(&mut app, vec![button(at, true)]);
+            let to = at + egui::vec2(14., -9.);
+            frame(&mut app, vec![egui::Event::PointerMoved(to)]);
+            frame(&mut app, vec![button(to, false)]);
+            let mut moved: Vec<u32> = edited.iter().map(|&(_, id, _)| id).collect();
+            moved.sort_unstable();
+            moved.dedup();
+            if learning {
+                assert!(moved.is_empty(), "{moved:?}");
+                assert!(!held);
+                assert!(app.auto_write.requests.is_empty());
+            } else {
+                assert_eq!(moved, ids);
+            }
+        }
+    }
+}

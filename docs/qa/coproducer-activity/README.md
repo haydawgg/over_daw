@@ -15,8 +15,10 @@ These are crops from the native OverDAW window, not mocks. The screenshots share
 
 1. Open a **copy** of the bundled project. Open **Co-Producer** and turn on **Allow AI clients**. Leave the panel closed for the following observations.
 2. From a live MCP client bound to that window, call `get_session_overview`. Look for **Recent request · Read project overview**, then leave the client quiet for four seconds. Check that the strip switches to **Idle**. A connected-but-inactive client is not counted as working.
-3. With the read-only lock off, call `create_track` on the copy, then `undo`. The new track should actually appear and disappear. Neither track name nor tool arguments should appear in the strip.
+3. With **Edit** selected, call `create_track` on the copy, then `undo`. The new track should actually appear and disappear. Neither track name nor tool arguments should appear in the strip.
 4. Start `bounce_and_analyze` on the copy with a scratch output path. In another request call `get_last_bounce` while rendering: the strip should stay **Working**, not switch to the most recent status query. Play/pause the song with Space; the strip should not capture the shortcut or disable the transport.
 5. Stage a `batch` with `dry_run: true`. After recent activity expires, check for **Preview staged**; use **Review** to inspect it. Discard the preview. Disabling AI clients removes the strip once outstanding render work finishes.
 
 The native session used CachyOS, a private X11/Xvfb window, software rendering and a virtual audio output. Normal and 175% zoom were captured. This is not physical-interface, screen-reader or cross-platform GUI certification.
+
+See the [review and ending trial](review.md) for proposal retention, access modes and single-preview verification.

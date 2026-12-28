@@ -118,8 +118,24 @@ impl DawApp {
                 });
             if let Some(reason) = &blocked {
                 ui.colored_label(theme::role::DANGER, format!("Apply blocked · {reason}"));
-            } else if preview.grouped() {
-                ui.colored_label(theme::role::ONLINE, "Verified · other bars unchanged");
+            }
+            use super::audition::Verification;
+            match self.verification(preview, current) {
+                Verification::Verified => {
+                    ui.colored_label(theme::role::ONLINE, "Verified · other bars unchanged");
+                }
+                Verification::Unchecked => {
+                    ui.weak("Other bars unchecked");
+                }
+                Verification::Checking => {
+                    ui.weak("Checking other bars…");
+                }
+                Verification::Required => {
+                    ui.weak("Verification required before Apply");
+                }
+                Verification::Blocked { .. } => {
+                    ui.weak("Resolve the blocker and verify again.");
+                }
             }
             ui.horizontal_wrapped(|ui| {
                 apply = ui
@@ -189,5 +205,68 @@ fn change_row(ui: &mut egui::Ui, row: &PreviewChange) {
             ui.add_space(if row.clip_id.is_some() { 28. } else { 14. });
             ui.label(egui::RichText::new(detail).color(theme::palette::TEXT_MUTED));
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::recorded_take_tests::rpc;
+    use super::*;
+
+    #[test]
+    fn single_preview_offers_both_actions_and_cancellation_keeps_verification_required() {
+        let mut app = DawApp::new();
+        app.project = Project::from_json(include_str!(
+            "../../../../docs/live-views/glass-transit.overdaw.json"
+        ))
+        .unwrap();
+        let before = app.project.clone();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        ctx.enable_accesskit();
+        app.coproducer.enabled = true;
+        app.coproducer.read_only = false;
+        app.coproducer.propose_only = true;
+        app.ensure_coproducer_at(&ctx, || None);
+        let p=rpc(&mut app,&ctx,"batch",json!({"dry_run":true,"actions":[{"tool":"set_track_mix","args":{"track":103,"pan":0.27}}]})).unwrap();
+        let id = &p["preview_id"];
+        let controls = |app: &mut DawApp| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(360., 720.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| app.draw_batch_preview(ui));
+                },
+            );
+            out.textures_delta.clear();
+            out.platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .iter()
+                .filter_map(|(_, n)| n.label().or(n.value()).map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        controls(&mut app);
+        let names = controls(&mut app);
+        assert!(names.iter().any(|n| n == "Quick listen"), "{names:?}");
+        assert!(names.iter().any(|n| n == "Verify other bars"));
+        let prepare = json!({"action":"prepare","preview_id":id,"compare_all":true,"start":{"bar":2},"bars":1});
+        app.audition_with(&ctx, &prepare, |_, _| Err("Stopped".into()))
+            .unwrap();
+        app.cancel_audition();
+        let status = rpc(&mut app, &ctx, "get_preview_status", json!({})).unwrap();
+        assert_eq!(status["previews"][0]["verification"]["state"], "required");
+        let names = controls(&mut app);
+        assert!(!names.iter().any(|n| n == "Quick listen"));
+        assert!(names.iter().any(|n| n == "Verify other bars"));
+        assert!(app.check_direction(id.as_str().unwrap()).is_err());
+        assert_eq!(app.project, before);
+        assert_eq!(app.edits.undo_len(), 0);
     }
 }

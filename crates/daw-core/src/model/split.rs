@@ -66,7 +66,7 @@ impl Project {
         piece.set_length_ticks(to.saturating_sub(from).max(1));
         piece.offset_secs = clip.source_secs_at_tick(from, tempo);
         let delta = piece.offset_secs - clip.offset_secs;
-        if clip.follow_tempo || !clip.warp_markers.is_empty() {
+        if clip.follow_tempo || !clip.warp_markers.is_empty() || clip.source_window_secs.is_some() {
             piece.source_window_secs = Some(
                 (Self::source_secs_at_interval_end(clip, tempo, from, to) - piece.offset_secs)
                     .max(0.0),

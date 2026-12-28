@@ -68,7 +68,16 @@ fn mixer_output_menu_routes_a_track_to_a_hardware_pair() {
                 ..Default::default()
             },
             |ui| {
-                changes = mixer.ui(ui, &mut project, &mut selected, false, &[], &[], &[]);
+                changes = mixer.ui(
+                    ui,
+                    &mut project,
+                    &mut selected,
+                    false,
+                    &[],
+                    &mut crate::sample_browser::SampleBrowser::default(),
+                    &[],
+                    &[],
+                );
             },
         );
         output.textures_delta.clear();
@@ -165,7 +174,16 @@ fn double_click_track_fader_sets_unity_and_sends_volume() {
                 ..Default::default()
             },
             |ui| {
-                changes = mixer.ui(ui, &mut project, &mut selected, false, &[], &[], &[]);
+                changes = mixer.ui(
+                    ui,
+                    &mut project,
+                    &mut selected,
+                    false,
+                    &[],
+                    &mut crate::sample_browser::SampleBrowser::default(),
+                    &[],
+                    &[],
+                );
             },
         );
         output.textures_delta.clear();
@@ -292,7 +310,16 @@ fn frozen_track_insert_bypass_clicks_do_nothing() {
                 ..Default::default()
             },
             |ui| {
-                changes = mixer.ui(ui, &mut project, &mut selected, false, &[], &[], &[]);
+                changes = mixer.ui(
+                    ui,
+                    &mut project,
+                    &mut selected,
+                    false,
+                    &[],
+                    &mut crate::sample_browser::SampleBrowser::default(),
+                    &[],
+                    &[],
+                );
             },
         );
         output.textures_delta.clear();

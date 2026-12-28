@@ -180,6 +180,14 @@ impl DawApp {
         let Some(track_id) = self.active_track_id() else {
             return false;
         };
+        if self
+            .project
+            .track(track_id)
+            .is_some_and(|track| track.is_vca())
+        {
+            ui.weak("VCAs do not host inserts.");
+            return false;
+        }
         let sc_tracks: Vec<(u64, String)> = self
             .project
             .tracks
@@ -497,49 +505,36 @@ impl DawApp {
                 }
             } else {
                 // The empty add slot: one full-width dashed button.
-                let resp = theme::dashed_button(ui, "Add Insert Effect…");
+                let resp = ui
+                    .push_id(("add_fx", track_id), |ui| {
+                        theme::dashed_button(ui, "Add Insert Effect…")
+                    })
+                    .inner;
                 if self.clap.focus_add_insert.take() == Some(track_id) {
                     resp.request_focus();
                     resp.scroll_to_me(Some(egui::Align::Center));
                 }
-                let mut replacement = None;
-                egui::Popup::menu(&resp).show(|ui| {
-                    ui.set_min_width(220.0);
-                    let mut any = false;
-                    for plugin in self
-                        .clap
-                        .discovered
-                        .iter()
-                        .filter(|plugin| plugin.is_effect)
-                    {
-                        any = true;
-                        if ui
-                            .selectable_label(false, &plugin.name)
-                            .on_hover_text(
-                                if daw_engine::clap_host::is_builtin_bundle(&plugin.path) {
-                                    format!(
-                                        "Built into OverDAW. {}",
-                                        plugin.description.as_deref().unwrap_or_default()
-                                    )
-                                } else {
-                                    plugin.path.display().to_string()
-                                },
-                            )
-                            .clicked()
-                        {
-                            replacement = Some(Some(ClapPluginConfig {
-                                isolated: plugin.default_isolation(),
-                                bundle_path: plugin.path.to_string_lossy().into_owned(),
-                                plugin_id: plugin.id.clone(),
-                                plugin_name: plugin.name.clone(),
-                                ..ClapPluginConfig::default()
-                            }));
-                            ui.close();
-                        }
-                    }
-                    if !any {
-                        ui.weak("No effects listed. Use Scan to search the plug-in folders.");
-                    }
+                let chosen = egui::Popup::menu(&resp)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        crate::sample_browser::effect_picker(
+                            ui,
+                            &self.clap.discovered,
+                            &mut self.samples,
+                            &track_name,
+                        )
+                    })
+                    .and_then(|popup| popup.inner);
+                let replacement = chosen.map(|index| {
+                    let plugin = &self.clap.discovered[index];
+                    self.samples.note_recent_plugin(&plugin.id);
+                    Some(ClapPluginConfig {
+                        isolated: plugin.default_isolation(),
+                        bundle_path: plugin.path.to_string_lossy().into_owned(),
+                        plugin_id: plugin.id.clone(),
+                        plugin_name: plugin.name.clone(),
+                        ..ClapPluginConfig::default()
+                    })
                 });
                 if let Some(config) = replacement {
                     *slot = config;
@@ -1173,28 +1168,12 @@ impl DawApp {
                                             !p.is_readonly,
                                             egui::Checkbox::without_text(&mut on),
                                         );
-                                        if self.midi_learn.mode {
-                                            let target = daw_core::MidiLearnTarget::ClapParam {
-                                                track_id,
-                                                slot: automation_slot,
-                                                param_id: p.id,
-                                                plugin_uid: 0,
-                                            };
-                                            crate::midi_learn::paint_learn_overlay(
-                                                ui,
-                                                resp.rect,
-                                                self.midi_learn.target.as_ref() == Some(&target),
-                                                crate::midi_learn::mapping_badge_for(
-                                                    &self.project,
-                                                    &target,
-                                                )
-                                                .as_deref(),
-                                            );
-                                            if resp.clicked() {
-                                                midi_learn_param = Some(p.id);
-                                            }
-                                        }
-                                        if resp.changed() {
+                                        resp.widget_info(|| egui::WidgetInfo::selected(
+                                            egui::Role::CheckBox, !p.is_readonly, on, &p.name,
+                                        ));
+                                        if self.learn_plugin_control(ui, &resp, track_id, automation_slot, p.id) {
+                                            false
+                                        } else if resp.changed() {
                                             val = if on { 1.0 } else { 0.0 };
                                             true
                                         } else {
@@ -1225,6 +1204,10 @@ impl DawApp {
                                                 .live_value(Some(live));
                                         }
                                         let resp = ui.add_enabled(!p.is_readonly, slider);
+                                        if self.learn_plugin_control(ui, &resp, track_id, automation_slot, p.id) {
+                                            ui.label(egui::RichText::new(&p.display).small().monospace());
+                                            return;
+                                        }
                                         if !p.is_readonly {
                                             let param_id = p.id;
                                             let default_value = p.default_value;
@@ -1238,27 +1221,6 @@ impl DawApp {
                                                     ui.close();
                                                 }
                                             });
-                                        }
-                                        if self.midi_learn.mode {
-                                            let target = daw_core::MidiLearnTarget::ClapParam {
-                                                track_id,
-                                                slot: automation_slot,
-                                                param_id: p.id,
-                                                plugin_uid: 0,
-                                            };
-                                            crate::midi_learn::paint_learn_overlay(
-                                                ui,
-                                                resp.rect,
-                                                self.midi_learn.target.as_ref() == Some(&target),
-                                                crate::midi_learn::mapping_badge_for(
-                                                    &self.project,
-                                                    &target,
-                                                )
-                                                .as_deref(),
-                                            );
-                                            if resp.clicked() {
-                                                midi_learn_param = Some(p.id);
-                                            }
                                         }
                                         let primary_held = resp.is_pointer_button_down_on()
                                             && ui.input(|i| i.pointer.primary_down());

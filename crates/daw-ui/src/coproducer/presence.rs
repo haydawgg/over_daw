@@ -18,6 +18,12 @@ pub(super) fn request_label(req: &JsonRpcRequest) -> Option<&'static str> {
             | "get_audio_clip_detail"
             | "get_clip_edit_scope"
             | "list_midi_expression" => "Inspect clip",
+            "get_scale_tones" => "Inspect scale tones",
+            "suggest_phrase_contour" => "Suggest a phrase",
+            "session_journal" => "Access creative journal",
+            "inspect_midi_file" => "Inspect MIDI file",
+            "import_midi_clip" => "Preview MIDI import",
+            "export_midi_clip" => "Request MIDI export",
             "analyze_harmony" | "beat_report" => "Analyze music",
             "compare_reference" => "Compare reference audio",
             "load_sampler_instrument" => "Load sampler instrument",
@@ -179,11 +185,17 @@ impl DawApp {
                     {
                         self.coproducer.panel_open = true;
                     }
-                    if self.coproducer.read_only && ui.available_width() > 440. {
+                    if (self.coproducer.read_only || self.coproducer.propose_only)
+                        && ui.available_width() > 440.
+                    {
                         ui.label(
-                            egui::RichText::new("Read-only")
-                                .size(12.0)
-                                .color(theme::palette::TEXT_MUTED),
+                            egui::RichText::new(if self.coproducer.read_only {
+                                "Read-only"
+                            } else {
+                                "Propose only"
+                            })
+                            .size(12.0)
+                            .color(theme::palette::TEXT_MUTED),
                         );
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -233,6 +245,19 @@ mod tests {
             id: Some(1.into()),
             method: method.into(),
             params,
+        }
+    }
+
+    #[test]
+    fn every_advertised_tool_has_an_activity_label() {
+        for tool in daw_mcp::protocol::tool_definitions() {
+            let req = request("tools/call", json!({"name":tool["name"]}));
+            assert_ne!(
+                request_label(&req),
+                Some("Tool request"),
+                "{}",
+                tool["name"]
+            );
         }
     }
 

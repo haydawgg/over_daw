@@ -32,6 +32,18 @@ pub struct Session {
     pub lint_runs: u64,
     /// Edit revision at the last successful bounce.
     pub bounce_revision: Option<u64>,
+    /// Staged previews that really went into the project.
+    pub previews_applied: u64,
+    /// The newest attempt to apply a preview failed, and nothing was applied
+    /// or discarded since.
+    pub apply_failed: bool,
+}
+
+/// Whether a call commits a staged preview: `apply_preview`, or a `batch`
+/// repeated with the `preview_id` of its dry run.
+fn applies_preview(tool: &str, args: &Value) -> bool {
+    tool == "apply_preview"
+        || tool == "batch" && args["preview_id"].is_string() && args["dry_run"] != true
 }
 
 impl Session {
@@ -41,7 +53,8 @@ impl Session {
             "errors": self.errors,
             "beat_report_calls": self.by_tool.get("beat_report").copied().unwrap_or(0),
             "lint_runs": self.lint_runs,
-            "previews_applied": self.by_tool.get("apply_preview").copied().unwrap_or(0),
+            "previews_applied": self.previews_applied,
+            "preview_apply_failed": self.apply_failed,
             "pending_preview": host.has_pending_preview(),
             "undo_depth": host.undo_depth(),
             "by_tool": self.by_tool,
@@ -77,11 +90,11 @@ pub fn serve(
 ) -> io::Result<Session> {
     let started = Instant::now();
     let mut session = Session::default();
+    let opened = host.project().clone();
     let mut log = match &outputs.log {
         Some(path) => Some(io::BufWriter::new(std::fs::File::create(path)?)),
         None => None,
     };
-    report(host.save(), "save the project");
     write_session(host, &session, outputs);
     for line in input.lines() {
         let line = line?;
@@ -111,7 +124,10 @@ pub fn serve(
             log.flush()?;
         }
     }
-    report(host.save(), "save the project");
+    // Reading a song must not rewrite its file.
+    if *host.project() != opened {
+        report(host.save(), "save the project");
+    }
     write_session(host, &session, outputs);
     Ok(session)
 }
@@ -148,6 +164,12 @@ fn one(
     }
     let error = reply.as_ref().and_then(failure);
     if let Some(name) = &tool {
+        if applies_preview(name, args.as_ref().unwrap_or(&Value::Null)) {
+            session.apply_failed = error.is_some();
+            session.previews_applied += u64::from(error.is_none());
+        } else if name == "discard_preview" && error.is_none() {
+            session.apply_failed = false;
+        }
         session.tool_calls += 1;
         *session.by_tool.entry(name.clone()).or_default() += 1;
         if error.is_some() {
@@ -310,6 +332,58 @@ mod tests {
         assert_eq!(entries[1]["tool"], "create_track");
         assert_eq!(entries[1]["args"]["plugin"], "drums");
         assert_eq!(entries[3]["ok"], false);
+    }
+
+    #[test]
+    fn only_successful_applies_count_and_reading_leaves_the_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project.overdaw.json");
+        let outputs = Outputs::default();
+        let call = |name: &str, args: Value| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}});
+        let mut host = HeadlessHost::new(
+            HeadlessHost::empty_project(),
+            Some(project.clone()),
+            Vec::new(),
+        );
+        let mut session = Session::default();
+        let send = |host: &mut HeadlessHost, session: &mut Session, msg: Value| {
+            one(host, msg, session, None, Instant::now(), &outputs).unwrap()
+        };
+        let stage = call(
+            "batch",
+            json!({"dry_run":true,"actions":[{"tool":"set_tempo_meter_loop","args":{"bpm":124}}]}),
+        );
+        send(&mut host, &mut session, stage.clone());
+        send(
+            &mut host,
+            &mut session,
+            call("apply_preview", json!({"preview_id":"0123"})),
+        );
+        let s = session.to_json(&host);
+        assert_eq!(s["by_tool"]["apply_preview"], 1);
+        assert_eq!(s["previews_applied"], 0, "{s:#}");
+        assert_eq!(s["preview_apply_failed"], true);
+        assert_eq!(s["pending_preview"], true);
+
+        let staged = send(&mut host, &mut session, stage);
+        let text = staged["result"]["content"][0]["text"].as_str().unwrap();
+        let id = serde_json::from_str::<Value>(text).unwrap()["preview_id"].clone();
+        assert!(id.is_string(), "{staged:#}");
+        send(
+            &mut host,
+            &mut session,
+            call("apply_preview", json!({"preview_id":id})),
+        );
+        let s = session.to_json(&host);
+        assert_eq!(s["previews_applied"], 1, "{s:#}");
+        assert_eq!(s["preview_apply_failed"], false);
+        assert_eq!(host.project().transport.bpm, 124.0);
+
+        // A session that only reads does not touch the song's file.
+        std::fs::write(&project, "as it was").unwrap();
+        let read = call("beat_report", json!({})).to_string();
+        serve(&mut host, read.as_bytes(), io::sink(), &outputs).unwrap();
+        assert_eq!(std::fs::read(&project).unwrap(), b"as it was");
     }
 
     #[test]
