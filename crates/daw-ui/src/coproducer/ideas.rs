@@ -463,7 +463,7 @@ impl Sidebar {
         ui.label(theme::micro_heading(&passage.location));
         ui.label(
             egui::RichText::new(&passage.name)
-                .size(19.)
+                .size(20.)
                 .strong()
                 .color(passage.accent),
         );

@@ -135,7 +135,7 @@ impl View {
                         )));
                         ui.label(
                             egui::RichText::new(&row.name)
-                                .size(18.)
+                                .size(20.)
                                 .strong()
                                 .color(row.color),
                         );
