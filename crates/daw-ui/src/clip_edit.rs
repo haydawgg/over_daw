@@ -216,7 +216,15 @@ mod tests {
             .iter()
             .map(|p| (p.tick, p.kind, p.value))
             .collect();
-        assert_eq!(right_points, vec![(480, MidiControlKind::PitchBend, 4096)]);
+        // Sustain was still down at the cut. The new clip must play
+        // independently while keeping the authored bend at its relative tick.
+        assert_eq!(
+            right_points,
+            vec![
+                (0, MidiControlKind::ControlChange(64), 127),
+                (480, MidiControlKind::PitchBend, 4096),
+            ]
+        );
         // Right-half points carry fresh IDs.
         assert_ne!(
             project.clip(track, right).unwrap().control_events[0].id,
