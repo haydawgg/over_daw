@@ -1,6 +1,7 @@
 //! An optional pattern-first shell on top of the *same* document and engine.
 //! There is no alternate song format, shadow pattern store, or second transport.
 mod bank;
+mod placement;
 mod playlist;
 mod rack;
 #[cfg(test)]
@@ -176,6 +177,19 @@ impl DawApp {
     }
 
     fn pattern_actions(&mut self, ui: &mut Ui, time: f64) {
+        if ui
+            .add_enabled(
+                self.can_make_variation(),
+                egui::Button::new("Make Variation"),
+            )
+            .on_hover_text(CommandId::MakeVariation.hint(
+                ui.ctx(),
+                "Edit an independent copy at the chosen bar or after this clip",
+            ))
+            .clicked()
+        {
+            self.run_command(CommandId::MakeVariation, ui.ctx(), time);
+        }
         let active = self.pattern_playing();
         if ui
             .add_enabled(

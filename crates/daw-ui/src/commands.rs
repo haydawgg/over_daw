@@ -167,6 +167,7 @@ commands! {
     Rename, Arrangement, "Rename Clip or Track", plain(Key::F2);
     EditClip, Arrangement, "Edit Clip", plain(Key::Enter);
     RepeatToLoopEnd, Arrangement, "Repeat Clips to Loop End";
+    MakeVariation, Arrangement, "Make Variation", alt(Key::V);
     LoopPattern, Arrangement, "Loop Pattern";
     LoopSelection, Arrangement, "Loop Selection", cmd(Key::L);
     Split, Arrangement, "Split at Playhead", cmd(Key::E);
@@ -488,6 +489,7 @@ impl DawApp {
                 )
             }
             // The loop button is locked while recording; so is its key.
+            MakeVariation => self.can_make_variation(),
             LoopPattern => self.can_loop_pattern(),
             ToggleLoop => !self.recording.timing_locked(),
             _ => match id.spec().group {
@@ -678,6 +680,7 @@ impl DawApp {
             TogglePunch | PunchSelection | PunchInPlayhead | PunchOutPlayhead => {
                 self.run_punch_command(id, time);
             }
+            MakeVariation => self.make_variation(time),
             LoopPattern => self.loop_pattern(ctx, time),
             ToggleLoop => {
                 let enabled = !self.project.transport.loop_region.enabled;

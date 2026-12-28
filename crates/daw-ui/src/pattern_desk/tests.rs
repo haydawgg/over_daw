@@ -64,7 +64,7 @@ fn whole_span_includes_audio_and_signature_changes() {
     });
     let at = a.project.signature_map().bar_tick(2);
     assert_eq!(at, 6720);
-    assert_eq!(a.desk_place_plan(2).unwrap().2, at);
+    assert_eq!(a.desk_place_plan(2).unwrap().start, at);
     a.project
         .add_audio_clip(t, "occupied", "not-loaded.wav", at + 1, 180)
         .unwrap();
@@ -496,4 +496,26 @@ fn loop_pattern_wraps_then_switches_only_on_command() {
     app.run_command(CommandId::LoopPattern, &ctx, 2.);
     assert!(!app.project.transport.loop_region.enabled);
     assert!(app.transport.playing_target(&app.project.transport));
+}
+
+#[test]
+fn variation_respects_target_and_preserves_source_across_undo() {
+    let (mut a, t, c) = seed();
+    a.desk_hit(t, c, hit(0, 1, false));
+    let original = a.project.clip(t, c).unwrap().clone();
+    a.desk_show_board(Board::Playlist);
+    a.desk.target_bar = Some(4);
+    a.run_command(CommandId::MakeVariation, &egui::Context::default(), 0.);
+    let (_, copy) = a.pattern_target().unwrap();
+    let placed = a.project.clip(t, copy).unwrap().clone();
+    assert_eq!(placed.start_tick, a.project.signature_map().bar_tick(4));
+    assert_eq!(placed.name, format!("{} – Variation 1", original.name));
+    assert_eq!(placed.pattern, original.pattern);
+    assert_eq!(a.desk.board, Some(Board::Rack));
+    a.desk_hit(t, copy, hit(1, 2, false));
+    assert!(a.perform_undo(1.));
+    assert_eq!(a.project.clip(t, copy), Some(&placed));
+    assert!(a.perform_undo(2.));
+    assert_eq!(a.project.clip(t, c), Some(&original));
+    assert!(a.project.clip(t, copy).is_none());
 }

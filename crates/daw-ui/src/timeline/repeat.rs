@@ -4,7 +4,7 @@ use super::*;
 
 /// Limit the cost of a single gesture, including accidental drags at song zoom.
 /// Reject the whole request instead of silently placing a prefix of it.
-const MAX_REPEATS: u64 = 64;
+use crate::clipboard::MAX_REPEATS;
 pub(super) const RECORDING: &str = "Finish recording to repeat clips";
 const MORE_DISTANCE: &str = "Drag farther right to repeat";
 const MAX_NEW_CLIPS: u64 = 1024;

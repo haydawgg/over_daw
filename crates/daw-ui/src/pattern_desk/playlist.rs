@@ -1,14 +1,14 @@
 use super::*;
 
 #[derive(Copy, Clone)]
-struct Block<'a> {
+pub(super) struct Block<'a> {
     sel: SelectedClip,
     name: &'a str,
-    start: u64,
-    end: u64,
+    pub(super) start: u64,
+    pub(super) end: u64,
 }
 
-fn blocks(track: &Track) -> impl Iterator<Item = Block<'_>> {
+pub(super) fn blocks(track: &Track) -> impl Iterator<Item = Block<'_>> {
     track
         .clips
         .iter()
@@ -26,74 +26,13 @@ fn blocks(track: &Track) -> impl Iterator<Item = Block<'_>> {
         }))
 }
 impl DawApp {
-    fn desk_next_bar(&self) -> u64 {
-        let meter = self.project.signature_map();
-        let end = self
-            .selected_track_id
-            .zip(self.selected_clip)
-            .and_then(|(tid, c)| c.bounds(&self.project, tid))
-            .map_or(self.transport.playhead_tick, |(start, len)| {
-                start.saturating_add(len)
-            });
-        let floor = meter.bar_index(end);
-        floor + u64::from(meter.bar_tick(floor) < end)
-    }
-    pub(super) fn desk_place_plan(
-        &self,
-        bar: u64,
-    ) -> Result<(u64, SelectedClip, u64), &'static str> {
-        if let Some(reason) = self.desk_edit_lock() {
-            return Err(reason);
-        }
-        let (tid, clip) = self
-            .selected_track_id
-            .zip(self.selected_clip)
-            .ok_or("Select a MIDI phrase or step pattern in Channels first.")?;
-        let SelectedClip::Midi(id) = clip else {
-            return Err("Audio clips stay in the native editor. Select a MIDI phrase to place.");
-        };
-        let track = self
-            .project
-            .track(tid)
-            .filter(|t| t.accepts_clips())
-            .ok_or("Choose an unfrozen instrument channel.")?;
-        let length = self
-            .project
-            .clip(tid, id)
-            .ok_or("The source clip is no longer in this song.")?
-            .length_ticks;
-        let tick = self.project.signature_map().bar_tick(bar);
-        let end = tick
-            .checked_add(length)
-            .ok_or("That position is beyond the end of the timeline.")?;
-        if length == 0 || blocks(track).any(|c| c.start < end && tick < c.end) {
-            return Err("That span is occupied. Choose a free bar on the source channel.");
-        }
-        Ok((tid, clip, tick))
-    }
-    pub(super) fn desk_place(&mut self, bar: u64) -> Result<(), &'static str> {
-        let (tid, clip, tick) = self.desk_place_plan(bar)?;
-        self.edit(edit::Sync::SEQUENCE, |app| {
-            // Independent copy, not a new relationship or a mutation of the OS clipboard.
-            let placed =
-                clipboard::drag_copy_clips(&mut app.project, &[(tid, clip)], tick, 0, false)?;
-            let Some(&(row, c)) = placed.first() else {
-                return Err("No clip was placed.");
-            };
-            app.desk_select(row, Some(c));
-            Ok(())
-        })?;
-        if self.edits.last_edit_rejected() {
-            return Err("The project size limit prevented placement.");
-        }
-        Ok(())
-    }
     pub(super) fn desk_playlist(&mut self, ui: &mut Ui, time: f64) {
         let meter = self.project.signature_map();
         let dest = self.desk.target_bar.unwrap_or_else(|| self.desk_next_bar());
         let mut select = None;
         let mut set_dest = None;
         let mut place = false;
+        let mut vary = None;
         let mut notice = None;
         region().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -276,6 +215,25 @@ impl DawApp {
                                     response.widget_info(|| {
                                         egui::WidgetInfo::labeled(egui::Role::Button, true, &hint)
                                     });
+                                    if let Some(Block {
+                                        sel: clip @ SelectedClip::Midi(_),
+                                        ..
+                                    }) = b
+                                    {
+                                        response.context_menu(|ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    t.accepts_clips()
+                                                        && self.desk_edit_lock().is_none(),
+                                                    CommandId::MakeVariation.button(ui.ctx()),
+                                                )
+                                                .clicked()
+                                            {
+                                                vary = Some((t.id, clip));
+                                                ui.close();
+                                            }
+                                        });
+                                    }
                                     if response.clicked() {
                                         if let Some(c) = b {
                                             select = Some((t.id, Some(c.sel)));
@@ -351,6 +309,13 @@ impl DawApp {
                 super::rack::note_strip(ui, clip, 61.);
             }
         });
+        if let Some((tid, clip)) = vary {
+            if self.desk_source() != Ok((tid, clip)) {
+                self.desk_select(tid, Some(clip));
+            }
+            self.run_command(CommandId::MakeVariation, ui.ctx(), time);
+            return;
+        }
         if let Some((tid, clip)) = select {
             self.desk_select(tid, clip);
         }
