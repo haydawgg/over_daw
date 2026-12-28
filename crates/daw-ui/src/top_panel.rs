@@ -634,7 +634,6 @@ impl DawApp {
                 let punch_locked = self.recording.timing_locked();
                 let count_in_flash = self.count_in_flash(ui_time);
                 let active_track = self.active_track_id();
-                let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
                 // The song overview never renders in the Mixer view.
                 self.transport.suppress_overview = self.bottom_tab == BottomTab::Mixer;
                 self.transport.sections = self.project.sections();
@@ -653,9 +652,6 @@ impl DawApp {
                 // The armed set or selection may change while recording. Once
                 // capture starts, show the actual recipients of this take.
                 let session = self.recording.session.as_ref();
-                let destination = |t: &daw_core::Track| {
-                    session.map_or(t.armed && t.accepts_clips(), |s| s.includes(t.id))
-                };
                 let target_id = if let Some(session) = session {
                     Some(session.track_id)
                 } else {
@@ -665,13 +661,14 @@ impl DawApp {
                 let target_map = target.and_then(|t| crate::recording::audio_map(t.input_source));
                 let mut record_audio = target_map.is_some();
                 let armed_count = self.project.tracks.iter()
-                    .filter(|t| destination(t))
+                    .filter(|t| self.take_destination(t))
                     .count();
                 let armed_track_name = match armed_count {
                     0 => None,
                     1 => target.map(|t| t.name.clone()),
                     n => Some(format!("{n} tracks")),
                 };
+                let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
                 let transport_out = self.transport.ui(
                     ui,
                     &mut self.project.transport,
