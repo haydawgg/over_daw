@@ -4,7 +4,7 @@ For a dry track, choose **Single instrument**, **Vocals / solo melody** or **Dru
 
 ## Quality
 
-- **Standard** uses the built-in detector in a default build. In an ONNX build the default is **Neural**, with **Fast DSP** available to skip neural inference and model downloads.
+- **Standard** uses the built-in detector in a default build. Installed versions (except on Intel Macs) and ONNX builds default to **Neural**, with **Fast DSP** available to skip neural inference. Installers include the models, so nothing is downloaded. Splitting a full song into stems still uses the built-in filters there.
 - **Cross-check** matches attacks one to one with a second, shifted DSP pass. Agreement on timing and duration influences confidence. It blends velocities, checks piano releases and reduces duplicate notes shared across three or more stems. Use **Next low confidence** to inspect uncertain passages. Strength is a ranking signal. Even many flagged notes can be correct.
 - MuScriptor is a separate full-mix mode. It has no isolated instrument audio. Arranged clip transcription uses local DSP.
 

@@ -16,13 +16,16 @@ Needs `cargo install cargo-packager --locked` (the version CI uses is in
 """
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tomllib
 import urllib.request
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -35,6 +38,10 @@ DEFAULT_FORMATS = {"linux": ["deb", "appimage"], "macos": ["app"], "windows": ["
 # Linux packages still start on systems without JACK installed. ASIO is
 # left out: its SDK has its own license terms (see packaging/README.md).
 DEFAULT_FEATURES = {"linux": ["daw-ui/jack"], "macos": [], "windows": []}
+# Neural Audio to MIDI: ONNX Runtime and three small models travel as files
+# beside the app. Added where Microsoft publishes a runtime (not Intel Macs).
+NEURAL_FEATURE = "daw-ui/bundled-neural"
+NEURAL = json.loads((PACKAGING / "neural" / "manifest.json").read_text(encoding="utf-8"))
 
 
 def run(cmd, **kwargs):
@@ -76,7 +83,9 @@ def main():
     target = args.target or host_triple()
     platform = platform_of(target)
     formats = args.formats.split(",") if args.formats else DEFAULT_FORMATS[platform]
-    features = args.features.split(",") if args.features is not None else DEFAULT_FEATURES[platform]
+    features = args.features.split(",") if args.features is not None else list(DEFAULT_FEATURES[platform])
+    if args.features is None and target in NEURAL["runtime"]:
+        features.append(NEURAL_FEATURE)
     features = [f for f in features if f]
     exe = ".exe" if platform == "windows" else ""
     version = app_version()
@@ -118,6 +127,12 @@ def main():
     identity = os.environ.get("APPLE_SIGNING_IDENTITY", "").strip()
     if platform == "macos" and identity:
         config.setdefault("macos", {})["signingIdentity"] = identity
+    if NEURAL_FEATURE in features:
+        folder, runtime = stage_neural(target)
+        config["resources"].append({"src": str(folder), "target": "neural"})
+        if platform == "macos":
+            # Frameworks, so that a signed build signs the library too.
+            config.setdefault("macos", {})["frameworks"] = [str(runtime)]
     if "appimage" in formats:
         prepare_appimage_tools(target)
     generated = PACKAGING / f".packager-{target}.json"
@@ -130,6 +145,76 @@ def main():
     print("\nPackages in", out_dir)
     for path in sorted(out_dir.iterdir()):
         print("   ", path.name)
+
+
+def fetch(url, sha256):
+    """Downloads a pinned file once and returns its verified local copy."""
+    cache = ROOT / "target" / "neural-downloads"
+    cache.mkdir(parents=True, exist_ok=True)
+    path = cache / f"{sha256[:16]}-{url.rsplit('/', 1)[1]}"
+    if not path.exists():
+        print("+ download", url, flush=True)
+        with urllib.request.urlopen(url, timeout=120) as response:
+            path.write_bytes(response.read())
+    actual = hashlib.sha256(path.read_bytes()).hexdigest()
+    if actual != sha256:
+        path.unlink()
+        sys.exit(f"{url}: expected SHA-256 {sha256}, got {actual}")
+    return path
+
+
+def stage_neural(target):
+    """Collects ONNX Runtime, the models and their licenses.
+
+    Returns the folder to install as `neural` and the runtime library. On
+    macOS the library stays out of the folder (see `config["macos"]`).
+    """
+    stage = ROOT / "target" / target / "packaging" / "neural"
+    if stage.exists():
+        shutil.rmtree(stage)
+    stage.mkdir(parents=True)
+    for model in NEURAL["models"]:
+        shutil.copyfile(fetch(model["url"], model["sha256"]), stage / model["file"])
+    shutil.copyfile(PACKAGING / "neural" / "NOTICES.txt", stage / "NOTICES.txt")
+    shutil.copyfile(ROOT / "LICENSE-APACHE", stage / "LICENSE-APACHE")
+
+    spec = NEURAL["runtime"][target]
+    archive = fetch(spec["url"], spec["sha256"])
+    macos = platform_of(target) == "macos"
+    runtime = (stage.parent if macos else stage) / spec["installed"]
+    root = archive.name.split("-", 1)[1].removesuffix(".zip").removesuffix(".tgz")
+    wanted = {
+        spec["library"]: runtime,
+        "LICENSE": stage / "onnxruntime-LICENSE.txt",
+        "ThirdPartyNotices.txt": stage / "onnxruntime-ThirdPartyNotices.txt",
+    }
+    if archive.suffix == ".zip":
+        with zipfile.ZipFile(archive) as z:
+            for name, dest in wanted.items():
+                dest.write_bytes(z.read(f"{root}/{name}"))
+    else:
+        with tarfile.open(archive) as t:
+            for name, dest in wanted.items():
+                dest.write_bytes(t.extractfile(f"{root}/{name}").read())
+    runtime.chmod(0o755)
+    if platform_of(target) == "windows":
+        for dll in visual_cpp_runtime():
+            shutil.copyfile(dll, stage / dll.name)
+    return stage, runtime
+
+
+def visual_cpp_runtime():
+    """The C++ libraries ONNX Runtime needs, from Visual Studio's redist folder."""
+    vswhere = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
+    installs = subprocess.run(
+        [str(vswhere), "-products", "*", "-latest", "-property", "installationPath"],
+        check=True, capture_output=True, text=True,
+    ).stdout.split("\n")
+    crts = sorted(Path(installs[0].strip()).glob("VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT"))
+    if not crts:
+        sys.exit("Visual C++ redistributable files not found; install the Visual Studio C++ build tools")
+    names = ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll"]
+    return [crts[-1] / name for name in names]
 
 
 def prepare_appimage_tools(target):

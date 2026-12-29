@@ -715,6 +715,16 @@ pub fn ensure_model(
         .and_then(|name| std::env::var(name).ok())
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| default_url.to_owned());
+    // Installers ship the small models. An override or a damaged copy goes
+    // through the download cache instead.
+    #[cfg(feature = "bundled-neural")]
+    if url == default_url
+        && let Some(path) = crate::neural::bundled_model(file_name)
+        && model_is_valid(&path, expected_sha256)
+    {
+        progress(1.0);
+        return Ok(path);
+    }
     let dir = model_cache_dir();
     ensure_model_cached(
         dir.as_path(),
@@ -753,7 +763,6 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(feature = "onnx")]
 pub(super) mod onnx_impl {
     use super::*;
-    use std::sync::OnceLock;
 
     /// HTDemucs ONNX separator with chunked overlap-add inference.
     ///
@@ -785,118 +794,6 @@ pub(super) mod onnx_impl {
             )?;
             load_onnx_session(&path)
         }
-    }
-
-    /// The process-wide ONNX Runtime environment. ONNX Runtime permits only
-    /// one environment per process, so sessions for HTDemucs and Basic Pitch
-    /// must share it; creating a second one makes every later session fail.
-    pub(crate) fn ort_environment() -> Result<&'static ort::environment::Environment> {
-        static ENV: OnceLock<std::result::Result<ort::environment::Environment, String>> =
-            OnceLock::new();
-        ENV.get_or_init(|| {
-            ort::init()
-                .with_name("overdaw-audio-to-midi")
-                .build()
-                .map_err(|err| err.to_string())
-        })
-        .as_ref()
-        .map_err(|err| msg(format!("ONNX Runtime init failed: {err}")))
-    }
-
-    /// Builds a session on the best available execution provider.
-    ///
-    /// Provider probing happens ONCE per process (the winner — and failures
-    /// before it — are cached), so a machine without the preferred EP does
-    /// not pay a failed `commit_from_file` per model per stem.
-    /// `OVERDAW_ONNX_PROVIDER=cpu|cuda|directml|coreml|rocm|migraphx`
-    /// overrides the choice at runtime.
-    #[allow(
-        clippy::vec_init_then_push,
-        reason = "provider trials are cfg-gated per platform/EP"
-    )]
-    pub fn load_onnx_session(path: &Path) -> Result<ort::session::Session> {
-        use ort::ep::CPU;
-        let env = ort_environment()?;
-        let cpu = || CPU::default().with_arena_allocator(true).build();
-        let build =
-            |providers: Vec<ort::ep::ExecutionProviderDispatch>| -> Result<ort::session::Session> {
-                let builder = ort::session::Session::builder(env)
-                    .map_err(|err| msg(format!("ONNX session builder failed: {err}")))?;
-                let mut builder = builder
-                    .with_execution_providers(providers)
-                    .map_err(|err| msg(format!("ONNX session options failed: {err}")))?;
-                builder = builder
-                    .with_intra_op_spinning(false)
-                    .map_err(|err| msg(format!("ONNX session options failed: {err}")))?;
-                builder.commit_from_file(path).map_err(|err| {
-                    msg(format!(
-                        "could not load ONNX model {}: {err}",
-                        path.display()
-                    ))
-                })
-            };
-
-        // `mut` is only used when a GPU execution-provider feature pushes a
-        // trial; the plain `onnx` build has none.
-        #[allow(clippy::type_complexity, unused_mut)]
-        let mut trials: Vec<(&str, Box<dyn Fn() -> ort::ep::ExecutionProviderDispatch>)> =
-            Vec::new();
-        #[cfg(feature = "cuda")]
-        trials.push(("cuda", Box::new(|| ort::ep::CUDA::default().build())));
-        #[cfg(all(feature = "directml", target_os = "windows"))]
-        trials.push((
-            "directml",
-            Box::new(|| ort::ep::DirectML::default().build()),
-        ));
-        #[cfg(all(feature = "coreml", target_os = "macos"))]
-        trials.push(("coreml", Box::new(|| ort::ep::CoreML::default().build())));
-        #[cfg(all(feature = "rocm", target_os = "linux"))]
-        trials.push(("rocm", Box::new(|| ort::ep::ROCm::default().build())));
-        #[cfg(all(feature = "migraphx", target_os = "linux"))]
-        trials.push((
-            "migraphx",
-            Box::new(|| ort::ep::MIGraphX::default().build()),
-        ));
-
-        let override_name = std::env::var("OVERDAW_ONNX_PROVIDER")
-            .ok()
-            .map(|v| v.trim().to_ascii_lowercase())
-            .filter(|v| !v.is_empty());
-        if override_name.as_deref() == Some("cpu") {
-            return build(vec![cpu()]);
-        }
-
-        static PROVIDER_CACHE: OnceLock<std::sync::Mutex<Option<usize>>> = OnceLock::new();
-        let cache = PROVIDER_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-        // An explicit override always scans from the first trial (the
-        // cached winner may sit later in the list than the wanted EP).
-        let start_idx = if override_name.is_some() {
-            0
-        } else {
-            cache
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .unwrap_or(0)
-                .min(trials.len().saturating_sub(1))
-        };
-
-        for (idx, (name, make)) in trials.iter().enumerate().skip(start_idx) {
-            if let Some(want) = &override_name
-                && want != name
-            {
-                continue;
-            }
-            match build(vec![make(), cpu()]) {
-                Ok(session) => {
-                    *cache.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(idx);
-                    return Ok(session);
-                }
-                Err(err) => {
-                    eprintln!("overdaw: {name} EP unavailable ({err}); trying next provider");
-                }
-            }
-        }
-        build(vec![cpu()])
     }
 
     fn demucs_slot(kind: StemKind) -> usize {
@@ -1143,10 +1040,10 @@ pub(super) mod onnx_impl {
     }
 }
 
+#[cfg(feature = "neural")]
+pub use crate::neural::load_onnx_session;
 #[cfg(feature = "onnx")]
 pub use onnx_impl::OnnxDemucsSeparator;
-#[cfg(feature = "onnx")]
-pub use onnx_impl::load_onnx_session;
 
 #[cfg(test)]
 mod tests {
